@@ -298,7 +298,7 @@ struct JsonlTracker
 			if (tid !in boundaryState)
 				boundaryState[tid] = BoundaryReconcileState.init;
 			if (kind == PersistedHistoryBoundaryKind.user && p.is_meta
-				&& (context.agent.driver == AgentDriver.claude || context.agent.driver == AgentDriver.copilot))
+				&& context.agent.driver == AgentDriver.claude)
 				return;
 			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
 			auto identity = uuid.length > 0 ? uuid : p.item_id;
@@ -1366,7 +1366,7 @@ struct JsonlTracker
 		enforce(!claudeHistoryRejected(tid), "Claude rejected the confirmed rewind prefix");
 	}
 
-	/// Attach the Claude mirror feed or start watching the file for Copilot.
+	/// Attach the live feed for file-backed boundary tracking.
 	void startJsonlWatch(int tid)
 	{
 		import std.file : exists;
@@ -3162,6 +3162,7 @@ unittest
 			"Codex supplies its own anchors and must leave no live JSONL boundary candidates");
 }
 
+@("Copilot supplies its own boundaries without JSONL candidates")
 unittest
 {
 	import cydo.agent.drivers.copilot : CopilotAgent;
@@ -3169,17 +3170,10 @@ unittest
 	JsonlTracker tracker;
 	setTestLiveContext(tracker, 1, new CopilotAgent());
 	tracker.historyGeneration = (int) => 0;
-	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
-		resolved ~= boundary.anchor;
-	};
-	auto anchor = "copilot-id";
-	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
-	tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.agent_turn] ~=
-		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary(anchor,
-			PersistedHistoryBoundaryKind.agent_turn, null), false, 0);
-	tracker.noteLiveBoundaryCandidate(1, 1, `{"type":"turn/stop","uuid":"copilot-id"}`);
-	assert(resolved == [anchor]);
+	tracker.noteLiveBoundaryCandidate(1, 1,
+		`{"type":"item/started","item_type":"user_message","uuid":"copilot-prompt"}`);
+	tracker.noteLiveBoundaryCandidate(1, 2, `{"type":"turn/stop","uuid":"copilot-reply"}`);
+	assert(1 !in tracker.boundaryState);
 }
 
 @("Claude live reconciliation absorbs history rows belonging to one root message")
@@ -3805,59 +3799,17 @@ unittest
 	assert(resolved == [2, 5]);
 }
 
-@("Copilot reconciles complete appended rows and invalidates when the file shrinks")
+@("Copilot served history does not start a JSONL watch")
 unittest
 {
 	import cydo.agent.drivers.copilot : CopilotAgent;
-	import std.file : remove, write;
 
-	auto scratch = TestDir("jt");
-	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-copilot-tail.jsonl");
-	enum prompt = `{"type":"user.message","id":"copilot-user","data":{"content":"hello"}}`;
-	write(path, "");
-	scope(exit) remove(path);
-
-	TaskData task = TaskData(1, "", "");
-	task.history.reset(Watermark.none());
 	JsonlTracker tracker;
-	tracker.getTask = (int) => &task;
-	tracker.historyGeneration = (int) => task.history.generation;
-	auto agent = new CopilotAgent();
-	agent.setSystemKeyword("SYSTEM");
-	setTestLiveContext(tracker, 1, agent);
-	size_t[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-		assert(boundary.anchor == "copilot-user" && publish);
-		resolved ~= seq;
-	};
-	int[] appends;
-	tracker.onUndoHistoryAppended = (int tid) { appends ~= tid; };
-	int[] invalidated;
-	tracker.onLineageInvalidated = (int tid) { invalidated ~= tid; };
-	tracker.attachAndCatchUp(1, path, false);
-	tracker.noteLiveBoundaryCandidate(1, 7,
-		`{"type":"item/started","item_type":"user_message","uuid":"copilot-user"}`);
-	File(path, "a").write(prompt);
-	tracker.processNewJsonlContent(1, path);
-	assert(resolved.length == 0 && appends.length == 0);
-	File(path, "a").write("\n");
-	tracker.processNewJsonlContent(1, path);
-	tracker.processNewJsonlContent(1, path);
-	assert(resolved == [7]);
-	assert(invalidated.length == 0 && appends == [1]);
-
-	File(path, "a").write(`{"type":"session.info","id":"info"}` ~ "\n");
-	tracker.processNewJsonlContent(1, path);
-	assert(appends == [1]);
-
-	File(path, "a").write(`{"type":"assistant.message","id":"copilot-reply","data":{"content":"hi"}}` ~ "\n");
-	tracker.processNewJsonlContent(1, path);
-	assert(appends == [1, 1] && resolved == [7]);
-
-	write(path, "");
-	tracker.processNewJsonlContent(1, path);
-	assert(invalidated == [1]);
-	assert(resolved == [7]);
+	setTestLiveContext(tracker, 1, new CopilotAgent());
+	auto target = LiveHistoryWatchTarget(tracker.liveContexts[1], "/unused/events.jsonl");
+	tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(target);
+	tracker.startJsonlWatch(1);
+	assert(1 !in tracker.jsonlWatches && 1 !in tracker.jsonlPaths && 1 !in tracker.jsonlRetryTimers);
 }
 
 @("Claude catches up across consecutive invalidations and a torn exit row")
@@ -5825,8 +5777,9 @@ unittest
 @("Copilot correction rows are excluded from history boundary candidates")
 unittest
 {
+	import cydo.protocol : ItemStartedEvent, TurnResultEvent;
 	import std.conv : to;
-	import ae.utils.json : toJson;
+	import ae.utils.json : jsonParse, toJson;
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
 
@@ -5847,10 +5800,12 @@ unittest
 		auto id = "row-" ~ to!string(index);
 		auto journal = `{"type":"user.message","id":` ~ toJson(id) ~ `,"data":` ~ data ~ "}";
 		auto row = replay.translateHistoryLine(journal, cast(int) index + 1);
-		assert(row.length == 1);
-		tracker.noteLiveBoundaryCandidate(1, index + 1, row[0].translated);
-		auto candidates = tracker.boundaryState[1].liveByKind.get(PersistedHistoryBoundaryKind.user, null);
-		assert(candidates.length == index);
-		assert(agent.isForkableLine(journal) == (index != 0));
+		assert(row.length == (index == 2 ? 2 : 1));
+		if (index == 2)
+			assert(jsonParse!TurnResultEvent(row[0].translated).type == "turn/result");
+		tracker.noteLiveBoundaryCandidate(1, index + 1, row[$ - 1].translated);
+		assert(1 !in tracker.boundaryState);
+		auto item = jsonParse!ItemStartedEvent(row[$ - 1].translated);
+		assert((item.history_boundary.anchor == id) == (index != 0));
 	}
 }

@@ -131,10 +131,13 @@ private final class AgentProcessRegistry
 	ulong nextId;
 	AgentProcess[ulong] processes;
 	Promise!void drained;
+	bool forcedShutdown;
 
 	void completeIfEmpty()
 	{
-		if (drained !is null && processes.length == 0)
+		import std.algorithm : any;
+
+		if (drained !is null && !processes.byValue.any!(process => !process.persistenceReader))
 			drained.fulfill();
 	}
 }
@@ -157,9 +160,22 @@ LiveAgentProcess[] liveAgentProcesses()
 
 void killAllAgentProcesses()
 {
+	if (agentProcesses.drained !is null)
+		agentProcesses.forcedShutdown = true;
 	foreach (process; agentProcesses.processes)
 	{
 		auto registration = process.registration;
+		if (process.onForcedShutdown !is null)
+		{
+			try
+			{
+				if (process.onForcedShutdown())
+					continue;
+			}
+			catch (Exception e)
+				warningf("Could not retire %s pid %s, forcing shutdown: %s",
+					registration.label, registration.pid, e.msg);
+		}
 		try
 			process.signalScopeKill();
 		catch (Exception e)
@@ -203,7 +219,14 @@ void withAgentProcessRegistryForTest(scope void delegate() test)
 	test();
 }
 
-enum ProcessPurpose { agent, statelessImageFilter }
+enum ProcessPurpose
+{
+	agent,
+	statelessImageFilter,
+	// The task session drain owns this reader through confirmed exit.
+	// Keep it in the registry for forced shutdown, outside the agent drain.
+	copilotPersistenceReader,
+}
 
 /// Selects the framing mode for stdout of an AgentProcess.
 enum FramingMode { ndjson, contentLength, raw }
@@ -514,6 +537,7 @@ class AgentProcess
 {
 	private Pid pid;
 	private AgentRegistration registration;
+	private bool persistenceReader;
 	version (unittest) private static void delegate(SetupPhase) setupFaultForTest;
 	private AgentProcessRegistry registry;
 	private ConnectionAdapter stdoutLines;
@@ -562,6 +586,7 @@ class AgentProcess
 	void delegate(string line) onStderrLine;
 	void delegate(int status) onExit;
 	void delegate(ProcessEnding cause, string reason) onEnding;
+	package(cydo.agent) bool delegate() onForcedShutdown;
 	void delegate() onReaped;
 	void delegate() onHeldReaped;
 
@@ -699,6 +724,12 @@ class AgentProcess
 		{
 			registry = agentProcesses;
 			enforce(registry.drained is null, "agent spawn during shutdown");
+		}
+		else if (purpose == ProcessPurpose.copilotPersistenceReader)
+		{
+			registry = agentProcesses;
+			enforce(!registry.forcedShutdown, "Copilot persistence reader spawn during forced shutdown");
+			persistenceReader = true;
 		}
 		auto reservation = prepareAsyncWait();
 		advanceSetupPhase(phase, SetupPhase.waitPrepared);
@@ -1076,7 +1107,8 @@ class AgentProcess
 				tracef("agent process exited: %s (pid %s, status %s, age %s)",
 					registration.label, registration.pid, exitStatus,
 					MonoTime.currTime - registration.spawnedAt);
-				registry.completeIfEmpty();
+				if (!persistenceReader)
+					registry.completeIfEmpty();
 			}
 			if (onExit)
 				onExit(exitStatus);
@@ -3455,6 +3487,66 @@ unittest
 	handshake.assertComplete();
 	assert(callbacks == ["output", "reaped", "ending", "stdout closed", "exit"]);
 	assert(liveAgentProcesses().length == 0);
+}
+
+@("Forced shutdown drains a reaped agent with held reads")
+unittest
+{
+	import core.time : msecs;
+
+	withAgentProcessRegistryForTest({
+		auto child = new AgentProcess(["sh", "-c",
+			"IFS= read -r command\nprintf 'last output\\n'\nexit 7"]);
+		auto fixture = new FixtureProcessCleanup(child, true);
+		auto guard = HangGuard("held agent exit and registry drain after forced shutdown", {
+			fixture.kill();
+			child.thawForEnd();
+		});
+		scope (exit) guard.cancel();
+
+		string[] output;
+		int[] statuses;
+		bool drained;
+		bool heldThroughReap;
+		bool releasedByShutdown;
+		child.onStdoutLine = (string line) { output ~= line; };
+		child.onExit = (int status) {
+			statuses ~= status;
+			if (drained)
+				guard.cancel();
+		};
+
+		void forceAfterReap()
+		{
+			if (guard.fired())
+				return;
+			if (!child.reaped || !child.execStatusSettled)
+			{
+				setTimeout(&forceAfterReap, 10.msecs);
+				return;
+			}
+			heldThroughReap = output.length == 0 && statuses.length == 0 && !drained;
+			killAllAgentProcesses();
+			releasedByShutdown = !child.frozen;
+			// Let the loop finish even if shutdown leaves the read gates held.
+			child.thawForEnd();
+		}
+
+		child.holdReads();
+		child.sendMessage("exit");
+		closeAgentProcesses().then({
+			drained = true;
+			if (statuses.length)
+				guard.cancel();
+		}).ignoreResult();
+		forceAfterReap();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(heldThroughReap);
+		assert(releasedByShutdown, "forced shutdown left a reaped agent's reads held");
+		assert(output == ["last output"] && statuses == [7]);
+		assert(drained && liveAgentProcesses().length == 0);
+	});
 }
 
 version (linux)

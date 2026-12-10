@@ -2837,8 +2837,7 @@ unittest
 			auto decision = admission.decide(action);
 			auto context = cell ~ " / " ~ name;
 			auto supported = effective is null ? fallback.canFind(action)
-				: common.canFind(action) || (effectiveDriver == AgentDriver.claude && claudeExtra.canFind(action))
-					|| (effectiveDriver == AgentDriver.copilot && action == A.edit_raw_event);
+				: common.canFind(action) || (effectiveDriver == AgentDriver.claude && claudeExtra.canFind(action));
 			Nullable!K refusal;
 			string reason;
 			if (!supported && (effective !is null || !family.canFind(action)))
@@ -2893,9 +2892,9 @@ unittest
 		assert(caps.file_revert == (undo.admitted && effectiveDriver == AgentDriver.claude), cell);
 
 		HistoryAccess access;
-		if (auto codex = cast(CodexAgent) effective)
+		if (auto serving = HistoryAccess.driverServingHistory(effective))
 		{
-			access = HistoryAccess.driverServed(codex, expectedProfile, task.agentSessionId);
+			access = HistoryAccess.driverServed(serving, expectedProfile, task.agentSessionId);
 			task.history.reset(Watermark.driverServed());
 			LoadedHistory loaded;
 			task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);

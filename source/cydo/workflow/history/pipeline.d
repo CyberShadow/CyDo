@@ -9,10 +9,10 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 import std.algorithm : any, canFind, startsWith;
 import std.algorithm.mutation : move;
 import std.exception : enforce;
-import std.file : append, exists, getSize, mkdirRecurse, read;
+import std.file : exists, getSize, read;
 import std.format : format;
 import std.logger : infof, tracef, warningf;
-import std.path : dirName;
+version (unittest) import std.path : dirName;
 import std.string : representation;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
@@ -1229,26 +1229,12 @@ class HistoryEventPipeline
 					auto uuid = submission.nativeUuid.length > 0
 						? submission.nativeUuid : randomUUID().toString();
 					auto text = submission.text;
-					// The row is Copilot's events.jsonl format, so undo can cut a
-					// Copilot history at it. Other agents' files neither use this
-					// format nor are CyDo's to append to.
-					const copilot = jsonlPath.length > 0 && ta.driver == AgentDriver.copilot;
-					if (copilot)
-					{
-						mkdirRecurse(dirName(jsonlPath));
-						append(jsonlPath,
-							`{"type":"user.message","id":"` ~ uuid
-							~ `","data":{"content":` ~ toJson(text) ~ `}}` ~ "\n");
-					}
 					auto synEv = buildSyntheticUserEvent(text);
 					synEv.uuid = uuid;
 					auto translated = toJsonWithSyntheticUserMeta(text, synEv, tid);
 					auto now = Clock.currStdTime;
-					if (copilot)
-						appendAndBroadcastTaskEvent(tid, TranslatedEvent(translated, null, AbsTime(now)));
-					else
-						td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
-							JSONFragment(translated))).representation), null);
+					td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
+						JSONFragment(translated))).representation), null);
 				}
 			}
 			rebuildVisibleTurnAnchors(tid);
@@ -1436,9 +1422,6 @@ class HistoryEventPipeline
 		if (driver == AgentDriver.claude && identity != anchor)
 			throw new ClaudeHistoryError("Replayed native history identity does not match its persisted boundary",
 				boundary.sourceLine, claudeBoundaryField(boundary.kind));
-		if (driver == AgentDriver.copilot)
-			assert(identity == anchor,
-				"replayed native history identity does not match its persisted boundary");
 	}
 
 	void handleRequestHistory(WebSocketAdapter ws, int tid,
@@ -1594,7 +1577,7 @@ class HistoryEventPipeline
 	void appendUnconfirmedUserMessage(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null, string nativeUuid = null, string browserNonce = null, bool agentAcked = false,
-		WebSocketAdapter origin = null)
+		WebSocketAdapter origin = null, bool copilot = false)
 	{
 		import cydo.protocol : ItemStartedEvent;
 
@@ -1638,7 +1621,8 @@ class HistoryEventPipeline
 			else
 				host_.sendToSubscribed(tid, frame);
 		}
-		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
+		if (!copilot || browserNonce.length)
+			td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid, copilot ? browserNonce : null);
 	}
 
 	/// An event CyDo emits about the task outside any session's output.
@@ -3324,41 +3308,43 @@ unittest
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
 }
 
-@("A Copilot pending prompt synthesized during exit loading is published live")
+@("A Copilot SDK read error reports driverRead through the served history pipeline")
 unittest
 {
-	import cydo.agent.drivers.copilot : CopilotAgent;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import cydo.agent.contract : DriverHistoryLaunch;
+	import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import std.file : readText, write;
-	import std.path : buildPath;
 
-	auto dir = TestDir("pipeline");
-	auto path = buildPath(dir.path, "events.jsonl");
-	write(path, "");
+	auto test = new TestCopilotEchoOrder(false);
 	auto agent = new CopilotAgent;
-	enum tid = 1;
-	auto task = TaskData(tid, "local", dir.path);
-	task.agentSessionId = "session";
-	task.history.reset(Watermark.atBytes(0));
-	task.pendingSubmissions ~= PendingSubmission("accepted prompt", null);
-	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir.path),
-		task.agentSessionId, path);
-	string[] live;
-	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int id) => &task,
-		resolveTaskHistory: (int id) => TaskHistoryResolution.access(access),
-		broadcastHistoryOperations: (int id) {},
-		normalizeKnownSystemMessageMeta: (string event, int id) => event,
-		sendToSubscribed: (int id, Data data) { live ~= cast(string) data.toGC(); },
-	));
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto access = HistoryAccess.driverServed(agent, profile, "echo-order");
+	auto fixture = new DriverHistoryPipelineFixture;
+	fixture.task.agentName = "copilot";
+	fixture.task.agentSessionId = access.sessionId;
+	fixture.resolution = TaskHistoryResolution.access(access);
+	fixture.pipeline.host_.loadDriverHistory = (int, HistoryAccess resolved) =>
+		resolved.historyDriver.loadHistory(resolved.sessionId, profile, () => test.session,
+			delegate const(bool[string])() => null,
+			delegate DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); });
 
-	pipeline.ensureHistoryLoadedForExit(tid);
-	assert(task.history.length == 1 && live.length == 1);
-	auto frame = jsonParse!TaskEventSeqEnvelope(live[0]);
-	auto stored = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
-	assert(frame.tid == tid && frame.seq == 0 && frame.event.json == stored.event.json);
-	assert(frame.event.json.canFind("accepted prompt"));
-	assert(readText(path).canFind("accepted prompt"));
+	bool loaded;
+	fixture.pipeline.whenHistoryLoaded(fixture.tid, () { loaded = true; });
+	drainNextTicksAndDueTimers();
+	auto request = test.connection.takeRequest("sessions.readPersistedEvents");
+	JsonRpcResponse response;
+	enum rpcError = "Journal unreadable: timestamp must be an ISO 8601 date-time string.";
+	response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, rpcError);
+	test.connection.respond(request, response);
+	drainNextTicksAndDueTimers();
+	assert(loaded && fixture.reports.length == 1);
+	auto report = fixture.reports[0];
+	assert(report.kind == UnavailableHistoryKind.driverRead);
+	assert(report.sessionId == access.sessionId && report.detail == rpcError, report.detail);
+	test.confirmedExit(0);
+	drainNextTicksAndDueTimers();
 }
 
 version (unittest) private void assertPiJournalPrompts(string journal, string[] accepted, string[] expected)
@@ -6643,4 +6629,27 @@ unittest
 		`{"type":"turn/stop","uuid":"earlier"}`, "fresh prefix")]));
 	drainNextTicks();
 	assert(replies == 1 && f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
+}
+
+@("A Copilot run stamps the root stop under a deferred history load")
+unittest
+{
+	import cydo.protocol : TurnStopEvent;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid,
+		TranslatedEvent(`{"type":"turn/stop","uuid":"root-reply"}`, null));
+	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid,
+		TranslatedEvent(`{"type":"turn/stop","parent_tool_use_id":"tool"}`, null));
+	auto result = TranslatedEvent(`{"type":"turn/result","subtype":"success"}`, null);
+	result.turnBoundary = HistoryBoundary("through:run-end", HistoryBoundaryKind.agent_turn);
+	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid, result);
+	assert(!fixture.task.history.isLoaded && fixture.sent.length == 0);
+
+	fixture.pipeline.whenHistoryLoaded(fixture.tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+	auto root = jsonParse!TurnStopEvent(historyEvent(fixture.task.history[0]));
+	auto nested = jsonParse!TurnStopEvent(historyEvent(fixture.task.history[1]));
+	assert(root.uuid == "root-reply" && root.history_boundary == result.turnBoundary);
+	assert(nested.parent_tool_use_id == "tool" && !nested.history_boundary.anchor.length);
 }

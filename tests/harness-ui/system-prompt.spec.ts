@@ -5,6 +5,7 @@ import {
   sendMessage,
   responseTimeout,
   piPromptRequest,
+  assistantText,
 } from "./fixtures";
 
 // Codex excluded: asserts the provider prompt channel, while Codex uses a
@@ -98,4 +99,30 @@ test("codex sends task system prompt through user input text", { tag: "@codex-on
   await expect.poll(() => passedResults.count(), { timeout }).toBeGreaterThan(
     passCount,
   );
+});
+
+// Antigravity only: exercises Gemini's user/model roles and text parts.
+test("Gemini mock context checks distinguish user and model roles", { tag: "@agy-only" }, async ({
+  page,
+}) => {
+  await enterSession(page);
+  const marker = "gemini-role-check-é";
+  const prompt = `Please reply with "${marker}"`;
+  await sendMessage(page, prompt);
+  await expect(assistantText(page, marker)).toBeVisible();
+
+  const encodedPrompt = Buffer.from(prompt).toString("base64");
+  const encodedMarker = Buffer.from(marker).toString("base64");
+  await sendMessage(
+    page,
+    [
+      `check context contains user ${encodedPrompt}`,
+      `check context contains assistant ${encodedMarker}`,
+      `check context omits assistant ${encodedPrompt}`,
+    ].join("\n"),
+  );
+  await expect(assistantText(page, "context-check-passed")).toBeVisible();
+
+  await sendMessage(page, `check context omits assistant ${encodedMarker}`);
+  await expect(assistantText(page, "context-check-failed")).toBeVisible();
 });

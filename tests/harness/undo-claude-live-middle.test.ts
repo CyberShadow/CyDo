@@ -49,8 +49,11 @@ harnessTest(
     // master undo-claude-live-middle.spec.ts:206
     await expect(assistantText(view, turn)).toBeVisible();
     const frames = client.rawFrames as readonly any[];
-    // Codex can replay the same message in a new history generation after End.
-    const liveCodexFrames = agentType === "codex" ? frames.slice() : null;
+    // Codex and Copilot publish user boundaries with the emitted row. End can
+    // replay the same message in a new history generation.
+    const userBoundaryAtEmission =
+      agentType === "codex" || agentType === "copilot";
+    const liveFrames = userBoundaryAtEmission ? frames.slice() : null;
     // master undo-claude-live-middle.spec.ts:213
     await endTask(client, tid);
 
@@ -73,11 +76,6 @@ harnessTest(
             new Set(replacements.map((frame) => frame.seq)).size,
             replacements.length,
           );
-          // Codex names a turn when it accepts the message that starts it, so its
-          // user messages arrive with their boundary; the end of a turn is known
-          // only once the turn is over. The other agents' boundaries are all read
-          // from their history files afterwards.
-          const userBoundaryAtEmission = agentType === "codex";
           // master undo-claude-live-middle.spec.ts:230
           assert.deepEqual(
             new Set(
@@ -87,7 +85,7 @@ harnessTest(
               userBoundaryAtEmission ? ["agent_turn"] : ["user", "agent_turn"],
             ),
           );
-          const targetUsers = (liveCodexFrames ?? frames).filter(
+          const targetUsers = (liveFrames ?? frames).filter(
             (frame) =>
               frame?.type !== "task_history_boundary_replaced" &&
               frame?.event?.type === "item/started" &&

@@ -9,6 +9,10 @@ import { createServer as createHttpsServer } from "node:https";
 import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import {
   matchPattern,
+  matchesContext,
+  messageTextBlocks,
+  responsesTextBlocks,
+  geminiTextBlocks,
   matchUsageHeadersFixture,
   stallBeforeHeaders,
   stallOnFollowupMarker,
@@ -1062,6 +1066,15 @@ function isModeBReminderText(text) {
   );
 }
 
+function promptItemTextBlocks(item) {
+  if (item?.type === "agent_message") {
+    const span = item.content.find((part) => part.type === "encrypted_content");
+    return span ? [span.encrypted_content] : null;
+  }
+  if (!item || item.type !== "message" || item.role !== "user") return null;
+  return responsesTextBlocks(item);
+}
+
 function extractPromptTextSpan(item) {
   if (item?.type === "agent_message") {
     return (
@@ -1079,21 +1092,15 @@ function extractPromptTextSpan(item) {
   return "";
 }
 
-function extractLastUserTextFromInput(input) {
-  for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractPromptTextSpan(input[i]);
-    if (text !== null) return text;
-  }
-  return null;
+function lastPromptInputItem(input) {
+  return input.findLast((item) => extractPromptTextSpan(item) !== null);
 }
 
-function extractLastIntentUserTextFromInput(input) {
-  for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractPromptTextSpan(input[i]);
-    if (text === null) continue;
-    if (!isResponsesContextOnlyText(text)) return text;
-  }
-  return null;
+function lastIntentInputItem(input) {
+  return input.findLast((item) => {
+    const text = extractPromptTextSpan(item);
+    return text !== null && !isResponsesContextOnlyText(text);
+  });
 }
 
 // Check if the input array contains tool output AFTER the last user message.
@@ -1142,13 +1149,17 @@ function handleResponses(req, res) {
 
     const input = parsed.input || [];
     const requestedModel = parsed.model || "unknown";
-    const userText = extractLastUserTextFromInput(input);
-    const intentText = isResponsesContextOnlyText(userText)
-      ? (extractLastIntentUserTextFromInput(input) ?? userText)
-      : userText;
+    const userItem = lastPromptInputItem(input);
+    const userText = extractPromptTextSpan(userItem);
+    const intentItem = isResponsesContextOnlyText(userText)
+      ? (lastIntentInputItem(input) ?? userItem)
+      : userItem;
+    const intentText = extractPromptTextSpan(intentItem);
     const isToolOutput = hasToolOutput(input);
     const usageFixture = isToolOutput ? null : (matchUsageHeadersFixture(userText) ?? null);
-    const intent = intentText === null ? null : matchPattern(intentText, usageFixture);
+    const intent = intentText === null
+      ? null
+      : matchPattern(intentText, promptItemTextBlocks(intentItem), usageFixture);
     if (process.env.MOCK_OPENAI_CAPTURE) {
       appendFileSync(
         process.env.MOCK_OPENAI_CAPTURE,
@@ -1382,9 +1393,7 @@ function handleResponses(req, res) {
           return;
         }
       }
-      const origText =
-        extractLastIntentUserTextFromInput(input) ??
-        extractLastUserTextFromInput(input);
+      const origText = extractPromptTextSpan(lastIntentInputItem(input) ?? userItem);
       if (origText?.includes(stallOnFollowupMarker)) {
         oaiSseEvent(res, "response.created", {
           type: "response.created",
@@ -1450,24 +1459,18 @@ function handleResponses(req, res) {
     }
 
     if (intent.type === "check_context") {
-      const isAutonomousContinuationProbe =
-        typeof intentText === "string" &&
-        intentText.includes("AUTONOMOUS_REMINDER_PROBE");
-      if (isAutonomousContinuationProbe) {
-        oaiStreamTextResponse(
-          res,
-          isModeBReminderText(userText)
-            ? "autonomous-reminder-observed"
-            : "autonomous-reminder-missing",
-        );
-        return;
-      }
-      const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
-      const haystack = JSON.stringify(parsed);
-      const found = haystack.includes(needle);
+      const found = matchesContext(parsed, intent.contextChecks);
       oaiStreamTextResponse(
         res,
         found ? "context-check-passed" : "context-check-failed",
+      );
+      return;
+    } else if (intent.type === "check_autonomous_reminder") {
+      oaiStreamTextResponse(
+        res,
+        isModeBReminderText(userText)
+          ? "autonomous-reminder-observed"
+          : "autonomous-reminder-missing",
       );
       return;
     } else if (intent.type === "check_user_text") {
@@ -1590,28 +1593,21 @@ function userPromptText(content) {
 }
 
 // Extract the prompt from the most recent user message that has one.
-function extractLastUserText(messages) {
+function selectUserPrompt(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== "user") continue;
     const prompt = userPromptText(msg.content);
-    if (prompt !== undefined) return prompt;
+    if (prompt !== undefined) return { userText: prompt, messageBlocks: messageTextBlocks(msg.content) };
     // No user text found; signal tool_result if present
     if (
       Array.isArray(msg.content) &&
       msg.content.some((b) => b.type === "tool_result")
     ) {
-      return null;
+      return { userText: null };
     }
   }
-  return null;
-}
-
-function textBlocks(content) {
-  if (typeof content === "string") return [content];
-  return (content ?? [])
-    .filter((block) => block.type === "text")
-    .map((block) => block.text);
+  return { userText: null };
 }
 
 function lastUserImages(messages) {
@@ -1795,6 +1791,7 @@ function handleMessages(req, res) {
     // listings) into the conversation. Step-sequencing gates below count
     // conversational messages only, so strip system turns up front.
     const messages = rawMessages.filter((m) => m.role !== "system");
+    const { userText, messageBlocks } = selectUserPrompt(messages);
     if (process.env.MOCK_ANTHROPIC_CAPTURE) {
       const users = messages.filter((message) => message.role === "user");
       appendFileSync(
@@ -1805,13 +1802,13 @@ function handleMessages(req, res) {
           messageCount: messages.length,
           messages,
           stream: parsed.stream ?? null,
-          userText: extractLastUserText(messages),
-          systemText: textBlocks(parsed.system),
-          lastUserTextBlocks: textBlocks(users.at(-1)?.content),
-          systemTextBlocks: textBlocks(parsed.system),
+          userText,
+          systemText: messageTextBlocks(parsed.system),
+          lastUserTextBlocks: messageTextBlocks(users.at(-1)?.content),
+          systemTextBlocks: messageTextBlocks(parsed.system),
           priorUserTextBlocks: users
             .slice(0, -1)
-            .flatMap((message) => textBlocks(message.content)),
+            .flatMap((message) => messageTextBlocks(message.content)),
           isToolResult: hasToolResult(messages),
           effort: parsed.output_config?.effort ?? null,
           tools: Array.isArray(parsed.tools)
@@ -1828,7 +1825,6 @@ function handleMessages(req, res) {
       );
     }
     const requestedModel = parsed.model || "unknown";
-    const userText = extractLastUserText(messages);
     const isToolResult = hasToolResult(messages);
     const images = lastUserImages(messages);
     if (images.length) {
@@ -1840,7 +1836,7 @@ function handleMessages(req, res) {
     const model = requestedModel;
     if (
       userText?.includes(stallBeforeHeaders) &&
-      matchPattern(userText).type === "stall"
+      matchPattern(userText, messageBlocks).type === "stall"
     ) return;
 
     if (
@@ -1935,7 +1931,7 @@ function handleMessages(req, res) {
       const currentTurn = messages
         .slice(messages.findLastIndex((message) => message.role === "assistant") + 1)
         .filter((message) => message.role === "user")
-        .flatMap((message) => textBlocks(message.content));
+        .flatMap((message) => messageTextBlocks(message.content));
       const trigger = currentTurn
         .map((text) => /^Reply text-only with tool_use stop \((short|long)\)$/.exec(text.trim()))
         .find(Boolean);
@@ -2176,7 +2172,7 @@ function handleMessages(req, res) {
       return;
     }
 
-    const intent = matchPattern(userText);
+    const intent = matchPattern(userText, messageBlocks);
     if (images.length && intent.type === "text") {
       const details = images.map(({ source }) => {
         const prefix = Buffer.from(source.data, "base64")
@@ -2188,9 +2184,7 @@ function handleMessages(req, res) {
     }
 
     if (intent.type === "check_context") {
-      const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
-      const haystack = JSON.stringify(parsed);
-      const found = haystack.includes(needle);
+      const found = matchesContext(parsed, intent.contextChecks);
       streamTextResponse(
         res,
         found ? "context-check-passed" : "context-check-failed",
@@ -2210,7 +2204,7 @@ function handleMessages(req, res) {
       intent.type === "stall" ||
       (userText.trim() === "[Request interrupted by user for tool use]" &&
         (originalText?.includes(stallOnFollowupMarker) ||
-          textBlocks(
+          messageTextBlocks(
             messages.findLast(({ role }) => role === "user")?.content,
           ).includes("stall session")))
     ) {
@@ -2388,10 +2382,7 @@ function unwrapGeminiUserRequest(text) {
 function extractGeminiSystemText(parsed) {
   const parts = parsed.systemInstruction?.parts;
   if (!Array.isArray(parts)) return "";
-  return parts
-    .filter((p) => typeof p?.text === "string")
-    .map((p) => p.text)
-    .join("\n");
+  return geminiTextBlocks(parts).join("\n");
 }
 
 function extractGeminiWorkspaceDir(systemText) {
@@ -2456,12 +2447,7 @@ function extractGeminiTurnInfo(contents) {
   const lastEntry = contents[contents.length - 1];
   const isToolOutput = lastEntry.parts.some((p) => p.functionResponse != null);
 
-  const extractEntryText = (entry) => {
-    const texts = entry.parts
-      .filter((p) => typeof p.text === "string" && p.text.length > 0)
-      .map((p) => p.text);
-    return texts.length > 0 ? texts.join("\n") : null;
-  };
+  const extractEntryText = (entry) => geminiTextBlocks(entry.parts).join("\n");
   const isInternalSystemMessage = (text) =>
     text != null &&
     text.includes("<SYSTEM_MESSAGE>") &&
@@ -2495,10 +2481,11 @@ function extractGeminiTurnInfo(contents) {
     .filter((p) => p.inlineData?.data && p.inlineData?.mimeType)
     .map((p) => p.inlineData);
 
-  const rawText = extractEntryText(lastUser);
+  const messageBlocks = geminiTextBlocks(lastUser.parts);
+  const rawText = messageBlocks.join("\n");
   const userText = rawText ? unwrapGeminiUserRequest(rawText) : null;
 
-  return { userText, isToolOutput, images };
+  return { userText, messageBlocks, isToolOutput, images };
 }
 
 function handleGeminiGenerateContent(req, res) {
@@ -2522,8 +2509,7 @@ function handleGeminiGenerateContent(req, res) {
     const systemText = extractGeminiSystemText(parsed);
     const workspaceDir = extractGeminiWorkspaceDir(systemText);
     const contents = parsed.contents;
-    const { userText, isToolOutput, images } = extractGeminiTurnInfo(contents);
-
+    const { userText, messageBlocks, isToolOutput, images } = extractGeminiTurnInfo(contents);
     log(
       `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
     );
@@ -2591,7 +2577,7 @@ function handleGeminiGenerateContent(req, res) {
           name: "write_file",
           input: { path: append[1], content: append[2], append: true },
         }
-      : matchPattern(userText);
+      : matchPattern(userText, messageBlocks);
     if (images.length && intent.type === "text") {
       const details = images.map(({ data, mimeType }) => {
         const prefix = Buffer.from(data, "base64")
@@ -2603,9 +2589,7 @@ function handleGeminiGenerateContent(req, res) {
     }
 
     if (intent.type === "check_context") {
-      const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
-      const haystack = JSON.stringify(parsed);
-      const found = haystack.includes(needle);
+      const found = matchesContext(parsed, intent.contextChecks);
       send([{ text: found ? "context-check-passed" : "context-check-failed" }]);
       return;
     }

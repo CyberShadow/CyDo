@@ -20,7 +20,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
-	SandboxInitLaunch, scheduleOwnerExit;
+	ProcessPurpose, SandboxInitLaunch, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
 // Param/result structs for SDK server-initiated methods.
@@ -52,6 +52,10 @@ struct SdkEvent
 	string timestamp;
 	@JSONOptional string parentId;
 	string type;
+	@JSONOptional bool ephemeral;
+	@JSONOptional string agentId;
+	@JSONOptional Nullable!bool checkpoint;
+	@JSONOptional string occurredAt;
 	SO data;
 }
 
@@ -148,7 +152,7 @@ private class SdkServerRouter : ISdkServer
 			if (!decision.isNull)
 				server.respondToPermissionEvent(params.sessionId, params.event.data, decision.get);
 		}
-		else if (session !is null)
+		if (session !is null && (!params.event.ephemeral || params.event.type != "permission.requested"))
 			(*session).handleEvent(params.event);
 		return resolve();
 	}
@@ -161,12 +165,18 @@ private class SdkServerRouter : ISdkServer
 // One instance per CopilotAgent (shared across sessions).
 // ---------------------------------------------------------------------------
 
+/// How retirement ends the child.
+/// `session` hosts own a native session and close stdin for a cooperative exit.
+/// `stateless` hosts hold no state and receive SIGKILL on retirement.
+enum SdkHost { session, stateless }
+
 /// Startup opens readiness. Retirement stops new RPCs before reporting the exit
-/// cause. Only confirmed exit, deferred behind codec continuations, closes
-/// readiness and notifies the registered sessions.
+/// cause and signals stateless hosts. Only confirmed exit, deferred behind codec
+/// continuations, closes readiness and notifies the registered sessions.
 class SdkProcess
 {
 	private AgentProcess process;
+	private immutable SdkHost host_;
 	private AgentRpcCodec codec;
 	private JsonRpcDispatcher!ISdkServer serverDispatcher;
 
@@ -178,18 +188,30 @@ class SdkProcess
 
 	private enum Retirement { transport, startupFailure, shutdown }
 	private Retirement retirement_;
+	private bool statelessKillSettled_;
 	private bool exitQueued_;
 	private ReadinessQueue readiness_;
 	private Exception startupError_;
 	private State stateBeforeRetirement_;
 
+	package(cydo.agent) void delegate(int status) onProcessExit;
+	package(cydo.agent) void delegate() onRetiring;
+
 	version (unittest) private bool exitOnRetireForTest;
 
 	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
-		void delegate() cleanup = null)
+		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
+		SdkHost host = SdkHost.session)
 	{
-		process = new AgentProcess(launch, env, workDir, false, FramingMode.contentLength, logName: logName);
+		host_ = host;
+		process = new AgentProcess(launch, env, workDir, false, FramingMode.contentLength,
+			logName: logName, purpose: purpose);
 
+		if (host_ == SdkHost.stateless)
+			process.onForcedShutdown = {
+				shutdown();
+				return statelessKillSettled_;
+			};
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
 		auto router = new SdkServerRouter(this);
 		serverDispatcher = jsonRpcDispatcher!ISdkServer(router);
@@ -212,6 +234,8 @@ class SdkProcess
 		process.onExit = (int status) {
 			if (cleanup !is null)
 				cleanup();
+			if (onProcessExit !is null)
+				onProcessExit(status);
 			confirmedExit(status);
 		};
 		process.onHeldReaped = { if (heldReapedHandler_) heldReapedHandler_(); };
@@ -237,6 +261,7 @@ class SdkProcess
 	version (unittest) private this(IConnection connection,
 		bool sendInitializationPing, bool exitOnRetire)
 	{
+		host_ = SdkHost.session;
 		exitOnRetireForTest = exitOnRetire;
 		codec = new AgentRpcCodec(connection, &onTransportDisconnect);
 		auto router = new SdkServerRouter(this);
@@ -266,7 +291,7 @@ class SdkProcess
 	}
 
 	@property State state() { return state_; }
-	@property bool dead() { return state_ >= State.retiring; }
+	@property bool dead() const { return state_ >= State.retiring; }
 	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 
 	void registerSession(string sessionId, SdkSessionHandler handler)
@@ -284,6 +309,7 @@ class SdkProcess
 
 	void terminate()
 	{
+		assert(host_ == SdkHost.session);
 		if (process !is null)
 			process.terminate();
 		shutdown();
@@ -329,6 +355,7 @@ class SdkProcess
 
 	bool kill()
 	{
+		assert(host_ == SdkHost.session);
 		const killable = canKill;
 		if (process !is null && (killable || process.frozen))
 		{
@@ -350,6 +377,14 @@ class SdkProcess
 		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
+		if (onRetiring !is null)
+			onRetiring();
+		if (host_ == SdkHost.stateless)
+		{
+			assert(process !is null);
+			process.kill(); // No-op once reaped.
+			statelessKillSettled_ = true;
+		}
 		return true;
 	}
 
@@ -391,13 +426,20 @@ class SdkProcess
 			if (startupEnding_.discard() || started)
 				announceEnding(routeCause, reason);
 		}
-		if (process !is null)
-			process.retire();
-		else if (started)
+		final switch (host_)
 		{
-			version (unittest)
-				if (exitOnRetireForTest)
-					confirmedExit(1);
+		case SdkHost.session:
+			if (process !is null)
+				process.retire();
+			else if (started)
+			{
+				version (unittest)
+					if (exitOnRetireForTest)
+						confirmedExit(1);
+			}
+			break;
+		case SdkHost.stateless:
+			break;
 		}
 	}
 	void onReady(void delegate() ready, void delegate(Exception) failed)
@@ -434,7 +476,7 @@ class SdkProcess
 	/// Respond to the event-based permission request while the SDK is writable.
 	private void respondToPermissionEvent(string sessionId, SO data, SdkPermissionResult result)
 	{
-		if (inputClosed)
+		if (state_ != State.ready || inputClosed)
 			return;
 		@JSONPartial static struct Request
 		{
@@ -460,6 +502,13 @@ class SdkProcess
 	{
 		if (dead)
 			return reject!JsonRpcResponse(new Exception("Copilot SDK is not running"));
+		if (state_ != State.ready)
+			return reject!JsonRpcResponse(new Exception("Copilot SDK is not ready"));
+		return sendRpcRequest(method, params);
+	}
+
+	private Promise!JsonRpcResponse sendRpcRequest(string method, string params)
+	{
 		JsonRpcRequest req;
 		req.method = method;
 		req.params = jsonParse!SO(params);
@@ -480,7 +529,7 @@ class SdkProcess
 	/// Send a JSON-RPC notification (no id, no response expected).
 	void sendNotification(string method, string params)
 	{
-		if (inputClosed)
+		if (state_ != State.ready || inputClosed)
 			return;
 		JsonRpcRequest req;
 		req.method = method;
@@ -493,7 +542,7 @@ class SdkProcess
 	private void sendPing()
 	{
 		state_ = State.initializing;
-		sendRequest("ping", `{"message":"health check"}`)
+		sendRpcRequest("ping", `{"message":"health check"}`)
 		.then((JsonRpcResponse resp) {
 			if (resp.isError)
 			{
@@ -656,6 +705,104 @@ SH" : "exec 1>&-; while IFS= read -r line; do :; done; touch \"$1\"; exit 0\n";
 	}
 }
 
+@("A stateless Copilot SDK host is killed at retirement, whatever the cause")
+unittest
+{
+	import core.stdc.errno : errno, ESRCH;
+	import core.sys.posix.signal : pidExists = kill, SIGKILL;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import std.file : exists;
+	import std.path : buildPath;
+	import std.string : startsWith;
+	import cydo.agent.process : FixtureProcessCleanup, rpcChildSurvivalProbe;
+	import cydo.foundation.testing : HangGuard;
+
+	foreach (cause; ["pingError", "protocolMismatch", "stdoutLoss", "stdinLoss", "shutdown"])
+	{
+		auto scratch = TestDir("stateless-sdk");
+		auto marker = buildPath(scratch.path, "exited");
+		auto release = buildPath(scratch.path, "release");
+		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+			set -e
+			trap ':' TERM
+			IFS= read -r header
+			IFS= read -r blank
+			length=${header#Content-Length: }
+			length=${length%?}
+			dd bs=1 count="$length" of=/dev/null 2>/dev/null
+			case "$3" in
+				pingError)
+					payload='{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"ping refused"}}'
+					;;
+				protocolMismatch)
+					payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","protocolVersion":3}}'
+					;;
+				stdoutLoss)
+					exec 1>&-
+					;;
+				stdinLoss|shutdown)
+					if test "$3" = stdinLoss; then exec 0<&-; fi
+					payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","protocolVersion":4}}'
+					;;
+				*) exit 42 ;;
+			esac
+			if test "$3" != stdoutLoss; then
+				printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+			fi
+SH" ~ rpcChildSurvivalProbe, "test", marker, release, cause]), null, null, "test-sdk",
+			host: SdkHost.stateless);
+		auto fixture = new FixtureProcessCleanup(server.process, descendants: true);
+		auto guard = HangGuard("stateless SDK retirement after " ~ cause, &fixture.kill);
+		scope (exit) guard.cancel();
+
+		const pid = server.process.processId.processID;
+		bool exited, ready, requestFulfilled;
+		string startupError, requestError;
+		server.onProcessExit = (int status) {
+			assert(status == -SIGKILL, cause);
+			assert(pidExists(pid, 0) == -1 && errno == ESRCH, cause);
+			exited = true;
+			guard.cancel();
+		};
+		assertThrown!AssertError(server.kill());
+		assertThrown!AssertError(server.terminate());
+		server.onReady({
+			ready = true;
+			if (cause == "shutdown")
+				server.shutdown();
+			else if (cause == "stdinLoss")
+			{
+				// The ping reply is sent only after the child closes fd 0.
+				server.sendRequest("test", "{}").then((JsonRpcResponse) {
+					requestFulfilled = true;
+				}, (Exception error) { requestError = error.msg; }).ignoreResult();
+			}
+		}, (Exception error) { startupError = error.msg; });
+		socketManager.loop();
+
+		guard.assertNotFired();
+		assert(exited && !server.canKill && !exists(marker) && !exists(release), cause);
+		assert(ready == (cause == "stdinLoss" || cause == "shutdown"), cause);
+		switch (cause)
+		{
+			case "pingError": assert(startupError == "ping refused", startupError); break;
+			case "protocolMismatch":
+				assert(startupError == "Copilot CLI speaks SDK protocol 3; CyDo requires protocol 4 (Copilot CLI 1.0.123 or newer)",
+					startupError);
+				break;
+			case "stdoutLoss":
+				assert(startupError.startsWith("JSON-RPC connection closed: "), startupError);
+				break;
+			case "stdinLoss":
+				assert(!requestFulfilled && requestError.startsWith("JSON-RPC connection closed: "), requestError);
+				goto case "shutdown";
+			case "shutdown": assert(startupError is null, startupError); break;
+			default: assert(0);
+		}
+	}
+}
+
 @("Copilot SDK classifies a ping error delivered after reap")
 unittest
 {
@@ -741,4 +888,172 @@ unittest
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(exits == [23]);
+}
+
+version (linux)
+{
+	@("An already-retiring stateless SDK host receives one SIGKILL and delivers its buffered reply")
+	unittest { checkStatelessSdkEscalation(StatelessSdkEscalation.bufferedReply); }
+
+	@("A stateless SDK host with a silent ping holds the drain until escalation")
+	unittest { checkStatelessSdkEscalation(StatelessSdkEscalation.silentPing); }
+
+	@("A stateless SDK host with a pending RPC holds the drain until escalation")
+	unittest { checkStatelessSdkEscalation(StatelessSdkEscalation.pendingRpc); }
+
+	@("Forced shutdown drains a stateless SDK after a failed retirement scope kill")
+	unittest { checkStatelessSdkEscalation(StatelessSdkEscalation.scopeFailure); }
+
+	version (unittest)
+	private enum StatelessSdkEscalation { bufferedReply, silentPing, pendingRpc, scopeFailure }
+
+	version (unittest)
+	private void checkStatelessSdkEscalation(StatelessSdkEscalation scenario)
+	{
+		import ae.sys.timing : TimerTask, setInterval;
+		import core.stdc.errno : errno, ESRCH;
+		import core.sys.posix.signal : pidExists = kill, SIGKILL;
+		import core.thread : Thread;
+		import core.time : MonoTime, msecs, seconds;
+		import cydo.agent.process : attachMemoryScopeFixture, DiagnosticTestLogger, FixtureProcessCleanup,
+			closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, withAgentProcessRegistryForTest;
+		import cydo.foundation.testing : HangGuard;
+		import std.algorithm : count;
+		import std.exception : assertThrown, ErrnoException;
+		import std.file : exists, mkdir, write;
+		import std.format : format;
+		import std.logger.core : LogLevel, stdThreadLocalLog;
+		import std.path : buildPath;
+		import std.string : startsWith;
+
+		withAgentProcessRegistryForTest({
+			const bufferedReply = scenario == StatelessSdkEscalation.bufferedReply;
+			const silentPing = scenario == StatelessSdkEscalation.silentPing;
+			const scopeFailure = scenario == StatelessSdkEscalation.scopeFailure;
+			auto previousLog = stdThreadLocalLog;
+			scope (exit) stdThreadLocalLog = previousLog;
+			auto log = new DiagnosticTestLogger(LogLevel.info);
+			stdThreadLocalLog = log;
+			auto scratch = TestDir("stateless-sdk-escalation");
+			auto requested = buildPath(scratch.path, "requested");
+			auto release = buildPath(scratch.path, "release");
+			auto written = buildPath(scratch.path, "written");
+			auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+				set -e
+				receive() {
+					IFS= read -r header
+					IFS= read -r blank
+					length=${header#Content-Length: }
+					length=${length%?}
+					dd bs=1 count="$length" of=/dev/null 2>/dev/null
+				}
+				send() {
+					printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
+				}
+				receive
+				if test "$4" != silent; then
+					send '{"jsonrpc":"2.0","id":1,"result":{"message":"ready","protocolVersion":4}}'
+					receive
+				fi
+				touch "$1"
+				if test "$4" = buffered; then
+					while ! test -f "$2"; do sleep 0.01; done
+					send '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"buffered"}}'
+					touch "$3"
+				fi
+				exec sleep 30
+SH", "test", requested, release, written, silentPing ? "silent" : bufferedReply ? "buffered" : "pending"]),
+				null, null, "test-stateless-sdk", host: SdkHost.stateless);
+			auto fixture = new FixtureProcessCleanup(server.process, descendants: true);
+			auto guard = HangGuard("stateless SDK escalation and drain", &fixture.kill);
+			scope (exit) guard.cancel();
+
+			const pid = server.process.processId.processID;
+			auto signalMessage = format("signal SIGKILL to test-stateless-sdk pid %s", pid);
+			bool ready, reaped, exited, drained;
+			string startupError, requestError, replySession;
+			auto route = new TestSdkExitHandler;
+			route.onReaped = {
+				reaped = true;
+				auto live = liveAgentProcesses();
+				assert(!server.canKill && live.length == 1 && live[0].reaped);
+				const signals = count(log.messages, signalMessage);
+				killAllAgentProcesses();
+				assert(count(log.messages, signalMessage) == signals);
+			};
+			server.registerSession("test", route);
+			server.onProcessExit = (int status) {
+				assert(status == -SIGKILL);
+				assert(pidExists(pid, 0) == -1 && errno == ESRCH);
+				assert(!server.canKill && liveAgentProcesses().length == 0);
+				exited = true;
+			};
+			server.onReady({
+				ready = true;
+				server.sendRequest("test", "{}").then((JsonRpcResponse reply) {
+					struct Reply { string sessionId; }
+					replySession = reply.result.deserializeTo!Reply().sessionId;
+				}, (Exception error) { requestError = error.msg; }).ignoreResult();
+			}, (Exception error) { startupError = error.msg; });
+
+			TimerTask gate;
+			gate = setInterval({
+				if (!exists(requested))
+					return;
+				gate.cancel();
+				closeAgentProcesses().then({
+					assert(pidExists(pid, 0) == -1 && errno == ESRCH);
+					assert(liveAgentProcesses().length == 0);
+					drained = true;
+					guard.cancel();
+				}).ignoreResult();
+				onNextTick(socketManager, {
+					assert(!drained && !exited && pidExists(pid, 0) == 0);
+					assert(count(log.messages, signalMessage) == 0);
+					assert(ready != silentPing && replySession is null && requestError is null && startupError is null);
+					if (bufferedReply)
+					{
+						// Keep the event loop here until the child has written the whole reply.
+						write(release, "");
+						const deadline = MonoTime.currTime + 3.seconds;
+						while (!exists(written) && MonoTime.currTime < deadline)
+							Thread.sleep(2.msecs);
+						assert(exists(written));
+						server.shutdown();
+						assert(count(log.messages, signalMessage) == 1);
+					}
+					if (scopeFailure)
+					{
+						enum scopePath = "/run-test.scope";
+						auto dir = scratch.path ~ scopePath;
+						mkdir(dir);
+						mkdir(dir ~ "/cgroup.kill");
+						write(dir ~ "/cgroup.freeze", "0");
+						write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+						write(dir ~ "/cgroup.procs", "");
+						attachMemoryScopeFixture(server.process, scratch.path, scopePath);
+						assertThrown!ErrnoException(server.shutdown());
+						assert(server.state == SdkProcess.State.retiring && pidExists(pid, 0) == 0);
+					}
+					killAllAgentProcesses();
+					assert(count(log.messages, signalMessage) == 1, format("%s", log.messages));
+					assert(server.state == SdkProcess.State.retiring);
+				});
+			}, 10.msecs);
+			gate.daemon = true;
+			socketManager.loop();
+			if (gate.isWaiting)
+				gate.cancel();
+			guard.assertNotFired();
+
+			assert(reaped && exited && drained && server.state == SdkProcess.State.dead);
+			assert(count(log.messages, signalMessage) == 1);
+			if (bufferedReply)
+				assert(replySession == "buffered" && requestError is null);
+			else if (silentPing)
+				assert(!ready && startupError.length != 0);
+			else
+				assert(replySession is null && requestError.startsWith("JSON-RPC connection closed: "), requestError);
+		});
+	}
 }

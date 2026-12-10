@@ -102,17 +102,22 @@ async function assertChild(
   response: string,
   tail: string,
   includesResponse: boolean,
+  includesSelected = true,
 ) {
   await expect(
     page.locator("[style*='display: contents'] .user-message", {
       hasText: prior,
     }),
   ).toBeVisible();
-  await expect(
-    page.locator("[style*='display: contents'] .user-message", {
-      hasText: selected,
-    }),
-  ).toBeVisible();
+  const selectedMessage = page.locator(
+    "[style*='display: contents'] .user-message",
+    { hasText: selected },
+  );
+  if (includesSelected) {
+    await expect(selectedMessage).toBeVisible();
+  } else {
+    await expect(selectedMessage).toHaveCount(0);
+  }
   if (includesResponse) {
     await expect(assistantText(page, response)).toBeVisible();
   } else {
@@ -126,11 +131,11 @@ async function assertChild(
   await expect(assistantText(page, tail)).toHaveCount(0);
 }
 
-// Codex excluded: the test targets inclusive JSONL forks, with native Codex
-// forks covered separately (40647c8e).
-// Pi and agy do not support conversation forks.
+// Codex native fork boundaries are covered separately (40647c8e).
+// Copilot native user forks cut before the selected prompt and restore it as a draft.
+// Pi does not support conversation forks.
 test(
-  "non-Codex fork boundaries retain the inclusive prefix and isolate parents",
+  "non-Codex fork boundaries retain the expected prefix and isolate parents",
   { tag: ["@no-codex", "@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
     const user = await createParent(page, "LIVE_USER_FORK", agentType);
@@ -150,7 +155,13 @@ test(
       user.response,
       user.tail,
       false,
+      agentType !== "copilot",
     );
+    if (agentType === "copilot") {
+      await expect(page.locator(".input-textarea:visible")).toHaveValue(
+        `Reply exactly with ${user.response}. Marker ${user.selected}`,
+      );
+    }
     if (agentType === "claude") {
       await resume(page, agentType);
       await sendMessage(
@@ -277,7 +288,8 @@ test(
     await expect(statusBand).toHaveAttribute("data-status", "working");
     await earlierAssistant.hover();
 
-    if (agentType === "codex" || agentType === "pi") {
+    // Native Codex and Copilot forks are unavailable during a running turn.
+    if (agentType === "codex" || agentType === "copilot" || agentType === "pi") {
       await expect(forkButton).toHaveCount(0);
     } else {
       const beforeFork = await snapshotTids(page);

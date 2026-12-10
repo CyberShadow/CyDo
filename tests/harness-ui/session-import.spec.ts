@@ -23,7 +23,7 @@ import { execFileSync } from "child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "fs";
 import { writeTestConfig } from "../lib/config";
-import { activeStatusBand } from "./fixtures";
+import { activeStatusBand, assistantText, chooseUndo, currentTaskTid, openUndoMenu, sendMessage } from "./fixtures";
 
 // ---------------------------------------------------------------------------
 // Helpers (following discover.spec.ts pattern)
@@ -620,6 +620,36 @@ workspaces:
           await importButton.click();
           await expect(importButton).not.toBeVisible();
           await expect(page.locator(".btn-banner-resume")).toBeVisible();
+
+          const sourceTid = currentTaskTid(page);
+          const source = page.locator(`.sidebar-item[data-tid="${sourceTid}"]`);
+          const original = page.locator(".message.user-message:visible", {
+            hasText: prompt,
+          });
+          const first = page.locator(".message-wrapper:visible", { has: original });
+          const checkCut = `check context omits user ${Buffer.from(prompt).toString("base64")}`;
+
+          await first.hover();
+          await expect(first.locator(".fork-btn")).toBeVisible();
+          await first.locator(".fork-btn").click();
+          await expect(page).not.toHaveURL(new RegExp(`/task/${sourceTid}$`));
+          const childTid = currentTaskTid(page);
+          await expect(page.locator(".input-textarea:visible")).toHaveValue(prompt);
+          await expect(original).toHaveCount(0);
+          await sendMessage(page, checkCut);
+          await expect(assistantText(page, "context-check-passed")).toBeVisible();
+          await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
+
+          await source.click();
+          await expect(page).toHaveURL(new RegExp(`/task/${sourceTid}$`));
+          await expect(original).toBeVisible();
+          await openUndoMenu(first);
+          await chooseUndo(page, "Undo conversation");
+          await expect(original).toHaveCount(0);
+          await expect(page.locator(".input-textarea:visible")).toHaveValue(prompt);
+          await sendMessage(page, checkCut);
+          await expect(assistantText(page, "context-check-passed")).toBeVisible();
+          await expect(page).toHaveURL(new RegExp(`/task/${sourceTid}$`));
         },
         { baseURL: BACKEND_URL },
       );

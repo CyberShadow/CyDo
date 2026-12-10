@@ -2,51 +2,68 @@ module cydo.workflow.history.copilot_history_test;
 
 version (unittest):
 
-import ae.utils.json : jsonParse;
+import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
-import cydo.foundation.testing : TestDir;
-import cydo.protocol : ItemStartedEvent;
+import cydo.protocol : ItemStartedEvent, TurnResultEvent;
 
-@("Copilot Undo accepts an echo held before its send reply and removes it from replay")
+@("Copilot Undo accepts a held echo and reloads the SDK-retained prefix")
 unittest
 {
-	import std.file : mkdir, readText, rmdirRecurse, tempDir, write;
-	import std.path : buildPath;
-	import std.uuid : randomUUID;
+	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch;
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.workflow.history.jsonl_store : truncateJsonl;
+	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
 
 	auto test = new TestCopilotEchoOrder;
 	test.echo();
 	assert(test.order.length == 0 && test.rejections.length == 0);
-	test.session.invalidatePendingSubmittedMessages();
-	drainNextTicks();
-	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
 	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
-	assert(test.session.inFlightMessages.length == 0);
+	test.session.invalidatePendingSubmittedMessages();
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
+	assert(!test.session.hasDispatchedSubmission);
 
-	auto scratch = TestDir("cp");
-	auto root = scratch.path;
-	auto path = buildPath(root, "events.jsonl");
-	enum retained = `{"type":"user.message","id":"first","data":{"content":"retained"}}`;
-	enum removed = `{"type":"user.message","id":"native","data":{"content":"prompt"}}`;
-	auto agent = new CopilotAgent;
-	auto replay = agent.createHistoryReplay();
-	assert(replay.translateHistoryLine(removed, 2).length == 1);
-	write(path, retained ~ "\n" ~ removed ~ "\n");
-	assert(truncateJsonl(path, readText(path), 2, &agent.historyLinesDependentOn) == 1);
-	auto replayed = replay.translateHistoryLine(readText(path), 1);
-	assert(replayed.length == 1);
-	assert(jsonParse!ItemStartedEvent(replayed[0].translated).uuid == "first");
+	test.idle();
+	drainNextTicks();
+	bool truncated;
+	test.session.truncateHistory(HistoryBoundary("native", HistoryBoundaryKind.user))
+		.then(() { truncated = true; }).ignoreResult();
+	drainNextTicks();
+	auto request = test.connection.takeRequest("session.history.truncate");
+	assert(jsonParse!(string[string])(request.params.toJson())
+		== ["sessionId": "echo-order", "eventId": "native"]);
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"removedEvents":1}`);
+	test.connection.respond(request, response);
+	drainNextTicks();
+	assert(truncated);
+
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	DriverHistory loaded;
+	(new CopilotAgent).loadHistory("echo-order", profile,
+		() => test.session, delegate const(bool[string])() => null,
+		delegate DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); })
+		.then((DriverHistory history) { loaded = history; }).ignoreResult();
+	drainNextTicks();
+	request = test.connection.takeRequest("sessions.readPersistedEvents");
+	response.result = jsonParse!(typeof(response.result))(
+		`{"events":[{"type":"user.message","id":"first","timestamp":"2026-07-24T00:00:01Z",`
+		~ `"data":{"content":"retained"}}],"hasMore":false,"cursorStatus":"ok"}`);
+	test.connection.respond(request, response);
+	drainNextTicks();
+	assert(loaded.events.length == 2);
+	assert(jsonParse!ItemStartedEvent(loaded.events[0].translated).uuid == "first");
+	assert(jsonParse!TurnResultEvent(loaded.events[1].translated).type == "turn/result");
 }
 
 @("Copilot classifies correction provenance consistently in live output and replay")
 unittest
 {
-	import ae.utils.json : JSONPartial, toJson;
+	import ae.utils.json : JSONPartial;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessageSubject, wrapKnownSystemMessage;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.protocol : TranslatedEvent, translatedEventHead;
@@ -79,8 +96,10 @@ unittest
 		{
 			auto journal = `{"type":"user.message","id":` ~ toJson(id) ~ `,"data":` ~ data ~ "}";
 			auto recorded = replay.translateHistoryLine(journal, 1);
-			assert(recorded.length == 1);
-			foreach (row; [rows[$ - 1], recorded[0]])
+			assert(recorded.length == (id == "ordinary" ? 2 : 1));
+			if (id == "ordinary")
+				assert(jsonParse!TurnResultEvent(recorded[0].translated).type == "turn/result");
+			foreach (row; [rows[$ - 1], recorded[$ - 1]])
 			{
 				auto head = jsonParse!UserMessageOriginHead(row.translated);
 				assert(head.uuid == id);
@@ -101,9 +120,8 @@ unittest
 					assert(wireHead.meta.json is null);
 			}
 			auto human = expected == UserMessageOrigin.Kind.human;
-			assert(agent.isHistoryPrompt(journal) == human);
-			assert(agent.isForkableLine(journal) == human);
-			assert(agent.extractPersistedHistoryBoundaries(journal).length == (human ? 1 : 0));
+			foreach (row; [rows[$ - 1], recorded[$ - 1]])
+				assert((jsonParse!ItemStartedEvent(row.translated).history_boundary.anchor == id) == human);
 		}
 
 		test.echo("legacy");
@@ -117,7 +135,9 @@ unittest
 		auto send = test.connection.takeRequest("session.send");
 		auto ordinary = toJson(["content": framed, "messageId": "native-prompt"]);
 		test.event("user.message", "ordinary", ordinary);
-		test.connection.respond(send, test.success());
+		auto ordinaryReply = test.success();
+		ordinaryReply.result = jsonParse!(typeof(ordinaryReply.result))(`{"messageId":"native-prompt"}`);
+		test.connection.respond(send, ordinaryReply);
 		drainNextTicksAndDueTimers();
 		check("ordinary", ordinary, UserMessageOrigin.Kind.human);
 		test.idle();

@@ -10,7 +10,7 @@ import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { matchPattern, stallBeforeHeaders } from "./patterns.mjs";
+import { matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -152,26 +152,17 @@ function handleChatCompletions(socket, body) {
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        if (msg.content.startsWith("<system_reminder>")) continue;
-        userText = msg.content;
-        lastUserIdx = i;
-        break;
-      }
-      if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (part.type === "text" && !part.text.startsWith("<system_reminder>")) {
-            userText = part.text;
-            break;
-          }
-        }
-        if (userText !== null) {
-          lastUserIdx = i;
-          break;
-        }
-      }
-    }
+    if (msg.role !== "user") continue;
+    if (typeof msg.content === "string" && msg.content.startsWith("<system_reminder>")) continue;
+    const prompt = typeof msg.content === "string"
+      ? msg.content
+      : msg.content?.find(
+          (part) => part.type === "text" && !part.text.startsWith("<system_reminder>"),
+        )?.text;
+    if (prompt === undefined) continue;
+    userText = prompt;
+    lastUserIdx = i;
+    break;
   }
 
   // A new user prompt after an older tool result starts its own request.
@@ -195,7 +186,12 @@ function handleChatCompletions(socket, body) {
   log(`chat completions userText=${JSON.stringify(userText)}`);
 
   const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
-  const intent = userText !== null ? matchPattern(userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, "")) : { type: "text", text: "Done." };
+  const intent = userText !== null
+    ? matchPattern(
+        userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, ""),
+        messageTextBlocks(messages[lastUserIdx].content),
+      )
+    : { type: "text", text: "Done." };
   if (gateName) {
     const gate = responseGate(gateName);
     gate.held.resolve();
@@ -209,9 +205,7 @@ function respondToIntent(socket, intent, parsed, userText) {
   const chatId = nextChatId();
 
   if (intent.type === "check_context") {
-    const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
-    const haystack = JSON.stringify(parsed);
-    const found = haystack.includes(needle);
+    const found = matchesContext(parsed, intent.contextChecks);
     const resultText = found ? "context-check-passed" : "context-check-failed";
     sendSse(socket, [
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
@@ -253,7 +247,8 @@ function respondToIntent(socket, intent, parsed, userText) {
     if (userText?.includes(stallBeforeHeaders)) return;
     // Send an initial SSE header and one empty assistant delta, then stall indefinitely.
     // The connection stays open so the copilot process keeps waiting for more data.
-    const initialChunk = `data: ${JSON.stringify({ id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })}\n\n`;
+    const content = userText.includes("verify-midstream-hold") ? "partial-output-824a" : "";
+    const initialChunk = `data: ${JSON.stringify({ id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`;
     const response =
       `HTTP/1.1 200 OK\r\n` +
       `Content-Type: text/event-stream\r\n` +

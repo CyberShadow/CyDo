@@ -8,7 +8,7 @@ import std.algorithm : canFind, find;
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
-import std.logger : warningf;
+import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, expandTilde;
 import std.typecons : Nullable;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
@@ -24,24 +24,19 @@ version (unittest) import ae.sys.data : Data;
 version (unittest) import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode,
 	JsonRpcRequest;
 
-import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
+import cydo.agent.process : ExecFailure, ProcessPurpose, SandboxInitLaunch;
+import cydo.agent.sdk : SdkHost, SdkProcess, SdkSessionHandler,
 	SdkPermissionResult, HandlePermissionRequestParams,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
-import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming, tryParseSystemFraming;
-import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch, wrapKnownSystemMessage;
-import cydo.agent.contract : ResourceDiscovery;
-import cydo.agent.contract : HistoryAccess;
-import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
-	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
-	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
-import cydo.protocol : translatedEventAs, translatedEventHead, AgentNoticeEvent, markdownLiteral, ContentBlock, CydoMeta, ItemCompletedEvent, ItemDeltaEvent,
-	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TaskDiagnosticSeverity, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
-	TurnEndReason, TurnStopEvent, UsageInfo;
-import cydo.agent.session : AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+import cydo.agent.contract : ResourceDiscovery, HistoryAccess, HistoryTarget, ResourceLiveState, wholeSessionCapabilities;
+import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
+	PersistedHistoryBoundary,
+	RewindResult, SessionConfig, SessionMeta;
+import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
+	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
+import cydo.agent.session : AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -52,29 +47,9 @@ import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnv
 	executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.title : truncateTitle;
 
-private bool hasCorrectionSubject(string text)
-{
-	ParsedSystemFraming framing;
-	KnownSystemMessageMatch match;
-	return tryParseSystemFraming(text, framing)
-		&& tryKnownSystemMessageMatch(framing.subject, match, true)
-		&& match.kind == KnownSystemMessageKind.abortedToolCallCorrection;
-}
-
-private bool isImportedCorrection(CpUserMsgData message)
-{
-	return !message.messageId.length && hasCorrectionSubject(message.content);
-}
-
-private string correctionItem(string id, CpUserMsgData message)
-{
-	if (!isImportedCorrection(message))
-		return null;
-	return toJson(ItemStartedEvent(
-		item_id: "cp-user-" ~ id, item_type: "user_message",
-		content: [ContentBlock("text", message.content)], is_meta: true, uuid: id,
-		meta: CydoMeta(systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection))));
-}
+import cydo.agent.drivers.copilot_translate;
+version (unittest) import cydo.protocol : AgentNoticeEvent, ItemCompletedEvent,
+	ItemDeltaEvent, ItemResultEvent, TaskDiagnosticSeverity, TurnStopEvent;
 
 @JSONPartial
 private struct CpPersistedEventBase
@@ -82,47 +57,6 @@ private struct CpPersistedEventBase
 	string type;
 	string id;
 	@JSONOptional Nullable!string timestamp;
-}
-
-@JSONPartial
-private struct CpSessionWarning
-{
-	string message;
-	string warningType;
-
-	AgentNoticeEvent notice(string id) const
-	{
-		return AgentNoticeEvent(uuid: id, severity: TaskDiagnosticSeverity.warning,
-			subject: "Copilot warning (" ~ warningType ~ ")", body: markdownLiteral(message));
-	}
-}
-
-unittest
-{
-	import std.datetime : SysTime;
-	import std.exception : assertThrown;
-
-	auto agent = new CopilotAgent;
-	enum timestamp = "2026-03-30T14:29:14.993Z";
-	auto expected = SysTime.fromISOExtString(timestamp).stdTime;
-	foreach (type; [
-		"user.message", "assistant.message", "tool.execution_start",
-		"tool.execution_complete", "assistant.turn_end",
-	])
-		assert(agent.workRecordTime(
-			`{"type":"` ~ type ~ `","id":"1","timestamp":"` ~ timestamp ~ `"}`
-			).get.stdTime == expected, type);
-
-	foreach (type; ["session.start", "session.resume", "session.info"])
-		assert(agent.workRecordTime(
-			`{"type":"` ~ type ~ `","id":"1","timestamp":"` ~ timestamp
-			~ `","data":{"type":"user.message"}}`).isNull, type);
-
-	assert(agent.workRecordTime(
-		`{"type":"user.message","id":"1","data":{"content":"steer"}}`).isNull);
-	assertThrown(agent.workRecordTime("{}"));
-	assertThrown(agent.workRecordTime(`{"type":""}`));
-	assertThrown(agent.workRecordTime(`{"type":"session.info","id":"1","timestamp":"bogus"}`));
 }
 
 @JSONPartial
@@ -149,13 +83,6 @@ private struct CpSessionStartEvent
 }
 
 @JSONPartial
-private struct CpUserMsgData
-{
-	string content;
-	@JSONOptional string messageId;
-}
-
-@JSONPartial
 private struct CpUserMsgEvent
 {
 	string type;
@@ -168,7 +95,105 @@ private struct CpUserMsgEvent
 // CopilotAgent — Agent descriptor for GitHub Copilot CLI via SDK protocol.
 // ---------------------------------------------------------------------------
 
-class CopilotAgent : Agent
+private struct PersistedEventsRequest
+{
+	string sessionId;
+	@JSONOptional Nullable!string cursor;
+}
+
+private struct PersistedEventsPage
+{
+	SdkEvent[] events;
+	@JSONOptional Nullable!string cursor;
+	bool hasMore;
+	string cursorStatus;
+}
+
+private Promise!(SdkEvent[]) readPersistedEvents(SdkProcess server, string sessionId)
+{
+	auto result = new Promise!(SdkEvent[]);
+	SdkEvent[] events;
+	void readPage(Nullable!string cursor)
+	{
+		server.sendRequest("sessions.readPersistedEvents", toJson(PersistedEventsRequest(sessionId, cursor)))
+			.then((JsonRpcResponse response) {
+				if (!response.error.isNull)
+					throw new JsonRpcException(response.error.get);
+				auto page = jsonParse!PersistedEventsPage(response.result.toJson());
+				switch (page.cursorStatus)
+				{
+				case "expired":
+					events = null;
+					readPage(Nullable!string.init);
+					break;
+				case "ok":
+					events ~= page.events;
+					if (page.hasMore)
+					{
+						enforce(!page.cursor.isNull, "Copilot history page is missing its continuation cursor");
+						readPage(page.cursor);
+					}
+					else
+						result.fulfill(events);
+					break;
+				default:
+					throw new Exception("Unknown Copilot history cursor status: " ~ page.cursorStatus);
+				}
+			}).except((Exception error) { result.reject(error); }).ignoreResult();
+	}
+	readPage(Nullable!string.init);
+	return result;
+}
+
+private enum CopilotCut { forkPrefix, undoResponse }
+
+private Promise!string resolveHistoryCut(SdkProcess server, string sessionId,
+	HistoryBoundary boundary, CopilotCut operation)
+{
+	import std.algorithm : startsWith;
+
+	if (boundary.kind == HistoryBoundaryKind.user || boundary.anchor.length == 0)
+		return resolve(boundary.anchor);
+	enforce(boundary.kind == HistoryBoundaryKind.agent_turn && boundary.anchor.startsWith("through:"),
+		"Invalid Copilot history boundary: " ~ boundary.anchor);
+	return readPersistedEvents(server, sessionId).then((SdkEvent[] events) {
+		Nullable!size_t rootUser;
+		foreach (index, event; events)
+		{
+			if (event.type == "user.message"
+				&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
+				rootUser = index;
+			if (event.type != "assistant.turn_end" || event.id != boundary.anchor["through:".length .. $])
+				continue;
+			if (operation == CopilotCut.forkPrefix)
+				return index + 1 == events.length ? null : events[index + 1].id;
+			enforce(!rootUser.isNull, "Copilot response has no originating user event: " ~ boundary.anchor);
+			return events[rootUser.get + 1].id;
+		}
+		throw new Exception("Copilot history boundary not found: " ~ boundary.anchor);
+	});
+}
+
+private Promise!string forkHistoryOn(SdkProcess server, string sessionId, HistoryBoundary boundary)
+{
+	struct ForkRequest
+	{
+		string sessionId;
+		@JSONOptional string toEventId;
+	}
+	@JSONPartial static struct ForkResult { string sessionId; }
+	return resolveHistoryCut(server, sessionId, boundary, CopilotCut.forkPrefix).then((string cut) {
+		return server.sendRequest("sessions.fork", toJson(ForkRequest(sessionId, cut)));
+	}).then((JsonRpcResponse response) {
+		if (response.isError)
+			throw new JsonRpcException(response.error.get);
+		auto child = jsonParse!ForkResult(response.result.toJson());
+		enforce(child.sessionId.length > 0, "Copilot fork returned no session ID");
+		return child.sessionId;
+	});
+}
+
+class CopilotAgent : DriverServedHistoryAgent
 {
 	private ModelSpec[string] modelAliasOverrides;
 	private string systemKeyword_ = "SYSTEM";
@@ -213,7 +238,6 @@ class CopilotAgent : Agent
 			return TaskCapabilities(manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
-		caps.edit_raw_event = true; // Raw event editing is available for file-backed history.
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
@@ -238,21 +262,156 @@ class CopilotAgent : Agent
 			? launch.workDir
 			: (config.workDir.length > 0 ? config.workDir : ".");
 
-		auto copilotBin = launch.executablePath.length > 0
-			? launch.executablePath
-			: executableName(launch.sandbox.env);
-		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
 
 		// Session ID is client-generated for new sessions; for resume use the resume ID.
 		import std.uuid : randomUUID;
 		auto sessionId = resumeSessionId.length > 0 ? resumeSessionId : randomUUID().toString();
 
-		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex,
-			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice), null, null, "copilot");
+		auto server = startSdk(launch);
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
-		return attachSession(server, tid, sessionId, resumeSessionId, model,
+		auto session = attachSession(server, tid, sessionId, resumeSessionId, model,
 			workDir, launch.cmdPrefix, config, systemKeyword_);
+		if (!resumeSessionId.length)
+		{
+			session.firstPromptJournalPath_ = buildPath(launch.nativeHistoryProfile.root,
+				"session-state", sessionId, "events.jsonl");
+			session.readFirstPromptAfterExit_ = () => readHistoryAfterExit(launch, sessionId);
+		}
+		return session;
+	}
+
+	private SdkProcess startSdk(ProcessLaunch launch, ProcessPurpose purpose = ProcessPurpose.agent,
+		SdkHost host = SdkHost.session)
+	{
+		auto copilotBin = launch.executablePath.length > 0
+			? launch.executablePath
+			: executableName(launch.sandbox.env);
+		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
+
+		return new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex,
+			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice),
+			null, null, "copilot", purpose: purpose, host: host);
+	}
+
+	/// Run one operation on a stateless host and settle only after it is reaped.
+	private Promise!T withColdSdk(T)(ProcessLaunch launch, ProcessPurpose purpose,
+		Promise!T delegate(SdkProcess) run)
+	{
+		SdkProcess server;
+		try
+			server = startSdk(launch, purpose, SdkHost.stateless);
+		catch (Exception error)
+			return reject!T(error);
+
+		auto exited = new Promise!void;
+		server.onProcessExit = (int) { exited.fulfill(); };
+		auto use = new Promise!T;
+		server.onReady({
+			try
+				run(server).then((T value) { use.fulfill(value); },
+					(Exception error) { use.reject(error); }).ignoreResult();
+			catch (Exception error)
+				use.reject(error);
+		}, (Exception error) { use.reject(error); });
+		use.then((T) { server.shutdown(); }, (Exception) { server.shutdown(); }).ignoreResult();
+		return exited.then(() => use);
+	}
+
+	private Promise!(SdkEvent[]) readHistoryAfterExit(ProcessLaunch launch, string sessionId)
+	{
+		return withColdSdk(launch, ProcessPurpose.copilotPersistenceReader,
+			(SdkProcess sdk) => readPersistedEvents(sdk, sessionId));
+	}
+
+	Promise!DriverHistory loadHistory(string sessionId,
+		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+		const(bool[string]) delegate() liveTurnIds,
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession, "Copilot history requires a whole session");
+		try
+		{
+			auto current = currentOwner();
+			auto owner = cast(CopilotSession) current;
+			enforce(current is null || owner !is null,
+				"Copilot history requires a Copilot owner");
+			Promise!(SdkEvent[]) read(SdkProcess server)
+			{
+				return readPersistedEvents(server, sessionId);
+			}
+
+			Promise!(SdkEvent[]) snapshot;
+			if (owner !is null && !owner.inputClosed)
+			{
+				snapshot = new Promise!(SdkEvent[]);
+				owner.server.onReady({
+					read(owner.server).then(
+						(SdkEvent[] events) { snapshot.fulfill(events); },
+						(Exception error) { snapshot.reject(error); }).ignoreResult();
+				}, (Exception error) { snapshot.reject(error); });
+			}
+			else
+			{
+				auto launch = obtainLaunch().processLaunch;
+				enforce(launch.nativeHistoryProfile.sameHistory(profile),
+					"Copilot history launch must use the captured source profile");
+				snapshot = withColdSdk(launch, ProcessPurpose.agent, &read);
+			}
+			return snapshot.then((SdkEvent[] events) => translatePersistedHistory(events, liveTurnIds()));
+		}
+		catch (Exception error)
+			return reject!DriverHistory(error);
+	}
+
+	package(cydo) DriverHistory translatePersistedHistory(SdkEvent[] events,
+		const(bool[string]) liveTurnIds)
+	{
+		CopilotHistoryCore core;
+		core.systemKeyword = systemKeyword_;
+		DriverHistory result;
+		bool liveTurn;
+		foreach (event; events)
+		{
+			assert(!event.ephemeral, "Copilot served an ephemeral history event");
+			if (event.type == "user.message"
+				&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
+			{
+				liveTurn = (event.id in liveTurnIds) !is null;
+				if (!liveTurn)
+					result.nativeTurnIds ~= event.id;
+			}
+			if (liveTurn)
+				continue;
+			auto rows = core.feed(event);
+			// A correction or notice can be live even when its surrounding
+			// run came from the snapshot. Filter just that native event's rows.
+			if (event.id in liveTurnIds)
+				continue;
+			foreach (row; rows)
+			{
+				result.events ~= row;
+				stampTurnBoundary(result.events);
+			}
+		}
+		result.events ~= core.finish();
+		stampTurnBoundary(result.events);
+		return result;
+	}
+
+	package(cydo) CopilotSession openHistoryOwner(int tid, string sessionId,
+		ProcessLaunch launch, SessionConfig config)
+	{
+		config.mcpSocketPath = null;
+		return attachSession(startSdk(launch), tid, sessionId, sessionId, config.model,
+			launch.workDir, launch.cmdPrefix, config, systemKeyword_);
+	}
+
+	package(cydo) Promise!string coldForkHistory(string sessionId, HistoryBoundary boundary,
+		ProcessLaunch launch)
+	{
+		return withColdSdk!string(launch, ProcessPurpose.agent,
+			(SdkProcess server) => forkHistoryOn(server, sessionId, boundary));
 	}
 
 	string extractResultText(string line)
@@ -260,6 +419,16 @@ class CopilotAgent : Agent
 		@JSONPartial static struct ResultProbe { string type; string result; }
 		auto probe = translatedEventAs!ResultProbe(line);
 		return probe.type == "turn/result" ? probe.result : "";
+	}
+
+	string extractAssistantText(string line)
+	{
+		import std.algorithm : startsWith;
+		@JSONPartial static struct TextProbe { string type; string item_type; string item_id; string text; }
+		auto probe = translatedEventAs!TextProbe(line);
+		if (probe.type == "item/completed" && probe.item_id.startsWith(copilotTextItemPrefix))
+			return probe.text;
+		return probe.type == "item/started" && probe.item_type == "text" ? probe.text : "";
 	}
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
@@ -578,110 +747,60 @@ class CopilotAgent : Agent
 		assert(events[0].ts.stdTime == SysTime.fromISOExtString("2026-03-30T14:29:14.993Z").stdTime);
 	}
 
+	@("Late Copilot root and nested completions target their original tools")
 	unittest
 	{
-		@JSONPartial static struct ResultProbe
+		auto replay = (new CopilotAgent).createHistoryReplay();
+		replay.translateHistoryLine(toJson(historyTestEvent("user.message", "u", `{"content":"prompt"}`)), 1);
+		replay.translateHistoryLine(toJson(historyTestEvent("assistant.turn_start", "begin")), 2);
+		foreach (call; ["root", "nested"])
 		{
-			string type;
-			@JSONOptional JSONFragment total_cost_usd;
+			auto data = `{"toolCallId":` ~ toJson(call)
+				~ (call == "nested" ? `,"parentToolCallId":"root"}` : "}");
+			auto start = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_start", call ~ "-start", data)), 3);
+			assert(jsonParse!ItemStartedEvent(start[0].translated).item_id == call);
 		}
-
-		auto events = (new CopilotAgent).createHistoryReplay().translateHistoryLine(
-			`{"type":"assistant.turn_end","id":"turn-end","data":{}}`, 1);
-		assert(events.length == 1);
-		auto result = jsonParse!ResultProbe(events[0].translated);
-		assert(result.type == "turn/result");
-		assert(result.total_cost_usd.json is null);
-	}
-
-	unittest
-	{
-		auto replay = (new CopilotAgent).createHistoryReplay();
-		auto start = replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`, 1);
-		assert(jsonParse!ItemStartedEvent(start[0].translated).parent_tool_use_id == "parent");
-
-		auto events = replay.translateHistoryLine(
-			`{"type":"tool.execution_complete","id":"done","data":{"toolCallId":"child","parentToolCallId":"wrong-parent"}}`, 2);
-		assert(jsonParse!TurnStopEvent(events[$ - 1].translated).parent_tool_use_id == "parent");
-		events = replay.translateHistoryLine(
-			`{"type":"tool.execution_complete","id":"unmatched","data":{"toolCallId":"child","parentToolCallId":"wrong-parent"}}`, 3);
-		assert(jsonParse!TurnStopEvent(events[$ - 1].translated).parent_tool_use_id.length == 0);
-	}
-
-	unittest
-	{
-		auto replay = (new CopilotAgent).createHistoryReplay();
-		replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`, 1);
-		replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"start2","data":{"toolCallId":"child2","parentToolCallId":"parent"}}`, 2);
-		enum end = `{"type":"assistant.turn_end","id":"turn-end","data":{}}`;
-		auto events = replay.translateHistoryLine(end, 3);
-		assert(events.length == 4);
-		assert(jsonParse!ItemCompletedEvent(events[0].translated).item_id == "child");
-		assert(jsonParse!ItemCompletedEvent(events[1].translated).item_id == "child2");
-		assert(jsonParse!TurnStopEvent(events[2].translated).parent_tool_use_id == "parent");
-		assert(translatedEventHead(events[3].translated).type == "turn/result");
-		assert(replay.translateHistoryLine(end, 4).length == 1);
-
-		auto root = replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"root-start","data":{"toolCallId":"root"}}`, 5);
-		assert(root.length == 1);
-		assert(jsonParse!ItemStartedEvent(root[0].translated).parent_tool_use_id.length == 0);
-		auto late = replay.translateHistoryLine(
-			`{"type":"tool.execution_complete","id":"late","data":{"toolCallId":"child"}}`, 6);
-		assert(late.length == 2);
-		assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == "child");
-		assert(jsonParse!ItemResultEvent(late[1].translated).item_id == "child");
-	}
-
-	@("a late Copilot root completion does not stop the next turn")
-	unittest
-	{
-		auto replay = (new CopilotAgent).createHistoryReplay();
-		auto start = replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"old-start","data":{"toolCallId":"old"}}`, 1);
-		assert(jsonParse!ItemStartedEvent(start[0].translated).parent_tool_use_id.length == 0);
-		auto end = replay.translateHistoryLine(
-			`{"type":"assistant.turn_end","id":"turn-end","data":{}}`, 2);
-		assert(translatedEventHead(end[$ - 1].translated).type == "turn/result");
-		auto next = replay.translateHistoryLine(
-			`{"type":"tool.execution_start","id":"next-start","data":{"toolCallId":"next"}}`, 3);
-		assert(jsonParse!ItemStartedEvent(next[0].translated).item_id == "next");
-
-		auto late = replay.translateHistoryLine(
-			`{"type":"tool.execution_complete","id":"old-done","data":{"toolCallId":"old"}}`, 4);
-		assert(late.length == 2);
-		assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == "old");
-		assert(jsonParse!ItemResultEvent(late[1].translated).item_id == "old");
+		auto end = replay.translateHistoryLine(toJson(historyTestEvent("assistant.turn_end", "end")), 4);
+		assert(end.length == 2);
+		assert(jsonParse!TurnStopEvent(end[0].translated).parent_tool_use_id == "root");
+		assert(jsonParse!TurnStopEvent(end[1].translated).uuid == "end");
+		auto start = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_start", "next-start",
+			`{"toolCallId":"next"}`)), 5);
+		assert(start.length == 1 && jsonParse!ItemStartedEvent(start[0].translated).item_id == "next");
+		foreach (call; ["nested", "root"])
+		{
+			auto late = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_complete", call ~ "-late",
+				`{"toolCallId":` ~ toJson(call) ~ `,"result":"actual output"}`)), 6);
+			assert(late.length == 2);
+			assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == call);
+			auto result = jsonParse!ItemResultEvent(late[1].translated);
+			assert(result.item_id == call && result.content.json == `"actual output"` && !result.is_error);
+		}
+		auto finish = replay.finishHistoryReplay();
+		assert(finish.length == 3);
+		auto completion = jsonParse!ItemCompletedEvent(finish[0].translated);
+		assert(completion.type == "item/completed" && completion.item_id == "next" && completion.is_error);
+		assert(translatedEventHead(finish[1].translated).type == "turn/stop");
+		assert(translatedEventHead(finish[2].translated).type == "turn/result");
 	}
 
 	// ---- History / fork ----
 
 	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
-		enforce(profile.driver == driver,
-			"Copilot history profile driver does not match Copilot");
-		enforce(sessionId.length > 0,
-			"Copilot history path requires a session ID");
-		return buildPath(profile.root, "session-state", sessionId, "events.jsonl");
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	void registerHistoryPath(string sessionId, string path,
 		const ref NativeHistoryProfile profile)
 	{
-		// Copilot session paths are fully derivable, so a locator learned
-		// elsewhere must agree with the derivation.
-		enforce(path == historyPath(sessionId, profile),
-			"Copilot history registration does not match its derived path");
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	string createHistoryForkDestination(string sessionId, string sourceHistoryPath,
 		const ref NativeHistoryProfile profile)
 	{
-		return historyPath(sessionId, profile);
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
@@ -689,221 +808,16 @@ class CopilotAgent : Agent
 		return null;
 	}
 
-	private struct HistoryToolScope
-	{
-		string parent;
-		bool swept;
-	}
-
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
-		HistoryToolScope[string] toolScopes;
-		return HistoryReplay((line, lineNum) => translateHistoryLine(line, lineNum, toolScopes));
-	}
-
-	private static TranslatedEvent[] translateHistoryLine(string line, int lineNum,
-		ref HistoryToolScope[string] toolScopes)
-	{
-		import std.uuid : randomUUID;
-
-		CpPersistedEventBase base;
-		try base = jsonParse!CpPersistedEventBase(line);
-		catch (Exception)
-			return null;
-
-		if (base.type is null)
-			return null;
-
-		import cydo.protocol : parseIso8601Timestamp;
-		auto ts = base.timestamp.isNull ? AbsTime.init : parseIso8601Timestamp(base.timestamp.get);
-
-		string[] evStrings;
-		switch (base.type)
-		{
-			case "session.start":
-			{
-				CpSessionStartEvent ev;
-				try ev = jsonParse!CpSessionStartEvent(line);
-				catch (Exception) {}
-				SessionInitEvent initEv;
-				initEv.session_id      = ev.data.sessionId.length > 0 ? ev.data.sessionId : base.id;
-				initEv.model           = ev.data.selectedModel;
-				initEv.cwd             = ev.data.context.cwd;
-				initEv.tools           = [];
-				initEv.agent_version   = "";
-				initEv.permission_mode = "dangerously-skip-permissions";
-				initEv.agent           = "copilot";
-				evStrings = [toJson(initEv)];
-				break;
-			}
-			case "session.warning":
-			{
-				@JSONPartial static struct WarningEvent { CpSessionWarning data; }
-				WarningEvent event;
-				try event = jsonParse!WarningEvent(line);
-				catch (Exception) return null;
-				evStrings = [toJson(event.data.notice(base.id))];
-				break;
-			}
-			case "user.message":
-			{
-				CpUserMsgEvent ev;
-				try ev = jsonParse!CpUserMsgEvent(line);
-				catch (Exception) {}
-				auto event = correctionItem(base.id, ev.data);
-				if (event.length != 0)
-					return [TranslatedEvent(event, line, ts)];
-				ContentBlock cb;
-				cb.type = "text";
-				cb.text = ev.data.content;
-				ItemStartedEvent startEv;
-				startEv.item_id   = "cp-user-" ~ (base.id.length > 0 ? base.id : randomUUID().toString());
-				startEv.item_type = "user_message";
-				startEv.content   = [cb];
-				startEv.uuid      = base.id;
-				evStrings = [toJson(startEv)];
-				break;
-			}
-			case "assistant.message":
-			{
-				@JSONPartial static struct CpAsstData { string content; }
-				@JSONPartial static struct CpAsstEvent { CpAsstData data; }
-				CpAsstEvent ev;
-				try ev = jsonParse!CpAsstEvent(line);
-				catch (Exception) {}
-				if (ev.data.content.length == 0)
-					return null;
-				auto itemId = "cp-text-" ~ randomUUID().toString();
-				ItemStartedEvent startEv;
-				startEv.item_id   = itemId;
-				startEv.item_type = "text";
-				startEv.text      = ev.data.content;
-
-				ItemCompletedEvent compEv;
-				compEv.item_id = itemId;
-				compEv.text    = ev.data.content;
-
-				TurnStopEvent tsEv;
-				tsEv.uuid = base.id;
-				evStrings = [toJson(startEv), toJson(compEv), toJson(tsEv)];
-				break;
-			}
-			case "tool.execution_start":
-			{
-				@JSONPartial static struct CpToolStart
-				{
-					string toolCallId;
-					string toolName;
-					string mcpToolName;
-					string parentToolCallId;
-					JSONFragment arguments;
-				}
-				@JSONPartial static struct CpToolStartEvent { CpToolStart data; }
-				CpToolStartEvent ev;
-				try ev = jsonParse!CpToolStartEvent(line);
-				catch (Exception) {}
-				import std.algorithm : startsWith;
-				auto toolId = ev.data.toolCallId.length > 0 ? ev.data.toolCallId : base.id;
-				auto toolName = ev.data.mcpToolName.length > 0 ? ev.data.mcpToolName
-					: ev.data.toolName.length > 0 ? ev.data.toolName : "unknown";
-				auto inputFrag = ev.data.arguments;
-				string inputJson = inputFrag.json !is null && inputFrag.json.length > 0
-					? inputFrag.json : `{}`;
-
-				ItemStartedEvent startEv;
-				startEv.item_id   = toolId;
-				startEv.item_type = "tool_use";
-				if (ev.data.toolName.startsWith("cydo-"))
-				{
-					startEv.name        = ev.data.toolName[5 .. $];
-					startEv.tool_server = "cydo";
-					startEv.tool_source = "mcp";
-				}
-				else
-					startEv.name = toolName;
-				startEv.input     = JSONFragment(inputJson);
-				startEv.parent_tool_use_id = ev.data.parentToolCallId;
-				toolScopes[toolId] = HistoryToolScope(ev.data.parentToolCallId);
-
-				evStrings = [toJson(startEv)];
-				break;
-			}
-			case "tool.execution_complete":
-			{
-				@JSONPartial static struct CpToolComplete
-				{
-					string toolCallId;
-					@JSONOptional Nullable!bool success;
-					JSONFragment result;
-				}
-				@JSONPartial static struct CpToolCompleteEvent { CpToolComplete data; }
-				CpToolCompleteEvent ev;
-				try ev = jsonParse!CpToolCompleteEvent(line);
-				catch (Exception) {}
-				auto toolId = ev.data.toolCallId.length > 0 ? ev.data.toolCallId : base.id;
-				string outputText = .extractResultText(ev.data.result);
-
-				ItemCompletedEvent compEv;
-				compEv.item_id = toolId;
-
-				ItemResultEvent resEv;
-				resEv.item_id = toolId;
-				ContentBlock resCb;
-				resCb.type = "text";
-				resCb.text = outputText;
-				resEv.content = JSONFragment(toJson([resCb]));
-				resEv.is_error = !ev.data.success.isNull && !ev.data.success.get;
-				resEv.tool_result = extractStructuredToolResult(ev.data.result);
-				const scopeInfo = toolScopes.get(toolId, HistoryToolScope.init);
-				toolScopes.remove(toolId);
-				evStrings = [toJson(compEv), toJson(resEv)];
-				// Turn end already closed a swept scope. An unmatched
-				// completion keeps its root stop.
-				if (!scopeInfo.swept)
-					evStrings ~= toJson(TurnStopEvent(parent_tool_use_id: scopeInfo.parent));
-				break;
-			}
-			case "assistant.turn_end":
-			{
-				import std.algorithm : sort, uniq;
-
-				string[] parents;
-				foreach (toolId; toolScopes.keys.sort())
-				{
-					auto scopeInfo = toolId in toolScopes;
-					if (scopeInfo.swept)
-						continue;
-					scopeInfo.swept = true;
-					if (scopeInfo.parent.length == 0)
-						continue; // The result below closes the root.
-					evStrings ~= toJson(ItemCompletedEvent(item_id: toolId));
-					parents ~= scopeInfo.parent;
-				}
-				foreach (parent; parents.sort().uniq())
-					evStrings ~= toJson(TurnStopEvent(parent_tool_use_id: parent));
-
-				TurnResultEvent histTrEv;
-				histTrEv.subtype        = "success";
-				histTrEv.is_error       = false;
-				histTrEv.num_turns      = 1;
-				histTrEv.duration_ms    = 0;
-				histTrEv.usage          = UsageInfo(0, 0);
-				evStrings ~= toJson(histTrEv);
-				break;
-			}
-			case "subagent.started":
-			case "permission.completed":
-				return null;
-			default:
-				return null;
-		}
-
-		// Wrap each translated string with the original JSONL line as raw source.
-		TranslatedEvent[] events;
-		foreach (e; evStrings)
-			events ~= TranslatedEvent(e, line, ts);
-		return events;
+		CopilotHistoryCore core;
+		core.systemKeyword = systemKeyword_;
+		return HistoryReplay((line, lineNum) {
+			SdkEvent event;
+			try event = jsonParse!SdkEvent(line);
+			catch (Exception) return null;
+			return event.type.length ? core.feed(event) : null;
+		}, () => core.finish());
 	}
 
 	bool isTurnResult(string translated)
@@ -913,82 +827,27 @@ class CopilotAgent : Agent
 
 	bool isHistoryPrompt(string rawLine)
 	{
-		@JSONPartial static struct TypeProbe
-		{
-			string type;
-			@JSONOptional CpUserMsgData data;
-		}
-		try
-		{
-			auto probe = jsonParse!TypeProbe(rawLine);
-			return probe.type == "user.message"
-				&& !isImportedCorrection(probe.data);
-		}
-		catch (Exception) { return false; }
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	Nullable!AbsTime workRecordTime(string rawLine)
 	{
-		import cydo.protocol : parseIso8601Timestamp;
-
-		auto record = jsonParse!CpPersistedEventBase(rawLine);
-		enforce(record.type.length != 0, "Copilot history record has no type");
-		auto timestamp = record.timestamp.isNull ? Nullable!AbsTime.init
-			: Nullable!AbsTime(parseIso8601Timestamp(record.timestamp.get));
-		switch (record.type)
-		{
-			case "user.message":
-			case "assistant.message":
-			case "tool.execution_start":
-			case "tool.execution_complete":
-			case "assistant.turn_end":
-				return timestamp;
-			default:
-				return Nullable!AbsTime.init;
-		}
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	string rewriteSessionId(string line, string oldId, string newId)
 	{
-		// events.jsonl session ID is the directory name, not embedded per-line.
-		return line;
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
-		return null; // Copilot histories are linear
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content, int lineOffset = 0)
 	{
-		import cydo.foundation.text.jsonl : jsonlRows;
-
-		@JSONPartial static struct TypeIdProbe { string type; string id;
-			CpUserMsgData data; }
-
-		PersistedHistoryBoundary[] ids;
-		foreach (line; content.jsonlRows)
-		{
-			if (line.length == 0)
-				continue;
-			try
-			{
-				auto probe = jsonParse!TypeIdProbe(line);
-				if (probe.type != "user.message" && probe.type != "assistant.message")
-					continue;
-				if (probe.type == "user.message"
-					&& (isImportedCorrection(probe.data)
-						|| (isSystemFramed(systemKeyword_, probe.data.content)
-							&& !hasCorrectionSubject(probe.data.content))))
-					continue;
-				if (probe.id.length > 0)
-					ids ~= PersistedHistoryBoundary(probe.id,
-						probe.type == "user.message" ? PersistedHistoryBoundaryKind.user : PersistedHistoryBoundaryKind.agent_turn, null);
-			}
-			catch (Exception) {}
-		}
-		return ids;
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
@@ -999,43 +858,24 @@ class CopilotAgent : Agent
 
 	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 	{
-		return null; // Copilot keeps pending sends in process without persisting queue records.
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	bool forkIdMatchesLine(string line, int lineNum, string forkId)
 	{
-		return historyRecordIdMatchesLine(line, lineNum, forkId);
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	@property bool supportsJsonlMessageEditing() const { return false; }
 
 	bool historyRecordIdMatchesLine(string line, int lineNum, string forkId)
 	{
-		@JSONPartial
-		static struct IdProbe
-		{
-			string id;
-		}
-
-		try
-		{
-			auto probe = jsonParse!IdProbe(line);
-			return probe.id == forkId;
-		}
-		catch (Exception)
-			return false;
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	bool isForkableLine(string line)
 	{
-		@JSONPartial static struct TypeProbe { string type; }
-		try
-		{
-			auto type = jsonParse!TypeProbe(line).type;
-			return type == "assistant.message" || (type == "user.message" && isHistoryPrompt(line));
-		}
-		catch (Exception)
-			return false;
+		assert(false, "Copilot history is served by the SDK");
 	}
 
 	@property bool needsBash() { return true; }
@@ -1404,9 +1244,140 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
 
-class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrection
+class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedToolCallCorrection
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
+
+	package(cydo) void delegate(string) onLiveHistoryEvent;
+	private void delegate() nativeIdleChanged;
+	private void delegate() nativeScopeChanged;
+	@property bool nativeHistoryIdle()
+	{
+		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !core.runOpen;
+	}
+	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged = callback; }
+	@property void onNativeUndoScopeChanged(void delegate() callback) { nativeScopeChanged = callback; }
+
+	private size_t nativeStateDepth;
+	private bool scopeContentChanged;
+
+	private void apply(scope void delegate() change)
+	{
+		auto beforeBound = nativeUndoScopeBound;
+		auto beforeIdle = nativeHistoryIdle;
+		++nativeStateDepth;
+		scope (exit)
+		{
+			if (--nativeStateDepth == 0)
+				reconcile(beforeBound, beforeIdle);
+		}
+		change();
+	}
+
+	private bool mayDispatch()
+	{
+		return ledger.mayDispatch(alive_, sessionReady_, inputClosed, core.runOpen);
+	}
+
+	private void reconcile(bool beforeBound, bool beforeIdle)
+	{
+		notifyNativeState(beforeBound, beforeIdle);
+		if (ledger.settlementDue(core.runOpen))
+		{
+			ledger.closeTurn();
+			if (onUndeliveredTurn)
+				onUndeliveredTurn();
+		}
+		if (ledger.mayImport(alive_, sessionReady_, inputClosed, core.runOpen))
+			apply(() { deliverCorrection(ledger.dispatchCorrection()); });
+		else if (mayDispatch())
+			output_.whenIdle(&drainReady);
+	}
+
+	version (unittest) package(cydo) bool hasDispatchedSubmission()
+	{
+		return ledger.hasDispatched;
+	}
+
+	private void notifyNativeState(bool beforeBound, bool beforeIdle)
+	{
+		const contentPublished = scopeContentChanged && !output_.hasHeldOutput;
+		const notifyScope = contentPublished || beforeBound != nativeUndoScopeBound;
+		const notifyIdle = beforeIdle != nativeHistoryIdle;
+		if (contentPublished)
+			scopeContentChanged = false;
+		if (notifyScope && nativeScopeChanged)
+			output_.afterHeld(nativeScopeChanged);
+		if (notifyIdle && nativeIdleChanged)
+			output_.afterHeld(nativeIdleChanged);
+	}
+
+	package(cydo) bool nativeUndoScopeBound() const
+	{
+		return ledger.settled && !output_.hasHeldOutput;
+	}
+
+	package(cydo) Promise!string forkHistory(string sourceId, HistoryBoundary boundary)
+	{
+		assert(sourceId == sessionId);
+		return forkHistoryOn(server, sessionId, boundary);
+	}
+
+	package(cydo) Promise!void truncateHistory(HistoryBoundary boundary)
+	{
+		struct TruncateRequest
+		{
+			string sessionId;
+			string eventId;
+		}
+		return resolveHistoryCut(server, sessionId, boundary, CopilotCut.undoResponse).then((string cut) {
+			return server.sendRequest("session.history.truncate",
+				toJson(TruncateRequest(sessionId, cut))).then((JsonRpcResponse response) {
+				if (response.isError)
+					throw new JsonRpcException(response.error.get);
+			});
+		});
+	}
+
+	package(cydo) @property bool historyOwnerAcceptsClose() const { return !server.dead; }
+
+	package(cydo) void onHistoryOwnerClosing(void delegate() callback)
+	{
+		server.onRetiring = callback;
+	}
+
+	package(cydo) void onHistoryOwnerExit(void delegate(int) callback)
+	{
+		server.onProcessExit = callback;
+	}
+
+	package(cydo) void closeHistoryOwner(EndMode mode)
+	{
+		if (mode == EndMode.terminate)
+			server.terminate();
+		else if (historyOwnerAcceptsClose)
+			server.shutdown();
+	}
+
+	package(cydo) Promise!void whenHistoryReady()
+	{
+		if (!alive_)
+			return reject!void(historyStartupError());
+		if (sessionReady_)
+			return resolve();
+		if (historyReady_ is null)
+			historyReady_ = new Promise!void;
+		return historyReady_;
+	}
+
+	private Exception historyStartupError()
+	{
+		return startupError_ is null
+			? new Exception("Copilot session exited during startup") : startupError_;
+	}
+
+	private Promise!void historyReady_;
+	private Exception startupError_;
 
 	private SdkProcess server;
 	private string sessionId;
@@ -1415,42 +1386,11 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	private string[] cmdPrefix_;
 	private bool alive_;
 	private string startupFailure_;
-	private bool turnInProgress;
-	private bool turnAborted;
 	private bool replayMode; // true during session.resume replay
 	private bool closing_;
 
-	// Streaming state: item tracking for item-based protocol.
-	private int nextItemIndex;
-
-	// Active streaming item for text/thinking (sequential — at most one at a time).
-	private struct ActiveTextItem
-	{
-		string id;    // item_id
-		string type;  // "text" or "thinking"
-		string text;  // accumulated content
-		string parentToolCallId; // parent tool_use id for sub-agent nesting
-	}
-	private ActiveTextItem activeTextItem;
-
-	// In-flight tool calls (parallel — multiple may be active simultaneously).
-	private struct ToolItem
-	{
-		string id;    // item_id (= toolCallId)
-		string name;  // tool name
-		string input; // tool input JSON
-		string text;  // accumulated output (currently unused for streaming)
-		string parentToolCallId; // parent tool_use id for sub-agent nesting
-	}
-	private ToolItem[string] activeTools; // keyed by toolCallId
-
-	private string lastResultText;  // last completed text content, for turn/result
-	private string[] nestedTurnScopes_;
-	private string currentRawJson_; // raw event data.json from handleEvent, for _raw injection
-	private AbsTime currentEventTs_; // timestamp of the current live event
-	private string currentSubagentParent_;  // toolCallId of current sub-agent parent (task tool)
-	private string currentAssistantMessageId_;
-	private string activeTurnNamespace_;
+	private CopilotHistoryCore core;
+	private CopilotSendLedger ledger;
 
 	private bool sessionReady_; // true after session.create/resume response
 	private bool pauseReady_;
@@ -1463,50 +1403,20 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
 	private bool nativeSessionPersisted_;
+	private string firstPromptMessageId_;
+	private string firstPromptJournalPath_;
+	private void delegate() cancelFirstPromptWatch_;
+	private Promise!void firstPromptRead_;
+	private bool firstPromptWakePending_;
+	private Promise!(SdkEvent[]) delegate() readFirstPromptAfterExit_;
+	private bool orderlyStop_;
+	private bool killed_;
 	private bool nativeSessionStartedNotified_;
 
-	// Each message owns its settlement while it waits for readiness, a turn,
-	// or the correlated session.send response.
-	private static final class PendingMessage
-	{
-		ContentBlock[] content;
-		string text;
-		string correlationId;
-		bool isContextBootstrap;
-		Promise!AgentSubmissionReceipt promise;
-		bool settled;
-		bool nativeEchoSeen;
-		SessionOutput.Barrier echoBarrier;
-		bool cancelled;
-
-		this(const(ContentBlock)[] content, string text, string correlationId,
-			bool isContextBootstrap)
-		{
-			this.content = content.dup;
-			this.text = text;
-			this.correlationId = correlationId;
-			this.isContextBootstrap = isContextBootstrap;
-			this.promise = new Promise!AgentSubmissionReceipt;
-			this.echoBarrier = new SessionOutput.Barrier;
-		}
-	}
-	private PendingMessage[] pendingMessages;
-	package(cydo) PendingMessage[] inFlightMessages;
-	private PendingMessage[] expectedUserMessages;
+	private SdkEvent[] pendingSdkEvents;
+	package(cydo) void delegate(string nonce) onAcceptedSubmissionFailed;
+	package(cydo) void delegate() onUndeliveredTurn;
 	private bool[string] matchedUserEchoIds;
-
-	private static final class PendingCorrection
-	{
-		string content;
-		Promise!void result;
-
-		this(string content)
-		{
-			this.content = content;
-			result = new Promise!void;
-		}
-	}
-	private PendingCorrection pendingCorrection_;
 	private string systemKeyword_;
 
 
@@ -1530,6 +1440,15 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 		this.output_ = new SessionOutput;
 		this.agentName_ = agentName;
 		this.systemKeyword_ = systemKeyword;
+		core.systemKeyword = systemKeyword;
+		core.model = model;
+		output_.onHoldChanged = () {
+			if (nativeStateDepth == 0)
+			{
+				const beforeBound = ledger.settled && output_.hasHeldOutput;
+				notifyNativeState(beforeBound, sessionReady_ && !inputClosed && beforeBound && !core.runOpen);
+			}
+		};
 	}
 
 	/// Called to suppress events during session.resume history replay.
@@ -1539,187 +1458,151 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	}
 
 	/// Called when session.create or session.resume response arrives.
-	package void onSessionStarted(string m, string wd, bool resumed = false)
+	package(cydo) void onSessionStarted(string m, string wd, bool resumed = false)
 	{
 		this.model = m;
 		this.workDir = wd;
 		replayMode = false; // Done with replay (or was never in it)
-		turnInProgress = false;
-		sessionReady_ = true;
-		nestedTurnScopes_ = null;
+		apply(() {
+			sessionReady_ = true;
+			core.model = m;
 
-		// Emit synthetic session/init.
-		notifyNativeSessionStarted();
-		if (resumed)
-			notifyNativeSessionPersisted();
-		SessionInitEvent initEv;
-		initEv.session_id      = sessionId;
-		initEv.model           = model;
-		initEv.cwd             = workDir;
-		initEv.tools           = [];
-		initEv.agent_version   = "";
-		initEv.permission_mode = "dangerously-skip-permissions";
-		initEv.agent           = "copilot";
-		initEv.agent_name      = agentName_;
+			// Emit synthetic session/init.
+			notifyNativeSessionStarted();
+			if (resumed)
+				notifyNativeSessionPersisted(true);
+			if (historyReady_ !is null)
+				historyReady_.fulfill();
+			SessionInitEvent initEv;
+			initEv.session_id      = sessionId;
+			initEv.model           = model;
+			initEv.cwd             = workDir;
+			initEv.tools           = [];
+			initEv.agent_version   = "";
+			initEv.permission_mode = "dangerously-skip-permissions";
+			initEv.agent           = "copilot";
+			initEv.agent_name      = agentName_;
 
-		emitEvent(toJson(initEv));
-		// The init event lets the task runner persist the confirmed native ID.
-		output_.afterHeld(() {
-			pauseReady_ = true;
-			if (pauseAvailabilityChanged !is null)
-				server.whenLaunchSettled(pauseAvailabilityChanged);
+			emitEvent(toJson(initEv));
+			if (resumed)
+				output_.afterHeld(&enablePause);
 		});
-
-		// The correction precedes any queued continuation prompt.
-		if (pendingCorrection_ !is null)
-			deliverCorrection();
-		drainPendingMessages();
 	}
 
-	private void rejectSubmission(PendingMessage submission, Exception error)
+	private void applyReceipt(Submission submission, ReceiptEffect effect, Exception error = null)
 	{
-		assert(!submission.nativeEchoSeen, "Copilot cannot reject an echoed submission");
-		if (submission.settled)
+		final switch (effect)
+		{
+			case ReceiptEffect.none:
+				break;
+			case ReceiptEffect.accept:
+				assert(submission.origin == SubmissionOrigin.internal);
+				submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				output_.commit(submission.echoBarrier);
+				break;
+			case ReceiptEffect.reject:
+				assert(error);
+				submission.promise.reject(error);
+				break;
+			case ReceiptEffect.recover:
+				assert(onAcceptedSubmissionFailed);
+				onAcceptedSubmissionFailed(submission.correlationId);
+				break;
+		}
+	}
+
+	private void handleSuccessfulSendReply(Submission submission, string messageId)
+	{
+		if (submission.origin != SubmissionOrigin.browser || submission.cancelled)
+		{
+			ledger.reply(submission, messageId);
 			return;
-		submission.settled = true;
-		submission.promise.reject(error);
-	}
+		}
 
-	private void removeInFlightMessage(PendingMessage submission)
-	{
-		foreach (i, candidate; inFlightMessages)
-			if (candidate is submission)
-			{
-				inFlightMessages = inFlightMessages[0 .. i] ~ inFlightMessages[i + 1 .. $];
-				return;
-			}
-		assert(false, "Copilot submission response has no in-flight record");
-	}
-
-	private void removeExpectedUserMessage(PendingMessage submission)
-	{
-		foreach (i, expected; expectedUserMessages)
-			if (expected is submission)
-			{
-				expectedUserMessages = expectedUserMessages[0 .. i]
-					~ expectedUserMessages[i + 1 .. $];
-				return;
-			}
-		assert(false, "Copilot submission response has no expected user echo");
-	}
-
-	private void fulfillSubmission(PendingMessage submission)
-	{
-		if (submission.settled)
+		const phase = submission.phase;
+		const cancelled = submission.cancelled;
+		const present = ledger.contains(submission);
+		const closed = inputClosed;
+		const ending = ending_.begun;
+		assert(present && phase == SubmissionPhase.dispatched);
+		// The App receipt decision must not synchronously invalidate lineage,
+		// stop the task or exit, even if its acceptance body throws.
+		Exception refusal, acceptanceError;
+		try
+			refusal = submission.decideReceipt();
+		catch (Exception failure)
+			acceptanceError = failure;
+		assert(submission.phase == phase && submission.cancelled == cancelled
+			&& ledger.contains(submission) == present && inputClosed == closed && ending_.begun == ending,
+			"The App receipt decision must not synchronously invalidate lineage, stop the task or exit");
+		if (acceptanceError)
+		{
+			// This is an App failure, not a send outcome. Leave the send
+			// dispatched with the gate closed until exit. Only its promise
+			// is retired here, with the original exception.
+			auto promise = submission.promise;
+			submission.promise = null;
+			promise.reject(acceptanceError);
 			return;
-		submission.settled = true;
-		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
-		output_.commit(submission.echoBarrier);
-	}
+		}
 
-	private void rejectQueuedMessages(Exception error)
-	{
-		auto queued = pendingMessages;
-		pendingMessages = null;
-		foreach (submission; queued)
-			rejectSubmission(submission, error);
-	}
-
-	private void rejectUnsettledMessages(Exception error)
-	{
-		rejectQueuedMessages(error);
-		auto inFlight = inFlightMessages;
-		inFlightMessages = null;
-		expectedUserMessages = null;
-		foreach (submission; inFlight)
-			if (submission.nativeEchoSeen)
-				fulfillSubmission(submission);
-			else
-				rejectSubmission(submission, error);
-	}
-
-	private void resetRejectedSubmission()
-	{
-		turnInProgress = false;
-		nextItemIndex = 0;
-		activeTextItem = ActiveTextItem.init;
-		activeTools = null;
-		nestedTurnScopes_ = null;
-		lastResultText = null;
-		currentAssistantMessageId_ = null;
-		currentSubagentParent_ = null;
-		activeTurnNamespace_ = null;
-	}
-
-	private void drainPendingMessages()
-	{
-		output_.whenIdle(&drainReady);
+		ledger.reply(submission, messageId);
+		ledger.completeBrowserReceipt(submission, refusal is null);
+		if (refusal)
+			submission.promise.reject(refusal);
+		else
+			submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
 	}
 
 	private void drainReady()
 	{
-		if (inputClosed || !sessionReady_ || turnInProgress || pendingCorrection_ !is null
-			|| pendingMessages.length == 0)
-			return;
-		auto submission = pendingMessages[0];
-		pendingMessages = pendingMessages[1 .. $];
-		submitMessage(submission);
+		if (mayDispatch())
+			apply(() { submitMessage(ledger.dispatchHead()); });
 	}
 
-	private void submitMessage(PendingMessage submission)
+	private void submitMessage(Submission submission)
 	{
-		assert(sessionReady_ && !turnInProgress,
-			"Copilot submission requires a ready idle session");
-		turnInProgress = true;
-		nextItemIndex = 0;
-		activeTextItem = ActiveTextItem.init;
-		activeTools = null;
-		nestedTurnScopes_ = null;
-		inFlightMessages ~= submission;
-		expectedUserMessages ~= submission;
-
 		SessionSendParams params;
 		params.sessionId = sessionId;
 		params.prompt = submission.text;
+		void failed(Exception error)
+		{
+			apply(() {
+				applyReceipt(submission, ledger.replyFailed(submission), error);
+				drainSdkEvents();
+			});
+		}
 		try
 		{
 			server.sendRequest("session.send", toJson(params))
 				.then((JsonRpcResponse response) {
-					if (response.isError && submission.nativeEchoSeen)
-						assert(false, "Copilot rejected a submission it already echoed");
 					if (!alive_)
 						return;
-					removeInFlightMessage(submission);
 					if (response.isError)
 					{
-						removeExpectedUserMessage(submission);
-						resetRejectedSubmission();
-						rejectSubmission(submission,
-							new Exception(response.error.get.message));
-						drainPendingMessages();
+						failed(new Exception(response.error.get.message));
 						return;
 					}
-					fulfillSubmission(submission);
-				}, (Exception e) {
-					// Transport retirement leaves written submissions to confirmed exit.
-					if (server.dead || !alive_)
-						return;
-					removeInFlightMessage(submission);
-					removeExpectedUserMessage(submission);
-					resetRejectedSubmission();
-					rejectSubmission(submission, e);
-					drainPendingMessages();
+					@JSONPartial static struct SendResult { string messageId; }
+					auto messageId = jsonParse!SendResult(response.result.toJson()).messageId;
+					apply(() {
+						if (!nativeSessionPersisted_ && !firstPromptMessageId_.length)
+						{
+							firstPromptMessageId_ = messageId;
+							startFirstPromptWatch();
+						}
+						handleSuccessfulSendReply(submission, messageId);
+						drainSdkEvents();
+					});
+				}, (Exception error) {
+					// Transport retirement settles written submissions at confirmed exit.
+					if (!server.dead && alive_)
+						failed(error);
 				}).ignoreResult();
 		}
-		catch (Exception e)
+		catch (Exception error)
 		{
-			assert(!submission.nativeEchoSeen,
-				"Copilot synchronous send failure followed a native echo");
-			removeInFlightMessage(submission);
-			removeExpectedUserMessage(submission);
-			resetRejectedSubmission();
-			rejectSubmission(submission, e);
-			drainPendingMessages();
+			failed(error);
 		}
 	}
 
@@ -1728,6 +1611,26 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
+	{
+		return enqueueSubmission(content, correlationId, isContextBootstrap, SubmissionOrigin.internal);
+	}
+
+	package(cydo) Promise!AgentSubmissionReceipt sendBrowserMessage(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, Exception delegate() decideReceipt)
+	{
+		assert(decideReceipt);
+		return enqueueSubmission(content, correlationId, isContextBootstrap, SubmissionOrigin.browser, decideReceipt);
+	}
+
+	version (unittest) private Promise!AgentSubmissionReceipt sendBrowserMessage(const(ContentBlock)[] content,
+		string correlationId = null, bool isContextBootstrap = false)
+	{
+		return sendBrowserMessage(content, correlationId, isContextBootstrap, () => null);
+	}
+
+	private Promise!AgentSubmissionReceipt enqueueSubmission(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, SubmissionOrigin origin,
+		Exception delegate() decideReceipt = null)
 	{
 		if (inputClosed)
 			return reject!AgentSubmissionReceipt(new Exception(
@@ -1741,11 +1644,9 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			else throw new Exception("Unsupported content block type for Copilot: " ~ b.type);
 		}
 
-		auto submission = new PendingMessage(content, text, correlationId,
-			isContextBootstrap);
-
-		pendingMessages ~= submission;
-		drainPendingMessages();
+		auto submission = new Submission(text, correlationId, isContextBootstrap, origin);
+		submission.decideReceipt = decideReceipt;
+		apply(() { ledger.enqueue(submission); });
 		return submission.promise;
 	}
 
@@ -1753,16 +1654,14 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	{
 		if (inputClosed)
 			return reject!void(new Exception("Copilot session input is closed"));
-		enforce(pendingCorrection_ is null, "Copilot session already has a correction to deliver");
-		auto correction = new PendingCorrection(wrapKnownSystemMessage(
+		enforce(ledger.correction is null, "Copilot session already has a correction to deliver");
+		auto correction = new Correction(wrapKnownSystemMessage(
 			systemKeyword_, KnownSystemMessageKind.abortedToolCallCorrection, text));
-		pendingCorrection_ = correction;
-		if (sessionReady_)
-			deliverCorrection();
+		apply(() { ledger.beginCorrection(correction); });
 		return correction.result;
 	}
 
-	private void deliverCorrection()
+	private void deliverCorrection(Correction correction)
 	{
 		static struct ImportConversation
 		{
@@ -1775,7 +1674,6 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			string sessionId;
 			UserMessage[] events;
 		}
-		auto correction = pendingCorrection_;
 		ImportConversation.UserMessage message;
 		message.data.content = correction.content;
 		server.sendRequest("session.history.importConversation",
@@ -1790,16 +1688,26 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			(Exception error) { settleCorrection(correction, error); }).ignoreResult();
 	}
 
-	private void settleCorrection(PendingCorrection correction, Exception error)
+	private void settleCorrection(Correction correction, Exception error)
 	{
-		if (pendingCorrection_ !is correction)
+		if (ledger.correction !is correction || (error && server.dead))
 			return;
-		pendingCorrection_ = null;
-		if (error is null)
-			correction.result.fulfill();
-		else
-			correction.result.reject(error);
-		drainPendingMessages();
+		apply(() {
+			// The pinned import RPC returns void and supplies no ID to correlate
+			// asynchronous notices. Only its own RPC error can reject delivery.
+			if (ledger.correctionReply(correction, error is null))
+				publishConfirmedCorrection(correction);
+			else if (error && !correction.cancelled)
+				correction.result.reject(error);
+		});
+	}
+
+	private void publishConfirmedCorrection(Correction correction)
+	{
+		if (onLiveHistoryEvent)
+			onLiveHistoryEvent(correction.echoNativeId);
+		publish(correction.echoRows);
+		correction.result.fulfill();
 	}
 
 	void invalidatePendingSubmittedMessages()
@@ -1807,15 +1715,13 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 		if (!alive_)
 			return;
 		auto error = new SubmissionHistoryCancelled("Copilot message submission was invalidated");
-		rejectQueuedMessages(error);
-		foreach (submission; expectedUserMessages)
-		{
-			submission.cancelled = true;
-			rejectSubmission(submission, error);
-		}
-		foreach (submission; inFlightMessages)
-			if (submission.nativeEchoSeen && !submission.settled)
-				fulfillSubmission(submission);
+		apply(() {
+			auto cancelled = ledger.invalidate();
+			foreach (submission; cancelled.submissions)
+				submission.promise.reject(error);
+			if (cancelled.correction)
+				cancelled.correction.result.reject(error);
+		});
 	}
 
 	@property bool supportsImages() const { return false; }
@@ -1828,7 +1734,7 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 
 	private void abortTurn()
 	{
-		if (server.inputClosed || sessionId.length == 0)
+		if (server.state != SdkProcess.State.ready || server.inputClosed || sessionId.length == 0)
 			return;
 		SessionIdParams abortP;
 		abortP.sessionId = sessionId;
@@ -1845,6 +1751,7 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	{
 		if (!server.kill())
 			return false;
+		killed_ = true;
 		return true;
 	}
 
@@ -1853,7 +1760,13 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 		server.thawForEnd();
 		if (inputClosed && mode != EndMode.terminate)
 			return;
-		closing_ = true;
+		orderlyStop_ = true;
+		apply(() {
+			closing_ = true;
+			foreach (submission; ledger.closeQueue())
+				submission.promise.reject(new Exception(
+					"Copilot session closed before accepting message submission"));
+		});
 		scope (exit)
 		{
 			if (mode == EndMode.terminate)
@@ -1861,8 +1774,6 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			else
 				server.shutdown();
 		}
-		rejectQueuedMessages(new Exception(
-			"Copilot session closed before accepting message submission"));
 		if (mode != EndMode.terminate)
 			abortTurn();
 		beginEnding(EndingCause.requested, "ending Copilot session");
@@ -1933,14 +1844,98 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			callback(sessionId);
 	}
 
-	private void notifyNativeSessionPersisted()
+	private void enablePause()
+	{
+		pauseReady_ = true;
+		if (pauseAvailabilityChanged !is null)
+			server.whenLaunchSettled(pauseAvailabilityChanged);
+	}
+
+	private void notifyNativeSessionPersisted(bool resumed = false)
 	{
 		if (nativeSessionPersisted_)
 			return;
 		nativeSessionPersisted_ = true;
+		firstPromptMessageId_ = null;
+		stopFirstPromptWatch();
 		if (nativeSessionPersistedHandler_)
 			nativeSessionPersistedHandler_(sessionId);
+		// Offer Pause only after the native ID is persisted. Resumed sessions
+		// already have an ID and become ready after their init is published.
+		if (!resumed)
+			output_.afterHeld(&enablePause);
 	}
+
+	private void startFirstPromptWatch()
+	{
+		import std.file : exists;
+
+		if (!firstPromptJournalPath_.length)
+			return;
+		// CLI 1.0.123 flushed the first prompt of a stalled turn after the
+		// last SDK event in all five stalled-turn probe runs, and a
+		// completed-turn flush can follow idle. Keep watching until the ID
+		// is confirmed or the session exits. Only the SDK read is evidence.
+		if (cancelFirstPromptWatch_ is null)
+			cancelFirstPromptWatch_ = watchCopilotJournal(firstPromptJournalPath_, &confirmFirstPromptPersisted);
+		if (exists(firstPromptJournalPath_))
+			confirmFirstPromptPersisted();
+	}
+
+	private void stopFirstPromptWatch()
+	{
+		if (auto stop = cancelFirstPromptWatch_)
+		{
+			cancelFirstPromptWatch_ = null;
+			stop();
+		}
+	}
+
+	private void acceptFirstPromptEvidence(SdkEvent[] events)
+	{
+		import std.algorithm : any;
+
+		if (firstPromptMessageId_.length
+			&& events.any!(event => !event.ephemeral && event.type == "user.message"
+				&& jsonParse!CpUserMsgData(event.data.toJson()).messageId == firstPromptMessageId_))
+			notifyNativeSessionPersisted();
+	}
+
+	private void confirmFirstPromptPersisted()
+	{
+		if (inputClosed || nativeSessionPersistedHandler_ is null || !firstPromptMessageId_.length)
+			return;
+		if (firstPromptRead_ !is null)
+		{
+			firstPromptWakePending_ = true;
+			return;
+		}
+		// In the Copilot CLI 1.0.123 completion probe, the first prompt
+		// reached disk at turn end, 27.9–51.4 ms after its live echo.
+		firstPromptRead_ = readPersistedEvents(server, sessionId).then((SdkEvent[] events) {
+			// A read already in flight can prove the session resumable
+			// even after Kill is requested, while this session owns the task.
+			if (alive_)
+				acceptFirstPromptEvidence(events);
+		}, (Exception error) {
+			tracef("Could not verify the first persisted Copilot prompt: %s", error.msg);
+		});
+		firstPromptRead_.then(() {
+			firstPromptRead_ = null;
+			const woke = firstPromptWakePending_;
+			firstPromptWakePending_ = false;
+			if (woke)
+				confirmFirstPromptPersisted();
+		}).ignoreResult();
+	}
+
+	private Promise!void confirmFirstPromptAtExit()
+	{
+		auto pending = firstPromptRead_ is null ? resolve() : firstPromptRead_;
+		return pending.then(() => readFirstPromptAfterExit_())
+			.then(&acceptFirstPromptEvidence);
+	}
+
 	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
@@ -1961,91 +1956,133 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 		if (replayMode)
 			return;
 
-		import cydo.protocol : parseIso8601Timestamp;
-		currentEventTs_ = parseIso8601Timestamp(event.timestamp);
-		auto data = JSONFragment(event.data.toJson());
-		currentRawJson_ = data.json;
+		if (event.type == "user.message")
+			assert(event.id !in matchedUserEchoIds, "Copilot repeated a native user echo");
+		pendingSdkEvents ~= event;
+		drainSdkEvents();
+	}
+
+	private static string submissionIdFor(SdkEvent event)
+	{
 		switch (event.type)
 		{
-			case "assistant.turn_start":
-				handleTurnStart(event.id);
-				emitEvent(toJson(TurnWorkingEvent()), toJson(event));
-				break;
-			case "assistant.message_delta":
-				handleMessageDelta(data);
-				break;
-			case "assistant.message":
-				handleAssistantMessage(event.id, data);
-				break;
-			case "assistant.reasoning_delta":
-				handleReasoningDelta(data);
-				break;
-			case "tool.execution_start":
-				handleToolExecutionStart(data);
-				break;
-			case "tool.execution_complete":
-				handleToolExecutionComplete(data);
-				break;
 			case "user.message":
-				handleUserMessage(event.id, data);
-				break;
-			case "assistant.turn_end":
-				handleAssistantTurnEnd();
-				break;
-			case "abort":
-				turnAborted = turnInProgress;
-				break;
-			case "session.idle":
-				handleSessionIdle();
-				break;
-			case "session.resume":
-				handleSessionResume(data);
-				break;
+				return jsonParse!CpUserMsgData(event.data.toJson()).messageId;
 			case "session.warning":
-				emitEvent(toJson(jsonParse!CpSessionWarning(data.json).notice(event.id)), currentRawJson_);
-				break;
+				const warning = jsonParse!CpWarning(event.data.toJson());
+				return warning.warningType == "policy_blocked" ? warning.originatingMessageId : null;
 			case "session.error":
-				handleSessionError(data);
-				break;
-			case "subagent.started":
-				handleSubagentStarted(data);
-				break;
-			case "session.start":
-			case "commands.changed":
-			case "pending_messages.modified":
-			case "session.title_changed":
-			case "session.tools_updated":
-			case "session.usage_info":
-			case "assistant.streaming_delta":
-			case "assistant.usage":
-			case "permission.completed":
-			case "session.managed_settings_resolved":
-			case "session.skills_loaded":
-			case "session.mcp_servers_loaded":
-			case "session.mcp_server_tools_loaded":
-			case "session.mcp_server_status_changed":
-			case "session.custom_agents_updated":
-			case "instruction.update":
-			case "system.message":
-			case "model.call_start":
-			case "model.model_call_started":
-			case "model.call_finished":
-			case "model.call_final_result":
-			case "assistant.message_start":
-			case "assistant.tool_call_delta":
-			case "assistant.idle":
-			case "session.usage_checkpoint":
-			case "session.indexed_search":
-			case "prompt_cache_prefix_change":
-			case "session.info":
-			case "agent.interrupted":
-			case "session.background_tasks_changed":
-				break;
+				@JSONPartial static struct Failure { string originatingMessageId; }
+				return jsonParse!Failure(event.data.toJson()).originatingMessageId;
 			default:
-				emitEvent(makeUnrecognizedEvent(
-					"unknown copilot event: " ~ event.type), currentRawJson_);
-				break;
+				return null;
 		}
+	}
+
+	private void drainSdkEvents()
+	{
+		while (pendingSdkEvents.length)
+		{
+			auto event = pendingSdkEvents[0];
+			if (event.type == "user.message")
+				assert(event.id !in matchedUserEchoIds, "Copilot repeated a native user echo");
+			auto messageId = submissionIdFor(event);
+			if (messageId.length && ledger.awaitingReply(messageId))
+				return;
+			pendingSdkEvents = pendingSdkEvents[1 .. $];
+			handleReadyEvent(event, messageId);
+		}
+	}
+
+	private void handleReadyEvent(SdkEvent event, string messageId)
+	{
+
+		if (event.type == "session.idle")
+		{
+			assert(event.ephemeral && event.parentId.length, "Copilot idle has no durable parent");
+			if (!core.runOpen || event.parentId != core.lastDurableId)
+				return;
+		}
+
+		apply(() {
+			if (messageId.length && event.type != "user.message")
+				if (auto submission = ledger.findReplied(messageId))
+				{
+					const kind = event.type == "session.warning"
+						? SubmissionTerminal.blocked : SubmissionTerminal.failed;
+					const effect = ledger.terminal(submission, kind);
+					// The receipt did not become a conversation prompt. The
+					// next send can provide the first persistable receipt.
+					if (firstPromptMessageId_ == messageId)
+						firstPromptMessageId_ = null;
+					@JSONPartial static struct Failure { string message; }
+					auto error = effect == ReceiptEffect.reject
+						? new Exception(jsonParse!Failure(event.data.toJson()).message) : null;
+					applyReceipt(submission, effect, error);
+				}
+			if (event.ephemeral)
+			{
+				switch (event.type)
+				{
+					case "assistant.message_delta":
+						publish(core.streamText(event));
+						break;
+					case "assistant.reasoning_delta":
+						publish(core.streamReasoning(event));
+						break;
+					case "session.idle":
+						auto rows = core.endRun(event);
+						confirmFirstPromptPersisted();
+						if (auto callback = toolCallsAbandonedHandler_)
+							output_.afterHeld(callback);
+						publish(rows);
+						break;
+					case "session.warning":
+						publish([sessionWarning(event, translatedSource(event))]);
+						break;
+					case "session.error":
+						publish([sessionError(event)]);
+						break;
+					case "user.message":
+					case "assistant.turn_start":
+					case "assistant.turn_end":
+					case "assistant.message":
+					case "assistant.reasoning":
+					case "tool.execution_start":
+					case "tool.execution_complete":
+					case "abort":
+					case "subagent.started":
+						assert(false, "Copilot streamed a durable event ephemerally: " ~ event.type);
+					default:
+						publish(ignored(event));
+						break;
+				}
+				return;
+			}
+			auto rows = core.feed(event);
+			switch (event.type)
+			{
+				case "user.message":
+					handleUserMessage(event, rows);
+					break;
+				case "assistant.turn_start":
+					if (!jsonParse!CpScope(event.data.toJson()).parentToolCallId.length)
+						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+					break;
+				case "session.start":
+					// The live session publishes its init from the startup response.
+					break;
+				default:
+					if (onLiveHistoryEvent && rows.length == 1)
+					{
+						const type = translatedEventHead(rows[0].translated).type;
+						if (type == "agent/notice" || type == "agent/unrecognized")
+							onLiveHistoryEvent(event.id);
+					}
+					publish(rows);
+					break;
+			}
+		});
 	}
 
 	Nullable!SdkPermissionResult permissionEventDecision()
@@ -2054,23 +2091,6 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			return Nullable!SdkPermissionResult.init;
 		return Nullable!SdkPermissionResult(ending_.begun || inputClosed
 			? SdkPermissionResult.denied : SdkPermissionResult("approve-once"));
-	}
-
-	/// Handle subagent.started — set the current sub-agent parent context
-	/// so subsequent text/thinking/tool events are nested under the parent
-	/// task tool call.
-	private void handleSubagentStarted(JSONFragment data)
-	{
-		@JSONPartial static struct SubagentStarted
-		{
-			string toolCallId;
-			string agentName;
-		}
-		SubagentStarted sa;
-		try sa = jsonParse!SubagentStarted(data.json);
-		catch (Exception) return;
-
-		currentSubagentParent_ = sa.toolCallId;
 	}
 
 	void handleStderr(string line)
@@ -2082,8 +2102,12 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 	private void recordStartupFailure(Exception error)
 	{
 		startupFailure_ = error.msg;
-		// Queued submissions cannot reach the wire after setup fails.
-		rejectQueuedMessages(error);
+		apply(() {
+			closing_ = true;
+			closeWrites(error, error);
+		});
+		if (startupError_ is null)
+			startupError_ = error;
 	}
 
 	void handleStartupFailure(Exception error)
@@ -2107,11 +2131,19 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 
 	void handleExit(int status)
 	{
-		alive_ = false;
-		if (pendingCorrection_ !is null)
-			settleCorrection(pendingCorrection_, new Exception("Copilot session exited before delivering correction"));
-		rejectUnsettledMessages(new Exception(
-			"Copilot session exited before accepting message submission"));
+		stopFirstPromptWatch();
+		apply(() {
+			alive_ = false;
+			pendingSdkEvents = null;
+			publish(core.interruptRun());
+			if (!sessionReady_ && historyReady_ !is null)
+			{
+				historyReady_.reject(historyStartupError());
+				historyReady_ = null;
+			}
+			closeWrites(new Exception("Copilot session exited before accepting message submission"),
+				new Exception("Copilot session exited before delivering correction"));
+		});
 		if (startupFailure_ is null)
 			beginEnding(EndingCause.exited, "Copilot session exited");
 		else
@@ -2120,367 +2152,127 @@ class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrectio
 			return;
 		auto cb = exitHandler_;
 		exitHandler_ = null;
-		output_.afterHeld(() { cb(status); });
+		void finish() { output_.afterHeld(() { cb(status); }); }
+		if (status == 0 && orderlyStop_ && !killed_ && firstPromptMessageId_.length
+			&& readFirstPromptAfterExit_ !is null && nativeSessionPersistedHandler_ !is null)
+			confirmFirstPromptAtExit().then(&finish, (Exception error) {
+				warningf("Could not verify the first persisted Copilot prompt after exit: %s", error.msg);
+				finish();
+			}).ignoreResult();
+		else
+			finish();
+	}
+
+	private void closeWrites(Exception sendError, Exception correctionError)
+	{
+		auto closed = ledger.close();
+		foreach (submission; closed.submissions)
+			submission.promise.reject(sendError);
+		if (closed.correction)
+			closed.correction.result.reject(correctionError);
 	}
 
 	// ----- Event handlers -----
 
-	private void emitEvent(string translated, string rawJson = null)
+	private void emitEvent(string translated)
 	{
-		output_.publish(TranslatedEvent(translated, rawJson.length > 0 ? rawJson : null, currentEventTs_));
+		output_.publish(TranslatedEvent(translated, null));
 	}
 
-	private void handleTurnStart(string eventId)
+	private void publish(TranslatedEvent[] rows)
 	{
-		assert(eventId.length > 0, "Copilot assistant.turn_start has no native ID");
-		assert(currentAssistantMessageId_.length == 0,
-			"Copilot assistant message ID leaked into the next sub-turn");
-		turnAborted = false;
-		turnInProgress = true;
-		nextItemIndex = 0;
-		activeTextItem = ActiveTextItem.init;
-		activeTools = null;
-		nestedTurnScopes_ = null;
-		currentSubagentParent_ = null;
-		activeTurnNamespace_ = sessionId ~ "-" ~ eventId;
-	}
-
-	private void handleMessageDelta(JSONFragment data)
-	{
-		@JSONPartial static struct MsgDelta { string deltaContent; }
-		MsgDelta d;
-		try d = jsonParse!MsgDelta(data.json);
-		catch (Exception) return;
-
-		auto text = d.deltaContent;
-
-		// Start a new text item if we don't have an active one.
-		if (activeTextItem.type != "text")
+		foreach (row; rows)
 		{
-			finalizeActiveTextItem();
-			assert(activeTurnNamespace_.length > 0, "Copilot text delta has no active turn namespace");
-			auto id = "cp-text-" ~ activeTurnNamespace_ ~ "-" ~ to!string(nextItemIndex++);
-			activeTextItem = ActiveTextItem(id, "text", "", currentSubagentParent_);
-			ItemStartedEvent textStartEv;
-			textStartEv.item_id            = id;
-			textStartEv.item_type          = "text";
-			textStartEv.parent_tool_use_id = currentSubagentParent_;
-			emitEvent(toJson(textStartEv), currentRawJson_);
-			recordNestedTurnOutput(textStartEv.parent_tool_use_id);
-		}
-
-		activeTextItem.text ~= text;
-
-		if (text.length > 0)
-		{
-			ItemDeltaEvent textDeltaEv;
-			textDeltaEv.item_id    = activeTextItem.id;
-			textDeltaEv.delta_type = "text_delta";
-			textDeltaEv.content    = text;
-			emitEvent(toJson(textDeltaEv), currentRawJson_);
+			if (translatedEventHead(row.translated).type == "turn/result")
+				ledger.closeTurn();
+			if (row.turnBoundary.anchor.length)
+				scopeContentChanged = true;
+			output_.publish(row);
 		}
 	}
 
-	private void handleReasoningDelta(JSONFragment data)
+	private void handleUserMessage(SdkEvent event, TranslatedEvent[] rows)
 	{
-		@JSONPartial static struct ReasoningDelta { string deltaContent; }
-		ReasoningDelta d;
-		try d = jsonParse!ReasoningDelta(data.json);
-		catch (Exception) return;
-
-		auto text = d.deltaContent;
-
-		// Start a new thinking item if we don't have an active one.
-		if (activeTextItem.type != "thinking")
+		assert(event.id.length && event.id !in matchedUserEchoIds,
+			"Copilot user echo must have a unique native ID");
+		matchedUserEchoIds[event.id] = true;
+		const message = jsonParse!CpUserMsgData(event.data.toJson());
+		if (isImportedCorrection(message))
 		{
-			finalizeActiveTextItem();
-			assert(activeTurnNamespace_.length > 0, "Copilot thinking delta has no active turn namespace");
-			auto id = "cp-think-" ~ activeTurnNamespace_ ~ "-" ~ to!string(nextItemIndex++);
-			activeTextItem = ActiveTextItem(id, "thinking", "", currentSubagentParent_);
-			ItemStartedEvent thinkStartEv;
-			thinkStartEv.item_id            = id;
-			thinkStartEv.item_type          = "thinking";
-			thinkStartEv.parent_tool_use_id = currentSubagentParent_;
-			emitEvent(toJson(thinkStartEv), currentRawJson_);
-			recordNestedTurnOutput(thinkStartEv.parent_tool_use_id);
-		}
-
-		activeTextItem.text ~= text;
-
-		if (text.length > 0)
-		{
-			ItemDeltaEvent thinkDeltaEv;
-			thinkDeltaEv.item_id    = activeTextItem.id;
-			thinkDeltaEv.delta_type = "thinking_delta";
-			thinkDeltaEv.content    = text;
-			emitEvent(toJson(thinkDeltaEv), currentRawJson_);
-		}
-	}
-
-	private void handleToolExecutionStart(JSONFragment data)
-	{
-		@JSONPartial static struct ToolStart
-		{
-			string toolCallId;
-			string toolName;
-			string parentToolCallId;
-			JSONFragment arguments;
-		}
-		ToolStart ts;
-		try ts = jsonParse!ToolStart(data.json);
-		catch (Exception) return;
-
-		// Finalize any active text/thinking item (tools don't interrupt each other).
-		finalizeActiveTextItem();
-
-		import std.algorithm : startsWith;
-
-		auto id = ts.toolCallId;
-		auto name = ts.toolName;
-		string toolServer;
-		string toolSource;
-		if (name.startsWith("cydo-"))
-		{
-			toolServer = "cydo";
-			toolSource = "mcp";
-			name = name[5 .. $];
-		}
-		string inputJson = ts.arguments.json !is null && ts.arguments.json.length > 0
-			? ts.arguments.json : "{}";
-
-		activeTools[id] = ToolItem(id, name, inputJson, "", ts.parentToolCallId);
-
-		ItemStartedEvent toolStartEv;
-		toolStartEv.item_id            = id;
-		toolStartEv.item_type          = "tool_use";
-		toolStartEv.name               = name;
-		if (toolServer.length > 0) { toolStartEv.tool_server = toolServer; toolStartEv.tool_source = toolSource; }
-		toolStartEv.parent_tool_use_id = ts.parentToolCallId;
-		toolStartEv.input              = JSONFragment(inputJson);
-		emitEvent(toJson(toolStartEv), currentRawJson_);
-		recordNestedTurnOutput(toolStartEv.parent_tool_use_id);
-
-		// Emit the full input as a single input_json_delta so the UI can
-		// display it during streaming.
-		bool emptyObject;
-		try
-		{
-			auto arguments = jsonParse!(Nullable!(JSONFragment[string]))(inputJson);
-			emptyObject = !arguments.isNull && arguments.get.length == 0;
-		}
-		catch (Exception) {}
-
-		if (!emptyObject)
-		{
-			ItemDeltaEvent inputDeltaEv;
-			inputDeltaEv.item_id    = id;
-			inputDeltaEv.delta_type = "input_json_delta";
-			inputDeltaEv.content    = inputJson;
-			emitEvent(toJson(inputDeltaEv), currentRawJson_);
-		}
-	}
-
-	private void handleToolExecutionComplete(JSONFragment data)
-	{
-		@JSONPartial static struct ToolComplete { string toolCallId; bool success; JSONFragment result; }
-		ToolComplete tc;
-		try tc = jsonParse!ToolComplete(data.json);
-		catch (Exception) return;
-
-		auto p = tc.toolCallId in activeTools;
-		if (p is null)
-			return;
-
-		// Extract result text: may be a plain string or an object with a
-		// "content" / "detailedContent" field (e.g. bash tool results).
-		string resultText = extractResultText(tc.result);
-		if (resultText.length > 0)
-			p.text = resultText;
-
-		// Emit item/completed with final input.
-		ItemCompletedEvent tcCompEv;
-		tcCompEv.item_id = p.id;
-		tcCompEv.input   = JSONFragment(p.input.length > 0 ? p.input : `{}`);
-		emitEvent(toJson(tcCompEv), currentRawJson_);
-		// Emit item/result with tool output.
-		ItemResultEvent tcResEv;
-		tcResEv.item_id = p.id;
-		tcResEv.content = JSONFragment(toJson(p.text));
-		tcResEv.is_error = !tc.success;
-		tcResEv.tool_result = extractStructuredToolResult(tc.result);
-		emitEvent(toJson(tcResEv), currentRawJson_);
-		activeTools.remove(tc.toolCallId);
-	}
-
-	private void handleAssistantMessage(string eventId, JSONFragment data)
-	{
-		assert(eventId.length > 0, "Copilot assistant.message has no native ID");
-		assert(currentAssistantMessageId_.length == 0,
-			"Copilot sub-turn produced multiple assistant.message events");
-		currentAssistantMessageId_ = eventId;
-	}
-
-	private void handleUserMessage(string eventId, JSONFragment data)
-	{
-		assert(eventId.length > 0, "Copilot user.message has no native ID");
-		if (eventId in matchedUserEchoIds)
-			assert(false, "Copilot repeated a native user echo: " ~ eventId);
-		auto message = jsonParse!CpUserMsgData(data.json);
-		auto correction = correctionItem(eventId, message);
-		if (correction.length != 0)
-		{
-			assert(pendingCorrection_ !is null && message.content == pendingCorrection_.content,
-				"Copilot correction echo has no matching import");
-			matchedUserEchoIds[eventId] = true;
-			emitEvent(correction, currentRawJson_);
+			auto correction = ledger.correction;
+			if (ledger.correctionEcho(message.content, event.id, rows))
+				publishConfirmedCorrection(correction);
 			return;
 		}
-		assert(expectedUserMessages.length > 0,
-			"Copilot user.message has no queued originating send");
-		auto submission = expectedUserMessages[0];
-		assert(message.content == submission.text,
-			"Copilot user.message content differs from its originating send");
+
+		auto submission = ledger.findReplied(message.messageId);
+		auto effect = ledger.echo(submission, event.id);
+		publish(rows[0 .. $ - 1]);
 		if (submission.cancelled)
-		{
-			expectedUserMessages = expectedUserMessages[1 .. $];
-			matchedUserEchoIds[eventId] = true;
-			return;
-		}
-		ContentBlock content;
-		content.type = "text";
-		content.text = message.content;
-		ItemStartedEvent userEv;
-		userEv.item_id = "cp-user-" ~ eventId;
-		userEv.item_type = "user_message";
-		userEv.content = [content];
-		userEv.uuid = eventId;
-		userEv.correlation_id = submission.correlationId;
-		auto translated = TranslatedEvent(toJson(userEv), currentRawJson_,
-			currentEventTs_, 0, submission.isContextBootstrap);
-		matchedUserEchoIds[eventId] = true;
-		submission.nativeEchoSeen = true;
-		expectedUserMessages = expectedUserMessages[1 .. $];
-		output_.publishEcho(submission.echoBarrier, translated);
-	}
-
-	private void handleSessionResume(JSONFragment data)
-	{
-		// Replay complete — re-enable live event processing.
-		replayMode = false;
-	}
-
-	private void handleSessionError(JSONFragment data)
-	{
-		@JSONPartial static struct SessErr { string message; }
-		SessErr se;
-		try se = jsonParse!SessErr(data.json);
-		catch (Exception) {}
-		ProcessStderrEvent sessErrEv;
-		sessErrEv.text = "Copilot error: " ~ se.message;
-		emitEvent(toJson(sessErrEv), currentRawJson_);
-	}
-
-	// ----- Turn completion -----
-
-	private void recordNestedTurnOutput(string parent)
-	{
-		if (parent.length > 0 && !nestedTurnScopes_.canFind(parent))
-			nestedTurnScopes_ ~= parent;
-	}
-
-	private void finalizeTurnItemsAndEmitStop(string uuid)
-	{
-		// Finalize any still-active text/thinking item.
-		finalizeActiveTextItem();
-		// Finalize any remaining in-flight tools (shouldn't happen normally,
-		// but cleans up if turn ends before tool.execution_complete arrives).
-		finalizeAllTools();
-
-		foreach (parent; nestedTurnScopes_)
-		{
-			TurnStopEvent nestedStop;
-			nestedStop.model = model;
-			nestedStop.parent_tool_use_id = parent;
-			emitEvent(toJson(nestedStop), currentRawJson_);
-		}
-
-		if (uuid.length > 0)
-		{
-			TurnStopEvent tsEv;
-			tsEv.model = model;
-			tsEv.uuid = uuid;
-			emitEvent(toJson(tsEv), currentRawJson_);
-		}
-		nestedTurnScopes_ = null;
-	}
-
-	private void handleAssistantTurnEnd()
-	{
-		assert(currentAssistantMessageId_.length > 0,
-			"Copilot assistant.turn_end has no assistant.message identity");
-		finalizeTurnItemsAndEmitStop(currentAssistantMessageId_);
-		currentAssistantMessageId_ = null;
-	}
-
-	private void handleSessionIdle()
-	{
-		if (auto callback = toolCallsAbandonedHandler_)
-			output_.afterHeld(callback);
-		finalizeTurnItemsAndEmitStop(currentAssistantMessageId_);
-		currentAssistantMessageId_ = null;
-		turnInProgress = false;
-
-		// Include the last text item as "result" so extractResultText can retrieve it.
-		TurnResultEvent trEv;
-		trEv.subtype        = "success";
-		if (turnAborted)
-			trEv.end_reason = TurnEndReason.interrupted;
-		turnAborted = false;
-		trEv.is_error       = false;
-		trEv.num_turns      = 1;
-		trEv.duration_ms    = 0;
-		trEv.result         = lastResultText;
-		trEv.usage          = UsageInfo(0, 0);
-		emitEvent(toJson(trEv), currentRawJson_);
-		lastResultText = null;
-
-		// Drain one pending message after the preceding turn has completed.
-		drainPendingMessages();
-	}
-
-	/// Finalize the active text/thinking item: emit item/completed.
-	/// No-op if there is no active text item.
-	private void finalizeActiveTextItem()
-	{
-		if (activeTextItem.type.length == 0)
 			return;
 
-		if (activeTextItem.type == "text")
-			lastResultText = activeTextItem.text;
-		ItemCompletedEvent finTextEv;
-		finTextEv.item_id = activeTextItem.id;
-		finTextEv.text    = activeTextItem.text;
-		emitEvent(toJson(finTextEv), currentRawJson_);
-
-		activeTextItem = ActiveTextItem.init;
+		assert(rows.length);
+		auto row = rows[$ - 1];
+		auto user = jsonParse!ItemStartedEvent(row.translated);
+		user.correlation_id = submission.correlationId;
+		row.translated = toJson(user);
+		row.isContextBootstrap = submission.isContextBootstrap;
+		applyReceipt(submission, effect);
+		if (onLiveHistoryEvent)
+			onLiveHistoryEvent(event.id);
+		output_.publishEcho(submission.echoBarrier, row);
+		scopeContentChanged = true;
 	}
 
-	/// Finalize all remaining in-flight tools (at turn end).
-	private void finalizeAllTools()
+}
+
+private void delegate() watchCopilotJournal(string path, void delegate() wake)
+{
+	import ae.sys.inotify : INotify;
+	import cydo.foundation.platform.inotify : RefCountedINotify;
+	import std.file : exists;
+	import std.path : baseName, dirName;
+
+	static RefCountedINotify watches;
+	Nullable!(RefCountedINotify.Handle) handle;
+	void remove()
 	{
-		foreach (ref tool; activeTools)
-		{
-			ItemCompletedEvent finToolEv;
-			finToolEv.item_id = tool.id;
-			finToolEv.input   = JSONFragment(tool.input.length > 0 ? tool.input : `{}`);
-			emitEvent(toJson(finToolEv), currentRawJson_);
-			ItemResultEvent finResEv;
-			finResEv.item_id = tool.id;
-			finResEv.content = JSONFragment(toJson(tool.text));
-			emitEvent(toJson(finResEv), currentRawJson_);
-		}
-		activeTools = null;
+		watches.remove(handle.get);
+		handle.nullify();
 	}
+	void watch()
+	{
+		auto target = path;
+		auto parent = dirName(target);
+		while (!exists(parent))
+		{
+			target = parent;
+			parent = dirName(target);
+		}
+		const nameToWatch = baseName(target);
+		handle = watches.add(parent,
+			INotify.Mask.create | INotify.Mask.movedTo | INotify.Mask.modify | INotify.Mask.closeWrite,
+			(in char[] name, INotify.Mask, uint) {
+				if (name != nameToWatch)
+					return;
+				if (target != path)
+				{
+					remove();
+					watch();
+				}
+				if (exists(path))
+					wake();
+			});
+		// The missing directory can appear between finding its parent and
+		// registering the watch. Move the watch down before returning.
+		if (target != path && exists(target))
+		{
+			remove();
+			watch();
+		}
+	}
+	watch();
+	return &remove;
 }
 
 private void startOneShotSession(SdkProcess server, OneShotCopilotSession session,
@@ -2618,6 +2410,17 @@ private final class OneShotCopilotSession : SdkSessionHandler
 
 version (unittest) private final class TestCopilotConnection : IConnection
 {
+	private struct FixtureSend
+	{
+		string requestKey;
+		string messageId;
+		string prompt;
+		bool echoed;
+	}
+	private FixtureSend[] fixtureSends;
+	private string[string] fixtureEchoIds;
+	string lastFixtureDurableId;
+
 	string[] sentMessages;
 	private ReadDataHandler readDataHandler;
 	private DisconnectHandler disconnectHandler;
@@ -2633,6 +2436,13 @@ version (unittest) private final class TestCopilotConnection : IConnection
 		foreach (ref datum; data)
 			datum.enter((contents) { message ~= cast(ubyte[]) contents; });
 		sentMessages ~= cast(string) message;
+		auto request = jsonParse!JsonRpcRequest(sentMessages[$ - 1]);
+		if (request.method == "session.send")
+		{
+			auto key = toJson(request.id);
+			auto prompt = jsonParse!SessionSendParams(request.params.toJson()).prompt;
+			fixtureSends ~= FixtureSend(key, "fixture-send-" ~ key, prompt);
+		}
 	}
 	alias send = IConnection.send;
 
@@ -2666,6 +2476,26 @@ version (unittest) private final class TestCopilotConnection : IConnection
 
 		assert(readDataHandler !is null,
 			"Copilot test connection has no response handler");
+		if (request.method == "session.send")
+		{
+			@JSONPartial static struct FixtureResult { string messageId; }
+			auto nativeId = response.isError ? null : jsonParse!FixtureResult(response.result.toJson()).messageId;
+			auto key = toJson(request.id);
+			foreach (ref send; fixtureSends)
+				if (send.requestKey == key)
+				{
+					if (response.isError)
+						send.echoed = true;
+					else if (nativeId.length)
+					{
+						assert(!send.echoed || send.messageId == nativeId);
+						send.messageId = nativeId;
+					}
+					else
+						response.result = jsonParse!(typeof(response.result))(toJson(["messageId": send.messageId]));
+					break;
+				}
+		}
 		response.id = request.id;
 		readDataHandler(Data(toJson(response).asBytes));
 	}
@@ -2676,6 +2506,39 @@ version (unittest) private final class TestCopilotConnection : IConnection
 
 		assert(readDataHandler !is null,
 			"Copilot test connection has no response handler");
+		// Supply SDK identities for older scripted echoes. Tests that exercise
+		// identity matching supply their own IDs on both wire messages.
+		import std.json : parseJSON, JSONType, JSONValue;
+		auto envelope = parseJSON(message);
+		if (auto params = "params" in envelope.object)
+			if (params.type == JSONType.object)
+				if (auto event = "event" in params.object)
+				{
+					auto ephemeral = "ephemeral" in event.object;
+					if (!ephemeral || !ephemeral.boolean)
+						lastFixtureDurableId = event.object["id"].str;
+					if (event.object["type"].str == "user.message")
+					{
+						auto data = &event.object["data"];
+						if ("messageId" !in data.object && !hasCorrectionSubject((*data)["content"].str))
+						{
+							auto id = event.object["id"].str;
+							auto messageId = fixtureEchoIds.get(id, null);
+							if (!messageId.length)
+								foreach (ref send; fixtureSends)
+									if (!send.echoed && send.prompt == (*data)["content"].str)
+									{
+										send.echoed = true;
+										messageId = send.messageId;
+										fixtureEchoIds[id] = messageId;
+										break;
+									}
+							assert(messageId.length, "Unscripted Copilot test echo");
+							data.object["messageId"] = JSONValue(messageId);
+							message = envelope.toString();
+						}
+					}
+				}
 		readDataHandler(Data(message.asBytes));
 	}
 
@@ -2794,17 +2657,17 @@ unittest
 			emitted ~= event.translated;
 		};
 		auto submission = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "pre-ready")],
+			session.sendBrowserMessage([ContentBlock("text", "pre-ready")],
 				"pre-ready-nonce", true));
 		assertPending(submission);
-		assert(session.pendingMessages.length == 1);
+		assert(session.ledger.queuedCount == 1);
 		assert(connection.sentMessages.length == 0);
 
 		connection.respond(createRequest, acceptedResponse());
 		drainNextTicksAndDueTimers();
 		assertPending(submission);
-		assert(session.sessionReady_ && session.pendingMessages.length == 0
-			&& session.expectedUserMessages.length == 1);
+		assert(session.sessionReady_ && session.ledger.queuedCount == 0
+			&& session.ledger.awaitingEchoCount == 1);
 		assert(emitted.length == 1
 			&& emitted[0].canFind(`"type":"session/init"`));
 		emitted = null;
@@ -2817,7 +2680,7 @@ unittest
 			acceptedResponse(`{"messageId":"accepted-pre-ready"}`));
 		drainNextTicksAndDueTimers();
 		assertAcceptedOnce(submission);
-		assert(session.turnInProgress);
+		assert(session.ledger.unresolvedDispatch);
 		assert(emitted.length == 0,
 			"session.send acceptance fabricated a translated event");
 
@@ -2827,7 +2690,7 @@ unittest
 	}
 
 	// A successful response and its native user echo can be read back-to-back.
-	// The App acceptance continuation must run before either echo is emitted.
+	// The App receipt decision must run before either echo is emitted.
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
@@ -2853,10 +2716,9 @@ unittest
 			correlations ~= user.correlation_id;
 		};
 
-		session.sendMessage([ContentBlock("text", "first prompt")],
-			"first-nonce").then((AgentSubmissionReceipt receipt) {
-			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+		session.sendBrowserMessage([ContentBlock("text", "first prompt")], "first-nonce", false, () {
 			firstAccepted = true;
+			return cast(Exception) null;
 		}).ignoreResult();
 		auto firstRequest = connection.takeRequest("session.send");
 		connection.respond(firstRequest, acceptedResponse());
@@ -2865,11 +2727,10 @@ unittest
 		drainNextTicksAndDueTimers();
 		assert(firstAccepted && correlations == ["first-nonce"]);
 
-		session.handleSessionIdle();
-		session.sendMessage([ContentBlock("text", "second prompt")],
-			"second-nonce").then((AgentSubmissionReceipt receipt) {
-			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+		session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
+		session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce", false, () {
 			secondAccepted = true;
+			return cast(Exception) null;
 		}).ignoreResult();
 		auto secondRequest = connection.takeRequest("session.send");
 		connection.respond(secondRequest, acceptedResponse());
@@ -2894,22 +2755,22 @@ unittest
 		emitted = null;
 
 		auto rejected = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "reject me")], "reject"));
+			session.sendBrowserMessage([ContentBlock("text", "reject me")], "reject"));
 		auto rejectedRequest = connection.takeRequest("session.send");
 		auto successor = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "accept me")], "successor"));
+			session.sendBrowserMessage([ContentBlock("text", "accept me")], "successor"));
 		assertPending(rejected);
 		assertPending(successor);
-		assert(session.pendingMessages.length == 1);
+		assert(session.ledger.queuedCount == 1);
 
 		connection.respond(rejectedRequest,
 			rejectedResponse("session.send rejected"));
 		drainNextTicksAndDueTimers();
 		assertRejectedOnce(rejected, "session.send rejected");
 		assertPending(successor);
-		assert(session.pendingMessages.length == 0
-			&& session.expectedUserMessages.length == 1
-			&& session.turnInProgress);
+		assert(session.ledger.queuedCount == 0
+			&& session.ledger.awaitingEchoCount == 1
+			&& session.ledger.unresolvedDispatch);
 		assert(emitted.length == 0,
 			"session.send rejection fabricated a turn result or acknowledgment");
 
@@ -2937,14 +2798,14 @@ unittest
 		server.registerSession("lifecycle-" ~ label, session);
 
 		auto inFlight = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", label ~ " in flight")],
+			session.sendBrowserMessage([ContentBlock("text", label ~ " in flight")],
 				label ~ "-flight"));
 		auto captured = connection.takeRequest("session.send");
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", label ~ " queued")],
+			session.sendBrowserMessage([ContentBlock("text", label ~ " queued")],
 				label ~ "-queued"));
-		assert(session.expectedUserMessages.length == 1
-			&& session.pendingMessages.length == 1);
+		assert(session.ledger.awaitingEchoCount == 1
+			&& session.ledger.queuedCount == 1);
 
 		loseLifecycle(session);
 		loseLifecycle(session);
@@ -2952,37 +2813,37 @@ unittest
 		assertRejectedOnce(inFlight);
 		assertRejectedOnce(queued);
 		assert(session.alive_ == remainsAlive);
-		assert(session.expectedUserMessages.length == (remainsAlive ? 1 : 0)
-			&& session.pendingMessages.length == 0);
+		assert(session.ledger.awaitingEchoCount == (remainsAlive ? 1 : 0)
+			&& session.ledger.queuedCount == 0);
 
 		if (remainsAlive)
 		{
 			session.onOutput = (TranslatedEvent) { assert(false, "invalidated echo was published"); };
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"echo","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"invalidation in flight"}}}}`);
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"echo","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"invalidation in flight","messageId":"late-invalidation"}}}}`);
 		}
 		connection.respond(captured,
 			acceptedResponse(`{"messageId":"late-` ~ label ~ `"}`));
 		drainNextTicksAndDueTimers();
 		assertRejectedOnce(inFlight);
 		assertRejectedOnce(queued);
-		assert(session.expectedUserMessages.length == 0
-			&& session.pendingMessages.length == 0);
+		assert(session.ledger.awaitingEchoCount == 0
+			&& session.ledger.queuedCount == 0);
 		assert(connection.sentMessages.length == 0,
 			"late response drained or resurrected a submission");
 
 		if (remainsAlive)
 		{
 			session.onOutput = null;
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"idle","timestamp":"2026-01-01T00:00:00Z","type":"session.idle","data":{}}}}`);
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"idle","timestamp":"2026-01-01T00:00:00Z","type":"session.idle","ephemeral":true,"parentId":"echo","data":{}}}}`);
 			auto successor = new TestCopilotSubmissionOutcome(
-				session.sendMessage([ContentBlock("text", "successor")]));
+				session.sendBrowserMessage([ContentBlock("text", "successor")]));
 			auto request = connection.takeRequest("session.send");
 			string[] echoes;
 			session.onOutput = (TranslatedEvent event) {
-				auto item = jsonParse!ItemStartedEvent(event.translated);
-				echoes ~= item.content[0].text;
+				if (translatedEventHead(event.translated).type == "item/started")
+					echoes ~= jsonParse!ItemStartedEvent(event.translated).content[0].text;
 			};
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"successor","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"successor"}}}}`);
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"successor","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"successor","messageId":"successor"}}}}`);
 			connection.respond(request, acceptedResponse(`{"messageId":"successor"}`));
 			drainNextTicksAndDueTimers();
 			assertAcceptedOnce(successor);
@@ -3022,10 +2883,10 @@ unittest
 		int[] ownerExits;
 		session.onExit = (int status) { ownerExits ~= status; };
 		auto inFlight = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "in flight")], "in-flight"));
+			session.sendBrowserMessage([ContentBlock("text", "in flight")], "in-flight"));
 		auto captured = connection.takeRequest("session.send");
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "queued")], "queued"));
+			session.sendBrowserMessage([ContentBlock("text", "queued")], "queued"));
 
 		foreach (attempt; 0 .. 2)
 			if (killOwner)
@@ -3034,7 +2895,7 @@ unittest
 				session.end(EndMode.finishTurn);
 		assert(session.alive && session.canKill && ownerExits.length == 0);
 		auto afterClose = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "too late")]));
+			session.sendBrowserMessage([ContentBlock("text", "too late")]));
 		if (!killOwner)
 		{
 			auto abortRequest = connection.takeRequest("session.abort");
@@ -3119,7 +2980,7 @@ unittest
 			"test-model", "/test/workdir");
 		server.registerSession("ping-failure", session);
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "wait for ping")],
+			session.sendBrowserMessage([ContentBlock("text", "wait for ping")],
 				"ping-queued"));
 		assertPending(queued);
 
@@ -3132,6 +2993,10 @@ unittest
 		session.handleStartupFailure(new Exception("duplicate ping failure"));
 		drainNextTicksAndDueTimers();
 		assertRejectedOnce(queued, "ping rejected");
+		string lateFailure;
+		session.whenHistoryReady().except((Exception error) { lateFailure = error.msg; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+		assert(lateFailure == "ping rejected");
 	}
 
 	void exerciseAuthenticationFailure(JsonRpcResponse response, string expectedError)
@@ -3151,7 +3016,7 @@ unittest
 			exitStatuses ~= status;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "queued during auth")],
+			session.sendBrowserMessage([ContentBlock("text", "queued during auth")],
 				"auth-queued"));
 		assertPending(queued);
 
@@ -3203,7 +3068,7 @@ unittest
 			emitted ~= event.translated;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "queued setup")],
+			session.sendBrowserMessage([ContentBlock("text", "queued setup")],
 				"setup-queued"));
 		assertPending(queued);
 		assert(connection.sentMessages.length == 0);
@@ -3215,8 +3080,8 @@ unittest
 		assertRejectedOnce(queued, expectedError);
 		assert(session.startupFailure == expectedError && server.dead);
 		assert(!session.alive_ && !session.sessionReady_);
-		assert(session.pendingMessages.length == 0
-			&& session.expectedUserMessages.length == 0);
+		assert(session.ledger.queuedCount == 0
+			&& session.ledger.awaitingEchoCount == 0);
 		assert(connection.sentMessages.length == 0);
 		if (resumeSessionId.length > 0)
 		{
@@ -3252,7 +3117,7 @@ unittest
 			endings ~= reason;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", "queued for MCP")], "mcp-queued"));
+			session.sendBrowserMessage([ContentBlock("text", "queued for MCP")], "mcp-queued"));
 
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
@@ -3388,7 +3253,7 @@ unittest
 	};
 	bool systemAccepted;
 	bool userAccepted;
-	session.sendMessage([ContentBlock("text", "[SYSTEM: internal reminder]")])
+	session.sendBrowserMessage([ContentBlock("text", "[SYSTEM: internal reminder]")])
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			systemAccepted = true;
@@ -3396,23 +3261,17 @@ unittest
 	auto systemRequest = connection.takeRequest("session.send");
 	connection.respond(systemRequest, acceptedResponse());
 	drainNextTicksAndDueTimers();
-	assert(systemAccepted && session.expectedUserMessages.length == 1);
+	assert(systemAccepted && session.ledger.awaitingEchoCount == 1);
 
 	// Copilot can declare the preceding turn idle before it emits that turn's
-	// native user echo. A following user submission must remain independently
-	// accepted and retain its place behind the system message's echo.
-	session.handleSessionIdle();
-	session.sendMessage([ContentBlock("text", "ordinary prompt")], "user-nonce")
+	// native user echo. The next submission stays queued until the run closes.
+	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
+	session.sendBrowserMessage([ContentBlock("text", "ordinary prompt")], "user-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			userAccepted = true;
 		}).ignoreResult();
-	auto userRequest = connection.takeRequest("session.send");
-	connection.respond(userRequest, acceptedResponse());
-	drainNextTicksAndDueTimers();
-	assert(systemAccepted && userAccepted);
-	assert(session.expectedUserMessages.length == 2);
-	assert(userEchoes.length == 0);
+	assert(connection.sentMessages.length == 0 && !userAccepted && userEchoes.length == 0);
 
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"pre-echo-order","event":{"id":"native-system","timestamp":"2026-07-24T00:00:00Z","type":"user.message","data":{"content":"[SYSTEM: internal reminder]"}}}}`);
 	drainNextTicksAndDueTimers();
@@ -3421,6 +3280,12 @@ unittest
 	assert(systemEcho.correlation_id.length == 0);
 	assert(systemEcho.content.length == 1
 		&& systemEcho.content[0].text == "[SYSTEM: internal reminder]");
+	assert(connection.sentMessages.length == 0);
+	session.handleEvent(historyTestEvent("session.idle", "matched-idle", "{}", true, "native-system"));
+	auto userRequest = connection.takeRequest("session.send");
+	connection.respond(userRequest, acceptedResponse());
+	drainNextTicksAndDueTimers();
+	assert(userAccepted);
 
 	// The native user echo and tool start can arrive in one read.
 	observedOrder = null;
@@ -3433,7 +3298,7 @@ unittest
 	assert(userEcho.correlation_id == "user-nonce");
 	assert(userEcho.content.length == 1
 		&& userEcho.content[0].text == "ordinary prompt");
-	assert(session.expectedUserMessages.length == 0);
+	assert(session.ledger.awaitingEchoCount == 0);
 }
 
 unittest
@@ -3462,7 +3327,7 @@ unittest
 	};
 	bool firstAccepted;
 	bool secondAccepted;
-	session.sendMessage([ContentBlock("text", "first prompt")], "first-nonce")
+	session.sendBrowserMessage([ContentBlock("text", "first prompt")], "first-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			firstAccepted = true;
@@ -3472,23 +3337,17 @@ unittest
 	assert(firstParams.prompt == "first prompt");
 	connection.respond(firstRequest, acceptedResponse());
 	drainNextTicksAndDueTimers();
-	assert(firstAccepted && session.expectedUserMessages.length == 1);
+	assert(firstAccepted && session.ledger.awaitingEchoCount == 1);
 
 	// Copilot can become idle before its first user.message event reaches us.
-	// Submit and accept a second nonce-bearing prompt before either native echo.
-	session.handleSessionIdle();
-	session.sendMessage([ContentBlock("text", "second prompt")], "second-nonce")
+	// Queue a second nonce-bearing prompt before the first native echo.
+	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
+	session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			secondAccepted = true;
 		}).ignoreResult();
-	auto secondRequest = connection.takeRequest("session.send");
-	auto secondParams = jsonParse!SessionSendParams(toJson(secondRequest.params));
-	assert(secondParams.prompt == "second prompt");
-	connection.respond(secondRequest, acceptedResponse());
-	drainNextTicksAndDueTimers();
-	assert(firstAccepted && secondAccepted
-		&& session.expectedUserMessages.length == 2 && userEchoes.length == 0);
+	assert(connection.sentMessages.length == 0 && !secondAccepted && userEchoes.length == 0);
 
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"two-nonce-pre-echo","event":{"id":"native-first","timestamp":"2026-07-24T00:00:00Z","type":"user.message","data":{"content":"first prompt"}}}}`);
 	drainNextTicksAndDueTimers();
@@ -3497,6 +3356,14 @@ unittest
 	assert(firstEcho.correlation_id == "first-nonce"
 		&& firstEcho.content.length == 1
 		&& firstEcho.content[0].text == "first prompt");
+	assert(connection.sentMessages.length == 0);
+	session.handleEvent(historyTestEvent("session.idle", "matched-idle", "{}", true, "native-first"));
+	auto secondRequest = connection.takeRequest("session.send");
+	auto secondParams = jsonParse!SessionSendParams(toJson(secondRequest.params));
+	assert(secondParams.prompt == "second prompt");
+	connection.respond(secondRequest, acceptedResponse());
+	drainNextTicksAndDueTimers();
+	assert(secondAccepted);
 
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"two-nonce-pre-echo","event":{"id":"native-second","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"second prompt"}}}}`);
 	drainNextTicksAndDueTimers();
@@ -3505,7 +3372,7 @@ unittest
 	assert(secondEcho.correlation_id == "second-nonce"
 		&& secondEcho.content.length == 1
 		&& secondEcho.content[0].text == "second prompt"
-		&& session.expectedUserMessages.length == 0);
+		&& session.ledger.awaitingEchoCount == 0);
 }
 
 version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForTest(
@@ -3538,14 +3405,30 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 	JsonRpcRequest request;
 	string[] order;
 	string[] rejections;
+	private string prompt_;
 
-	this(bool registerOutput = true, string systemKeyword = "SYSTEM")
+	this(bool registerOutput = true, string systemKeyword = "SYSTEM", bool browser = true, bool resume = false, string prompt = "prompt")
 	{
+		prompt_ = prompt;
 		connection = new TestCopilotConnection;
 		server = makeTestSdkProcess(connection, false, false);
-		session = new CopilotSession(server, "echo-order", "model", "/work", null, null, systemKeyword);
-		server.registerSession("echo-order", session);
-		session.onSessionStarted("model", "/work");
+		if (resume)
+		{
+			import cydo.foundation.testing : drainNextTicks;
+			session = attachSession(server, 1, "echo-order", "echo-order", "model", "/work",
+				null, SessionConfig.init, systemKeyword);
+			drainNextTicks();
+			connection.acceptAuthentication();
+			connection.respond(connection.takeRequest("session.resume"), success());
+			drainNextTicks();
+			assert(session.sessionReady_);
+		}
+		else
+		{
+			session = new CopilotSession(server, "echo-order", "model", "/work", null, null, systemKeyword);
+			server.registerSession("echo-order", session);
+			session.onSessionStarted("model", "/work");
+		}
 		if (registerOutput)
 			session.onOutput = (TranslatedEvent event) {
 				if (event.translated.canFind(`"item_type":"user_message"`))
@@ -3557,17 +3440,27 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 					order ~= "Answer";
 			};
 		session.onExit = (int status) { order ~= "exit"; };
-		session.sendMessage([ContentBlock("text", "prompt")], "nonce")
-			.then((AgentSubmissionReceipt receipt) {
-				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+		auto content = [ContentBlock("text", prompt)];
+		auto submission = browser ? session.sendBrowserMessage(content, "nonce", false, () {
 				order ~= "accepted";
+				return cast(Exception) null;
+			}) : session.sendMessage(content, "nonce");
+		submission.then((AgentSubmissionReceipt receipt) {
+				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+				if (!browser)
+					order ~= "accepted";
 			}, (Exception error) { rejections ~= error.msg; }).ignoreResult();
 		request = connection.takeRequest("session.send");
 	}
 
+	void confirmedExit(int status)
+	{
+		server.confirmedExit(status);
+	}
+
 	void echo(string id = "native")
 	{
-		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":` ~ toJson(id) ~ `,"timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":` ~ toJson(id) ~ `,"timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":` ~ toJson(prompt_) ~ "}}}}");
 	}
 
 	void tool()
@@ -3577,13 +3470,17 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 
 	void event(string type, string id, string data = "{}")
 	{
-		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"timestamp":"2026-07-24T00:00:01Z","id":`
-			~ toJson(id) ~ `,"type":` ~ toJson(type) ~ `,"data":` ~ data ~ `}}}`);
+		auto event = historyTestEvent(type, id, data, type == "session.idle",
+			type == "session.idle" ? (session.core.lastDurableId.length ? session.core.lastDurableId : "startup") : null);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":`
+			~ toJson(event) ~ "}}");
 	}
 
-	void idle()
+	void idle(string parent = null)
 	{
-		event("session.idle", "idle");
+		auto last = connection.lastFixtureDurableId;
+		session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true,
+			parent.length ? parent : last.length ? last : "startup"));
 	}
 
 	static JsonRpcResponse success()
@@ -3595,9 +3492,10 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 
 	void submit(string prompt, string nonce = null)
 	{
-		session.sendMessage([ContentBlock("text", prompt)], nonce.length ? nonce : prompt)
-			.then((AgentSubmissionReceipt) { order ~= "accepted " ~ prompt; },
-				(Exception error) { rejections ~= error.msg; }).ignoreResult();
+		session.sendBrowserMessage([ContentBlock("text", prompt)], nonce.length ? nonce : prompt, false, () {
+			order ~= "accepted " ~ prompt;
+			return cast(Exception) null;
+		}).then((AgentSubmissionReceipt) {}, (Exception error) { rejections ~= error.msg; }).ignoreResult();
 	}
 
 	void observeTurn(void delegate() onResult = null)
@@ -3649,7 +3547,7 @@ unittest
 	session.correctAbortedToolCall(body).then(() { fulfilled++; },
 		(Exception error) { assert(false, error.msg); }).ignoreResult();
 	auto queued = new TestCopilotSubmissionOutcome(
-		session.sendMessage([ContentBlock("text", "continue")], "continue-nonce"));
+		session.sendBrowserMessage([ContentBlock("text", "continue")], "continue-nonce"));
 
 	assert(connection.sentMessages.length == 0);
 	session.onSessionStarted("model", "/work");
@@ -3667,9 +3565,7 @@ unittest
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"imported","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":`
 		~ imported["data"].json ~ `}}}`);
 	drainNextTicksAndDueTimers();
-	assert(rows.length == 1);
-	assert(rows[0].item_type == "user_message" && rows[0].uuid == "imported" && rows[0].is_meta);
-	assert(rows[0].content == [ContentBlock("text", framed)] && rows[0].correlation_id is null);
+	assert(rows.length == 0);
 	assert(fulfilled == 0 && queued.acceptedCount == 0 && queued.rejectedCount == 0);
 	assert(connection.sentMessages.length == 0);
 
@@ -3678,14 +3574,126 @@ unittest
 	connection.respond(request, reply);
 	drainNextTicksAndDueTimers();
 	assert(fulfilled == 1 && connection.sentMessages.length == 1);
+	assert(rows.length == 1);
+	assert(rows[0].item_type == "user_message" && rows[0].uuid == "imported" && rows[0].is_meta);
+	assert(rows[0].content == [ContentBlock("text", framed)] && rows[0].correlation_id is null);
 	auto send = connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "continue");
-	connection.respond(send, TestCopilotEchoOrder.success());
+	auto accepted = TestCopilotEchoOrder.success();
+	accepted.result = jsonParse!(typeof(accepted.result))(`{"messageId":"prompt-message"}`);
+	connection.respond(send, accepted);
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"prompt","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"continue","messageId":"prompt-message"}}}}`);
 	drainNextTicksAndDueTimers();
 	assert(queued.acceptedCount == 1 && queued.rejectedCount == 0);
 	assert(rows.length == 2 && rows[1].uuid == "prompt" && !rows[1].is_meta);
 	assert(rows[1].correlation_id == "continue-nonce" && connection.sentMessages.length == 0);
+}
+
+@("Copilot confirms corrections only after the reply and the native echo")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (replyFirst; [false, true])
+	foreach (outcome; ["confirmed", "exit", "invalidated"])
+	{
+		auto test = new TestCopilotEchoOrder(false);
+		test.reject();
+		drainNextTicksAndDueTimers();
+
+		size_t fulfilled, echoed;
+		Exception rejected;
+		test.session.onOutput = (row) {
+			auto head = translatedEventHead(row.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+				++echoed;
+		};
+		test.session.correctAbortedToolCall("Interrupted").then(
+			() { ++fulfilled; }, (Exception error) { rejected = error; }).ignoreResult();
+		auto request = test.connection.takeRequest("session.history.importConversation");
+		auto content = test.session.ledger.correction.content;
+		void reply()
+		{
+			JsonRpcResponse response;
+			response.result = jsonParse!(typeof(response.result))("null");
+			test.connection.respond(request, response);
+		}
+		void echo()
+		{
+			test.event("user.message", "correction-echo", toJson(["content": content]));
+		}
+
+		if (replyFirst)
+			reply();
+		else
+			echo();
+		drainNextTicksAndDueTimers();
+		assert(!fulfilled && !echoed && rejected is null && !test.session.nativeUndoScopeBound);
+
+		if (outcome == "exit")
+		{
+			test.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+			assert(!fulfilled && rejected && rejected.msg == "Copilot session exited before delivering correction");
+		}
+		else
+		{
+			if (outcome == "invalidated")
+			{
+				test.session.invalidatePendingSubmittedMessages();
+				drainNextTicksAndDueTimers();
+				assert(!fulfilled && cast(SubmissionHistoryCancelled) rejected);
+			}
+			if (replyFirst)
+				echo();
+			else
+				reply();
+			drainNextTicksAndDueTimers();
+			assert(test.session.ledger.correction is null);
+			if (outcome == "confirmed")
+				assert(fulfilled == 1 && rejected is null && echoed == 1 && test.session.nativeUndoScopeBound);
+			else
+				assert(!fulfilled && !echoed && !test.session.nativeUndoScopeBound);
+		}
+	}
+}
+
+@("A stale Copilot idle neither abandons tools nor dispatches a queued send")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"messageId":"a-sdk"}`);
+	test.connection.respond(test.request, response);
+	drainNextTicks();
+
+	test.submit("B");
+	test.idle("startup");
+	assert(test.connection.sentMessages.length == 0);
+	test.event("user.message", "a-echo", `{"content":"prompt","messageId":"a-sdk"}`);
+	test.idle("a-echo");
+	auto second = test.connection.takeRequest("session.send");
+	response.result = jsonParse!(typeof(response.result))(`{"messageId":"b-sdk"}`);
+	test.connection.respond(second, response);
+	drainNextTicks();
+
+	size_t abandoned;
+	test.session.onToolCallsAbandoned = () { ++abandoned; };
+	test.submit("C");
+	test.event("session.usage_checkpoint", "between-runs");
+	test.idle("a-echo");
+	assert(abandoned == 0 && test.connection.sentMessages.length == 0);
+	test.event("user.message", "b-echo", `{"content":"B","messageId":"b-sdk"}`);
+	test.tool();
+	assert(test.connection.sentMessages.length == 0);
+	test.idle("a-echo");
+	assert(abandoned == 0 && test.connection.sentMessages.length == 0);
+	test.idle("native-answer");
+	assert(abandoned == 1);
+	auto third = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(third.params.toJson()).prompt == "C");
 }
 
 @("Copilot rejects a correction on RPC error or closed input")
@@ -3741,7 +3749,12 @@ unittest
 		assert(jsonParse!(int[string])(results[0].tool_result.json) == ["exitCode": 126]);
 	}
 
-	auto session = new CopilotSession(null, "mcp-result", "model", "/work");
+	auto test = new TestCopilotEchoOrder(false);
+	auto session = test.session;
+	test.connection.respond(test.request, test.success());
+	import cydo.foundation.testing : drainNextTicks;
+	drainNextTicks();
+	test.echo();
 	TranslatedEvent[] live;
 	session.onOutput = (TranslatedEvent event) { live ~= event; };
 	session.handleEvent(jsonParse!SdkEvent(start));
@@ -3749,7 +3762,8 @@ unittest
 	assertFailure(live);
 
 	auto replay = (new CopilotAgent).createHistoryReplay();
-	auto started = replay.translateHistoryLine(start, 1);
+	replay.translateHistoryLine(toJson(historyTestEvent("user.message", "u", `{"content":"prompt"}`)), 1);
+	auto started = replay.translateHistoryLine(start, 2);
 	assert(started.length == 1);
 	auto tool = jsonParse!ItemStartedEvent(started[0].translated);
 	assert(tool.item_type == "tool_use" && tool.item_id == "bash-call");
@@ -3814,8 +3828,12 @@ unittest
 	test.reject();
 	drainNextTicks();
 	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
+	test.submit("prompt", "nonce");
+	test.connection.respond(test.connection.takeRequest("session.send"), test.success());
+	test.echo();
 	test.tool();
-	assert(test.order == ["Answer"], toJson(test.order));
+	drainNextTicks();
+	assert(test.order == ["accepted prompt", "user_message", "Answer"], toJson(test.order));
 }
 
 unittest // Closing on the held result beats the session.idle drain.
@@ -3876,11 +3894,16 @@ unittest // Submissions after a held result follow the already queued submission
 	auto second = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(second.params.toJson()).prompt == "B");
 	test.event("session.idle", "idle-b");
+	assert(test.connection.sentMessages.length == 0);
+	test.connection.respond(second, test.success());
+	drainNextTicks();
+	test.event("user.message", "echo-b", `{"content":"B"}`);
+	test.idle("echo-b");
 	auto third = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(third.params.toJson()).prompt == "C");
 }
 
-unittest // Abandonment follows held tool start and precedes turn stop.
+unittest // Abandonment follows the held durable stop and precedes the result.
 {
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -3889,16 +3912,17 @@ unittest // Abandonment follows held tool start and precedes turn stop.
 	test.session.onToolCallsAbandoned = () { test.order ~= "abandoned"; };
 	test.echo();
 	test.tool();
-	test.event("assistant.message", "assistant");
+	test.event("assistant.message", "assistant", `{"content":""}`);
+	test.event("assistant.turn_end", "end");
 	test.idle();
 	assert(test.order.length == 0, toJson(test.order));
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
-	assert(test.order == ["accepted", "user_message", "tool_start", "abandoned",
-		"turn_stop", "result"], toJson(test.order));
+	assert(test.order == ["accepted", "user_message", "tool_start", "turn_stop",
+		"abandoned", "result"], toJson(test.order));
 }
 
-unittest // Two sends can overlap while their acceptance replies are pending.
+unittest // A queued send waits through an idle before the first echo.
 {
 	import cydo.foundation.testing : drainNextTicks;
 	import std.algorithm : canFind;
@@ -3908,20 +3932,22 @@ unittest // Two sends can overlap while their acceptance replies are pending.
 		if (event.translated.canFind(`"item_type":"user_message"`))
 			test.order ~= jsonParse!ItemStartedEvent(event.translated).correlation_id;
 	};
-	test.session.sendMessage([ContentBlock("text", "second prompt")], "second-nonce")
-		.then((AgentSubmissionReceipt receipt) {
-			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
-			test.order ~= "accepted second";
-		}).ignoreResult();
+	test.session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce", false, () {
+		test.order ~= "accepted second";
+		return cast(Exception) null;
+	}).ignoreResult();
 	test.idle();
-	auto second = test.connection.takeRequest("session.send");
+	assert(test.connection.sentMessages.length == 0);
 	test.echo();
-	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"second","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"second prompt"}}}}`);
 	assert(test.order.length == 0);
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
 	assert(test.order == ["accepted", "nonce"], toJson(test.order));
-
+	assert(test.connection.sentMessages.length == 0);
+	test.idle("native");
+	auto second = test.connection.takeRequest("session.send");
+	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"second","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"second prompt"}}}}`);
+	assert(test.order == ["accepted", "nonce"]);
 	test.connection.respond(second, test.success());
 	drainNextTicks();
 	assert(test.order == ["accepted", "nonce", "accepted second", "second-nonce"],
@@ -3943,11 +3969,10 @@ unittest // A replay cannot consume an identical second send.
 			test.order ~= user.uuid ~ ":" ~ user.correlation_id;
 		}
 	};
-	test.session.sendMessage([ContentBlock("text", "prompt")], "identical-second")
-		.then((AgentSubmissionReceipt receipt) {
-			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
-			test.order ~= "accepted second";
-		}).ignoreResult();
+	test.session.sendBrowserMessage([ContentBlock("text", "prompt")], "identical-second", false, () {
+		test.order ~= "accepted second";
+		return cast(Exception) null;
+	}).ignoreResult();
 	test.echo();
 	test.idle();
 	test.connection.respond(test.request, test.success());
@@ -3994,8 +4019,8 @@ unittest
 		assert(test.rejections == ["Copilot message submission was invalidated"]);
 		test.reject();
 		drainNextTicks();
-		assert(test.session.inFlightMessages.length == 0);
-		assert(test.order.length == 0 && test.session.expectedUserMessages.length == 0);
+		assert(!test.session.hasDispatchedSubmission);
+		assert(test.order.length == 0 && test.session.ledger.awaitingEchoCount == 0);
 
 		string[] echoes;
 		test.session.onOutput = (TranslatedEvent event) {
@@ -4029,7 +4054,6 @@ unittest
 			test.tool();
 			assert(test.order.length == 0, toJson(test.order));
 		}
-		enum accepted = ["accepted", "user_message", "Answer"];
 		if (transport)
 		{
 			test.connection.disconnect("submission EOF", DisconnectType.graceful);
@@ -4039,17 +4063,9 @@ unittest
 		}
 		test.server.confirmedExit(42);
 		drainNextTicksAndDueTimers();
-		if (echoed)
-		{
-			assert(test.order == accepted ~ "exit", toJson(test.order));
-			assert(test.rejections.length == 0);
-		}
-		else
-		{
-			assert(test.order == ["exit"], toJson(test.order));
-			assert(test.rejections.length == 1 && test.rejections[0].length > 0,
-				toJson(test.rejections));
-		}
+		assert(test.order == ["exit"], toJson(test.order));
+		assert(test.rejections.length == 1 && test.rejections[0].length > 0,
+			toJson(test.rejections));
 	}
 }
 
@@ -4061,37 +4077,40 @@ unittest
 	auto session = new CopilotSession(null, "session-123", "", ".");
 	TranslatedEvent[] output;
 	session.onOutput = (event) { output ~= event; };
-	auto internalSubmission = new CopilotSession.PendingMessage(
-		[ContentBlock("text", "[SYSTEM: internal]")], "[SYSTEM: internal]", null, false);
-	auto ordinarySubmission = new CopilotSession.PendingMessage(
-		[ContentBlock("text", "ordinary")], "ordinary", "nonce-1", false);
+	auto internalSubmission = new Submission("[SYSTEM: internal]", null, false);
+	auto ordinarySubmission = new Submission("ordinary", "nonce-1", false);
 	internalSubmission.promise.ignoreResult();
-	session.fulfillSubmission(internalSubmission);
 	ordinarySubmission.promise.ignoreResult();
-	session.fulfillSubmission(ordinarySubmission);
-	session.expectedUserMessages = [internalSubmission, ordinarySubmission];
+	session.ledger.enqueue(internalSubmission);
+	session.ledger.dispatchHead();
+	session.ledger.reply(internalSubmission, "internal-message");
 
 	SdkEvent internal;
 	internal.timestamp = "2026-03-30T14:29:14.993Z";
 	internal.id = "native-system-1";
 	internal.type = "user.message";
-	internal.data = jsonParse!(typeof(internal.data))(`{"content":"[SYSTEM: internal]"}`);
+	internal.data = jsonParse!(typeof(internal.data))(`{"content":"[SYSTEM: internal]","messageId":"internal-message"}`);
 	session.handleEvent(internal);
 	drainNextTicks();
 	assert(output.length == 1);
-	assert(output[0].translated.canFind(`"uuid":"native-system-1"`));
-	assert(!output[0].translated.canFind(`"correlation_id"`));
+	const internalRow = jsonParse!ItemStartedEvent(output[0].translated);
+	assert(internalRow.uuid == "native-system-1" && !internalRow.correlation_id.length);
+
+	session.handleEvent(historyTestEvent("session.idle", "system-idle", "{}", true, internal.id));
+	session.ledger.enqueue(ordinarySubmission);
+	session.ledger.dispatchHead();
+	session.ledger.reply(ordinarySubmission, "ordinary-message");
 
 	SdkEvent user;
 	user.timestamp = "2026-03-30T14:29:14.993Z";
 	user.id = "native-user-1";
 	user.type = "user.message";
-	user.data = jsonParse!(typeof(user.data))(`{"content":"ordinary"}`);
+	user.data = jsonParse!(typeof(user.data))(`{"content":"ordinary","messageId":"ordinary-message"}`);
 	session.handleEvent(user);
 	drainNextTicks();
-	assert(output.length == 2);
-	assert(output[1].translated.canFind(`"uuid":"native-user-1"`));
-	assert(output[1].translated.canFind(`"correlation_id":"nonce-1"`));
+	assert(output.length == 3 && translatedEventHead(output[1].translated).type == "turn/result");
+	const userRow = jsonParse!ItemStartedEvent(output[2].translated);
+	assert(userRow.uuid == "native-user-1" && userRow.correlation_id == "nonce-1");
 
 	SdkEvent start;
 	start.timestamp = "2026-03-30T14:29:14.993Z";
@@ -4100,9 +4119,9 @@ unittest
 	start.data = jsonParse!(typeof(start.data))(`{}`);
 	session.handleEvent(start);
 	drainNextTicks();
-	assert(output.length == 3);
-	assert(output[2].translated == `{"type":"turn/working"}`);
-	auto rawStart = jsonParse!SdkEvent(output[2].raw);
+	assert(output.length == 4);
+	assert(translatedEventHead(output[3].translated).type == "turn/working");
+	auto rawStart = jsonParse!SdkEvent(output[3].raw);
 	assert(rawStart.type == "assistant.turn_start");
 	assert(rawStart.id == start.id);
 	assert(rawStart.timestamp == start.timestamp);
@@ -4110,137 +4129,73 @@ unittest
 	message.timestamp = "2026-03-30T14:29:14.993Z";
 	message.id = "native-assistant-1";
 	message.type = "assistant.message";
-	message.data = jsonParse!(typeof(message.data))(`{"content":""}`);
+	message.data = jsonParse!(typeof(message.data))(`{"messageId":"m","content":"durable reply"}`);
 	session.handleEvent(message);
 	SdkEvent end;
 	end.timestamp = "2026-03-30T14:29:14.993Z";
 	end.type = "assistant.turn_end";
+	end.id = "native-turn-end-1";
 	end.data = jsonParse!(typeof(end.data))(`{}`);
 	session.handleEvent(end);
-	assert(output.length == 4);
-	auto stop = jsonParse!TurnStopEvent(output[3].translated);
+	assert(output.length == 7);
+	auto stop = jsonParse!TurnStopEvent(output[$ - 1].translated);
 	assert(stop.type == "turn/stop" && stop.uuid == "native-assistant-1");
+	auto liveBoundary = jsonParse!ItemStartedEvent(output[2].translated).history_boundary;
+	assert(liveBoundary == HistoryBoundary(user.id, HistoryBoundaryKind.user));
+	assert(!stop.history_boundary.anchor.length);
+	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, end.id));
+	assert(output[$ - 1].turnBoundary == HistoryBoundary("through:" ~ end.id, HistoryBoundaryKind.agent_turn));
 }
 
 @("Copilot reports an interrupted idle result only for the aborted turn")
 unittest
 {
-	import cydo.foundation.testing : drainNextTicks;
-
-	auto session = new CopilotSession(null, "session-123", "", ".");
+	CopilotHistoryCore core;
+	core.systemKeyword = "SYSTEM";
 	TurnEndReason[] reasons;
-	session.onOutput = (TranslatedEvent event) {
-		if (translatedEventHead(event.translated).type == "turn/result")
-			reasons ~= jsonParse!TurnResultEvent(event.translated).end_reason;
-	};
-	void send(string type, string id)
+	void append(TranslatedEvent[] rows)
 	{
-		SdkEvent event;
-		event.timestamp = "2026-03-30T14:29:14.993Z";
-		event.id = id;
-		event.type = type;
-		event.data = jsonParse!(typeof(event.data))(`{}`);
-		session.handleEvent(event);
+		foreach (row; rows)
+			if (translatedEventHead(row.translated).type == "turn/result")
+				reasons ~= jsonParse!TurnResultEvent(row.translated).end_reason;
 	}
-	send("assistant.turn_start", "aborted-turn");
-	send("abort", "abort");
-	send("session.idle", "aborted-idle");
-	send("assistant.turn_start", "following-turn");
-	send("session.idle", "following-idle");
-	drainNextTicks();
+	void durable(string type, string id, string data = "{}")
+	{
+		append(core.feed(historyTestEvent(type, id, data)));
+	}
+	void idle(string id, string parent)
+	{
+		append(core.endRun(historyTestEvent("session.idle", id, "{}", true, parent)));
+	}
+	durable("user.message", "aborted-prompt", `{"content":"First"}`);
+	durable("assistant.turn_start", "aborted-turn");
+	durable("abort", "abort");
+	idle("aborted-idle", "abort");
+	durable("user.message", "following-prompt", `{"content":"Second"}`);
+	durable("assistant.turn_start", "following-turn");
+	idle("following-idle", "following-turn");
 	assert(reasons == [TurnEndReason.interrupted, TurnEndReason.unspecified]);
 }
 
+@("Copilot replay emits only user boundaries matching the configured framing")
 unittest
 {
-	foreach (terminal; ["assistant.turn_end", "session.idle", "interrupted"])
+	import cydo.protocol : TurnResultEvent;
+	foreach (keyword; ["SYSTEM", "CYDO"])
 	{
-		auto session = new CopilotSession(null, "scoped-stops", "", ".");
-		TurnStopEvent[] stops;
-		session.onOutput = (TranslatedEvent event) {
-			if (translatedEventHead(event.translated).type == "turn/stop")
-				stops ~= jsonParse!TurnStopEvent(event.translated);
-		};
-
-		void sendEvent(string type, string id, string data)
-		{
-			SdkEvent event;
-			event.type = type;
-			event.id = id;
-			event.timestamp = "2026-03-30T14:29:14.993Z";
-			event.data = jsonParse!(typeof(event.data))(data);
-			session.handleEvent(event);
-		}
-
-		sendEvent("assistant.turn_start", "start", `{}`);
-		sendEvent("tool.execution_start", "root", `{"toolCallId":"root","toolName":"task"}`);
-		sendEvent("tool.execution_start", "child", `{"toolCallId":"child","toolName":"bash","parentToolCallId":"parent"}`);
-		sendEvent("subagent.started", "nested", `{"toolCallId":"parent"}`);
-		sendEvent("assistant.message_delta", "delta", `{"deltaContent":"nested output"}`);
-		sendEvent("tool.execution_start", "other", `{"toolCallId":"other","toolName":"bash","parentToolCallId":"another-parent"}`);
-		const interrupted = terminal == "interrupted";
-		if (!interrupted)
-			sendEvent("assistant.message", "native-message", `{"content":""}`);
-		if (terminal == "assistant.turn_end")
-			sendEvent(terminal, "end", `{}`);
-		sendEvent("session.idle", "idle", `{}`);
-		assert(stops.length == (interrupted ? 2 : 3), toJson(stops));
-		assert(stops[0].parent_tool_use_id == "parent" && stops[0].uuid.length == 0);
-		assert(stops[1].parent_tool_use_id == "another-parent" && stops[1].uuid.length == 0);
-		if (!interrupted)
-			assert(stops[2].parent_tool_use_id.length == 0 && stops[2].uuid == "native-message");
+		auto agent = new CopilotAgent;
+		agent.setSystemKeyword(keyword);
+		auto replay = agent.createHistoryReplay();
+		auto hidden = replay.translateHistoryLine(
+			`{"type":"user.message","id":"context","data":{"content":"[` ~ keyword ~ `: bootstrap"}}`, 1);
+		assert(jsonParse!ItemStartedEvent(hidden[0].translated).history_boundary.anchor is null);
+		auto visible = replay.translateHistoryLine(
+			`{"type":"user.message","id":"prompt","data":{"content":"[`
+				~ (keyword == "SYSTEM" ? "CYDO" : "SYSTEM") ~ `: bootstrap"}}`, 2);
+		assert(visible.length == 2 && jsonParse!TurnResultEvent(visible[0].translated).type == "turn/result");
+		assert(jsonParse!ItemStartedEvent(visible[1].translated).history_boundary
+			== HistoryBoundary("prompt", HistoryBoundaryKind.user));
 	}
-}
-
-unittest
-{
-	import std.algorithm.searching : canFind;
-
-	auto session = new CopilotSession(null, "session-idle", "", ".");
-	int abandonments;
-	session.onToolCallsAbandoned = () { abandonments++; };
-
-	string[] results;
-	session.onOutput = (TranslatedEvent event) {
-		if (event.translated.canFind(`"type":"turn/result"`))
-			results ~= event.translated;
-	};
-
-	SdkEvent idle;
-	idle.timestamp = "2026-03-30T14:29:14.993Z";
-	idle.type = "session.idle";
-	idle.data = jsonParse!(typeof(idle.data))(`{}`);
-	session.handleEvent(idle);
-	assert(abandonments == 1);
-	assert(results.length == 1);
-	assert(!results[0].canFind(`"total_cost_usd"`), results[0]);
-}
-
-unittest
-{
-	auto agent = new CopilotAgent;
-	agent.setSystemKeyword("SYSTEM");
-	auto content = `{"type":"user.message","id":"system-id","data":{"content":"[SYSTEM: bootstrap"}}`
-		~ "\n"
-		~ `{"type":"user.message","id":"native-user-id","data":{"content":"ordinary"}}`
-		~ "\n";
-	auto boundaries = agent.extractPersistedHistoryBoundaries(content);
-	assert(boundaries.length == 1);
-	assert(boundaries[0].anchor == "native-user-id");
-	assert(boundaries[0].kind == PersistedHistoryBoundaryKind.user);
-}
-
-unittest
-{
-	auto agent = new CopilotAgent;
-	agent.setSystemKeyword("CYDO");
-	auto content = `{"type":"user.message","id":"cydo-id","data":{"content":"[CYDO: bootstrap"}}`
-		~ "\n"
-		~ `{"type":"user.message","id":"system-id","data":{"content":"[SYSTEM: bootstrap"}}`;
-	auto boundaries = agent.extractPersistedHistoryBoundaries(content);
-	assert(boundaries.length == 1);
-	assert(boundaries[0].anchor == "system-id");
-	assert(boundaries[0].kind == PersistedHistoryBoundaryKind.user);
 }
 
 // ---- Session create/resume param structs ----
@@ -4377,34 +4332,6 @@ private JSONFragment buildCopilotMcpServers(int tid, SessionConfig config)
 /// Extract plain text from a tool result JSONFragment.
 /// Handles both plain JSON strings and objects with a "content" or
 /// "detailedContent" field (e.g. bash tool results from Copilot SDK).
-string extractResultText(JSONFragment frag)
-{
-	if (frag.json.length == 0)
-		return "";
-	// Try as plain string first.
-	try return jsonParse!string(frag.json);
-	catch (Exception) {}
-	// Try as object with content/detailedContent fields.
-	@JSONPartial static struct ResultObj { string content; string detailedContent; }
-	try
-	{
-		auto obj = jsonParse!ResultObj(frag.json);
-		if (obj.content.length > 0)
-			return obj.content;
-		if (obj.detailedContent.length > 0)
-			return obj.detailedContent;
-	}
-	catch (Exception) {}
-	return "";
-}
-
-private JSONFragment extractStructuredToolResult(JSONFragment result)
-{
-	@JSONPartial static struct Result { @JSONOptional JSONFragment structuredContent; }
-	try return jsonParse!Result(result.json).structuredContent;
-	catch (Exception) return JSONFragment.init;
-}
-
 // A disconnect during the SDK handshake fails startup and prevents further RPCs.
 unittest
 {
@@ -4415,7 +4342,7 @@ unittest
 	connection.takeRequest("ping");
 	auto session = new CopilotSession(server, "sdk-eof", "model", "/work");
 	server.registerSession("sdk-eof", session);
-	auto queued = new TestCopilotSubmissionOutcome(session.sendMessage(
+	auto queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
 		[ContentBlock("text", "waiting for SDK readiness")], "sdk-eof-queued"));
 
 	connection.disconnect("SDK EOF", DisconnectType.graceful);
@@ -4534,7 +4461,7 @@ unittest
 			"model", "/work", null, SessionConfig.init);
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
-		auto queued = new TestCopilotSubmissionOutcome(session.sendMessage(
+		auto queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
 			[ContentBlock("text", "queued during setup")], "queued"));
 		int emitted;
 		session.onOutput = (TranslatedEvent) { ++emitted; };
@@ -4573,7 +4500,7 @@ unittest
 		};
 		TestCopilotSubmissionOutcome queued;
 		if (queueSubmission)
-			queued = new TestCopilotSubmissionOutcome(session.sendMessage(
+			queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
 				[ContentBlock("text", "queued during setup")], "queued"));
 		connection.acceptAuthentication();
 		connection.takeRequest(resumeId.length ? "session.resume" : "session.create");
@@ -4619,7 +4546,7 @@ unittest
 			exits ~= status;
 			order ~= "exit";
 		};
-		session.sendMessage([ContentBlock("text", "submitted")], "submitted")
+		session.sendBrowserMessage([ContentBlock("text", "submitted")], "submitted")
 			.then((AgentSubmissionReceipt receipt) {
 				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 				assert(exits.length == 0, "The send consumer must run before session exit");
@@ -4732,7 +4659,7 @@ unittest
 		}
 		else if (ending == Ending.idle)
 		{
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"one-shot","event":{"id":"idle","timestamp":"2026-03-30T14:29:14.993Z","type":"session.idle","data":{}}}}`);
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"one-shot","event":{"id":"idle","timestamp":"2026-03-30T14:29:14.993Z","type":"session.idle","ephemeral":true,"parentId":"startup","data":{}}}}`);
 			drainNextTicks();
 			assert(values == [""] && errors.length == 0 && !sdk.dead);
 			connection.respond(connection.takeRequest("session.destroy"), success);
@@ -4769,7 +4696,7 @@ unittest
 
 		void idle()
 		{
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"one-shot","event":{"id":"idle","timestamp":"2026-03-30T14:29:14.993Z","type":"session.idle","data":{}}}}`);
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"one-shot","event":{"id":"idle","timestamp":"2026-03-30T14:29:14.993Z","type":"session.idle","ephemeral":true,"parentId":"startup","data":{}}}}`);
 		}
 
 		JsonRpcResponse success, refused;
@@ -4834,7 +4761,7 @@ version (unittest) private void checkCopilotCloseAfterEcho(bool responseFirst)
 	if (responseFirst)
 	{
 		test.connection.respond(test.request, test.success());
-		onNextTick(socketManager, &test.idle);
+		onNextTick(socketManager, () { test.idle(); });
 	}
 	else
 	{
@@ -4855,7 +4782,7 @@ unittest // Closing on the held result rejects a follow-up queued after the echo
 	checkCopilotCloseAfterEcho(false);
 }
 
-unittest // An idle notification before the commit tick still precedes the follow-up.
+unittest // An idle notification after the reply still precedes the follow-up.
 {
 	checkCopilotCloseAfterEcho(true);
 }
@@ -5020,21 +4947,13 @@ unittest
 @("Malformed Copilot history records cannot supply prompt identities")
 unittest
 {
-	auto agent = new CopilotAgent;
-	agent.setSystemKeyword("SYSTEM");
+	auto replay = (new CopilotAgent).createHistoryReplay();
 	enum prompt = `{"type":"user.message","id":"prompt","data":{"content":"hello"}}`;
 	foreach (line; ["", `"user.message"`, prompt ~ " garbage"])
-	{
-		assert(!agent.isHistoryPrompt(line), toJson(line));
-		assert(!agent.historyRecordIdMatchesLine(line, 1, "prompt"), toJson(line));
-		assert(!agent.historyRecordIdMatchesLine(line, 1, ""), toJson(line));
-		assert(agent.extractPersistedHistoryBoundaries(line ~ "\n").length == 0, toJson(line));
-	}
-
-	assert(agent.isHistoryPrompt(prompt));
-	assert(agent.historyRecordIdMatchesLine(prompt, 1, "prompt"));
-	auto boundaries = agent.extractPersistedHistoryBoundaries(prompt ~ "\n");
-	assert(boundaries.length == 1 && boundaries[0].anchor == "prompt");
+		assert(replay.translateHistoryLine(line, 1).length == 0, toJson(line));
+	auto translated = replay.translateHistoryLine(prompt, 1);
+	assert(jsonParse!ItemStartedEvent(translated[0].translated).history_boundary
+		== HistoryBoundary("prompt", HistoryBoundaryKind.user));
 }
 
 @("Copilot tool starts preserve arguments and emit a delta for nonempty objects and non-objects")
@@ -5042,34 +4961,35 @@ unittest
 {
 	foreach (arguments; [`{"path":"README.md"}`, `[]`, `"{broken"`, `null`])
 	{
-		auto session = new CopilotSession(null, "tool-arguments", "", ".");
-		string[] output;
-		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
+		CopilotHistoryCore core;
+		core.systemKeyword = "SYSTEM";
+		core.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
 
 		SdkEvent event;
 		event.type = "tool.execution_start";
 		event.timestamp = "2026-03-30T14:29:14.993Z";
 		event.data = jsonParse!(typeof(event.data))(
 			`{"toolCallId":"call","toolName":"read","arguments":` ~ arguments ~ "}");
-		session.handleEvent(event);
+		auto output = core.feed(event);
 
 		assert(output.length == 2, arguments);
-		auto started = jsonParse!ItemStartedEvent(output[0]);
+		auto started = jsonParse!ItemStartedEvent(output[0].translated);
 		assert(started.type == "item/started" && started.item_type == "tool_use");
 		assert(started.item_id == "call" && started.input.json == arguments);
-		auto delta = jsonParse!ItemDeltaEvent(output[1]);
+		auto delta = jsonParse!ItemDeltaEvent(output[1].translated);
 		assert(delta.type == "item/delta" && delta.delta_type == "input_json_delta");
 		assert(delta.item_id == started.item_id && delta.content == arguments);
 	}
 }
 
-@("Copilot rejects malformed tool start JSON before emitting events")
+@("Copilot rejects a root item before the root user message")
 unittest
 {
-	auto session = new CopilotSession(null, "malformed-tool-start", "", ".");
-	session.onOutput = (TranslatedEvent event) { assert(false, event.translated); };
-	session.handleToolExecutionStart(JSONFragment(
-		`{"toolCallId":"call","toolName":"read","arguments":{broken}`));
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	CopilotHistoryCore core;
+	assertThrown!AssertError(core.feed(historyTestEvent("tool.execution_start", "start",
+		`{"toolCallId":"call","toolName":"read","arguments":{}}`)));
 }
 
 @("Copilot history translates a prompt with whitespace around the type separator")
@@ -5085,41 +5005,52 @@ unittest
 	assert(started.content.length == 1 && started.content[0].text == "hello");
 }
 
-@("Copilot fork classification rejects malformed history")
+@("Copilot served history uses the top-level event type regardless of spacing")
 unittest
 {
-	auto agent = new CopilotAgent;
-	foreach (line; ["", `"user.message"`, `{"type":"user.message","id":"prompt"} garbage`])
-		assert(!agent.isForkableLine(line), toJson(line));
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto user = replay.translateHistoryLine(`{"type" : "user.message","id":"prompt","data":{"content":"prompt"}}`, 1);
+	assert(jsonParse!ItemStartedEvent(user[0].translated).history_boundary.anchor == "prompt");
+	auto reply = replay.translateHistoryLine(`{"type" : "assistant.message","id":"reply","data":{"messageId":"m","content":"hello"}}`, 2);
+	assert(jsonParse!ItemStartedEvent(reply[0].translated).item_type == "text");
+	auto start = replay.translateHistoryLine(`{"data":{"type":"user.message"},"type":"session.start","id":"start"}`, 3);
+	assert(translatedEventHead(start[0].translated).type == "session/init");
 }
 
-@("Copilot fork classification uses the top-level type regardless of spacing")
+@("Copilot rejects file-backed history hooks")
 unittest
 {
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
 	auto agent = new CopilotAgent;
-	assert(agent.isForkableLine(`{"type" : "user.message","id":"prompt"}`));
-	assert(agent.isForkableLine(`{"type" : "assistant.message","id":"reply"}`));
-	assert(!agent.isForkableLine(`{"data":{"type":"user.message"},"type":"session.start","id":"start"}`));
+	NativeHistoryProfile profile;
+	assertThrown!AssertError(agent.historyPath("session", profile));
+	assertThrown!AssertError(agent.registerHistoryPath("session", "file", profile));
+	assertThrown!AssertError(agent.createHistoryForkDestination("session", "file", profile));
+	assertThrown!AssertError(agent.rewriteSessionId("line", "old", "new"));
+	assertThrown!AssertError(agent.inactiveHistoryLines("line"));
+	assertThrown!AssertError(agent.extractPersistedHistoryBoundaries("line"));
+	assertThrown!AssertError(agent.historyLinesDependentOn("line", (int) => false));
+	assertThrown!AssertError(agent.forkIdMatchesLine("line", 1, "id"));
+	assertThrown!AssertError(agent.historyRecordIdMatchesLine("line", 1, "id"));
+	assertThrown!AssertError(agent.isForkableLine("line"));
+	assertThrown!AssertError(agent.isHistoryPrompt("line"));
+	assertThrown!AssertError(agent.workRecordTime("line"));
 }
 
-@("Copilot tool starts suppress the input delta for empty objects")
+@("Copilot tool starts suppress input delta for empty objects")
 unittest
 {
 	foreach (arguments; ["{}", "{ }", "{\n}"])
 	{
-		auto session = new CopilotSession(null, "empty-tool-arguments", "", ".");
-		string[] output;
-		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
-
-		// SDK event data is reserialized before dispatch, which strips whitespace.
-		// Call the handler with a fragment to exercise each spelling at the parse site.
-		session.handleToolExecutionStart(JSONFragment(
+		CopilotHistoryCore core;
+		core.systemKeyword = "SYSTEM";
+		core.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
+		auto output = core.feed(historyTestEvent("tool.execution_start", "start",
 			`{"toolCallId":"call","toolName":"read","arguments":` ~ arguments ~ "}"));
-
-		assert(output.length == 1, toJson(arguments));
-		auto started = jsonParse!ItemStartedEvent(output[0]);
-		assert(started.type == "item/started" && started.item_type == "tool_use");
-		assert(started.item_id == "call" && started.input.json == arguments);
+		assert(output.length == 1);
+		assert(jsonParse!ItemStartedEvent(output[0].translated).item_id == "call");
 	}
 }
 
@@ -5253,28 +5184,28 @@ unittest
 		int eventId;
 		void sdkEvent(string eventType, string data)
 		{
-			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
-				~ `{"sessionId":"late-echo","event":{"id":` ~ toJson(to!string(++eventId))
-				~ `,"timestamp":"2026-01-01T00:00:00Z","type":`
-				~ toJson(eventType) ~ `,"data":` ~ data ~ `}}}`);
+			auto event = historyTestEvent(eventType, to!string(++eventId), data,
+				eventType == "session.idle", "startup");
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"late-echo","event":`
+				~ toJson(event) ~ "}}");
 		}
 		JsonRpcResponse accepted;
 		accepted.result = jsonParse!(typeof(accepted.result))("{}");
 
-		auto a = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "A")]));
+		auto a = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "A")]));
 		connection.respond(connection.takeRequest("session.send"), accepted);
 		drainNextTicksAndDueTimers();
-		sdkEvent("session.idle", "{}");
-		auto b = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "B")]));
+		sdkEvent("user.message", `{"content":"A"}`);
+		session.handleEvent(historyTestEvent("session.idle", "idle-a", "{}", true, to!string(eventId)));
+		auto b = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "B")]));
 		auto request = connection.takeRequest("session.send");
-		auto c = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "C")]));
+		auto c = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "C")]));
 
 		session.end(EndMode.finishTurn);
 		connection.takeRequest("session.abort");
 		drainNextTicksAndDueTimers();
 		assert(a.acceptedCount == 1 && b.acceptedCount == 0 && b.rejectedCount == 0);
-		assert(c.rejectedCount == 1 && session.expectedUserMessages.length == 2);
-		sdkEvent("user.message", `{"content":"A"}`);
+		assert(c.rejectedCount == 1 && session.ledger.awaitingEchoCount == 1);
 		if (outcome == Outcome.accepted)
 		{
 			connection.respond(request, accepted);
@@ -5293,7 +5224,7 @@ unittest
 		assert(echoed == (outcome == Outcome.accepted ? ["A", "B"] : ["A"]));
 		assert(b.acceptedCount == (outcome == Outcome.accepted ? 1 : 0));
 		assert(b.rejectedCount == (outcome == Outcome.accepted ? 0 : 1));
-		assert(session.expectedUserMessages.length == 0);
+		assert(session.ledger.awaitingEchoCount == 0);
 	}
 }
 
@@ -5342,12 +5273,12 @@ unittest
 	string[] emitted;
 	session.onOutput = (TranslatedEvent event) { emitted ~= event.translated; };
 
-	void sendEvent(string type)
+	void sendEvent(string type, bool ephemeral = false)
 	{
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
 			~ `{"sessionId":"event-test","event":{"id":` ~ toJson(type)
 			~ `,"timestamp":"2026-07-24T00:00:00Z","type":` ~ toJson(type)
-			~ `,"data":{}}}}`);
+			~ `,"ephemeral":` ~ toJson(ephemeral) ~ `,"data":{}}}}`);
 		drainNextTicksAndDueTimers();
 	}
 
@@ -5364,9 +5295,7 @@ unittest
 		"model.model_call_started",
 		"model.call_finished",
 		"model.call_final_result",
-		"assistant.message_start",
-		"assistant.tool_call_delta",
-		"assistant.idle",
+		"session.snapshot_rewind",
 		"session.usage_checkpoint",
 		"session.indexed_search",
 		"prompt_cache_prefix_change",
@@ -5375,6 +5304,10 @@ unittest
 		sendEvent(type);
 		assert(emitted.length == 0, "Unexpected output for " ~ type ~ ": " ~ toJson(emitted));
 	}
+	foreach (type; ["assistant.message_start", "assistant.streaming_delta",
+		"assistant.tool_call_delta", "assistant.usage", "assistant.idle"])
+		sendEvent(type, true);
+	assert(emitted.length == 0, toJson(emitted));
 
 	sendEvent("test.unlisted_event");
 	assert(emitted.length == 1, toJson(emitted));
@@ -5571,37 +5504,2559 @@ SH", "test-copilot", release, phase]), null, null, "copilot");
 @("Copilot consumes abort at idle and across a new native sub-turn")
 unittest
 {
-	import cydo.foundation.testing : drainNextTicks;
-
-	auto session = new CopilotSession(null, "abort-probe", "", ".");
+	CopilotHistoryCore core;
+	core.systemKeyword = "SYSTEM";
 	TurnEndReason[] reasons;
-	session.onOutput = (TranslatedEvent event) {
-		if (translatedEventHead(event.translated).type == "turn/result")
-			reasons ~= jsonParse!TurnResultEvent(event.translated).end_reason;
-	};
-	void send(string type, string id)
+	void append(TranslatedEvent[] rows)
 	{
-		SdkEvent event;
-		event.timestamp = "2026-03-30T14:29:14.993Z";
-		event.id = id;
-		event.type = type;
-		event.data = jsonParse!(typeof(event.data))(`{}`);
-		session.handleEvent(event);
+		foreach (row; rows)
+			if (translatedEventHead(row.translated).type == "turn/result")
+				reasons ~= jsonParse!TurnResultEvent(row.translated).end_reason;
 	}
-	send("abort", "abort-while-idle");
-	send("session.idle", "idle-while-idle");
-	send("assistant.turn_start", "first-turn");
-	send("abort", "abort-first");
-	send("abort", "abort-first-again");
-	send("session.idle", "first-idle");
-	send("session.idle", "first-idle-again");
-	send("assistant.turn_start", "second-turn");
-	send("abort", "abort-second");
-	send("assistant.turn_start", "third-turn");
-	send("session.idle", "third-idle");
-	drainNextTicks();
+	void durable(string type, string id, string data = "{}")
+	{
+		append(core.feed(historyTestEvent(type, id, data)));
+	}
+	void idle(string id, string parent)
+	{
+		append(core.endRun(historyTestEvent("session.idle", id, "{}", true, parent)));
+	}
+	durable("abort", "abort-while-idle");
+	idle("idle-while-idle", "abort-while-idle");
+	durable("user.message", "clean-prompt", `{"content":"Clean"}`);
+	durable("assistant.turn_start", "clean-turn");
+	idle("clean-idle", "clean-turn");
+	durable("user.message", "aborted-prompt", `{"content":"Abort"}`);
+	durable("assistant.turn_start", "first-turn");
+	durable("abort", "abort-first");
+	durable("abort", "abort-first-again");
+	idle("first-idle", "abort-first-again");
+	idle("first-idle-again", "abort-first-again");
+	durable("user.message", "subturn-prompt", `{"content":"Sub-turn"}`);
+	durable("assistant.turn_start", "second-turn");
+	durable("abort", "abort-second");
+	durable("assistant.turn_start", "third-turn");
+	idle("third-idle", "third-turn");
+	durable("user.message", "following-prompt", `{"content":"Following"}`);
+	durable("assistant.turn_start", "following-turn");
+	idle("following-idle", "following-turn");
 	assert(reasons == [TurnEndReason.unspecified, TurnEndReason.interrupted,
 		TurnEndReason.unspecified, TurnEndReason.unspecified]);
-	import std.stdio : writeln;
-	writeln("COPILOT_ABORT_SEQUENCE ", reasons);
+}
+
+version (unittest) private SdkEvent historyTestEvent(string type, string id, string data = "{}",
+	bool ephemeral = false, string parent = null)
+{
+	SdkEvent event;
+	event.type = type;
+	event.id = id;
+	event.ephemeral = ephemeral;
+	event.parentId = parent;
+	event.timestamp = "2026-03-30T14:29:14.993Z";
+	event.data = jsonParse!(typeof(event.data))(data);
+	return event;
+}
+
+version (unittest) private void historyTestPage(TestCopilotConnection connection, SdkEvent[] events,
+	string expectedCursor = null, string nextCursor = null, string status = "ok")
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	auto request = connection.takeRequest("sessions.readPersistedEvents");
+	auto params = jsonParse!PersistedEventsRequest(request.params.toJson());
+	assert(params.sessionId == "source");
+	assert(params.cursor.isNull == (expectedCursor is null));
+	if (expectedCursor !is null)
+		assert(params.cursor.get == expectedCursor);
+	PersistedEventsPage page;
+	page.events = events;
+	page.cursorStatus = status;
+	page.hasMore = nextCursor !is null;
+	if (page.hasMore)
+		page.cursor = nextCursor;
+	JsonRpcResponse response;
+	response.result = jsonParse!(typeof(response.result))(toJson(page));
+	connection.respond(request, response);
+	drainNextTicksAndDueTimers();
+}
+
+@("Live Copilot history waits for SDK negotiation and reports startup errors")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	foreach (succeeds; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, true, false);
+		auto ping = connection.takeRequest("ping");
+		auto owner = new CopilotSession(server, "source", "", ".");
+		DriverHistory loaded;
+		bool completed;
+		string failure, refused;
+		(new CopilotAgent).loadHistory("source", profile, () => owner,
+			delegate const(bool[string])() => null,
+			delegate DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
+			.then((DriverHistory history) { loaded = history; completed = true; },
+				(Exception error) { failure = error.msg; }).ignoreResult();
+		server.sendRequest("session.abort", "{}")
+			.then((JsonRpcResponse) { assert(false, "SDK accepted an RPC before ping"); },
+				(Exception error) { refused = error.msg; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+		assert(connection.sentMessages.length == 0 && !completed && failure is null);
+		assert(refused == "Copilot SDK is not ready");
+
+		if (succeeds)
+		{
+			respondToTestSdkPing(connection, ping);
+			drainNextTicksAndDueTimers();
+			historyTestPage(connection, [historyTestEvent("user.message", "u1", `{"content":"one"}`)], null);
+			assert(completed && failure is null && loaded.nativeTurnIds == ["u1"]);
+		}
+		else
+		{
+			JsonRpcResponse reply;
+			reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "ping refused");
+			connection.respond(ping, reply);
+			server.confirmedExit(42);
+			drainNextTicksAndDueTimers();
+			assert(!completed && failure == "ping refused" && connection.sentMessages.length == 0);
+		}
+	}
+}
+
+@("Copilot SDK history traverses pages, discards expired generations and excludes live turns")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+
+	foreach (expire; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto owner = new CopilotSession(server, "source", "", ".");
+		auto agent = new CopilotAgent;
+		auto u1 = historyTestEvent("user.message", "u1", `{"content":"one"}`);
+		auto u2 = historyTestEvent("user.message", "u2", `{"content":"two"}`);
+		auto end = historyTestEvent("assistant.turn_end", "end");
+		auto resume = historyTestEvent("session.resume", "resume");
+		auto info = historyTestEvent("session.info", "info");
+		foreach (overlap; [false, true])
+		{
+			DriverHistory loaded;
+			bool finished;
+			agent.loadHistory("source", profile, () => owner,
+				delegate const(bool[string])() => overlap ? ["u2": true] : null,
+				delegate DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
+				.then((DriverHistory history) { loaded = history; finished = true; }).ignoreResult();
+			drainNextTicksAndDueTimers();
+			if (expire)
+			{
+				historyTestPage(connection, [u1], null, "stale");
+				historyTestPage(connection, [], "stale", null, "expired");
+			}
+			historyTestPage(connection, [u1, end], null, "next");
+			historyTestPage(connection, [resume, info, u2], "next");
+			assert(finished);
+			assert(loaded.nativeTurnIds == (overlap ? ["u1"] : ["u1", "u2"]));
+			assert(loaded.events.length == (overlap ? 2 : 4));
+			assert(jsonParse!ItemStartedEvent(loaded.events[0].translated).uuid == "u1");
+			if (!overlap)
+				assert(jsonParse!ItemStartedEvent(loaded.events[$ - 2].translated).uuid == "u2");
+		}
+	}
+}
+
+@("Copilot fork and truncate resolve exclusive cuts using SDK event IDs")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (fork; [true, false])
+		foreach (through; [false, true])
+			foreach (terminal; [false, true])
+			{
+				if (!through && terminal)
+					continue;
+				auto connection = new TestCopilotConnection;
+				auto server = makeTestSdkProcess(connection, false, false);
+				auto owner = new CopilotSession(server, "source", "", ".");
+				auto boundary = through
+					? HistoryBoundary("through:end", HistoryBoundaryKind.agent_turn)
+					: HistoryBoundary("user", HistoryBoundaryKind.user);
+				bool finished;
+				if (fork)
+					owner.forkHistory("source", boundary).then((string child) {
+						assert(child == "child");
+						finished = true;
+					}).ignoreResult();
+				else
+					owner.truncateHistory(boundary).then(() { finished = true; }).ignoreResult();
+				drainNextTicksAndDueTimers();
+				if (through)
+				{
+					auto events = [
+						historyTestEvent("user.message", "root", `{"content":"prompt"}`),
+						historyTestEvent("assistant.turn_start", "start"),
+						historyTestEvent("assistant.turn_end", "end"),
+					];
+					if (!terminal)
+						events ~= historyTestEvent("session.usage_checkpoint", "next");
+					historyTestPage(connection, events);
+				}
+				auto request = connection.takeRequest(fork ? "sessions.fork" : "session.history.truncate");
+				auto expectedCut = through ? (fork ? "next" : "start") : "user";
+				auto params = jsonParse!(string[string])(request.params.toJson());
+				auto expected = ["sessionId": "source"];
+				if (!fork || !terminal)
+					expected[fork ? "toEventId" : "eventId"] = expectedCut;
+				assert(params == expected, request.params.toJson());
+				JsonRpcResponse response;
+				response.result = jsonParse!(typeof(response.result))(
+					fork ? `{"sessionId":"child"}` : `{"removedEvents":1}`);
+				connection.respond(request, response);
+				drainNextTicksAndDueTimers();
+				assert(finished);
+			}
+}
+
+@("Copilot native write readiness follows echo and durable idle order")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (echoBeforeIdle; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false);
+		auto session = test.session;
+		size_t scopeChanges, idleChanges;
+		session.onNativeUndoScopeChanged = () { ++scopeChanges; };
+		session.onNativeHistoryIdleChanged = () { ++idleChanges; };
+		void verify(bool bound, bool idle, size_t scopes, size_t idles)
+		{
+			assert(session.nativeUndoScopeBound == bound && session.nativeHistoryIdle == idle);
+			assert(scopeChanges == scopes && idleChanges == idles);
+		}
+
+		verify(false, false, 0, 0);
+		test.connection.respond(test.request, test.success());
+		drainNextTicks();
+		verify(false, false, 0, 0);
+		if (!echoBeforeIdle)
+		{
+			test.idle("old");
+			verify(false, false, 0, 0);
+		}
+		test.echo();
+		verify(true, false, 1, 0);
+		if (echoBeforeIdle)
+		{
+			test.idle("old");
+			verify(true, false, 1, 0);
+		}
+		test.event("assistant.turn_start", "start");
+		verify(true, false, 1, 0);
+		test.event("assistant.message", "message", `{"messageId":"m","content":"reply"}`);
+		verify(true, false, 1, 0);
+		test.event("assistant.turn_end", "end");
+		verify(true, false, 1, 0);
+		test.idle("native");
+		verify(true, false, 1, 0);
+		test.idle("end");
+		verify(true, true, 2, 1);
+		test.submit("successor");
+		assert(jsonParse!SessionSendParams(test.connection.takeRequest("session.send").params.toJson()).prompt
+			== "successor");
+	}
+}
+
+@("Copilot native write ledger covers queues, rejection, correction, exit and echo barriers")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	foreach (ordering; ["queued", "reject", "correction", "exit", "held", "two sends", "cancelled"])
+	{
+		auto test = new TestCopilotEchoOrder(ordering == "cancelled", "CYDO");
+		auto session = test.session;
+		size_t scopeChanges, idleChanges;
+		session.onNativeUndoScopeChanged = () { ++scopeChanges; };
+		session.onNativeHistoryIdleChanged = () { ++idleChanges; };
+		void verify(bool bound, bool idle, size_t scopes, size_t idles)
+		{
+			assert(session.nativeUndoScopeBound == bound && session.nativeHistoryIdle == idle, ordering);
+			assert(scopeChanges == scopes && idleChanges == idles, ordering ~ toJson([scopeChanges, idleChanges]));
+		}
+		verify(false, false, 0, 0);
+		if (ordering == "held")
+		{
+			test.echo();
+			verify(false, false, 0, 0);
+			test.connection.respond(test.request, test.success());
+			drainNextTicks();
+			verify(true, false, 1, 0);
+		}
+		else if (ordering == "reject")
+		{
+			test.reject();
+			drainNextTicks();
+			verify(true, true, 1, 1);
+		}
+		else if (ordering == "exit")
+		{
+			test.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+			verify(true, false, 1, 0);
+		}
+		else
+		{
+			test.connection.respond(test.request, test.success());
+			drainNextTicks();
+			verify(false, false, 0, 0);
+			if (ordering == "two sends")
+			{
+				test.idle("old");
+				verify(false, false, 0, 0);
+				test.submit("second");
+				assert(test.connection.sentMessages.length == 0);
+				test.echo();
+				verify(false, false, 1, 0);
+				assert(test.connection.sentMessages.length == 0);
+				test.idle("native");
+				auto send = test.connection.takeRequest("session.send");
+				test.connection.respond(send, test.success());
+				drainNextTicks();
+				verify(false, false, 1, 0);
+				test.event("user.message", "second", `{"content":"second"}`);
+				verify(true, false, 2, 0);
+			}
+			else if (ordering == "cancelled")
+			{
+				bool owned;
+				session.onLiveHistoryEvent = (string) { owned = true; };
+				session.invalidatePendingSubmittedMessages();
+				verify(false, false, 0, 0);
+				test.echo();
+				assert(session.core.lastDurableId == "native" && !owned && test.order == ["accepted"]);
+				verify(false, false, 0, 0);
+				test.confirmedExit(0);
+				drainNextTicksAndDueTimers();
+				verify(true, false, 1, 0);
+			}
+			else
+			{
+				test.echo();
+				verify(true, false, 1, 0);
+				if (ordering == "queued")
+				{
+					test.submit("queued");
+					assert(test.connection.sentMessages.length == 0);
+					verify(false, false, 2, 0);
+				}
+				else
+				{
+					test.event("abort", "abort");
+					test.idle("abort");
+					verify(true, true, 1, 1);
+					auto correction = session.correctAbortedToolCall("Interrupted");
+					correction.ignoreResult();
+					verify(false, false, 2, 2);
+					JsonRpcResponse imported;
+					imported.result = jsonParse!(typeof(imported.result))("null");
+					test.connection.respond(test.connection.takeRequest("session.history.importConversation"), imported);
+					drainNextTicks();
+					verify(false, false, 2, 2);
+					const contents = session.ledger.correction.content;
+					test.event("user.message", "correction", `{"content":` ~ toJson(contents) ~ "}");
+					verify(true, true, 3, 3);
+				}
+			}
+		}
+	}
+}
+
+@("Copilot live and served history anchor runs at completion")
+unittest
+{
+	import std.algorithm : filter;
+	import std.array : array;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TurnResultEvent;
+
+	static struct Block
+	{
+		string id, type, text;
+		bool transient, completed;
+		TaskDiagnosticSeverity severity;
+	}
+
+	static struct Row
+	{
+		string kind, uuid;
+		HistoryBoundary boundary;
+		Block[] blocks;
+		Row[] children;
+		bool completed;
+	}
+
+	Row[] projectRows(TranslatedEvent[] events)
+	{
+		Row[] rows;
+		Row*[string] streaming;
+		Block*[string] blocks;
+		Row*[] root;
+		Row*[][string] children;
+		Block*[][Row*] rowBlocks;
+		foreach (event; events)
+		{
+			const ephemeral = jsonParse!SdkEvent(event.raw).ephemeral;
+			switch (translatedEventHead(event.translated).type)
+			{
+				case "item/started":
+					const item = translatedEventAs!ItemStartedEvent(event.translated);
+					// reduceItemStarted gives users their own row and joins
+					// assistant items to the streaming row of their parent.
+					if (item.item_type == "user_message")
+					{
+						root ~= new Row(item.is_meta ? "meta" : "user", item.uuid, item.history_boundary,
+							[Block(item.item_id, "user_message", item.content[0].text, ephemeral, true)], null, true);
+						break;
+					}
+					const parent = item.parent_tool_use_id;
+					auto row = streaming.get(parent, null);
+					if (!row)
+					{
+						row = new Row("assistant");
+						streaming[parent] = row;
+						if (parent.length)
+							children[parent] ~= row;
+						else
+							root ~= row;
+					}
+					auto block = new Block(item.item_id, item.item_type, item.text, ephemeral);
+					rowBlocks[row] ~= block;
+					blocks[item.item_id] = block;
+					break;
+				case "item/delta":
+					const item = translatedEventAs!ItemDeltaEvent(event.translated);
+					auto block = blocks[item.item_id];
+					block.transient &= ephemeral;
+					if (item.delta_type == "text_delta" || item.delta_type == "thinking_delta")
+						block.text ~= item.content;
+					break;
+				case "item/completed":
+					const item = translatedEventAs!ItemCompletedEvent(event.translated);
+					auto block = blocks[item.item_id];
+					block.transient &= ephemeral;
+					block.completed = true;
+					if (item.text.length)
+						block.text = item.text;
+					break;
+				case "item/result":
+					const item = translatedEventAs!ItemResultEvent(event.translated);
+					blocks[item.item_id].transient &= ephemeral;
+					blocks[item.item_id].text = jsonParse!string(item.content.json);
+					break;
+				case "agent/notice":
+					// reduceTaskDiagnostic attaches a notice to the open root
+					// row or appends a standalone diagnostic.
+					const notice = translatedEventAs!AgentNoticeEvent(event.translated);
+					auto diagnostic = new Block(notice.uuid, "diagnostic", notice.body, ephemeral, true, notice.severity);
+					if (auto row = streaming.get("", null))
+						rowBlocks[row] ~= diagnostic;
+					else
+						root ~= new Row("diagnostic", notice.uuid, HistoryBoundary.init, [*diagnostic], null, true);
+					break;
+				case "turn/stop":
+					// reduceTurnStop stamps the current row and releases its scope.
+					const stop = translatedEventAs!TurnStopEvent(event.translated);
+					auto row = streaming.get(stop.parent_tool_use_id, null);
+					assert(row, "Copilot stop without an open projected row");
+					row.uuid = stop.uuid;
+					row.boundary = stop.history_boundary;
+					row.completed = true;
+					streaming.remove(stop.parent_tool_use_id);
+					break;
+				case "turn/result":
+					// reduceResultMessage closes the root stream and appends a result.
+					const result = translatedEventAs!TurnResultEvent(event.translated);
+					if (auto row = streaming.get("", null))
+						streaming.remove("");
+					root ~= new Row("result", null, HistoryBoundary.init,
+						[Block(null, "result", result.result, false, true)], null, true);
+					break;
+				default:
+					break;
+			}
+		}
+		Row materialize(Row* row)
+		{
+			foreach (block; rowBlocks.get(row, null))
+			{
+				row.blocks ~= *block;
+				foreach (child; children.get(block.id, null))
+					row.children ~= materialize(child);
+			}
+			return *row;
+		}
+		foreach (row; root)
+			rows ~= materialize(row);
+		return rows;
+	}
+
+	Row[] durableView(Row[] rows)
+	{
+		Row[] durable;
+		foreach (row; rows)
+		{
+			row.blocks = row.blocks.filter!(block => !block.transient).array;
+			row.children = durableView(row.children);
+			if (row.kind != "assistant" || row.blocks.length)
+				durable ~= row;
+			else
+				assert(row.completed && !row.uuid.length && !row.boundary.anchor.length);
+		}
+		return durable;
+	}
+
+	SdkEvent user(string id = "u")
+	{
+		return historyTestEvent("user.message", id, `{"content":"prompt","messageId":` ~ toJson("sdk-" ~ id) ~ "}");
+	}
+	SdkEvent start(string id = "start") { return historyTestEvent("assistant.turn_start", id); }
+	SdkEvent end(string id = "end") { return historyTestEvent("assistant.turn_end", id); }
+	SdkEvent checkpoint(string id = "checkpoint") { return historyTestEvent("session.usage_checkpoint", id); }
+	SdkEvent idle(string parent = "end", string id = null)
+	{
+		return historyTestEvent("session.idle", id.length ? id : "idle-" ~ parent, "{}", true, parent);
+	}
+	SdkEvent abort() { return historyTestEvent("abort", "abort"); }
+	SdkEvent delta(string id = "m", string text = "partial", bool reasoning = false)
+	{
+		return historyTestEvent(reasoning ? "assistant.reasoning_delta" : "assistant.message_delta",
+			"delta-" ~ id, "{" ~ toJson(reasoning ? "reasoningId" : "messageId") ~ ":" ~ toJson(id)
+			~ `,"deltaContent":` ~ toJson(text) ~ "}", true);
+	}
+	SdkEvent message(string id = "m", string text = "reply", string extra = null)
+	{
+		return historyTestEvent("assistant.message", "message-" ~ id,
+			`{"messageId":` ~ toJson(id) ~ `,"content":` ~ toJson(text) ~ extra ~ "}");
+	}
+	SdkEvent tool(string id = "tool", string parent = null)
+	{
+		return historyTestEvent("tool.execution_start", "tool-start-" ~ id,
+			`{"toolCallId":` ~ toJson(id) ~ `,"toolName":"bash","parentToolCallId":` ~ toJson(parent) ~ "}");
+	}
+	SdkEvent completed(string id = "tool")
+	{
+		return historyTestEvent("tool.execution_complete", "tool-end-" ~ id,
+			`{"toolCallId":` ~ toJson(id) ~ `,"success":true,"result":"output"}`);
+	}
+
+	Block text(string id = "m", string contents = "reply", bool transient = false)
+	{
+		return Block("cp-text-" ~ id, "text", contents, transient, true);
+	}
+	Block thought(string contents, bool transient = false)
+	{
+		return Block("cp-think-r", "thinking", contents, transient, true);
+	}
+	Block toolBlock(string id = "tool", string contents = "output")
+	{
+		return Block(id, "tool_use", contents, false, true);
+	}
+	Row userRow(string id = "u")
+	{
+		return Row("user", id, HistoryBoundary(id, HistoryBoundaryKind.user),
+			[Block("cp-user-" ~ id, "user_message", "prompt", false, true)], null, true);
+	}
+	Row assistant(string uuid, string id, Block[] blocks, Row[] children = null)
+	{
+		return Row("assistant", uuid, id.length
+			? HistoryBoundary("through:" ~ id, HistoryBoundaryKind.agent_turn) : HistoryBoundary.init,
+			blocks, children, true);
+	}
+	Row result(string contents = "reply")
+	{
+		return Row("result", null, HistoryBoundary.init, [Block(null, "result", contents, false, true)], null, true);
+	}
+
+	static struct RunAnchors { string user, agent; }
+
+	RunAnchors[] runAnchors(Row[] rows)
+	{
+		RunAnchors[] runs;
+		bool open;
+		foreach (row; rows)
+		{
+			if (row.kind == "user")
+			{
+				assert(!open);
+				runs ~= RunAnchors(row.boundary.anchor);
+				open = true;
+			}
+			else if (row.boundary.kind == HistoryBoundaryKind.agent_turn)
+			{
+				assert(open && row.kind == "assistant" && !runs[$ - 1].agent.length);
+				runs[$ - 1].agent = row.boundary.anchor;
+			}
+			else if (row.kind == "result")
+			{
+				assert(open);
+				open = false;
+			}
+		}
+		assert(!open);
+		return runs;
+	}
+
+	void check(string name, SdkEvent[] events, Row[] expected, Row[] expectedLive = null,
+		bool[string] overlap = null, bool prequeueSecond = false, bool transientTail = false, bool servedOnly = false)
+	{
+		string predecessor;
+		foreach (ref event; events)
+		{
+			if (!event.parentId.length)
+				event.parentId = predecessor;
+			if (!event.ephemeral)
+				predecessor = event.id;
+		}
+		auto served = projectRows((new CopilotAgent).translatePersistedHistory(
+			events.filter!(event => !event.ephemeral).array, overlap).events);
+		assert(durableView(served) == served, name);
+		assert(served == expected, name ~ ": " ~ toJson(served));
+		if (servedOnly)
+		{
+			assert(runAnchors(served) == runAnchors(expected.dup), name);
+			return;
+		}
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = new CopilotSession(server, "corpus", "", ".", null, null, "CYDO");
+		session.onSessionStarted("", ".");
+		TranslatedEvent[] live;
+		session.onOutput = (row) { live ~= row; };
+		size_t notifications;
+		session.onNativeUndoScopeChanged = () { ++notifications; };
+		size_t expectedNotifications;
+		bool owned;
+		foreach (event; events)
+		{
+			if (event.type == "user.message" && !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
+			{
+				owned = (event.id in overlap) !is null;
+				if (owned)
+					continue;
+				if (!prequeueSecond || event.id != "u2")
+				{
+					session.sendBrowserMessage([ContentBlock("text", "prompt")]).ignoreResult();
+					++expectedNotifications;
+				}
+				auto reply = TestCopilotEchoOrder.success();
+				reply.result = jsonParse!(typeof(reply.result))(toJson(["messageId": "sdk-" ~ event.id]));
+				connection.respond(connection.takeRequest("session.send"), reply);
+				drainNextTicks();
+				assert(!session.nativeUndoScopeBound);
+				if (prequeueSecond && event.id == "u")
+				{
+					session.sendBrowserMessage([ContentBlock("text", "prompt")]).ignoreResult();
+					session.handleEvent(idle("startup"));
+					assert(connection.sentMessages.length == 0);
+				}
+				++expectedNotifications; // Published native echo.
+			}
+			else if (event.type == "user.message")
+			{
+				session.correctAbortedToolCall("Interrupted").ignoreResult();
+				JsonRpcResponse reply;
+				reply.result = jsonParse!(typeof(reply.result))("null");
+				connection.respond(connection.takeRequest("session.history.importConversation"), reply);
+				drainNextTicks();
+				expectedNotifications += 2;
+			}
+			if (!owned)
+			{
+				auto oldLength = live.length;
+				session.handleEvent(event);
+				// Closing on the next echo coalesces the stamp and echo notification.
+				if (event.type != "user.message")
+					foreach (row; live[oldLength .. $])
+						if (row.turnBoundary.anchor.length)
+							++expectedNotifications;
+				assert(notifications == expectedNotifications, name);
+			}
+		}
+		size_t rootStop = size_t.max;
+		foreach (ref row; live)
+		{
+			switch (translatedEventHead(row.translated).type)
+			{
+				case "turn/stop":
+					auto stop = translatedEventAs!TurnStopEvent(row.translated);
+					assert(!stop.history_boundary.anchor.length, name);
+					if (!stop.parent_tool_use_id.length && !stop.is_sidechain)
+						rootStop = &row - live.ptr;
+					break;
+				case "turn/result":
+					if (row.turnBoundary.anchor.length)
+					{
+						assert(rootStop != size_t.max, name);
+						auto stop = translatedEventAs!TurnStopEvent(live[rootStop].translated);
+						assert(stop.uuid.length, name);
+						stop.history_boundary = row.turnBoundary;
+						live[rootStop].translated = toJson(stop);
+					}
+					rootStop = size_t.max;
+					break;
+				default:
+					break;
+			}
+		}
+		auto projected = projectRows(live);
+		durableView(projected);
+		auto liveAnchors = runAnchors(projected);
+		auto servedAnchors = runAnchors(served);
+		if (transientTail)
+		{
+			assert(liveAnchors.length == 1 && servedAnchors.length == 1);
+			assert(!liveAnchors[0].agent.length && servedAnchors[0].agent.length);
+			liveAnchors[0].agent = servedAnchors[0].agent;
+		}
+		assert(liveAnchors == servedAnchors, name);
+		assert(projected == (expectedLive is null ? expected : expectedLive), name ~ ": " ~ toJson(projected));
+	}
+
+	check("stream and checkpoint", [user(), start(), delta(), message(), end(), checkpoint(), idle("checkpoint")],
+		[userRow(), assistant("message-m", "end", [text()]), result()]);
+	check("final only", [user(), start(), message(), end(), idle()],
+		[userRow(), assistant("message-m", "end", [text()]), result()]);
+	check("mixed text/tool and second sub-turn",
+		[user(), start(), delta(), message(), tool(), completed(), end(), start("next"), message("next", "final"), end("last"), idle("last")],
+		[userRow(), assistant("message-m", null, [text(), toolBlock()]),
+			assistant("message-next", "last", [text("next", "final")]), result("final")]);
+	check("tool-only", [user(), start(), message("m", ""), tool(), completed(), end(),
+		start("next"), message("next"), end("last"), idle("last")],
+		[userRow(), assistant("message-m", null, [toolBlock()]),
+			assistant("message-next", "last", [text("next")]), result()]);
+	check("interrupted tool with message", [user(), start(), message("m", ""), tool(), abort(),
+		historyTestEvent("agent.interrupted", "interrupt", "{}", true), end(), idle()],
+		[userRow(), assistant("message-m", "end", [toolBlock("tool", "")]), result("")]);
+	check("interrupted tool without message", [user(), start(), tool(), abort(), end(), idle()],
+		[userRow(), assistant("end", "end", [toolBlock("tool", "")]), result("")]);
+	check("stalled", [user(), start(), abort(), end(), idle()], [userRow(), result("")]);
+	check("transient text", [user(), start(), delta(), abort(), end(), idle()],
+		[userRow(), result("")], [userRow(), assistant(null, null, [text("m", "partial", true)]), result("")]);
+	check("transient reasoning", [user(), start(), delta("r", "partial", true), abort(), end(), idle()],
+		[userRow(), result("")], [userRow(), assistant(null, null, [thought("partial", true)]), result("")]);
+	check("empty final message", [user(), start(), message("m", ""), end(), idle()], [userRow(), result("")]);
+
+	auto heavy = [user()];
+	auto heavyRows = [userRow()];
+	foreach (step; ["one", "two", "three"])
+	{
+		auto a = step ~ "-a", b = step ~ "-b";
+		heavy ~= [start(step), tool(a), tool(b), completed(b), completed(a)];
+		auto blocks = [toolBlock(a), toolBlock(b)];
+		if (step == "three")
+		{
+			heavy ~= message();
+			blocks ~= text();
+		}
+		heavy ~= end("end-" ~ step);
+		heavyRows ~= assistant(step == "three" ? "message-m" : "end-" ~ step, step == "three" ? "end-three" : null, blocks);
+	}
+	check("parallel tools", heavy ~ idle("end-three"), heavyRows ~ result());
+	check("checkpoints before and after idle", [user(), start(), message(), end(), checkpoint(), idle("checkpoint"), checkpoint("late")],
+		[userRow(), assistant("message-m", "end", [text()]), result()]);
+	auto first = [user(), start(), message(), end(), idle()];
+	auto firstRows = [userRow(), assistant("message-m", "end", [text()]), result()];
+	auto second = [user("u2"), start("s2"), message("m2"), end("end2"), idle("end2")];
+	auto secondRows = [userRow("u2"), assistant("message-m2", "end2", [text("m2")]), result()];
+	check("back-to-back with duplicate stale idle", first ~ second[0] ~ idle("end", "idle-stale") ~ second[1 .. $],
+		firstRows ~ secondRows);
+	check("first idle arrives only after the second echo", first[0 .. $ - 1] ~ second[0] ~ idle() ~ second[1 .. $],
+		firstRows ~ secondRows, null, null, false, false, true);
+	check("prequeued send waits for the matching idle", first ~ second,
+		firstRows ~ secondRows, null, null, true);
+	check("killed tool before a later run",
+		[user(), start(), message("m", ""), tool(), historyTestEvent("session.resume", "resume"), completed()] ~ second,
+		[userRow(), assistant(null, null, [toolBlock()]), result("")] ~ secondRows, null, null, false, false, true);
+	check("late completion", [user(), start(), tool(), end(), completed(), idle("tool-end-tool")],
+		[userRow(), assistant("end", "end", [toolBlock()]), result("")]);
+	auto reasoning = historyTestEvent("assistant.reasoning", "reason",
+		`{"reasoningId":"r","content":"thought"}`);
+	check("durable reasoning", [user(), start(), delta("r", "partial", true), reasoning, message(), end(), idle()],
+		[userRow(), assistant("message-m", "end", [thought("thought"), text()]), result()]);
+	check("multiple message chunks", [user(), start(), message("m", "first", `,"chunkIndex":0,"chunkCount":2`),
+		message("m2", "second", `,"chunkIndex":1,"chunkCount":2`), end(), idle()],
+		[userRow(), assistant("message-m", "end", [text("m", "first"), text("m2", "second")]), result("second")]);
+	enum correctionText = "[CYDO: Aborted tool call correction]\n\nInterrupted\n\n[/CYDO]";
+	auto correction = historyTestEvent("user.message", "correction", `{"content":` ~ toJson(correctionText) ~ "}");
+	check("import correction", [user(), start(), correction, message(), end(), idle()],
+		[userRow(), Row("meta", "correction", HistoryBoundary.init,
+			[Block("cp-user-correction", "user_message", correctionText, false, true)], null, true),
+			assistant("message-m", "end", [text()]), result()], null, null, false, false, true);
+	auto betweenRunsCorrection = Row("meta", "correction", HistoryBoundary.init,
+		[Block("cp-user-correction", "user_message", correctionText, false, true)], null, true);
+	check("import correction between runs", first ~ correction ~ second,
+		firstRows[0 .. $ - 1] ~ betweenRunsCorrection ~ firstRows[$ - 1 .. $] ~ secondRows,
+		firstRows ~ betweenRunsCorrection ~ secondRows);
+	auto warning = historyTestEvent("session.warning", "warn", `{"warningType":"test","message":"Warning"}`);
+	auto warningRow = Row("diagnostic", "warn", HistoryBoundary.init,
+		[Block("warn", "diagnostic", "Warning", false, true, TaskDiagnosticSeverity.warning)], null, true);
+	auto speculative = assistant(null, null, [text("m", "partial", true)]);
+	auto replyRow = assistant("message-m", "end", [text()]);
+	check("warning separates speculative text from the durable reply",
+		[user(), start(), delta(), warning, message(), end(), idle()],
+		[userRow(), warningRow, replyRow, result()],
+		[userRow(), assistant("message-m", "end", [text(), warningRow.blocks[0]]), result()]);
+	auto correctionRow = Row("meta", "correction", HistoryBoundary.init,
+		[Block("cp-user-correction", "user_message", correctionText, false, true)], null, true);
+	check("correction separates speculative text from the durable reply",
+		[user(), start(), delta(), correction, message(), end(), idle()],
+		[userRow(), correctionRow, replyRow, result()], null, null, false, false, true);
+	check("warning joins the durable root after text has completed",
+		[user(), start(), delta(), message(), warning, end(), idle()],
+		[userRow(), assistant("message-m", "end", [text(), warningRow.blocks[0]]), result()]);
+
+	auto firstError = historyTestEvent("session.error", "error1", `{"message":"First error"}`);
+	auto secondError = historyTestEvent("session.error", "error2", `{"message":"Second error"}`);
+	auto firstErrorRow = Row("diagnostic", "error1", HistoryBoundary.init,
+		[Block("error1", "diagnostic", "First error", false, true, TaskDiagnosticSeverity.error)], null, true);
+	auto secondErrorRow = Row("diagnostic", "error2", HistoryBoundary.init,
+		[Block("error2", "diagnostic", "Second error", false, true, TaskDiagnosticSeverity.error)], null, true);
+	check("durable errors remain separate across a speculative delta",
+		[user(), start(), firstError, delta(), secondError, message(), end(), idle()],
+		[userRow(), firstErrorRow, secondErrorRow, replyRow, result()],
+		[userRow(), firstErrorRow, assistant("message-m", "end", [text(), secondErrorRow.blocks[0]]), result()]);
+
+	// These nested fields are from the SDK schema, unverified against the CLI.
+	check("subagent", [user(), start(), tool(),
+		historyTestEvent("subagent.started", "agent", `{"toolCallId":"tool"}`),
+		historyTestEvent("assistant.turn_start", "nested", `{"parentToolCallId":"tool"}`),
+		tool("child", "tool"),
+		historyTestEvent("assistant.turn_end", "nested-end", `{"parentToolCallId":"tool"}`),
+		completed("child"), completed(), end(), idle()],
+		[userRow(), assistant("end", "end", [toolBlock()],
+			[assistant(null, null, [toolBlock("child")])]), result("")]);
+	check("served excludes live-owned root", first ~ second, firstRows, null, ["u2": true]);
+	check("transient reasoning with text", [user(), start(), delta("r", "partial", true), delta(), message(), end(), idle()],
+		firstRows, [userRow(), assistant("message-m", "end", [thought("partial", true), text()]), result()]);
+	check("transient text with durable tool", [user(), start(), delta(), tool(), abort(), end(), idle()],
+		[userRow(), assistant("end", "end", [toolBlock("tool", "")]), result("")],
+		[userRow(), assistant("end", "end", [text("m", "partial", true), toolBlock("tool", "")]), result("")]);
+	check("empty trailing sub-turn",
+		first[0 .. $ - 1] ~ [start("tail"), abort(), end("tail-end"), idle("tail-end")],
+		[userRow(), assistant("message-m", "tail-end", [text()]), result()]);
+	check("transient tail withholds the live anchor",
+		[user(), start(), tool(), completed(), end(), start("tail"), delta(), abort(), end("tail-end"), idle("tail-end")],
+		[userRow(), assistant("end", "tail-end", [toolBlock()]), result("")],
+		[userRow(), assistant("end", null, [toolBlock()]), speculative, result("")], null, false, true);
+	check("crashed tail withholds the run anchor",
+		first[0 .. $ - 1] ~ [start("tail"), tool()] ~ second,
+		[userRow(), assistant("message-m", null, [text()]), assistant(null, null, [toolBlock("tool", "")]), result()]
+			~ secondRows, null, null, false, false, true);
+	check("nested last stop leaves the stamp on the root",
+		[user(), start(), tool(), completed(), end(),
+			tool("child", "tool"),
+			historyTestEvent("assistant.turn_end", "nested-end", `{"parentToolCallId":"tool"}`), idle("nested-end")],
+		[userRow(), assistant("end", "end", [toolBlock()], [assistant(null, null, [toolBlock("child", "")])]), result("")]);
+	check("abort without turn start", [user(), abort(), idle("abort")], [userRow(), result("")]);
+
+	CopilotHistoryCore interrupted;
+	interrupted.systemKeyword = "SYSTEM";
+	foreach (event; first[0 .. $ - 1])
+		interrupted.feed(event);
+	assert(interrupted.interruptRun().length == 0 && !interrupted.runOpen);
+}
+
+@("Copilot enforces ephemeral routing and recognizes native lifecycle records")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	CopilotHistoryCore core;
+	auto delta = historyTestEvent("assistant.message_delta", "delta", `{"messageId":"m","deltaContent":"hello"}`, true);
+	assertThrown!AssertError(core.feed(delta));
+	assertThrown!AssertError((new CopilotAgent).translatePersistedHistory([delta], null));
+	foreach (type; ["session.tool_baseline", "session.usage_record",
+		"session.request_body_compression_disabled", "session.shutdown",
+		"permission.requested", "permission.completed"])
+		assert(core.feed(historyTestEvent(type, "record")).length == 0);
+	assert(core.feed(historyTestEvent("unexpected.native.event", "unknown")).length == 1);
+}
+
+version (unittest)
+package(cydo) final class TestCopilotHistorySdk
+{
+	ProcessLaunch launch;
+	string pidPath;
+	string eofPath;
+	string releasePath;
+	string truncatePath;
+
+	this(string directory, string mode, string fault = "success")
+	{
+		import core.sys.posix.sys.stat : chmod;
+		import std.exception : errnoEnforce;
+		import std.file : write;
+		import std.string : toStringz;
+
+		launch.executablePath = buildPath(directory, "copilot");
+		pidPath = launch.executablePath ~ ".pid";
+		eofPath = launch.executablePath ~ ".eof";
+		releasePath = launch.executablePath ~ ".release";
+		truncatePath = launch.executablePath ~ ".truncate";
+		write(launch.executablePath, "#!" ~ resolveExecutablePath("node", null) ~ "\n"
+			~ "const mode = " ~ toJson(mode) ~ ";\n"
+			~ "const fault = " ~ toJson(fault) ~ ";\n" ~ q"JS
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+assert.deepEqual(process.argv.slice(2), ["--headless", "--no-auto-update", "--stdio"]);
+fs.writeFileSync(process.argv[1] + ".pid", String(process.pid));
+const methods = mode === "fork"
+  ? ["ping", "sessions.fork"]
+  : mode === "read"
+  ? ["ping", "sessions.readPersistedEvents"]
+  : ["ping", "auth.getStatus", "session.resume", "session.history.truncate"];
+const results = {
+  ping: { message: "ready", protocolVersion: 4 },
+  "sessions.readPersistedEvents": {
+    cursorStatus: "ok",
+    events: [{ type: "user.message", id: "prompt", timestamp: "2026-07-24T00:00:01Z", data: { content: "history prompt" } }],
+  },
+  "sessions.fork": { sessionId: "fork-child" },
+  "auth.getStatus": { isAuthenticated: true, login: "test" },
+  "session.resume": { sessionId: "source" },
+  "session.history.truncate": { removedEvents: 1 },
+};
+function waitForRelease() {
+  const gate = setInterval(() => {
+    if (fs.existsSync(process.argv[1] + ".release")) {
+      clearInterval(gate);
+      process.stdin.destroy();
+    }
+  }, 10);
+}
+if (mode !== "resume") waitForRelease();
+let buffer = Buffer.alloc(0);
+let sequence = 0;
+process.stdin.on("data", chunk => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (buffer.length) {
+    const headerEnd = buffer.indexOf("\r\n\r\n");
+    if (headerEnd < 0) return;
+    const length = Number(buffer.subarray(0, headerEnd).toString().split(":")[1]);
+    const start = headerEnd + 4;
+    if (buffer.length < start + length) return;
+    const request = JSON.parse(buffer.subarray(start, start + length));
+    buffer = buffer.subarray(start + length);
+    const method = methods[sequence++];
+    assert.equal(request.method, method);
+    assert.equal(request.id, sequence);
+    if (method === "sessions.fork") {
+      assert.deepEqual(request.params, { sessionId: "source", toEventId: "prompt" });
+    }
+    if (method === "session.resume") {
+      assert.equal(request.params.sessionId, "source");
+      assert.ok(!Object.hasOwn(request.params, "mcpServers"));
+    }
+    if (method === "session.history.truncate")
+      assert.deepEqual(request.params, { sessionId: "source", eventId: "user" });
+    const response = { jsonrpc: "2.0", id: request.id, result: results[method] };
+    if (method === "ping") {
+      if (fault === "stdoutLoss") {
+        fs.closeSync(1);
+        return;
+      }
+      if (fault === "pingError") {
+        delete response.result;
+        response.error = { code: -32603, message: "ping refused" };
+      }
+      if (fault === "protocolMismatch")
+        response.result = { protocolVersion: 3 };
+      if (fault === "malformedPing")
+        response.result = "not an object";
+    } else if (fault === "rpcError") {
+      delete response.result;
+      response.error = { code: -32603, message: "operation refused" };
+    }
+    const reply = JSON.stringify(response);
+    const send = () => fs.writeSync(1, `Content-Length: ${Buffer.byteLength(reply)}\r\n\r\n${reply}`);
+    if (method === "session.history.truncate" && fault === "holdTruncateReply") {
+      fs.writeFileSync(process.argv[1] + ".truncate", "");
+      const gate = setInterval(() => {
+        if (fs.existsSync(process.argv[1] + ".release")) {
+          clearInterval(gate);
+          send();
+        }
+      }, 10);
+    } else {
+      send();
+    }
+    if (fault === "replyRace" && method !== "ping")
+      process.kill(process.pid, "SIGKILL");
+  }
+});
+process.stdin.on("end", () => {
+  fs.writeFileSync(process.argv[1] + ".eof", "");
+  if (mode === "resume") {
+    assert.equal(sequence, methods.length);
+    if (fault !== "holdTruncateReply") waitForRelease();
+  }
+});
+JS");
+		errnoEnforce(chmod(launch.executablePath.toStringz, 448) == 0);
+	}
+}
+
+version (unittest) private Promise!DriverHistory testColdCopilotRead(CopilotAgent agent, ProcessLaunch launch)
+{
+	import cydo.agent.contract : DriverHistoryLockPolicy;
+
+	return agent.loadHistory("source", launch.nativeHistoryProfile, delegate AgentSession() => null, delegate const(bool[string])() => null,
+		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init));
+}
+
+version (linux)
+@("Copilot cold fork and read settle only after their SDK host is reaped")
+unittest
+{
+	import core.stdc.errno : errno, ESRCH;
+	import core.sys.posix.signal : kill;
+	import cydo.agent.process : liveAgentProcesses, withAgentProcessRegistryForTest;
+	import cydo.foundation.testing : HangGuard;
+	import std.algorithm : startsWith;
+	import std.file : exists, readText, write;
+
+	foreach (mode; ["fork", "read"])
+	foreach (fault; ["pingError", "protocolMismatch", "malformedPing", "stdoutLoss",
+		"rpcError", "success", "replyRace"])
+		withAgentProcessRegistryForTest({
+			auto dir = TestDir("copilot-cold-history");
+			auto fixture = new TestCopilotHistorySdk(dir.path, mode, fault);
+			auto guard = HangGuard("Copilot cold " ~ mode ~ ": " ~ fault,
+				{ write(fixture.releasePath, ""); });
+			scope (exit) guard.cancel();
+
+			auto agent = new CopilotAgent;
+			auto operation = mode == "fork"
+				? agent.coldForkHistory("source", HistoryBoundary("prompt", HistoryBoundaryKind.user), fixture.launch)
+				: testColdCopilotRead(agent, fixture.launch).then((DriverHistory history) {
+					assert(history.nativeTurnIds == ["prompt"] && history.events.length == 2);
+					auto prompt = translatedEventAs!ItemStartedEvent(history.events[0].translated);
+					assert(prompt.uuid == "prompt" && prompt.item_type == "user_message");
+					assert(translatedEventAs!TurnResultEvent(history.events[1].translated).type == "turn/result");
+					assert(prompt.content.length == 1);
+					return prompt.content[0].text;
+				});
+			string value, failure;
+			void checkReaped()
+			{
+				guard.cancel();
+				auto pid = readText(fixture.pidPath).to!int;
+				assert(kill(pid, 0) == -1 && errno == ESRCH && liveAgentProcesses().length == 0);
+				assert(!exists(fixture.releasePath));
+			}
+			operation.then((string result) { checkReaped(); value = result; },
+				(Exception error) { checkReaped(); failure = error.msg; }).ignoreResult();
+			socketManager.loop();
+			guard.assertNotFired();
+
+			switch (fault)
+			{
+			case "success", "replyRace":
+				assert(failure is null && value == (mode == "fork" ? "fork-child" : "history prompt"), failure);
+				break;
+			case "pingError": assert(failure == "ping refused", failure); break;
+			case "protocolMismatch":
+				assert(failure == "Copilot CLI speaks SDK protocol 3; CyDo requires protocol 4 (Copilot CLI 1.0.123 or newer)", failure);
+				break;
+			case "malformedPing":
+				assert(failure == "Can't parse PingResult from string", failure);
+				break;
+			case "stdoutLoss": assert(failure.startsWith("JSON-RPC connection closed: "), failure); break;
+			case "rpcError": assert(failure == "operation refused", failure); break;
+			default: assert(0);
+			}
+		});
+}
+
+version (linux)
+@("A cold Copilot startup failure completes the agent registry drain")
+unittest
+{
+	import core.stdc.errno : errno, ESRCH;
+	import core.sys.posix.signal : kill;
+	import cydo.agent.process : closeAgentProcesses, liveAgentProcesses, withAgentProcessRegistryForTest;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, readText, write;
+
+	foreach (fault; ["pingError", "stdoutLoss"])
+		withAgentProcessRegistryForTest({
+			auto dir = TestDir("copilot-cold-drain");
+			auto fixture = new TestCopilotHistorySdk(dir.path, "fork", fault);
+			auto guard = HangGuard("Copilot cold drain: " ~ fault, { write(fixture.releasePath, ""); });
+			scope (exit) guard.cancel();
+			auto fork = (new CopilotAgent).coldForkHistory("source",
+				HistoryBoundary("prompt", HistoryBoundaryKind.user), fixture.launch);
+			bool rejected, drained;
+			fork.then((string) { assert(0, "Unexpected fork success"); },
+				(Exception) { rejected = true; }).ignoreResult();
+			closeAgentProcesses().then({
+				const pid = readText(fixture.pidPath).to!int;
+				assert(kill(pid, 0) == -1 && errno == ESRCH && liveAgentProcesses().length == 0);
+				drained = true;
+				guard.cancel();
+			}).ignoreResult();
+			socketManager.loop();
+			guard.assertNotFired();
+			assert(rejected && drained && !exists(fixture.releasePath));
+		});
+}
+
+version (linux)
+@("Cold Copilot spawn failures reject fork and history promises")
+unittest
+{
+	import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses,
+		withAgentProcessRegistryForTest;
+	import cydo.foundation.testing : HangGuard;
+
+	foreach (draining; [false, true])
+		withAgentProcessRegistryForTest({
+			auto dir = TestDir("copilot-cold-spawn-failure");
+			ProcessLaunch launch;
+			launch.executablePath = buildPath(dir.path, "missing-copilot");
+			if (draining)
+				closeAgentProcesses().ignoreResult();
+
+			auto guard = HangGuard("Copilot cold spawn failure", { killAllAgentProcesses(); });
+			scope (exit) guard.cancel();
+			auto agent = new CopilotAgent;
+			size_t rejected;
+			void checkFailure(Exception error)
+			{
+				if (draining)
+					assert(error.msg == "agent spawn during shutdown", error.msg);
+				++rejected;
+				if (rejected == 2)
+					guard.cancel();
+			}
+			agent.coldForkHistory("source", HistoryBoundary("prompt", HistoryBoundaryKind.user), launch)
+				.then((string) { assert(0, "Unexpected fork success"); }, &checkFailure).ignoreResult();
+			testColdCopilotRead(agent, launch)
+				.then((DriverHistory) { assert(0, "Unexpected history success"); }, &checkFailure).ignoreResult();
+			socketManager.loop();
+			guard.assertNotFired();
+			assert(rejected == 2 && liveAgentProcesses().length == 0);
+		});
+}
+
+@("The SDK permission route advances live durable order without emitting a row")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	TranslatedEvent[] rows;
+	test.session.onOutput = (row) { rows ~= row; };
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	assert(rows.length == 1);
+	test.event("permission.requested", "permission", `{"requestId":"permission-id"}`);
+	auto reply = test.connection.takeRequest("session.permissions.handlePendingPermissionRequest");
+	assert(test.session.core.lastDurableId == "permission" && rows.length == 1);
+	test.connection.respond(reply, test.success());
+	test.idle("native");
+	assert(test.session.core.runOpen && rows.length == 1);
+	test.idle("permission");
+	assert(!test.session.core.runOpen && rows.length == 2);
+}
+
+@("Copilot extracts notification text from the authoritative live and served reply")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	auto agent = new CopilotAgent;
+	string[] live;
+	test.session.onOutput = (row) {
+		auto text = agent.extractAssistantText(row.translated);
+		if (text.length)
+			live ~= text;
+	};
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	test.session.handleEvent(historyTestEvent("assistant.message_delta", "delta",
+		`{"messageId":"m","deltaContent":"Last durable"}`, true));
+	test.event("assistant.message", "message", `{"messageId":"m","content":"Last durable reply"}`);
+	test.event("assistant.turn_end", "end");
+	test.idle("end");
+	test.submit("second");
+	test.connection.respond(test.connection.takeRequest("session.send"), test.success());
+	drainNextTicks();
+	test.event("user.message", "second", `{"content":"second"}`);
+	test.session.handleEvent(historyTestEvent("assistant.message_delta", "partial",
+		`{"messageId":"partial","deltaContent":"interrupted"}`, true));
+	test.event("assistant.turn_end", "end2");
+	assert(live == ["Last durable reply"]);
+
+	auto served = agent.translatePersistedHistory([
+		historyTestEvent("user.message", "native", `{"content":"prompt"}`),
+		historyTestEvent("assistant.message", "message", `{"messageId":"m","content":"Last durable reply"}`),
+		historyTestEvent("assistant.turn_end", "end"),
+	], null);
+	string[] replayed;
+	foreach (row; served.events)
+	{
+		auto text = agent.extractAssistantText(row.translated);
+		if (text.length)
+			replayed ~= text;
+	}
+	assert(replayed == live);
+}
+
+@("Copilot settles policy and pre-echo errors by SDK message ID")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (browser; [false, true])
+	foreach (warning; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false, "SYSTEM", browser);
+		string[] recovered, echoes, notices;
+		test.session.onAcceptedSubmissionFailed = (string nonce) {
+			recovered ~= nonce;
+		};
+		test.session.onOutput = (row) {
+			auto head = translatedEventHead(row.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+				echoes ~= translatedEventAs!ItemStartedEvent(row.translated).correlation_id;
+			if (head.type == "agent/notice")
+				notices ~= translatedEventAs!AgentNoticeEvent(row.translated).body;
+		};
+		auto event = historyTestEvent(warning ? "session.warning" : "session.error", "failed",
+			`{"warningType":"policy_blocked","originatingMessageId":"blocked-id","message":"Blocked"}`, warning);
+		auto reply = test.success();
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"blocked-id"}`);
+		if (!browser)
+			test.session.handleEvent(event); // The SDK can send the outcome before the reply.
+		test.connection.respond(test.request, reply);
+		drainNextTicks();
+		if (browser)
+		{
+			assert(test.order == ["accepted"] && notices.length == 0 && !test.session.nativeUndoScopeBound);
+			test.session.handleEvent(event);
+			drainNextTicks();
+			assert(recovered == ["nonce"] && test.rejections.length == 0);
+		}
+		else
+			assert(!test.order.length && test.rejections == ["Blocked"] && !recovered.length);
+		assert(notices == ["Blocked"] && echoes.length == 0);
+		test.idle(warning ? "startup" : "failed");
+		assert(test.session.nativeUndoScopeBound && test.session.nativeHistoryIdle);
+		test.submit("distinct", "second");
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"distinct-id"}`);
+		test.connection.respond(test.connection.takeRequest("session.send"), reply);
+		drainNextTicks();
+		test.event("user.message", "distinct-echo", `{"content":"distinct","messageId":"distinct-id"}`);
+		assert(echoes == ["second"] && test.session.nativeUndoScopeBound);
+	}
+}
+
+@("Identical Copilot sends are echoed by SDK identity")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	string[] echoes;
+	test.session.onOutput = (row) {
+		auto head = translatedEventHead(row.translated);
+		if (head.type == "item/started" && head.item_type == "user_message")
+			echoes ~= translatedEventAs!ItemStartedEvent(row.translated).correlation_id;
+	};
+	test.submit("prompt", "second");
+	test.idle("startup");
+	assert(test.connection.sentMessages.length == 0);
+	auto reply = test.success();
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"first-id"}`);
+	test.connection.respond(test.request, reply);
+	drainNextTicks();
+	test.event("user.message", "first-event", `{"content":"prompt","messageId":"first-id"}`);
+	assert(!test.session.nativeUndoScopeBound && echoes == ["nonce"]);
+	test.idle("first-event");
+	auto second = test.connection.takeRequest("session.send");
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"second-id"}`);
+	test.connection.respond(second, reply);
+	drainNextTicks();
+	test.event("user.message", "second-event", `{"content":"prompt","messageId":"second-id"}`);
+	assert(echoes == ["nonce", "second"] && test.session.nativeUndoScopeBound);
+}
+
+@("A Copilot internal send without a correlated echo rejects on exit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (replyFirst; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false, "SYSTEM", false);
+		if (replyFirst)
+			test.connection.respond(test.request, test.success());
+		else
+			test.echo();
+		test.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(test.order == ["exit"] && test.rejections.length == 1);
+	}
+}
+
+version (unittest) private void queueCopilotSuccessorAfterTerminal(TestCopilotEchoOrder test, bool warning)
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto reply = test.success();
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"blocked-id"}`);
+	test.connection.respond(test.request, reply);
+	drainNextTicks();
+	test.submit("next", "next-nonce");
+	test.session.handleEvent(historyTestEvent(warning ? "session.warning" : "session.error", "blocked",
+		`{"warningType":"policy_blocked","originatingMessageId":"blocked-id","message":"Blocked"}`, warning));
+}
+
+version (unittest) private SdkEvent acceptCopilotSuccessor(TestCopilotEchoOrder test)
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto reply = test.success();
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"next-id"}`);
+	test.connection.respond(test.connection.takeRequest("session.send"), reply);
+	drainNextTicks();
+	return historyTestEvent("user.message", "next-journal-event", `{"content":"next","messageId":"next-id"}`);
+}
+
+@("A blocked Copilot send leaves the task turn open when the next send is queued")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (warning; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false);
+		size_t settlements, results;
+		string[] confirmed;
+		test.session.onNativeSessionPersisted = (string id) { confirmed ~= id; };
+		test.session.onUndeliveredTurn = () { assert(false, "Successor still owns the turn"); };
+		test.session.onAcceptedSubmissionFailed = (string nonce) {
+			assert(nonce == "nonce");
+			++settlements;
+		};
+		test.session.onOutput = (row) {
+			if (translatedEventHead(row.translated).type == "turn/result")
+				++results;
+		};
+		queueCopilotSuccessorAfterTerminal(test, warning);
+		assert(settlements == 1 && results == 0 && !test.session.nativeUndoScopeBound);
+		auto persisted = acceptCopilotSuccessor(test);
+		test.event("user.message", "next-echo", `{"content":"next","messageId":"next-id"}`);
+		test.event("assistant.message", "reply", `{"messageId":"r","content":"reply"}`);
+		test.event("assistant.turn_end", "end");
+		test.idle("end");
+		drainNextTicksAndDueTimers();
+		assert(results == 1 && test.session.nativeHistoryIdle);
+		assert(confirmed.length == 0);
+
+		auto request = test.connection.takeRequest("sessions.readPersistedEvents");
+		assert(jsonParse!PersistedEventsRequest(request.params.toJson()).sessionId == "echo-order");
+		JsonRpcResponse response;
+		response.result = jsonParse!(typeof(response.result))(toJson(PersistedEventsPage(
+			events: [persisted], cursorStatus: "ok")));
+		test.connection.respond(request, response);
+		drainNextTicksAndDueTimers();
+		assert(confirmed == ["echo-order"]);
+	}
+}
+
+@("Orderly Copilot exit confirms persistence from the successor to a blocked send")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (warning; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false);
+		string[] confirmed;
+		test.session.onNativeSessionPersisted = (string id) { confirmed ~= id; };
+		test.session.onAcceptedSubmissionFailed = (string nonce) { assert(nonce == "nonce"); };
+		queueCopilotSuccessorAfterTerminal(test, warning);
+		auto persisted = acceptCopilotSuccessor(test);
+
+		auto reply = new Promise!(SdkEvent[]);
+		size_t reads;
+		test.session.readFirstPromptAfterExit_ = () {
+			++reads;
+			return reply;
+		};
+		test.session.end(EndMode.terminate);
+		drainNextTicksAndDueTimers();
+		assert(reads == 0 && confirmed.length == 0);
+		assert(test.order == ["accepted", "accepted next"]);
+
+		test.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(reads == 1 && confirmed.length == 0);
+		assert(test.order == ["accepted", "accepted next"]);
+		reply.fulfill([persisted]);
+		drainNextTicksAndDueTimers();
+		assert(reads == 1 && confirmed == ["echo-order"]);
+		assert(test.order == ["accepted", "accepted next", "exit"]);
+	}
+}
+
+@("A Copilot terminal outcome removes only its identified browser send")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (warning; [false, true])
+	foreach (terminalFirst; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder(false);
+		string[] recovered, echoes;
+				test.session.onAcceptedSubmissionFailed = (string nonce) {
+			recovered ~= nonce;
+		};
+		test.session.onOutput = (row) {
+			const head = translatedEventHead(row.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+				echoes ~= translatedEventAs!ItemStartedEvent(row.translated).correlation_id;
+		};
+		test.submit("prompt", "second");
+		test.idle("startup");
+		assert(test.connection.sentMessages.length == 0);
+		auto reply = test.success();
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"first-id"}`);
+		test.connection.respond(test.request, reply);
+		drainNextTicks();
+		test.event("user.message", "first-event", `{"content":"prompt","messageId":"first-id"}`);
+		test.idle("first-event");
+		auto second = test.connection.takeRequest("session.send");
+		auto stale = historyTestEvent(warning ? "session.warning" : "session.error",
+			"terminal-first", `{"warningType":"policy_blocked","originatingMessageId":"first-id","message":"Blocked"}`, warning);
+		if (terminalFirst)
+			test.session.handleEvent(stale);
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"second-id"}`);
+		test.connection.respond(second, reply);
+		drainNextTicks();
+		if (!terminalFirst)
+			test.session.handleEvent(stale);
+		assert(!recovered.length && echoes == ["nonce"] && !test.session.nativeUndoScopeBound);
+		auto terminal = historyTestEvent(warning ? "session.warning" : "session.error",
+			"terminal-second", `{"warningType":"policy_blocked","originatingMessageId":"second-id","message":"Blocked"}`, warning);
+		test.session.handleEvent(terminal);
+		drainNextTicks();
+		assert(recovered == ["second"] && echoes == ["nonce"] && test.session.nativeUndoScopeBound);
+	}
+}
+
+@("A synchronous lineage reset violates the Copilot App receipt decision invariant")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.reject();
+	drainNextTicks();
+	bool invalidated;
+	test.session.sendBrowserMessage([ContentBlock("text", "prompt")], "reentrant", false, () {
+		test.session.invalidatePendingSubmittedMessages();
+		invalidated = true;
+		return cast(Exception) null;
+	}).ignoreResult();
+	auto request = test.connection.takeRequest("session.send");
+	test.connection.respond(request, test.success());
+	assertThrown!AssertError(drainNextTicks());
+	assert(invalidated && test.session.hasDispatchedSubmission);
+	drainNextTicks();
+}
+
+@("Copilot send lifecycle holds its invariants over every bounded interleaving")
+unittest
+{
+	// Place each disturbance at every boundary of the canonical one- and
+	// two-send scripts. Vary correction and late enqueue positions
+	// independently. The two-send tier uses one representative of each
+	// transition class: normal run, aborted run, correlated terminal and
+	// RPC rejection. Warning and error use the same keyed terminal
+	// transition, and both kinds and reply orders are exhaustive in the
+	// one-send tier. Traverse all enabled orderings of sampled three-send
+	// vectors, including their queued successor and correction cases.
+	import ae.net.asockets : onNextTick, socketManager;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import std.algorithm : canFind;
+	import std.array : join;
+	import std.datetime.stopwatch : StopWatch;
+	import std.stdio : stderr, writeln;
+
+	enum Event
+	{
+		none, enqueue, reply, replyThenInvalidate, invalidateBeforeReply, replyRefused, replyThrows, reject, echo, blocked, failed, start, tool, end, abort, idle,
+		staleIdle, noRunIdle, checkpoint, invalidate, transportEof, exit, correct, importOk, importError, importEcho,
+		foreignBlock, foreignError,
+	}
+	enum State { absent, waiting, sent, replied, done }
+
+	struct Step
+	{
+		Event event;
+		size_t send;
+		string name() const { return to!string(event) ~ "(" ~ to!string(send) ~ ")"; }
+	}
+
+	struct Script
+	{
+		bool browser;
+		const(Event)[] events;
+	}
+
+	struct Effects
+	{
+		int[3] accepted, rejected, echoes, recovered;
+		int imported, importRejected, correctionRows, abandoned, results, settled, exited;
+		bool turn;
+	}
+
+	struct Model
+	{
+		Script[3] scripts;
+		State[3] sends;
+		bool[3] cancelled;
+		size_t[3] cursor;
+		Event early;
+		string earlyId;
+		string bufferedCheckpoint;
+		string bufferedForeignError;
+		State correction;
+		bool importReplied, importEchoed, importCancelled;
+		size_t importCursor;
+		bool run, owed, hiddenRoot, transportClosed, exited;
+		size_t runOwner;
+		string latest, previous;
+		Effects effects;
+
+		void durable(string id)
+		{
+			previous = latest;
+			latest = id;
+		}
+
+		void accept(size_t i)
+		{
+			++effects.accepted[i];
+			effects.turn = true;
+			owed |= scripts[i].browser;
+		}
+
+		void complete(size_t i, Event event, string id)
+		{
+			sends[i] = State.done;
+			if (event == Event.failed)
+				durable(id);
+			if (event == Event.echo)
+			{
+				durable(id);
+				run = true;
+				runOwner = i;
+				if (cancelled[i])
+					hiddenRoot = true;
+				else
+				{
+					if (!scripts[i].browser)
+						accept(i);
+					++effects.echoes[i];
+				}
+			}
+			else if (!cancelled[i])
+			{
+				if (effects.accepted[i])
+					++effects.recovered[i];
+				else
+					++effects.rejected[i];
+			}
+		}
+
+		bool outstanding() const
+		{
+			foreach (status; sends)
+				if (status == State.sent || status == State.replied)
+					return true;
+			return false;
+		}
+
+		bool correcting() const
+		{
+			return correction == State.waiting || correction == State.sent;
+		}
+
+		bool liveWork() const
+		{
+			if (correcting && !importCancelled)
+				return true;
+			foreach (i, status; sends)
+				if (!cancelled[i] && status != State.absent && status != State.done)
+					return true;
+			return false;
+		}
+
+		bool undoBound() const
+		{
+			foreach (status; sends)
+				if (status == State.waiting)
+					return false;
+			return !outstanding && !correcting && !hiddenRoot;
+		}
+
+		// The expected outbound request, if any, at this boundary.
+		Step advance(const Step step, string id)
+		{
+			const i = step.send;
+			final switch (step.event)
+			{
+				case Event.none:
+					assert(false);
+				case Event.enqueue:
+					sends[i] = State.waiting;
+					break;
+				case Event.reply:
+				case Event.replyThenInvalidate:
+				case Event.replyRefused:
+				case Event.invalidateBeforeReply:
+					sends[i] = State.replied;
+					if (step.event == Event.replyRefused || step.event == Event.invalidateBeforeReply)
+					{
+						assert(scripts[i].browser && !cancelled[i]);
+						cancelled[i] = true;
+						++effects.rejected[i];
+					}
+					else if (scripts[i].browser && !cancelled[i])
+						accept(i);
+					if (bufferedForeignError.length)
+					{
+						durable(bufferedForeignError);
+						bufferedForeignError = null;
+					}
+					if (early != Event.none)
+					{
+						complete(i, early, earlyId);
+						early = Event.none;
+						if (bufferedCheckpoint.length)
+						{
+							durable(bufferedCheckpoint);
+							bufferedCheckpoint = null;
+						}
+					}
+					if (step.event == Event.replyThenInvalidate)
+						goto case Event.invalidate;
+					break;
+				case Event.replyThrows:
+					assert(sends[i] == State.sent);
+					++effects.rejected[i];
+					break;
+				case Event.reject:
+					sends[i] = State.done;
+					if (!cancelled[i])
+						++effects.rejected[i];
+					break;
+				case Event.echo:
+				case Event.blocked:
+				case Event.failed:
+					if (sends[i] == State.sent)
+					{
+						early = step.event;
+						earlyId = id;
+					}
+					else
+						complete(i, step.event, id);
+					break;
+				case Event.start:
+				case Event.tool:
+				case Event.end:
+				case Event.abort:
+					durable(id);
+					break;
+				case Event.checkpoint:
+					if (early != Event.none)
+						bufferedCheckpoint = id;
+					else
+						durable(id);
+					break;
+				case Event.idle:
+					assert(run);
+					run = owed = effects.turn = false;
+					++effects.results;
+					++effects.abandoned;
+					break;
+				case Event.staleIdle:
+				case Event.noRunIdle:
+				case Event.foreignBlock:
+					break;
+				case Event.foreignError:
+					if (sends[].canFind(State.sent))
+						bufferedForeignError = id;
+					else
+						durable(id);
+					break;
+				case Event.transportEof:
+					transportClosed = true;
+					break;
+				case Event.invalidate:
+				case Event.exit:
+					exited = step.event == Event.exit;
+					foreach (n, ref status; sends)
+					{
+						if (status == State.absent || status == State.done)
+							continue;
+						if (!cancelled[n] && !effects.accepted[n] && !effects.rejected[n])
+							++effects.rejected[n];
+						cancelled[n] = true;
+						if (exited || status == State.waiting)
+							status = State.done;
+					}
+					if (correcting && !importCancelled)
+					{
+						++effects.importRejected;
+						importCancelled = true;
+						if (exited || correction == State.waiting || importEchoed)
+							correction = State.done;
+						hiddenRoot |= importEchoed;
+					}
+					if (exited)
+					{
+						run = owed = hiddenRoot = effects.turn = false;
+						++effects.exited;
+					}
+					break;
+				case Event.correct:
+					correction = State.waiting;
+					break;
+				case Event.importEcho:
+					durable(id);
+					importEchoed = true;
+					if (importCancelled)
+					{
+						hiddenRoot = true;
+						correction = State.done;
+					}
+					goto case Event.importOk;
+				case Event.importOk:
+					if (step.event == Event.importOk)
+						importReplied = true;
+					if (importEchoed && importReplied && !importCancelled)
+					{
+						++effects.imported;
+						++effects.correctionRows;
+						correction = State.done;
+					}
+					break;
+				case Event.importError:
+					correction = State.done;
+					if (!importCancelled)
+						++effects.importRejected;
+					hiddenRoot |= importEchoed;
+					break;
+			}
+
+			if (owed && !run && !liveWork)
+			{
+				assert(effects.turn);
+				owed = effects.turn = false;
+				++effects.settled;
+			}
+			if (!exited && !transportClosed && !run && !outstanding)
+			{
+				if (correction == State.waiting)
+				{
+					correction = State.sent;
+					return Step(Event.correct);
+				}
+				if (!correcting)
+					foreach (n, ref status; sends)
+						if (status == State.waiting)
+						{
+							status = State.sent;
+							return Step(Event.enqueue, n);
+						}
+			}
+			return Step.init;
+		}
+	}
+
+	string eventId(size_t index) { return "event-" ~ to!string(index); }
+	string prompt(size_t i) { return "prompt-" ~ to!string(i); }
+	string nonce(size_t i) { return "nonce-" ~ to!string(i); }
+	string sdkId(size_t i) { return "sdk-" ~ to!string(i); }
+
+	StopWatch timer;
+	timer.start();
+	size_t paths;
+enum pathCap = 45_000;
+
+	void replay(string seed, Model model, const(Step)[] path)
+	{
+		assert(++paths <= pathCap, "Copilot lifecycle path cap exceeded");
+
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		enum sessionId = "send-model";
+		auto session = new CopilotSession(server, sessionId, "model", "/work", null, null, "CYDO");
+		server.registerSession(sessionId, session);
+		session.onSessionStarted("model", "/work");
+
+		Effects observed;
+		bool[3] refuseReceipt, throwOnReceipt;
+		auto receiptFailure = new Exception("App receipt handler failed");
+		enum correction = "Interrupted tool";
+		enum framed = "[CYDO: Aborted tool call correction]\n\n" ~ correction ~ "\n\n[/CYDO]";
+		size_t executed;
+		string where()
+		{
+			import std.algorithm : map;
+			return seed ~ " [" ~ path[0 .. executed].map!(step => step.name).join(", ") ~ "]";
+		}
+		scope (failure) stderr.writeln(where());
+		session.onOutput = (row) {
+			const head = translatedEventHead(row.translated);
+			if (head.type == "turn/result")
+			{
+				++observed.results;
+				observed.turn = false;
+			}
+			if (head.type != "item/started" || head.item_type != "user_message")
+				return;
+			auto user = translatedEventAs!ItemStartedEvent(row.translated);
+			if (user.is_meta)
+			{
+				assert(user.content == [ContentBlock("text", framed)] && !user.correlation_id.length, where());
+				++observed.correctionRows;
+			}
+			else
+			{
+				foreach (i; 0 .. model.scripts.length)
+					if (user.correlation_id == nonce(i))
+					{
+						assert(user.content == [ContentBlock("text", prompt(i))], where());
+						assert(observed.accepted[i] == 1, where() ~ ": echo preceded acceptance");
+						++observed.echoes[i];
+						return;
+					}
+				assert(false, where() ~ ": echo has unknown correlation " ~ user.correlation_id);
+			}
+		};
+		session.onAcceptedSubmissionFailed = (string correlation) {
+			foreach (i; 0 .. model.scripts.length)
+				if (correlation == nonce(i))
+				{
+					assert(observed.accepted[i] == 1, where() ~ ": recovery without App commitment");
+					++observed.recovered[i];
+					return;
+				}
+			assert(false, where() ~ ": recovery has unknown correlation " ~ correlation);
+		};
+		session.onToolCallsAbandoned = () { ++observed.abandoned; };
+		session.onUndeliveredTurn = () {
+			assert(observed.turn && !observed.exited, where() ~ ": settlement without an open task turn");
+			observed.turn = false;
+			++observed.settled;
+		};
+		session.onExit = (int) {
+			observed.turn = false;
+			++observed.exited;
+		};
+
+		void submit(size_t i)
+		{
+			const content = [ContentBlock("text", prompt(i))];
+			void commitMirror()
+			{
+				++observed.accepted[i];
+				observed.turn = true;
+			}
+			auto receipt = model.scripts[i].browser
+				? session.sendBrowserMessage(content, nonce(i), false, () {
+					if (throwOnReceipt[i])
+						throw receiptFailure;
+					if (refuseReceipt[i])
+						return new Exception("App refused receipt");
+					commitMirror();
+					return cast(Exception) null;
+				})
+				: session.sendMessage(content, nonce(i));
+			receipt.then((AgentSubmissionReceipt accepted) {
+				assert(accepted == AgentSubmissionReceipt.appServerAccepted, where());
+				if (!model.scripts[i].browser)
+					commitMirror();
+			}, (Exception error) {
+				if (throwOnReceipt[i])
+					assert(error is receiptFailure, where());
+				++observed.rejected[i];
+			}).ignoreResult();
+		}
+
+		JsonRpcRequest[3] requests;
+		JsonRpcRequest importRequest;
+		string importData;
+		foreach (index, step; path)
+		{
+			executed = index + 1;
+			const id = eventId(index);
+			const i = step.send;
+			void event(string type, string data = "{}", bool ephemeral = false, string parent = null)
+			{
+				session.handleEvent(historyTestEvent(type, id, data, ephemeral, parent));
+			}
+			void respond(JsonRpcRequest request, string result)
+			{
+				JsonRpcResponse reply;
+				if (result.length)
+					reply.result = jsonParse!(typeof(reply.result))(result);
+				else
+					reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "Scripted rejection");
+				connection.respond(request, reply);
+			}
+			void terminal(bool warning, string messageId)
+			{
+				event(warning ? "session.warning" : "session.error",
+					toJson(["warningType": "policy_blocked", "originatingMessageId": messageId,
+						"message": "Scripted terminal"]), warning);
+			}
+
+			const matchingParent = model.latest.length ? model.latest : "startup";
+			const staleParent = model.previous.length ? model.previous : "startup";
+			const expected = model.advance(step, id);
+			final switch (step.event)
+			{
+				case Event.none: assert(false);
+				case Event.enqueue: submit(i); break;
+				case Event.replyThrows:
+					throwOnReceipt[i] = true;
+					goto case Event.reply;
+				case Event.replyRefused:
+					refuseReceipt[i] = true;
+					goto case Event.reply;
+				case Event.reply: respond(requests[i], toJson(["messageId": sdkId(i)])); break;
+				case Event.invalidateBeforeReply:
+					respond(requests[i], toJson(["messageId": sdkId(i)]));
+					session.invalidatePendingSubmittedMessages();
+					break;
+				case Event.replyThenInvalidate:
+					respond(requests[i], toJson(["messageId": sdkId(i)]));
+					onNextTick(socketManager, () { session.invalidatePendingSubmittedMessages(); });
+					break;
+				case Event.reject: respond(requests[i], null); break;
+				case Event.echo: event("user.message", toJson(["messageId": sdkId(i), "content": prompt(i)])); break;
+				case Event.blocked:
+				case Event.foreignBlock: terminal(true, sdkId(i)); break;
+				case Event.failed:
+				case Event.foreignError: terminal(false, sdkId(i)); break;
+				case Event.start: event("assistant.turn_start"); break;
+				case Event.tool:
+					event("tool.execution_start", toJson(["toolCallId": id, "toolName": "bash"]));
+					break;
+				case Event.end: event("assistant.turn_end"); break;
+				case Event.abort: event("abort"); break;
+				case Event.idle:
+				case Event.noRunIdle: event("session.idle", "{}", true, matchingParent); break;
+				case Event.staleIdle: event("session.idle", "{}", true, staleParent); break;
+				case Event.checkpoint: event("session.usage_checkpoint"); break;
+				case Event.invalidate: session.invalidatePendingSubmittedMessages(); break;
+				case Event.transportEof: connection.disconnect("submission EOF", DisconnectType.graceful); break;
+				case Event.exit: server.confirmedExit(0); break;
+				case Event.correct:
+					session.correctAbortedToolCall(correction).then(
+						() { ++observed.imported; },
+						(Exception error) { ++observed.importRejected; }).ignoreResult();
+					break;
+				case Event.importOk: respond(importRequest, "null"); break;
+				case Event.importError: respond(importRequest, null); break;
+				case Event.importEcho: event("user.message", importData); break;
+			}
+			if (step.event == Event.exit || step.event == Event.transportEof)
+				drainNextTicksAndDueTimers();
+			else
+				drainNextTicks();
+
+			assert(connection.sentMessages.length == (expected.event == Event.none ? 0 : 1),
+				where() ~ ": expected request " ~ expected.name ~ ", got " ~ to!string(connection.sentMessages));
+			if (expected.event == Event.enqueue)
+			{
+				auto request = requests[expected.send] = connection.takeRequest("session.send");
+				assert(jsonParse!SessionSendParams(request.params.toJson()).prompt == prompt(expected.send), where());
+			}
+			if (expected.event == Event.correct)
+			{
+				importRequest = connection.takeRequest("session.history.importConversation");
+				auto params = jsonParse!(JSONFragment[string])(importRequest.params.toJson());
+				auto events = jsonParse!(JSONFragment[])(params["events"].json);
+				assert(events.length == 1, where());
+				auto imported = jsonParse!(JSONFragment[string])(events[0].json);
+				assert(jsonParse!string(imported["type"].json) == "user.message", where());
+				importData = imported["data"].json;
+				assert(jsonParse!(string[string])(importData) == ["content": framed], where());
+			}
+			assert(observed == model.effects,
+				where() ~ ": expected " ~ to!string(model.effects) ~ ", got " ~ to!string(observed));
+			assert(session.alive == !model.exited && session.core.runOpen == model.run, where());
+			assert(session.hasDispatchedSubmission == model.sends[].canFind(State.sent), where());
+			assert(model.exited || session.core.lastDurableId == model.latest, where());
+			if (!model.exited)
+				assert(session.nativeUndoScopeBound == model.undoBound &&
+					session.nativeHistoryIdle == (model.undoBound && !model.run && !model.transportClosed), where());
+		}
+		assert(model.exited || (!model.liveWork && !model.outstanding && !model.correcting &&
+			!model.run && !observed.turn), where() ~ ": path ended before quiescence");
+
+		server.unregisterSession(sessionId);
+	}
+
+	alias E = Event;
+	enum run = [E.reply, E.echo, E.start, E.tool, E.end, E.idle];
+	enum abortRun = [E.reply, E.echo, E.abort, E.idle];
+	enum blocked = [E.reply, E.blocked];
+	enum rejected = [E.reject];
+
+	Model browserScripts(const(Event)[][] scripts)
+	{
+		Model model;
+		foreach (i, script; scripts)
+			model.scripts[i] = Script(true, script);
+		return model;
+	}
+
+	replay("queued-terminal", browserScripts([blocked, rejected]),
+		[Step(E.enqueue), Step(E.enqueue, 1), Step(E.reply), Step(E.blocked), Step(E.reject, 1)]);
+
+	replay("terminal-by-id", browserScripts([blocked, [E.failed, E.reply], abortRun]),
+		[Step(E.enqueue), Step(E.enqueue, 1), Step(E.enqueue, 2), Step(E.foreignBlock, 1),
+		 Step(E.foreignError, 2), Step(E.reply), Step(E.foreignError, 2), Step(E.blocked), Step(E.foreignBlock),
+		 Step(E.failed, 1), Step(E.reply, 1), Step(E.reply, 2), Step(E.foreignError, 1),
+		 Step(E.echo, 2), Step(E.abort, 2), Step(E.idle, 2)]);
+
+	replay("stale-idle-between-runs", browserScripts([abortRun, run, rejected]),
+		[Step(E.enqueue), Step(E.reply), Step(E.echo), Step(E.abort), Step(E.idle),
+		 Step(E.correct), Step(E.importEcho), Step(E.importOk),
+		 Step(E.enqueue, 1), Step(E.reply, 1), Step(E.enqueue, 2), Step(E.noRunIdle), Step(E.staleIdle),
+		 Step(E.echo, 1), Step(E.start, 1), Step(E.tool, 1), Step(E.end, 1),
+		 Step(E.checkpoint), Step(E.staleIdle), Step(E.idle, 1), Step(E.reject, 2)]);
+
+	replay("repeat-settlement", browserScripts([blocked]),
+		[Step(E.enqueue), Step(E.reply), Step(E.blocked), Step(E.invalidate), Step(E.exit)]);
+
+	replay("cancelled-receipt", browserScripts([blocked, rejected]),
+		[Step(E.enqueue), Step(E.reply), Step(E.enqueue, 1), Step(E.invalidate), Step(E.blocked)]);
+
+	replay("transport-eof-before-confirmed-exit", browserScripts([blocked, rejected]),
+		[Step(E.enqueue), Step(E.enqueue, 1), Step(E.transportEof), Step(E.exit)]);
+
+	replay("invalidation-before-reply-continuation", browserScripts([blocked]),
+		[Step(E.enqueue), Step(E.invalidateBeforeReply), Step(E.blocked)]);
+	replay("receipt-invalidation-current", browserScripts([[E.failed, E.reply]]),
+		[Step(E.enqueue), Step(E.failed), Step(E.replyThenInvalidate)]);
+	replay("app-receipt-exception-with-terminal-and-exit", browserScripts([[E.failed, E.reply], rejected]),
+		[Step(E.enqueue), Step(E.enqueue, 1), Step(E.failed), Step(E.replyThrows), Step(E.exit)]);
+
+	replay("app-refuses-before-correlated-terminal", browserScripts([blocked]),
+		[Step(E.enqueue), Step(E.replyRefused), Step(E.blocked)]);
+	replay("app-refuses-with-correlated-terminal-buffered", browserScripts([[E.failed, E.reply]]),
+		[Step(E.enqueue), Step(E.failed), Step(E.replyRefused)]);
+
+	replay("exit-with-open-receipt", browserScripts([blocked]),
+		[Step(E.enqueue), Step(E.reply), Step(E.exit)]);
+
+	replay("internal-receipt", Model([Script(false, abortRun), Script.init, Script.init]),
+		[Step(E.enqueue), Step(E.reply), Step(E.echo), Step(E.abort), Step(E.idle)]);
+
+	replay("correction-echo-before-error", browserScripts([rejected]),
+		[Step(E.correct), Step(E.enqueue), Step(E.importEcho), Step(E.importError), Step(E.reject)]);
+
+	replay("correction-reply-before-echo", browserScripts([rejected]),
+		[Step(E.correct), Step(E.enqueue), Step(E.importOk), Step(E.importEcho), Step(E.reject)]);
+
+	const(Event)[][] sendScripts =
+	[
+		run, [E.echo, E.reply, E.start, E.tool, E.end, E.idle],
+		abortRun, [E.echo, E.reply, E.abort, E.idle],
+		blocked, [E.blocked, E.reply], [E.reply, E.failed], [E.failed, E.reply], rejected,
+	];
+	const(Event)[][] correctionScripts =
+	[
+		null, [E.importOk, E.importEcho], [E.importEcho, E.importOk],
+		[E.importEcho, E.importError], [E.importError],
+	];
+
+	enum Traversal { canonical, correctionPositions, enqueuePositions, sampled }
+
+	void explore(Model initial, size_t count, const(Event)[] imports, bool correctionFirst,
+		string label, Traversal traversal)
+	{
+		Step[40] stack;
+		size_t depth;
+
+		struct Choice
+		{
+			Step step;
+			Model next;
+		}
+
+		void dfs(Model model, bool disturbed)
+		{
+			void branch(Step step, Model next, bool usedDisturbance)
+			{
+				stack[depth] = step;
+				next.advance(step, eventId(depth));
+				++depth;
+				dfs(next, usedDisturbance);
+				--depth;
+			}
+
+			if (model.exited)
+			{
+				replay(label, initial, stack[0 .. depth]);
+				return;
+			}
+
+			Choice[6] choices;
+			size_t choiceCount;
+			void enable(Step step, Model next) { choices[choiceCount++] = Choice(step, next); }
+			if (imports.length && model.correction == State.absent && model.sends[0] != State.absent)
+				enable(Step(E.correct), model);
+			foreach (i; 0 .. count)
+				if (model.sends[i] == State.absent && (!i || (model.sends[i - 1] != State.absent
+					&& (!imports.length || model.correction != State.absent))))
+					enable(Step(E.enqueue, i), model);
+			foreach (i; 0 .. count)
+			{
+				auto script = model.scripts[i].events;
+				auto cursor = model.cursor[i];
+				auto status = model.sends[i];
+				if (cursor == script.length || status == State.absent || status == State.waiting
+					|| (status == State.done && (!model.run || model.runOwner != i)))
+					continue;
+				auto next = model;
+				++next.cursor[i];
+				enable(Step(script[cursor], i), next);
+			}
+			if (model.correction == State.sent && model.importCursor < imports.length)
+			{
+				auto next = model;
+				++next.importCursor;
+				enable(Step(imports[model.importCursor]), next);
+			}
+
+			if (!choiceCount)
+				replay(label, initial, stack[0 .. depth]);
+			else
+			{
+				auto first = choices[0];
+				branch(first.step, first.next, disturbed);
+				const varyPosition = (traversal == Traversal.correctionPositions && first.step.event == E.correct)
+					|| (traversal == Traversal.enqueuePositions && first.step.event == E.enqueue);
+				if (traversal == Traversal.sampled || varyPosition)
+					foreach (choice; choices[1 .. choiceCount])
+						branch(choice.step, choice.next, disturbed);
+			}
+
+			if (!disturbed && (traversal == Traversal.canonical || traversal == Traversal.sampled))
+			{
+				branch(Step(E.exit), model, true);
+				stack[depth] = Step(E.transportEof);
+				stack[depth + 1] = Step(E.exit);
+				replay(label, initial, stack[0 .. depth + 2]);
+				branch(Step(E.invalidate), model, true);
+				branch(Step(E.staleIdle), model, true);
+				branch(Step(E.checkpoint), model, true);
+			}
+		}
+
+		auto model = initial;
+		if (correctionFirst)
+		{
+			stack[depth] = Step(E.correct);
+			model.advance(stack[depth], eventId(depth));
+			++depth;
+		}
+		dfs(model, false);
+	}
+
+	const sendVectorCount = sendScripts.length * 2;
+	Script scriptFor(size_t vector)
+	{
+		return Script(vector % 2 == 0, sendScripts[vector / 2]);
+	}
+
+	const seedPaths = paths;
+	size_t[3] tiers;
+	foreach (first; 0 .. sendVectorCount)
+	foreach (importVariant, imports; correctionScripts)
+	{
+		Model model;
+		model.scripts[0] = scriptFor(first);
+		explore(model, 1, imports, imports.length != 0,
+			"dfs/1/" ~ to!string(first) ~ "/" ~ to!string(importVariant), Traversal.canonical);
+	}
+	tiers[0] = paths - seedPaths;
+
+	// The first variant of each class suffices for cross-submission gating.
+	const representatives = [0, 1, 4, 5, 8, 9, 16, 17];
+	foreach (first; representatives)
+	foreach (second; representatives)
+	foreach (importVariant, imports; correctionScripts)
+	{
+		Model model;
+		model.scripts[0] = scriptFor(first);
+		model.scripts[1] = scriptFor(second);
+		auto label = "dfs/2/" ~ to!string(first) ~ "/" ~ to!string(second) ~ "/" ~ to!string(importVariant);
+		explore(model, 2, imports, false, label, Traversal.canonical);
+		explore(model, 2, imports, imports.length != 0, label ~ "/enqueue-position", Traversal.enqueuePositions);
+		if (imports.length)
+			explore(model, 2, imports, false, label ~ "/correction-position", Traversal.correctionPositions);
+	}
+	tiers[1] = paths - seedPaths - tiers[0];
+
+	// Sample three-send origin and outcome vectors while still exploring
+	// each vector's enabled schedules.
+	foreach (first; [0, 5, 8, 13])
+	{
+		const importVariant = first % correctionScripts.length;
+		auto imports = correctionScripts[importVariant];
+		Model model;
+		foreach (i; 0 .. 3)
+			model.scripts[i] = scriptFor((first + 7 * i) % sendVectorCount);
+		explore(model, 3, imports, imports.length && first % 3 != 0,
+			"dfs/3/" ~ to!string(first) ~ "/" ~ to!string(importVariant), Traversal.sampled);
+	}
+	tiers[2] = paths - seedPaths - tiers[0] - tiers[1];
+	writeln("Copilot send lifecycle paths: ", paths, " in ", timer.peek.total!"msecs", " ms",
+		" (seeds: ", seedPaths, ", one/two/three sends: ", tiers, ")");
+}
+
+version (unittest) private void checkCopilotFirstPromptPersistence(string persistedId, bool requestError, bool ephemeral = false)
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder;
+	scope (exit)
+	{
+		test.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+	assert(test.session.pauseUnavailable == "Task is starting");
+	// The mock SDK has no process, so its availability message cannot
+	// distinguish an open Copilot readiness gate from a closed one.
+	assert(!test.session.pauseReady_);
+	string[] confirmations;
+	test.session.onNativeSessionPersisted = (string id) { confirmations ~= id; };
+	auto receipt = test.success();
+	receipt.result = jsonParse!(typeof(receipt.result))(`{"messageId":"submitted"}`);
+	test.connection.respond(test.request, receipt);
+	drainNextTicksAndDueTimers();
+	test.echo("first-prompt");
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["accepted", "user_message"]);
+	assert(confirmations.length == 0 && test.connection.sentMessages.length == 0);
+
+	test.idle("previous-turn");
+	drainNextTicksAndDueTimers();
+	assert(confirmations.length == 0 && test.connection.sentMessages.length == 0);
+
+	test.idle();
+	drainNextTicksAndDueTimers();
+	auto request = test.connection.takeRequest("sessions.readPersistedEvents");
+	assert(jsonParse!PersistedEventsRequest(request.params.toJson()).sessionId == "echo-order");
+	assert(confirmations.length == 0);
+	assert(!test.session.pauseReady_);
+
+	JsonRpcResponse response;
+	if (requestError)
+		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "history unavailable");
+	else
+	{
+		auto page = PersistedEventsPage(
+			events: [historyTestEvent("user.message", "distinct-journal-event",
+				toJson(["content": "prompt", "messageId": persistedId]), ephemeral)],
+			cursorStatus: "ok");
+		response.result = jsonParse!(typeof(response.result))(toJson(page));
+	}
+	test.connection.respond(request, response);
+	drainNextTicksAndDueTimers();
+	const confirmed = !requestError && persistedId == "submitted" && !ephemeral;
+	assert(confirmations == (confirmed ? ["echo-order"] : null));
+	assert(test.session.pauseReady_ == confirmed);
+
+	test.idle();
+	drainNextTicksAndDueTimers();
+	assert(test.connection.sentMessages.length == 0);
+	assert(confirmations == (confirmed ? ["echo-order"] : null));
+}
+
+@("A resumed Copilot session is ready to pause after init")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true, true);
+	scope (exit)
+	{
+		test.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+	assert(test.session.pauseReady_);
+}
+
+@("The first Copilot prompt confirms persistence once after idle and a matching persisted response")
+unittest
+{
+	checkCopilotFirstPromptPersistence("submitted", false);
+}
+
+@("A persisted Copilot prompt with a different event ID does not confirm the first prompt")
+unittest
+{
+	checkCopilotFirstPromptPersistence("another-prompt", false);
+}
+
+@("A failed Copilot persistence read does not confirm the first prompt")
+unittest
+{
+	checkCopilotFirstPromptPersistence(null, true);
+}
+
+@("An ephemeral persisted Copilot prompt does not confirm the submitted message")
+unittest
+{
+	checkCopilotFirstPromptPersistence("submitted", false, true);
+}
+
+version (unittest) private SdkEvent firstPromptPersistenceEvidence()
+{
+	return historyTestEvent("user.message", "distinct-journal-event", `{"content":"prompt","messageId":"submitted"}`);
+}
+
+version (unittest) private TestCopilotEchoOrder startFirstPromptPersistenceTest(
+	void delegate(string) confirm, string journal = null)
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder;
+	test.session.onNativeSessionPersisted = confirm;
+	test.session.firstPromptJournalPath_ = journal;
+	auto receipt = test.success();
+	receipt.result = jsonParse!(typeof(receipt.result))(`{"messageId":"submitted"}`);
+	test.connection.respond(test.request, receipt);
+	test.echo("first-prompt");
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["accepted", "user_message"] && test.session.core.runOpen);
+	assert(test.connection.sentMessages.length == 0);
+	return test;
+}
+
+version (linux)
+@("Journal changes can confirm the first Copilot prompt during a later turn")
+unittest
+{
+	import ae.sys.inotify : INotify, iNotify;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : append, mkdirRecurse, rename, write;
+
+	auto journalDir = TestDir("copilot-prompt-journal");
+	auto barrierDir = TestDir("copilot-prompt-barrier");
+	auto sessionDir = buildPath(journalDir.path, "session-state", "echo-order");
+	auto journal = buildPath(sessionDir, "events.jsonl");
+	string[] confirmations;
+	auto test = startFirstPromptPersistenceTest((string id) { confirmations ~= id; }, journal);
+	scope (exit) test.session.stopFirstPromptWatch();
+
+	// The marker goes through the same inotify queue after the journal writes.
+	// Run assertions on the next tick, outside the inotify dispatch callback.
+	Nullable!(INotify.WatchDescriptor) barrier;
+	void afterWrites(void delegate() check)
+	{
+		barrier = iNotify.add(barrierDir.path, INotify.Mask.closeWrite,
+			(in char[] name, INotify.Mask, uint) {
+				assert(name == "marker");
+				iNotify.remove(barrier.get);
+				barrier.nullify();
+				onNextTick(socketManager, check);
+			});
+		write(buildPath(barrierDir.path, "marker"), "");
+	}
+
+	auto guard = HangGuard("Copilot first-prompt journal wakes and watch teardown", {
+		if (!barrier.isNull)
+			iNotify.remove(barrier.get);
+		test.session.stopFirstPromptWatch();
+	}, daemon: true);
+	scope (exit) guard.cancel();
+
+	void verifyConfirmation()
+	{
+		assert(confirmations == ["echo-order"] && test.session.core.runOpen);
+		assert(test.connection.sentMessages.length == 0);
+	}
+
+	void answerRetry(JsonRpcRequest retry)
+	{
+		assert(test.connection.sentMessages.length == 0, "Overlapping persistence reads");
+		JsonRpcResponse reply;
+		reply.result = jsonParse!(typeof(reply.result))(toJson(PersistedEventsPage(
+			events: [firstPromptPersistenceEvidence()], cursorStatus: "ok")));
+		test.connection.respond(retry, reply);
+		afterWrites({
+			verifyConfirmation();
+			append(journal, "after confirmation\n");
+			afterWrites(&verifyConfirmation);
+		});
+	}
+
+	void wakeAfterFailure()
+	{
+		assert(confirmations.length == 0 && test.session.core.runOpen);
+		assert(test.connection.sentMessages.length == 0);
+		// Idle provides no evidence yet. A later turn can still confirm
+		// the original receipt through the same watch.
+		test.idle();
+		auto idleRead = test.connection.takeRequest("sessions.readPersistedEvents");
+		JsonRpcResponse unavailable;
+		unavailable.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "history unavailable");
+		test.connection.respond(idleRead, unavailable);
+		import cydo.foundation.testing : drainNextTicksAndDueTimers;
+		drainNextTicksAndDueTimers();
+		test.submit("later prompt", "nonce");
+		auto later = test.connection.takeRequest("session.send");
+		test.connection.respond(later, test.success());
+		test.event("user.message", "later-event", `{"content":"later prompt"}`);
+		drainNextTicksAndDueTimers();
+		assert(test.session.core.runOpen && confirmations.length == 0);
+		append(journal, "later\n");
+		afterWrites({
+			auto retry = test.connection.takeRequest("sessions.readPersistedEvents");
+			append(journal, "one\n");
+			append(journal, "two\n");
+			afterWrites(() { answerRetry(retry); });
+		});
+	}
+
+	// Rename the deliberately non-JSON file into place for a single wake.
+	auto pending = buildPath(journalDir.path, "pending");
+	write(pending, "not JSON\n");
+	mkdirRecurse(sessionDir);
+	rename(pending, journal);
+	afterWrites({
+		auto first = test.connection.takeRequest("sessions.readPersistedEvents");
+		assert(jsonParse!PersistedEventsRequest(first.params.toJson()).sessionId == "echo-order");
+		assert(confirmations.length == 0);
+		JsonRpcResponse unavailable;
+		unavailable.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "history unavailable");
+		test.connection.respond(first, unavailable);
+		afterWrites(&wakeAfterFailure);
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	verifyConfirmation();
+}
+
+version (linux)
+@("Copilot exit releases the first-prompt journal watch before confirmation")
+unittest
+{
+	import cydo.foundation.testing : HangGuard, drainNextTicksAndDueTimers;
+	import std.file : write;
+
+	auto dir = TestDir("copilot-unconfirmed-journal");
+	auto journal = buildPath(dir.path, "events.jsonl");
+	auto test = startFirstPromptPersistenceTest((string id) {
+		assert(false, "Unexpected persistence confirmation: " ~ id);
+	}, journal);
+	scope (exit) test.session.stopFirstPromptWatch();
+	test.confirmedExit(1);
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["accepted", "user_message", "exit"]);
+
+	// A leaked inotify watch would keep the loop alive.
+	auto guard = HangGuard("Copilot exit releases journal watch", &test.session.stopFirstPromptWatch,
+		daemon: true);
+	scope (exit) guard.cancel();
+	write(journal, "late journal write\n");
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(test.connection.sentMessages.length == 0);
+}
+
+version (unittest) private void checkCopilotFirstPromptExitRead(bool hardKill, bool readFails)
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	string[] confirmed;
+	auto test = startFirstPromptPersistenceTest((string id) { confirmed ~= id; });
+	auto reply = new Promise!(SdkEvent[]);
+	size_t reads;
+	test.session.readFirstPromptAfterExit_ = () {
+		++reads;
+		return reply;
+	};
+
+	test.session.end(EndMode.terminate);
+	if (hardKill)
+		assert(test.session.kill());
+	drainNextTicksAndDueTimers();
+	assert(reads == 0 && confirmed.length == 0);
+	assert(test.order == ["accepted", "user_message"]);
+
+	// Use a clean exit status even in the forced-stop case to test kill
+	// intent independently of the exit status reported by the process.
+	test.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	if (hardKill)
+	{
+		assert(reads == 0 && confirmed.length == 0);
+		assert(test.order == ["accepted", "user_message", "exit"]);
+		return;
+	}
+
+	assert(reads == 1 && confirmed.length == 0);
+	assert(test.order == ["accepted", "user_message"]);
+	if (readFails)
+		reply.reject(new Exception("history unavailable after exit"));
+	else
+		reply.fulfill([firstPromptPersistenceEvidence()]);
+	drainNextTicksAndDueTimers();
+	assert(reads == 1 && confirmed == (readFails ? null : ["echo-order"]));
+	assert(test.order == ["accepted", "user_message", "exit"]);
+}
+
+@("Orderly Copilot stop waits for first-prompt persistence evidence after exit")
+unittest
+{
+	checkCopilotFirstPromptExitRead(false, false);
+}
+
+@("Forced Copilot stop skips first-prompt persistence reads after exit")
+unittest
+{
+	checkCopilotFirstPromptExitRead(true, false);
+}
+
+@("Copilot exit settles without confirming the first prompt if the reader fails")
+unittest
+{
+	checkCopilotFirstPromptExitRead(false, true);
 }

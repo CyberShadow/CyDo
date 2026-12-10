@@ -1,0 +1,867 @@
+module cydo.agent.drivers.copilot_translate;
+
+import std.algorithm : any, canFind, startsWith;
+import std.typecons : Nullable;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.promise : Promise;
+import cydo.agent.sdk : SdkEvent;
+import cydo.agent.session : AgentSubmissionReceipt;
+import cydo.agent.session_output : SessionOutput;
+import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming, tryParseSystemFraming;
+import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSystemMessageMatch,
+	systemMessageSubject, tryKnownSystemMessageMatch;
+import cydo.protocol : AgentNoticeEvent, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
+	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
+	SessionInitEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp, translatedEventAs,
+	translatedEventHead;
+
+package(cydo.agent):
+
+@JSONPartial struct CpUserMsgData
+{
+	string content;
+	@JSONOptional string messageId;
+}
+
+@JSONPartial struct CpDelta
+{
+	string messageId;
+	string reasoningId;
+	string deltaContent;
+	string parentToolCallId;
+}
+
+@JSONPartial struct CpScope { string parentToolCallId; }
+
+bool hasCorrectionSubject(string text)
+{
+	ParsedSystemFraming framing;
+	KnownSystemMessageMatch match;
+	return tryParseSystemFraming(text, framing)
+		&& tryKnownSystemMessageMatch(framing.subject, match, true)
+		&& match.kind == KnownSystemMessageKind.abortedToolCallCorrection;
+}
+
+bool isImportedCorrection(CpUserMsgData message)
+{
+	return !message.messageId.length && hasCorrectionSubject(message.content);
+}
+
+enum copilotTextItemPrefix = "cp-text-";
+
+struct CopilotHistoryCore
+{
+	private struct Item
+	{
+		string id;
+		string parent;
+		string input;
+		TranslatedEvent lastDelta;
+		bool complete;
+		bool rowClosed;
+	}
+
+	private Item[] items;
+	private string firstMessage;
+	private string subagentParent;
+	private string resultText;
+	private string lastRootEnd;
+	private bool lastRootStopAnchorable;
+	private SdkEvent lastDurable;
+	private bool open;
+	private bool aborted;
+	string systemKeyword;
+	string model;
+
+	bool runOpen() const { return open; }
+	string lastDurableId() const { return lastDurable.id; }
+
+	TranslatedEvent[] feed(SdkEvent event)
+	{
+		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
+		auto source = translatedSource(event);
+		lastDurable = event;
+		TranslatedEvent[] rows;
+		if (event.type == "user.message")
+		{
+			const message = jsonParse!CpUserMsgData(event.data.toJson());
+			auto user = ItemStartedEvent(item_id: "cp-user-" ~ event.id, item_type: "user_message",
+				content: [ContentBlock("text", message.content)], uuid: event.id);
+			if (isImportedCorrection(message))
+			{
+				user.is_meta = true;
+				user.meta = CydoMeta(systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection));
+				return [withEvent(source, user)];
+			}
+			else
+			{
+				rows = endOpenRun(source);
+				open = true;
+				if (!isSystemFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content))
+					user.history_boundary = HistoryBoundary(event.id, HistoryBoundaryKind.user);
+			}
+			rows ~= withEvent(source, user);
+			return rows;
+		}
+		switch (event.type)
+		{
+			case "assistant.turn_start":
+				assert(open, "Copilot turn started without a root user message");
+				aborted = false;
+				break;
+			case "abort":
+				aborted = open;
+				break;
+			case "assistant.message":
+			case "assistant.reasoning":
+				@JSONPartial static struct Message
+				{
+					string messageId;
+					string reasoningId;
+					string content;
+					string parentToolCallId;
+				}
+				const message = jsonParse!Message(event.data.toJson());
+				const reasoning = event.type == "assistant.reasoning";
+				auto parent = message.parentToolCallId.length ? message.parentToolCallId : subagentParent;
+				assert(open, "Copilot assistant item outside a run");
+				if (!reasoning && !parent.length && !firstMessage.length)
+					firstMessage = event.id;
+				if (!message.content.length)
+					break;
+				assert(reasoning ? message.reasoningId.length : message.messageId.length,
+					"Copilot assistant item has no durable ID");
+				auto id = reasoning ? "cp-think-" ~ message.reasoningId : copilotTextItemPrefix ~ message.messageId;
+				auto type = reasoning ? "thinking" : "text";
+				auto item = findItem(id);
+				if (!item)
+				{
+					rows ~= startItem(source, id, type, parent);
+					item = &items[$ - 1];
+				}
+				assert(!item.complete && item.parent == parent);
+				item.complete = true;
+				item.lastDelta = TranslatedEvent.init;
+				rows ~= withEvent(source, ItemCompletedEvent(item_id: id, text: message.content));
+				if (!reasoning && !parent.length)
+					resultText = message.content;
+				return rows;
+			case "tool.execution_start":
+				assert(open, "Copilot tool started outside a run");
+				return startTool(source, event);
+			case "tool.execution_complete":
+				return completeTool(source, event);
+			case "subagent.started":
+				@JSONPartial static struct Subagent { string toolCallId; }
+				subagentParent = jsonParse!Subagent(event.data.toJson()).toolCallId;
+				break;
+			case "assistant.turn_end":
+				const parent = jsonParse!CpScope(event.data.toJson()).parentToolCallId;
+				if (parent.length)
+				{
+					if (subagentParent == parent)
+						subagentParent = null;
+					return closeRow(source, parent, event.id);
+				}
+				lastRootEnd = event.id;
+				return closeSubTurn(source, event.id);
+			case "session.start":
+				@JSONPartial static struct Context { string cwd; }
+				@JSONPartial static struct Start { string sessionId; string selectedModel; Context context; }
+				const start = jsonParse!Start(event.data.toJson());
+				rows ~= withEvent(source, SessionInitEvent(
+					session_id: start.sessionId.length ? start.sessionId : event.id,
+					model: start.selectedModel, cwd: start.context.cwd,
+					permission_mode: "dangerously-skip-permissions", agent: "copilot"));
+				break;
+			case "session.warning":
+				rows ~= sessionWarning(event, source);
+				break;
+			case "session.error":
+				rows ~= withEvent(source, AgentNoticeEvent(uuid: event.id,
+					severity: TaskDiagnosticSeverity.error, subject: "Copilot error",
+					body: markdownLiteral(sessionErrorMessage(event))));
+				break;
+			case "assistant.message_delta":
+			case "assistant.reasoning_delta":
+			case "assistant.message_start":
+			case "assistant.streaming_delta":
+			case "assistant.tool_call_delta":
+			case "assistant.usage":
+			case "assistant.idle":
+			case "session.idle":
+				assert(false, "Copilot persisted a transient event: " ~ event.type);
+			default:
+				rows = ignored(event);
+				break;
+		}
+		return rows;
+	}
+
+	TranslatedEvent[] streamText(SdkEvent event)
+	{
+		const delta = jsonParse!CpDelta(event.data.toJson());
+		assert(delta.messageId.length);
+		return stream(event, copilotTextItemPrefix ~ delta.messageId, "text", delta);
+	}
+
+	TranslatedEvent[] streamReasoning(SdkEvent event)
+	{
+		const delta = jsonParse!CpDelta(event.data.toJson());
+		assert(delta.reasoningId.length);
+		return stream(event, "cp-think-" ~ delta.reasoningId, "thinking", delta);
+	}
+
+	TranslatedEvent[] endRun(SdkEvent idle)
+	{
+		assert(idle.ephemeral && idle.parentId.length, "Copilot idle has no durable parent");
+		return idle.parentId == lastDurable.id ? endOpenRun(translatedSource(idle)) : null;
+	}
+
+	TranslatedEvent[] finish()
+	{
+		return open ? endOpenRun(translatedSource(lastDurable)) : null;
+	}
+
+	TranslatedEvent[] interruptRun()
+	{
+		return open ? endOpenRun(translatedSource(lastDurable), false) : null;
+	}
+
+	private TranslatedEvent[] endOpenRun(TranslatedEvent source, bool completed = true)
+	{
+		if (!open)
+			return null;
+		// A crash can leave a sub-turn without a native end event. Close its
+		// rows, but leave them unanchored because there is no native cut point.
+		TranslatedEvent[] rows;
+		foreach (ref item; items)
+			if (item.input.length && !item.complete)
+				rows ~= finishTool(source, item, true);
+		rows ~= closeSubTurn(source);
+		items = null;
+		if (completed)
+		{
+			auto result = withEvent(source, TurnResultEvent(subtype: "success",
+				num_turns: 1, result: resultText, usage: UsageInfo(0, 0),
+				end_reason: aborted ? TurnEndReason.interrupted : TurnEndReason.unspecified));
+			if (lastRootStopAnchorable)
+				result.turnBoundary = HistoryBoundary("through:" ~ lastRootEnd, HistoryBoundaryKind.agent_turn);
+			rows ~= result;
+		}
+		lastRootEnd = null;
+		lastRootStopAnchorable = false;
+		resultText = null;
+		open = false;
+		aborted = false;
+		return rows;
+	}
+
+	private TranslatedEvent[] closeSubTurn(TranslatedEvent source, string endId = null)
+	{
+		TranslatedEvent[] rows;
+		string[] nested;
+		foreach (item; items)
+			if (!item.rowClosed && item.parent.length && !nested.canFind(item.parent))
+				nested ~= item.parent;
+		foreach (scopeId; nested)
+			rows ~= closeRow(source, scopeId);
+		rows ~= closeRow(source, null, endId);
+		firstMessage = null;
+		subagentParent = null;
+		return rows;
+	}
+
+	private Item* findItem(string id)
+	{
+		foreach (ref item; items)
+			if (item.id == id)
+				return &item;
+		return null;
+	}
+
+	private TranslatedEvent startItem(TranslatedEvent source, string id, string type, string parent)
+	{
+		items ~= Item(id: id, parent: parent);
+		return withEvent(source, ItemStartedEvent(item_id: id, item_type: type,
+			parent_tool_use_id: parent));
+	}
+
+	private TranslatedEvent[] stream(SdkEvent event, string id, string type, const CpDelta delta)
+	{
+		assert(event.ephemeral && open);
+		auto source = translatedSource(event);
+		auto item = findItem(id);
+		TranslatedEvent[] rows;
+		if (!item)
+		{
+			auto parent = delta.parentToolCallId.length ? delta.parentToolCallId : subagentParent;
+			rows ~= startItem(source, id, type, parent);
+			item = &items[$ - 1];
+		}
+		assert(!item.complete);
+		item.lastDelta = source;
+		if (delta.deltaContent.length)
+			rows ~= withEvent(source, ItemDeltaEvent(item_id: id,
+				delta_type: type == "text" ? "text_delta" : "thinking_delta", content: delta.deltaContent));
+		return rows;
+	}
+
+	private TranslatedEvent[] startTool(TranslatedEvent source, SdkEvent event)
+	{
+		@JSONPartial static struct Tool
+		{
+			string toolCallId;
+			string toolName;
+			string mcpToolName;
+			string parentToolCallId;
+			JSONFragment arguments;
+		}
+		const tool = jsonParse!Tool(event.data.toJson());
+		auto id = tool.toolCallId;
+		assert(id.length && !findItem(id));
+		auto name = tool.mcpToolName.length ? tool.mcpToolName : tool.toolName;
+		auto input = tool.arguments.json.length ? tool.arguments.json : "{}";
+		items ~= Item(id: id, parent: tool.parentToolCallId, input: input);
+		auto start = ItemStartedEvent(item_id: id, item_type: "tool_use", name: name,
+			parent_tool_use_id: tool.parentToolCallId, input: JSONFragment(input));
+		if (tool.toolName.startsWith("cydo-"))
+		{
+			start.name = tool.toolName[5 .. $];
+			start.tool_server = "cydo";
+			start.tool_source = "mcp";
+		}
+		TranslatedEvent[] rows = [withEvent(source, start)];
+		bool emptyObject;
+		try
+		{
+			auto arguments = jsonParse!(Nullable!(JSONFragment[string]))(input);
+			emptyObject = !arguments.isNull && arguments.get.length == 0;
+		}
+		catch (Exception) {}
+		if (!emptyObject)
+			rows ~= withEvent(source, ItemDeltaEvent(item_id: id, delta_type: "input_json_delta", content: input));
+		return rows;
+	}
+
+	private TranslatedEvent[] completeTool(TranslatedEvent source, SdkEvent event)
+	{
+		@JSONPartial static struct Completion
+		{
+			string toolCallId;
+			@JSONOptional Nullable!bool success;
+			JSONFragment result;
+		}
+		const completion = jsonParse!Completion(event.data.toJson());
+		auto item = findItem(completion.toolCallId);
+		if (!item || item.complete)
+			return null;
+		assert(item.input.length);
+		const failed = !completion.success.isNull && !completion.success.get;
+		return [
+			finishTool(source, *item, failed),
+			withEvent(source, ItemResultEvent(item_id: item.id,
+				content: JSONFragment(toJson(extractResultText(completion.result))),
+				is_error: failed, tool_result: extractStructuredToolResult(completion.result))),
+		];
+	}
+
+	private static TranslatedEvent finishTool(TranslatedEvent source, ref Item item, bool failed)
+	{
+		item.complete = true;
+		return withEvent(source, ItemCompletedEvent(item_id: item.id,
+			input: JSONFragment(item.input), is_error: failed));
+	}
+
+	private TranslatedEvent[] closeRow(TranslatedEvent source, string parent, string endId = null)
+	{
+		import std.algorithm : filter;
+		import std.array : array;
+
+		TranslatedEvent[] rows;
+		bool hasItems, durable;
+		foreach (ref item; items)
+		{
+			if (item.rowClosed || item.parent != parent)
+				continue;
+			item.rowClosed = true;
+			hasItems = true;
+			if (item.lastDelta.raw.length)
+				rows ~= withEvent(item.lastDelta, ItemCompletedEvent(item_id: item.id));
+			else
+				durable = true;
+		}
+		if (hasItems)
+		{
+			auto stop = TurnStopEvent(model: model, parent_tool_use_id: parent);
+			// A durable item is what makes this row exist on replay.
+			if (!parent.length)
+			{
+				lastRootStopAnchorable = durable && endId.length != 0;
+				if (lastRootStopAnchorable)
+					stop.uuid = firstMessage.length ? firstMessage : endId;
+			}
+			assert(durable || !stop.uuid.length);
+			rows ~= withEvent(source, stop);
+			// Only unfinished tools can receive native events after their row closes.
+			items = items.filter!(item => !item.rowClosed || (item.input.length && !item.complete)).array;
+		}
+		return rows;
+	}
+}
+
+TranslatedEvent translatedSource(SdkEvent event)
+{
+	import ae.utils.time.types : AbsTime;
+	auto timestamp = event.timestamp.length ? parseIso8601Timestamp(event.timestamp) : AbsTime.init;
+	return TranslatedEvent(null, toJson(event), timestamp);
+}
+
+TranslatedEvent withEvent(T)(TranslatedEvent source, T event)
+{
+	source.translated = toJson(event);
+	return source;
+}
+
+@JSONPartial struct CpWarning
+{
+	string message;
+	string warningType;
+	string originatingMessageId;
+}
+
+TranslatedEvent sessionWarning(SdkEvent event, TranslatedEvent source)
+{
+	const warning = jsonParse!CpWarning(event.data.toJson());
+	return withEvent(source, AgentNoticeEvent(uuid: event.id,
+		severity: TaskDiagnosticSeverity.warning,
+		subject: "Copilot warning (" ~ warning.warningType ~ ")", body: markdownLiteral(warning.message)));
+}
+
+private string sessionErrorMessage(SdkEvent event)
+{
+	@JSONPartial static struct Error { string message; }
+	return jsonParse!Error(event.data.toJson()).message;
+}
+
+TranslatedEvent sessionError(SdkEvent event)
+{
+	return withEvent(translatedSource(event), ProcessStderrEvent(text: "Copilot error: "
+		~ sessionErrorMessage(event)));
+}
+
+TranslatedEvent[] ignored(SdkEvent event)
+{
+	switch (event.type)
+	{
+		case "tool.execution_progress":
+			@JSONPartial static struct Progress { string toolCallId; string progressMessage; }
+			auto progress = jsonParse!Progress(event.data.toJson());
+			assert(progress.toolCallId.length, "Copilot tool progress has no tool-call ID");
+			return null;
+		case "abort":
+		case "session.resume":
+		case "session.tool_baseline":
+		case "session.usage_record":
+		case "session.request_body_compression_disabled":
+		case "session.shutdown":
+		case "commands.changed":
+		case "pending_messages.modified":
+		case "session.title_changed":
+		case "session.tools_updated":
+		case "session.usage_info":
+		case "assistant.streaming_delta":
+		case "assistant.usage":
+		case "permission.requested":
+		case "permission.completed":
+		case "session.managed_settings_resolved":
+		case "session.skills_loaded":
+		case "session.mcp_servers_loaded":
+		case "session.mcp_server_tools_loaded":
+		case "session.mcp_server_status_changed":
+		case "session.custom_agents_updated":
+		case "instruction.update":
+		case "system.message":
+		case "model.call_start":
+		case "model.model_call_started":
+		case "model.call_finished":
+		case "model.call_final_result":
+		case "assistant.message_start":
+		case "assistant.tool_call_delta":
+		case "assistant.idle":
+		case "session.idle":
+		case "session.snapshot_rewind":
+		case "session.usage_checkpoint":
+		case "session.indexed_search":
+		case "prompt_cache_prefix_change":
+		case "session.info":
+		case "agent.interrupted":
+		case "session.background_tasks_changed":
+			return null;
+		default:
+			auto row = translatedSource(event);
+			row.translated = makeUnrecognizedEvent("unknown copilot event: " ~ event.type);
+			return [row];
+	}
+}
+
+string extractResultText(JSONFragment frag)
+{
+	if (frag.json.length == 0)
+		return "";
+	// Try as plain string first.
+	try return jsonParse!string(frag.json);
+	catch (Exception) {}
+	// Try as object with content/detailedContent fields.
+	@JSONPartial static struct ResultObj { string content; string detailedContent; }
+	try
+	{
+		auto obj = jsonParse!ResultObj(frag.json);
+		if (obj.content.length > 0)
+			return obj.content;
+		if (obj.detailedContent.length > 0)
+			return obj.detailedContent;
+	}
+	catch (Exception) {}
+	return "";
+}
+
+private JSONFragment extractStructuredToolResult(JSONFragment result)
+{
+	@JSONPartial static struct Result { @JSONOptional JSONFragment structuredContent; }
+	try return jsonParse!Result(result.json).structuredContent;
+	catch (Exception) return JSONFragment.init;
+}
+
+
+enum SubmissionOrigin { internal, browser }
+enum SubmissionPhase { queued, dispatched, replied, echoed, terminal }
+enum SubmissionTerminal { rpcError, blocked, failed }
+enum ReceiptEffect { none, accept, reject, recover }
+
+final class Submission
+{
+	string text;
+	string correlationId;
+	bool isContextBootstrap;
+	Promise!AgentSubmissionReceipt promise;
+	SubmissionOrigin origin;
+	SubmissionPhase phase;
+	bool accepted;
+	Exception delegate() decideReceipt;
+	string messageId;
+	SessionOutput.Barrier echoBarrier;
+	bool cancelled;
+
+	this(string text, string correlationId,
+		bool isContextBootstrap, SubmissionOrigin origin = SubmissionOrigin.internal)
+	{
+		this.text = text;
+		this.correlationId = correlationId;
+		this.isContextBootstrap = isContextBootstrap;
+		this.origin = origin;
+		this.promise = new Promise!AgentSubmissionReceipt;
+		if (origin == SubmissionOrigin.internal)
+			this.echoBarrier = new SessionOutput.Barrier;
+	}
+}
+
+enum CorrectionPhase { pending, importing }
+enum CorrectionReply { none, ok }
+
+final class Correction
+{
+	string content;
+	Promise!void result;
+	CorrectionPhase phase;
+	CorrectionReply reply;
+	string echoNativeId;
+	TranslatedEvent[] echoRows;
+	bool cancelled;
+
+	this(string content)
+	{
+		this.content = content;
+		result = new Promise!void;
+	}
+}
+
+struct CopilotSendLedger
+{
+	private Submission[] queued_;
+	private Submission[] written;
+	private bool[string] unrepresentedRoots;
+	private Correction correction_;
+	private bool owedTurn;
+
+	version (unittest) size_t queuedCount() const { return queued_.length; }
+	version (unittest) size_t awaitingEchoCount() const { return written.length; }
+	Correction correction() { return correction_; }
+
+	bool settled() const
+	{
+		return !queued_.length && !unresolvedDispatch && !unrepresentedRoots.length && !correction_;
+	}
+
+	bool unresolvedDispatch() const { return written.length != 0; }
+
+	bool hasDispatched() const
+	{
+		return written.any!(entry => entry.phase == SubmissionPhase.dispatched);
+	}
+
+	bool awaitingReply(string messageId) const
+	{
+		assert(messageId.length);
+		return hasDispatched && !written.any!(entry => entry.messageId == messageId);
+	}
+
+	bool mayDispatch(bool alive, bool ready, bool closing, bool runOpen) const
+	{
+		return alive && ready && !closing && !runOpen && !unresolvedDispatch && !correction_ && queued_.length;
+	}
+
+	bool mayImport(bool alive, bool ready, bool closing, bool runOpen) const
+	{
+		return alive && ready && !closing && !runOpen && !unresolvedDispatch
+			&& correction_ && correction_.phase == CorrectionPhase.pending;
+	}
+
+	bool settlementDue(bool runOpen) const
+	{
+		// Cancelled writes keep undo unbound but no longer own a task turn.
+		return owedTurn && !runOpen && !queued_.length && !written.any!(entry => !entry.cancelled)
+			&& !(correction_ && !correction_.cancelled);
+	}
+
+	void closeTurn() { owedTurn = false; }
+
+	void enqueue(Submission submission)
+	{
+		assert(submission.phase == SubmissionPhase.queued);
+		queued_ ~= submission;
+	}
+
+	Submission dispatchHead()
+	{
+		assert(queued_.length && !unresolvedDispatch && !correction_);
+		auto submission = queued_[0];
+		queued_ = queued_[1 .. $];
+		submission.phase = SubmissionPhase.dispatched;
+		written ~= submission;
+		return submission;
+	}
+
+	bool contains(Submission submission) const
+	{
+		return written.canFind(submission);
+	}
+
+	void reply(Submission submission, string messageId)
+	{
+		assert(submission.phase == SubmissionPhase.dispatched && messageId.length && !findReplied(messageId));
+		submission.phase = SubmissionPhase.replied;
+		submission.messageId = messageId;
+	}
+
+	void completeBrowserReceipt(Submission submission, bool committed)
+	{
+		assert(submission.origin == SubmissionOrigin.browser && submission.phase == SubmissionPhase.replied);
+		submission.accepted = committed;
+		submission.cancelled |= !committed;
+		owedTurn |= committed;
+	}
+
+	ReceiptEffect replyFailed(Submission submission)
+	{
+		assert(submission.phase == SubmissionPhase.dispatched);
+		return terminal(submission, SubmissionTerminal.rpcError);
+	}
+
+	Submission findReplied(string messageId)
+	{
+		assert(messageId.length);
+		foreach (submission; written)
+			if (submission.phase == SubmissionPhase.replied && submission.messageId == messageId)
+				return submission;
+		return null;
+	}
+
+	ReceiptEffect echo(Submission submission, string nativeId)
+	{
+		assert(submission && submission.phase == SubmissionPhase.replied);
+		removeWritten(submission);
+		submission.phase = SubmissionPhase.echoed;
+		if (submission.cancelled)
+		{
+			unrepresentedRoots[nativeId] = true;
+			return ReceiptEffect.none;
+		}
+		if (submission.accepted)
+			return ReceiptEffect.none;
+		assert(submission.origin == SubmissionOrigin.internal);
+		submission.accepted = true;
+		return ReceiptEffect.accept;
+	}
+
+	ReceiptEffect terminal(Submission submission, SubmissionTerminal kind)
+	{
+		removeWritten(submission);
+		submission.phase = SubmissionPhase.terminal;
+		if (submission.cancelled)
+			return ReceiptEffect.none;
+		if (!submission.accepted)
+			return ReceiptEffect.reject;
+		return kind == SubmissionTerminal.blocked || kind == SubmissionTerminal.failed
+			? ReceiptEffect.recover : ReceiptEffect.none;
+	}
+
+	private void removeWritten(Submission submission)
+	{
+		foreach (i, candidate; written)
+			if (candidate is submission)
+			{
+				written = written[0 .. i] ~ written[i + 1 .. $];
+				return;
+			}
+		assert(false, "Copilot submission transition has no dispatched entry");
+	}
+
+	void beginCorrection(Correction pending)
+	{
+		assert(!correction_ && pending.phase == CorrectionPhase.pending);
+		correction_ = pending;
+	}
+
+	Correction dispatchCorrection()
+	{
+		assert(correction_ && correction_.phase == CorrectionPhase.pending && !unresolvedDispatch);
+		correction_.phase = CorrectionPhase.importing;
+		return correction_;
+	}
+
+	bool correctionEcho(string content, string nativeId, TranslatedEvent[] rows)
+	{
+		assert(correction_ && correction_.phase == CorrectionPhase.importing
+			&& !correction_.echoNativeId.length && correction_.content == content,
+			"Copilot correction echo has no matching import");
+		correction_.echoNativeId = nativeId;
+		correction_.echoRows = rows;
+		if (correction_.cancelled)
+		{
+			discardCorrectionEcho();
+			correction_ = null;
+			return false;
+		}
+		return finishCorrectionIfConfirmed();
+	}
+
+	bool correctionReply(Correction pending, bool success)
+	{
+		assert(correction_ is pending && pending.phase == CorrectionPhase.importing
+			&& pending.reply == CorrectionReply.none);
+		if (!success)
+		{
+			discardCorrectionEcho();
+			correction_ = null;
+			return false;
+		}
+		pending.reply = CorrectionReply.ok;
+		return finishCorrectionIfConfirmed();
+	}
+
+	private bool finishCorrectionIfConfirmed()
+	{
+		if (correction_.reply != CorrectionReply.ok || !correction_.echoNativeId.length)
+			return false;
+		assert(!correction_.cancelled);
+		correction_ = null;
+		return true;
+	}
+
+	private void discardCorrectionEcho()
+	{
+		if (correction_.echoNativeId.length)
+			unrepresentedRoots[correction_.echoNativeId] = true;
+		correction_.echoRows = null;
+	}
+
+	CpClosedWrites invalidate()
+	{
+		auto rejected = closeQueue();
+		foreach (submission; written)
+		{
+			if (!submission.cancelled && !submission.accepted && submission.promise)
+				rejected ~= submission;
+			submission.cancelled = true;
+		}
+		Correction correction;
+		if (correction_ && !correction_.cancelled)
+		{
+			correction = correction_;
+			correction.cancelled = true;
+			discardCorrectionEcho();
+			if (correction.phase == CorrectionPhase.pending || correction.echoNativeId.length)
+				correction_ = null;
+		}
+		return CpClosedWrites(rejected, correction);
+	}
+
+	Submission[] closeQueue()
+	{
+		auto rejected = queued_;
+		queued_ = null;
+		foreach (submission; rejected)
+		{
+			submission.phase = SubmissionPhase.terminal;
+		}
+		return rejected;
+	}
+
+	CpClosedWrites close()
+	{
+		auto rejected = closeQueue();
+		foreach (submission; written)
+		{
+			submission.phase = SubmissionPhase.terminal;
+			if (!submission.accepted && !submission.cancelled && submission.promise)
+				rejected ~= submission;
+		}
+		written = null;
+		auto correction = correction_;
+		correction_ = null;
+		unrepresentedRoots = null;
+		closeTurn();
+		return CpClosedWrites(rejected, correction && !correction.cancelled ? correction : null);
+	}
+}
+
+struct CpClosedWrites
+{
+	Submission[] submissions;
+	Correction correction;
+}
+
+void stampTurnBoundary(ref TranslatedEvent[] rows)
+{
+	if (!rows.length || !rows[$ - 1].turnBoundary.anchor.length)
+		return;
+	auto boundary = rows[$ - 1].turnBoundary;
+	rows[$ - 1].turnBoundary = HistoryBoundary.init;
+	foreach_reverse (ref row; rows[0 .. $ - 1])
+	{
+		auto head = translatedEventHead(row.translated);
+		if (head.type == "turn/result")
+			return;
+		if (head.type != "turn/stop")
+			continue;
+		auto stop = translatedEventAs!TurnStopEvent(row.translated);
+		if (stop.is_sidechain || stop.parent_tool_use_id.length)
+			continue;
+		assert(stop.uuid.length);
+		stop.history_boundary = boundary;
+		row.translated = toJson(stop);
+		return;
+	}
+}

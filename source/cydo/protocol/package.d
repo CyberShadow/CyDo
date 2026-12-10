@@ -614,6 +614,7 @@ enum TaskReloadReason : string
 	undo = "undo",
 }
 
+@WireSemantics("On Copilot history replay, unfinished browser sends are matched by correlation ID and unmatched sends are restored to the draft.")
 struct TaskReloadMessage
 {
 	string type = "task_reload";
@@ -837,6 +838,7 @@ struct InvalidConfigFile
 	@JSONOptional string backup_path;
 }
 
+@WireSemantics("Copilot history replay emits one turn result per completed run.")
 struct TurnResultEvent
 {
 	string type = "turn/result";
@@ -1125,6 +1127,7 @@ enum HistoryBoundaryKind
 
 struct HistoryBoundary
 {
+	@WireSemantics("Copilot history boundaries identify events in the persisted SDK stream.")
 	string anchor;
 	HistoryBoundaryKind kind;
 	@JSONOptional string checkpoint_uuid;
@@ -1224,6 +1227,7 @@ struct ItemDeltaEvent
 }
 
 @WireSemantics(`Marks a content item as completed.`)
+@WireSemantics("Copilot tool completion can follow its assistant row stop and still addresses the original tool. A tool left unfinished at run or session end emits an error completion without a result.")
 struct ItemCompletedEvent
 {
 	string type = "item/completed";
@@ -1564,6 +1568,7 @@ enum WsRequestType : string
 	fork_task = "fork_task",
 	@WireSemantics(`Set dry_run to preview. A scope-checked confirmation must echo a nonempty preview scope as expected_scope.`)
 	@WireSemantics("An effectively paused task gets error with the undo correlation_id when supplied. The operation is undo_preview for a preview or undo for a correlated confirmation.")
+	@WireSemantics("Copilot conversation undo requires a bound preview and a matching expected_scope. A successful undo on a stopped Copilot task publishes the reload before waking the task. Kill of the private undo owner preserves a confirmed reload and suppresses the wake.")
 	undo_task = "undo_task",
 	edit_message = "edit_message",
 	edit_raw_event = "edit_raw_event",
@@ -1931,6 +1936,7 @@ struct TaskListEntry
 	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
 	bool paused;
 	@WireSemantics("The current reason Pause is unavailable, or null when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
+	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
 	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
 	Nullable!string pause_unavailable;
 	bool needsAttention;
@@ -2163,7 +2169,12 @@ when it waits indefinitely.`)
 	PermissionPromptDraft draft;
 }
 
-enum HistoryOperationMechanism { none, jsonl, codex_native, claude_native }
+enum HistoryOperationMechanism
+{
+	none, jsonl, codex_native, claude_native,
+	@WireSemantics("Uses Copilot's persisted SDK history for fork and conversation undo. Undo previews count history entries.")
+	copilot_native,
+}
 
 struct HistoryOperationKinds
 {
@@ -2434,6 +2445,7 @@ struct TaskHistoryBoundaryReplacedEnvelope
 	@TSType("AgnosticEvent") JSONFragment event;
 }
 
+@WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.
 Browser message submissions carry their required correlation UUID here.

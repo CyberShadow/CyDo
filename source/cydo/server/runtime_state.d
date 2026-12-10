@@ -550,6 +550,8 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 
 unittest // Reload reuses, replaces, removes, and adds agents according to the candidate.
 {
+	import ae.utils.json : jsonParse;
+	import cydo.protocol : ItemStartedEvent, translatedEventHead;
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
 	import cydo.runtime.config : AgentDriver, configPath;
@@ -580,19 +582,34 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	assert(state.registeredAgent("added") is null);
 	assert(retained.resolveModelSpec("large").model == "before");
 
-	// Copilot excludes system-framed messages from its persisted user turn boundaries.
-	enum history = `{"type":"user.message","id":"system","data":{"content":"[SYSTEM: bootstrap]"}}` ~ "\n"
-		~ `{"type":"user.message","id":"cydo","data":{"content":"[CYDO: bootstrap]"}}`;
-	auto before = retained.extractPersistedHistoryBoundaries(history);
-	assert(before.length == 1 && before[0].anchor == "cydo");
+	// Copilot excludes system-framed messages from its replayed user turn boundaries.
+	void assertUserBoundary(string expected)
+	{
+		auto replay = retained.createHistoryReplay();
+		string[] anchors;
+		foreach (lineNum, line; [
+			`{"type":"user.message","id":"system","data":{"content":"[SYSTEM: bootstrap]"}}`,
+			`{"type":"user.message","id":"cydo","data":{"content":"[CYDO: bootstrap]"}}`])
+		{
+			foreach (row; replay.translateHistoryLine(line, cast(int) lineNum + 1))
+			{
+				if (translatedEventHead(row.translated).type != "item/started")
+					continue;
+				auto boundary = jsonParse!ItemStartedEvent(row.translated).history_boundary;
+				if (boundary.anchor.length)
+					anchors ~= boundary.anchor;
+			}
+		}
+		assert(anchors == [expected]);
+	}
+	assertUserBoundary("cydo");
 
 	write(path, candidate);
 	auto result = state.reload();
 	assert(result.rejection is null, result.rejection);
 	assert(state.registeredAgent("retained") is retained);
 	assert(retained.resolveModelSpec("large").model == "after");
-	auto after = retained.extractPersistedHistoryBoundaries(history);
-	assert(after.length == 1 && after[0].anchor == "system");
+	assertUserBoundary("system");
 
 	auto changedDriver = state.registeredAgent("changed-driver");
 	assert(changedDriver !is null && changedDriver !is oldDriver);

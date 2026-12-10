@@ -321,6 +321,22 @@ it.each<{ frame: TaskFrame; expected: Partial<TaskState> }>([
     },
   },
   {
+    frame: {
+      type: "history_operations",
+      tid,
+      history_operations: {
+        fork: { user: "copilot_native" },
+        undo: { agent_turn: "copilot_native" },
+      },
+    },
+    expected: {
+      historyOperations: {
+        fork: { user: "copilot_native" },
+        undo: { agent_turn: "copilot_native" },
+      },
+    },
+  },
+  {
     frame: { type: "undo_result", tid, output: "Reverted one turn" },
     expected: { undoResult: "Reverted one turn" },
   },

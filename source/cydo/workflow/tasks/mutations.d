@@ -28,6 +28,7 @@ import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
+import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, codexTurnId;
 version (unittest) import cydo.agent.drivers.codex : ThreadForkOutcome;
 import cydo.agent.session : AgentSession, NativeHistoryMutationSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
@@ -489,6 +490,8 @@ public:
 		}
 
 		plan.mechanism = operationMechanism(boundary, opens, operations, HistoryOperation.undo);
+		if (plan.mechanism == HistoryOperationMechanism.copilot_native)
+			return JsonlUndoPlan(refusal: "Copilot history is served by the SDK");
 		plan.canRevertFiles = fileRevertCapability && allowsFileRevert(boundary);
 		if (revertFiles && !plan.canRevertFiles)
 		{
@@ -851,6 +854,50 @@ private:
 	{
 		Promise!void delegate(void delegate(AgentSession) ready, void delegate(Exception) failed) whenReady;
 		void delegate() close;
+		Promise!void closeSettled;
+		NativeHistorySourceOperation source;
+	}
+
+	private static final class CopilotHistorySourceOperation : NativeHistorySourceOperation
+	{
+		CopilotSession owner;
+		Promise!void exited;
+
+		this(ProcessLaunch launch)
+		{
+			super(launch, "Copilot");
+			exited = new Promise!void;
+		}
+
+		void attachOwner(CopilotSession session)
+		{
+			import std.conv : to;
+			owner = session;
+			owner.onHistoryOwnerClosing(&notifyClosing);
+			owner.onHistoryOwnerExit((int status) {
+				release();
+				if (status == 0)
+					exited.fulfill();
+				else
+					exited.reject(new Exception("Copilot history owner exited with status "
+						~ status.to!string));
+			});
+		}
+
+		@property override bool acceptsClose() const
+		{
+			return !released_ && (owner is null || owner.historyOwnerAcceptsClose);
+		}
+
+		override void closeStdin(EndMode mode = EndMode.finishTurn)
+		{
+			if (released_)
+				return;
+			if (owner is null)
+				release();
+			else
+				owner.closeHistoryOwner(mode);
+		}
 	}
 
 	private struct NativeHistoryMutation
@@ -866,6 +913,10 @@ private:
 			void delegate(string) completed, void delegate(string) failed) fork;
 		string function(ref HistoryStore, size_t, AgentSession, out int, out bool) undoScope;
 		Promise!void function(AgentSession, HistoryBoundary) undo;
+		void function(Agent, string, HistoryBoundary, ProcessLaunch,
+			void delegate(string), void delegate(string)) coldFork;
+		bool stopsBeforeBackup;
+		bool wakesAfterStoppedUndo;
 	}
 
 	private static immutable NativeHistoryMutation[AgentDriver] nativeHistoryMutations = [
@@ -883,6 +934,28 @@ private:
 			(AgentSession owner, HistoryBoundary boundary)
 				=> (cast(CodexSession) owner).revertThread(codexTurnId(boundary)),
 		),
+		AgentDriver.copilot: NativeHistoryMutation(
+			HistoryOperationMechanism.copilot_native, "Copilot", "session", UndoCountUnit.history_entries,
+			(AgentSession owner) => cast(CopilotSession) owner,
+			&openCopilotHistoryOwner,
+			(AgentSession owner) => (cast(CopilotSession) owner).whenHistoryReady(),
+			(Agent agent, AgentSession owner, int childTid, string sessionId,
+				HistoryBoundary boundary, ProcessLaunch launch, SessionConfig config,
+				void delegate(string) completed, void delegate(string) failed) {
+				(cast(CopilotSession) owner).forkHistory(sessionId, boundary)
+					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
+			},
+			&copilotUndoScope,
+			(AgentSession owner, HistoryBoundary boundary)
+				=> (cast(CopilotSession) owner).truncateHistory(boundary),
+			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
+				void delegate(string) completed, void delegate(string) failed) {
+				(cast(CopilotAgent) agent).coldForkHistory(sessionId, boundary, launch)
+					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
+			},
+			true,
+			true, // Preserve Copilot's offline undo wake and post-undo suggestions.
+		),
 	];
 
 	private static NativeHistoryOwner openCodexHistoryOwner(TaskMutationService service,
@@ -892,7 +965,70 @@ private:
 		return NativeHistoryOwner(
 			(void delegate(AgentSession) ready, void delegate(Exception) failed)
 				=> operation.routeReady.then((CodexSession owner) { ready(owner); }, failed),
-			() { operation.closeStdin(); });
+			() { operation.closeStdin(); }, null, operation);
+	}
+
+	private static NativeHistoryOwner openCopilotHistoryOwner(TaskMutationService service,
+		int tid, const ref HistoryAccess access, NativeHistorySource captured)
+	{
+		auto copilot = cast(CopilotAgent) access.agent;
+		auto sessionId = access.sessionId;
+		auto operation = cast(CopilotHistorySourceOperation) service.host_.openNativeHistorySourceOperation(
+			tid, access, captured, "Copilot", copilot !is null && access.profile.driver == AgentDriver.copilot,
+			(ProcessLaunch launch) => new CopilotHistorySourceOperation(launch),
+			(NativeHistorySourceOperation operation, TaskSessionLaunch launch) {
+				(cast(CopilotHistorySourceOperation) operation).attachOwner(
+					copilot.openHistoryOwner(tid, sessionId, launch.processLaunch, launch.sessionConfig));
+			});
+		return NativeHistoryOwner(
+			(void delegate(AgentSession) ready, void delegate(Exception) failed)
+				=> operation.owner.whenHistoryReady().then(() { ready(operation.owner); }, failed),
+			() { operation.closeStdin(); }, operation.exited, operation);
+	}
+
+	private static string copilotUndoScope(ref HistoryStore history, size_t matchedSeq,
+		AgentSession owner, out int count, out bool bound)
+	{
+		import ae.utils.array : as;
+
+		TaskEnvelope!HistoryBoundaryEvent entryAt(size_t seq)
+		{
+			TaskEnvelope!HistoryBoundaryEvent entry;
+			history[seq].enter((scope const(ubyte)[] bytes) {
+				entry = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			return entry;
+		}
+		auto start = matchedSeq;
+		if (entryAt(start).event.history_boundary.kind == HistoryBoundaryKind.agent_turn)
+		{
+			while (start > 0)
+			{
+				auto entry = entryAt(--start);
+				if (!entry.isUnconfirmed && entry.event.isConversationUser)
+				{
+					++start;
+					break;
+				}
+			}
+		}
+
+		string[] anchors;
+		for (auto seq = start; seq < history.length; seq++)
+		{
+			auto entry = entryAt(seq);
+			if (entry.isUnconfirmed)
+				continue;
+			auto row = entry.event;
+			const user = row.type == "item/started" && row.item_type == "user_message" && !row.is_synthetic;
+			const assistant = row.type == "turn/stop" && row.history_boundary.kind == HistoryBoundaryKind.agent_turn;
+			if (row.uuid.length && (user || assistant))
+				anchors ~= row.uuid;
+		}
+		count = cast(int) anchors.length;
+		auto live = cast(CopilotSession) owner;
+		bound = live is null || live.nativeUndoScopeBound;
+		return undoScope(count, anchors);
 	}
 
 	private struct NativeHistoryChildSpec
@@ -983,7 +1119,7 @@ private:
 				closeOwner();
 			return;
 		}
-		assert(forkOwner !is null,
+		assert(forkOwner !is null || mutation.coldFork !is null,
 			mutation.ownerName ~ "-native fork requires its exact live source owner");
 		enforce(childSpec.titleSuffix.length > 0 && childSpec.emptyTitle.length > 0
 			&& childSpec.relationType.length > 0 && childSpec.failurePrefix.length > 0,
@@ -1079,8 +1215,11 @@ private:
 				}
 			}
 			auto sourceSessionId = source.target.isSession ? source.sessionId : source.target.id;
-			mutation.fork(cast(Agent) source.agent, forkOwner, childTid, sourceSessionId,
-				boundary, childLaunch, launch.sessionConfig, &complete, &fail);
+			if (forkOwner is null)
+				mutation.coldFork(cast(Agent) source.agent, sourceSessionId, boundary, childLaunch, &complete, &fail);
+			else
+				mutation.fork(cast(Agent) source.agent, forkOwner, childTid, sourceSessionId,
+					boundary, childLaunch, launch.sessionConfig, &complete, &fail);
 		}
 		catch (Exception e)
 		{
@@ -1122,7 +1261,7 @@ private:
 						ws.sendError(tid, "Undo failed: " ~ e.msg);
 				}, onFailure);
 		}
-		if (owner !is null)
+		if (owner !is null || mutation.coldFork !is null)
 		{
 			materialize(owner, null);
 			return;
@@ -1319,7 +1458,10 @@ private:
 			assert(!td.resource.isVirtual, mutation.ownerName ~ " child fork requires the attached source route");
 			NativeHistorySource sourceLaunch;
 			try
-				sourceLaunch = host_.captureNativeHistorySource(tid, source, destination);
+			{
+				if (mutation.coldFork is null)
+					sourceLaunch = host_.captureNativeHistorySource(tid, source, destination);
+			}
 			catch (Exception e)
 			{
 				ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
@@ -1327,6 +1469,8 @@ private:
 			}
 			void forkStopped()
 			{
+				if (mutation.coldFork !is null)
+					return beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, null, null, destination, release);
 				withNativeHistoryOperation(ws, tid, source, sourceLaunch, mutation,
 					"Fork failed", (AgentSession owner, void delegate() closeOwner) {
 						beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, closeOwner, destination, release);
@@ -1450,7 +1594,9 @@ private:
 						current.releaseNativeUndoBackup(host_.historyOperationsChanged);
 					}
 				}
-				bool tookStop = mapped !is null && session is null;
+				// Copilot supports SDK forks only after a busy owner has stopped.
+				bool tookStop = mapped !is null && (session is null
+					|| mutation.stopsBeforeBackup);
 				void backupFailed()
 				{
 					releaseBackupClaim();
@@ -1459,7 +1605,7 @@ private:
 				}
 				void backUp()
 				{
-					backUpNativeHistory(ws, tid, access, mutation, session, destination, sourceLaunch, () {
+					backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
 						releaseBackupClaim();
 						if (session !is null && host_.sessionForTask(tid) is session)
 							stopAndRevertBusyNativeHistory(
@@ -1467,7 +1613,7 @@ private:
 						else
 						{
 							auto kind = tookStop ? NativeHistoryRevertKind.busy : NativeHistoryRevertKind.stopped;
-							auto revert = new NativeHistoryRevert(ws, tid, kind, boundary.anchor);
+							auto revert = new NativeHistoryRevert(ws, tid, kind, boundary.anchor, null, mutation.wakesAfterStoppedUndo);
 							host_.requestTaskDead(tid, {
 								revertStoppedNativeHistory(revert, access, mutation, sourceLaunch, &request);
 							}, EndMode.cancelTurn).except(&revert.settle).ignoreResult();
@@ -1493,24 +1639,32 @@ private:
 		private MutationReplySocket ws_;
 		private NativeHistoryRevertKind kind_;
 		private AgentSession live_;
+		private bool wakesAfterStoppedUndo_;
 		private string anchor_;
 		private void delegate() closeOwner_;
+		private Promise!void closeSettled_;
+		private NativeHistorySourceOperation privateOwner_;
 		private bool settled_;
 
-		this(MutationReplySocket ws, int tid, NativeHistoryRevertKind kind, string anchor, AgentSession live = null)
+		this(MutationReplySocket ws, int tid, NativeHistoryRevertKind kind, string anchor,
+			AgentSession live = null, bool wakesAfterStoppedUndo = false)
 		{
 			this.tid = tid;
 			ws_ = ws;
 			kind_ = kind;
 			live_ = live;
+			wakesAfterStoppedUndo_ = wakesAfterStoppedUndo;
 			anchor_ = anchor;
 			host_.getTask(tid).beginConfirmedNativeUndo(host_.historyOperationsChanged);
 		}
 
-		void attach(void delegate() closeOwner)
+		void attach(void delegate() closeOwner, Promise!void closeSettled = null,
+			NativeHistorySourceOperation privateOwner = null)
 		{
 			assert(closeOwner_ is null && kind_ != NativeHistoryRevertKind.live);
 			closeOwner_ = closeOwner;
+			closeSettled_ = closeSettled;
+			privateOwner_ = privateOwner;
 		}
 
 		void dispatch(AgentSession session, Promise!void delegate(AgentSession) sendRequest)
@@ -1532,10 +1686,26 @@ private:
 			assert(!settled_, "Codex revert settled twice");
 			settled_ = true;
 
+			Exception closeFailure;
 			try
 			{
 				if (closeOwner_)
 					closeOwner_();
+			}
+			catch (Exception error)
+				closeFailure = error;
+			if (closeSettled_ is null)
+				finish(failure is null ? closeFailure : failure);
+			else
+				closeSettled_.then(() { finish(failure, closeFailure); }, (Exception error) {
+					finish(failure, error);
+				}).ignoreResult();
+		}
+
+		private void finish(Exception failure, Exception closeFailure = null)
+		{
+			try
+			{
 				if (cast(TaskAgentUnavailable) failure)
 				{
 					if (kind_ == NativeHistoryRevertKind.busy)
@@ -1572,14 +1742,22 @@ private:
 				task.history.reset(Watermark.driverServed());
 				host_.unsubscribeTaskHistorySubscribers(tid);
 				host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
-				if (kind_ == NativeHistoryRevertKind.busy && failure is null && !task.wasKilledByUser)
+				if (failure is null && !task.wasKilledByUser && !task.treeKilled
+					&& (privateOwner_ is null || !privateOwner_.closedByUser)
+					&& (kind_ == NativeHistoryRevertKind.busy
+						|| (kind_ == NativeHistoryRevertKind.stopped && wakesAfterStoppedUndo_)))
 					resumeAfterUndo(tid);
 				host_.broadcastTaskUpdate(tid);
 			}
 			catch (Exception e)
 				failure = e;
 			if (failure is null)
+			{
 				ws_.sendUndoResult(tid, "");
+				// The confirmed truncate still owns the reload and draft recovery.
+				if (closeFailure !is null)
+					host_.appendTaskDiagnostic(tid, "Copilot history owner failed to close", closeFailure.msg);
+			}
 			else
 				ws_.sendError(tid, "Undo failed: " ~ failure.msg);
 		}
@@ -1598,7 +1776,7 @@ private:
 		}
 		catch (Exception e)
 			return revert.settle(e);
-		revert.attach(operation.close);
+		revert.attach(operation.close, operation.closeSettled, operation.source);
 		operation.whenReady((AgentSession owner) {
 			revert.dispatch(owner, sendRequest);
 		}, &revert.settle).ignoreResult();
@@ -5198,9 +5376,10 @@ unittest
 		Scenario(claude, NativeSessionState.dead, [Cut.append, Cut.append, Cut.refuse, Cut.truncate]),
 		Scenario(claude, NativeSessionState.liveBusy, [Cut.refuse, Cut.append, Cut.refuse, Cut.truncate]),
 		Scenario(claude, NativeSessionState.liveReady, [Cut.native, Cut.native, Cut.native, Cut.native]),
-		Scenario(copilot, NativeSessionState.dead, [Cut.truncate, Cut.truncate, Cut.truncate, Cut.truncate]),
-		Scenario(copilot, NativeSessionState.liveBusy, [Cut.truncate, Cut.truncate, Cut.truncate, Cut.truncate]),
-		Scenario(copilot, NativeSessionState.liveReady, [Cut.truncate, Cut.truncate, Cut.truncate, Cut.truncate]),
+		// Copilot cuts use SDK event boundaries and never a JSONL snapshot.
+		Scenario(copilot, NativeSessionState.dead, [Cut.refuse, Cut.refuse, Cut.refuse, Cut.refuse]),
+		Scenario(copilot, NativeSessionState.liveBusy, [Cut.refuse, Cut.refuse, Cut.refuse, Cut.refuse]),
+		Scenario(copilot, NativeSessionState.liveReady, [Cut.refuse, Cut.refuse, Cut.refuse, Cut.refuse]),
 	])
 	foreach (i, expected; scenario.expected)
 	{
@@ -5315,4 +5494,784 @@ unittest
 		assert(replies[$ - 1].canFind("Test source open"));
 		drainNextTicksAndDueTimers();
 	});
+}
+
+@("Busy native undo resumes only after the private history owner exits")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	enum CloseOutcome { success, rejected, threw }
+	foreach (undoError; [null, new Exception("truncate failed")])
+		foreach (outcome; [CloseOutcome.success, CloseOutcome.rejected, CloseOutcome.threw])
+		{
+			auto closeError = outcome == CloseOutcome.success
+				? null : new Exception("private owner close failed");
+			TaskData task = TaskData(1, "", "");
+			task.history.reset(Watermark.driverServed());
+			task.setUndoStopInProgress(true, (int) {});
+			string[] effects, replies, diagnostics;
+			auto exited = new Promise!void;
+			TaskMutationServiceHost host;
+			host.getTask = (int) => &task;
+			host.historyOperationsChanged = (int) {};
+			host.unsubscribeTaskHistorySubscribers = (int) {};
+			host.emitTaskReload = (int tid, TaskReloadReason reason, string anchor) {
+				assert(tid == 1 && reason == TaskReloadReason.undo);
+				assert(anchor == (undoError is null ? "anchor" : null));
+				effects ~= "reload";
+			};
+			host.broadcastTaskUpdate = (int) {};
+			host.wakeSession = (int tid, TaskWakeWrite write) {
+				assert(tid == 1 && write !is null);
+				effects ~= "resume";
+				return resolve();
+			};
+			host.appendTaskDiagnostic = (int tid, string subject, string body) {
+				assert(tid == 1 && replies.length == 1);
+				diagnostics ~= subject ~ ": " ~ body;
+			};
+			auto service = new TaskMutationService(host);
+			auto reply = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+			auto revert = service.new NativeHistoryRevert(reply, 1,
+				TaskMutationService.NativeHistoryRevertKind.busy, "anchor");
+			revert.attach({
+				effects ~= "close";
+				if (outcome == CloseOutcome.threw)
+					throw closeError;
+			}, exited);
+			revert.settle(undoError);
+			drainNextTicksAndDueTimers();
+			assert(effects == ["close"] && replies.length == 0 && task.undoStopInProgress);
+			assert(diagnostics.length == 0);
+
+			effects ~= "exit";
+			if (outcome == CloseOutcome.rejected)
+				exited.reject(closeError);
+			else
+				exited.fulfill();
+			drainNextTicksAndDueTimers();
+			assert(effects == (undoError is null
+				? ["close", "exit", "reload", "resume"] : ["close", "exit", "reload"]));
+			assert(!task.undoStopInProgress && replies.length == 1);
+			if (undoError is null)
+			{
+				auto result = jsonParse!UndoResultMessage(replies[0]);
+				assert(result.type == "undo_result" && result.tid == 1 && result.output == "");
+			}
+			else
+				assert(jsonParse!ErrorMessage(replies[0]).message == "Undo failed: " ~ undoError.msg);
+			if (undoError is null && closeError !is null)
+				assert(diagnostics == ["Copilot history owner failed to close: " ~ closeError.msg]);
+			else
+				assert(diagnostics.length == 0);
+		}
+}
+
+version (linux)
+@("Busy Copilot undo waits for the private SDK to exit after stdin EOF")
+unittest { checkPrivateCopilotUndoExit(false); }
+
+version (linux)
+@("Kill closes a private Copilot undo with a held successful truncate without waking the task")
+unittest { checkPrivateCopilotUndoExit(true); }
+
+version (linux) version (unittest)
+private void checkPrivateCopilotUndoExit(bool kill)
+{
+	import core.time : msecs;
+	import ae.sys.timing : setTimeout;
+	import cydo.agent.drivers.copilot : TestCopilotHistorySdk;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : exists, write;
+
+	auto dir = TestDir("copilot-private-exit");
+	auto fixture = new TestCopilotHistorySdk(dir.path, "resume", kill ? "holdTruncateReply" : "success");
+	auto agent = new CopilotAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(AgentDriver.copilot, dir.path), "source");
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.driverServed());
+	task.agentName = "copilot";
+	if (!kill)
+		task.setUndoStopInProgress(true, (int) {});
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		publishTaskSnapshot: (int) {},
+		pauseAvailabilityChanged: (int) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead);
+	string[] replies;
+	bool reloaded, woke, checkedEOF;
+	NativeHistorySourceOperation operation;
+	auto guard = HangGuard("Copilot private owner exit gate", {
+		write(fixture.releasePath, "");
+		if (operation !is null)
+			operation.closeStdin(EndMode.terminate);
+	});
+	scope (exit) guard.cancel();
+
+	TaskMutationServiceHost host;
+	host.getTask = (int) => &task;
+	host.historySourceAgent = (const TaskData*) => testTaskAgent("copilot", agent);
+	host.historyOperationsChanged = (int) {};
+	host.unsubscribeTaskHistorySubscribers = (int) {};
+	host.emitTaskReload = (int tid, TaskReloadReason reason, string anchor) {
+		assert(checkedEOF && !runner.nativeHistorySourceOperationInProgress(tid));
+		assert(tid == 1 && reason == TaskReloadReason.undo && anchor == "user");
+		reloaded = true;
+	};
+	host.broadcastTaskUpdate = (int) {};
+	host.wakeSession = (int, TaskWakeWrite) {
+		assert(reloaded);
+		woke = true;
+		guard.cancel();
+		return resolve();
+	};
+	host.openNativeHistorySourceOperation = (int tid, const ref HistoryAccess, NativeHistorySource,
+		string name, bool matches, NativeHistorySourceOperation function(ProcessLaunch) create,
+		void delegate(NativeHistorySourceOperation, TaskSessionLaunch) attach) {
+		assert(tid == 1 && name == "Copilot" && matches);
+		operation = create(fixture.launch);
+		runner.registerForkSourceOperation(tid, operation);
+		SessionConfig config;
+		config.mcpSocketPath = "/must-not-reach-private-resume.sock";
+		attach(operation, TaskSessionLaunch(fixture.launch, config));
+		return operation;
+	};
+	auto service = new TaskMutationService(host);
+	auto reply = MutationReplySocket((Data data) {
+		replies ~= cast(string) data.toGC();
+		guard.cancel();
+	});
+	auto revert = service.new NativeHistoryRevert(reply, 1,
+		kill ? TaskMutationService.NativeHistoryRevertKind.stopped : TaskMutationService.NativeHistoryRevertKind.busy,
+		"user", null, kill);
+	auto mutation = AgentDriver.copilot in TaskMutationService.nativeHistoryMutations;
+	service.revertStoppedNativeHistory(revert, access, mutation, NativeHistorySource.init,
+		(AgentSession session) => (cast(CopilotSession) session)
+			.truncateHistory(HistoryBoundary("user", HistoryBoundaryKind.user)));
+
+	void checkEOF()
+	{
+		if (!exists(fixture.eofPath))
+		{
+			if (!guard.fired() && replies.length == 0)
+				setTimeout(&checkEOF, 10.msecs);
+			return;
+		}
+		assert(runner.nativeHistorySourceOperationInProgress(1) && !reloaded && !woke && replies.length == 0);
+		checkedEOF = true;
+		write(fixture.releasePath, "");
+	}
+	void closeAfterTruncate()
+	{
+		if (!exists(fixture.truncatePath))
+		{
+			if (!guard.fired() && replies.length == 0)
+				setTimeout(&closeAfterTruncate, 10.msecs);
+			return;
+		}
+		assert(runner.killTask(1, true) is null);
+		assert(!task.wasKilledByUser && !task.treeKilled);
+		checkEOF();
+	}
+	if (kill)
+		setTimeout(&closeAfterTruncate, 10.msecs);
+	else
+		setTimeout(&checkEOF, 10.msecs);
+	socketManager.loop();
+	assert(!guard.fired() && checkedEOF && reloaded && woke == !kill);
+	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
+}
+
+@("Copilot response undo counts the selected reply and rejects a preview after another reply finishes")
+unittest
+{
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	void publish(string event)
+	{
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 0,
+			JSONFragment(event))).representation), null);
+	}
+	publish(`{"type":"item/started","item_type":"user_message","uuid":"root"}`);
+	publish(`{"type":"turn/stop","uuid":"selected","history_boundary":{"anchor":"through:end","kind":"agent_turn"}}`);
+
+	auto agent = new CopilotAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(AgentDriver.copilot, "/profile"), "session");
+	TaskMutationServiceHost host;
+	host.historySourceAgent = (const TaskData*) => testTaskAgent("copilot", agent);
+	host.historyOperationsChanged = (int) {};
+	host.unsubscribeTaskHistorySubscribers = (int) {};
+	bool waitingForExit;
+	host.requestTaskDead = (int, void delegate(), EndMode mode) {
+		assert(mode == EndMode.cancelTurn);
+		waitingForExit = true;
+		return new Promise!void;
+	};
+	host.getTask = (int) => &task;
+	host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
+	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) => NativeHistorySource.init;
+	host.whenHistoryLoaded = (int, void delegate() ready, void delegate(string)) { ready(); };
+	host.nativeSessionState = (int) => NativeSessionState.liveReady;
+	host.servedHistoryMode = (int) => ubyte(0);
+	AgentSession mapped;
+	host.sessionForTask = (int) => mapped;
+	host.writableSession = (int) => mapped;
+	auto service = makeTestTaskMutationService(host);
+	auto mutation = AgentDriver.copilot in TaskMutationService.nativeHistoryMutations;
+	string result;
+	auto socket = MutationReplySocket((Data data) { result = cast(string) data.toGC(); });
+	WsMessage request;
+	request.anchor = "through:end";
+	request.revert_conversation = true;
+	request.dry_run = true;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	const original = jsonParse!UndoPreviewMessage(result);
+	assert(original.messages_removed == 1 && original.scope_.length);
+
+	auto pending = new TestCopilotEchoOrder(false);
+	pending.session.onOutput = (TranslatedEvent event) { publish(event.translated); };
+	mapped = pending.session;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
+	pending.connection.respond(pending.request, pending.success());
+	drainNextTicksAndDueTimers();
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
+	pending.idle("previous-end");
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
+
+	request.dry_run = false;
+	request.expected_scope = original.scope_;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
+	assert(pending.connection.sentMessages.length == 0);
+
+	pending.echo("later-user");
+	drainNextTicksAndDueTimers();
+	assert(pending.session.nativeUndoScopeBound && !pending.session.nativeHistoryIdle);
+	request.dry_run = true;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	auto stale = jsonParse!UndoPreviewMessage(result);
+	assert(stale.messages_removed == 2 && stale.scope_.length > 0 && stale.scope_ != original.scope_);
+	publish(`{"type":"turn/stop","uuid":"later-assistant","history_boundary":{"anchor":"through:later-end","kind":"agent_turn"}}`);
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	auto fresh = jsonParse!UndoPreviewMessage(result);
+	assert(fresh.messages_removed == 3 && fresh.scope_ != stale.scope_);
+
+	request.dry_run = false;
+	request.expected_scope = stale.scope_;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
+
+	request.expected_scope = fresh.scope_;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(waitingForExit && task.nativeUndoState == NativeUndoState.backingUp);
+	assert(pending.connection.sentMessages.length == 0);
+	pending.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+}
+
+@("A cancelled Copilot prompt binds undo only after the served exit reload")
+unittest
+{
+	import cydo.agent.contract : DriverHistory;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	fixture.task.history.reset(Watermark.none());
+	enum earlier = `{"id":"earlier","type":"user.message","data":{"content":"earlier","messageId":"m0"}}`;
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto rows = replay.translateHistoryLine(earlier, 1);
+	fixture.task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
+		JSONFragment(rows[0].translated))).representation), rows[0].raw);
+	auto pending = new TestCopilotEchoOrder(false);
+	auto live = pending.session;
+	pending.connection.respond(pending.request, pending.success());
+	drainNextTicksAndDueTimers();
+	live.invalidatePendingSubmittedMessages();
+	pending.echo("cancelled");
+	drainNextTicksAndDueTimers();
+
+	int count;
+	bool bound;
+	TaskMutationService.copilotUndoScope(fixture.task.history, 0, live, count, bound);
+	assert(!bound && count == 1);
+	pending.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+
+	rows ~= replay.translateHistoryLine(
+		`{"id":"cancelled","type":"user.message","data":{"content":"prompt","messageId":"m"}}`, 2);
+	fixture.task.history.reset(Watermark.driverServed());
+	bool loaded;
+	fixture.pipeline.whenHistoryLoaded(fixture.tid, () { loaded = true; });
+	drainNextTicksAndDueTimers();
+	DriverHistory served;
+	served.nativeTurnIds = ["earlier", "cancelled"];
+	served.events = rows ~ replay.finishHistoryReplay();
+	fixture.reads[0].fulfill(served);
+	drainNextTicksAndDueTimers();
+	assert(loaded);
+	TaskMutationService.copilotUndoScope(fixture.task.history, 0, null, count, bound);
+	assert(bound && count == 2);
+}
+
+@("A Copilot reply after a killed tool run has the same undo scope live and after replay")
+unittest
+{
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.agent.sdk : SdkEvent;
+
+	auto agent = new CopilotAgent;
+	TaskData live = TaskData(1, "", "");
+	TaskData served = TaskData(1, "", "");
+	live.history.reset(Watermark.none());
+	served.history.reset(Watermark.none());
+
+	void append(ref HistoryStore store, TranslatedEvent row)
+	{
+		store.appendLive(Data(toJson(TaskEventEnvelope(1, 0,
+			JSONFragment(row.translated))).representation), row.raw);
+	}
+
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &live,
+		sendToSubscribed: (int, Data) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	auto killed = new TestCopilotEchoOrder(false);
+	killed.session.onOutput = (row) { pipeline.appendAndBroadcastTaskEvent(1, row); };
+	killed.connection.respond(killed.request, killed.success());
+	drainNextTicksAndDueTimers();
+	killed.echo("first-user");
+	killed.event("assistant.turn_start", "first-start");
+	killed.event("assistant.message", "killed-assistant", `{"messageId":"m0","content":""}`);
+	killed.tool();
+	killed.confirmedExit(-9);
+	drainNextTicksAndDueTimers();
+
+	auto resumed = new TestCopilotEchoOrder(false);
+	resumed.session.onOutput = (row) { pipeline.appendAndBroadcastTaskEvent(1, row); };
+	resumed.event("tool.execution_complete", "late-tool", `{"toolCallId":"answer","success":false,"result":"interrupted"}`);
+	resumed.connection.respond(resumed.request, resumed.success());
+	drainNextTicksAndDueTimers();
+	resumed.echo("second-user");
+	resumed.event("assistant.turn_start", "second-start");
+	resumed.event("assistant.message", "second-assistant", `{"messageId":"m2","content":"reply"}`);
+	resumed.event("assistant.turn_end", "second-end");
+	resumed.idle("second-end");
+
+	enum journal = [
+		`{"id":"first-user","type":"user.message","data":{"content":"prompt"}}`,
+		`{"id":"first-start","type":"assistant.turn_start","data":{}}`,
+		`{"id":"killed-assistant","type":"assistant.message","data":{"messageId":"m0","content":""}}`,
+		`{"id":"native-answer","type":"tool.execution_start","data":{"toolCallId":"answer","toolName":"cydo-Answer"}}`,
+		`{"id":"late-tool","type":"tool.execution_complete","data":{"toolCallId":"answer","success":false,"result":"interrupted"}}`,
+		`{"id":"second-user","type":"user.message","data":{"content":"prompt"}}`,
+		`{"id":"second-start","type":"assistant.turn_start","data":{}}`,
+		`{"id":"second-assistant","type":"assistant.message","data":{"messageId":"m2","content":"reply"}}`,
+		`{"id":"second-end","type":"assistant.turn_end","data":{}}`,
+	];
+	SdkEvent[] events;
+	foreach (line; journal)
+		events ~= jsonParse!SdkEvent(line);
+	foreach (row; agent.translatePersistedHistory(events, null).events)
+		append(served.history, row);
+
+	string scopeFor(ref HistoryStore store)
+	{
+		HistoryBoundary boundary;
+		bool opens;
+		size_t seq;
+		assert(TaskMutationService.resolveLoadedBoundary(store, "through:second-end", boundary, opens, seq));
+		int count;
+		bool bound;
+		auto scope_ = TaskMutationService.copilotUndoScope(store, seq, null, count, bound);
+		assert(bound && count == 1 && scope_ == TaskMutationService.undoScope(1, ["second-assistant"]));
+		return scope_;
+	}
+	assert(scopeFor(live.history) == scopeFor(served.history));
+	resumed.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+}
+
+@("An undo confirmation racing a Copilot run stamp is rejected before dispatch")
+unittest
+{
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto agent = new CopilotAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(AgentDriver.copilot, "/profile"), "echo-order");
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		sendToSubscribed: (int, Data) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	foreach (event; [
+		`{"type":"item/started","item_type":"user_message","uuid":"root"}`,
+		`{"type":"turn/stop","uuid":"selected","history_boundary":{"anchor":"through:end","kind":"agent_turn"}}`,
+	])
+		pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(event, null));
+
+	auto pending = new TestCopilotEchoOrder(false);
+	pending.session.onOutput = (row) { pipeline.appendAndBroadcastTaskEvent(1, row); };
+	pending.connection.respond(pending.request, pending.success());
+	drainNextTicksAndDueTimers();
+	pending.echo("later");
+	pending.event("assistant.message", "later-assistant", `{"messageId":"m","content":"reply"}`);
+	pending.event("assistant.turn_end", "later-end");
+
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		writableSession: (int) => pending.session,
+		sessionForTask: (int) => pending.session,
+		nativeSessionState: (int) => NativeSessionState.liveReady,
+		servedHistoryMode: (int) => ubyte(0),
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+	));
+	auto mutation = AgentDriver.copilot in TaskMutationService.nativeHistoryMutations;
+	string result;
+	auto socket = MutationReplySocket((Data data) { result = cast(string) data.toGC(); });
+	WsMessage request;
+	request.anchor = "through:end";
+	request.revert_conversation = true;
+	request.dry_run = true;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	const preview = jsonParse!UndoPreviewMessage(result);
+	assert(preview.messages_removed == 2 && preview.scope_.length);
+
+	pending.idle("later-end");
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	const stamped = jsonParse!UndoPreviewMessage(result);
+	assert(stamped.messages_removed == 3 && stamped.scope_ != preview.scope_);
+
+	request.dry_run = false;
+	request.expected_scope = preview.scope_;
+	service.undoNativeHistory(socket, 1, request, access, mutation);
+	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
+	assert(pending.connection.sentMessages.length == 0);
+	pending.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+}
+
+@("A resumed Copilot owner reconciles standalone durable rows before the first history load")
+unittest
+{
+	foreach (suppressedRoot; [false, true])
+		testCopilotStandaloneOverlap(suppressedRoot);
+}
+
+version (unittest) private void testCopilotStandaloneOverlap(bool suppressedRoot)
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.agent.sdk : SdkEvent;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	enum tid = 1;
+	enum sessionId = "echo-order";
+	auto agent = new CopilotAgent;
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true, true);
+	test.reject(); // The fixture starts with a send. Retire it without opening a run.
+	drainNextTicksAndDueTimers();
+
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto access = HistoryAccess.driverServed(agent, profile, sessionId);
+	auto task = TaskData(tid, "local", "/tmp");
+	task.history.reset(Watermark.driverServed());
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		loadDriverHistory: (int, HistoryAccess resolved) =>
+			agent.loadHistory(resolved.sessionId, resolved.profile,
+				() => cast(AgentSession) test.session, () => task.history.liveNativeTurnIds, null),
+		injectAgentNameIntoSessionInit: (string translated, string) => translated,
+		broadcastHistoryOperations: (int) {},
+	));
+	test.session.onLiveHistoryEvent = &task.history.noteLiveNativeTurn;
+	test.session.onOutput = (TranslatedEvent event) { pipeline.appendAndBroadcastTaskEvent(tid, event); };
+
+	enum correction = "[SYSTEM: Aborted tool call correction]\n\nInterrupted\n\n[/SYSTEM]";
+	auto correctionData = toJson(["content": correction]);
+	bool imported;
+	test.session.correctAbortedToolCall("Interrupted").then(() { imported = true; }).ignoreResult();
+	auto importRequest = test.connection.takeRequest("session.history.importConversation");
+	auto importReply = test.success();
+	importReply.result = jsonParse!(typeof(importReply.result))("null");
+	test.connection.respond(importRequest, importReply);
+	test.event("user.message", "correction", correctionData);
+	enum noticeData = `{"warningType":"context_limit","message":"Review settings"}`;
+	test.event("session.warning", "notice", noticeData);
+	test.event("test.unknown_event", "unknown");
+	drainNextTicksAndDueTimers();
+	if (suppressedRoot)
+	{
+		test.submit("prompt", "suppressed");
+		auto send = test.connection.takeRequest("session.send");
+		auto reply = test.success();
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"suppressed-id"}`);
+		test.connection.respond(send, reply);
+		drainNextTicksAndDueTimers();
+		test.session.invalidatePendingSubmittedMessages();
+		test.event("user.message", "suppressed", `{"content":"prompt","messageId":"suppressed-id"}`);
+		test.event("session.warning", "suppressed-notice", noticeData);
+		assert("suppressed" !in task.history.liveNativeTurnIds
+			&& "suppressed-notice" in task.history.liveNativeTurnIds);
+	}
+	drainNextTicksAndDueTimers();
+	assert(imported && !task.history.isLoaded && !task.history.isLoading);
+	assert("correction" in task.history.liveNativeTurnIds && "notice" in task.history.liveNativeTurnIds
+		&& "unknown" in task.history.liveNativeTurnIds);
+
+	bool loaded;
+	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+	auto read = test.connection.takeRequest("sessions.readPersistedEvents");
+	auto page = test.success();
+	page.result = jsonParse!(typeof(page.result))(
+		`{"cursorStatus":"ok","hasMore":false,"events":[`
+		~ `{"type":"user.message","id":"previous","timestamp":"2026-07-24T00:00:00Z","data":{"content":"previous prompt","messageId":"previous-id"}},`
+		~ `{"type":"user.message","id":"correction","timestamp":"2026-07-24T00:00:01Z","data":` ~ correctionData ~ `},`
+		~ `{"type":"session.warning","id":"notice","timestamp":"2026-07-24T00:00:02Z","data":` ~ noticeData ~ `},`
+		~ `{"type":"test.unknown_event","id":"unknown","timestamp":"2026-07-24T00:00:03Z","data":{}}`
+		~ (suppressedRoot
+			? `,{"type":"user.message","id":"suppressed","timestamp":"2026-07-24T00:00:04Z","data":{"content":"prompt","messageId":"suppressed-id"}},`
+				~ `{"type":"session.warning","id":"suppressed-notice","timestamp":"2026-07-24T00:00:05Z","data":` ~ noticeData ~ "}"
+			: "") ~ "]}");
+	test.connection.respond(read, page);
+	drainNextTicksAndDueTimers();
+	assert(loaded && task.history.isLoaded);
+
+	size_t corrections, notices, unknown, suppressedNotices;
+	foreach (seq; 0 .. task.history.length)
+	{
+		import ae.utils.array : as;
+		task.history[seq].enter((scope const(ubyte)[] bytes) {
+			auto entry = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			corrections += entry.event.uuid == "correction";
+			notices += entry.event.uuid == "notice";
+			suppressedNotices += entry.event.uuid == "suppressed-notice";
+			if (entry.event.type == "agent/unrecognized")
+				unknown += jsonParse!SdkEvent(task.history.rawAt(seq)).id == "unknown";
+		});
+	}
+	assert(corrections == 1 && notices == 1 && unknown == 1 && suppressedNotices == cast(size_t) suppressedRoot);
+	size_t matchedSeq;
+	bool opensConversation;
+	HistoryBoundary boundary;
+	assert(TaskMutationService.resolveLoadedBoundary(task.history, "previous", boundary, opensConversation, matchedSeq));
+	int count;
+	bool bound;
+	auto scopeToken = TaskMutationService.copilotUndoScope(task.history, matchedSeq, test.session, count, bound);
+	assert(bound == !suppressedRoot && scopeToken.length && count == (suppressedRoot ? 3 : 2));
+}
+
+version (linux)
+@("The private Copilot owner uses the admitted profile, blocks wake, and holds the shutdown drain until SDK exit")
+unittest
+{
+	foreach (status; [TaskStatus.active, TaskStatus.waiting, TaskStatus.failed])
+		checkPrivateCopilotHistoryOwner(status, true);
+	checkPrivateCopilotHistoryOwner(TaskStatus.active, false);
+}
+
+version (linux) version (unittest)
+private void checkPrivateCopilotHistoryOwner(TaskStatus status, bool kill)
+{
+	import core.time : msecs;
+	import ae.sys.timing : setTimeout;
+	import cydo.agent.drivers.copilot : TestCopilotHistorySdk;
+	import cydo.foundation.testing : HangGuard, drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : exists, write;
+
+	enum tid = 1;
+	auto dir = TestDir("copilot-source-operation");
+	auto sdk = new TestCopilotHistorySdk(dir.path, "resume");
+	auto agent = new CopilotAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, dir.path, true);
+	auto access = HistoryAccess.driverServed(agent, profile, "source");
+	TaskData task = TaskData(tid, "", "");
+	task.agentName = "copilot";
+	task.status = status;
+	task.agentSessionId = access.sessionId;
+
+	auto runner = new MutationTestRunner(dir.path, TaskSessionRunnerHost(
+		getTask: (int id) => id == tid ? &task : null,
+		shuttingDown: () => false,
+		publishTaskSnapshot: (int) {},
+		pauseAvailabilityChanged: (int) {},
+	));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+
+	HistorySourceLaunch launch;
+	launch.history.agent = agent;
+	launch.history.profile = profile;
+	launch.history.rule = agent.nativeHistoryRule;
+	launch.history.sandbox.env["HOME"] = dir.path;
+	launch.history.sandbox.env["COPILOT_HOME"] = dir.path;
+	launch.sessionConfig.mcpSocketPath = "/must-not-reach-private-resume.sock";
+	launch.workDir = dir.path;
+	launch.executable = sdk.launch.executablePath;
+	auto captured = NativeHistorySource(Nullable!HistorySourceLaunch(launch));
+
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		openNativeHistorySourceOperation: (int id, const ref HistoryAccess source,
+			NativeHistorySource context, string name, bool matches,
+			NativeHistorySourceOperation function(ProcessLaunch) create,
+			void delegate(NativeHistorySourceOperation, TaskSessionLaunch) attach)
+			=> runner.openNativeHistorySourceOperation!NativeHistorySourceOperation(id, source,
+				context, name, matches, create, (NativeHistorySourceOperation operation, TaskSessionLaunch prepared) {
+					assert(prepared.processLaunch.nativeHistoryProfile == profile);
+					attach(operation, prepared);
+				}),
+	));
+
+	bool sawEOF, drained;
+	string failure;
+	auto guard = HangGuard("Copilot source operation drains after SDK exit",
+		{ write(sdk.releasePath, ""); runner.shutdownSessions(); });
+	scope (exit) guard.cancel();
+
+	auto owner = TaskMutationService.openCopilotHistoryOwner(service, tid, access, captured);
+	runner.resumeTask(tid).then(() { assert(0, "Wake succeeded while the private owner was registered"); },
+		(Exception error) { failure = error.msg; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	assert(failure == "Copilot fork source operation is in progress", failure);
+	failure = null;
+
+	void checkEOF()
+	{
+		if (!exists(sdk.eofPath))
+		{
+			if (!guard.fired() && !failure.length)
+				setTimeout(&checkEOF, 10.msecs);
+			return;
+		}
+		assert(!drained);
+		assert(!runner.taskCanKill(tid));
+		assert(task.status == status);
+		sawEOF = true;
+		write(sdk.releasePath, "");
+	}
+	owner.whenReady((AgentSession session) {
+		(cast(CopilotSession) session).truncateHistory(HistoryBoundary("user", HistoryBoundaryKind.user))
+			.then({
+				assert(runner.taskCanKill(tid));
+				if (kill)
+					assert(runner.killTask(tid, true) is null);
+				else
+					owner.close();
+				assert(!runner.taskCanKill(tid));
+				runner.whenSessionOwnersDrained().then({
+					assert(sawEOF);
+					drained = true;
+					guard.cancel();
+				}).ignoreResult();
+				setTimeout(&checkEOF, 10.msecs);
+			}, (Exception error) { failure = error.msg; owner.close(); write(sdk.releasePath, ""); })
+			.ignoreResult();
+	}, (Exception error) { failure = error.msg; }).ignoreResult();
+	string exitFailure;
+	owner.closeSettled.except((Exception error) { exitFailure = error.msg; }).ignoreResult();
+	socketManager.loop();
+	assert(!failure.length, failure);
+	assert(!exitFailure.length, exitFailure);
+	assert(!guard.fired() && sawEOF && drained && task.status == status);
+}
+
+@("Opening a private Copilot history source refuses mapped tasks and mismatched captured profiles")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+	import std.exception : collectExceptionMsg;
+
+	enum tid = 1;
+	auto dir = TestDir("copilot-source-refusals");
+	auto agent = new CopilotAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, dir.path);
+	auto access = HistoryAccess.driverServed(agent, profile, "source");
+	TaskData task = TaskData(tid, "", "");
+	task.agentSessionId = access.sessionId;
+	auto runner = new MutationTestRunner(dir.path, TaskSessionRunnerHost(getTask: (int) => &task));
+	HistorySourceLaunch launch;
+	launch.history.agent = agent;
+	launch.history.profile = profile;
+
+	void open()
+	{
+		auto captured = NativeHistorySource(Nullable!HistorySourceLaunch(launch));
+		runner.openNativeHistorySourceOperation!NativeHistorySourceOperation(tid, access,
+			captured, "Copilot", true,
+			function NativeHistorySourceOperation(ProcessLaunch) {
+				assert(0, "Refused source must not create an owner");
+			},
+			(NativeHistorySourceOperation, TaskSessionLaunch) { assert(0); });
+	}
+
+	launch.history.profile.rootFromEnv = true;
+	assert(collectExceptionMsg(open()) == "Copilot fork source operation requires its admitted source context");
+	launch.history.profile = profile;
+	runner.bindResourceTestOwner(tid, new YieldGateTestSession, agent, profile);
+	assert(collectExceptionMsg(open()) == "Copilot history source reopen requires an unmapped task");
+}
+
+@("A stopped Copilot fork reaches child admission without capturing or opening a source")
+unittest
+{
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	auto agent = new CopilotAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto access = HistoryAccess.driverServed(agent, profile, "source");
+	TaskData task = TaskData(tid, "", "");
+	task.history.reset(Watermark.none());
+	task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
+		`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:prompt","kind":"user"},"text":"prompt"}`
+	))).representation), null);
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int) => &task,
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+		nativeSessionState: (int) => NativeSessionState.dead,
+		servedHistoryMode: (int) => ubyte(0),
+		admitTaskAction: (int, TaskAction action) => TaskActionDecision(action, launchTid: tid, sourceProfile: profile),
+		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {},
+		writableSession: (int) => null,
+		sessionForTask: (int) => null,
+		captureNativeHistorySource: delegate NativeHistorySource(int, const ref HistoryAccess, HistoryOperationLaunchContext) {
+			assert(0, "A cold Copilot fork must not capture the source");
+		},
+		taskCreationRefusal: (const TaskData*) => "Test child admission refusal",
+	));
+	string reply;
+	service.forkNativeHistory(MutationReplySocket((Data data) { reply = cast(string) data.toGC(); }),
+		tid, "before:prompt", access, AgentDriver.copilot in TaskMutationService.nativeHistoryMutations);
+	assert(jsonParse!ErrorMessage(reply).message == "Fork failed: Test child admission refusal");
 }

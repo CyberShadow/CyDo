@@ -705,16 +705,15 @@ unittest
 	}
 }
 
-@("Copilot prompts save the live task's native ID through the history watch")
+@("Copilot prompts save the live task's native ID through SDK history evidence")
 unittest
 {
-	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
 	import std.algorithm : find;
-	import std.file : mkdirRecurse, write;
 	import std.range : empty, front;
-	import std.path : dirName;
 
 	foreach (scenario; ["plain", "framed"])
 	{
@@ -729,43 +728,52 @@ unittest
 		auto agent = new CopilotAgent;
 		agent.setSystemKeyword("SYSTEM");
 		auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
-		enum nativeId = "live-copilot-session";
-		auto path = agent.historyPath(nativeId, profile);
-		mkdirRecurse(dirName(path));
-		write(path, "");
+		enum nativeId = "echo-order";
+		auto content = scenario == "plain" ? "hello" : "[SYSTEM: Task prompt]\nhello";
+		auto copilot = new TestCopilotEchoOrder(false, prompt: content);
 		string[] persistedIds;
 		TaskSessionRunnerHost host = TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
+			taskTypeCatalog: app.taskTypeCatalog,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			hasLiveBatchOwner: (int id) => false,
+			pump: (int id) => true,
 			setAgentSessionId: (int id, string sessionId) {
 				assert(id == tid);
 				app.persistence.setAgentSessionId(id, sessionId);
 				persistedIds ~= sessionId;
 			});
 		configureControllableSessionHost(host, agent);
-		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		app.bindJsonlTrackerToTasks();
-		scope (exit) app.jsonlTracker.stopAllWatches();
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
-		runner.installControllableSession(tid, fixture.session, agent, profile, "");
-		fixture.session.emitNativeSessionStarted(nativeId);
-
+		runner.installControllableSession(tid, copilot.session, agent, profile, "");
 		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
-		File(path, "a").write(`{"type":"session.info","id":"info"}` ~ "\n");
-		app.jsonlTracker.processNewJsonlContent(tid, path);
 		assert(task.agentSessionId.length == 0 && persistedIds.length == 0);
 
-		auto content = scenario == "plain" ? "hello" : "[SYSTEM: Task prompt]\nhello";
-		File(path, "a").write(`{"type":"user.message","id":"first","data":{"content":`
-			~ toJson(content) ~ "}}\n");
-		app.jsonlTracker.processNewJsonlContent(tid, path);
+		auto receipt = copilot.success();
+		receipt.result = jsonParse!(typeof(receipt.result))(`{"messageId":"submitted"}`);
+		copilot.connection.respond(copilot.request, receipt);
+		drainNextTicksAndDueTimers();
+		copilot.echo("first");
+		drainNextTicksAndDueTimers();
+		assert(task.agentSessionId.length == 0 && persistedIds.length == 0);
+		copilot.idle();
+		drainNextTicksAndDueTimers();
+		auto persisted = copilot.connection.takeRequest("sessions.readPersistedEvents");
+		auto response = copilot.success();
+		response.result = jsonParse!(typeof(response.result))(
+			`{"cursorStatus":"ok","events":[{"type":"user.message","id":"first",`
+			~ `"timestamp":"2026-07-24T00:00:01Z","data":{"content":` ~ toJson(content) ~ `,"messageId":"submitted"}}]}`);
+		copilot.connection.respond(persisted, response);
+		drainNextTicksAndDueTimers();
 		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);
 		auto rows = app.persistence.loadTasks().find!(row => row.tid == tid);
 		assert(!rows.empty && rows.front.agentSessionId == nativeId);
 
-		File(path, "a").write(`{"type":"user.message","id":"second","data":{"content":"again"}}` ~ "\n");
-		app.jsonlTracker.processNewJsonlContent(tid, path);
+		copilot.idle();
+		drainNextTicksAndDueTimers();
+		assert(copilot.connection.sentMessages.length == 0);
 		runner.confirmNativeSessionFromHistory(tid, nativeId);
 		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
 		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);

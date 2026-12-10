@@ -132,6 +132,11 @@ export function UndoMenu({
                 {shown.messagesRemoved !== 1 ? "s" : ""} will be removed.
               </div>
             )}
+            {!refreshing && !shown.scope && (
+              <div class="undo-menu-loading" role="status">
+                Undo is unavailable until the agent’s history is up to date.
+              </div>
+            )}
             <button
               type="button"
               role="menuitem"

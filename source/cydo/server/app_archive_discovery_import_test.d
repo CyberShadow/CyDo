@@ -559,8 +559,8 @@ unittest
 	auto app = fixture.app;
 	auto agent = new CopilotAgent;
 	agent.setSystemKeyword(app.config.system_keyword);
-	auto access = HistoryAccess(agent,
-		NativeHistoryProfile(agent.driver, tempDir()), "copilot-session", path);
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(agent.driver, tempDir()), "copilot-session");
 	AgentConfig config;
 	config.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
 	app.runtimeState.testConfig.agents["copilot"] = config;
@@ -586,7 +586,7 @@ unittest
 	));
 
 	auto caps = app.currentTaskCapabilities(*task);
-	assert(!caps.edit_message && caps.edit_raw_event);
+	assert(!caps.edit_message && !caps.edit_raw_event);
 	auto repliesBefore = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_message", tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement")))));
@@ -599,7 +599,11 @@ unittest
 	enum replacement = `{"type":"user.message","id":"user-id","data":{"content":"replacement"}}`;
 	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_raw_event", tid: tid,
 		seq: 0, content: JSONFragment(toJson(replacement)))));
-	assert(parseJSON(readText(path)) == parseJSON(replacement), toJson(fixture.socket.sent));
+	reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(fixture.socket.sent.length == repliesBefore + 2);
+	assert(reply.type == "error" && reply.tid == tid
+		&& reply.message == "This task does not support edit_raw_event");
+	assert(readText(path) == original);
 	drainNextTicksAndDueTimers();
 }
 

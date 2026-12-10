@@ -38,7 +38,74 @@ export function matchUsageHeadersFixture(userText) {
     .exec(prompt)?.[1].toLowerCase();
 }
 
-export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(userText)) {
+function textParts(parts, readText) {
+  return parts.map(readText).filter((text) => typeof text === "string" && text.length > 0);
+}
+
+export function messageTextBlocks(content) {
+  if (typeof content === "string") return content.length ? [content] : [];
+  return textParts(content ?? [], (block) => block.type === "text" ? block.text : undefined);
+}
+
+export function responsesTextBlocks(item) {
+  if (typeof item.content === "string") return item.content.length ? [item.content] : [];
+  const type = item.role === "assistant" ? "output_text" : "input_text";
+  return textParts(item.content, (part) => part.type === type ? part.text : undefined);
+}
+
+export function geminiTextBlocks(parts) {
+  return textParts(parts, (part) => part.text);
+}
+
+function contextMessages(request) {
+  let messages;
+  if (Array.isArray(request.contents)) {
+    messages = request.contents.map(({ role, parts }) => ({
+      role: role === "model" ? "assistant" : role,
+      text: geminiTextBlocks(parts).join("\n"),
+    }));
+  } else if (Array.isArray(request.messages)) {
+    messages = request.messages.map(({ role, content }) => ({
+      role,
+      text: messageTextBlocks(content).join("\n"),
+    }));
+  } else if (Array.isArray(request.input)) {
+    messages = request.input
+      .filter(({ type }) => type === "message")
+      .map((item) => ({
+        role: item.role,
+        text: responsesTextBlocks(item).join("\n"),
+      }));
+  }
+  if (!messages?.some(({ role }) => typeof role === "string")) {
+    throw new Error("Role-qualified context checks require a recognized message list");
+  }
+  return messages;
+}
+
+export function matchesContext(request, checks) {
+  const messages = checks.some(({ role }) => role) ? contextMessages(request) : undefined;
+  const serialized = checks.some(({ role }) => !role) ? JSON.stringify(request) : undefined;
+  return checks.every(({ present, role, text }) => {
+    const found = role
+      ? messages.some((message) => message.role === role && message.text.includes(text))
+      : serialized.includes(text);
+    return found === present;
+  });
+}
+
+function parseContextChecks(text) {
+  return Array.from(
+    text.matchAll(/check context (contains|omits) (?:(user|assistant) )?([A-Za-z0-9+/]+=*)/gi),
+    ([, operation, role, marker]) => ({
+      role: role?.toLowerCase(),
+      present: operation.toLowerCase() === "contains",
+      text: Buffer.from(marker, "base64").toString("utf8"),
+    }),
+  );
+}
+
+export function matchPattern(userText, messageBlocks, usageFixture = matchUsageHeadersFixture(userText)) {
   if (userText === "load send tool")
     return {
       type: "tool_call",
@@ -219,7 +286,7 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
     );
     if (m) {
       if (process.env.MOCK_STALL_SYSTEM) return { type: "stall" };
-      return matchPattern(m[1]);
+      return matchPattern(m[1], messageBlocks);
     }
   }
 
@@ -642,9 +709,11 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
       },
     };
 
-  // "check context contains <base64>" — check if decoded string appears in request
-  match = userText.match(/check context contains ([A-Za-z0-9+/]+=*)/i);
-  if (match) return { type: "check_context", needle: match[1] };
+  const messageText = messageBlocks.join("\n");
+  if (messageText.includes("AUTONOMOUS_REMINDER_PROBE"))
+    return { type: "check_autonomous_reminder" };
+  const contextChecks = parseContextChecks(messageText);
+  if (contextChecks.length) return { type: "check_context", contextChecks };
 
   // "check user text contains <base64>" — check if decoded string appears in
   // the final user message text itself (proves prompt text arrived via input).

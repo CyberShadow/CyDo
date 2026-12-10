@@ -273,7 +273,7 @@ unittest
 	assert(selectReplayWindow(history, 1, 7).start == 6);
 }
 
-@("a late Copilot nested completion preserves the open root replay row")
+@("a late Copilot nested AskUserQuestion answer reaches its row and preserves the open root")
 unittest
 {
 	import cydo.agent.drivers.copilot : CopilotAgent;
@@ -290,13 +290,21 @@ unittest
 		}
 	}
 
+	appendLine(`{"type":"user.message","id":"u","data":{"content":"Prompt"}}`);
+	appendLine(`{"type":"assistant.turn_start","id":"start","data":{}}`);
 	appendLine(`{"type":"tool.execution_start","id":"parent-start","data":{"toolCallId":"parent"}}`);
-	appendLine(`{"type":"tool.execution_start","id":"child-start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`);
+	const askStart = history.length;
+	appendLine(`{"type":"tool.execution_start","id":"child-start","data":{"toolCallId":"child","parentToolCallId":"parent","toolName":"cydo-AskUserQuestion","arguments":{"questions":[{"question":"Continue?","options":[{"label":"Yes"}]}]}}}`);
 	appendLine(`{"type":"assistant.turn_end","id":"turn-end","data":{}}`);
 	const rootStart = history.length;
 	appendLine(`{"type":"tool.execution_start","id":"root-start","data":{"toolCallId":"root"}}`);
-	appendLine(`{"type":"tool.execution_complete","id":"child-done","data":{"toolCallId":"child"}}`);
-	appendLine(`{"type":"user.message","id":"next-user","data":{"content":"Next prompt"}}`);
+	const lateStart = history.length;
+	appendLine(`{"type":"tool.execution_complete","id":"child-done","data":{"toolCallId":"child","success":true,"result":{"content":"{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Continue?\",\"selectedOptions\":[\"Yes\"]}]}"}}}`);
+	assert(history.length == lateStart + 2);
+	const auto answer = history.baseAt(lateStart + 1);
+	assert(answer.primary == askStart);
+	assert(answer.ask.json == `{"answers":[{"question":"Continue?","selectedOptions":["Yes"]}]}`, answer.ask.json);
+	appendLine(`{"type":"tool.execution_start","id":"root-other-start","data":{"toolCallId":"root-other"}}`);
 
 	// A one-event budget puts the cut at the user message. A spurious root
 	// stop would make that message eligible, dropping the still-open tool.
@@ -321,6 +329,8 @@ unittest
 		}
 	}
 
+	appendLine(`{"type":"user.message","id":"u","data":{"content":"Prompt"}}`);
+	appendLine(`{"type":"assistant.turn_start","id":"start","data":{}}`);
 	appendLine(`{"type":"tool.execution_start","id":"old-start","data":{"toolCallId":"old"}}`);
 	appendLine(`{"type":"assistant.turn_end","id":"turn-end","data":{}}`);
 	const rootStart = history.length;

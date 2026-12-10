@@ -27,6 +27,7 @@ import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
+import type { TaskListEntry } from "./protocol";
 import { replaceHistoryBoundary } from "./sessionReducer";
 import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
@@ -144,27 +145,33 @@ async function flush(deliverMessages: () => void) {
   manager.store.forEachTask((task) => deepFreeze(task));
 }
 
-function publishTaskList() {
+function listedTask(
+  driver: TaskListEntry["driver"] = "claude",
+  draft?: string,
+): TaskListEntry {
+  return taskListEntry({
+    capabilities: testTaskCapabilities,
+    tid,
+    driver,
+    runtime_driver: driver,
+    draft,
+    child_count: 0,
+    browse_only: false,
+    alive: true,
+    resumable: false,
+    agent_bound: false,
+    isProcessing: true,
+    status: "active",
+  });
+}
+
+function publishTaskList(driver?: TaskListEntry["driver"], draft?: string) {
   return flush(() => {
     connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
     connection.onControlMessage({
       type: "tasks_list",
       complete: true,
-      tasks: [
-        taskListEntry({
-          capabilities: testTaskCapabilities,
-          tid,
-          driver: "claude",
-          runtime_driver: "claude",
-          child_count: 0,
-          browse_only: false,
-          alive: true,
-          resumable: false,
-          agent_bound: false,
-          isProcessing: true,
-          status: "active",
-        }),
-      ],
+      tasks: [listedTask(driver, draft)],
     });
   });
 }
@@ -1372,6 +1379,89 @@ describe("task event batches", () => {
     expect(currentTask().historyReceived).toBe(2);
     await flush(endHistory);
     expect(currentTask().messages.at(-1)).toMatchObject({ ackState: 2 });
+  });
+
+  it("settles a cancelled Copilot receipt live and after tab reload with one server draft", async () => {
+    const prompt = "Recover this Copilot prompt";
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: listedTask("copilot"),
+      });
+    });
+    await completeInitialHistory();
+    await act(() => {
+      manager.send(currentTask().uuid, prompt);
+    });
+    const nonce = connection.sendMessage.mock.lastCall![2];
+    const accept = () => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        { ...historyUser(nonce), content: [{ type: "text", text: prompt }] },
+        nonce,
+        undefined,
+        true,
+        0,
+        nonce,
+        null,
+      );
+    };
+    const cancel = () => {
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        {
+          type: "user_message/consumed",
+          uuid: nonce,
+          correlation_id: nonce,
+          consumed_as: "cancelled",
+        },
+        1,
+        undefined,
+        { base: 0 },
+      );
+    };
+    const expectSettled = () => {
+      expect(currentTask()).toMatchObject({
+        driver: "copilot",
+        historyLoaded: true,
+        messages: [],
+        serverDraft: prompt,
+        recoveredDrafts: [],
+      });
+    };
+
+    await flush(accept);
+    expect(currentTask().messages).toEqual([
+      expect.objectContaining({ ackState: 2, nonce }),
+    ]);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        old_draft: "",
+        new_draft: prompt,
+      });
+    });
+    expect(currentTask().serverDraft).toBe(prompt);
+    await flush(cancel);
+    expectSettled();
+
+    await act(() => {
+      render(null, root);
+    });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    await publishTaskList("copilot", prompt);
+    await requestInitialHistory(3);
+    await flush(() => {
+      startHistory(2);
+      accept();
+      cancel();
+      endHistory();
+    });
+    expectSettled();
   });
 
   it("requests twice the visible history span, then requests the entire history", async () => {

@@ -276,6 +276,9 @@ describe("UndoMenu", () => {
       scope: "",
     });
     expect(menu.textContent).toContain("1 whole turn will be removed.");
+    expect(menu.querySelector('[role="status"]')?.textContent).toBe(
+      "Undo is unavailable until the agent’s history is up to date.",
+    );
     expect(items).toHaveLength(1);
     expect(items[0]!.disabled).toBe(true);
     items[0]!.click();
@@ -283,8 +286,20 @@ describe("UndoMenu", () => {
     expect(onRefresh).not.toHaveBeenCalled();
   });
 
+  it("explains an unbound scope only after the preview settles", () => {
+    const waiting = renderMenu({
+      kind: "requesting",
+      anchor: userPreview.anchor,
+      requestId: "preview-pending",
+      retainsPrompt: false,
+      shown: { ...userPreview, scope: "" },
+    });
+    expect(waiting.menu.querySelector('[role="status"]')).toBeNull();
+  });
+
   it("offers only conversation undo when files cannot be reverted", () => {
-    const { items } = renderMenu(userPreview);
+    const { items, menu } = renderMenu(userPreview);
+    expect(menu.querySelector('[role="status"]')).toBeNull();
 
     expect(
       items.map((item) => item.getAttribute("aria-label") ?? item.textContent),

@@ -102,10 +102,10 @@ import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
+	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -113,6 +113,7 @@ import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection,
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
+import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
@@ -981,7 +982,9 @@ class App
 				jsonlTracker.stopJsonlWatch(tid);
 			},
 			broadcastHistoryOperations: &scheduleHistoryOperations,
-			publishUndoTurnChange: (int tid) => publishHistoryOperations(tid, false),
+			publishUndoTurnChange: (int tid) {
+				publishHistoryOperations(tid, cast(CopilotSession) sessionForTask(tid) !is null);
+			},
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -2438,7 +2441,11 @@ class App
 				browserNonce = local.correlationId;
 			if (!probe.is_replay && probe.correlation_id.length > 0
 				&& td.consumeAppServerAcceptedCorrelation(probe.correlation_id, td.history.generation))
+			{
 				browserNonce = probe.correlation_id;
+				if (cast(CopilotSession) sessionForTask(tid))
+					td.takeCopilotBrowserSubmission(browserNonce);
+			}
 			if (browserNonce.length > 0)
 				plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
 					~ `,"browser_nonce":` ~ toJson(browserNonce) ~ `}`;
@@ -2913,6 +2920,34 @@ class App
 		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);
 	}
 
+	package(cydo.server) void recoverFailedCopilotSubmission(int tid, string nonce)
+	{
+		import std.datetime : Clock;
+		import ae.utils.time.types : AbsTime;
+
+		auto task = tid in tasks;
+		assert(task && nonce.length);
+		const browser = task.consumeAppServerAcceptedCorrelation(nonce, task.history.generation);
+		assert(browser);
+		auto text = task.takeCopilotBrowserSubmission(nonce).text;
+		// Cancelled removes the accepted bubble because it never entered the conversation.
+		auto event = UserMessageConsumedEvent(uuid: nonce, consumed_as: "cancelled", correlation_id: nonce);
+		historyPipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(toJson(event), null, AbsTime(Clock.currStdTime)));
+
+		auto oldDraft = task.draft;
+		task.draft = mergeRecoveredSubmissionDraft(oldDraft, text);
+		persistence.setDraft(tid, task.draft);
+		logDraftWrite(tid, task.status, "recovery", oldDraft, task.draft);
+		clientHub.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, task.draft)));
+	}
+
+	private static string mergeRecoveredSubmissionDraft(string current, string text)
+	{
+		// Match the browser's recovery merge in useSessionManager.ts.
+		return current.length ? current ~ "\n\n" ~ text : text;
+	}
+
 	package(cydo.server) void handleResumeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -3314,33 +3349,10 @@ class App
 				removeUnobservedNativeSubmissionReservation(current, nativeSubmissionUuid,
 					submissionGeneration);
 		}
-		Promise!AgentSubmissionReceipt submission;
-		try
-			if (manualClaudeCompact)
-			{
-				auto claudeSession = cast(ClaudeCodeSession) target;
-				assert(claudeSession !is null);
-				submission = claudeSession.sendCompactCommand(toSend, nativeSubmissionUuid);
-			}
-			else if (manualCodexReminder)
-			{
-				auto codex = cast(CodexSession) target;
-				assert(codex !is null && compactAgent !is null);
-				submission = codex.sendCompactionReminder(toSend);
-			}
-			else
-				submission = target.sendMessage(toSend, nonce, isContextBootstrap,
-					nativeSubmissionUuid, source);
-		catch (Exception e)
+		auto copilotSession = cast(CopilotSession) target;
+		auto copilot = browserOriginated ? copilotSession : null;
+		SubmissionOutcome commitReceipt(AgentSubmissionReceipt receipt)
 		{
-			releaseReservation();
-			return resolve(SubmissionOutcome(e));
-		}
-
-		if (nativeSubmissionUuid.length > 0)
-			td.recordNativeStdinEnqueueRequested(nativeSubmissionUuid, submissionGeneration);
-
-		return submission.then((AgentSubmissionReceipt receipt) {
 			// A detached or ending session no longer owns acceptance, even after a late success.
 			if (sessionForTask(tid) !is target || taskSessionRunner.sessionEnding(tid))
 			{
@@ -3354,7 +3366,7 @@ class App
 			case AgentSubmissionReceipt.localEnqueued:
 				break;
 			case AgentSubmissionReceipt.appServerAccepted:
-				if (nonce.length > 0)
+				if (!copilot && nonce.length > 0)
 					accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 				break;
 			}
@@ -3370,6 +3382,8 @@ class App
 			}
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
+			if (copilot && nonce.length)
+				accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 			accepted.turns.accept(claim);
 			if (!accepted.firstSubmissionAccepted)
 				recordFirstSubmission(accepted, accepted.description);
@@ -3378,7 +3392,7 @@ class App
 				accepted.history.generation == submissionGeneration ? nativeSubmissionUuid : null,
 				browserOriginated ? nonce : null,
 				receipt == AgentSubmissionReceipt.appServerAccepted,
-				browserOriginated ? submitter : null);
+				browserOriginated ? submitter : null, copilotSession !is null);
 			if (browserOriginated)
 				accepted.recentNonces[nonce] = true;
 			touchAndPersistLastActive(tid);
@@ -3388,7 +3402,61 @@ class App
 			derivedTextJobs.invalidateSuggestions(tid);
 			taskList.broadcastTaskUpdate(tid);
 			return SubmissionOutcome();
+		}
+
+		Promise!AgentSubmissionReceipt submission;
+		Exception copilotCommitFailure;
+		try
+			if (manualClaudeCompact)
+			{
+				auto claudeSession = cast(ClaudeCodeSession) target;
+				assert(claudeSession !is null);
+				submission = claudeSession.sendCompactCommand(toSend, nativeSubmissionUuid);
+			}
+			else if (manualCodexReminder)
+			{
+				auto codex = cast(CodexSession) target;
+				assert(codex !is null && compactAgent !is null);
+				submission = codex.sendCompactionReminder(toSend);
+			}
+			else if (copilot)
+			{
+				copilot.onAcceptedSubmissionFailed = (string correlationId) {
+					recoverFailedCopilotSubmission(tid, correlationId);
+				};
+				copilot.onUndeliveredTurn = () => taskSessionRunner.settleUndeliveredTurn(tid);
+				// This receipt decision runs inside the SDK reply. It must not
+				// synchronously invalidate lineage, stop the task or exit.
+				submission = copilot.sendBrowserMessage(toSend, nonce, isContextBootstrap, () {
+					if (sessionForTask(tid) is target && tasks[tid].history.generation != submissionGeneration)
+						return cast(Exception) new SubmissionHistoryCancelled(
+							"Submission was cancelled because task history changed");
+					try
+						return commitReceipt(AgentSubmissionReceipt.appServerAccepted).rejection;
+					catch (Exception failure)
+					{
+						copilotCommitFailure = failure;
+						throw failure;
+					}
+				});
+			}
+			else
+				submission = target.sendMessage(toSend, nonce, isContextBootstrap,
+					nativeSubmissionUuid, source);
+		catch (Exception e)
+		{
+			releaseReservation();
+			return resolve(SubmissionOutcome(e));
+		}
+
+		if (nativeSubmissionUuid.length > 0)
+			td.recordNativeStdinEnqueueRequested(nativeSubmissionUuid, submissionGeneration);
+
+		return submission.then((AgentSubmissionReceipt receipt) {
+			return copilot ? SubmissionOutcome() : commitReceipt(receipt);
 		}, (Exception e) {
+			if (copilotCommitFailure is e)
+				throw e;
 			releaseReservation();
 			if (!cast(SubmissionHistoryCancelled) e && !taskSessionRunner.canWrite(tid, target))
 				return SubmissionOutcome(new SessionSubmissionCancelled("agent input is closed", e));

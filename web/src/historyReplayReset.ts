@@ -100,7 +100,7 @@ export function mergeReloadDrafts(
 }
 
 function recoversDraftsByCorrelation(driver: TaskState["driver"]): boolean {
-  return driver === "codex" || driver === "pi";
+  return driver === "codex" || driver === "copilot" || driver === "pi";
 }
 
 function correlationReloadIdentities(message: DisplayMessage): string[] {

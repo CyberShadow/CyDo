@@ -161,16 +161,25 @@ Agent tryCreateConfiguredAgent(const ref CydoConfig config, string agentName)
 
 unittest
 {
+	import ae.utils.json : jsonParse;
+	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent, TurnResultEvent;
+
 	CydoConfig config;
 	config.system_keyword = "CYDO";
 	AgentConfig configured;
 	configured.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
 	config.agents["custom-copilot"] = configured;
 	auto agent = tryCreateConfiguredAgent(config, "custom-copilot");
-	auto boundaries = agent.extractPersistedHistoryBoundaries(
-		`{"type":"user.message","id":"wrapped","data":{"content":"[CYDO: bootstrap]"}}` ~ "\n"
-		~ `{"type":"user.message","id":"ordinary","data":{"content":"[SYSTEM: bootstrap]"}}`);
-	assert(boundaries.length == 1 && boundaries[0].anchor == "ordinary");
+
+	auto replay = agent.createHistoryReplay();
+	auto wrapped = replay.translateHistoryLine(
+		`{"type":"user.message","id":"wrapped","data":{"content":"[CYDO: bootstrap]"}}`, 0);
+	auto ordinary = replay.translateHistoryLine(
+		`{"type":"user.message","id":"ordinary","data":{"content":"[SYSTEM: bootstrap]"}}`, 0);
+	assert(jsonParse!ItemStartedEvent(wrapped[0].translated).history_boundary == HistoryBoundary.init);
+	assert(ordinary.length == 2 && jsonParse!TurnResultEvent(ordinary[0].translated).type == "turn/result");
+	assert(jsonParse!ItemStartedEvent(ordinary[1].translated).history_boundary
+		== HistoryBoundary("ordinary", HistoryBoundaryKind.user));
 }
 
 /// How tool calls of a task of the configured agent `agentName` in

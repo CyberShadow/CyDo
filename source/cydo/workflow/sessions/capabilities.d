@@ -43,7 +43,6 @@ unittest
 	assert(taskCapabilities(task, new CodexAgent()) == common, "Codex whole session");
 
 	TaskCapabilities copilot = common;
-	copilot.edit_raw_event = true;
 	assert(taskCapabilities(task, new CopilotAgent()) == copilot, "Copilot whole session");
 	assert(taskCapabilities(task, new PiAgent()).background_tool_call, "Pi whole session");
 	assert(!taskCapabilities(task, new AgyAgent()).background_tool_call, "Antigravity whole session");

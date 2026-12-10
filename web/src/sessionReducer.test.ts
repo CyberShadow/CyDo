@@ -16,6 +16,7 @@ import {
   reduceTaskEvent,
   applyTaskControl,
   insertOptimisticUserInput,
+  reduceUnconfirmedUserMessage,
 } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
@@ -1245,6 +1246,41 @@ describe("live user echo reconciliation", () => {
     );
 
     expect(userMessages(state)).toEqual([]);
+  });
+
+  it("drops a Copilot agent-acked receipt cancelled by browser nonce", () => {
+    const accepted = reduceUnconfirmedUserMessage(
+      { ...makeTaskState(1), driver: "copilot" },
+      {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: correlationId,
+        content: [{ type: "text", text: prompt }],
+      },
+      correlationId,
+      undefined,
+      true,
+      0,
+      correlationId,
+      null,
+    );
+    expect(userMessages(accepted)).toEqual([
+      expect.objectContaining({ ackState: 2, nonce: correlationId }),
+    ]);
+
+    const cancelled = reduceMessage(
+      accepted,
+      {
+        type: "user_message/consumed",
+        uuid: correlationId,
+        correlation_id: correlationId,
+        consumed_as: "cancelled",
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    expect(userMessages(cancelled)).toEqual([]);
   });
 
   it("does not replace a terminal removed message with a later identical replay", () => {

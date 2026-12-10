@@ -24,15 +24,15 @@ Nullable!CompactionMechanism compactionMechanism(AgentDriver driver)
 
 enum UnjournaledSubmissionRecovery { historyRows, reloadDraft }
 
-/// Claude and Copilot journals can lag delivery. Codex and Pi record what
-/// was delivered, so the browser recovers undelivered sends by correlation.
+/// Claude can recover queued history rows. Other drivers recover
+/// undelivered sends by correlation.
 UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
 {
 	final switch (driver)
 	{
 	case AgentDriver.claude:
-	case AgentDriver.copilot:
 		return UnjournaledSubmissionRecovery.historyRows;
+	case AgentDriver.copilot:
 	case AgentDriver.codex:
 	case AgentDriver.pi:
 	case AgentDriver.agy:
@@ -50,8 +50,8 @@ bool supportsRawEventEditing(Agent agent)
 	final switch (agent.driver)
 	{
 	case AgentDriver.claude:
-	case AgentDriver.copilot:
 		return HistoryAccess.driverServingHistory(agent) is null;
+	case AgentDriver.copilot:
 	case AgentDriver.codex:
 	case AgentDriver.pi:
 	case AgentDriver.agy:
@@ -69,25 +69,31 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	final switch (driver)
 	{
 	case AgentDriver.claude:
-	case AgentDriver.copilot:
 		result.fork.user = HistoryOperationMechanism.jsonl;
 		result.fork.agent_turn = HistoryOperationMechanism.jsonl;
 		result.undo.user = HistoryOperationMechanism.jsonl;
 		result.undo.agent_turn = HistoryOperationMechanism.jsonl;
-		if (driver == AgentDriver.claude)
-		{
-			result.undo.provisional_user = HistoryOperationMechanism.jsonl;
-			// rewind_conversation accepts an assistant target only mid-turn,
-			// after a tool result, so undoing a response while keeping its
-			// prompt stays on the JSONL mechanism.
-			if (session == NativeSessionState.liveReady)
-				result.undo.user = HistoryOperationMechanism.claude_native;
-			result.undo.first_user = session == NativeSessionState.liveBusy
-				? HistoryOperationMechanism.none : result.undo.user;
-		}
-		else
-			result.undo.first_user = result.undo.user;
+		result.undo.provisional_user = HistoryOperationMechanism.jsonl;
+		// rewind_conversation accepts an assistant target only mid-turn,
+		// after a tool result, so undoing a response while keeping its
+		// prompt stays on the JSONL mechanism.
+		if (session == NativeSessionState.liveReady)
+			result.undo.user = HistoryOperationMechanism.claude_native;
+		result.undo.first_user = session == NativeSessionState.liveBusy
+			? HistoryOperationMechanism.none : result.undo.user;
 		result.fork.first_user = result.fork.user;
+		return result;
+
+	case AgentDriver.copilot:
+		// The standalone import cell (session-import.spec.ts:551) sends on both
+		// sides of a first-prompt cut and verifies each model reply.
+		if (session != NativeSessionState.liveBusy)
+			result.fork = HistoryOperationKinds(HistoryOperationMechanism.copilot_native,
+				HistoryOperationMechanism.copilot_native, HistoryOperationMechanism.none,
+				HistoryOperationMechanism.copilot_native);
+		result.undo = HistoryOperationKinds(HistoryOperationMechanism.copilot_native,
+			HistoryOperationMechanism.copilot_native, HistoryOperationMechanism.none,
+			HistoryOperationMechanism.copilot_native);
 		return result;
 
 	case AgentDriver.pi:
@@ -195,7 +201,10 @@ unittest
 	enum claudeInactive = Ops(jsonlFork, Kinds(jsonl, none, jsonl, jsonl));
 	enum claudeExpected = [Ops(jsonlFork, Kinds(jsonl, jsonl, jsonl, jsonl)),
 		Ops(jsonlFork, Kinds(claude, claude, jsonl, jsonl)), claudeInactive];
-	enum copilotExpected = Ops(jsonlFork, jsonlFork);
+	enum copilot = Mechanism.copilot_native;
+	enum copilotKinds = Kinds(copilot, copilot, none, copilot);
+	enum copilotExpected = [Ops(copilotKinds, copilotKinds), Ops(copilotKinds, copilotKinds),
+		Ops(Kinds.init, copilotKinds)];
 	enum codexIndexedExpected = [Ops(codexFork, codexUndo),
 		Ops(codexFork, codexUndo), Ops(Kinds.init, codexUndo)];
 	enum codexLegacyExpected = [Ops(codexFork, Kinds.init),
@@ -210,7 +219,7 @@ unittest
 				? codexLegacyExpected[index] : codexIndexedExpected[index];
 			foreach (driverIndex, driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
 			{
-				auto expected = [claudeExpected[index], codexExpected, copilotExpected][driverIndex];
+				auto expected = [claudeExpected[index], codexExpected, copilotExpected[index]][driverIndex];
 				auto actual = selectHistoryOperations(driver, session, mode);
 				assert(actual == expected, format!"%s, %s, mode %s: expected %s, got %s"(
 					driver, session, mode, expected, actual));
@@ -301,7 +310,7 @@ unittest
 
 	auto copilot = new CopilotAgent();
 	assert(!supportsMessageEditing(copilot));
-	assert(supportsRawEventEditing(copilot));
+	assert(!supportsRawEventEditing(copilot));
 
 	auto codex = new CodexAgent();
 	assert(!supportsMessageEditing(codex));
@@ -314,7 +323,7 @@ unittest
 	alias Recovery = UnjournaledSubmissionRecovery;
 	assert(unjournaledSubmissionRecovery(AgentDriver.claude) == Recovery.historyRows);
 	assert(unjournaledSubmissionRecovery(AgentDriver.codex) == Recovery.reloadDraft);
-	assert(unjournaledSubmissionRecovery(AgentDriver.copilot) == Recovery.historyRows);
+	assert(unjournaledSubmissionRecovery(AgentDriver.copilot) == Recovery.reloadDraft);
 	assert(unjournaledSubmissionRecovery(AgentDriver.pi) == Recovery.reloadDraft);
 }
 

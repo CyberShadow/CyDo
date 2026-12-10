@@ -69,7 +69,6 @@ function appendedRewindMarker(path: string, before: Buffer) {
   expect(markers).toHaveLength(1);
   return markers[0];
 }
-
 // Pi and agy do not support conversation undo.
 test(
   "undo moves user message text to input box",
@@ -201,7 +200,23 @@ test(
       await viewItem.click();
       await expect(assistantText(page, "reply-five")).toBeVisible();
       await expect(assistantText(page, "reply-after-undo")).not.toBeVisible();
+      await page.locator(`.sidebar-item[data-tid="${tid}"]`).click();
     }
+
+    const contextProbe = [
+      ["contains", "user", "reply-one"],
+      ["contains", "user", "reply-two"],
+      ["omits", "assistant", "reply-three"],
+      ["omits", "assistant", "reply-four"],
+      ["omits", "assistant", "reply-five"],
+    ]
+      .map(
+        ([operation, role, marker]) =>
+          `check context ${operation} ${role} ${Buffer.from(marker).toString("base64")}`,
+      )
+      .join("\n");
+    await sendMessage(page, contextProbe);
+    await expect(assistantText(page, "context-check-passed")).toBeVisible();
 
     if (agentType === "codex") {
       await expect(async () => {
@@ -269,8 +284,8 @@ test(
   }
 );
 
-// Codex excluded: checks the non-Codex JSONL undo path rather than Codex
-// native rollback (15d7792c).
+// Codex does not support undo at an assistant boundary (15d7792c).
+// Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
 test(
   "offline assistant undo retains its prompt",
@@ -324,3 +339,82 @@ test(
     ).toBeVisible();
   }
 );
+
+test.describe("Copilot busy undo", () => {
+  const backendLog = "/tmp/cydo-copilot-busy-undo.log";
+  test.use({ backendLog });
+
+  // Copilot only: its SDK emits an aborted turn end before any assistant message.
+  test("stops before backing up", { tag: "@copilot-only" }, async ({ page }) => {
+    const backups: number[] = [];
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "task_created" && frame.relation_type === "undo-backup")
+          backups.push(frame.tid);
+      });
+    });
+    const user = (marker: string) =>
+      page.locator(".message.user-message:visible:not(.pending)", {
+        hasText: marker,
+      });
+    await enterSession(page);
+    await sendMessage(page, 'Please reply with "keep-busy-owner"');
+    await expect(assistantText(page, "keep-busy-owner")).toBeVisible();
+    await sendMessage(page, 'Please reply with "cut-busy-owner"');
+    await expect(assistantText(page, "cut-busy-owner")).toBeVisible();
+    const tid = currentTaskTid(page);
+    await sendMessage(page, "stall session");
+    await expect(user("stall session")).toBeVisible();
+
+    const target = page.locator(".message-wrapper:visible", {
+      has: user("cut-busy-owner"),
+    });
+    const menu = await openUndoMenu(target);
+    await expect(target.locator(".fork-btn")).toHaveCount(0);
+    await expect(menu.getByRole("menuitem", { name: "Undo conversation", exact: true })).toBeEnabled();
+    await chooseUndo(page, "Undo conversation");
+    await expect(assistantText(page, "keep-busy-owner")).toBeVisible();
+    await expect(assistantText(page, "cut-busy-owner")).toHaveCount(0);
+    expect(backups).toHaveLength(1);
+    await page.locator(`.sidebar-item[data-tid="${backups[0]}"]`).click();
+    await expect(assistantText(page, "cut-busy-owner")).toBeVisible();
+    await expect(user("stall session")).toHaveCount(1);
+
+    await page.locator(`.sidebar-item[data-tid="${tid}"]`).click();
+    const probe = (operation: string, role: string, marker: string) =>
+      `check context ${operation} ${role} ${Buffer.from(marker).toString("base64")}`;
+    await sendMessage(page, [
+      probe("contains", "user", "keep-busy-owner"),
+      probe("omits", "assistant", "cut-busy-owner"),
+      probe("omits", "user", "stall session"),
+    ].join("\n"));
+    await expect(assistantText(page, /^context-check-passed$/)).toBeVisible();
+    const lines = readFileSync(backendLog, "utf8").split("\n");
+    // This task launches the first Copilot process, before any title or suggestion session.
+    const sourcePid = lines
+      .map((line) => /agent process spawned: copilot pid (\d+)$/.exec(line)?.[1])
+      .find((pid) => pid !== undefined);
+    expect(sourcePid).toBeDefined();
+    const exited = lines.findIndex((line) =>
+      line.includes(`agent process exited: copilot (pid ${sourcePid},`),
+    );
+    const requests = lines.flatMap((line, index) => {
+      const prefix = "[copilot] > ";
+      const offset = line.indexOf(prefix);
+      return offset < 0
+        ? []
+        : [{ index, request: JSON.parse(line.slice(offset + prefix.length)) }];
+    });
+    const abort = requests.find(({ request }) => request.method === "session.abort");
+    const backup = requests.find(
+      ({ request }) => request.method === "sessions.fork" &&
+        request.params.sessionId === abort?.request.params.sessionId,
+    );
+    expect(abort).toBeDefined();
+    expect(exited).toBeGreaterThan(abort!.index);
+    expect(backup).toBeDefined();
+    expect(backup!.index).toBeGreaterThan(exited);
+  });
+});

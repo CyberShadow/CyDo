@@ -1019,6 +1019,25 @@ describe("Connection client behavior", () => {
     expect(controls).toEqual([matchingServerStatus, ...rejections]);
   });
 
+  it("accepts Copilot native history operations", () => {
+    const conn = new Connection();
+    const controls = vi.fn();
+    conn.onControlMessage = controls;
+    conn.connect();
+    const frame = {
+      type: "history_operations",
+      tid: 1,
+      history_operations: {
+        fork: { user: "copilot_native" },
+        undo: { agent_turn: "copilot_native" },
+      },
+    };
+    completeHandshake(MockWebSocket.instances[0]!).emitMessage(
+      JSON.stringify(frame),
+    );
+    expect(controls).toHaveBeenCalledWith(frame);
+  });
+
   it("rejects malformed history operation policies", () => {
     const conn = new Connection();
     const errors: string[] = [];

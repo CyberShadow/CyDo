@@ -46,21 +46,3 @@ unittest
 	write(path, bookkeeping);
 	assert(lastWorkRecordTime(agent, path).isNull);
 }
-
-unittest
-{
-	import std.datetime : SysTime;
-	import std.file : remove, tempDir, write;
-	import std.path : buildPath;
-	import std.uuid : randomUUID;
-	import cydo.agent.drivers.copilot : CopilotAgent;
-
-	auto scratch = TestDir("lw");
-	auto path = buildPath(scratch.path, "cydo-last-copilot-work");
-	scope (exit) remove(path);
-	write(path,
-		"{\"type\":\"assistant.message\",\"id\":\"1\",\"timestamp\":\"2026-03-30T14:00:00Z\"}\n"
-		~ "{\"type\":\"user.message\",\"id\":\"2\",\"data\":{\"content\":\"steer\"}}\n");
-	assert(lastWorkRecordTime(new CopilotAgent, path).get.stdTime
-		== SysTime.fromISOExtString("2026-03-30T14:00:00Z").stdTime);
-}

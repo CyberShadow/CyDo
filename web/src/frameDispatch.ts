@@ -92,6 +92,7 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
             kind === "agent_turn") &&
           (mechanism === "jsonl" ||
             mechanism === "codex_native" ||
+            mechanism === "copilot_native" ||
             mechanism === "claude_native"),
       )
     );

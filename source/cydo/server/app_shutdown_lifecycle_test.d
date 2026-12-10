@@ -382,8 +382,67 @@ unittest
 	});
 }
 
-@("Shutdown reconciles unread Copilot history after deferred SDK exit")
+private enum CopilotShutdownCase
+{
+	completedTurn, persistedPrompt, pendingRead, failedRead,
+	pingError, protocolMismatch, malformedPing, stdoutLoss, replyRace,
+}
+
+@("Shutdown retains SDK-confirmed Copilot history after deferred SDK exit")
 unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.completedTurn);
+}
+
+@("Shutdown confirms a saved Copilot prompt whose live echo was never delivered")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.persistedPrompt);
+}
+
+@("Forced shutdown kills a pending Copilot persistence reader and completes the drain")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.pendingRead);
+}
+
+@("Shutdown reaps a failed Copilot persistence reader without a second signal")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.failedRead);
+}
+
+@("Shutdown reaps a Copilot persistence reader that rejects ping")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.pingError);
+}
+
+@("Shutdown reaps a Copilot persistence reader with an unsupported protocol")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.protocolMismatch);
+}
+
+@("Shutdown reaps a Copilot persistence reader with a malformed ping reply")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.malformedPing);
+}
+
+@("Shutdown reaps a Copilot persistence reader that loses stdout during startup")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.stdoutLoss);
+}
+
+@("Shutdown retains a Copilot persistence reply written immediately before reader death")
+unittest
+{
+	checkCopilotHistoryOnShutdown(CopilotShutdownCase.replyRace);
+}
+
+private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 {
 	import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
 	import cydo.agent.process : SandboxInitLaunch, liveAgentProcesses;
@@ -391,8 +450,6 @@ unittest
 	import cydo.foundation.testing : HangGuard;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
-	import std.file : mkdirRecurse, write;
-	import std.path : dirName;
 
 	withShutdownTestApp((App app) {
 		auto scratch = TestDir("copilot-shutdown-history");
@@ -411,36 +468,72 @@ unittest
 		auto agent = new CopilotAgent;
 		agent.setSystemKeyword("SYSTEM");
 		auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
-		enum nativeId = "live-copilot-session";
-		auto path = agent.historyPath(nativeId, profile);
+		auto bundled = repositoryTestPath("defs");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
+			buildPath(bundled, "task-types.yaml"), (string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+		string nativeId = scenario == CopilotShutdownCase.completedTurn ? "live-copilot-session" : null;
+		void delegate(string) verifyIdWrite;
 		TaskSessionRunnerHost host = TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
-			setAgentSessionId: &app.persistence.setAgentSessionId);
+			taskTypeCatalog: app.taskTypeCatalog,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			hasLiveBatchOwner: (int id) => false,
+			pump: (int id) => true,
+			setAgentSessionId: (int id, string sessionId) {
+				if (verifyIdWrite)
+					verifyIdWrite(sessionId);
+				assert(id == tid && sessionId == nativeId);
+				app.persistence.setAgentSessionId(id, sessionId);
+				if (scenario == CopilotShutdownCase.completedTurn)
+					onNextTick(socketManager, &app.shutdown);
+			});
 		configureControllableSessionHost(host, agent);
 		host.shuttingDown = () => app.shuttingDown;
-		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
-		host.finalReconcileJsonlIfPresent = &app.jsonlTracker.finalReconcileJsonlIfPresent;
-		host.stopJsonlWatch = &app.jsonlTracker.stopJsonlWatch;
+		void delegate(TranslatedEvent) observe;
+		host.broadcastTask = (int id, TranslatedEvent event) {
+			if (observe)
+				observe(event);
+		};
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		app.bindJsonlTrackerToTasks();
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
 
 		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
-		bool wroteUnreadPrompt, reconciledBeforeMcpClose;
+		if (scenario != CopilotShutdownCase.completedTurn)
+		{
+			checkCopilotColdReaderOnShutdown(app, runner, agent, profile, tid, scratch.path,
+				(string id) { nativeId = id; }, verifyIdWrite, observe, scenario);
+			return;
+		}
+		bool sdkExited, drainedBeforeMcpClose;
 
 		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 trap 'exit 0' TERM
-IFS= read -r ping || exit 1
-payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
-printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+recv() {
+  IFS= read -r header || exit 1
+  IFS= read -r blank || exit 1
+  size=${header#Content-Length: }
+  size=${size%?}
+  head -c "$size"
+}
+send() {
+  printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
+}
+case "$(recv)" in *'"method":"ping"'*) ;; *) exit 2 ;; esac
+send '{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
+case "$(recv)" in *'"method":"session.send"'*) ;; *) exit 3 ;; esac
+send '{"jsonrpc":"2.0","id":2,"result":{"messageId":"written"}}'
+send '{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"live-copilot-session","event":{"type":"user.message","id":"first","timestamp":"2026-07-24T00:00:00Z","data":{"content":"first prompt","messageId":"written"}}}}'
+send '{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"live-copilot-session","event":{"type":"session.idle","id":"idle","parentId":"first","ephemeral":true,"timestamp":"2026-07-24T00:00:01Z","data":{}}}}'
+case "$(recv)" in *'"method":"sessions.readPersistedEvents"'*) ;; *) exit 4 ;; esac
+send '{"jsonrpc":"2.0","id":3,"result":{"cursorStatus":"ok","events":[{"type":"user.message","id":"first","timestamp":"2026-07-24T00:00:00Z","data":{"content":"first prompt","messageId":"written"}}]}}'
 while IFS= read -r line; do :; done
 SCRIPT"]), null, null, "copilot-shutdown", {
 			assert(liveAgentProcesses().length == 0 && runner.sessionForTask(tid) !is null);
-			assert(task.agentSessionId.length == 0);
-			mkdirRecurse(dirName(path));
-			write(path, `{"type":"user.message","id":"first","data":{"content":"unread prompt"}}` ~ "\n");
-			wroteUnreadPrompt = true;
+			assert(task.agentSessionId == nativeId);
+			sdkExited = true;
 		});
 		auto session = new CopilotSession(sdk, nativeId, "model", scratch.path);
 		sdk.registerSession(nativeId, session);
@@ -453,19 +546,272 @@ SCRIPT"]), null, null, "copilot-shutdown", {
 		scope (exit) guard.cancel();
 		mcp.onClose = {
 			assert(liveAgentProcesses().length == 0);
-			reconciledBeforeMcpClose = runner.sessionForTask(tid) is null
+			drainedBeforeMcpClose = runner.sessionForTask(tid) is null
 				&& task.agentSessionId == nativeId;
 			guard.cancel();
 		};
-		sdk.onReady(&app.shutdown, (Exception e) { assert(guard.fired(), e.msg); });
+		sdk.onReady({
+			assert(task.agentSessionId.length == 0);
+			session.onSessionStarted("model", scratch.path);
+			session.sendMessage([ContentBlock("text", "first prompt")], "nonce")
+				.except((Exception error) { assert(guard.fired(), error.msg); }).ignoreResult();
+		}, (Exception e) { assert(guard.fired(), e.msg); });
 		socketManager.loop();
 		guard.assertNotFired();
 
-		assert(wroteUnreadPrompt);
-		assert(task.agentSessionId == nativeId, "Shutdown lost the unread Copilot prompt");
+		assert(sdkExited);
+		assert(task.agentSessionId == nativeId, "Shutdown lost the confirmed Copilot session");
 		assert(app.persistence.loadTasks()[0].agentSessionId == nativeId);
 		assert(task.status == TaskStatus.active);
-		assert(reconciledBeforeMcpClose && mcp.closes == 1);
+		assert(drainedBeforeMcpClose && mcp.closes == 1);
+	});
+}
+
+private void checkCopilotColdReaderOnShutdown(App app, TaskSessionRunner runner,
+	CopilotAgent agent, NativeHistoryProfile profile, int tid, string root, void delegate(string) setNativeId,
+	ref void delegate(string) verifyIdWrite, ref void delegate(TranslatedEvent) observe, CopilotShutdownCase scenario)
+{
+	import core.stdc.errno : errno, ESRCH;
+	import core.sys.posix.signal : kill;
+	import core.sys.posix.sys.stat : chmod;
+	import core.time : msecs;
+	import std.exception : errnoEnforce;
+	import std.file : readText;
+	import std.string : toStringz;
+	import cydo.agent.drivers.copilot : CopilotSession;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.protocol : translatedEventHead;
+
+	auto executable = buildPath(root, "copilot");
+	auto originalExit = executable ~ ".original-exit";
+	auto readerReady = executable ~ ".reader-ready";
+	auto readerRequest = executable ~ ".reader-request";
+	auto triggerFault = executable ~ ".trigger-fault";
+	auto release = executable ~ ".release";
+	const startupFault = scenario == CopilotShutdownCase.pingError
+		|| scenario == CopilotShutdownCase.protocolMismatch
+		|| scenario == CopilotShutdownCase.malformedPing
+		|| scenario == CopilotShutdownCase.stdoutLoss;
+	write(executable ~ ".scenario", scenario.to!string);
+	write(executable, "#!" ~ resolveExecutablePath("node", null) ~ "\n" ~ q"JS
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { dirname, join } = require("node:path");
+const executable = process.argv[1];
+assert.deepEqual(process.argv.slice(2), ["--headless", "--no-auto-update", "--stdio"]);
+const reader = fs.existsSync(executable + ".original-exit");
+const scenario = fs.readFileSync(executable + ".scenario", "utf8");
+const startupFault = ["pingError", "protocolMismatch", "malformedPing", "stdoutLoss"].includes(scenario);
+const methods = reader
+  ? ["ping", "sessions.readPersistedEvents"]
+  : ["ping", "auth.getStatus", "session.create", "session.send"];
+let id, sequence = 0, buffer = Buffer.alloc(0);
+const first = {
+  type: "user.message", id: "first", timestamp: "2026-07-24T00:00:00Z",
+  data: { content: "first prompt", messageId: "written" },
+};
+if (reader) {
+  const prior = JSON.parse(fs.readFileSync(executable + ".original-exit"));
+  assert.throws(() => process.kill(prior.pid, 0), { code: "ESRCH" });
+  id = prior.id;
+  fs.writeFileSync(executable + ".reader-pid", String(process.pid));
+  fs.renameSync(executable + ".reader-pid", executable + ".reader-ready");
+  // Keep the host alive even after it loses a pipe or receives stdin EOF.
+  setInterval(() => {}, 1000);
+} else {
+  process.on("SIGTERM", () => {
+    assert.equal(sequence, methods.length);
+    fs.writeFileSync(executable + ".original-exit", JSON.stringify({ pid: process.pid, id }));
+    process.exit(0);
+  });
+}
+function send(message) {
+  const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+  fs.writeSync(1, `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+}
+process.stdin.on("data", chunk => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (buffer.length) {
+    const headerEnd = buffer.indexOf("\r\n\r\n");
+    if (headerEnd < 0) return;
+    const length = Number(buffer.subarray(0, headerEnd).toString().split(":")[1]);
+    const start = headerEnd + 4;
+    if (buffer.length < start + length) return;
+    const request = JSON.parse(buffer.subarray(start, start + length));
+    buffer = buffer.subarray(start + length);
+    assert.equal(request.method, methods[sequence++]);
+    const reply = result => send({ id: request.id, result });
+    switch (request.method) {
+      case "ping":
+        if (reader && startupFault) {
+          const fault = setInterval(() => {
+            if (!fs.existsSync(executable + ".trigger-fault")) return;
+            clearInterval(fault);
+            assert.equal(sequence, 1);
+            fs.renameSync(executable + ".trigger-fault", executable + ".fault-entered");
+            switch (scenario) {
+              case "pingError":
+                send({ id: request.id, error: { code: -32603, message: "ping refused" } });
+                break;
+              case "protocolMismatch":
+                reply({ message: "ready", protocolVersion: 3 });
+                break;
+              case "malformedPing":
+                reply("not an object");
+                break;
+              case "stdoutLoss":
+                fs.closeSync(1);
+                break;
+            }
+          }, 10);
+        } else {
+          reply({ message: "ready", protocolVersion: 4 });
+        }
+        break;
+      case "auth.getStatus":
+        reply({ isAuthenticated: true, login: "test" });
+        break;
+      case "session.create":
+        id = request.params.sessionId;
+        assert.ok(id);
+        fs.mkdirSync(join(dirname(executable), "session-state", id), { recursive: true });
+        reply({ sessionId: id });
+        break;
+      case "session.send":
+        assert.equal(request.params.sessionId, id);
+        assert.equal(request.params.prompt, "first prompt");
+        reply({ messageId: "written" });
+        break;
+      case "sessions.readPersistedEvents": {
+        assert.equal(request.params.sessionId, id);
+        fs.writeFileSync(executable + ".reader-request", "");
+        const operation = setInterval(() => {
+          if (!fs.existsSync(executable + ".release")) return;
+          clearInterval(operation);
+          assert.equal(sequence, methods.length);
+          if (scenario === "failedRead")
+            send({ id: request.id, error: { code: -32603, message: "journal unavailable" } });
+          else
+            reply({ cursorStatus: "ok", events: [first] });
+          if (scenario === "replyRace")
+            process.kill(process.pid, "SIGKILL");
+        }, 10);
+        break;
+      }
+    }
+  }
+});
+process.stdin.on("end", () => {
+  if (!reader) {
+    // Stay mid-turn until the app's cooperative stop signal arrives.
+    setInterval(() => {}, 1000);
+  }
+});
+JS");
+	errnoEnforce(chmod(executable.toStringz, 448) == 0);
+
+	auto task = tid in app.tasks;
+	auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
+	auto session = cast(CopilotSession) agent.createSession(tid, "", ProcessLaunch(
+		nativeHistoryProfile: profile, workDir: root, executablePath: executable),
+		SessionConfig(model: "model"));
+	runner.installControllableSession(tid, session, agent, profile, "");
+
+	auto controlListener = __traits(getMember, app.controlServer, "server");
+	TimerTask poll;
+	int readerPid;
+	auto guard = HangGuard("Copilot cold reader and shutdown drain (" ~ scenario.to!string ~ ")", {
+		if (poll !is null && poll.isWaiting)
+			poll.cancel();
+		controlListener.close();
+		if (!app.shuttingDown)
+			app.shutdown();
+		app.forceKillAgents();
+		write(release, "");
+	});
+	scope (exit)
+	{
+		guard.cancel();
+		if (poll !is null && poll.isWaiting)
+			poll.cancel();
+	}
+
+	const expectsId = scenario == CopilotShutdownCase.persistedPrompt || scenario == CopilotShutdownCase.replyRace;
+	const readerObserved = startupFault ? "reader spawned" : "reader pending";
+	bool accepted;
+	string nativeId;
+	string[] order;
+	observe = (TranslatedEvent event) {
+		auto head = translatedEventHead(event.translated);
+		assert(head.type != "turn/result" && head.item_type != "user_message",
+			"Fixture delivered the first echo or completed the turn before shutdown");
+	};
+	verifyIdWrite = (string id) {
+		assert(expectsId);
+		assert(readerPid > 0 && kill(readerPid, 0) == -1 && errno == ESRCH,
+			"The reader must exit before the task records the ID");
+		assert(runner.sessionForTask(tid) !is null && mcp.closes == 0);
+		@JSONPartial static struct Prior { string id; }
+		nativeId = jsonParse!Prior(readText(originalExit)).id;
+		assert(id == nativeId);
+		setNativeId(nativeId);
+		order ~= "ID write";
+	};
+	mcp.onClose = {
+		if (guard.fired())
+			return;
+		assert(order == (expectsId ? [readerObserved, "ID write"] : [readerObserved]));
+		assert(readerPid > 0 && kill(readerPid, 0) == -1 && errno == ESRCH);
+		assert(runner.sessionForTask(tid) is null && liveAgentProcesses().length == 0);
+		assert(task.agentSessionId == nativeId && task.status == TaskStatus.active);
+		assert(app.persistence.loadTasks()[0].agentSessionId == nativeId);
+		order ~= "MCP close";
+		guard.cancel();
+	};
+	poll = setInterval({
+		if (!exists(startupFault ? readerReady : readerRequest))
+			return;
+		poll.cancel();
+		readerPid = readText(readerReady).to!int;
+		assert(accepted && app.shuttingDown && liveAgentProcesses().length == 1);
+		assert(kill(readerPid, 0) == 0);
+		assert(task.agentSessionId.length == 0 && app.persistence.loadTasks()[0].agentSessionId.length == 0);
+		assert(runner.sessionForTask(tid) !is null && mcp.closes == 0);
+		order ~= readerObserved;
+		if (startupFault)
+			write(triggerFault, "");
+		else if (scenario == CopilotShutdownCase.pendingRead)
+			app.forceKillAgents();
+		else
+			write(release, "");
+	}, 10.msecs);
+
+	session.sendBrowserMessage([ContentBlock("text", "first prompt")], "nonce", false, () => cast(Exception) null)
+		.then((AgentSubmissionReceipt receipt) {
+			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+			accepted = true;
+			assert(liveAgentProcesses().length == 1 && task.agentSessionId.length == 0);
+			app.shutdown();
+		}, (Exception error) { assert(guard.fired(), error.msg); }).ignoreResult();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(!startupFault || (exists(executable ~ ".fault-entered") && !exists(release)));
+	assert(order == (expectsId ? [readerObserved, "ID write", "MCP close"]
+		: [readerObserved, "MCP close"]) && mcp.closes == 1);
+}
+
+@("Shutdown rejects ordinary SDK launches after closing the agent process registry")
+unittest
+{
+	import cydo.agent.process : SandboxInitLaunch;
+	import cydo.agent.sdk : SdkProcess;
+
+	withShutdownTestApp((App app) {
+		app.shutdown();
+		auto error = collectException(new SdkProcess(
+			SandboxInitLaunch([], ["sh", "-c", "exit 0"]), null, null, "late-sdk"));
+		socketManager.loop();
+		assert(error !is null && error.msg == "agent spawn during shutdown");
 	});
 }
 

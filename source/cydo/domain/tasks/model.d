@@ -1809,6 +1809,7 @@ struct PendingSubmission
 {
 	string text;
 	string nativeUuid;
+	string browserCorrelation; // Copilot draft recovery before the native echo.
 }
 
 struct BrowserSubmissionRejection
@@ -2553,8 +2554,16 @@ struct TaskData
 
 	void clearSubmissionCorrelationState()
 	{
+		clearCopilotBrowserSubmissions();
 		nativeSubmissions = null;
 		appServerAcceptedSubmissions = null;
+	}
+
+	void clearCopilotBrowserSubmissions()
+	{
+		import std.algorithm : remove;
+
+		pendingSubmissions = pendingSubmissions.remove!(entry => entry.browserCorrelation.length != 0);
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
@@ -2745,6 +2754,18 @@ struct TaskData
 		return (correlationId in appServerAcceptedSubmissions) !is null;
 	}
 
+	PendingSubmission takeCopilotBrowserSubmission(string correlationId)
+	{
+		import std.algorithm : countUntil, remove;
+
+		assert(correlationId.length);
+		auto index = pendingSubmissions.countUntil!(entry => entry.browserCorrelation == correlationId);
+		assert(index >= 0, "Copilot receipt has no pending submission");
+		auto submission = pendingSubmissions[index];
+		pendingSubmissions = pendingSubmissions.remove(index);
+		return submission;
+	}
+
 	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)
 	{
 		auto accepted = correlationId in appServerAcceptedSubmissions;
@@ -2825,8 +2846,8 @@ struct TaskData
 		return lastSessionStatus.length > 0;
 	}
 
-	/// Accepted submissions in send order, retained across history resets to
-	/// reconstruct unflushed user messages for historyRows drivers without queue records.
+	/// Accepted prompts for file-backed replay recovery and pre-echo Copilot
+	/// browser receipts for draft recovery.
 	PendingSubmission[] pendingSubmissions;
 	string error;  // last stderr text on non-zero exit; cleared on restart
 }

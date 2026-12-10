@@ -535,8 +535,8 @@ test(
   },
 );
 
-// Codex excluded: the generic JSONL undo coverage excludes native Codex
-// rollback, tested separately (40647c8e).
+// Codex does not support assistant-boundary undo (40647c8e).
+// Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
 test(
   "non-Codex live idle undo removes selected user or assistant history",
@@ -645,12 +645,30 @@ test(
       );
       await assertTurnPresence(page, ["assistant-undo-later"], false);
     }).toPass();
+    if (agentType === "copilot") {
+      await expect(page.locator(".input-textarea:visible")).toHaveValue(
+        'Please reply with "assistant-undo-later"',
+      );
+      const marker = Buffer.from("assistant-undo-selected").toString("base64");
+      await sendMessage(page, [
+        `check context contains user ${marker}`,
+        `check context omits assistant ${marker}`,
+      ].join("\n"));
+      await expect(assistantText(page, "context-check-passed")).toBeVisible({
+        timeout,
+      });
+    }
     await sendMessage(page, 'Please reply with "assistant-undo-follow-up"');
     await expect(assistantText(page, "assistant-undo-follow-up")).toBeVisible({
       timeout,
     });
 
-    await expect.poll(() => backups.length).toBe(2);
+    // Copilot truncates an idle owner in place. Claude keeps its backups.
+    if (agentType === "copilot") {
+      expect(backups).toHaveLength(0);
+      return;
+    }
+    expect(backups).toHaveLength(2);
     await page.locator(`.sidebar-item[data-tid="${backups[1]}"]`).click();
     for (const turn of [
       "assistant-undo-prefix",

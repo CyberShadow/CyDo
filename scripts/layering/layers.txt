@@ -52,7 +52,7 @@ layer core
   tasks: cydo.domain.tasks*
   claude: cydo.agent.drivers.claude*
   codex: cydo.agent.drivers.codex*
-  copilot: cydo.agent.drivers.copilot
+  copilot: cydo.agent.drivers.copilot*
   pi: cydo.agent.drivers.pi*
   agy: cydo.agent.drivers.agy*
 

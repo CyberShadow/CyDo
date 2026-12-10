@@ -94,6 +94,13 @@ test(
   "fork stays focused on forked session",
   { tag: ["@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
+    const nativeFork = agentType === "codex" || agentType === "copilot";
+    const forkMechanism =
+      agentType === "codex"
+        ? "codex_native"
+        : agentType === "copilot"
+          ? "copilot_native"
+          : "jsonl";
     const frames: any[] = [];
     let postReloadFrameStart = 0;
     page.on("websocket", (ws) => {
@@ -143,7 +150,7 @@ test(
     });
     // End can trigger a Codex replay before the explicit reload below.
     const preStopFrameEnd = frames.length;
-    if (agentType === "codex" || agentType === "copilot") {
+    if (nativeFork) {
       // Let the driver finish writing its history before reloading.
       await endSession(page);
       postReloadFrameStart = frames.length;
@@ -186,7 +193,7 @@ test(
       // their history file afterwards. (The replay after the reload carries
       // every agent's boundaries.)
       const liveFrames =
-        agentType === "codex" ? frames.slice(0, preStopFrameEnd) : frames;
+        nativeFork ? frames.slice(0, preStopFrameEnd) : frames;
       const targetUsers = liveFrames.filter(
         (frame) =>
           frame?.type !== "task_history_boundary_replaced" &&
@@ -196,7 +203,7 @@ test(
           !frame?.event?.is_synthetic &&
           !frame?.event?.pending &&
           (frame?.event?.history_boundary?.kind === "user") ===
-            (agentType === "codex") &&
+            nativeFork &&
           frame?.event?.content?.[0]?.text === targetPrompt,
       );
       expect(targetUsers).toHaveLength(1);
@@ -207,7 +214,7 @@ test(
           frame?.seq === target.seq &&
           frame?.event?.history_boundary?.kind === "user",
       );
-      expect(targetReplacements).toHaveLength(agentType === "codex" ? 0 : 1);
+      expect(targetReplacements).toHaveLength(nativeFork ? 0 : 1);
       expect(
         frames
           .slice(postReloadFrameStart)
@@ -215,7 +222,7 @@ test(
             (frame) =>
               frame?.type === "history_operations" &&
               frame?.history_operations?.fork?.user ===
-                (agentType === "codex" ? "codex_native" : "jsonl"),
+                forkMechanism,
           ),
       ).toBe(true);
     }).toPass();
@@ -243,8 +250,8 @@ test(
     const forkSource = page.locator(".message.user-message:visible", {
       hasText: "fork-source",
     });
-    // Codex forks before the selected turn and restores its prompt as a draft.
-    if (agentType === "codex") {
+    // Native forks cut before the selected turn and restores its prompt as a draft.
+    if (nativeFork) {
       await expect(forkSource).toHaveCount(0);
       await expect(page.locator(".input-textarea:visible")).toHaveValue(
         targetPrompt,

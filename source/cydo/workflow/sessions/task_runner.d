@@ -49,6 +49,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Pr
 import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
+import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
@@ -640,6 +641,7 @@ private:
 	string driverName_;
 	void delegate() releasedHandler_;
 	void delegate() closingHandler_;
+	bool closedByUser_;
 
 protected:
 	bool released_;
@@ -678,6 +680,14 @@ public:
 	string wakeRefusal() const
 	{
 		return driverName_ ~ " fork source operation is in progress";
+	}
+
+	@property bool closedByUser() const { return closedByUser_; }
+
+	void closeByUser()
+	{
+		closedByUser_ = true;
+		closeStdin();
 	}
 
 	@property abstract bool acceptsClose() const;
@@ -2452,7 +2462,7 @@ public:
 			settlePendingExit(tid);
 			break;
 		case KillAction.closeForkSource:
-			forkSourceOperations_[tid].closeStdin();
+			forkSourceOperations_[tid].closeByUser();
 			break;
 		case KillAction.failWithoutProcess:
 			if (auto operation = tid in forkSourceOperations_)
@@ -3209,16 +3219,20 @@ public:
 			recordConfirmedNativeSession(tid, current, sessionId);
 		};
 
+		void noteLiveTurn(string id)
+		{
+			auto current = host_.getTask(tid);
+			if (current is null)
+				return;
+			auto mapped = tid in sessions_;
+			enforce(mapped !is null && mapped.session is session,
+				"Live native turn callback does not own the mapped session");
+			current.history.noteLiveNativeTurn(id);
+		}
 		if (auto codex = cast(CodexSession) session)
-			codex.onLiveTurn = (string id) {
-				auto current = host_.getTask(tid);
-				if (current is null)
-					return;
-				auto mapped = tid in sessions_;
-				enforce(mapped !is null && mapped.session is session,
-					"Live native turn callback does not own the mapped session");
-				current.history.noteLiveNativeTurn(id);
-			};
+			codex.onLiveTurn = &noteLiveTurn;
+		if (auto copilot = cast(CopilotSession) session)
+			copilot.onLiveHistoryEvent = &noteLiveTurn;
 
 		if (taskAgent.lastMcpConfigPath.length > 0)
 			td.launch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
@@ -3526,6 +3540,10 @@ public:
 			endScans_.remove(tid);
 			if (current !is null)
 			{
+				// Copilot's served history never uses these records for replay
+				// recovery. Other drivers can still need theirs after exit.
+				if (cast(CopilotSession) session)
+					current.clearCopilotBrowserSubmissions();
 				if (current.turns.detach())
 				{
 					host_.touchAndPersistLastActive(tid);
@@ -4047,6 +4065,18 @@ public:
 		if (auto task = host_.getTask(tid))
 			if (task.turns.quiescent)
 				settleIdle(tid);
+	}
+
+	void settleUndeliveredTurn(int tid)
+	{
+		auto task = requireTask(tid, "Undelivered turn requires a live task");
+		task.hadTurnResult = true;
+		host_.touchAndPersistLastActive(tid);
+		task.turns.turnResult(TurnResult(null, false, host_.hasLiveBatchOwner(tid)));
+		task.resultText = null;
+		host_.publishTaskSnapshot(tid);
+		if (task.turns.quiescent)
+			settleIdle(tid);
 	}
 
 	private void settleIdle(int tid)
@@ -10796,4 +10826,74 @@ unittest
 			assert(restarted.agent.sessions.length == 0);
 		}
 	}
+}
+
+@("A Copilot process exit with a pending submission leaves its native journals unchanged")
+unittest
+{
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.domain.tasks.model : PendingSubmission, Watermark;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.algorithm : map, sort;
+	import std.array : array;
+	import std.file : dirEntries, readText, SpanMode, write;
+	import std.path : baseName;
+
+	enum tid = 1;
+	auto dir = TestDir("copilot-pending-exit");
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, dir.path);
+	auto sessionDir = buildPath(profile.root, "session-state", "echo-order");
+	mkdirRecurse(sessionDir);
+	auto head = buildPath(sessionDir, "events.jsonl");
+	auto archive = buildPath(sessionDir, "events.1.jsonl");
+	enum original = `{"type":"session.start","id":"start","data":{"sessionId":"echo-order"}}` ~ "\n";
+	enum archived = `{"type":"user.message","id":"prior","data":{"content":"prior prompt"}}` ~ "\n";
+	write(head, original);
+	write(archive, archived);
+
+	auto agent = new CopilotAgent;
+	auto test = new TestCopilotEchoOrder(false);
+	auto fixture = GitMetadataLaunchFixture(root: dir.path, workspaceRoot: dir.path);
+	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {runner: {model_class: large}}");
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "local", dir.path);
+	auto task = &tasks[tid];
+	task.agentSessionId = "echo-order";
+	task.agentName = "copilot";
+	task.taskType = "runner";
+	task.status = TaskStatus.active;
+	task.history.reset(Watermark.driverServed());
+	task.pendingSubmissions ~= PendingSubmission("accepted prompt", null);
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", dir.path, driver: AgentDriver.copilot);
+	configureControllableSessionHost(runner.host_, agent);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: runner.host_.getTask,
+		resolveTaskHistory: &runner.resolveTaskHistory,
+	));
+	runner.host_.ensureHistoryLoadedForExit = &pipeline.ensureHistoryLoadedForExit;
+	runner.host_.hasPendingChildQuestion = (int) => false;
+	runner.host_.hasLiveBatchOwner = (int) => false;
+	runner.host_.recordChildTerminal = (int) => true;
+	runner.host_.transitionTaskFrom = (int, TaskStatus[] from, TaskStatus to, TaskNotificationChange) {
+		assert(from.canFind(task.status));
+		task.status = to;
+	};
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, test.session, agent, profile, task.agentSessionId);
+	assert(runner.resolveTaskHistory(tid).requireAccess().isDriverServed);
+
+	bool stopped;
+	runner.waitForTaskExit(tid, null).then(() { stopped = true; }).ignoreResult();
+	assert(runner.killTask(tid, true) is null);
+	drainNextTicksAndDueTimers();
+	assert(!stopped && task.pendingSubmissions.length == 1);
+	test.confirmedExit(-9);
+	drainNextTicksAndDueTimers();
+
+	assert(stopped && runner.sessionForTask(tid) is null && task.status == TaskStatus.failed);
+	assert(dirEntries(sessionDir, SpanMode.shallow).map!(entry => baseName(entry.name))
+		.array.sort().release == ["events.1.jsonl", "events.jsonl"]);
+	assert(readText(head) == original && readText(archive) == archived);
 }

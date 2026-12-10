@@ -1305,6 +1305,7 @@ it.each([
   { driver: "claude", replayIdentity: "uuid" },
   { driver: "codex", replayIdentity: "correlation_id" },
   { driver: "codex", replayIdentity: undefined },
+  { driver: "copilot", replayIdentity: "correlation_id" },
   { driver: "copilot", replayIdentity: undefined },
 ] as const)(
   "recovers only the removed and lost prompts after anchored undo for $driver ($replayIdentity)",
@@ -1441,7 +1442,7 @@ it("restores only the submitted Claude prompt from an anchored undo suffix", () 
   );
 });
 
-it.each(["claude", "codex"] as const)(
+it.each(["claude", "codex", "copilot"] as const)(
   "recovers a lost repeat and matches a saved repeat for %s",
   (driver) => {
     const text = "repeat";
@@ -1451,7 +1452,7 @@ it.each(["claude", "codex"] as const)(
         item_type: "user_message",
         item_id: identity,
         ...(driver === "claude" ? { uuid: identity } : {}),
-        ...(driver === "codex" ? { correlation_id: identity } : {}),
+        ...(driver !== "claude" ? { correlation_id: identity } : {}),
         content: [{ type: "text", text }],
         is_replay: true,
       });
@@ -1472,7 +1473,7 @@ it.each(["claude", "codex"] as const)(
           type: "user",
           content: [{ type: "text", text }],
           nonce: "later",
-          ...(driver === "codex" ? { correlationId: "later" } : {}),
+          ...(driver !== "claude" ? { correlationId: "later" } : {}),
           ackState: 3,
           pending: true,
         },

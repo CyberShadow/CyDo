@@ -2715,25 +2715,36 @@ unittest
 		app.handleUserMessage(fixture.socket, message);
 		drainNextTicks();
 		if (echoed)
+		{
+			reply();
+			drainNextTicks();
 			echo();
-		assert(userEchoes == 0 && nonce in app.tasks[tid].inFlightUiNonceLineage);
+			assert(userEchoes == 1 && nonce in app.tasks[tid].recentNonces);
+		}
+		else
+		{
+			echo();
+			assert(userEchoes == 0 && nonce in app.tasks[tid].inFlightUiNonceLineage);
+		}
 
 		app.jsonlTracker.onLineageInvalidated(tid);
 		drainNextTicks();
 		if (!echoed)
-			echo();
-		reply();
-		drainNextTicks();
+		{
+			reply();
+			drainNextTicks();
+		}
 		assert(userEchoes == (echoed ? 1 : 0));
 		assert(submissionRejectionCount(fixture.socket.sent) == (echoed ? 0 : 1));
 		if (echoed)
-			{
+		{
 			import std.algorithm : filter;
 			import std.array : array;
 
 			auto receipts = fixture.socket.sent
-				.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
-			assert(nonce in app.tasks[tid].recentNonces && receipts.length == 0);
+				.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame))
+				.filter!(frame => jsonParse!UnconfirmedUserEventEnvelope(frame).browser_nonce == nonce).array;
+			assert(nonce in app.tasks[tid].recentNonces && receipts.length == 1);
 		}
 		else
 		{
@@ -3637,4 +3648,402 @@ unittest
 			assert(app.tasks[child].status == (terminalRoot ? TaskStatus.failed : TaskStatus.active));
 		}
 	}
+}
+
+@("A failed accepted Copilot submission is cancelled and recovered once to the persisted draft")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	foreach (draft; ["", "already editing"])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
+			TaskSessionRunnerHost(
+				touchAndPersistLastActive: &app.touchAndPersistLastActive,
+				onTaskTurnCompletedAlive: &app.onTaskTurnCompletedAlive,
+			));
+		auto task = fixture.tid in app.tasks;
+		task.history.reset(Watermark.none());
+		task.draft = draft;
+		app.persistence.setDraft(fixture.tid, draft);
+
+		auto observer = new TestWebSocket;
+		app.clientHub.add(observer);
+		app.clientHub.subscribe(observer, fixture.tid);
+		scope (exit) {
+			app.clientHub.remove(observer);
+			observer.disconnect("test complete", DisconnectType.requested);
+		}
+		enum nonce = "blocked-browser-prompt";
+		task.reserveAppServerAcceptedCorrelation(nonce, task.history.generation, true);
+		app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
+			[ContentBlock("text", "blocked prompt")], null, null, nonce,
+			null, nonce, true, copilot: true);
+		observer.sent = null;
+		fixture.submissionMessages = null;
+		task.turns.accept(task.turns.claim(TurnPurpose.userWork));
+		assert(task.turns.turnOpen && task.turns.busy);
+
+		app.recoverFailedCopilotSubmission(fixture.tid, nonce);
+		app.taskSessionRunner.settleUndeliveredTurn(fixture.tid);
+		assert(!task.turns.turnOpen && !task.turns.busy);
+		assert(task.status == TaskStatus.alive && task.needsAttention);
+		const expected = draft.length ? draft ~ "\n\nblocked prompt" : "blocked prompt";
+		assert(task.draft == expected && app.persistence.loadTasks()[0].draft == expected);
+		assert(task.pendingSubmissions.length == 0);
+		assert(observer.sent.length >= 1 && fixture.submissionMessages.length == 1);
+		auto settlement = parseRawTaskEnvelope(fixture.submissionMessages[0]);
+		auto consumed = jsonParse!UserMessageConsumedEvent(settlement.event);
+		assert(consumed.uuid == nonce && consumed.correlation_id == nonce && consumed.consumed_as == "cancelled");
+		const broadcast = jsonParse!DraftUpdatedMessage(observer.sent[0]);
+		assert(broadcast.old_draft == draft && broadcast.new_draft == expected);
+		assertThrown!AssertError(app.recoverFailedCopilotSubmission(fixture.tid, nonce));
+		assert(app.persistence.loadTasks()[0].draft == expected);
+	}
+}
+
+@("A failed Copilot browser send followed by an RPC rejection leaves the task idle")
+unittest { testQueuedCopilotSubmissionFailure(false); }
+
+@("Copilot EOF before browser receipt acceptance does not recover or settle an unaccepted prompt")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.eof); }
+
+@("Stopping Copilot before browser receipt acceptance does not recover or settle an unaccepted prompt")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.userStop); }
+
+@("Resetting history before the Copilot reply continuation cancels the unaccepted browser prompt")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.resetBeforeReply); }
+
+@("Resetting history after the Copilot reply and buffered terminal preserves exactly one draft recovery")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.resetAfterReply); }
+
+@("A Copilot browser acceptance exception propagates and leaves confirmed exit deliverable")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.acceptanceException); }
+
+@("A Copilot native echo retires the accepted browser prompt before the turn finishes")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.delivered); }
+
+@("Confirmed Copilot exit retires an accepted browser prompt still awaiting its native echo")
+unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.exitBeforeEcho); }
+
+version (unittest) private enum CopilotBrowserReceiptCase
+{
+	eof, userStop, resetBeforeReply, resetAfterReply, acceptanceException, delivered, exitBeforeEcho,
+}
+
+version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptCase scenario)
+{
+	import ae.net.asockets : onNextTick, socketManager;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.algorithm : count;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.status = TaskStatus.alive;
+	auto agent = new TestCopilotPromptAgent;
+	app.runtimeState.testAgentsByName["test"] = agent;
+	app.runtimeState.testConfig.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
+
+	auto copilot = new TestCopilotEchoOrder(false);
+	// The initial fixture request is not owned by the App.
+	copilot.reject();
+	drainNextTicksAndDueTimers();
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		setAgentSessionId: &app.persistence.setAgentSessionId,
+		hasLiveBatchOwner: (int id) => false,
+	);
+	configureControllableSessionHost(host, agent);
+	if (scenario == CopilotBrowserReceiptCase.delivered)
+		host.broadcastTask = (int id, TranslatedEvent event) => app.historyPipeline.broadcastTask(id, event);
+	host.touchAndPersistLastActive = &app.touchAndPersistLastActive;
+	bool shuttingDown;
+	host.shuttingDown = () => shuttingDown;
+	host.pump = (int ignored) => true;
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, copilot.session, agent,
+		NativeHistoryProfile(AgentDriver.copilot, scratch.path), null);
+
+	enum nonce = "ending-browser-prompt";
+	enum draft = "already editing";
+	enum prompt = "blocked prompt";
+	enum recovered = draft ~ "\n\n" ~ prompt;
+	task.draft = draft;
+	app.persistence.setDraft(tid, draft);
+	const lastActive = task.lastActive;
+	auto claim = task.turns.claim(TurnPurpose.userWork);
+	SubmissionOutcome[] outcomes;
+	auto acceptanceError = new Exception("App acceptance mutation failed");
+	Exception rejected;
+	void delegate(TaskData*) mutation;
+	if (scenario == CopilotBrowserReceiptCase.acceptanceException)
+		mutation = (TaskData*) { throw acceptanceError; };
+	app.sendPreparedTaskMessage(tid, copilot.session, claim, [ContentBlock("text", prompt)],
+		nonce: nonce, acceptedSubmissionMutation: mutation, source: MessageSource.user,
+		browserOriginated: true, submitter: fixture.socket)
+		.then((SubmissionOutcome outcome) {
+			outcomes ~= outcome;
+			runner.settleClaim(tid, claim, outcome);
+		}, (Exception error) { rejected = error; }).ignoreResult();
+	auto request = copilot.connection.takeRequest("session.send");
+	if (scenario == CopilotBrowserReceiptCase.userStop)
+	{
+		WsMessage stop;
+		stop.tid = tid;
+		stop.scope_ = Nullable!KillScope(KillScope.task);
+		app.handleKillMsg(fixture.socket, stop);
+		assert(task.wasKilledByUser);
+	}
+
+	void terminal()
+	{
+		copilot.event("session.error", "failed-first",
+			`{"originatingMessageId":"blocked-id","message":"First prompt failed"}`);
+	}
+
+	// Buffer the terminal before the reply continuation in the recovery case.
+	if (scenario == CopilotBrowserReceiptCase.resetAfterReply)
+		terminal();
+	auto reply = copilot.success();
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"blocked-id"}`);
+	copilot.connection.respond(request, reply);
+
+	if (scenario == CopilotBrowserReceiptCase.resetBeforeReply)
+	{
+		assert(outcomes.length == 0 && !claim.accepted);
+		app.resetSubmissionLineage(tid, Watermark.none());
+	}
+	if (scenario == CopilotBrowserReceiptCase.delivered || scenario == CopilotBrowserReceiptCase.exitBeforeEcho)
+	{
+		drainNextTicksAndDueTimers();
+		assert(rejected is null && outcomes.length == 1 && outcomes[0].rejection is null);
+		assert(claim.accepted && task.pendingSubmissions.length == 1);
+		assert(task.pendingSubmissions[0].browserCorrelation == nonce);
+		assert(task.pendingSubmissions[0].text == prompt);
+
+		if (scenario == CopilotBrowserReceiptCase.exitBeforeEcho)
+		{
+			shuttingDown = true;
+			copilot.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+			assert(runner.sessionForTask(tid) is null && task.turns.quiescent);
+			assert(task.pendingSubmissions.length == 0);
+			return;
+		}
+
+		const beforeEcho = fixture.submissionMessages.length;
+		copilot.event("user.message", "native-browser-prompt",
+			`{"content":"blocked prompt","messageId":"blocked-id"}`);
+		drainNextTicksAndDueTimers();
+		assert(fixture.submissionMessages.length == beforeEcho + 1);
+		auto envelope = parseRawTaskEnvelope(fixture.submissionMessages[$ - 1]);
+		auto echo = jsonParse!ItemStartedEvent(envelope.event);
+		assert(echo.item_type == "user_message" && echo.uuid == "native-browser-prompt");
+		assert(echo.browser_nonce == nonce && extractContentText(echo.content) == prompt);
+		assert(task.pendingSubmissions.length == 0);
+		assert(!task.hasAppServerAcceptedCorrelationForTest(nonce));
+
+		copilot.idle("native-browser-prompt");
+		drainNextTicksAndDueTimers();
+		assert(task.hadTurnResult && task.turns.quiescent && copilot.session.nativeHistoryIdle);
+		assert(task.pendingSubmissions.length == 0);
+		assert(task.draft == draft && app.persistence.loadTasks()[0].draft == draft);
+		assert(!fixture.publicationOrder.canFind("draft_updated"));
+		return;
+	}
+	if (scenario != CopilotBrowserReceiptCase.resetAfterReply)
+		terminal();
+	if (scenario == CopilotBrowserReceiptCase.eof)
+		copilot.connection.disconnect("stdout EOF", DisconnectType.graceful);
+
+	bool outcomePendingAtReset;
+	bool recoveredBeforeReset;
+	if (scenario == CopilotBrowserReceiptCase.resetAfterReply)
+		onNextTick(socketManager, {
+			outcomePendingAtReset = outcomes.length == 0;
+			recoveredBeforeReset = claim.accepted && task.draft == recovered
+				&& task.pendingSubmissions.length == 0;
+			app.resetSubmissionLineage(tid, Watermark.none());
+		});
+
+	if (scenario == CopilotBrowserReceiptCase.eof || scenario == CopilotBrowserReceiptCase.userStop)
+	{
+		assert(task.ending && runner.sessionEnding(tid));
+		assert(runner.sessionForTask(tid) is copilot.session && copilot.session.alive);
+		assert(outcomes.length == 0 && !claim.accepted);
+	}
+	drainNextTicksAndDueTimers();
+
+	if (scenario == CopilotBrowserReceiptCase.acceptanceException)
+	{
+		assert(rejected is acceptanceError && outcomes.length == 0 && !claim.accepted);
+		assert(!task.hasAppServerAcceptedCorrelationForTest(nonce));
+		assert(task.pendingSubmissions.length == 0 && fixture.submissionMessages.length == 0);
+		assert(task.draft == draft && app.persistence.loadTasks()[0].draft == draft);
+		assert(!fixture.publicationOrder.canFind("draft_updated"));
+		// The runner's shutdown path still requires the session's exit callback to detach it.
+		shuttingDown = true;
+		copilot.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(!copilot.session.alive);
+		assert(runner.sessionForTask(tid) is null, "Confirmed exit did not reach the App session runner");
+		return;
+	}
+
+	assert(rejected is null && outcomes.length == 1);
+	if (scenario == CopilotBrowserReceiptCase.resetAfterReply)
+	{
+		assert(outcomePendingAtReset, "The App outcome has already run");
+		assert(recoveredBeforeReset,
+			"The reply must accept and recover the prompt before the lineage reset");
+		assert(claim.accepted && outcomes[0].rejection is null);
+		assert(task.draft == recovered && app.persistence.loadTasks()[0].draft == recovered);
+		assert(fixture.publicationOrder.count("draft_updated") == 1);
+		assert(task.pendingSubmissions.length == 0 && task.turns.quiescent);
+		assert(!task.hasAppServerAcceptedCorrelationForTest(nonce));
+		return;
+	}
+	assert(!claim.accepted);
+	if (scenario == CopilotBrowserReceiptCase.resetBeforeReply)
+		assert(cast(SubmissionHistoryCancelled) outcomes[0].rejection);
+	else
+		assert(outcomes[0].cancelled);
+	assert(nonce !in task.recentNonces && !task.hasAppServerAcceptedCorrelationForTest(nonce));
+	assert(task.pendingSubmissions.length == 0 && fixture.submissionMessages.length == 0);
+	assert(task.draft == draft && app.persistence.loadTasks()[0].draft == draft);
+	assert(!fixture.publicationOrder.canFind("draft_updated"));
+	assert(task.turns.quiescent && !task.hadTurnResult && task.lastActive == lastActive);
+}
+
+@("A failed Copilot browser send followed by a pre-echo internal failure leaves the task idle")
+unittest { testQueuedCopilotSubmissionFailure(true); }
+
+@("Invalidating a Copilot receipt settles once without recovering its later terminal as a draft")
+unittest { testQueuedCopilotSubmissionFailure(false, true); }
+
+version (unittest) private void testQueuedCopilotSubmissionFailure(bool internalSuccessor,
+	bool invalidateReceipt = false)
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto copilot = new TestCopilotEchoOrder(false);
+	// Retire the helper's initial request so the app owns the browser receipt.
+	copilot.reject();
+	drainNextTicksAndDueTimers();
+	app.taskSessionRunner = new GatedSubmissionRunner(app, copilot.session, false,
+		TaskSessionRunnerHost(
+			touchAndPersistLastActive: &app.touchAndPersistLastActive,
+			onTaskTurnCompletedAlive: &app.onTaskTurnCompletedAlive,
+		));
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	app.runtimeState.testConfig.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
+	app.runtimeState.testAgentsByName["test"] = new TestCopilotPromptAgent;
+
+	enum nonce = "blocked";
+	enum prompt = "blocked prompt";
+	auto browserClaim = task.turns.claim(TurnPurpose.userWork);
+	app.sendPreparedTaskMessage(tid, copilot.session, browserClaim, [ContentBlock("text", prompt)],
+		nonce: nonce, source: MessageSource.user, browserOriginated: true)
+		.then((SubmissionOutcome outcome) {
+			app.taskSessionRunner.settleClaim(tid, browserClaim, outcome);
+		}).ignoreResult();
+	auto first = copilot.connection.takeRequest("session.send");
+	auto reply = copilot.success();
+	reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"blocked-id"}`);
+	copilot.connection.respond(first, reply);
+	drainNextTicksAndDueTimers();
+	assert(browserClaim.accepted && task.pendingSubmissions.length == 1);
+	assert(task.pendingSubmissions[0].browserCorrelation == nonce);
+	assert(task.pendingSubmissions[0].text == prompt);
+
+	if (invalidateReceipt)
+	{
+		size_t settlements;
+		auto settleTurn = copilot.session.onUndeliveredTurn;
+		copilot.session.onUndeliveredTurn = () {
+			++settlements;
+			settleTurn();
+		};
+		app.resetSubmissionLineage(tid, Watermark.none());
+		drainNextTicksAndDueTimers();
+		assert(settlements == 1 && task.turns.quiescent && !task.draft.length);
+		assert(task.pendingSubmissions.length == 0);
+		assert(!copilot.session.nativeUndoScopeBound);
+		copilot.event("session.error", "failed-first",
+			`{"originatingMessageId":"blocked-id","message":"First prompt failed"}`);
+		drainNextTicksAndDueTimers();
+		assert(settlements == 1 && task.turns.quiescent && !task.draft.length);
+		assert(task.pendingSubmissions.length == 0);
+		assert(!app.persistence.loadTasks()[0].draft.length && copilot.session.nativeHistoryIdle);
+		return;
+	}
+
+	auto claim = task.turns.claim(internalSuccessor ? TurnPurpose.mainWork : TurnPurpose.userWork);
+	bool successorSettled;
+	Exception successorError;
+	app.sendPreparedTaskMessage(tid, copilot.session, claim, [ContentBlock("text", "second prompt")],
+		nonce: internalSuccessor ? null : "second",
+		source: internalSuccessor ? MessageSource.harness : MessageSource.user,
+		browserOriginated: !internalSuccessor)
+		.then((SubmissionOutcome outcome) {
+			successorSettled = true;
+			successorError = outcome.rejection;
+			app.taskSessionRunner.settleClaim(tid, claim, outcome);
+		}).ignoreResult();
+
+	copilot.event("session.error", "failed-first",
+		`{"originatingMessageId":"blocked-id","message":"First prompt failed"}`);
+	drainNextTicksAndDueTimers();
+	assert(task.draft == prompt && task.pendingSubmissions.length == 0);
+	assert(task.turns.turnOpen && !task.hadTurnResult && !successorSettled);
+
+	auto second = copilot.connection.takeRequest("session.send");
+	assert(task.turns.turnOpen && !task.hadTurnResult && !successorSettled);
+	if (internalSuccessor)
+	{
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"second-id"}`);
+		copilot.connection.respond(second, reply);
+		drainNextTicksAndDueTimers();
+		assert(task.turns.turnOpen && !task.hadTurnResult && !successorSettled,
+			"The internal send still needs a native echo or a terminal failure");
+		copilot.event("session.error", "failed-second",
+			`{"originatingMessageId":"second-id","message":"Second prompt rejected"}`);
+	}
+	else
+	{
+		auto rejected = copilot.success();
+		rejected.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "Second prompt rejected");
+		copilot.connection.respond(second, rejected);
+	}
+	drainNextTicksAndDueTimers();
+	assert(successorSettled && successorError !is null && successorError.msg == "Second prompt rejected");
+	assert(copilot.session.nativeHistoryIdle);
+	assert(task.pendingSubmissions.length == 0);
+	assert(task.draft == prompt && app.persistence.loadTasks()[0].draft == prompt);
+	assert(task.turns.quiescent, "The task is still busy after both Copilot sends failed");
 }
