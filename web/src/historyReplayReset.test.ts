@@ -283,6 +283,8 @@ describe("history replay reset", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     };
     const reset = applyTaskControl(request, start);
     expect(reset.messages).toEqual([before.messages[1]]);
@@ -398,6 +400,8 @@ describe("history replay reset", () => {
           window_start: 0,
           history_length: 1,
           user_before_window: false,
+          epoch: "test-epoch",
+          generation: 1,
         },
       );
       return applyTaskControl(
@@ -631,6 +635,8 @@ describe("history replay reset", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       };
       const replay = applyTaskControl(
         {
@@ -751,6 +757,8 @@ describe("history replay reset", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     } satisfies Parameters<typeof beginTaskHistoryReplay>[1];
     const first = beginTaskHistoryReplay(task, header);
     const next = beginTaskHistoryReplay(
@@ -1147,6 +1155,8 @@ it("restores context when a suffix replay expands to include its owner", () => {
     window_start: 1,
     history_length: 3,
     user_before_window: true,
+    epoch: "test-epoch",
+    generation: 1,
   } satisfies Parameters<typeof beginTaskHistoryReplay>[1];
 
   const suffix = [next, record].reduce(
@@ -1173,6 +1183,8 @@ it("restores context when a suffix replay expands to include its owner", () => {
     window_start: 0,
     total: 3,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   });
   const replayed = [echo, next, record].reduce(
     (state, event, seq) =>

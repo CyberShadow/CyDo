@@ -99,7 +99,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage;
 import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
-import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
@@ -708,7 +708,7 @@ class App
 				return sendTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
 					acceptedSubmissionMutation: commit);
 			},
-			emitTaskReload: &emitTaskReload,
+			emitTaskReload: (int tid, TaskReloadReason reason) => emitTaskReload(tid, reason),
 			appendTaskDiagnostic: (int tid, string subject, string body) {
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
@@ -784,6 +784,7 @@ class App
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
 			resourceHistoryInvalidated: &publishResourceHistoryReset,
+			reloadResourceSubscriber: &clientHub.reloadResourceSubscriber,
 			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
@@ -797,15 +798,15 @@ class App
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
 			onHistoryQueueDrained: &scheduleIdleHistoryRelease,
 			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
-			sendToSubscribed: (int tid, Data data) {
-				clientHub.sendToSubscribed(tid, data);
+			sendToSubscribed: (int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
+				clientHub.sendToSubscribed(tid, data, generation, onEnqueued);
 			},
 			sendBrowserSubmissionReceipt: &sendBrowserSubmissionReceipt,
 			isSubscribed: &clientHub.isSubscribed,
 			subscribers: &clientHub.subscribers,
 			sendBufferedHistory: &clientHub.sendToSubscribedExcept,
-			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) {
-				clientHub.subscribe(ws, tid, operations);
+			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations, ulong generation) {
+				clientHub.subscribe(ws, tid, operations, generation);
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
@@ -939,9 +940,6 @@ class App
 			resetHistoryWatermarkOnly: &resetHistoryWatermarkOnly,
 			resetHistoryWatermarkAfterExit: &resetHistoryWatermarkAfterExit,
 			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
-			unsubscribeTaskHistorySubscribers: (int tid) {
-				clientHub.unsubscribeAll(tid);
-			},
 			touchAndPersistLastActive: &touchAndPersistLastActive,
 			transitionTask: &transitionTask,
 			transitionTaskFrom: &transitionTask,
@@ -954,9 +952,6 @@ class App
 			requestYieldGateRetry: &workflowTools.requestYieldGateRetry,
 			spawnContinuation: &workflowTools.spawnContinuation,
 			spawnOnYieldContinuation: &workflowTools.spawnOnYieldContinuation,
-			emitTaskReload: (int tid) {
-				emitTaskReload(tid);
-			},
 			ingestTranscriptRows: (tid, rows) => jsonlTracker.ingestMirrorRows(tid, rows),
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
@@ -1070,9 +1065,6 @@ class App
 			},
 			generatePostUndoSuggestions: (int tid) {
 				derivedTextJobs.requestPostUndoSuggestions(tid);
-			},
-			unsubscribeTaskHistorySubscribers: (int tid) {
-				clientHub.unsubscribeAll(tid);
 			},
 			emitTaskReload: &emitTaskReload,
 			broadcastTaskCreated: &taskList.broadcastTaskCreated,
@@ -1566,7 +1558,12 @@ class App
 		{
 			json = jsonParse!WsMessage(text);
 			if (json.type == WsRequestType.request_history)
+			{
 				historyRequest = jsonParse!RequestHistory(text);
+				enforce(json.start_before.json != "null"
+					&& (historyRequest.resume.isNull || json.start_before.json.length == 0),
+					"Invalid history request");
+			}
 		}
 		catch (Exception e)
 		{
@@ -2009,7 +2006,15 @@ class App
 
 	package(cydo.server) void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
 	{
-		if (json.max_events < 0 || json.start_before < 0)
+		import ae.net.asockets : ConnectionState;
+		const startBefore = json.start_before;
+		if (!json.resume.isNull && (json.resume.get.window_start < 0
+			|| json.resume.get.window_start > json.resume.get.length))
+		{
+			historyPipeline.rejectHistoryRequest(ws, json.tid, "Invalid history request");
+			return;
+		}
+		if (json.max_events < 0 || startBefore < 0)
 		{
 			historyPipeline.rejectHistoryRequest(ws, json.tid,
 				json.max_events < 0 ? "History max_events must be non-negative"
@@ -2017,13 +2022,13 @@ class App
 			return;
 		}
 
-		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) json.start_before,
+		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) startBefore,
 			(ref TaskData td) {
 			if (td.history.isDriverServed)
 				return Nullable!HistoryAccess(resolveImportPreview(td, json.workspace));
 			requireUnownedImportPreview(td);
 			return Nullable!HistoryAccess.init;
-		});
+		}, json.resume);
 	}
 
 	package(cydo.server) TaskStateMessage taskState(int tid)
@@ -3454,8 +3459,7 @@ class App
 				if (!entry.historyChanged)
 					continue;
 				jsonlTracker.invalidateLineage(entry.tid);
-				resetSubmissionLineage(entry.tid, entry.watermark);
-				emitTaskReload(entry.tid, TaskReloadReason.history_lineage);
+				resetSubmissionLineage(entry.tid, entry.watermark, TaskReloadReason.history_lineage);
 			}
 			foreach (tid; removed)
 				publishTaskDeletion(tid);
@@ -3568,9 +3572,9 @@ class App
 		}
 	}
 
-	package(cydo.server) void publishResourceHistoryReset(int tid)
+	package(cydo.server) void publishResourceHistoryReset(int tid, scope WebSocketAdapter[] awaitingReply)
 	{
-		emitTaskReload(tid, TaskReloadReason.history_lineage);
+		emitTaskReload(tid, TaskReloadReason.history_lineage, null, awaitingReply);
 		taskList.broadcastTaskUpdate(tid);
 	}
 
@@ -3847,12 +3851,12 @@ class App
 	}
 
 	package(cydo.server) void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
-		Data payload, bool publishLive)
+		Data payload, bool publishLive, ulong generation)
 	{
 		if (submitter !is null && clientHub.isSubscribed(submitter, tid))
-			clientHub.sendTo(submitter, payload);
+			clientHub.sendSequencedToSubscriber(submitter, tid, payload, generation);
 		if (publishLive)
-			clientHub.sendToSubscribedExcept(tid, submitter, payload);
+			clientHub.sendToSubscribedExcept(tid, payload, [submitter], generation);
 	}
 
 	/// Publish context already translated by the feed.
@@ -3893,16 +3897,14 @@ class App
 		});
 	}
 
-	/// Returns true when the reset already emitted a task reload (unavailable
-	/// history), so the caller must not emit a redundant one.
-	package(cydo.server) bool resetHistoryWatermarkAfterExit(int tid)
+	package(cydo.server) void resetHistoryWatermarkAfterExit(int tid)
 	{
-		return resetHistoryWatermark(tid, true);
+		resetHistoryWatermark(tid, true);
 	}
 
-	package(cydo.server) bool resetHistoryWatermarkOnly(int tid)
+	package(cydo.server) void resetHistoryWatermarkOnly(int tid)
 	{
-		return resetHistoryWatermark(tid, false);
+		resetHistoryWatermark(tid, false);
 	}
 
 	package(cydo.server) void handleHistoryLineageInvalidated(int tid)
@@ -3912,15 +3914,14 @@ class App
 		jsonlTracker.invalidateLineage(tid);
 		auto resolution = resolveTaskHistory(tid);
 		if (resolution.kind == TaskHistoryResolutionKind.access)
-			resetSubmissionLineage(tid, historyWatermark(resolution.requireAccess()));
+			resetSubmissionLineage(tid, historyWatermark(resolution.requireAccess()), TaskReloadReason.history_lineage);
 		else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
 		{
 			reportUnavailableHistory(tid, resolution);
 			return;
 		}
 		else
-			resetSubmissionLineage(tid, Watermark.none());
-		emitTaskReload(tid, TaskReloadReason.history_lineage);
+			resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
 		jsonlTracker.startJsonlWatch(tid);
 	}
 
@@ -3931,6 +3932,12 @@ class App
 		auto task = &tasks[tid];
 		task.clearSubmissionCorrelationState();
 		task.history.reset(wm);
+	}
+
+	package(cydo.server) void resetSubmissionLineage(int tid, Watermark wm, TaskReloadReason reason, string undoAnchor = null)
+	{
+		resetSubmissionLineage(tid, wm);
+		emitTaskReload(tid, reason, undoAnchor);
 	}
 
 	package(cydo.server) void scheduleIdleHistoryRelease(int tid)
@@ -3964,17 +3971,16 @@ class App
 		task.history.reload(watermark);
 	}
 
-	private bool resetHistoryWatermark(int tid, bool continuingLineage)
+	private void resetHistoryWatermark(int tid, bool continuingLineage)
 	{
 		auto task = tid in tasks;
 		if (task is null)
-			return false;
-		assert(!tasks[tid].resource.isVirtual, "The pipeline owns virtual history invalidation");
+			return;
+		assert(!task.resource.isVirtual, "The pipeline owns virtual history invalidation");
 		auto previousHistoryMode = historyOperationsPublisher.servedHistoryMode(tid);
 		jsonlTracker.invalidateLineage(tid);
 		auto resolution = resolveTaskHistory(tid);
-		bool reloadEmitted = resolution.kind == TaskHistoryResolutionKind.unavailable;
-		if (reloadEmitted)
+		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
 		{
 			if (continuingLineage)
 				task.clearSubmissionCorrelationState();
@@ -3988,15 +3994,15 @@ class App
 			else if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
 				wm = Watermark.unreadable();
 			if (continuingLineage)
+			{
 				deferLoadedHistory(task, wm);
+				emitTaskReload(tid);
+			}
 			else
-				resetSubmissionLineage(tid, wm);
+				resetSubmissionLineage(tid, wm, TaskReloadReason.exit);
 		}
-		if (continuingLineage)
-			clientHub.unsubscribeAll(tid);
-		else if (previousHistoryMode != historyOperationsPublisher.servedHistoryMode(tid))
+		if (!continuingLineage && previousHistoryMode != historyOperationsPublisher.servedHistoryMode(tid))
 			historyOperationsPublisher.schedule(tid);
-		return reloadEmitted;
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
@@ -4078,28 +4084,22 @@ class App
 	/// task_reload is a hard history-lineage boundary on the wire: clients are
 	/// unsubscribed before it is sent, must discard pre-reload live assumptions,
 	/// and must call request_history to subscribe to the new replayed lineage.
-	package(cydo.server) void emitTaskReload(int tid)
+	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason = TaskReloadReason.exit, string undoAnchor = null)
 	{
-		emitTaskReload(tid, TaskReloadReason.exit);
+		emitTaskReload(tid, reason, undoAnchor, null);
 	}
 
-	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason)
+	private void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor,
+		scope WebSocketAdapter[] awaitingReply)
 	{
-		emitTaskReload(tid, reason, null);
-	}
-
-	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor)
-	{
-		import cydo.foundation.json : toJson;
-
 		if (tid !in tasks)
 			return;
 		jsonlTracker.invalidateLineage(tid);
+		tasks[tid].history.invalidateCheckpoints();
 		tasks[tid].clearSubmissionCorrelationState();
 		clientHub.unsubscribeAll(tid);
 		derivedTextJobs.invalidateSuggestions(tid);
-		clientHub.broadcast(toJson(TaskReloadMessage("task_reload", tid, reason,
-			undoAnchor)));
+		clientHub.broadcastTaskReload(tid, reason, undoAnchor, awaitingReply);
 		taskResources.invalidatePreUndoViews(tid);
 	}
 

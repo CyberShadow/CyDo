@@ -670,7 +670,7 @@ unittest
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string translated, int tid) => translated;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
-	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
+	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations, ulong generation) {};
 	pipeline.host_.onHistorySubscribed = (int tid) {};
 
 	auto ws = new TestWebSocket;

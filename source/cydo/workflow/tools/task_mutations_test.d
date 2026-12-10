@@ -191,12 +191,9 @@ unittest
 			hasLiveBatchOwner: (int) => false,
 			persistResultText: (int, string) {},
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus status, TaskNotificationChange) { task.status = status; },
-			emitTaskReload: (int) {},
-			resetHistoryWatermarkAfterExit: (int) => false,
-			unsubscribeTaskHistorySubscribers: (int) {},
+			resetHistoryWatermarkAfterExit: (int) {},
 			resetHistoryWatermarkOnly: (int) {
 				task.history.reset(watermarkFromPath(path));
-				return false;
 			},
 		));
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
@@ -247,7 +244,7 @@ unittest
 						typeof(HistoryOperationLaunchContext.history.rule).init, access.profile))),
 			invalidateJsonlLineage: (int) {},
 			historyOperationsChanged: (int) {},
-			unsubscribeTaskHistorySubscribers: (int) {},
+
 			emitTaskReload: (int, TaskReloadReason, string) { ++reloads; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			broadcastTaskUpdate: (int) {},

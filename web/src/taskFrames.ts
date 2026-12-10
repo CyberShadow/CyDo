@@ -59,6 +59,7 @@ export const controlDisposition = {
   task_updated: "task",
   title_update: "task",
   task_reload: "task",
+  task_history_resume: "task",
   task_history_start: "task",
   task_history_end: "task",
   suggestion_trace: "task",
@@ -480,6 +481,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "ask_user_draft_updated":
     case "permission_draft_updated":
       return applyPromptDraftUpdate(task, msg);
+    case "task_history_resume":
+      return task;
     case "task_history_start":
       assertHistoryReplyPhase("start", {
         outstanding: task.historyRequests.length,

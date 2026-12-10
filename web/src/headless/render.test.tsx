@@ -186,6 +186,8 @@ function taskAfterExitReload(
     window_start: 0,
     history_length: 0,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   });
   return applyTaskControl(replaying, {
     type: "task_history_end",

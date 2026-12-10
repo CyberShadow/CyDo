@@ -2263,7 +2263,6 @@ unittest
 // the exit sequence.
 unittest
 {
-	import cydo.domain.storage.persistence : LoadedHistory;
 	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
@@ -2272,7 +2271,9 @@ unittest
 	auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
 		UnavailableHistoryKind.context, "claude", "session-1",
 		"The derived history file does not exist"));
+	task.history.reset(Watermark.unreadable());
 
+	import cydo.domain.storage.persistence : LoadedHistory;
 	int reportCount;
 	void reportUnavailableHistory(int tid, const ref TaskHistoryResolution resolution)
 	{
@@ -2312,6 +2313,7 @@ unittest
 // those callers.
 unittest
 {
+	import cydo.domain.storage.persistence : LoadedHistory;
 	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
@@ -2320,11 +2322,14 @@ unittest
 	auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
 		UnavailableHistoryKind.context, "claude", "session-1",
 		"The derived history file does not exist"));
+	task.history.reset(Watermark.unreadable());
 
 	int reportCount;
 	void reportUnavailableHistory(int tid, const ref TaskHistoryResolution resolution)
 	{
 		reportCount++;
+		task.history.reset(Watermark.unreadable());
+		task.history.load((ulong) => LoadedHistory.init);
 	}
 
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -4514,7 +4519,7 @@ version (unittest)
 		bool[int] knownInactive;
 		HistoryEventPipelineHost host;
 		host.getTask = tracker.getTask;
-		host.sendToSubscribed = (int, Data data) {
+		host.sendToSubscribed = (int, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 			auto event = parseJSON(cast(string) data.toGC())["event"];
 			run.broadcastEvents ~= event;
 			run.published ~= claudeContextKeys(event);

@@ -128,6 +128,8 @@ describe("TaskModel", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     expect(model.tasks.get(2)).toMatchObject({
       historyLoaded: false,
@@ -203,6 +205,8 @@ describe("TaskModel", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     model.applyEvent(1, userMessage("Stored prompt"), 1, undefined, {
       base: null,
@@ -230,6 +234,8 @@ describe("TaskModel", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     model.applyEvent(1, message, 1, undefined, { base: null });
     model.applyControl({ type: "task_history_end", tid: 1 });
@@ -259,6 +265,8 @@ describe("TaskModel", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     model.applyEvent(1, message, 4, undefined, { base: null });
     model.applyControl({ type: "task_history_end", tid: 1 });
@@ -446,6 +454,8 @@ it.each([
       window_start: 0,
       history_length: 0,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     expect(model.tasks.get(1)).toMatchObject({
       historyRequests: ["replace"],
@@ -698,6 +708,8 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
         window_start: 0,
         history_length: 2 * count,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
     }
     const copies = measureBatchCopies(() => {

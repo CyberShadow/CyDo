@@ -289,7 +289,7 @@ alias TaskEnvelopes = AliasSeq!(TaskEventEnvelope, TaskEventSeqEnvelope,
 alias ServerControlMessages = AliasSeq!(
 	TaskCreatedMessage, TasksListMessage, TaskUpdatedMessage, TaskPromptsMessage,
 	TaskSettingsMessage, TaskReloadMessage, FocusHintMessage, TitleUpdateMessage,
-	TaskHistoryStartMessage, TaskHistoryEndMessage, WorkspacesListMessage,
+	TaskHistoryStartMessage, TaskHistoryResumeMessage, TaskHistoryEndMessage, WorkspacesListMessage,
 	TaskTypesListMessage, ProjectTaskTypesListMessage, AgentsListMessage,
 	HistoryOperationsMessage, BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent,
 	ErrorMessage, UndoPreviewMessage, UndoResultMessage, SuggestionTraceMessage,

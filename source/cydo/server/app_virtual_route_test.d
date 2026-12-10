@@ -3,6 +3,7 @@ module cydo.server.app_virtual_route_test;
 version (unittest):
 
 import ae.net.asockets : DisconnectType;
+import ae.net.http.websocket : WebSocketAdapter;
 import ae.utils.promise : Promise, resolve;
 import ae.sys.data : Data;
 import configy.attributes : SetInfo;
@@ -19,7 +20,7 @@ import cydo.domain.tasks.model : PendingPermission, ProcessState, TaskData, Task
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
-	ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
+	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
 	TaskCapabilities, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
 	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
@@ -33,6 +34,7 @@ import cydo.workflow.tools.backend : WorkflowToolsHost, makeTestWorkflowToolsBac
 import std.algorithm : canFind, filter, map;
 import std.array : array;
 import std.string : representation;
+import std.typecons : Nullable;
 
 private final class RouteTestAgent : CopilotAgent
 {
@@ -210,7 +212,10 @@ private final class VirtualRouteHistoryFixture
 		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.resourceFeedActivity = (int) {};
 		// Keep the socket subscribed so it observes the installed generation.
-		pipeline.host_.resourceHistoryInvalidated = (int) {};
+		pipeline.host_.resourceHistoryInvalidated = (int id, scope WebSocketAdapter[]) {
+			if (id == tid)
+				syncSubscriptionGeneration();
+		};
 		pipeline.host_.sendToSubscribed = &app.clientHub.sendToSubscribed;
 		pipeline.host_.sendBufferedHistory = &app.clientHub.sendToSubscribedExcept;
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -262,8 +267,15 @@ private final class VirtualRouteHistoryFixture
 		app.taskSessionRunner.registerResourceSession(owner, tid, route);
 		if (!codex)
 			assert(pipeline.resolveResource(tid).requireAccess().isDriverServed);
-		app.clientHub.subscribe(base.socket, tid);
+		syncSubscriptionGeneration();
 		before = base.socket.sent.length;
+	}
+
+	void syncSubscriptionGeneration()
+	{
+		const gen = task.history.deliveryGeneration;
+		base.app.clientHub.recordHistoryDelivery(base.socket, task.tid, gen, 0);
+		base.app.clientHub.subscribe(base.socket, task.tid, Nullable!HistoryOperations.init, gen);
 	}
 
 	void close()
@@ -511,6 +523,7 @@ unittest
 	assert(turn in f.task.history.liveNativeTurnIds);
 
 	f.pipeline.resolveResource(f.task.tid, true);
+	f.syncSubscriptionGeneration();
 	drainNextTicks();
 	assert(f.reads.length == 3 && turn !in f.task.history.liveNativeTurnIds);
 	f.reads[1].fulfill(f.prefix("stale prefix"));
@@ -675,6 +688,7 @@ unittest
 	f.appendReceipt();
 	f.task.resourceMarkerAbsent = true;
 	f.pipeline.resolveResource(f.task.tid, true);
+	f.syncSubscriptionGeneration();
 	drainNextTicks();
 
 	f.assertInstalled(1);
@@ -694,6 +708,7 @@ unittest
 	scope (exit) f.close();
 	f.appendReceipt();
 	f.pipeline.resolveResource(f.task.tid, true);
+	f.syncSubscriptionGeneration();
 	drainNextTicks();
 	assert(f.reads.length == 2);
 	f.reads[0].fulfill(f.prefix("stale prefix"));
@@ -1194,6 +1209,7 @@ unittest
 		if (install == Install.superseded)
 		{
 			f.pipeline.resolveResource(f.task.tid, true);
+			f.syncSubscriptionGeneration();
 			drainNextTicks();
 			assert(f.reads.length == 3);
 			f.reads[1].fulfill(f.prefix("superseded prefix"));
@@ -1230,6 +1246,7 @@ unittest
 			case Install.missing:
 				f.task.resourceMarkerAbsent = true;
 				f.pipeline.resolveResource(f.task.tid, true);
+				f.syncSubscriptionGeneration();
 				drainNextTicks();
 				f.assertInstalled(1);
 				assert(f.task.resourceMissing && f.historyFrames.length == 1);

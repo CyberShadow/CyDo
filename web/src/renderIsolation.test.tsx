@@ -475,6 +475,8 @@ async function mountTranscript(
       window_start: historyWindowStart,
       history_length: historyLength + historyWindowStart,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     for (let i = 0; i < 10; i++) {
       const user = `user-${i}`;
@@ -965,6 +967,8 @@ it("updates only the owning row when nested completion shares its tool ID with e
       window_start: 0,
       history_length: events.length,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     for (const [seq, event] of events.entries()) {
       deliver(tid, event, seq);
@@ -1397,6 +1401,8 @@ it("disables a sent suggestion immediately while older history is replaying", as
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      epoch: "test-epoch",
+      generation: 1,
       outline: [],
       tid,
       total: 44,
@@ -2033,6 +2039,8 @@ async function mountTwoTranscripts() {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     deliver(
       backgroundTid,
@@ -2288,6 +2296,8 @@ it("leaves an owner row idle when a later top-level row completes", async () => 
       window_start: 0,
       history_length: events.length,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
     for (const [seq, event] of events.entries()) {
       deliver(tid, event, seq);
@@ -2388,6 +2398,8 @@ async function mountPaneCapApp({ editable = false, taskCount = 5 } = {}) {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       const event: AgnosticEvent =
         editable && id === tid

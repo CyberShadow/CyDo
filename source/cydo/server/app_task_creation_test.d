@@ -642,6 +642,7 @@ unittest
 	fixture.submissionMessages = null;
 	fixture.submissionTids = null;
 	fixture.socket.sent = null;
+	fixture.app.clientHub.subscribe(fixture.socket, rejectedTid, Nullable!HistoryOperations.init, rejected.history.deliveryGeneration);
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(rejectedTid,
 		"rejected direct first message", "00000000-0000-4000-8000-00000000000d"));
 	drainNextTicks();
@@ -750,7 +751,7 @@ unittest
 	fixture.app.persistence.setTaskType(browserTid, "direct_test");
 	fixture.app.tasks[browserTid].draft = "browser worktree retry draft";
 	fixture.app.persistence.setDraft(browserTid, "browser worktree retry draft");
-	fixture.app.clientHub.subscribe(fixture.socket, browserTid);
+	fixture.app.clientHub.subscribe(fixture.socket, browserTid, Nullable!HistoryOperations.init, fixture.app.tasks[browserTid].history.deliveryGeneration);
 	auto browserMessage = testBrowserSubmission(browserTid,
 		"browser worktree retry message", "00000000-0000-4000-8000-00000000000f");
 	fixture.app.handleUserMessage(fixture.socket, browserMessage);
@@ -877,8 +878,7 @@ unittest
 		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
 		recordChildTerminal: (int tid) => false,
 		resetHistoryWatermarkOnly: &fixture.app.resetHistoryWatermarkOnly,
-		unsubscribeTaskHistorySubscribers: (int) {},
-		emitTaskReload: (int) {},
+
 	));
 	fixture.app.taskSessionRunner = failingRunner;
 
@@ -909,7 +909,7 @@ unittest
 	auto normalTid = fixture.app.createTask("create", projectPath, "claude", "isolated");
 	fixture.app.tasks[normalTid].taskType = "direct_test";
 	fixture.app.persistence.setTaskType(normalTid, "direct_test");
-	fixture.app.clientHub.subscribe(fixture.socket, normalTid);
+	fixture.app.clientHub.subscribe(fixture.socket, normalTid, Nullable!HistoryOperations.init, fixture.app.tasks[normalTid].history.deliveryGeneration);
 	fixture.socket.sent = null;
 	enum normalLaunchNonce = "00000000-0000-4000-8000-000000000010";
 	fixture.app.handleUserMessage(fixture.socket,
@@ -1370,7 +1370,7 @@ unittest
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.runtimeState.registeredAgent("claude");
 
-	fixture.app.clientHub.subscribe(fixture.socket, draftTid);
+	fixture.app.clientHub.subscribe(fixture.socket, draftTid, Nullable!HistoryOperations.init, fixture.app.tasks[draftTid].history.deliveryGeneration);
 	auto previewSendIndex = fixture.session.sendCalls;
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(draftTid, previewContent, "10000000-0000-4000-8000-000000000207"));
@@ -1561,7 +1561,7 @@ unittest
 		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
 		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.none && afterSwitch.system_prompt_template.isNull);
 		assert(afterSwitch.first_message.text.canFind("later binding Blank prompt"));
-		fixture.app.clientHub.subscribe(fixture.socket, amendmentTid);
+		fixture.app.clientHub.subscribe(fixture.socket, amendmentTid, Nullable!HistoryOperations.init, fixture.app.tasks[amendmentTid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(amendmentTid, "description after type switch", "10000000-0000-4000-8000-000000000208"));
@@ -1677,7 +1677,7 @@ unittest
 		type.allowed_agents = SetInfo!(string[])(["test"], true);
 		assert(!resolveTaskAgentPolicy(fixture.app.config, type, task.workspace).allowed.canFind(task.agentName));
 
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
+		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(tid, description, "10000000-0000-4000-8000-000000000209"));
@@ -1733,7 +1733,7 @@ unittest
 
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
+		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020a"));
 		drainNextTicks();
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -1769,7 +1769,7 @@ unittest
 		auto imageOnly = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020c");
 		auto image = fixture.uploadTestDraftPng(tid, imageOnly.correlation_id);
 		imageOnly.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
+		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		fixture.app.handleUserMessage(fixture.socket, imageOnly);
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
@@ -1796,7 +1796,7 @@ unittest
 		auto sends = fixture.session.sendCalls;
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
+		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
 		auto image = fixture.uploadTestDraftPng(tid, imageSend.correlation_id);
 		imageSend.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
@@ -1939,7 +1939,7 @@ unittest
 					app.handleWsMessage(socket, toJson(WsMessage(type: "resume", tid: tid)));
 				else
 				{
-					app.clientHub.subscribe(socket, tid);
+					app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 					app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-000000000210")));
 				}
 			}
@@ -2047,7 +2047,7 @@ unittest
 		drainNextTicks();
 		assert(app.tasks[childTid].status == TaskStatus.failed);
 
-		app.clientHub.subscribe(fixture.socket, childTid);
+		app.clientHub.subscribe(fixture.socket, childTid, Nullable!HistoryOperations.init, app.tasks[childTid].history.deliveryGeneration);
 		enum recovery = "Continue from the browser";
 		app.handleWsMessage(fixture.socket, toJson(testBrowserSubmission(childTid, recovery, "10000000-0000-4000-8000-000000000211")));
 		drainNextTicks();

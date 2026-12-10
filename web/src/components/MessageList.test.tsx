@@ -33,6 +33,9 @@ import {
 
 import { outbox } from "../outbox";
 import {
+  applyTaskControl,
+  enqueueHistoryRequest,
+  reduceTaskEvent,
   reduceUnconfirmedUserMessage,
   insertOptimisticUserInput,
 } from "../taskFrames";
@@ -2933,6 +2936,78 @@ describe("MessageList history window", () => {
     expect(survivor.classList.contains("show-source")).toBe(true);
     expect(survivor).toBe(rows[1]);
   });
+
+  it.each([
+    { epoch: "0123456789abcdef0123456789abcdef", generation: 2 },
+    { epoch: "fedcba9876543210fedcba9876543210", generation: 1 },
+  ])(
+    "remounts replaced rows in lineage $epoch generation $generation",
+    async (replacement) => {
+      stubResizeObserver();
+      const root = roots.create();
+      const initial = makeTaskState(1);
+      const lineage = {
+        epoch: "0123456789abcdef0123456789abcdef",
+        generation: 1,
+      };
+      const load = (
+        task: TaskState,
+        start: number,
+        version: typeof lineage,
+        text: string,
+      ) => {
+        let next = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+          type: "task_history_start",
+          outline: [],
+          tid: task.tid!,
+          ...version,
+          total: 2 - start,
+          history_length: 2,
+          window_start: start,
+          user_before_window: start > 0,
+        });
+        for (let seq = start; seq < 2; seq++) {
+          next = reduceTaskEvent(
+            next,
+            {
+              type: "item/started",
+              item_type: "user_message",
+              item_id: `user-${seq}`,
+              content: [{ type: "text", text: seq === 0 ? "Earlier" : text }],
+            },
+            seq,
+            0,
+            { base: null },
+          );
+        }
+        return applyTaskControl(next, {
+          type: "task_history_end",
+          tid: task.tid!,
+        });
+      };
+
+      const bounded = load(initial, 1, lineage, "Original");
+      renderWindow(root, bounded);
+      const original = root.querySelector(".message-wrapper")!;
+      await act(() => {
+        original.querySelector<HTMLButtonElement>(".view-source-btn")!.click();
+      });
+      expect(original.classList.contains("show-source")).toBe(true);
+
+      const expanded = load(bounded, 0, lineage, "Original");
+      renderWindow(root, expanded);
+      expect(expanded.messages[1]!.id).toBe(bounded.messages[0]!.id);
+      expect(root.querySelectorAll(".message-wrapper")[1]).toBe(original);
+      expect(original.classList.contains("show-source")).toBe(true);
+
+      const replaced = load(expanded, 0, replacement, "Replacement");
+      renderWindow(root, replaced);
+      const row = root.querySelectorAll(".message-wrapper")[1]!;
+      expect(row.textContent).toContain("Replacement");
+      expect(row.classList.contains("show-source")).toBe(false);
+      expect(replaced.messages[1]!.id).not.toBe(expanded.messages[1]!.id);
+    },
+  );
 
   it("keeps the edited row mounted when replay inserts earlier rows", async () => {
     stubResizeObserver();

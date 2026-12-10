@@ -143,6 +143,8 @@ it("displays the configured driver after replaying init from the previous runtim
   );
   const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
+    epoch: "test-epoch",
+    generation: 1,
     outline: [],
     tid,
     total: 1,
@@ -816,6 +818,8 @@ it("starts replay with an empty transcript and counts events carrying history bo
     window_start: 0,
     history_length: 2,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   });
   expect(replay).toMatchObject({
     historyLoaded: false,
@@ -869,6 +873,8 @@ it("resets the transcript on reload and restores omitted prompts when the last F
     window_start: 0,
     history_length: 0,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   } satisfies Parameters<typeof applyTaskControl>[1];
   const end = { type: "task_history_end", tid } as const;
   const first = applyTaskControl(applyTaskControl(pending, start), end);
@@ -909,6 +915,8 @@ function startEmptyHistory(task: TaskState): TaskState {
     window_start: 0,
     history_length: 0,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   });
 }
 
@@ -1180,6 +1188,8 @@ it("does not end the live turn when replaying a historical result", () => {
       window_start: 0,
       history_length: 1,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     },
   );
   expect(
@@ -1410,8 +1420,8 @@ it.each(submissionIdentityCases(optimisticNonce))(
           reportClientError: (message) => {
             throw new Error(message);
           },
-          onTaskMessage: (_tid, ...args) => {
-            task = reduceTaskEvent(task, ...args);
+          onTaskMessage: (_tid, event, seq, ts, refs) => {
+            task = reduceTaskEvent(task, event, seq, ts, refs);
           },
           onUnconfirmedUserMessage: (_tid, ...args) => {
             task = reduceUnconfirmedUserMessage(task, ...args);
@@ -1460,6 +1470,8 @@ it.each([
         window_start: windowStart,
         history_length: 3,
         user_before_window: windowStart > 0,
+        epoch: "test-epoch",
+        generation: 1,
       },
     );
     const beforePatch =

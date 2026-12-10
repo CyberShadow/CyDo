@@ -50,6 +50,7 @@ export class Connection {
         seq?: number,
         ts?: number,
         refs?: HistoryReferences,
+        cursor?: number,
       ) => void)
     | null = null;
   onUnconfirmedUserMessage:
@@ -414,6 +415,7 @@ export class Connection {
     workspace: string,
     maxEvents: number,
     startBefore: number,
+    resume?: RequestHistory["resume"],
   ): boolean {
     const request: RequestHistory = {
       type: "request_history",
@@ -421,6 +423,7 @@ export class Connection {
       workspace,
       ...(maxEvents !== 0 && { max_events: maxEvents }),
       ...(startBefore !== 0 && { start_before: startBefore }),
+      ...(resume !== undefined && { resume }),
     };
     return this.send(request);
   }

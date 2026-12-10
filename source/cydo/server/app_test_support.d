@@ -684,7 +684,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		});
 		scope (failure) socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
-		app.clientHub.subscribe(socket, tid);
+		app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		app.tasks[tid].processQueue = new TaskProcessQueue(
 			(ProcessState state) { return resolve(state); },
 			ProcessState.Alive,
@@ -756,11 +756,14 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			},
 			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
 			seedClaudePromptVerdict: &app.jsonlTracker.seedClaudePromptVerdict,
-			sendToSubscribed: &captureSubmission,
-			sendBrowserSubmissionReceipt: (WebSocketAdapter origin, int id, Data data, bool publishLive) {
+			sendToSubscribed: (int id, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
+				captureSubmission(id, data);
+				if (onEnqueued !is null) onEnqueued();
+			},
+			sendBrowserSubmissionReceipt: (WebSocketAdapter origin, int id, Data data, bool publishLive, ulong generation) {
 				if (publishLive)
 					captureSubmission(id, data);
-				app.sendBrowserSubmissionReceipt(origin, id, data, publishLive);
+				app.sendBrowserSubmissionReceipt(origin, id, data, publishLive, generation);
 			},
 			normalizeKnownSystemMessageMeta: (string translated, int) => translated,
 			noteLiveBoundaryCandidate: (int broadcastTid, size_t seq, string event,
@@ -777,8 +780,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return app.planHistoryBroadcast(broadcastTid, event);
 			},
 			isSubscribed: &app.clientHub.isSubscribed,
-			subscribe: (WebSocketAdapter ws, int id, Nullable!HistoryOperations operations) {
-				app.clientHub.subscribe(ws, id, operations);
+			subscribe: (WebSocketAdapter ws, int id, Nullable!HistoryOperations operations, ulong generation) {
+				app.clientHub.subscribe(ws, id, operations, generation);
 			},
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -907,6 +910,7 @@ JSONL";
 				HistoryAccess(agent, profile, td.agentSessionId, path));
 		});
 		td.history.reset(watermarkFromPath(path));
+		fixture.app.clientHub.subscribe(fixture.socket, fixture.tid, Nullable!HistoryOperations.init, td.history.deliveryGeneration);
 		assert(!td.history.isLoaded);
 		verify(fixture);
 	}
@@ -932,7 +936,7 @@ JSONL";
 			auto observer = new TestWebSocket();
 			scope(exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
 			registerTestWebSocket(fixture.app, observer);
-			fixture.app.clientHub.subscribe(observer, fixture.tid);
+			fixture.app.clientHub.subscribe(observer, fixture.tid, Nullable!HistoryOperations.init, fixture.app.tasks[fixture.tid].history.deliveryGeneration);
 
 			submitBrowserTestMessage(fixture, nonce);
 			assertBrowserDuplicate(fixture, nonce);
@@ -995,6 +999,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
 	task.agentName = "test";
+	app.clientHub.unsubscribeAll(tid);
 	task.history.reset(Watermark.driverServed());
 	auto agent = new DriverHistoryTestAgent;
 	auto access = HistoryAccess.driverServed(agent,
@@ -1622,12 +1627,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		resetHistoryWatermarkOnly: (int tid) {
 			fixture.app.tasks[tid].history.reset(Watermark.none());
-			return false;
 		},
 		resetHistoryWatermarkAfterExit: (int tid) {
 			fixture.app.tasks[tid].history.reload(Watermark.none());
 			historyReset = true;
-			return false;
+			fixture.app.emitTaskReload(tid);
 		},
 		touchAndPersistLastActive: (int tid) {},
 		transitionTask: (int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -1643,10 +1647,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		persistResultText: (int tid, string resultText) {
 			fixture.app.persistence.setResultText(tid, resultText);
 		},
-		emitTaskReload: (int tid) {
-			if (checkWireOrder)
-				fixture.app.emitTaskReload(tid);
-		},
 		ensureHistoryLoadedForExit: delegate Nullable!TaskHistoryResolution(int tid) {
 			assert(copilotAsk, "Driver-served exit must skip file history loading");
 			return Nullable!TaskHistoryResolution.init;
@@ -1659,7 +1659,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			launchDiagnosticBody = body;
 		},
 
-		unsubscribeTaskHistorySubscribers: (int tid) {},
 		stopJsonlWatch: (int tid) {},
 		shuttingDown: () => shuttingDown,
 		taskTypeCatalog: fixture.app.taskTypeCatalog,
@@ -1720,7 +1719,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	}
 	if (scenario == "send then delete")
 	{
-		fixture.app.clientHub.subscribe(fixture.socket, createdTid);
+		fixture.app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(createdTid, "pending message", "00000000-0000-4000-8000-000000000101"));
 		auto deletingQueue = task.processQueue;
@@ -1736,7 +1735,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		bool atomic = scenario == "atomic create then end";
 		if (!atomic)
 		{
-			fixture.app.clientHub.subscribe(fixture.socket, createdTid);
+			fixture.app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 			fixture.app.handleUserMessage(fixture.socket,
 				testBrowserSubmission(createdTid, "first Codex message", "00000000-0000-4000-8000-000000000102"));
 		}
@@ -2677,6 +2676,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assert(!task.turns.endRequested && !task.processQueue.deadPending && old.closes == 0);
 				assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.end_requested);
+				app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, task.history.deliveryGeneration);
 				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "new session",
 					"00000000-0000-4000-8000-000000000252"));
 				drainNextTicks();
@@ -3064,7 +3064,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto request = WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task));
 			if (scenario == "pending-successor-kill-wire")
 				task.relationType = "subtask";
-			fixture.app.clientHub.subscribe(sender, createdTid);
+			fixture.app.clientHub.subscribe(sender, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 			fixture.app.handleUserMessage(sender,
 				testBrowserSubmission(createdTid, "preserve in draft", nonce));
 			drainNextTicks();
@@ -3108,7 +3108,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(relevant == ["task_reload", "session_ended"], to!string(relevant));
 			assert(submissionRejectionCount(fixture.socket.sent) == 0);
 			assert(nonce !in task.inFlightUiNonceLineage);
-			fixture.app.clientHub.subscribe(fixture.socket, createdTid);
+			fixture.app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 			fixture.app.handleUserMessage(fixture.socket, replay);
 			drainNextTicks();
 			assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -3265,11 +3265,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		auto tab = new TestWebSocket;
 		scope (exit) tab.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(fixture.app, tab);
-		fixture.app.clientHub.subscribe(tab, createdTid);
+		fixture.app.clientHub.subscribe(tab, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 		auto request = WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task));
 		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
 		{
-			fixture.app.clientHub.subscribe(tab, createdTid);
+			fixture.app.clientHub.subscribe(tab, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 			fixture.app.handleUserMessage(tab, testBrowserSubmission(createdTid, "stale tab prompt", nonce));
 		}
 		void resume()
@@ -3609,7 +3609,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (reset || scenario == "kill after send")
 			{
 				auto oldCount = latestSession.sendCalls;
-				fixture.app.clientHub.subscribe(fixture.socket, createdTid);
+				fixture.app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 				fixture.app.handleUserMessage(fixture.socket,
 					testBrowserSubmission(createdTid, "stale tab prompt", "00000000-0000-4000-8000-000000000106"));
 				drainNextTicks();
@@ -3903,11 +3903,9 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		broadcastTaskCreated: (TaskCreatedMessage message) { app.clientHub.broadcast(toJson(message)); },
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		invalidateJsonlLineage: &app.jsonlTracker.invalidateLineage,
-		resetSubmissionLineage: &app.resetSubmissionLineage,
-		unsubscribeTaskHistorySubscribers: &app.clientHub.unsubscribeAll,
-		emitTaskReload: (int id, TaskReloadReason reason, string anchor) {
+		resetSubmissionLineage: (int id, Watermark watermark, TaskReloadReason reason, string anchor) {
 			++reloads;
-			app.emitTaskReload(id, reason, anchor);
+			app.resetSubmissionLineage(id, watermark, reason, anchor);
 		},
 	));
 	driver.session.onTranscriptRows = (const(string)[] rows) {
@@ -4067,7 +4065,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 			auto sender = new TestWebSocket;
 			scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
 			registerTestWebSocket(app, sender);
-			app.clientHub.subscribe(sender, tid);
+			app.clientHub.subscribe(sender, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 			enum correlation = "00000000-0000-4000-8000-000000000003";
 			app.handleUserMessage(sender, WsMessage(type: "message", tid: tid, correlation_id: correlation));
 			assert(sender.sent.length == 2);
@@ -4082,7 +4080,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 
 	assert(td.nativeUndoState == NativeUndoState.idle);
 	assert(reloads == 1 && wireCount("task_reload") == 1 && wireCount("undo_result") == 1);
-	assert(td.history.generation == generation + 1);
+	assert(td.history.generation > generation);
 	assert(td.history.watermark.maxBytes == rewound.length);
 	assert(promptGenerations == [td.history.generation]);
 	app.historyPipeline.ensureHistoryLoaded(tid);
@@ -4583,7 +4581,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			isSubscribed: &app.clientHub.isSubscribed,
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
-			subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations) {},
+			subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations, ulong generation) {},
 			onHistorySubscribed: (int taskId) {},
 			injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 			broadcastHistoryOperations: (int taskId) {},
@@ -4788,8 +4786,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
 		resetHistoryWatermarkOnly: &app.resetHistoryWatermarkOnly,
-		unsubscribeTaskHistorySubscribers: (int) {},
-		emitTaskReload: (int) {},
+
 		transitionTaskFrom: &app.transitionTask,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
 
@@ -5134,7 +5131,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure(bo
 	auto send = testBrowserSubmission(tid, prompt, nonce);
 	if (savedDraft)
 	{
-		app.clientHub.subscribe(fixture.socket, tid);
+		app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		assert(task.status == TaskStatus.pending);
 		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_draft",
 			tid: tid, content: JSONFragment(toJson(prompt)))));
@@ -5561,7 +5558,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	next.history.reset(Watermark.none());
 	next.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
 	auto message = testBrowserSubmission(nextTid, "follow-up", "00000000-0000-4000-8000-000000000078");
-	app.clientHub.subscribe(fixture.socket, nextTid);
+	app.clientHub.subscribe(fixture.socket, nextTid, Nullable!HistoryOperations.init, app.tasks[nextTid].history.deliveryGeneration);
 	app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);

@@ -2216,6 +2216,9 @@ unittest
 		},
 		setAgentSessionId: (int id, string sessionId) { app.persistence.setAgentSessionId(id, sessionId); },
 		makeProcessQueueSF: &app.makeProcessQueueSF,
+		emitTaskReload: (int id, TaskReloadReason reason, string anchor) {
+			assert(id == forkTid && reason == TaskReloadReason.history_lineage && anchor is null);
+		},
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
@@ -2417,11 +2420,11 @@ unittest
 			assert(reads == 2 && resource.id in session.children);
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int tid) {
+		resourceHistoryInvalidated: (int tid, WebSocketAdapter[]) {
 			++invalidations;
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
-		sendToSubscribed: (int, Data) {},
+		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
 		resourceFeedActivity: (int) {},
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -2483,7 +2486,7 @@ unittest
 			++reads;
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int) { assert(0, "Discovery must not invalidate the loaded prefix"); },
+		resourceHistoryInvalidated: (int, WebSocketAdapter[]) { assert(0, "Discovery must not invalidate the loaded prefix"); },
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
@@ -2915,7 +2918,7 @@ unittest
 		string[] entries;
 		TaskActionDecision[] handlerDecisions;
 		Nullable!TaskActionDecision gateDecision;
-		app.clientHub.subscribe(fixture.socket, tid);
+		app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		app.interceptTaskCommand = (string command, Nullable!TaskActionDecision decision) {
 			if (command == "message" && !admission.decide(A.send).admitted)
 				return false;

@@ -471,6 +471,8 @@ function replyWithEmptyHistory(
     window_start: 0,
     history_length: 0,
     user_before_window: false,
+    epoch: "test-epoch",
+    generation: 1,
   });
   connection.onControlMessage?.({ type: "task_history_end", tid });
 }
@@ -1360,6 +1362,8 @@ describe("submission acknowledgement routing", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       deliverFixtureEvent(
         connection.onTaskMessage,
@@ -2202,6 +2206,8 @@ describe("submission acknowledgement routing", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       connection.onTaskMessage?.(
         61,
@@ -6996,6 +7002,8 @@ describe("submission acknowledgement routing", () => {
           window_start: 1,
           history_length: 2,
           user_before_window: true,
+          epoch: "test-epoch",
+          generation: 1,
         });
         historyEvent(2);
         connection.onControlMessage?.({ type: "task_history_end", tid });
@@ -7010,6 +7018,8 @@ describe("submission acknowledgement routing", () => {
           window_start: 0,
           history_length: 2,
           user_before_window: false,
+          epoch: "test-epoch",
+          generation: 1,
         });
       });
       testState.hidden = false;
@@ -7480,6 +7490,8 @@ describe("submission acknowledgement routing", () => {
             window_start: 1,
             history_length: 2,
             user_before_window: true,
+            epoch: "test-epoch",
+            generation: 1,
           });
           historyEvent(2);
           connection.onControlMessage?.({ type: "task_history_end", tid });
@@ -7541,6 +7553,8 @@ describe("submission acknowledgement routing", () => {
             window_start: 0,
             history_length: 2,
             user_before_window: false,
+            epoch: "test-epoch",
+            generation: 1,
           });
         });
         testState.hidden = false;
@@ -9614,6 +9628,8 @@ describe("submission acknowledgement routing", () => {
         window_start: 0,
         history_length: 0,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
     });
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
@@ -9702,6 +9718,8 @@ describe("submission acknowledgement routing", () => {
         window_start: 0,
         history_length: count,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       await flushAnimationFrames();
       const start = manager!.getByTid(71)!;
@@ -9921,6 +9939,8 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_history_start",
+        epoch: "test-epoch",
+        generation: 1,
         outline: [],
         tid,
         total: 1,
@@ -11965,6 +11985,8 @@ describe("submission acknowledgement routing", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       const event = {
         type: "item/started",
@@ -12505,6 +12527,8 @@ describe("submission acknowledgement routing", () => {
           window_start: 0,
           history_length: 0,
           user_before_window: false,
+          epoch: "test-epoch",
+          generation: 1,
         });
         connection.onControlMessage?.({ type: "task_history_end", tid: 71 });
       });

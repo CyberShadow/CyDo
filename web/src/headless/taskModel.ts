@@ -132,6 +132,7 @@ export class TaskModel {
       case "cydo/submission_duplicate":
       case "title_update":
       case "task_reload":
+      case "task_history_resume":
       case "task_history_start":
       case "task_history_end":
       case "suggestion_trace":

@@ -16,6 +16,7 @@ const controlMessageTypes = {
   task_reload: true,
   title_update: true,
   task_history_start: true,
+  task_history_resume: true,
   task_history_end: true,
   task_state: true,
   workspaces_list: true,
@@ -269,6 +270,7 @@ interface FrameHandlers {
         seq?: number,
         ts?: number,
         refs?: HistoryReferences,
+        cursor?: number,
       ) => void)
     | null;
   onUnconfirmedUserMessage:
@@ -435,10 +437,19 @@ export function dispatchServerFrame(
       );
     } else if (ordinary) {
       const ts =
-        typeof envelope.ts === "number" && envelope.ts !== 0
-          ? envelope.ts
-          : undefined;
-      if (accept()) handlers.onTaskMessage?.(tid, ordinary, seq, ts, refs);
+        typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined;
+      const cursor = raw.cursor;
+      if (
+        cursor !== undefined &&
+        (ordinary.type !== "item/delta" ||
+          seq === undefined ||
+          typeof cursor !== "number" ||
+          !Number.isSafeInteger(cursor) ||
+          cursor < 0)
+      )
+        throw new Error("Invalid history cursor");
+      if (accept())
+        handlers.onTaskMessage?.(tid, ordinary, seq, ts, refs, cursor);
     } else {
       if (!accept(null)) return;
       handlers.reportClientError(

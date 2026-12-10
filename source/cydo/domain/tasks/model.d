@@ -11,6 +11,8 @@ struct ProjectRepoResolution
 
 private ProjectRepoResolution[string] projectRepoResolutionCache;
 
+import core.atomic : atomicOp;
+
 import std.datetime.systime : SysTime;
 
 import ae.sys.data : Data;
@@ -450,15 +452,21 @@ unittest
 	assertThrown!AssertError(fresh.observe("run", ResourceRunState.unknown));
 }
 
+private shared ulong nextHistoryGeneration;
+
 struct HistoryStore
 {
 	import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
+	// Store generation guards async loads and lineage work. Reload can
+	// invalidate delivery without replacing the underlying store.
 	private ulong generation_;
+	private ulong deliveryGeneration_;
 	private bool delivered_;
 	package(cydo) ContextOrder contextOrder;
 	/// A generation identifies a replay. After it changes, replay from scratch.
 	/// The replayed content may differ even within the same conversation lineage.
 	@property ulong generation() const { return generation_; }
+	@property ulong deliveryGeneration() const { return deliveryGeneration_; }
 	private ulong lineage_;
 	/// The identity of the conversation, independent of any particular replay.
 	@property ulong lineage() const { return lineage_; }
@@ -481,6 +489,8 @@ private:
     const(int)[][size_t] confirmedBases_;
     JSONFragment[size_t] ask_;
     UserConsumption[size_t] userConsumption_;
+    ulong[size_t] deltaLength_;
+    ulong[][size_t] issued_;
 
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
@@ -596,6 +606,15 @@ private:
             hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
             if (persistedUserUuid.length)
                 persistedUserIdentities_[persistedUserUuid] = true;
+            auto envelope = cast(const(char)[]) bytes;
+            if (envelope.length && envelope[0] == '{')
+            {
+                @JSONPartial static struct Delta { @JSONOptional string type; @JSONOptional JSONFragment content; }
+                @JSONPartial static struct Envelope { Nullable!Delta event; }
+                auto event = jsonParse!Envelope(envelope).event;
+                if (!event.isNull && event.get.type == "item/delta")
+                    deltaLength_[seq] = jsonParse!string(event.get.content.json).length;
+            }
         });
         base_ ~= base.primary;
         rowBases_ ~= base.row;
@@ -842,8 +861,7 @@ public:
 
     /// Replace the most recently appended event (pending if deferred, history if loaded).
     /// Used by mergeStreamingDelta to merge streaming item/delta chunks in-place.
-    /// The replacement must preserve indexed user identity fields.
-    void replaceLastEvent(Data event)
+    void replaceLastEvent(Data event, Nullable!ulong deltaLength = Nullable!ulong.init)
     {
         assertInitialized();
         if (!isLoaded)
@@ -853,7 +871,35 @@ public:
             return;
         }
         assert(history_.length > 0, "replaceLastEvent: no history events");
-        replaceAt(history_.length - 1, event);
+        auto seq = history_.length - 1;
+        replaceAt(seq, event);
+        if (!deltaLength.isNull)
+            deltaLength_[seq] = deltaLength.get;
+    }
+
+    Nullable!ulong deltaLengthAt(size_t seq) const
+    {
+        if (auto length = seq in deltaLength_)
+            return Nullable!ulong(*length);
+        return Nullable!ulong.init;
+    }
+
+    void issueCursor(size_t seq, ulong cursor)
+    {
+        import std.array : insertInPlace;
+        import std.range : assumeSorted;
+
+        assert(cursor <= deltaLengthAt(seq).get);
+        ref cursors = issued_.require(seq);
+        auto index = assumeSorted(cursors).lowerBound(cursor).length;
+        if (index == cursors.length || cursors[index] != cursor)
+            cursors.insertInPlace(index, cursor);
+    }
+
+    bool isIssued(size_t seq, ulong cursor) const
+    {
+        import std.range : assumeSorted;
+        return assumeSorted(issued_.get(seq, null)).contains(cursor);
     }
 
     size_t appendBoundaryPatch(Data patch, size_t target)
@@ -925,6 +971,14 @@ public:
 		reload(wm);
 	}
 
+	// A published reload invalidates resume points even when the store and
+	// any in-progress driver load are preserved.
+	void invalidateCheckpoints()
+	{
+		deliveryGeneration_ = atomicOp!"+="(nextHistoryGeneration, 1UL);
+		issued_ = null;
+	}
+
 	/// Start a new replay generation within the current lineage. For replay
 	/// guarantees, releasing idle history is equivalent to restarting the
 	/// backend for this task. Anything a restart could change or drop may
@@ -960,6 +1014,8 @@ public:
 			takeRetainedReceipts());
 		return announce;
 	}
+
+	package(cydo) bool hasPendingResourceReload() const { return resourceReloadPending_; }
 
 	package(cydo) bool takeResourceReload()
 	{
@@ -1001,7 +1057,8 @@ public:
 	private void resetState(Watermark wm, State state, RetainedEvent[] retained = null)
 	{
 		retainedIndices_ = null;
-		generation_++;
+		generation_ = atomicOp!"+="(nextHistoryGeneration, 1UL);
+		deliveryGeneration_ = generation_;
 		delivered_ = false;
 		contextOrder = ContextOrder.init;
         history_ = DataVec();
@@ -1021,6 +1078,8 @@ public:
         confirmedBases_ = null;
         ask_ = null;
         userConsumption_ = null;
+        deltaLength_ = null;
+        issued_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
@@ -1356,9 +1415,10 @@ unittest
 	auto generation = history.generation;
 	auto lineage = history.lineage;
 	history.reload(Watermark.none());
-	assert(history.generation == generation + 1 && history.lineage == lineage);
+	assert(history.generation > generation && history.lineage == lineage);
+	auto reloaded = history.generation;
 	history.reset(Watermark.none());
-	assert(history.generation == generation + 2 && history.lineage == lineage + 1);
+	assert(history.generation > reloaded && history.lineage == lineage + 1);
 }
 
 alias TaskWakeWrite = Promise!void delegate(AgentSession target);
@@ -3960,7 +4020,7 @@ unittest
         prefix.history ~= start;
         return prefix;
     });
-    live.replaceLastEvent(coalesced);
+    live.replaceLastEvent(coalesced, Nullable!ulong(2));
     assert(live.baseAt(seq) == base);
     live.foldBoundary(seq, delta);
     assert(live.baseAt(seq) == base);
@@ -4345,4 +4405,16 @@ unittest
     history.reload(Watermark.none());
     history.appendLive(target, null);
     history.foldBoundaryBeforeDelivery(0, target);
+}
+
+@("history generations identify one store incarnation process-wide")
+unittest
+{
+    HistoryStore first, second;
+    first.reset(Watermark.none());
+    second.reset(Watermark.none());
+    const firstGeneration = first.generation;
+    assert(firstGeneration != second.generation);
+    first.reset(Watermark.none());
+    assert(first.generation != firstGeneration && first.generation != second.generation);
 }

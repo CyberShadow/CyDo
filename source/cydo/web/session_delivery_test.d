@@ -33,6 +33,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig;
 import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
+import cydo.protocol : HistoryOperations;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.domain.tasks.yield_gate : YieldGate;
@@ -378,13 +379,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				onHistorySubscribed: (int tid) {},
 			));
 			addTestClient(hub, ws);
-			hub.subscribe(ws, 2);
+			hub.subscribe(ws, 2, Nullable!HistoryOperations.init, child.history.generation);
 			host.resetHistoryWatermarkAfterExit = (int tid) {
 				child.history.reset(Watermark.none());
-				hub.unsubscribeAll(tid);
-				return false;
-			};
-			host.emitTaskReload = (int tid) {
 				hub.unsubscribeAll(tid);
 				hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
 			};
@@ -1291,7 +1288,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	addTestClient(hub, ws);
-	hub.subscribe(ws, 1);
+	hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
 	int startupHistoryResets;
 	int historyUnsubscriptions;
 	int historyReloads;
@@ -1304,6 +1301,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, path));
 	}
 	task.history.reset(Watermark.none());
+	hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: runner.host_.getTask,
 		planBroadcast: (int tid, TranslatedEvent event) => HistoryBroadcastPlan.init,
@@ -1343,11 +1341,16 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		resetHistoryWatermarkOnly = (int tid) {
 			startupHistoryResets++;
 			task.history.reset(deferredReset ? Watermark.atBytes(42) : Watermark.none());
-			return false;
+			historyUnsubscriptions++;
+			hub.unsubscribeAll(tid);
+			historyReloads++;
+			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
 		};
 		resetHistoryWatermarkAfterExit = (int tid) {
 			task.history.reset(Watermark.none());
-			return false;
+			hub.unsubscribeAll(tid);
+			historyReloads++;
+			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
 		};
 		persistResultText = (int tid, string result) { publications ~= "result:" ~ result; };
 		transitionTask = &lifecycle.transitionTask;
@@ -1355,14 +1358,9 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
 		appendTaskEvent = &historyPipeline.appendTaskEvent;
 
-		unsubscribeTaskHistorySubscribers = (int tid) { historyUnsubscriptions++; hub.unsubscribeAll(tid); };
 		recordChildTerminal = (int tid) {
 			terminalOutcomes ~= task.status;
 			return true;
-		};
-		emitTaskReload = (int tid) {
-			historyReloads++;
-			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
 		};
 	}
 
@@ -1734,7 +1732,7 @@ unittest
 		scope(exit)
 			ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		addTestClient(hub, ws);
-		hub.subscribe(ws, 1);
+		hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
 		with (runner.host_)
 		{
 
@@ -1764,15 +1762,15 @@ unittest
 			resetHistoryWatermarkOnly = (int tid) {
 				++watermarkOnlyResets;
 				task.history.reset(Watermark.init);
-				return false;
+				hub.unsubscribeAll(tid);
+				++reloads;
 			};
 			resetHistoryWatermarkAfterExit = (int tid) {
 				++fullHistoryResets;
 				task.history.reset(Watermark.init);
-				return false;
+				hub.unsubscribeAll(tid);
+				++reloads;
 			};
-			unsubscribeTaskHistorySubscribers = &hub.unsubscribeAll;
-			emitTaskReload = (int tid) { ++reloads; };
 		}
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
 			ProcessState.Dead);
@@ -1831,7 +1829,7 @@ unittest
 				assert(task.status == TaskStatus.failed && task.applyCodexUndoStopStatus !is null);
 				task.history.noteLiveNativeTurn("turn-before-revert");
 				rejectBusyCodexRevertForTest(task);
-				assert(task.history.generation == generation + 1);
+				assert(task.history.generation > generation);
 				assert(task.history.liveNativeTurnIds.length == 0);
 				assert(task.status == TaskStatus.failed && task.resultText == failure);
 				assert(persistedStatus == "failed" && persistedResult == failure);

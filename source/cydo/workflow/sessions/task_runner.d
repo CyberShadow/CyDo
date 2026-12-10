@@ -563,12 +563,10 @@ struct TaskSessionRunnerHost
 	/// The CLI cancelled a `can_use_tool` request it is no longer waiting on.
 	void delegate(int tid, string toolUseId) withdrawToolPermissionPrompt;
 	void delegate(int tid) cancelExitBackgroundWork;
-	/// Returns true when the reset already emitted a task reload (unavailable
-	/// history), so the caller must not emit a redundant one.
-	bool delegate(int tid) resetHistoryWatermarkOnly;
-	bool delegate(int tid) resetHistoryWatermarkAfterExit; /// ditto
+	/// Reset the watermark and reload task history on subscribed clients.
+	void delegate(int tid) resetHistoryWatermarkOnly;
+	void delegate(int tid) resetHistoryWatermarkAfterExit;
 	void delegate(int tid) forgetClaudePromptVerdict;
-	void delegate(int tid) unsubscribeTaskHistorySubscribers;
 	void delegate(int tid) touchAndPersistLastActive;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) transitionTask;
@@ -582,7 +580,6 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, YieldGateFinding finding) requestYieldGateRetry;
 	void delegate(int tid) spawnContinuation;
 	void delegate(int tid) spawnOnYieldContinuation;
-	void delegate(int tid) emitTaskReload;
 	void delegate(int tid, const(string)[] rows) ingestTranscriptRows;
 	void delegate(int tid) startJsonlWatch;
 	/// Returns the resolution used, or null when history was already loaded
@@ -3756,10 +3753,7 @@ public:
 			if (reportStartupFailure)
 				resetFailedStartupHistory(tid);
 			else if (!revertOwnsHistory && !current.undoStopInProgress)
-			{
-				if (!host_.resetHistoryWatermarkAfterExit(tid))
-					host_.emitTaskReload(tid);
-			}
+				host_.resetHistoryWatermarkAfterExit(tid);
 
 			current = host_.getTask(tid);
 			if (current is null)
@@ -3951,10 +3945,7 @@ public:
 
 	private void resetFailedStartupHistory(int tid)
 	{
-		auto reloadEmitted = host_.resetHistoryWatermarkOnly(tid);
-		host_.unsubscribeTaskHistorySubscribers(tid);
-		if (!reloadEmitted)
-			host_.emitTaskReload(tid);
+		host_.resetHistoryWatermarkOnly(tid);
 	}
 
 	private Promise!ProcessState transitionToAlive(int tid)
@@ -5662,7 +5653,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 					JSONFragment input) { assert(0, "unexpected call"); },
 				withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
 				cancelExitBackgroundWork: (int tid) {},
-				resetHistoryWatermarkAfterExit: (int tid) => false,
+				resetHistoryWatermarkAfterExit: (int tid) {},
 				recordChildTerminal: (int tid) => false,
 				persistResultText: (int tid, string resultText) {},
 				persistYieldedOutcome: (int tid, string resultText) {},
@@ -5675,7 +5666,6 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 					TaskNotificationChange notification) {
 					tasks[tid].status = to;
 				},
-				emitTaskReload: (int tid) {},
 				shuttingDown: () => shutdownInProgress,
 				taskTypeCatalog: catalog,
 			));
@@ -5759,7 +5749,6 @@ unittest
 				assert(tid == 1 && subject == "Agent startup failed" && body == markdownLiteral(session.startupFailure));
 				++diagnostics;
 			};
-			runner.host_.unsubscribeTaskHistorySubscribers = (int tid) {};
 			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			bool publishedEnding;
 			runner.host_.publishTaskSnapshot = (int tid) { publishedEnding |= task.ending; };
@@ -6123,7 +6112,6 @@ unittest
 				assert(subject == "Agent startup failed" && body == failure);
 				++diagnostics;
 			};
-			runner.host_.unsubscribeTaskHistorySubscribers = (int tid) {};
 			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			session.onEnding = (EndingCause cause, string reason) {
 				assert(cause == EndingCause.startupFailed && reason == failure);
@@ -7835,9 +7823,8 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	host.closeToolCalls = (int tid) {};
 	host.openToolCalls = (int tid) {};
 	host.cancelExitBackgroundWork = (int tid) {};
-	host.resetHistoryWatermarkAfterExit = (int tid) => false;
+	host.resetHistoryWatermarkAfterExit = (int tid) {};
 	host.touchAndPersistLastActive = (int tid) {};
-	host.emitTaskReload = (int tid) {};
 	host.ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
 	host.finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
 	host.stopJsonlWatch = (int tid) {};
@@ -8088,13 +8075,11 @@ unittest
 		cancelExitBackgroundWork = (int tid) {};
 		resetHistoryWatermarkAfterExit = (int tid) {
 			task.history.reset(Watermark.init);
-			return false;
 		};
 		persistResultText = (int tid, string result) {};
 		transitionTaskFrom = (int tid, TaskStatus[] expectedFrom, TaskStatus status,
 			TaskNotificationChange notification) { task.status = status; };
 		recordChildTerminal = (int tid) => true;
-		emitTaskReload = (int tid) {};
 	}
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
 		ProcessState.Dead);
@@ -8164,7 +8149,7 @@ unittest
 		failSessionQuestionsOnExit = (int, bool) {};
 		failPendingPermissionPromptOnExit = (int) {};
 		cancelExitBackgroundWork = (int) {};
-		resetHistoryWatermarkAfterExit = (int) => true;
+		resetHistoryWatermarkAfterExit = (int) {};
 		recordChildTerminal = (int) => true;
 	}
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
@@ -8459,14 +8444,11 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			resetHistoryWatermarkOnly = (int tid) {
 				++startupResets;
 				tasks[tid].history.reset(Watermark.init);
-				return false;
 			};
 			resetHistoryWatermarkAfterExit = (int tid) {
 				++exitResets;
 				tasks[tid].history.reset(Watermark.init);
-				return false;
 			};
-			emitTaskReload = (int tid) {};
 			transitionTaskFrom = &lifecycle.transitionTask;
 			recordChildTerminal = (int tid) { ++terminalCalls; return true; };
 			appendTaskDiagnostic = (int tid, string subject, string body) {
@@ -8474,7 +8456,6 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 				diagnosticBodies ~= body;
 			};
 
-			unsubscribeTaskHistorySubscribers = (int tid) {};
 		}
 
 		enum tid = 1;
@@ -8706,9 +8687,7 @@ unittest
 					persistResultText = (int tid, string result) {
 						assert(false, "Unexpected separate result write");
 					};
-					resetHistoryWatermarkOnly = (int tid) => false;
-					unsubscribeTaskHistorySubscribers = (int tid) {};
-					emitTaskReload = (int tid) {};
+					resetHistoryWatermarkOnly = (int tid) {};
 					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange notification) {
 						assert(failsDuringFinalization && to == TaskStatus.failed);
@@ -9251,9 +9230,8 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			};
 			failPendingPermissionPromptOnExit = (int tid) {};
 			cancelExitBackgroundWork = (int tid) {};
-			resetHistoryWatermarkAfterExit = (int tid) => false;
-			resetHistoryWatermarkOnly = (int tid) => false;
-			unsubscribeTaskHistorySubscribers = (int tid) {};
+			resetHistoryWatermarkAfterExit = (int tid) {};
+			resetHistoryWatermarkOnly = (int tid) {};
 			persistResultText = (int tid, string result) {};
 			persistYieldedOutcome = (int tid, string result) {};
 			transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
@@ -9272,7 +9250,6 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			appendTaskDiagnostic = (int tid, string subject, string body) {
 				diagnostics ~= subject ~ "\n" ~ body;
 			};
-			emitTaskReload = (int tid) {};
 			sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) {
 				assert(target is runner.sessionForTask(tid));
 				nudges ~= notice;
@@ -9700,8 +9677,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 				}
 				throw new Exception("Controlled launch failure");
 			},
-			resetHistoryWatermarkOnly: id => true,
-			unsubscribeTaskHistorySubscribers: (int id) {},
+			resetHistoryWatermarkOnly: (int id) {},
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				assert(from.canFind(task.status));
 				task.status = to;
@@ -10029,7 +10005,7 @@ unittest
 		},
 		resourceFeedActivity: (int) {},
 		publishTaskSnapshot: (int) {},
-		sendToSubscribed: (int, Data) {},
+		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
 	));
 	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &lookup,

@@ -1174,6 +1174,7 @@ describe("Connection client behavior", () => {
       4,
       9,
       expect.objectContaining({ base: 3 }),
+      undefined,
     );
   });
   it("sends a request to background the specified tool call", () => {
@@ -1246,6 +1247,74 @@ describe("Connection client behavior", () => {
       tid: 7,
       workspace: "",
     });
+  });
+
+  it.each([undefined, 0, 12])(
+    "serializes a resume checkpoint with cursor %s",
+    (cursor) => {
+      const conn = new Connection();
+      conn.connect();
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
+      const resume = {
+        epoch: "0123456789abcdef0123456789abcdef",
+        generation: 19,
+        length: 4,
+        window_start: 2,
+        ...(cursor === undefined ? {} : { cursor }),
+      };
+
+      conn.requestHistory(7, "local", 20, 0, resume);
+
+      expect(ws.send).toHaveBeenCalledExactlyOnceWith(
+        JSON.stringify({
+          type: "request_history",
+          tid: 7,
+          workspace: "local",
+          max_events: 20,
+          resume,
+        }),
+      );
+    },
+  );
+
+  it("forwards a resume header and delta cursor from the socket", () => {
+    const conn = new Connection();
+    const controls = vi.fn();
+    const events = vi.fn();
+    conn.onControlMessage = controls;
+    conn.onTaskMessage = events;
+    conn.connect();
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
+    controls.mockClear();
+    const header = {
+      type: "task_history_resume",
+      outline: [],
+      tid: 7,
+      epoch: "0123456789abcdef0123456789abcdef",
+      generation: 19,
+      from_length: 1,
+      history_length: 2,
+    };
+    const event = {
+      type: "item/delta",
+      item_id: "x",
+      content: "",
+      delta_type: "text_delta",
+    };
+    ws.emitMessage(JSON.stringify(header));
+    ws.emitMessage(
+      JSON.stringify({ tid: 7, seq: 1, ts: 3, base: 0, cursor: 0, event }),
+    );
+
+    expect(controls).toHaveBeenCalledExactlyOnceWith(header);
+    expect(events).toHaveBeenCalledExactlyOnceWith(
+      7,
+      event,
+      1,
+      3,
+      { base: 0 },
+      0,
+    );
   });
 
   describe("undo request serialization", () => {

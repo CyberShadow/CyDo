@@ -74,17 +74,18 @@ test(
     const rollbackFrames = () => frames.slice(rollbackFrameStart);
     await expect
       .poll(() => {
-        const reloads = rollbackFrames().filter(
+        const history = rollbackFrames().filter((frame) => frame?.tid === tid);
+        const reloads = history.filter(
           (frame) => frame?.type === "task_reload",
         );
-        const reloadIdx = rollbackFrames().findIndex(
+        const reloadIdx = history.findIndex(
           (frame) => frame?.type === "task_reload",
         );
-        const historyStartIdx = rollbackFrames().findIndex(
+        const historyStartIdx = history.findIndex(
           (frame, idx) =>
             idx > reloadIdx && frame?.type === "task_history_start",
         );
-        const historyEndIdx = rollbackFrames().findIndex(
+        const historyEndIdx = history.findIndex(
           (frame, idx) =>
             idx > historyStartIdx && frame?.type === "task_history_end",
         );

@@ -229,7 +229,7 @@ unittest
 	auto observer = new TestWebSocket();
 	scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, observer);
-	app.clientHub.subscribe(observer, tid);
+	app.clientHub.subscribe(observer, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	auto request = WsMessage(type: "set_task_type", tid: tid,
 		correlation_id: "type-change", task_type: "conversation");
@@ -821,8 +821,8 @@ unittest
 			recordChildTerminal: (int) => false,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: &app.transitionTask,
-			resetHistoryWatermarkOnly: (int) => false,
-			unsubscribeTaskHistorySubscribers: (int) {},
+			resetHistoryWatermarkOnly: (int) {},
+
 			appendTaskDiagnostic: (int id, string subject, string body) {},
 			setAgentSessionId: (int id, string nativeId) {
 				assert(id == tid);

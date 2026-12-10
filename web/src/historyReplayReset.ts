@@ -311,6 +311,7 @@ export function resetTaskForReload(
     }),
     // A rewritten history can assign an old sequence to a different event.
     messageIdEpoch: task.messageIdEpoch + 1,
+    historyRowLineage: undefined,
     pendingAskUser: task.pendingAskUser?.pendingDraftEdit
       ? task.pendingAskUser
       : undefined,
@@ -328,8 +329,15 @@ export function beginTaskHistoryReplay(
   task: TaskState,
   message: TaskHistoryStartMessage,
 ): TaskState {
+  const { epoch, generation } = message;
+  const previous = task.historyRowLineage;
+  const replaced =
+    previous !== undefined &&
+    (previous.epoch !== epoch || previous.generation !== generation);
   return {
     ...resetTaskForHistoryReplay(task, message.total),
+    historyRowLineage: { epoch, generation },
+    messageIdEpoch: task.messageIdEpoch + (replaced ? 1 : 0),
     historyWindowStart: message.window_start,
     outlinePrefix: message.outline,
     historyLength: message.history_length,

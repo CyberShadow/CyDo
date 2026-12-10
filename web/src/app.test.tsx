@@ -2485,6 +2485,8 @@ describe("project routes", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       liveManager.receiveTaskMessage!(
         stoppedTask.tid,

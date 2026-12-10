@@ -35,6 +35,8 @@ const confirm = (
     window_start: start,
     history_length: start + events.length,
     user_before_window: start > 0,
+    epoch: "test-epoch",
+    generation: 1,
   });
   const stamp = fixtureEventStream(task.driver);
   const replayed = events.reduce(

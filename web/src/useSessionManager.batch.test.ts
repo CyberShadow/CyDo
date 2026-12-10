@@ -624,6 +624,8 @@ describe("task event batches", () => {
       window_start: 0,
       history_length: total,
       user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
     });
   }
 
@@ -783,6 +785,8 @@ describe("task event batches", () => {
         window_start: 0,
         history_length: 1,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       deliverFixtureEvent(
         connection.onTaskMessage,
@@ -821,6 +825,8 @@ describe("task event batches", () => {
       window_start: windowStart,
       history_length: 12,
       user_before_window: windowStart > 0,
+      epoch: "test-epoch",
+      generation: 1,
     });
   }
 
@@ -2255,6 +2261,8 @@ describe("task event batches", () => {
         window_start: 1,
         history_length: 3,
         user_before_window: true,
+        epoch: "test-epoch",
+        generation: 1,
       });
       deliverFixtureEvent(
         connection.onTaskMessage,
@@ -2295,6 +2303,8 @@ describe("task event batches", () => {
         window_start: 0,
         history_length: 4,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       for (const [seq, uuid] of [
         "first",
@@ -2357,6 +2367,8 @@ describe("task event batches", () => {
         window_start: 2,
         history_length: 3,
         user_before_window: true,
+        epoch: "test-epoch",
+        generation: 1,
       });
       deliverFixtureEvent(
         connection.onTaskMessage,
@@ -2387,6 +2399,8 @@ describe("task event batches", () => {
         window_start: 0,
         history_length: 3,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
       deliverFixtureEvent(
         connection.onTaskMessage,
@@ -3486,6 +3500,8 @@ describe("task event batches", () => {
       await flush(() => {
         connection.onControlMessage({
           type: "task_history_start",
+          epoch: "test-epoch",
+          generation: 1,
           outline: [],
           tid,
           total: 3,
@@ -3529,6 +3545,8 @@ describe("task event batches", () => {
         window_start: 0,
         history_length: 3,
         user_before_window: false,
+        epoch: "test-epoch",
+        generation: 1,
       });
     });
     await flush(() => {

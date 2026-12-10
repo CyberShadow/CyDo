@@ -46,6 +46,8 @@ function start(task: TaskState, windowStart = 0, total = 0): TaskState {
     window_start: windowStart,
     history_length: windowStart + total,
     user_before_window: windowStart > 0,
+    epoch: "test-epoch",
+    generation: 1,
   });
 }
 

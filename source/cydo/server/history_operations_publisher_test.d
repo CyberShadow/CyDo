@@ -53,7 +53,7 @@ private final class Fixture
 
 	void subscribe()
 	{
-		hub.subscribe(ws, tid, Nullable!HistoryOperations.init);
+		hub.subscribe(ws, tid, Nullable!HistoryOperations.init, tasks[tid].history.deliveryGeneration);
 	}
 
 	HistoryOperationsMessage frame(size_t index)

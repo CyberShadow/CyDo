@@ -238,6 +238,7 @@ it.each([
       3,
       undefined,
       expect.objectContaining(expected),
+      undefined,
     );
   },
 );
@@ -327,6 +328,7 @@ it("allows a null reference on an applicable frame without a sequence", () => {
     undefined,
     undefined,
     expect.objectContaining({ base: null }),
+    undefined,
   );
 });
 
@@ -554,6 +556,7 @@ it.each([
       1,
       undefined,
       expect.objectContaining({ rowBase: 1, ask: questionData }),
+      undefined,
     );
     expect(callbacks.onTaskMessage).toHaveBeenNthCalledWith(
       2,
@@ -562,6 +565,7 @@ it.each([
       2,
       undefined,
       expect.objectContaining({ base: 1, rowBase: 1, ask: questionData }),
+      undefined,
     );
     dispatchServerFrame(
       {
@@ -591,6 +595,7 @@ it.each([
       3,
       undefined,
       expect.objectContaining({ base: 1, ask: questionData }),
+      undefined,
     );
     expect(callbacks.onTaskMessage).toHaveBeenLastCalledWith(
       1,
@@ -598,6 +603,68 @@ it.each([
       4,
       undefined,
       expect.objectContaining({ base: 1, ask: answerData }),
+      undefined,
     );
   },
 );
+
+const delta = {
+  type: "item/delta",
+  item_id: "x",
+  delta_type: "text_delta",
+  content: "abc",
+};
+
+it.each([
+  {
+    type: "task_history_start",
+    total: 1,
+    window_start: 2,
+    user_before_window: true,
+  },
+  { type: "task_history_resume", from_length: 2 },
+])("dispatches the $type header with its epoch and generation", (header) => {
+  const callbacks = handlers();
+  const frame = {
+    ...header,
+    outline: [],
+    tid: 1,
+    epoch: "0123456789abcdef0123456789abcdef",
+    generation: 42,
+    history_length: 3,
+  };
+  dispatchServerFrame(frame, callbacks);
+  expect(callbacks.onControlMessage).toHaveBeenCalledExactlyOnceWith(frame);
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+});
+
+it("forwards the byte cursor independently of history references", () => {
+  const callbacks = handlers();
+  dispatchServerFrame(
+    { tid: 1, seq: 3, ts: 8, event: delta, base: 1, cursor: 23 },
+    callbacks,
+  );
+  expect(callbacks.onTaskMessage).toHaveBeenCalledExactlyOnceWith(
+    1,
+    delta,
+    3,
+    8,
+    { base: 1 },
+    23,
+  );
+});
+
+it.each([
+  { seq: 3, event: delta, cursor: -1 },
+  { seq: 3, event: delta, cursor: 0.5 },
+  { seq: 3, event: delta, cursor: 2 ** 53 },
+  { seq: 3, event: delta, cursor: "3" },
+  { seq: 3, event: delta, cursor: null },
+  { seq: 3, event: user, cursor: 0 },
+])("rejects an invalid cursor before dispatching %j", (frame) => {
+  const callbacks = handlers();
+  expect(() => {
+    dispatchServerFrame({ tid: 1, base: 0, ...frame }, callbacks);
+  }).toThrow("Invalid history cursor");
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+});

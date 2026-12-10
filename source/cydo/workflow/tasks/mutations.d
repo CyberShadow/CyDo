@@ -158,11 +158,10 @@ struct TaskMutationServiceHost
 	void delegate(int tid, const ref HistoryAccess source, ref HistoryOperationLaunchContext destination, bool child) captureHistoryOperationLaunch;
 	TaskSessionLaunch delegate(int tid, HistoryOperationLaunchContext destination) prepareHistoryOperationLaunch;
 	void delegate(int tid) invalidateJsonlLineage;
-	void delegate(int tid, Watermark wm) resetSubmissionLineage;
+	void delegate(int tid, Watermark wm, TaskReloadReason reason, string undoAnchor) resetSubmissionLineage;
 	void delegate(int tid) stopJsonlWatch;
 
 	void delegate(int tid) generatePostUndoSuggestions;
-	void delegate(int tid) unsubscribeTaskHistorySubscribers;
 	void delegate(int tid, TaskReloadReason reason, string undoAnchor) emitTaskReload;
 	void delegate(TaskCreatedMessage message) broadcastTaskCreated;
 	void delegate(int tid) broadcastTaskUpdate;
@@ -175,7 +174,6 @@ version (unittest) void rejectBusyCodexRevertForTest(TaskData* task)
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => task,
 		historyOperationsChanged: (int tid) {},
-		unsubscribeTaskHistorySubscribers: (int tid) {},
 		emitTaskReload: (int tid, TaskReloadReason reason, string undoAnchor) {},
 		broadcastTaskUpdate: (int tid) {},
 	));
@@ -740,7 +738,6 @@ public:
 
 		host_.invalidateJsonlLineage(tid);
 		td.history.reset(watermarkFromPath(jsonlPath));
-		host_.unsubscribeTaskHistorySubscribers(tid);
 		host_.emitTaskReload(tid, TaskReloadReason.edit, null);
 		host_.broadcastTaskUpdate(tid);
 	}
@@ -810,7 +807,6 @@ public:
 
 		host_.invalidateJsonlLineage(tid);
 		td.history.reset(watermarkFromPath(jsonlPath));
-		host_.unsubscribeTaskHistorySubscribers(tid);
 		host_.emitTaskReload(tid, TaskReloadReason.edit, null);
 		host_.broadcastTaskUpdate(tid);
 	}
@@ -1207,6 +1203,7 @@ private:
 					currentChild.processQueue = new TaskProcessQueue(
 						host_.makeProcessQueueSF(childTid), ProcessState.Dead);
 					// The child's history is driver-served, like its parent's.
+					host_.emitTaskReload(childTid, TaskReloadReason.history_lineage, null);
 					currentChild.history.reset(Watermark.driverServed());
 
 					cleanupChildLaunch();
@@ -2152,8 +2149,8 @@ private:
 					"Claude rewind marker left the undo anchor active");
 
 				trimPendingSteeringTexts(tid, confirmed);
-				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length));
-				host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
+				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length),
+					TaskReloadReason.undo, boundary.anchor);
 				host_.attachClaudeRewindPrefix(tid, prefix);
 				host_.broadcastTaskUpdate(tid);
 			}).then(() {
@@ -2333,7 +2330,6 @@ private:
 		{
 			host_.invalidateJsonlLineage(tid);
 			td.history.reset(watermarkFromPath(access.path));
-			host_.unsubscribeTaskHistorySubscribers(tid);
 		}
 
 		if (onFailure is null)
@@ -2633,7 +2629,6 @@ unittest
 		unavailableReports++;
 	};
 	host.invalidateJsonlLineage = (int) { sideEffects++; assert(false); };
-	host.unsubscribeTaskHistorySubscribers = (int) { sideEffects++; assert(false); };
 	host.emitTaskReload = (int, TaskReloadReason, string) { sideEffects++; assert(false); };
 	host.broadcastTaskUpdate = (int) { sideEffects++; assert(false); };
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {
@@ -2874,7 +2869,6 @@ unittest
 		host.wakeSession = (int, TaskWakeWrite write) => write(null);
 
 		host.invalidateJsonlLineage = (int) {};
-		host.unsubscribeTaskHistorySubscribers = (int) {};
 		host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
 		host.generatePostUndoSuggestions = (int) {};
 
@@ -3143,7 +3137,6 @@ unittest
 	host.historyOperationsChanged = (int) {};
 	host.nativeSessionState = (int) => !alive ? NativeSessionState.dead
 		: session.idle ? NativeSessionState.liveReady : NativeSessionState.liveBusy;
-	host.unsubscribeTaskHistorySubscribers = (int) { effects ~= "unsubscribe"; };
 	string expectedUndoAnchor;
 	host.emitTaskReload = (int, TaskReloadReason reason, string anchor) {
 		assert(reason == TaskReloadReason.undo);
@@ -3544,8 +3537,13 @@ unittest
 			launch.processLaunch.nativeHistoryProfile = plan.history.profile;
 			return launch;
 		};
-		reloadHost.emitTaskReload = (int, TaskReloadReason reason, string anchor) {
-			assert(reason == TaskReloadReason.undo && anchor == "before:t2");
+		reloadHost.emitTaskReload = (int reloadedTid, TaskReloadReason reason, string anchor) {
+			if (reloadedTid == child.tid)
+			{
+				assert(reason == TaskReloadReason.history_lineage && anchor is null);
+				return;
+			}
+			assert(reloadedTid == tid && reason == TaskReloadReason.undo && anchor == "before:t2");
 			effects ~= "reload";
 		};
 		reloadHost.captureNativeHistorySource = (int value, const ref HistoryAccess source,
@@ -3694,14 +3692,11 @@ unittest
 		failSessionQuestionsOnExit: (int, bool) {},
 		failPendingPermissionPromptOnExit: (int) {},
 		cancelExitBackgroundWork: (int) {},
-		resetHistoryWatermarkAfterExit: (int) => false,
-		resetHistoryWatermarkOnly: (int) => false,
-		unsubscribeTaskHistorySubscribers: (int) {},
+		resetHistoryWatermarkAfterExit: (int) {},
 		persistResultText: (int, string) {},
 		transitionTaskFrom: &applyStopStatus,
 		applyTaskTransition: &applyStopStatus,
 		recordChildTerminal: (int) => false,
-		emitTaskReload: (int) {},
 		hasLiveBatchOwner: (int) => false,
 	));
 	runner.testLaunchProfile = access.profile;
@@ -3821,6 +3816,22 @@ unittest
 	host.makeProcessQueueSF = &runner.makeProcessQueueSF;
 	host.broadcastTaskCreated = (TaskCreatedMessage) {};
 	host.broadcastFocusHint = (int, int) {};
+	// Reload must target that child while the initial generation is current.
+	ulong[int] childGenerations;
+	bool[int] reloadedChildren;
+	auto prepareChild = host.prepareHistoryOperationLaunch;
+	host.prepareHistoryOperationLaunch = (int id, HistoryOperationLaunchContext context) {
+		auto child = &forkChildren[id];
+		assert(child.history.isLoaded && !child.history.isDriverServed);
+		childGenerations[id] = child.history.generation;
+		return prepareChild(id, context);
+	};
+	host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
+		assert(reason == TaskReloadReason.history_lineage && anchor is null);
+		assert(forkChildren[id].history.generation == childGenerations[id]);
+		assert(id !in reloadedChildren);
+		reloadedChildren[id] = true;
+	};
 	service = makeTestTaskMutationService(host);
 
 	// A live fork owns the pause lease through either RPC outcome.
@@ -3908,6 +3919,7 @@ unittest
 		assert(task.nativeUndoState == NativeUndoState.idle);
 	}
 
+	// The driver completes the fork after the child has an initial history.
 	// Lose workspace eligibility while each source handoff is pending.
 	enum ForkHandoff { history, exit, privateRoute }
 	foreach (handoff; [ForkHandoff.history, ForkHandoff.exit, ForkHandoff.privateRoute])
@@ -4113,6 +4125,12 @@ unittest
 			restarted.notifyRouteReady();
 			drainNextTicks();
 		}
+		assert(reloadedChildren.length == forkChildren.length);
+		foreach (childTid, ref child; forkChildren)
+		{
+			assert(childTid in reloadedChildren);
+			assert(child.history.isDriverServed && child.history.generation != childGenerations[childTid]);
+		}
 	}
 
 	runner.resumeTask(tid).ignoreResult();
@@ -4283,7 +4301,6 @@ unittest
 		getTask: (int) => &task,
 		sessionForTask: (int) => session,
 		historyOperationsChanged: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
 		requestTaskDead: (int id, void delegate() granted, EndMode mode) => task.processQueue.requestDead(granted),
 
 	));
@@ -4412,7 +4429,7 @@ unittest
 			return task.processQueue.requestDead(granted);
 		},
 		invalidateJsonlLineage: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
+
 
 		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) =>
 			HistoryForkDestination("backup", buildPath(scratch.path, "backup.jsonl")),
@@ -4474,7 +4491,6 @@ unittest
 		historyOwner: (int) => HistoryOwner.unbound,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		invalidateJsonlLineage: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastTaskUpdate: (int) {},
 	));
@@ -4634,7 +4650,6 @@ unittest
 	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => null;
 	host.invalidateJsonlLineage = (int) {};
-	host.unsubscribeTaskHistorySubscribers = (int) {};
 	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 	host.emitTaskReload = (int, TaskReloadReason, string) {};
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -4706,7 +4721,6 @@ unittest
 		host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		host.sessionForTask = (int) => null;
 		host.invalidateJsonlLineage = (int) {};
-		host.unsubscribeTaskHistorySubscribers = (int) {};
 		host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 		host.emitTaskReload = (int, TaskReloadReason, string) {};
 		host.prepareHistoryForkDestination = delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
@@ -4776,7 +4790,6 @@ unittest
 		persistence: () => &persistence,
 		sessionForTask: (int) => null,
 		invalidateJsonlLineage: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
 		requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
@@ -4851,7 +4864,6 @@ unittest
 			persistence: () => &persistence,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
@@ -4950,7 +4962,6 @@ unittest
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
@@ -5027,7 +5038,6 @@ unittest
 			persistence: () => &persistence,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
@@ -5131,10 +5141,9 @@ unittest
 			assert(false, "Native rewind must not create a backup");
 		},
 		invalidateJsonlLineage: (int) {},
-		resetSubmissionLineage: (int, Watermark watermark) { task.history.reset(watermark); },
-		unsubscribeTaskHistorySubscribers: (int) {},
-		emitTaskReload: (int, TaskReloadReason reason, string anchor) {
+		resetSubmissionLineage: (int, Watermark watermark, TaskReloadReason reason, string anchor) {
 			assert(reason == TaskReloadReason.undo && anchor == "second");
+			task.history.reset(watermark);
 		},
 		attachClaudeRewindPrefix: (int, string prefix) { assert(prefix == original ~ rewind); },
 		historyOperationsChanged: (int) { publishedUndoStates ~= task.nativeUndoState; },
@@ -5425,7 +5434,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => launch,
 		requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 		invalidateJsonlLineage: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
+
 
 		prepareHistoryForkDestination: (int, const ref HistoryAccess source, const ref HistoryOperationLaunchContext captured) {
 			assert(source.path == path && source.profile == profile);
@@ -5664,7 +5673,6 @@ unittest
 			TaskMutationServiceHost host;
 			host.getTask = (int) => &task;
 			host.historyOperationsChanged = (int) {};
-			host.unsubscribeTaskHistorySubscribers = (int) {};
 			host.emitTaskReload = (int tid, TaskReloadReason reason, string anchor) {
 				assert(tid == 1 && reason == TaskReloadReason.undo);
 				assert(anchor == (undoError is null ? "anchor" : null));
@@ -5766,7 +5774,6 @@ private void checkPrivateCopilotUndoExit(bool kill)
 	host.getTask = (int) => &task;
 	host.historySourceAgent = (const TaskData*) => testTaskAgent("copilot", agent);
 	host.historyOperationsChanged = (int) {};
-	host.unsubscribeTaskHistorySubscribers = (int) {};
 	host.emitTaskReload = (int tid, TaskReloadReason reason, string anchor) {
 		assert(checkedEOF && !runner.nativeHistorySourceOperationInProgress(tid));
 		assert(tid == 1 && reason == TaskReloadReason.undo && anchor == "user");
@@ -5860,7 +5867,6 @@ unittest
 	TaskMutationServiceHost host;
 	host.historySourceAgent = (const TaskData*) => testTaskAgent("copilot", agent);
 	host.historyOperationsChanged = (int) {};
-	host.unsubscribeTaskHistorySubscribers = (int) {};
 	bool waitingForExit;
 	host.requestTaskDead = (int, void delegate(), EndMode mode) {
 		assert(mode == EndMode.cancelTurn);
@@ -6002,7 +6008,7 @@ unittest
 
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &live,
-		sendToSubscribed: (int, Data) {},
+		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
 		broadcastHistoryOperations: (int) {},
 	));
 	auto killed = new TestCopilotEchoOrder(false);
@@ -6076,7 +6082,7 @@ unittest
 	task.history.reset(Watermark.none());
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,
-		sendToSubscribed: (int, Data) {},
+		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
 		broadcastHistoryOperations: (int) {},
 	));
 	foreach (event; [

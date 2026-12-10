@@ -920,7 +920,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.clientHub.subscribe(socket, tid);
+	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
 	app.handleUserMessage(socket, testBrowserSubmission(tid, "Start work", nonce));
@@ -1501,6 +1501,7 @@ unittest
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-exit-unavailable");
 		app.tasks[tid].taskType = "test";
 		app.tasks[tid].status = TaskStatus.active;
+		app.tasks[tid].history.reset(Watermark.unreadable());
 
 		auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
 			UnavailableHistoryKind.context, "claude", "session-1",
@@ -1554,7 +1555,7 @@ unittest
 	// Sub-case A: history was never loaded live (the common case — nobody
 	// was viewing the task). ensureHistoryLoadedForExit performs the
 	// resolution itself and must not report it.
-	void checkNeverLoaded(bool delegate(App, int) reset, string dbSuffix)
+	void checkNeverLoaded(scope void delegate(App, int) reset, string dbSuffix)
 	{
 		auto dbPathScratch = TestDir("a");
 		auto dbPath = buildPath(dbPathScratch.path, "cydo-app-exit-unavailable");
@@ -1571,15 +1572,14 @@ unittest
 		app.jsonlTracker.finalReconcileJsonlIfPresent(tid, historyResolution);
 		assert(*reloadCount == 0, "pre-boundary exit-path load/reconcile must not report");
 
-		auto reloadEmitted = reset(app, tid);
-		assert(reloadEmitted);
+		reset(app, tid);
 		assert(*reloadCount == 1, "post-exit reset must report exactly once: " ~ dbSuffix);
 	}
 
 	// Sub-case B: history was already loaded live before onExit ran (a
 	// client was subscribed), so ensureHistoryLoadedForExit short-circuits.
 	// finalReconcileJsonlIfPresent must self-resolve without reporting.
-	void checkAlreadyLoaded(bool delegate(App, int) reset, string dbSuffix)
+	void checkAlreadyLoaded(scope void delegate(App, int) reset, string dbSuffix)
 	{
 		auto dbPathScratch = TestDir("a");
 		auto dbPath = buildPath(dbPathScratch.path, "cydo-app-exit-unavailable");
@@ -1592,15 +1592,14 @@ unittest
 		app.tasks[tid].history.reset(Watermark.unreadable());
 		app.tasks[tid].history.load((ulong) => LoadedHistory.init);
 		assert(app.tasks[tid].history.isLoaded);
-		app.clientHub.subscribe(socket, tid);
+		app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 		auto historyResolution = app.historyPipeline.ensureHistoryLoadedForExit(tid);
 		assert(historyResolution.isNull, "already-loaded history must short-circuit");
 		app.jsonlTracker.finalReconcileJsonlIfPresent(tid, historyResolution);
 		assert(*reloadCount == 0, "pre-boundary exit-path load/reconcile must not report");
 
-		auto reloadEmitted = reset(app, tid);
-		assert(reloadEmitted);
+		reset(app, tid);
 		assert(*reloadCount == 1, "post-exit reset must report exactly once: " ~ dbSuffix);
 		assert(socket.sent.length == 1);
 		@JSONPartial struct ReloadProbe { string type; int tid; string reason; }

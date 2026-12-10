@@ -37,6 +37,8 @@ it.each(["receipt", "duplicate"] as const)(
       window_start: 9,
       history_length: 10,
       user_before_window: true,
+      epoch: "test-epoch",
+      generation: 1,
     });
     const echo: ItemStartedEvent = {
       type: "item/started",

@@ -1993,8 +1993,8 @@ unittest
 			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
-			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops) =>
-				app.clientHub.subscribe(ws, tid, ops),
+			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
+				app.clientHub.subscribe(ws, tid, ops, generation),
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
 			onHistorySubscribed: (int) {},
@@ -2654,7 +2654,7 @@ unittest
 		broadcastHistoryOperations: (int) {},
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations) {},
+		subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations, ulong generation) {},
 		onHistorySubscribed: (int) {},
 	));
 	pipeline.handleRequestHistory(fixture.socket, tid,
@@ -2899,7 +2899,7 @@ unittest
 	assert(contains(view, "first"));
 	auto changed = capture.replace(`"text":"first"`, `"text":"FRESH"`);
 	assert(changed != capture && changed.length == capture.length);
-	app.clientHub.subscribe(fixture.socket, view);
+	app.clientHub.subscribe(fixture.socket, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
 	assert(app.clientHub.hasSubscribers(view));
 	auto first = fixture.socket.sent.length;
 	write(access.path, changed);
@@ -2949,7 +2949,7 @@ unittest
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	auto view = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
 	app.historyPipeline.ensureHistoryLoaded(view);
-	app.clientHub.subscribe(fixture.socket, view);
+	app.clientHub.subscribe(fixture.socket, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
 	assert(app.tasks[view].history.isLoaded && app.clientHub.hasSubscribers(view));
 	auto generation = app.tasks[view].history.generation;
 	auto first = fixture.socket.sent.length;
@@ -3148,6 +3148,7 @@ unittest
 	}
 
 	auto watermark = watermarkFromPath(path);
+	app.clientHub.unsubscribeAll(owner);
 	task.history.reset(watermark);
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	assert(task.history.isLoaded && runner.sessionForTask(owner) is null);
@@ -3206,6 +3207,7 @@ unittest
 		start.parent_task_id, "Subagent", ResourceRunState.running,
 		runId: start.run_id, discoverySource: source.idup);
 	auto watermark = watermarkFromPath(path);
+	app.clientHub.unsubscribeAll(owner);
 	task.history.reset(watermark);
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	assert(!app.taskResources.discoverLive(owner, discovery));

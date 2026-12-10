@@ -452,6 +452,8 @@ it.each(
             window_start: cut,
             history_length: frames.at(-1)!.seq + 1,
             user_before_window: cut > 0,
+            epoch: "test-epoch",
+            generation: 1,
           });
         let sender = start(initiator);
         let observer = start(initial);

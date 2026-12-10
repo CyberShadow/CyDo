@@ -28,6 +28,7 @@ import type {
   SystemTaskNotificationMessage,
   UndoCountUnit,
   ImportUnavailableReason,
+  TaskHistoryStartMessage,
 } from "./protocol";
 import type { CarrierWait } from "./generated/protocol";
 import type { PatchHunk } from "./lib/patches";
@@ -424,6 +425,7 @@ export interface TaskState {
   firstSubmissionAccepted: boolean;
   msgIdCounter: number;
   messageIdEpoch: number;
+  historyRowLineage?: Pick<TaskHistoryStartMessage, "epoch" | "generation">;
   title?: string;
   /** Whether the task's JSONL history has been loaded from the backend. */
   historyLoaded: boolean;

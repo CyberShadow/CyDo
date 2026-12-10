@@ -307,7 +307,7 @@ unittest
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, ws);
-	app.clientHub.subscribe(ws, tid);
+	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	auto target = new GatedSubmissionSession;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, target);
@@ -1113,7 +1113,7 @@ unittest
 		historyOperations: (int taskId, Agent historyAgent) => HistoryOperations.init,
 		normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations operations) {},
+		subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations operations, ulong generation) {},
 		onHistorySubscribed: (int taskId) {},
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -1121,7 +1121,7 @@ unittest
 	auto socket = new TestWebSocket;
 	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.clientHub.subscribe(socket, tid);
+	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
 

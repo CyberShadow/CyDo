@@ -609,6 +609,7 @@ enum TaskReloadReason : string
 	exit = "exit",
 	edit = "edit",
 	continuation = "continuation",
+	@WireSemantics("A completed resource recheck reloads passive viewers. A queued history reply either establishes the replacement cut or sends its error before the reload.")
 	history_lineage = "history_lineage",
 	history_unavailable = "history_unavailable",
 	undo = "undo",
@@ -1514,6 +1515,17 @@ struct TranslatedEvent
 
 // ── Envelope structs ───────────────────────────────────────────────────────
 
+@WireSemantics(`The process epoch, generation, applied row count, and last applied delta cursor identify the client checkpoint. A mismatch falls back to a full replay. A history request cannot combine a checkpoint and start_before.`)
+struct ResumePoint
+{
+	string epoch;
+	ulong generation;
+	int length;
+	@JSONOptional Nullable!ulong cursor;
+	@WireSemantics("Start of the retained history window. Requests with a start outside [0, length] are rejected.")
+	int window_start;
+}
+
 @WireSemantics(`The workspace is empty for an unscoped task view. A message is judged
 after the same socket's earlier history request for the task unless the task is effectively paused. An atomic
 create with a first prompt receives the history reply as part of creation.`)
@@ -1524,6 +1536,7 @@ struct RequestHistory
 	@JSONOptional string workspace;
 	@JSONOptional int max_events;
 	@JSONOptional int start_before;
+	@JSONOptional Nullable!ResumePoint resume;
 }
 
 struct DraftImage
@@ -1669,7 +1682,8 @@ struct WsMessage
 	bool revert_files;
 	@JSONOptional string expected_scope;
 	@JSONOptional int max_events;
-	@JSONOptional int start_before;
+	@JSONOptional @TSType("number") JSONFragment start_before;
+	@JSONOptional Nullable!ResumePoint resume;
 	string correlation_id;
 	string tool_use_id;
 	string trace_id;
@@ -1896,6 +1910,22 @@ struct TaskHistoryStartMessage
 	int history_length;
 	bool user_before_window;
 	@WireSemantics(`Entries for the unloaded prefix, folded through the replay snapshot. Empty when window_start is zero. Text is a raw prefix of at most 512 Unicode code points. Entry identity is kind and origin. Agent text, questions, and answers carry their owning assistant row for sidechain removal.`)
+	HistoryOutlineEntry[] outline;
+	string epoch;
+	ulong generation;
+}
+
+@WireSemantics(`A valid request_history checkpoint opens a task_history_resume bundle. The
+bundle sends a missing tail delta if needed, subsequent rows, task_state, and task_history_end.`)
+struct TaskHistoryResumeMessage
+{
+	string type = "task_history_resume";
+	int tid;
+	string epoch;
+	ulong generation;
+	int from_length;
+	int history_length;
+	@WireSemantics("Entries for the unloaded prefix before the retained window start, folded through the replay snapshot, as in task_history_start.outline.")
 	HistoryOutlineEntry[] outline;
 }
 
@@ -2498,14 +2528,17 @@ struct TaskEventSeqEnvelope
 	@JSONOptional @TSType("true") JSONFragment echo_pending;
 	@JSONOptional @TSType("readonly number[]") JSONFragment confirmed_bases;
 	@JSONOptional @TSType("AskData") JSONFragment ask;
+	@WireSemantics("Decoded byte count through this item/delta frame, including zero. Absent for other events.")
+	@JSONOptional Nullable!ulong cursor;
 }
 
-TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
+TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base,
+	Nullable!ulong cursor = Nullable!ulong.init)
 {
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
 		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
 		Base.wire(base.row), Base.wire(base.echoPending),
-		Base.wire(base.confirmed), base.ask);
+		Base.wire(base.confirmed), base.ask, cursor);
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)

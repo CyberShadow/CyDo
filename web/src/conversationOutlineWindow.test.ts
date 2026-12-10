@@ -31,6 +31,8 @@ function replayStart(
 ) {
   return beginTaskHistoryReplay(task, {
     type: "task_history_start",
+    epoch: "test-epoch",
+    generation: 1,
     tid: 1,
     total: 25 - windowStart,
     history_length: 25,

@@ -97,6 +97,8 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
+import cydo.protocol : ResumePoint, TaskHistoryStartMessage;
+import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : ErrorOperation, TaskHistoryEndMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskDeletedMessage, TaskStatus, TaskUpdatedMessage, ImportUnavailableReason, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -479,7 +481,7 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, ws);
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
-		app.historyOperationsPublisher.forTask(tid)));
+		app.historyOperationsPublisher.forTask(tid)), app.tasks[tid].history.deliveryGeneration);
 
 	task.beginConfirmedNativeUndo((int) {});
 	app.historyOperationsPublisher.schedule(tid);
@@ -580,7 +582,7 @@ unittest
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		ensureHistoryLoaded: (int id) { app.historyPipeline.ensureHistoryLoaded(id); },
 		invalidateJsonlLineage: (int) {},
-		unsubscribeTaskHistorySubscribers: (int) {},
+
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastTaskUpdate: (int) {},
 	));
@@ -1223,8 +1225,8 @@ unittest
 		auto app = fixture.app;
 		foreach (socket; [origin, rejected, subscriber, liveSubscriber])
 			registerTestWebSocket(app, socket);
-		app.clientHub.subscribe(subscriber, fixture.tid);
-		app.clientHub.subscribe(liveSubscriber, fixture.tid);
+		app.clientHub.subscribe(subscriber, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
+		app.clientHub.subscribe(liveSubscriber, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
 		fixture.blockedRead = new Promise!DriverHistory;
 		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"`(fixture.tid);
 		app.handleWsMessage(reader, request ~ "}");
@@ -1288,8 +1290,8 @@ unittest
 		foreach (socket; [subscriber, observer, outsider, origin])
 			registerTestWebSocket(app, socket);
 		auto tid = fixture.tid;
-		app.clientHub.subscribe(subscriber, tid);
-		app.clientHub.subscribe(observer, tid);
+		app.clientHub.subscribe(subscriber, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(observer, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 		fixture.blockedRead = new Promise!DriverHistory;
 		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"}`(tid);
@@ -1483,7 +1485,7 @@ unittest
 	auto agent = app.taskSessionRunner.taskAgent(tid);
 	auto operations = app.historyOperationsPublisher.forTask(tid);
 	assert(operations == HistoryOperations.init);
-	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations(operations));
+	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations(operations), app.tasks[tid].history.deliveryGeneration);
 
 	app.handleWsMessage(socket, toJson(WsMessage(type: "promote_task",
 		tid: tid, workspace: "local")));
@@ -1879,4 +1881,19 @@ unittest
 		&& eventReply.canFind("Editing events is not supported for this agent"),
 		"Expected both Codex offer edits to be refused: " ~ messageReply ~ " / " ~ eventReply);
 	assert(editLoads == 0 && readText(fixture.rolloutPath) == "{}\n");
+}
+
+@("request_history resumes an importable preview with full replay")
+unittest
+{
+	auto scratch = TestDir("resume-preview");
+	auto fixture = new CodexOfferFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto point = ResumePoint(serverEpoch(), app.tasks[tid].history.generation, 0);
+	app.handleWsMessage(fixture.base.socket, toJson(RequestHistory(tid: tid,
+		resume: Nullable!ResumePoint(point))));
+	drainNextTicks();
+	assert(jsonParse!TaskHistoryStartMessage(fixture.base.socket.sent[0]).type == "task_history_start");
 }
