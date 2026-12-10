@@ -2249,6 +2249,52 @@ describe("tracked file edits", () => {
     });
   });
 
+  it.each([false, true])(
+    "cancels a pending Codex file edit on session exit (replay=%s)",
+    (replaying) => {
+      const state = {
+        ...makeState(),
+        agentName: "work-codex",
+        configuredDriver: "codex",
+        historyLoaded: !replaying,
+        historyTotal: replaying ? 2 : undefined,
+        historyReceived: 0,
+      };
+      const pending = reduceTaskEvent(
+        state,
+        asEvent({
+          type: "item/started",
+          item_type: "tool_use",
+          item_id: "unfinished-edit",
+          name: "fileChange",
+          input: {
+            changes: [
+              {
+                path: "docs/new.md",
+                kind: { type: "add" },
+                diff: "# New markdown\n",
+              },
+            ],
+          },
+        }),
+        0,
+        undefined,
+        { rowBase: 0 },
+      );
+      const path = "/tmp/project/docs/new.md";
+      expect(pending.trackedFiles.get(path)?.edits[0]?.status).toBe("pending");
+
+      const stopped = reduceTaskEvent(
+        pending,
+        { type: "process/exit", code: 0 },
+        1,
+      );
+      expect(stopped.trackedFiles.get(path)?.edits[0]?.status).toBe(
+        "cancelled",
+      );
+    },
+  );
+
   it("tracks codex apply_patch markdown update events as patch-text edits", () => {
     const state = {
       ...makeState(),

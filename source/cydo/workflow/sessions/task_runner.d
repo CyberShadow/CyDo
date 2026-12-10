@@ -3690,9 +3690,6 @@ public:
 			tracef("onExit: tid=%d exitCode=%d status=%s",
 				tid, exitCode, currentStatusForLog(tid));
 
-			ProcessExitEvent ev;
-			ev.code = exitCode;
-
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
 			const successor = !current.treeKilled && (current.pendingContinuation !is null || hasOnYield);
@@ -3700,11 +3697,10 @@ public:
 			auto cleanExit = !killed && !failedStartup && current.status != TaskStatus.failed
 				&& (exitCode == 0 || (!userEnd && (current.pendingContinuation !is null || hasOnYield)))
 				&& !current.undoStopInProgress;
-			if (cleanExit && successor)
-				ev.is_continuation = true;
-			if (!ev.is_continuation && host_.hasPendingChildQuestion(tid))
-				ev.is_continuation = true;
-
+			ProcessExitEvent ev;
+			ev.code = exitCode;
+			ev.is_continuation = (cleanExit && successor)
+				|| host_.hasPendingChildQuestion(tid);
 			host_.broadcastTask(tid, TranslatedEvent(toJson(ev), null));
 
 			current = host_.getTask(tid);

@@ -1813,19 +1813,21 @@ unittest
 			"The runner must handle the session exit and settle the stop");
 		assert(reloads == 0 && fullHistoryResets == 0,
 			"Undo owns the post-stop history reload");
+		assert(hub.isSubscribed(ws, 1),
+			"The old subscription must survive until undo finalization");
 		if (agent.driver == AgentDriver.claude)
 		{
 			assert(watermarkOnlyResets == 0 && task.history.generation == generation);
-			hub.sendToSubscribed(1, Data("subscription probe"));
-			assert(ws.sent.length == 1, "The old subscription must survive until undo finalization");
+			assert(exitCodes == [0]);
 		}
 		else
 		{
 			assert(watermarkOnlyResets == 0 && task.history.generation == generation,
 				"Codex busy undo must preserve history until the revert settles");
+			assert(exitCodes == [0], "Codex undo stop must publish one session exit");
 			if (settledFailure)
 			{
-				assert(exitCodes == [0] && !task.turns.failed);
+				assert(!task.turns.failed);
 				assert(task.status == TaskStatus.failed && task.applyCodexUndoStopStatus !is null);
 				task.history.noteLiveNativeTurn("turn-before-revert");
 				rejectBusyCodexRevertForTest(task);

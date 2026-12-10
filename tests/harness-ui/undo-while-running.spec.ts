@@ -95,6 +95,16 @@ test(
         );
       })
       .toBe(true);
+    const taskFrames = rollbackFrames().filter((frame) => frame?.tid === tid);
+    const exitIndex = taskFrames.findIndex(
+      (frame) => frame?.event?.type === "process/exit",
+    );
+    const reloadIndex = taskFrames.findIndex(
+      (frame) => frame?.type === "task_reload",
+    );
+    expect(exitIndex).toBeGreaterThanOrEqual(0);
+    expect(exitIndex).toBeLessThan(reloadIndex);
+
     const backups = rollbackFrames().filter(
       (frame) =>
         frame?.type === "task_created" &&
