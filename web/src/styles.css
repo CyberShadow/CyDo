@@ -1047,19 +1047,17 @@ button.task-bar-title {
 }
 .overview-text {
   display: block;
-  overflow: hidden;
   white-space: pre;
+}
+.overview-line {
+  display: block;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 .overview-question {
   display: flex;
   align-items: center;
 }
-.overview-question .overview-preview {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.overview-question .action-icon,
 .overview-question-count {
   flex-shrink: 0;
 }
@@ -1068,7 +1066,9 @@ button.task-bar-title {
 }
 .overview-text .action-icon {
   display: inline-block;
-  vertical-align: middle;
+  /* Use the slot's bottom edge as its baseline. */
+  overflow: hidden;
+  vertical-align: round(calc((1cap - 14px) / 2), 1px);
 }
 .overview-text .action-icon,
 .overview-text .meta-badge {

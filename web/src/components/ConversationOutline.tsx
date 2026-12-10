@@ -104,35 +104,37 @@ export function ConversationOutline({
                       : "overview-text"
                   }
                 >
-                  {question && (
-                    <span
-                      class="action-icon"
-                      role="img"
-                      aria-label="Question"
-                      title="Question"
-                      dangerouslySetInnerHTML={{ __html: questionIcon }}
-                    />
-                  )}
-                  {cydoLabel && (
-                    <span
-                      class="action-icon"
-                      role={cydoLabelIsPreview ? undefined : "img"}
-                      aria-hidden={cydoLabelIsPreview || undefined}
-                      aria-label={cydoLabelIsPreview ? undefined : cydoLabel}
-                      dangerouslySetInnerHTML={{ __html: cydoIcon }}
-                    />
-                  )}
-                  {badge && (
-                    <span class={`meta-badge ${badge.class}`}>
-                      {badge.label}
-                    </span>
-                  )}
-                  <span class="overview-preview">
-                    {entry.preview ? (
-                      preview
-                    ) : (
-                      <em class="overview-empty-preview">{preview}</em>
+                  <span class="overview-line">
+                    {question && (
+                      <span
+                        class="action-icon"
+                        role="img"
+                        aria-label="Question"
+                        title="Question"
+                        dangerouslySetInnerHTML={{ __html: questionIcon }}
+                      />
                     )}
+                    {cydoLabel && (
+                      <span
+                        class="action-icon"
+                        role={cydoLabelIsPreview ? undefined : "img"}
+                        aria-hidden={cydoLabelIsPreview || undefined}
+                        aria-label={cydoLabelIsPreview ? undefined : cydoLabel}
+                        dangerouslySetInnerHTML={{ __html: cydoIcon }}
+                      />
+                    )}
+                    {badge && (
+                      <span class={`meta-badge ${badge.class}`}>
+                        {badge.label}
+                      </span>
+                    )}
+                    <span class="overview-preview">
+                      {entry.preview ? (
+                        preview
+                      ) : (
+                        <em class="overview-empty-preview">{preview}</em>
+                      )}
+                    </span>
                   </span>
                   {suffix && (
                     <span class="overview-question-count">{suffix}</span>
