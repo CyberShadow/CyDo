@@ -251,6 +251,7 @@ export function useExportedTaskManager(): TaskManager {
     send: () => false,
     interrupt: noop,
     kill: noop,
+    setPaused: noop,
     closeStdin: noop,
     resume: noop,
     promote: noop,

@@ -331,6 +331,7 @@ function AppContent() {
     send,
     interrupt,
     kill,
+    setPaused,
     closeStdin,
     resume,
     promote,
@@ -512,7 +513,13 @@ function AppContent() {
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);
-    if (task?.capabilities?.manage) setArchived(draftTid, !task.archived);
+    if (
+      task?.capabilities?.manage &&
+      !task.paused &&
+      !task.capabilities.actions_paused
+    ) {
+      setArchived(draftTid, !task.archived);
+    }
   }, [draftTid, store, setArchived]);
 
   // Resolve active project path for attention scoping
@@ -638,7 +645,12 @@ function AppContent() {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
-        if (active?.capabilities?.manage && active.tid !== null) {
+        if (
+          active?.capabilities?.manage &&
+          !active.paused &&
+          !active.capabilities.actions_paused &&
+          active.tid !== null
+        ) {
           e.preventDefault();
           setArchived(active.tid, !active.archived);
         }
@@ -656,7 +668,12 @@ function AppContent() {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "E") {
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
-        if (active?.alive && !active.ending && active.capabilities?.stop) {
+        if (
+          active?.alive &&
+          !active.paused &&
+          !active.ending &&
+          active.capabilities?.stop
+        ) {
           e.preventDefault();
           closeStdin(active.uuid);
         }
@@ -763,7 +780,13 @@ function AppContent() {
   const handleSidebarArchive = useCallback(
     (tid: number) => {
       const task = getByTid(tid);
-      if (task?.capabilities?.manage) setArchived(tid, !task.archived);
+      if (
+        task?.capabilities?.manage &&
+        !task.paused &&
+        !task.capabilities.actions_paused
+      ) {
+        setArchived(tid, !task.archived);
+      }
     },
     [getByTid, setArchived],
   );
@@ -905,6 +928,7 @@ function AppContent() {
                         onKill={draftTask ? handleDraftKill : undefined}
                         archived={draftTask?.archived}
                         archiving={draftTask?.archiving}
+                        paused={draftTask?.paused}
                         onSetArchived={
                           draftTask?.canManage ? handleDraftArchive : undefined
                         }
@@ -967,6 +991,7 @@ function AppContent() {
                           onCloseOutline={closeOutline}
                           onInterrupt={interrupt}
                           onKill={kill}
+                          onSetPaused={setPaused}
                           onCloseStdin={closeStdin}
                           onResume={resume}
                           onPromote={promote}

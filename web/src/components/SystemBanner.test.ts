@@ -260,6 +260,134 @@ describe("task bar", () => {
     },
   );
 
+  describe.each(["desktop", "mobile"])("%s pause controls", (layout) => {
+    async function renderActions(props: BarProps) {
+      const root = roots.create();
+      roots.render(bar({ tid: 42, ...props }), root);
+      if (layout === "desktop") return root;
+      await click(root.querySelector(".task-bar-panel-toggle")!);
+      return root.querySelector(".task-panel-mobile-action")!;
+    }
+
+    function button(container: Element, label: string) {
+      return Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent.trim() === label,
+      );
+    }
+
+    it.each([false, true])(
+      "disables the archive action when paused and archived=%s",
+      async (archived) => {
+        const onSetArchived = vi.fn();
+        const actions = await renderActions({
+          alive: false,
+          archived,
+          paused: true,
+          onSetArchived,
+        });
+
+        const archive = button(actions, archived ? "Unarchive" : "Archive");
+        expect(archive?.disabled).toBe(true);
+        expect(archive?.title).toBe("Task is paused");
+        await click(archive!);
+        expect(onSetArchived).not.toHaveBeenCalled();
+      },
+    );
+
+    it("offers Pause next to Kill for an in-flight task", async () => {
+      const onPause = vi.fn();
+      const actions = await renderActions({
+        alive: true,
+        canKill: true,
+        canPause: true,
+        onPause,
+      });
+
+      expect(button(actions, "Kill")).toBeDefined();
+      const pause = button(actions, "Pause");
+      expect(pause?.disabled).toBe(false);
+      await click(pause!);
+      expect(onPause).toHaveBeenCalledOnce();
+    });
+
+    it("exposes the server's refusal as the disabled Pause button's native title", async () => {
+      const reason = "Agent scope unavailable";
+      const onPause = vi.fn();
+      const actions = await renderActions({
+        alive: true,
+        canKill: true,
+        canPause: true,
+        onPause,
+        pauseUnavailable: reason,
+      });
+
+      const pause = button(actions, "Pause");
+      expect(pause?.disabled).toBe(true);
+      expect(pause?.title).toBe(reason);
+      await click(pause!);
+      expect(onPause).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    [true, true],
+    [false, false],
+    [false, true],
+  ])(
+    "offers only the pause Resume action when a paused task has alive=%s, canKill=%s",
+    async (alive, canKill) => {
+      const root = roots.create();
+      const onResume = vi.fn();
+      const onUnpause = vi.fn();
+      roots.render(
+        bar({
+          tid: 42,
+          alive,
+          canKill,
+          canPause: true,
+          paused: true,
+          resumable: !alive,
+          onPause: vi.fn(),
+          onResume,
+          onUnpause,
+        }),
+        root,
+      );
+
+      expect(root.querySelector('[role="status"]')?.textContent).toBe("Paused");
+      expect(root.querySelector(".btn-banner-end")).toBeNull();
+      const labels = Array.from(root.querySelectorAll("button"), (button) =>
+        button.textContent.trim(),
+      );
+      expect(labels).not.toContain("Pause");
+      expect(labels.includes("Kill")).toBe(canKill);
+      const resumes = root.querySelectorAll(".btn-banner-resume");
+      expect(resumes).toHaveLength(1);
+      const resume = resumes[0]!;
+      expect(resume.textContent).toBe("Resume");
+      await click(resume);
+      expect(onUnpause).toHaveBeenCalledOnce();
+      expect(onResume).not.toHaveBeenCalled();
+    },
+  );
+
+  it("describes Kill in paused mobile task details", async () => {
+    const root = roots.create();
+    roots.render(
+      bar({ tid: 42, alive: true, canKill: true, paused: true }),
+      root,
+    );
+    await click(root.querySelector(".task-bar-panel-toggle")!);
+
+    const mobileActions = root.querySelector(".task-panel-mobile-action");
+    expect(mobileActions?.querySelector(".btn-banner-stop")?.textContent).toBe(
+      "Kill",
+    );
+    expect(
+      mobileActions?.querySelector(".task-settings-note")?.textContent,
+    ).toBe("Kills the agent process");
+  });
+
   it("copies the bare task number", async () => {
     const root = roots.create();
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -452,57 +580,70 @@ describe("task bar", () => {
     expect(taskPanel(root)).toBeNull();
   });
 
-  it("preserves the focus draft while Compact is unavailable", async () => {
-    const root = roots.create();
-    const onCompact = vi.fn();
-    const render = (ready: boolean) => {
-      roots.render(
-        bar({
-          tid: 42,
-          alive: true,
-          compact: { mechanism: "claude_command", instructions: true, ready },
-          onCompact,
-        }),
-        root,
+  it.each(["busy", "paused"] as const)(
+    "preserves the focus draft while the task is %s",
+    async (blockedBy) => {
+      const root = roots.create();
+      const onCompact = vi.fn();
+      const render = (blocked: boolean) => {
+        roots.render(
+          bar({
+            tid: 42,
+            alive: true,
+            paused: blocked && blockedBy === "paused",
+            compact: {
+              mechanism: "claude_command",
+              instructions: true,
+              ready: !blocked || blockedBy === "paused",
+            },
+            onCompact,
+          }),
+          root,
+        );
+      };
+
+      render(false);
+      await openTaskPanel(root);
+      await click(headerCompact(root)!);
+      const input = compactionFocus(root)!;
+      await act(() => {
+        input.value = "Keep the review findings";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      render(true);
+      expect(headerCompact(root)?.title).toBe(
+        blockedBy === "paused"
+          ? "Task is paused"
+          : "Available when the agent is idle",
       );
-    };
+      const form = input.form!;
+      const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+      expect(compactionFocus(root)).toBe(input);
+      expect(input.disabled).toBe(true);
+      expect(submit.disabled).toBe(true);
+      await act(() => {
+        form.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+      });
+      expect(onCompact).not.toHaveBeenCalled();
 
-    render(true);
-    await openTaskPanel(root);
-    await click(headerCompact(root)!);
-    const input = compactionFocus(root)!;
-    await act(() => {
-      input.value = "Keep the review findings";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-
-    render(false);
-    const form = input.form!;
-    const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
-    expect(compactionFocus(root)).toBe(input);
-    expect(input.disabled).toBe(true);
-    expect(submit.disabled).toBe(true);
-    await act(() => {
-      form.dispatchEvent(
-        new Event("submit", { bubbles: true, cancelable: true }),
+      const close = taskHeader(root).querySelector<HTMLButtonElement>(
+        '[aria-label="Close task details"]',
+      )!;
+      close.focus();
+      render(false);
+      expect(compactionFocus(root)).toBe(input);
+      expect(input.disabled).toBe(false);
+      expect(input.value).toBe("Keep the review findings");
+      expect(document.activeElement).toBe(close);
+      await click(submit);
+      expect(onCompact).toHaveBeenCalledExactlyOnceWith(
+        "Keep the review findings",
       );
-    });
-    expect(onCompact).not.toHaveBeenCalled();
-
-    const close = taskHeader(root).querySelector<HTMLButtonElement>(
-      '[aria-label="Close task details"]',
-    )!;
-    close.focus();
-    render(true);
-    expect(compactionFocus(root)).toBe(input);
-    expect(input.disabled).toBe(false);
-    expect(input.value).toBe("Keep the review findings");
-    expect(document.activeElement).toBe(close);
-    await click(submit);
-    expect(onCompact).toHaveBeenCalledExactlyOnceWith(
-      "Keep the review findings",
-    );
-  });
+    },
+  );
 
   it("compacts directly when focus instructions are unsupported", async () => {
     const root = roots.create();

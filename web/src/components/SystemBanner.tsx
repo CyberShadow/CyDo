@@ -59,6 +59,11 @@ interface Props {
   theme: Theme;
   onToggleTheme: () => void;
   onKill?: () => void;
+  canPause?: boolean;
+  paused?: boolean;
+  pauseUnavailable?: string;
+  onPause?: () => void;
+  onUnpause?: () => void;
   onCloseStdin?: () => void;
   taskType?: string;
   onToggleSidebar?: () => void;
@@ -118,6 +123,11 @@ export const SystemBanner = memo(function SystemBanner({
   theme,
   onToggleTheme,
   onKill,
+  canPause,
+  paused,
+  pauseUnavailable,
+  onPause,
+  onUnpause,
   onCloseStdin,
   taskType,
   onToggleSidebar,
@@ -211,6 +221,16 @@ export const SystemBanner = memo(function SystemBanner({
           ? connectionLabel
           : undefined);
   const showKill = canKillTask({ canKill });
+  const pauseAction = canPause && !paused && onPause && (
+    <button
+      class="btn"
+      onClick={onPause}
+      disabled={pauseUnavailable !== undefined}
+      title={pauseUnavailable}
+    >
+      Pause
+    </button>
+  );
   const secondaryAction =
     !exportMode &&
     (showKill ? (
@@ -223,13 +243,15 @@ export const SystemBanner = memo(function SystemBanner({
         <button
           class={`btn-banner-archive${archived ? " archived" : ""}`}
           onClick={onSetArchived}
-          disabled={archiving}
+          disabled={paused || archiving}
           title={
-            archiving
-              ? "Archive operation in progress…"
-              : archived
-                ? "Unarchive task (Ctrl+Shift+A)"
-                : "Archive task (Ctrl+Shift+A)"
+            paused
+              ? "Task is paused"
+              : archiving
+                ? "Archive operation in progress…"
+                : archived
+                  ? "Unarchive task (Ctrl+Shift+A)"
+                  : "Archive task (Ctrl+Shift+A)"
           }
         >
           {archiving
@@ -363,12 +385,24 @@ export const SystemBanner = memo(function SystemBanner({
         <span class="task-bar-exported">Exported</span>
       ) : (
         <>
-          {alive && endRequested && !ending && (
+          {paused && (
+            <>
+              <span class="task-bar-end-requested" role="status">
+                Paused
+              </span>
+              {onUnpause && (
+                <button class="btn-banner-resume" onClick={onUnpause}>
+                  Resume
+                </button>
+              )}
+            </>
+          )}
+          {!paused && alive && endRequested && !ending && (
             <span class="task-bar-end-requested" role="status">
               Ending when it finishes…
             </span>
           )}
-          {alive && !ending && onCloseStdin && (
+          {!paused && alive && !ending && onCloseStdin && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}
@@ -381,7 +415,8 @@ export const SystemBanner = memo(function SystemBanner({
               {endRequested ? "End now" : "End"}
             </button>
           )}
-          {canResumeTask({ alive: alive === true, resumable }) &&
+          {!paused &&
+            canResumeTask({ alive: alive === true, resumable }) &&
             (onResume || resumeDisabledReason !== undefined) && (
               <button
                 class="btn-banner-resume"
@@ -392,8 +427,11 @@ export const SystemBanner = memo(function SystemBanner({
                 Resume
               </button>
             )}
-          {secondaryAction && (
-            <span class="task-bar-desktop">{secondaryAction}</span>
+          {(pauseAction || secondaryAction) && (
+            <span class="task-bar-desktop">
+              {pauseAction}
+              {secondaryAction}
+            </span>
           )}
         </>
       )}
@@ -450,8 +488,21 @@ export const SystemBanner = memo(function SystemBanner({
           cost={cost}
           createdAt={createdAt}
           lastActive={lastActive}
-          mobileAction={secondaryAction}
+          mobileAction={
+            (pauseAction || secondaryAction) && (
+              <>
+                {pauseAction}
+                {secondaryAction}
+                {paused && showKill && secondaryAction && (
+                  <span class="task-settings-note">
+                    Kills the agent process
+                  </span>
+                )}
+              </>
+            )
+          }
           alive={alive}
+          paused={paused}
           compact={compact}
           onCompact={onCompact}
           onClose={closePanel}

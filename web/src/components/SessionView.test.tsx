@@ -127,6 +127,138 @@ function session(
   );
 }
 
+it("keeps a paused task's draft editable and blocks Send until resumed", async () => {
+  const root = roots.create();
+  const onSend = vi.fn(() => true);
+  const ordinaryDraftStore = createOrdinaryDraftStore();
+  const task = {
+    ...makeTaskState(7),
+    alive: true,
+    isProcessing: true,
+    historyLoaded: true,
+  };
+  const display = (paused: boolean) => {
+    roots.render(
+      session(
+        {
+          ...task,
+          paused,
+          canKill: true,
+          capabilities: {
+            ...testTaskCapabilities,
+            actions_paused: paused,
+            send: !paused,
+            stop: !paused,
+            interrupt: !paused,
+          },
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onSend, ordinaryDraftStore },
+      ),
+      root,
+    );
+  };
+
+  display(true);
+  expect(root.querySelector(".btn-banner-stop")?.textContent).toBe("Kill");
+  expect(root.querySelector(".btn-banner-end")).toBeNull();
+  const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+  expect(draft.disabled).toBe(false);
+  expect(draft.readOnly).toBe(false);
+  await act(() => {
+    draft.value = "Draft written during pause";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
+  expect(send.disabled).toBe(true);
+  expect(send.title).toBe("Task is paused. Resume it to send messages.");
+  const pressEnter = () =>
+    act(() => {
+      draft.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+  await pressEnter();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(draft.value).toBe("Draft written during pause");
+
+  display(false);
+  expect(send.disabled).toBe(false);
+  await pressEnter();
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(
+    task.uuid,
+    "Draft written during pause",
+    undefined,
+  );
+});
+
+it("lets Shift-click fill a paused task's draft while blocking suggestion sends", async () => {
+  const root = roots.create();
+  const onSend = vi.fn(() => true);
+  const suggestion = "Review the task notes";
+  roots.render(
+    session(
+      {
+        alive: true,
+        paused: true,
+        isProcessing: false,
+        historyLoaded: true,
+        suggestions: { items: [suggestion] },
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { onSend },
+    ),
+    root,
+  );
+
+  const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+  const chip = root.querySelector<HTMLButtonElement>(".btn-suggestion")!;
+  expect(draft.value).toBe("");
+  expect(chip.disabled).toBe(false);
+  await act(() => {
+    chip.click();
+  });
+  expect(onSend).not.toHaveBeenCalled();
+  expect(draft.value).toBe("");
+
+  await act(() => {
+    chip.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, shiftKey: true }),
+    );
+  });
+  expect(draft.value).toBe(suggestion);
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("shows a paused status band during an in-flight turn", () => {
+  const root = roots.create();
+  roots.render(
+    session({
+      alive: true,
+      isProcessing: true,
+      turnWorking: true,
+      paused: true,
+      historyLoaded: true,
+    }),
+    root,
+  );
+
+  expect(root.querySelector(".status-band")?.getAttribute("data-status")).toBe(
+    "paused",
+  );
+});
+
 it("hides stale overview entries during replacement replay", ({
   onTestFinished,
 }) => {

@@ -447,6 +447,10 @@
   opacity: 0.5;
 }
 
+.task-type-icon.paused {
+  background: var(--text-dim);
+}
+
 .task-type-icon.alive {
   background-color: var(--success);
 }
@@ -881,6 +885,17 @@ button.task-bar-title {
 .btn-banner-archive,
 .btn-banner-resume {
   padding: 0 8px;
+}
+
+.task-bar-desktop .btn,
+.task-panel-mobile-action .btn {
+  height: var(--icon-btn-size);
+  padding: 0 8px;
+  font: inherit;
+}
+
+.task-bar-desktop .btn + button {
+  margin-inline-start: 4px;
 }
 
 .btn-banner-end:hover,
@@ -4941,6 +4956,15 @@ div.task-panel-title .task-panel-title-control {
 }
 .status-band[data-status="ending"] {
   --status-color: rgb(244, 67, 54);
+}
+
+.status-band[data-status="paused"] {
+  background: var(--text-dim);
+  transition: none;
+}
+
+.status-band[data-status="paused"] > .sb-layer {
+  transition: none;
 }
 
 .sb-layer {

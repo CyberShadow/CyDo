@@ -50,6 +50,7 @@ interface Props {
   lastActive?: number;
   mobileAction: ComponentChildren;
   alive?: boolean;
+  paused?: boolean;
   compact?: CompactOperation;
   onCompact?: (instructions: string) => void;
   onClose: () => void;
@@ -80,6 +81,7 @@ export function TaskPanel({
   lastActive,
   mobileAction,
   alive,
+  paused,
   compact,
   onCompact,
   onClose,
@@ -90,9 +92,12 @@ export function TaskPanel({
   const compactReasonId = useId();
   const [focusOpen, setFocusOpen] = useState(false);
   const [focusDraft, setFocusDraft] = useState("");
-  const compactReason = alive
-    ? "Available when the agent is idle"
-    : "Available while the task is running";
+  const compactReady = !paused && compact?.ready;
+  const compactReason = paused
+    ? "Task is paused"
+    : alive
+      ? "Available when the agent is idle"
+      : "Available while the task is running";
   const submitCompact =
     onCompact &&
     ((instructions: string) => {
@@ -115,9 +120,9 @@ export function TaskPanel({
             {compact && submitCompact && (
               <button
                 type="button"
-                disabled={!compact.ready}
-                title={compact.ready ? undefined : compactReason}
-                aria-describedby={compact.ready ? undefined : compactReasonId}
+                disabled={!compactReady}
+                title={compactReady ? undefined : compactReason}
+                aria-describedby={compactReady ? undefined : compactReasonId}
                 aria-expanded={compact.instructions ? focusOpen : undefined}
                 aria-controls={
                   compact.instructions && focusOpen ? compactStripId : undefined
@@ -153,11 +158,11 @@ export function TaskPanel({
             draft={focusDraft}
             onDraftChange={setFocusDraft}
             onCompact={submitCompact}
-            disabled={!compact.ready}
-            reasonId={!compact.ready ? compactReasonId : undefined}
+            disabled={!compactReady}
+            reasonId={!compactReady ? compactReasonId : undefined}
           />
         )}
-        {compact && submitCompact && !compact.ready && (
+        {compact && submitCompact && !compactReady && (
           <p
             id={compactReasonId}
             class="task-panel-compact-strip task-settings-note"

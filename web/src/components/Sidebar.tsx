@@ -332,7 +332,12 @@ const SidebarItem = memo(function SidebarItem({
       }}
     >
       {treeConnectors}
-      {archiving ? (
+      {statusClass === "paused" ? (
+        <span
+          class="task-type-icon task-type-icon-pause paused"
+          title="Paused"
+        />
+      ) : archiving ? (
         <span
           class="task-type-icon spinner"
           title={taskType && `${taskType} — archiving`}

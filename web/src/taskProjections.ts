@@ -17,6 +17,7 @@ export interface TaskLinkStatus {
 }
 
 const statusLabels: Record<string, string> = {
+  paused: "Paused",
   processing: "Running",
   waiting: "Waiting",
   alive: "Active",
@@ -30,6 +31,7 @@ const statusLabels: Record<string, string> = {
 
 function taskStatusClass(task: TaskState) {
   return computeStatusClass({
+    paused: task.paused,
     alive: task.alive,
     isProcessing: task.isProcessing,
     ending: task.ending,
@@ -91,6 +93,7 @@ export function taskSummary(task: TaskState) {
     title: task.title,
     status: task.status,
     alive: task.alive,
+    paused: task.paused,
     canKill: task.canKill,
     resumable: task.resumable,
     isProcessing: task.isProcessing,
@@ -155,7 +158,10 @@ export function sidebarRow(task: TaskState) {
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
-    canManage: !!task.capabilities?.manage,
+    canManage:
+      !task.paused &&
+      !task.capabilities?.actions_paused &&
+      !!task.capabilities?.manage,
   };
 }
 
@@ -214,6 +220,7 @@ export function draftBannerMetadata(task: TaskState) {
     killScope: task.killScope,
     archived: task.archived,
     archiving: task.archiving,
+    paused: task.paused,
   };
 }
 
@@ -321,8 +328,10 @@ export function sessionChrome(task: TaskState) {
     alive: task.alive,
     archived: task.archived,
     archiving: task.archiving,
-    canKill: task.canKill && !!task.capabilities?.stop,
+    canKill: task.canKill && (task.paused || !!task.capabilities?.stop),
     canConfigure: !!task.capabilities?.configure,
+    canEditOverrides: !task.paused && !task.capabilities?.actions_paused,
+    canArchive: !task.paused && !task.capabilities?.actions_paused,
     canManage: !!task.capabilities?.manage,
     canResume: !!task.capabilities?.resume,
     canStop: !!task.capabilities?.stop,
@@ -336,6 +345,8 @@ export function sessionChrome(task: TaskState) {
     historyTotal: task.historyTotal,
     isProcessing: task.isProcessing,
     killScope: task.killScope,
+    paused: task.paused,
+    pauseUnavailable: task.pauseUnavailable,
     lastActive: task.lastActive,
     overrides: task.overrides,
     projectPath: task.projectPath,
@@ -372,6 +383,7 @@ export function transcriptFrame(task: TaskState) {
   return {
     browseOnly: task.browseOnly,
     alive: task.alive,
+    paused: task.paused,
     compactOutputChars: task.compactOutputChars,
     driver: task.driver,
     ending: task.ending,
@@ -406,7 +418,8 @@ export function composer(task: TaskState) {
     ? (task.pendingPermission ?? permissionAwaitingAgent(task))
     : undefined;
   return {
-    canCompose: !!caps?.send && caps.draft,
+    canCompose:
+      !!caps?.draft && (caps.send || (task.paused && !task.resourceKind)),
     canInterrupt: !!caps?.interrupt,
     canManage: !!caps?.manage,
     canPromote: !!caps?.promote,
@@ -420,6 +433,9 @@ export function composer(task: TaskState) {
     importWorkspaces: task.importWorkspaces,
     importUnavailableReason: task.importUnavailableReason,
     recoveredDrafts: task.recoveredDrafts,
+    sendBlockedReason: task.paused
+      ? "Task is paused. Resume it to send messages."
+      : undefined,
     isProcessing: task.isProcessing,
     resumable: task.resumable,
     serverDraft: task.serverDraft,

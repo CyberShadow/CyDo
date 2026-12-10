@@ -408,6 +408,10 @@ export class Connection {
     this.send(JSON.stringify({ type: "kill", tid }));
   }
 
+  setPaused(tid: number, paused: boolean) {
+    this.send(JSON.stringify({ type: paused ? "pause" : "unpause", tid }));
+  }
+
   sendCloseStdin(tid: number) {
     this.send(JSON.stringify({ type: "close_stdin", tid }));
   }

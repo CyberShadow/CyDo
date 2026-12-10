@@ -99,6 +99,7 @@ interface SessionViewProps {
   ) => boolean;
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string) => void;
+  onSetPaused?: (tid: number, paused: boolean) => void;
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
   onPromote?: (tid: number) => void;
@@ -241,6 +242,7 @@ function SessionViewInner({
   draftImageUploads,
   onInterrupt,
   onKill,
+  onSetPaused,
   onCloseStdin,
   onResume,
   onPromote,
@@ -534,7 +536,11 @@ function SessionViewInner({
     onExistingAgentChange !== undefined &&
     (!boundPoolName || Boolean(task.driver));
   const showSettings =
-    canConfigure && settingsAgent && settings && onExistingOverridesChange;
+    canConfigure &&
+    task.canEditOverrides &&
+    settingsAgent &&
+    settings &&
+    onExistingOverridesChange;
 
   const savedAgent = task.agentName ?? task.sessionInfo?.agent_name;
   const savedSelection = useMemo(
@@ -816,6 +822,25 @@ function SessionViewInner({
         alive={task.alive}
         canKill={task.canKill}
         killScope={task.killScope}
+        canPause={
+          task.status === "active" ||
+          task.status === "alive" ||
+          task.status === "waiting"
+        }
+        paused={task.paused}
+        pauseUnavailable={task.pauseUnavailable}
+        onPause={
+          onSetPaused &&
+          (() => {
+            onSetPaused(tid, true);
+          })
+        }
+        onUnpause={
+          onSetPaused &&
+          (() => {
+            onSetPaused(tid, false);
+          })
+        }
         theme={theme}
         onToggleTheme={onToggleTheme}
         onKill={handleKill}
@@ -832,7 +857,10 @@ function SessionViewInner({
         archiving={task.archiving}
         onSetArchived={
           // Show stopped-task actions with the rebuilt transcript at task_history_end.
-          onSetArchived && task.historyLoaded && task.canManage
+          onSetArchived &&
+          task.historyLoaded &&
+          task.canManage &&
+          task.canArchive
             ? handleSetArchived
             : undefined
         }
@@ -1123,6 +1151,7 @@ const TranscriptHost = memo(function TranscriptHost({
         task.turnWorking,
         task.ending,
         task.alive,
+        task.paused,
       )}
       browseOnlyReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
       onFork={task.canFork ? onFork : undefined}
@@ -1415,6 +1444,7 @@ const ComposerArea = memo(function ComposerArea({
           isProcessing={task.isProcessing}
           ending={task.ending}
           disabled={connectionStatus !== "connected"}
+          sendBlockedReason={task.sendBlockedReason}
           sessionId={task.uuid}
           tid={tid}
           recoveredDrafts={task.recoveredDrafts}
@@ -1643,6 +1673,7 @@ interface DraftSessionViewProps {
   createdByTid?: number;
   archived?: boolean;
   archiving?: boolean;
+  paused?: boolean;
   onSetArchived?: () => void;
   canKill?: boolean;
   killScope?: string;
@@ -1675,6 +1706,7 @@ export function DraftSessionView({
   createdByTid,
   archived,
   archiving,
+  paused,
   onSetArchived,
   canKill,
   killScope,
@@ -1963,6 +1995,7 @@ export function DraftSessionView({
         agentDriver={boundPoolName ? undefined : agent?.driver}
         archived={archived}
         archiving={archiving}
+        paused={paused}
         onSetArchived={onSetArchived}
         canKill={canKill}
         killScope={killScope}

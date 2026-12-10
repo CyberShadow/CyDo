@@ -40,7 +40,12 @@ describe("InputBox suggestion outcomes", () => {
     container.remove();
   });
 
-  const mount = (devMode = true, chips = suggestions, shownTrace = traceId) =>
+  const mount = (
+    devMode = true,
+    chips = suggestions,
+    shownTrace = traceId,
+    disabled = false,
+  ) =>
     act(() => {
       render(
         <DevModeContext.Provider value={devMode}>
@@ -54,7 +59,7 @@ describe("InputBox suggestion outcomes", () => {
             onSend={onSend}
             onInterrupt={() => {}}
             isProcessing={false}
-            disabled={false}
+            disabled={disabled}
             suggestions={chips}
             suggestionsTraceId={shownTrace}
             onSuggestionOutcome={onSuggestionOutcome}
@@ -94,6 +99,13 @@ describe("InputBox suggestion outcomes", () => {
       [traceId, index, action, text],
     ]);
   }
+
+  it("keeps suggestion chips natively disabled while disconnected", async () => {
+    await mount(true, suggestions, traceId, true);
+
+    expect(container.querySelector("textarea")?.disabled).toBe(true);
+    expect(chip().disabled).toBe(true);
+  });
 
   it("reports an immediate chip send as click", async () => {
     await mount();

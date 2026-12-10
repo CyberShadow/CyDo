@@ -1,12 +1,14 @@
 export function computeStatusClass(t: {
   isProcessing: boolean;
   alive: boolean;
+  paused?: boolean;
   ending?: boolean;
   endRequested?: boolean;
   resumable: boolean;
   status?: string;
   hasMessages?: boolean;
 }): string {
+  if (t.paused) return "paused";
   if (t.alive && t.endRequested) return "ending";
   if (t.isProcessing) return t.status === "waiting" ? "waiting" : "processing";
   if (t.alive && t.ending) return "ending";

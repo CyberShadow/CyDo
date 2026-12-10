@@ -53,6 +53,7 @@ interface CommonProps {
 
 interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
+  sendBlockedReason?: string;
   onSend: (text: string, images?: readonly DraftImage[]) => boolean;
   serverDraftImages?: DraftImageList;
   draftImageUploads: DraftImageUploads;
@@ -563,6 +564,7 @@ function useComposerImages(
 
 function OrdinaryInputBox({
   onSend,
+  sendBlockedReason,
   onInterrupt,
   isProcessing,
   ending,
@@ -831,8 +833,10 @@ function OrdinaryInputBox({
     textareaRef,
   ]);
 
-  const sendBlocked = (pending: readonly PendingImage[]) =>
+  const composerBlocked = (pending: readonly PendingImage[]) =>
     disabled || !!ending || attachmentsBusy(pending);
+  const sendBlocked = (pending: readonly PendingImage[]) =>
+    composerBlocked(pending) || sendBlockedReason !== undefined;
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
     clearRefusals();
@@ -892,7 +896,7 @@ function OrdinaryInputBox({
             <button
               key={suggestion}
               class="btn btn-suggestion"
-              disabled={sendBlocked(pending)}
+              disabled={composerBlocked(pending)}
               draggable
               onDragStart={(event) => {
                 event.dataTransfer!.setData("text/plain", suggestion);
@@ -924,7 +928,11 @@ function OrdinaryInputBox({
                     );
                 }
               }}
-              title="Click to send, drag and drop to edit"
+              title={
+                sendBlockedReason === undefined
+                  ? "Click to send, drag and drop to edit"
+                  : "Shift-click or drag and drop to edit"
+              }
             >
               {suggestion}
             </button>
@@ -1009,6 +1017,7 @@ function OrdinaryInputBox({
         key="send"
         class="btn btn-send"
         onClick={send}
+        title={sendBlockedReason}
         disabled={sendBlocked(pending) || (!text.trim() && images.length === 0)}
       >
         Send

@@ -347,6 +347,7 @@ export interface TaskManager {
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   interrupt: (uuid: string) => void;
   kill: (uuid: string) => void;
+  setPaused: (tid: number, paused: boolean) => void;
   closeStdin: (uuid: string) => void;
   resume: (uuid: string) => void;
   promote: (tid: number) => void;
@@ -4038,6 +4039,10 @@ export function useTaskManager(
     if (tid !== null) connRef.current?.sendKill(tid);
   }, []);
 
+  const setPaused = useCallback((tid: number, paused: boolean) => {
+    connRef.current?.setPaused(tid, paused);
+  }, []);
+
   const closeStdin = useCallback((uuid: string) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
     if (tid !== null) connRef.current?.sendCloseStdin(tid);
@@ -4314,6 +4319,7 @@ export function useTaskManager(
   );
 
   const setArchived = useCallback((tid: number, archived: boolean) => {
+    if (findByTid(tid)?.paused) return;
     connRef.current?.setArchived(tid, archived);
   }, []);
 
@@ -4680,6 +4686,7 @@ export function useTaskManager(
     send,
     interrupt,
     kill,
+    setPaused,
     closeStdin,
     resume,
     promote,

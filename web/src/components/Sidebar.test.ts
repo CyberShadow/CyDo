@@ -104,6 +104,14 @@ describe("Sidebar Home button", () => {
 describe("computeStatusClass", () => {
   const live = { isProcessing: false, alive: true, resumable: false };
 
+  it.each(["active", "waiting"])(
+    "prioritizes pause over a processing task's %s status",
+    (status) => {
+      const paused = { ...live, isProcessing: true, status, paused: true };
+      expect(computeStatusClass(paused)).toBe("paused");
+    },
+  );
+
   it("shows a live task between turns as idle", () => {
     expect(computeStatusClass({ ...live, status: "alive" })).toBe("alive");
   });
@@ -1229,6 +1237,29 @@ describe("Sidebar draft indicators and tooltips", () => {
 
     // The archive group is traversed before the completed siblings.
     expect(indicator.title).toBe("Draft for task 5");
+  });
+
+  it("replaces the paused task's type icon with the pause mask", () => {
+    const root = mount(
+      [
+        task(1, { taskType: "plan", alive: true, isProcessing: true }),
+        task(2, {
+          taskType: "plan",
+          alive: true,
+          isProcessing: true,
+          paused: true,
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(
+      root.querySelector('[data-tid="1"] .task-type-icon-plan-mode'),
+    ).not.toBeNull();
+    const paused = root.querySelector('[data-tid="2"]')!;
+    expect(paused.querySelector(".task-type-icon-plan-mode")).toBeNull();
+    const icon = paused.querySelector(".task-type-icon-pause.paused")!;
+    expect(getComputedStyle(icon).maskImage).toContain("data:image/svg+xml");
   });
 
   it("names the task type on ordinary and status icons", () => {
