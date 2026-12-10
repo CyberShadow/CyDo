@@ -2491,7 +2491,6 @@ button.task-bar-title {
 
 /* Markdown toggle */
 .markdown-wrap {
-  position: relative;
   width: 100%;
 }
 
@@ -2502,13 +2501,24 @@ button.task-bar-title {
   --toolbar-reserved-right: 0px;
 }
 
+/* Contain the toggle float without a block formatting context, which would
+   stop the first child's top margin collapsing with the wrapper's. */
+.markdown-wrap::after,
+.markdown-diff-wrap::after {
+  content: "";
+  display: table;
+  clear: both;
+}
+
 .markdown-toggle-btn {
-  position: absolute;
-  top: 0;
-  right: var(--toolbar-reserved-right);
+  /* A float reserves the corner, so the first lines wrap around the button. */
+  float: right;
+  margin-right: var(--toolbar-reserved-right);
+  /* Positioned blocks (.code-pre-wrap) paint above plain floats. */
+  position: relative;
+  z-index: 1;
   opacity: 0;
   transition: none;
-  z-index: 1;
   line-height: 1;
 }
 
@@ -3865,7 +3875,6 @@ dialog.modal::backdrop {
 
 /* Source/rendered toggle wrapper — layout only, no container styling */
 .markdown-diff-wrap {
-  position: relative;
   margin-top: 6px;
 }
 
