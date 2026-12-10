@@ -22,8 +22,23 @@ def ctl(command):
     return alice("systemctl --user " + command)
 
 
+# QEMU can drop stdout sent over the virtconsole when the host falls behind.
+# Read command output through the VM's shared directory.
+def redirected(command):
+    return "exec >/tmp/shared/stdout; " + command
+
+
+def stdout():
+    return (machine.shared_dir / "stdout").read_bytes()
+
+
+def output(command):
+    machine.succeed(redirected(command))
+    return stdout()
+
+
 def value(command):
-    return machine.succeed(command).strip()
+    return output(command).decode().strip()
 
 
 def properties(unit, *names):
@@ -38,8 +53,9 @@ def client(*args):
 
 
 def journal(*match):
-    entries = value(shlex.join(["journalctl", "--no-pager", "--all", "-o", "json", *match]))
-    return [json.loads(line) for line in entries.splitlines()]
+    records = output(shlex.join(["journalctl", "--no-pager", "--all", "-o", "json", *match])).split(b"\n")
+    assert records.pop() == b""
+    return [json.loads(record) for record in records]
 
 
 def timestamp(entries, fragment):
@@ -308,8 +324,8 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
             f"set -e; echo $$ > /sys/fs/cgroup{old_group}/cgroup.procs; "
             + "exec python3 -c " + shlex.quote("data = bytearray(2 * 1024**3)")
         )
-        status, output = machine.execute("bash -c " + shlex.quote(allocator))
-        assert status == 137, (status, output)
+        status, _ = machine.execute(redirected("bash -c " + shlex.quote(allocator)))
+        assert status == 137, (status, stdout().decode())
         wait_agent_gone(old_scope, old_pid)
         wait_holder_gone(old_holder)
         assert f"Killed process {old_pid} (claude)" in value("journalctl --no-pager -k")
@@ -416,12 +432,13 @@ with subtest("limits require a user service"):
         ([], "systemd user service"),
         (["systemd-run", "--user", "--scope"], "scope, not a service"),
     ]:
-        status, output = machine.execute(alice(shlex.join([
+        status, _ = machine.execute(redirected(alice(shlex.join([
             "timeout", str(HANG_TIMEOUT), *prefix, "env", *environment, "cydo",
-        ]) + " 2>&1"))
-        assert status not in (0, 124), output
-        assert expected in output and "systemd-run" in output, output
-        assert listen_log not in output, output
+        ]) + " 2>&1")))
+        diagnostics = stdout().decode()
+        assert status not in (0, 124), diagnostics
+        assert expected in diagnostics and "systemd-run" in diagnostics, diagnostics
+        assert listen_log not in diagnostics, diagnostics
         assert value("ss -H -ltn 'sport = :3940'") == ""
 
 with subtest("transient user service accepts limits"):
