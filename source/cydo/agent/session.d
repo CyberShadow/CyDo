@@ -219,6 +219,14 @@ mixin template ResourceSessionCallbacks()
 	}
 }
 
+/// Live readiness and preview changes for driver-served history mutations.
+interface NativeHistoryMutationSession : AgentSession
+{
+	@property bool nativeHistoryIdle();
+	@property void onNativeHistoryIdleChanged(void delegate() callback);
+	@property void onNativeUndoScopeChanged(void delegate() callback);
+}
+
 interface AgentSession
 {
 	/// Called only when the agent's supportsLiveModelChange is true.

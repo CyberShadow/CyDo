@@ -26,7 +26,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -334,8 +334,8 @@ struct TaskSessionLaunch
 
 bool undoRequiresHistoryChild(const ref TaskData task, AgentSession session)
 {
-	auto codex = cast(CodexSession) session;
-	return codex is null || !codex.threadIdle || task.nativeUndoBlocksDelivery;
+	auto native = cast(NativeHistoryMutationSession) session;
+	return native is null || !native.nativeHistoryIdle || task.nativeUndoBlocksDelivery;
 }
 
 enum TaskAction
@@ -444,7 +444,7 @@ struct HistoryLaunchPlan
 	bool allowPrivilegedTaskOverrides;
 }
 
-struct CodexHistorySource
+struct NativeHistorySource
 {
 	Nullable!HistorySourceLaunch live;
 	HistoryLaunchPlan cold;
@@ -632,19 +632,69 @@ private enum LaunchOwnership { task, operation }
 /// Owns the current-profile launch and private real CodexSession used to
 /// resume a stopped source thread solely for one native fork. It is never a
 /// normal task session or a live-history binding.
-final class CodexForkSourceOperation
+/// Owns the launch for a private native history operation.
+abstract class NativeHistorySourceOperation
+{
+private:
+	ProcessLaunch launch_;
+	string driverName_;
+	void delegate() releasedHandler_;
+	void delegate() closingHandler_;
+
+protected:
+	bool released_;
+
+	void notifyClosing()
+	{
+		if (closingHandler_)
+			closingHandler_();
+	}
+
+	void release()
+	{
+		if (released_)
+			return;
+		released_ = true;
+		launchSandbox.cleanup(launch_.sandbox);
+		if (releasedHandler_)
+			releasedHandler_();
+	}
+
+public:
+	this(ProcessLaunch launch, string driverName)
+	{
+		launch_ = launch;
+		driverName_ = driverName;
+	}
+
+	void activate(void delegate() releasedHandler, void delegate() closingHandler)
+	{
+		enforce(releasedHandler_ is null,
+			driverName_ ~ " fork source operation was activated more than once");
+		releasedHandler_ = releasedHandler;
+		closingHandler_ = closingHandler;
+	}
+
+	string wakeRefusal() const
+	{
+		return driverName_ ~ " fork source operation is in progress";
+	}
+
+	@property abstract bool acceptsClose() const;
+
+	abstract void closeStdin(EndMode mode = EndMode.finishTurn);
+}
+
+/// Resumes the source thread privately for a Codex native history operation.
+final class CodexForkSourceOperation : NativeHistorySourceOperation
 {
 private:
 	CodexForkSourceOwner owner_;
-	ProcessLaunch launch_;
-	bool released_;
-	void delegate() releasedHandler_;
-	void delegate() closingHandler_;
 
 public:
 	this(ProcessLaunch launch)
 	{
-		launch_ = launch;
+		super(launch, "Codex");
 	}
 
 	void attachOwner(CodexForkSourceOwner owner)
@@ -654,28 +704,19 @@ public:
 		enforce(owner !is null,
 			"Codex fork source operation requires an owner");
 		owner_ = owner;
-		owner_.onClosing = () { if (closingHandler_) closingHandler_(); };
+		owner_.onClosing = &notifyClosing;
 		owner_.onClosed = &release;
 	}
 
 	@property Promise!CodexSession routeReady()
 	{
-		enforce(owner_ !is null,
-			"Codex fork source operation has no owner yet");
+		enforce(owner_ !is null, "Codex fork source operation has no owner yet");
 		return owner_.routeReady;
 	}
 
-	@property bool acceptsClose() const { return !released_ && (owner_ is null || owner_.acceptsClose); }
+	@property override bool acceptsClose() const { return !released_ && (owner_ is null || owner_.acceptsClose); }
 
-	void activate(void delegate() releasedHandler, void delegate() closingHandler)
-	{
-		enforce(releasedHandler_ is null,
-			"Codex fork source operation was activated more than once");
-		releasedHandler_ = releasedHandler;
-		closingHandler_ = closingHandler;
-	}
-
-	void closeStdin(EndMode mode = EndMode.finishTurn)
+	override void closeStdin(EndMode mode = EndMode.finishTurn)
 	{
 		if (released_)
 			return;
@@ -683,17 +724,6 @@ public:
 			owner_.closeStdin(mode);
 		else
 			release();
-	}
-
-private:
-	void release()
-	{
-		if (released_)
-			return;
-		released_ = true;
-		launchSandbox.cleanup(launch_.sandbox);
-		if (releasedHandler_)
-			releasedHandler_();
 	}
 }
 
@@ -768,7 +798,7 @@ class TaskSessionRunner
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
 	private ulong nextIncarnation_;
 	private LiveHistoryBinding[int] liveHistoryBindings_;
-	private CodexForkSourceOperation[int] forkSourceOperations_;
+	private NativeHistorySourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
 	private ulong nextDiskGateToken_;
 	private PendingDiskExit[int] pendingDiskExits_;
@@ -1141,7 +1171,7 @@ class TaskSessionRunner
 		if (session !is null && sessionForTask(tid) is session &&
 			host_.broadcastHistoryOperations !is null && !host_.shuttingDown())
 		{
-			if (cast(CodexSession) session !is null && !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted)
+			if (cast(NativeHistoryMutationSession) session !is null && !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted)
 				host_.publishTaskSnapshot(tid);
 			host_.broadcastHistoryOperations(tid);
 		}
@@ -1338,7 +1368,7 @@ class TaskSessionRunner
 		}
 
 		bool inPlace = selected.name.state == TaskAgentState.configured
-			&& base.undo && binding !is null && cast(CodexSession) binding.session !is null
+			&& base.undo && binding !is null && cast(NativeHistoryMutationSession) binding.session !is null
 			&& !undoRequiresHistoryChild(task, writableSession(task.tid));
 		HistoryOperationLaunchContext child;
 		string destinationFailure = sourceFailure;
@@ -1514,7 +1544,7 @@ class TaskSessionRunner
 		bool changed = previous != admitTask(*task).capabilities;
 		if (changed)
 			host_.publishTaskSnapshot(tid);
-		if (changed || cast(CodexSession) binding.session !is null
+		if (changed || cast(NativeHistoryMutationSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
 	}
@@ -1700,12 +1730,12 @@ class TaskSessionRunner
 		host_.publishTaskSnapshot(tid);
 	}
 
-	bool forkSourceOperationInProgress(int tid)
+	bool nativeHistorySourceOperationInProgress(int tid)
 	{
 		return (tid in forkSourceOperations_) !is null;
 	}
 
-	CodexHistorySource captureCodexHistorySource(int tid,
+	NativeHistorySource captureNativeHistorySource(int tid,
 		const ref HistoryAccess source, HistoryOperationLaunchContext destination)
 	{
 		auto sourceAgent = cast(Agent) source.agent;
@@ -1716,7 +1746,7 @@ class TaskSessionRunner
 			auto sandbox = launch.preProfileSandbox;
 			sandbox.env = sandbox.env.dup;
 			sandbox.tempFiles = null;
-			return CodexHistorySource(Nullable!HistorySourceLaunch(HistorySourceLaunch(ResolvedNativeHistoryContext(
+			return NativeHistorySource(Nullable!HistorySourceLaunch(HistorySourceLaunch(ResolvedNativeHistoryContext(
 				sourceAgent, sandbox, launch.nativeHistoryRule, source.profile),
 				binding.sessionConfig, launch.workDir, launch.requestedExecutable)));
 		}
@@ -1724,10 +1754,10 @@ class TaskSessionRunner
 		UnsandboxedCommandExecution verdict;
 		auto plan = planTaskSessionLaunch(td, TaskAgent(destination.agentName, sourceAgent), inheritedTaskTypeDef(td),
 			LaunchOwnership.operation, Nullable!string.init, &destination, verdict);
-		return CodexHistorySource(cold: plan);
+		return NativeHistorySource(cold: plan);
 	}
 
-	package(cydo) void registerForkSourceOperation(int tid, CodexForkSourceOperation operation)
+	package(cydo) void registerForkSourceOperation(int tid, NativeHistorySourceOperation operation)
 	{
 		assert(tid !in forkSourceOperations_);
 		forkSourceOperations_[tid] = operation;
@@ -1746,38 +1776,50 @@ class TaskSessionRunner
 	}
 
 	CodexForkSourceOperation openCodexForkSourceOperation(int tid,
-		const ref HistoryAccess source, CodexHistorySource captured)
+		const ref HistoryAccess source, NativeHistorySource captured)
 	{
-		auto td = requireTask(tid,
-			"Codex fork source operation requires an existing task");
+		auto codex = cast(CodexAgent) cast(Agent) source.agent;
+		auto sessionId = source.sessionId;
+		return openNativeHistorySourceOperation!CodexForkSourceOperation(tid, source, captured,
+			"Codex", codex !is null && source.profile.driver == AgentDriver.codex,
+			(ProcessLaunch launch) => new CodexForkSourceOperation(launch),
+			(CodexForkSourceOperation operation, TaskSessionLaunch launch) {
+				operation.attachOwner(codex.openForkSourceOwner(tid, sessionId,
+					launch.processLaunch, launch.sessionConfig));
+			});
+	}
+
+	Operation openNativeHistorySourceOperation(Operation)(int tid, const ref HistoryAccess source,
+		NativeHistorySource captured, string driverName, bool matchesDriver,
+		Operation function(ProcessLaunch) create, void delegate(Operation, TaskSessionLaunch) attach)
+		if (is(Operation : NativeHistorySourceOperation))
+	{
+		auto prefix = driverName ~ " fork source operation";
+		auto td = requireTask(tid, prefix ~ " requires an existing task");
 		assert(!td.paused, "Paused task must not open a fork source operation");
 		auto sourceAgent = cast(Agent) source.agent;
-		auto codex = cast(CodexAgent) sourceAgent;
-		enforce(codex !is null && source.profile.driver == AgentDriver.codex,
-			"Codex fork source operation requires Codex history access");
+		enforce(matchesDriver, prefix ~ " requires " ~ driverName ~ " history access");
 		enforce(source.sessionId == td.agentSessionId,
-			"Codex fork source operation must use the task's exact session ID");
+			prefix ~ " must use the task's exact session ID");
 
 		enforce(tid !in forkSourceOperations_,
-			"Codex fork source operation is already active for this task");
+			prefix ~ " is already active for this task");
 
 		TaskSessionLaunch launch;
-		CodexForkSourceOperation operation;
+		Operation operation;
 		try
 		{
-			enforce(sessionBinding(tid) is null, "Codex history source reopen requires an unmapped task");
+			enforce(sessionBinding(tid) is null, driverName ~ " history source reopen requires an unmapped task");
 			const capturedHistory = captured.live.isNull ? captured.cold.source.history : captured.live.get.history;
 			enforce(capturedHistory.agent is sourceAgent && capturedHistory.profile == source.profile,
-				"Codex fork source operation requires its admitted source context");
+				prefix ~ " requires its admitted source context");
 			auto context = captured.live.isNull ? materializeLaunchPaths(td, captured.cold) : captured.live.get;
 			launch = TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
 			enforce(launch.processLaunch.nativeHistoryProfile == source.profile,
-				"Codex fork source operation launch must use the captured source profile");
-			operation = new CodexForkSourceOperation(launch.processLaunch);
+				prefix ~ " launch must use the captured source profile");
+			operation = create(launch.processLaunch);
 			registerForkSourceOperation(tid, operation);
-			auto owner = codex.openForkSourceOwner(tid, source.sessionId,
-				launch.processLaunch, launch.sessionConfig);
-			operation.attachOwner(owner);
+			attach(operation, launch);
 			return operation;
 		}
 		catch (Exception e)
@@ -2146,7 +2188,7 @@ public:
 
 	void shutdownSessions()
 	{
-		CodexForkSourceOperation[] operationSnapshot;
+		NativeHistorySourceOperation[] operationSnapshot;
 		foreach (operation; forkSourceOperations_)
 			operationSnapshot ~= operation;
 		foreach (operation; operationSnapshot)
@@ -2224,7 +2266,7 @@ public:
 		foreach (resourceTid; host_.codexRunResources(tid))
 			if (requireTask(resourceTid, "Codex resource requires a task").historyOperations > 0)
 				return "Fork or undo is in progress";
-		if (forkSourceOperationInProgress(tid))
+		if (nativeHistorySourceOperationInProgress(tid))
 			return "Fork source operation is in progress";
 		if (task.turns.submissionPending
 			|| (session is null && task.processQueue !is null && task.processQueue.alivePending))
@@ -3138,7 +3180,7 @@ public:
 				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0,
 				launch.sessionConfig.agentName, launch.allowPrivilegedTaskOverrides);
 			publishNativeSessionOwnershipChange(sessionId);
-			if (taskAgent.driver == AgentDriver.claude || taskAgent.driver == AgentDriver.codex)
+			if (taskAgent.driver == AgentDriver.claude || cast(NativeHistoryMutationSession) session !is null)
 				publishMappedSessionHistoryOperations(tid, session);
 			if (!host_.shuttingDown())
 			{
@@ -3404,20 +3446,23 @@ public:
 				lastStderr = line;
 		};
 
-		if (auto codex = cast(CodexSession) session)
+		if (auto native = cast(NativeHistoryMutationSession) session)
 		{
-			codex.onThreadIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
+			native.onNativeHistoryIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
 			if (host_.publishUndoTurnChange)
-				codex.onUndoTurnChanged = () {
+				native.onNativeUndoScopeChanged = () {
 					auto stored = tid in sessions_;
 					if (stored !is null && stored.session is session && !host_.shuttingDown())
 						host_.publishUndoTurnChange(tid);
 				};
+		}
+		if (auto codex = cast(CodexSession) session)
+		{
 			codex.onSharedKill = () => codexOwnerKilled(tid, session);
 			codex.onStartupWait = (string line) { showProcessText(line); };
-			if (resumeSessionId.length > 0)
-				publishMappedSessionHistoryOperations(tid, session);
 		}
+		if (cast(NativeHistoryMutationSession) session !is null && resumeSessionId.length > 0)
+			publishMappedSessionHistoryOperations(tid, session);
 		if (auto source = cast(PlanUsageSource) session)
 		{
 			if (host_.observeUsageReport !is null)
@@ -3598,7 +3643,7 @@ public:
 
 			// A Codex revert settles and reloads its own history, even
 			// if the app-server exits before the request callback runs.
-			bool revertOwnsHistory = cast(CodexSession) session !is null
+			bool revertOwnsHistory = cast(NativeHistoryMutationSession) session !is null
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
 			if (reportStartupFailure)
 				resetFailedStartupHistory(tid);
@@ -3653,7 +3698,7 @@ public:
 				current.setUndoStopInProgress(false, &pauseAvailabilityChanged);
 				if (killed)
 					finishTaskExit(tid, exitCode);
-				else if (cast(CodexSession) session !is null)
+				else if (cast(NativeHistoryMutationSession) session !is null)
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
 							exitCode, host_.applyTaskTransition);
@@ -3815,9 +3860,13 @@ public:
 			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task was killed"));
 		if (host_.shuttingDown())
 			return reject!ProcessState(new Exception("Shutting down"));
-		if (tid in forkSourceOperations_)
-			return reject!ProcessState(new Exception(
-				"Codex fork source operation is in progress"));
+		if (auto operation = tid in forkSourceOperations_)
+		{
+			version (unittest)
+				if (*operation is null)
+					return reject!ProcessState(new Exception("Codex fork source operation is in progress"));
+			return reject!ProcessState(new Exception((*operation).wakeRefusal()));
+		}
 
 		StartedTaskSession started;
 		try
@@ -10105,7 +10154,7 @@ unittest
 	task.processQueue.requestAlive(() => resolve()).ignoreResult();
 	assertThrown!AssertError(drainNextTicks());
 	HistoryAccess source;
-	assertThrown!AssertError(runner.openCodexForkSourceOperation(1, source, CodexHistorySource.init));
+	assertThrown!AssertError(runner.openCodexForkSourceOperation(1, source, NativeHistorySource.init));
 }
 
 @("Kill closes a private Codex fork owner and preserves the source task status")
@@ -10150,7 +10199,7 @@ unittest
 			releaseLease();
 		}).ignoreResult();
 
-		assert(runner.sessionForTask(tid) is null && runner.forkSourceOperationInProgress(tid));
+		assert(runner.sessionForTask(tid) is null && runner.nativeHistorySourceOperationInProgress(tid));
 		assertKillOffer(runner, tid, Action.closeForkSource);
 		assert(snapshots[$ - 1]);
 		snapshots = null;
@@ -10166,7 +10215,7 @@ unittest
 		if (close != Close.immediateKill)
 		{
 			// Retirement marks the server dead before it delivers exit to the route.
-			assert(runner.forkSourceOperationInProgress(tid));
+			assert(runner.nativeHistorySourceOperationInProgress(tid));
 			assertKillOffer(runner, tid, Action.none);
 			assert(snapshots.length && !snapshots[$ - 1]);
 			assert(task.status == status);
@@ -10175,7 +10224,7 @@ unittest
 		}
 		drainNextTicksAndDueTimers();
 		assert(routeRefusals == 1 && task.historyOperations == 0);
-		assert(!runner.forkSourceOperationInProgress(tid) && task.status == status);
+		assert(!runner.nativeHistorySourceOperationInProgress(tid) && task.status == status);
 		assert(snapshots[$ - 1] == runner.taskCanKill(tid));
 		assertKillOffer(runner, tid, status == TaskStatus.failed ? Action.none : Action.failWithoutProcess);
 	}
@@ -10722,7 +10771,7 @@ unittest
 			routeRefused = true;
 			releaseLease();
 		}).ignoreResult();
-		assert(runner.sessionForTask(tid) is null && runner.forkSourceOperationInProgress(tid));
+		assert(runner.sessionForTask(tid) is null && runner.nativeHistorySourceOperationInProgress(tid));
 
 		if (subtree)
 			assert(runner.killTaskTree(tid, (int id) => true).length == 0);
@@ -10730,7 +10779,7 @@ unittest
 			assert(runner.killTask(tid, true) is null);
 		assert(source.inputClosed);
 		drainNextTicksAndDueTimers();
-		assert(routeRefused && !runner.forkSourceOperationInProgress(tid) && task.historyOperations == 0);
+		assert(routeRefused && !runner.nativeHistorySourceOperationInProgress(tid) && task.historyOperations == 0);
 		auto row = database.loadTasks()[0];
 		auto expected = subtree ? TaskStatus.failed : TaskStatus.waiting;
 		assert(task.status == expected && row.status == expected);

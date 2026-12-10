@@ -85,7 +85,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -108,7 +108,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -1039,7 +1039,9 @@ class App
 			requireLiveHistoryLaunch: (int tid, const ref HistoryAccess access) {
 				return taskSessionRunner.requireLiveHistoryLaunch(tid, access);
 			},
-			captureCodexHistorySource: &taskSessionRunner.captureCodexHistorySource,
+			captureNativeHistorySource: &taskSessionRunner.captureNativeHistorySource,
+			openNativeHistorySourceOperation:
+				&taskSessionRunner.openNativeHistorySourceOperation!NativeHistorySourceOperation,
 			openCodexForkSourceOperation: &taskSessionRunner.openCodexForkSourceOperation,
 			nativeSessionState: &nativeSessionState,
 			historyOperationsChanged: (int tid) {
@@ -2928,7 +2930,7 @@ class App
 		if (!td.ending && !td.processQueue.deadPending
 			&& (taskAlive(tid) || (td.processQueue.alivePending && !td.treeKilled)))
 			return refuse("This session is already running or starting");
-		if (taskSessionRunner.forkSourceOperationInProgress(tid))
+		if (taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
 			return refuse("Wait for the history operation before resuming this session");
 
 		try
@@ -5338,10 +5340,10 @@ class App
 				? NativeSessionState.liveReady
 				: NativeSessionState.liveBusy;
 		if (tasks[tid].nativeUndoBlocksDelivery
-			|| taskSessionRunner.forkSourceOperationInProgress(tid))
+			|| taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
 			return NativeSessionState.liveBusy;
-		if (auto codex = cast(CodexSession) session)
-			return codex.threadIdle
+		if (auto native = cast(NativeHistoryMutationSession) session)
+			return native.nativeHistoryIdle
 				? NativeSessionState.liveReady
 				: NativeSessionState.liveBusy;
 		return NativeSessionState.dead;
@@ -5352,7 +5354,7 @@ class App
 		auto canCompact = binding !is null && !binding.manualClaudeCompaction
 			&& taskSessionRunner.canWrite(tid, session)
 			&& !tasks[tid].paused && !tasks[tid].nativeUndoBlocksDelivery
-			&& !taskSessionRunner.forkSourceOperationInProgress(tid);
+			&& !taskSessionRunner.nativeHistorySourceOperationInProgress(tid);
 		if (auto claude = cast(ClaudeCodeSession) session)
 			return CompactOperation(CompactionMechanism.claude_command, true, canCompact && claude.idle);
 		if (auto codex = cast(CodexSession) session)

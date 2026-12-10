@@ -54,7 +54,7 @@ public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -68,6 +68,18 @@ import cydo.foundation.text.title : truncateTitle;
 // ---------------------------------------------------------------------------
 // CodexAgent — Agent descriptor for OpenAI Codex CLI.
 // ---------------------------------------------------------------------------
+
+/// The native turn named by a Codex history boundary.
+package(cydo) string codexTurnId(HistoryBoundary boundary)
+{
+	import std.algorithm : startsWith;
+
+	auto prefix = boundary.kind == HistoryBoundaryKind.user ? "before:" : "through:";
+	assert(boundary.kind != HistoryBoundaryKind.provisional_user
+		&& boundary.anchor.startsWith(prefix) && boundary.anchor.length > prefix.length,
+		"Not a Codex history boundary: " ~ boundary.anchor);
+	return boundary.anchor[prefix.length .. $];
+}
 
 struct ThreadForkOutcome
 {
@@ -477,6 +489,22 @@ class CodexAgent : DriverServedHistoryAgent
 			}, &fail).ignoreResult();
 		}, &fail);
 		return result;
+	}
+
+	package(cydo) void forkHistory(AgentSession owner, int childTid, string sessionId,
+		HistoryBoundary boundary, ProcessLaunch launch, SessionConfig config,
+		void delegate(string) completed, void delegate(string) failed)
+	{
+		auto session = cast(CodexSession) owner;
+		assert(session !is null);
+		auto turnId = boundary.anchor.length > 0 ? codexTurnId(boundary) : null;
+		forkSession(session, childTid, sessionId, turnId, boundary.kind, launch, config)
+			.then((ThreadForkOutcome outcome) {
+				if (outcome.ok)
+					completed(outcome.threadId);
+				else
+					failed(outcome.error);
+			}, (Exception e) { failed(e.msg); }).ignoreResult();
 	}
 
 	Promise!ThreadForkOutcome forkSession(CodexSession forkOwner, int childTid,
@@ -1717,7 +1745,7 @@ private class AppServerStartupLease
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource
 {
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
@@ -2981,6 +3009,21 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	{
 		undoTurnChangedHandler_ = callback;
 		output_.onHoldChanged = callback;
+	}
+
+	@property bool nativeHistoryIdle()
+	{
+		return threadIdle;
+	}
+
+	@property void onNativeHistoryIdleChanged(void delegate() callback)
+	{
+		onThreadIdleChanged = callback;
+	}
+
+	@property void onNativeUndoScopeChanged(void delegate() callback)
+	{
+		onUndoTurnChanged = callback;
 	}
 
 	@property bool manualCompactionInProgress() const

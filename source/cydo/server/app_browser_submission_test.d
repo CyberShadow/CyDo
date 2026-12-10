@@ -3382,7 +3382,7 @@ unittest
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
 	assert(error.type == "error" && error.tid == tid
 		&& error.message == "This task does not support kill");
-	assert(source.alive && runner.forkSourceOperationInProgress(tid));
+	assert(source.alive && runner.nativeHistorySourceOperationInProgress(tid));
 
 	confirmedExit(0);
 	drainNextTicksAndDueTimers();
