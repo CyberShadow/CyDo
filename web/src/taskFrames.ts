@@ -198,7 +198,10 @@ export function taskStateFromEntry(
   // reset historyLoaded so JSONL history gets requested
   // (e.g. forked tasks with pre-existing JSONL).
   const needsHistory =
-    entry.resumable && existing.messages.length === 0 && existing.historyLoaded;
+    !existing.resumable &&
+    entry.resumable &&
+    existing.messages.length === 0 &&
+    existing.historyLoaded;
   return {
     ...existing,
     alive: entry.alive,

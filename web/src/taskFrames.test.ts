@@ -134,6 +134,22 @@ it("invalidates empty loaded history when a task becomes resumable and clears su
   });
 });
 
+it("keeps a completed empty replay loaded when the task is already resumable", () => {
+  const previous = {
+    ...makeTaskState(tid),
+    resumable: true,
+    historyLoaded: true,
+    everLoaded: true,
+  };
+  expect(
+    taskStateFromEntry(
+      { ...entry, isProcessing: true },
+      previous,
+      previous.uuid,
+    ).historyLoaded,
+  ).toBe(true);
+});
+
 it("initializes a created task with its workspace and parent relation", () => {
   expect(
     taskStateFromCreated({
