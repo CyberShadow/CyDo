@@ -1594,6 +1594,7 @@ enum WsRequestType : string
 	set_permission_draft = "set_permission_draft",
 	permission_prompt_response = "permission_prompt_response",
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
+	@WireSemantics("A delivery failure is reported only to the requesting socket.")
 	approve_retry = "approve_retry",
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",

@@ -352,7 +352,6 @@ class App
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
 			buildKnownSystemMessageMeta: kind => systemMessageNormalizer.buildKnownSystemMessageMeta(kind),
 			sendTo: &clientHub.sendTo,
-			sendToSubscribed: &clientHub.sendToSubscribed,
 			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body, source),
 			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manualCodexReminder,

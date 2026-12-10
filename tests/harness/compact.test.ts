@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HarnessClient } from "../../web/src/headless/client";
+import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
@@ -1161,5 +1161,89 @@ harnessTest(
       status: "completed",
       result_text: agentType === "pi" ? piRetainedReply : initialReply,
     });
+  },
+);
+
+// Claude's live files-only undo stays in flight while its CLI is stopped.
+harnessTest(
+  "routes approve_retry refusal during native undo only to the sender",
+  {
+    only: ["claude"],
+    because: "Requires Claude's live file checkpoint rewind.",
+  },
+  async ({ client, agentType, backend }) => {
+    const prompts = join(backend.wsDir, ".cydo", "defs", "prompts");
+    mkdirSync(prompts, { recursive: true });
+    writeFileSync(
+      join(prompts, "approve_and_retry.md"),
+      "Retry {{tool_name}}",
+      {
+        flag: "wx",
+      },
+    );
+    const tid = await client.createTask(agentType, "read file README.md");
+    const view = taskView(client, tid);
+    await expect(lastAssistantText(view, "Done.")).toBeVisible();
+    await client.waitForTurnIdle(tid);
+
+    const marker = "delivery refusal undo checkpoint";
+    client.sendMessage(
+      tid,
+      `edit file README.md replace test with ${marker}`,
+    );
+    await expect(
+      view.locator(".assistant-message", { hasText: "Done." }),
+    ).toHaveCount(2);
+    await client.waitForTurnIdle(tid);
+    // Load the durable checkpoint before opening a preview, which a reload clears.
+    await client.reloadHistory(tid);
+    const anchor = await waitForUserHistoryAnchor(client, tid, marker);
+    await waitForCompactReady(client, tid, true);
+
+    const peer = new HarnessClient();
+    try {
+      await peer.waitForTaskList();
+      await peer.reloadHistory(tid);
+      const preview = await previewUndo(client, tid, anchor);
+      assert.ok("canRevertFiles" in preview && preview.canRevertFiles);
+      const claudePid = liveClaudePid(backend.pid);
+      const undoStart = client.frames.length;
+      process.kill(claudePid, "SIGSTOP");
+      try {
+        client.undoTask(tid, anchor, false, false, true, preview.scope);
+        await waitForCompactReady(client, tid, false);
+        const peerStart = peer.frames.length;
+        const reason =
+          "Native undo is in progress and this message was not sent";
+
+        const error = client.expectServerError(tid, reason);
+        client["send"]({
+          type: "approve_retry",
+          tid,
+          content: { tool_name: "Bash", input: { command: "pwd" } },
+        });
+        await error;
+
+        // The replay terminator fences earlier deliveries on the peer socket.
+        await peer.reloadHistory(tid);
+        const peerOutcomes = taskFrames(peer, tid, peerStart).filter(
+          (frame) =>
+            "type" in frame &&
+            (frame.type === "error" ||
+              frame.type === "cydo/submission_rejected"),
+        );
+        assert.deepEqual(peerOutcomes, []);
+        peer.assertHealthy();
+      } finally {
+        process.kill(claudePid, "SIGCONT");
+      }
+      await client.waitForOne("files-only undo result", () =>
+        taskFrames(client, tid, undoStart).filter(
+          (frame) => "type" in frame && frame.type === "undo_result",
+        ),
+      );
+    } finally {
+      peer.close();
+    }
   },
 );

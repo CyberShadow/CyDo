@@ -42,7 +42,6 @@ struct SessionSteeringHost
 	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
 	string delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
 	void delegate(WebSocketAdapter ws, Data payload) sendTo;
-	void delegate(int tid, Data payload) sendToSubscribed;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
@@ -143,7 +142,7 @@ final class SessionSteering
 			auto e = outcome.rejection;
 			if (e is null || outcome.cancelled || cast(SubmissionHistoryCancelled) e)
 				return;
-			host.sendToSubscribed(tid,
+			host.sendTo(ws,
 				Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
 		}).except(host.failFast).ignoreResult();
 	}
