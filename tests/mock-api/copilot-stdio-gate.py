@@ -46,7 +46,10 @@ for message, frame in frames(child.stdout):
     if gate is not None or held:
         held.append(frame)
         event = message.get("params", {}).get("event", {})
-        if event.get("type") == "external_tool.requested":
+        if (
+            event.get("type") == "permission.requested"
+            and event["data"]["permissionRequest"]["kind"] == "mcp"
+        ):
             forward(b"".join(held))
             held.clear()
     else:

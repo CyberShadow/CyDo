@@ -23,7 +23,6 @@ package(cydo):
 
 struct RuntimeStateHost
 {
-	void delegate(Agent agent) wireAgentTools;
 	void delegate(string path) watchCustomCss;
 	void delegate(const(string)[] delegate(string) candidate,
 		bool delegate(string) keepsAgentKind) checkTaskTypeAgents;
@@ -245,7 +244,6 @@ final class RuntimeState
 	private Agent decorateConfiguredAgent(Agent a, ref AgentConfig ac)
 	{
 		a.setModelAliases(ac.model_aliases);
-		host.wireAgentTools(a);
 		return a;
 	}
 
@@ -420,7 +418,7 @@ unittest
 	import std.algorithm : find;
 
 	auto scratch = TestDir("pi-picker");
-	auto state = new RuntimeState(scratch.path, RuntimeStateHost(wireAgentTools: (Agent) {}));
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost());
 	resolveConfig(state.config);
 	foreach (overridePath; [null, buildPath(scratch.path, "missing-pi")])
 	{
@@ -445,7 +443,7 @@ unittest
 
 	enum reason = "This agent is disabled by configuration";
 	auto scratch = TestDir("agent-availability");
-	auto state = new RuntimeState(scratch.path, RuntimeStateHost(wireAgentTools: (Agent) {}));
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost());
 	resolveConfig(state.config);
 	state.config.agents["blocked"] = state.config.agents["claude"];
 	state.config.agents["blocked"].sandbox.env = [
@@ -481,9 +479,7 @@ unittest // Configured agent lookups cache successful results and honor adoption
 	write(configPath(scratch.path), "workspaces: {}\n"
 		~ "agents: {worker: {driver: claude}}\n");
 
-	Agent[] wired;
-	auto state = new RuntimeState(scratch.path,
-		RuntimeStateHost(wireAgentTools: (Agent agent) { wired ~= agent; }));
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost());
 	state.testConfig = loadRuntimeConfig(scratch.path);
 	assert(state.registeredAgent("worker") is null);
 
@@ -491,12 +487,10 @@ unittest // Configured agent lookups cache successful results and honor adoption
 	assert(first !is null);
 	assert(state.registeredAgent("worker") is first);
 	assert(state.tryAgentByName("worker") is first);
-	assert(wired.length == 1 && wired[0] is first);
 
 	assert(state.tryAgentByName("missing") is null);
 	assert("missing" !in state.agentsByName);
 	assert(state.agentsByName.length == 1);
-	assert(wired.length == 1);
 
 	auto replacement = state.createConfiguredAppAgent(state.testConfig, "worker");
 	assert(replacement !is null && replacement !is first);
@@ -518,10 +512,8 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 	auto path = configPath(scratch.path);
 	write(path, agents ~ "default_agent: worker\nsandbox: {env: {HOME: /old-home}}\n");
 
-	Agent[] wired;
 	size_t validationCalls;
 	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
-		wireAgentTools: (Agent agent) { wired ~= agent; },
 		watchCustomCss: (string cssPath) {},
 		checkTaskTypeAgents: (const(string)[] delegate(string) candidate, bool delegate(string) keepsAgentKind)
 		{
@@ -533,7 +525,6 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 	auto acceptedConfig = state.config;
 	auto acceptedAgents = state.agentsByName.dup;
 	auto acceptedHistoryEnv = state.nativeHistoryEnv;
-	const wiredCount = wired.length;
 
 	void assertUnchanged()
 	{
@@ -542,7 +533,6 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 		foreach (name, agent; acceptedAgents)
 			assert(state.registeredAgent(name) is agent, name);
 		assert(state.nativeHistoryEnv == acceptedHistoryEnv);
-		assert(wired.length == wiredCount);
 	}
 
 	write(path, agents ~ "default_agent: missing\nsandbox: {env: {HOME: /new-home}}\n");
@@ -560,7 +550,6 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 
 unittest // Reload reuses, replaces, removes, and adds agents according to the candidate.
 {
-	import std.algorithm : canFind;
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
 	import cydo.runtime.config : AgentDriver, configPath;
@@ -578,9 +567,7 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	auto scratch = TestDir("runtime-state-agent-planning");
 	auto path = configPath(scratch.path);
 	write(path, original);
-	Agent[] wired;
 	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
-		wireAgentTools: (Agent agent) { wired ~= agent; },
 		watchCustomCss: (string cssPath) {},
 		checkTaskTypeAgents: (const(string)[] delegate(string) members, bool delegate(string) keepsAgentKind) {}));
 	state.loadConfig();
@@ -599,7 +586,6 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	auto before = retained.extractPersistedHistoryBoundaries(history);
 	assert(before.length == 1 && before[0].anchor == "cydo");
 
-	wired = null;
 	write(path, candidate);
 	auto result = state.reload();
 	assert(result.rejection is null, result.rejection);
@@ -616,10 +602,6 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	auto added = state.registeredAgent("added");
 	assert(added !is null);
 	assert("removed" !in state.agentsByName);
-	assert(wired.length == 3);
-	assert(wired.canFind!(agent => agent is changedDriver));
-	assert(wired.canFind!(agent => agent is changedEnv));
-	assert(wired.canFind!(agent => agent is added));
 }
 
 unittest // Reload reports changes to effective auth lifetime.
@@ -635,7 +617,6 @@ unittest // Reload reports changes to effective auth lifetime.
 	auto path = configPath(scratch.path);
 	write(path, base ~ shortLifetime);
 	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
-		wireAgentTools: (Agent agent) {},
 		watchCustomCss: (string cssPath) {},
 		checkTaskTypeAgents: (const(string)[] delegate(string) candidate, bool delegate(string) keepsAgentKind) {}));
 	state.loadConfig();
@@ -669,7 +650,6 @@ unittest // Server status reflects the host, loaded config, and current HEIC con
 		~ "dev_mode: true\nui: {history: {initial_events: 50}}\n");
 	string[] broadcasts;
 	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
-		wireAgentTools: (Agent agent) {},
 		authEnabled: () => true,
 		webDistDir: () => dist,
 		broadcast: (string payload) { broadcasts ~= payload; }));
@@ -723,7 +703,6 @@ unittest // Reload replaces and retires the HEIC converter only when effective j
 	auto path = configPath(scratch.path);
 	write(path, base);
 	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
-		wireAgentTools: (Agent agent) {},
 		watchCustomCss: (string cssPath) {},
 		checkTaskTypeAgents: (const(string)[] delegate(string) candidate, bool delegate(string) keepsAgentKind) {},
 		runtimeBase: () => RuntimeDirBase(scratch.path, "runtime")));

@@ -1190,6 +1190,7 @@ struct ItemStartedEvent
 	@JSONOptional bool is_replay;
 	@JSONOptional bool is_synthetic;
 	@JSONOptional LocalCommandRecovery local_command_recovery;
+	@WireSemantics("Copilot correction messages arrive as meta user items.")
 	@JSONOptional bool is_meta;
 	@JSONOptional string[] meta_kinds;
 	@JSONOptional bool is_steering;

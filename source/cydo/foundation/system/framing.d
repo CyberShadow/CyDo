@@ -80,6 +80,19 @@ bool tryParseSystemFraming(string keyword, string text, out ParsedSystemFraming 
     return true;
 }
 
+/// Parse saved framing using the keyword in its closing tag.
+bool tryParseSystemFraming(string text, out ParsedSystemFraming result)
+{
+    import std.string : lastIndexOf;
+
+    enum closingPrefix = "\n\n[/";
+    auto closing = text.lastIndexOf(closingPrefix);
+    if (closing < 0 || !text.endsWith("]"))
+        return false;
+    auto keyword = text[closing + closingPrefix.length .. $ - 1];
+    return keyword.length != 0 && tryParseSystemFraming(keyword, text, result);
+}
+
 /// Whether text carries CyDo's `[<keyword>: …]` system framing.
 bool isSystemFramed(string keyword, string text)
 {

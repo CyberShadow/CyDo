@@ -5559,14 +5559,6 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-copilot-mcp-cleanup", "copilot",
-		"CYDO_COPILOT_BIN", new CopilotAgent());
-}
-
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-
 	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-claude-stop", "claude",
 		"CYDO_CLAUDE_BIN", new ClaudeCodeAgent(), true);
 }
@@ -6029,14 +6021,6 @@ unittest
 			drainNextTicks();
 			assert(replacement.endModes == [EndMode.finishTurn]);
 		});
-}
-
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-
-	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-copilot-stop", "copilot",
-		"CYDO_COPILOT_BIN", new CopilotAgent(), true);
 }
 
 unittest

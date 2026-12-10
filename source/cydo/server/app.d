@@ -220,7 +220,6 @@ class App
 		this.configDir = configDir;
 		clientHub = new ClientHub();
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
-			wireAgentTools: agent => wireAgentTools(agent),
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
 			authEnabled: () => authEnabled,
@@ -4498,20 +4497,6 @@ class App
 		auto configured = selected.require();
 		auto binding = taskSessionRunner.sessionBinding(tid);
 		return binding is null ? configured : cast(Agent) binding.agent;
-	}
-
-	private void wireAgentTools(Agent a)
-	{
-		import cydo.agent.drivers.copilot : CopilotAgent;
-		if (auto ca = cast(CopilotAgent) a)
-		{
-			ca.toolDispatch_ = (string tool, string callerTid, string itemId, JSONFragment args, ToolCallCancellation cancellation) =>
-				dispatchTool(tool, callerTid, itemId, args, cancellation);
-			ca.onToolResultDelivered_ = (string callerTid, McpResult result) =>
-				workflowTools.onToolCallDelivered(callerTid, result);
-			ca.onToolResultDeliveryFailed_ = (string callerTid, McpResult result) =>
-				workflowTools.onMcpDeliveryFailed(callerTid, result);
-		}
 	}
 
 	/// Finalize pending task runtime state right before the first message starts it.

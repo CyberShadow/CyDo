@@ -442,7 +442,7 @@ SCRIPT"]), null, null, "copilot-shutdown", {
 			write(path, `{"type":"user.message","id":"first","data":{"content":"unread prompt"}}` ~ "\n");
 			wroteUnreadPrompt = true;
 		});
-		auto session = new CopilotSession(sdk, tid, nativeId, "model", scratch.path);
+		auto session = new CopilotSession(sdk, nativeId, "model", scratch.path);
 		sdk.registerSession(nativeId, session);
 		runner.installControllableSession(tid, session, agent, profile, "");
 		auto controlListener = __traits(getMember, app.controlServer, "server");

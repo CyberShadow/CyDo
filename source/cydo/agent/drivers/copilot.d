@@ -4,7 +4,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind;
+import std.algorithm : canFind, find;
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
@@ -29,17 +29,19 @@ import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 	SdkPermissionResult, HandlePermissionRequestParams,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
-import cydo.foundation.system.framing : isSystemFramed;
+import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming, tryParseSystemFraming;
+import cydo.foundation.system.known_messages : KnownSystemMessageKind,
+	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch, wrapKnownSystemMessage;
 import cydo.agent.contract : ResourceDiscovery;
 import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
-import cydo.protocol : translatedEventAs, translatedEventHead, AgentNoticeEvent, markdownLiteral, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
+import cydo.protocol : translatedEventAs, translatedEventHead, AgentNoticeEvent, markdownLiteral, ContentBlock, CydoMeta, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TaskDiagnosticSeverity, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnEndReason, TurnStopEvent, UsageInfo;
-import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -48,14 +50,31 @@ import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	ProcessLaunch, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, resolveExecutablePath;
-import cydo.mcp : McpResult, ToolCallCancellation;
-import cydo.mcp.tools : answerToolDescription, askToolDescription, createTaskToolDescription,
-	handoffToolDescription,
-	createWorktreeToolDescription, requestToolDescription, taskToolDescription, unsandboxedCommandToolDescription;
 import cydo.foundation.text.title : truncateTitle;
 
-// Callback type for dispatching custom tool calls.
-alias ToolDispatchFn = Promise!McpResult delegate(string tool, string tid, string itemId, JSONFragment args, ToolCallCancellation cancellation);
+private bool hasCorrectionSubject(string text)
+{
+	ParsedSystemFraming framing;
+	KnownSystemMessageMatch match;
+	return tryParseSystemFraming(text, framing)
+		&& tryKnownSystemMessageMatch(framing.subject, match, true)
+		&& match.kind == KnownSystemMessageKind.abortedToolCallCorrection;
+}
+
+private bool isImportedCorrection(CpUserMsgData message)
+{
+	return !message.messageId.length && hasCorrectionSubject(message.content);
+}
+
+private string correctionItem(string id, CpUserMsgData message)
+{
+	if (!isImportedCorrection(message))
+		return null;
+	return toJson(ItemStartedEvent(
+		item_id: "cp-user-" ~ id, item_type: "user_message",
+		content: [ContentBlock("text", message.content)], is_meta: true, uuid: id,
+		meta: CydoMeta(systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection))));
+}
 
 @JSONPartial
 private struct CpPersistedEventBase
@@ -133,6 +152,7 @@ private struct CpSessionStartEvent
 private struct CpUserMsgData
 {
 	string content;
+	@JSONOptional string messageId;
 }
 
 @JSONPartial
@@ -151,15 +171,11 @@ private struct CpUserMsgEvent
 class CopilotAgent : Agent
 {
 	private ModelSpec[string] modelAliasOverrides;
-	private string systemKeyword_;
+	private string systemKeyword_ = "SYSTEM";
 	// Shared SDK process for one-shot requests.
 	package SdkProcess sharedSdkServer_;
 	package string sharedWorkDir_;
-	private string lastMcpConfigPath_;
-	// Tool dispatch callback — set externally (e.g., by App) before creating sessions.
-	package(cydo) ToolDispatchFn toolDispatch_;
-	package(cydo) void delegate(string, McpResult) onToolResultDelivered_;
-	package(cydo) void delegate(string, McpResult) onToolResultDeliveryFailed_;
+
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
 	{
 		import std.process : environment;
@@ -187,6 +203,7 @@ class CopilotAgent : Agent
 		passthrough("NODE_TLS_REJECT_UNAUTHORIZED");
 	}
 
+	@property string lastMcpConfigPath() { return null; }
 	@property string gitName() { return "GitHub Copilot"; }
 	@property string gitEmail() { return "noreply@github.com"; }
 	override @property AgentDriver driver() { return AgentDriver.copilot; }
@@ -203,7 +220,6 @@ class CopilotAgent : Agent
 	{
 		return NativeHistoryRule(AgentDriver.copilot, "COPILOT_HOME", ".copilot", null);
 	}
-	@property string lastMcpConfigPath() { return lastMcpConfigPath_; }
 	string unavailableReason(const ref ResolvedSandbox sandbox)
 	{
 		return null;
@@ -222,23 +238,10 @@ class CopilotAgent : Agent
 			? launch.workDir
 			: (config.workDir.length > 0 ? config.workDir : ".");
 
-		// Generate MCP config file if a socket path was provided.
-		string mcpConfigPath = null;
-		if (config.mcpSocketPath.length > 0)
-		{
-			mcpConfigPath = generateCopilotMcpConfig(tid, launch.nativeHistoryProfile,
-				config.toolPlaceholders, config.includeTools,
-				config.mcpSocketPath);
-			lastMcpConfigPath_ = mcpConfigPath;
-		}
-
-		// Build CLI args: copilot --headless --no-auto-update --stdio [--additional-mcp-config @<path>]
 		auto copilotBin = launch.executablePath.length > 0
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
-		if (mcpConfigPath !is null)
-			copilotArgs ~= ["--additional-mcp-config", "@" ~ mcpConfigPath];
 
 		// Session ID is client-generated for new sessions; for resume use the resume ID.
 		import std.uuid : randomUUID;
@@ -249,8 +252,7 @@ class CopilotAgent : Agent
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
 		return attachSession(server, tid, sessionId, resumeSessionId, model,
-			workDir, launch.cmdPrefix, toolDispatch_, onToolResultDelivered_,
-			onToolResultDeliveryFailed_, config);
+			workDir, launch.cmdPrefix, config, systemKeyword_);
 	}
 
 	string extractResultText(string line)
@@ -749,6 +751,9 @@ class CopilotAgent : Agent
 				CpUserMsgEvent ev;
 				try ev = jsonParse!CpUserMsgEvent(line);
 				catch (Exception) {}
+				auto event = correctionItem(base.id, ev.data);
+				if (event.length != 0)
+					return [TranslatedEvent(event, line, ts)];
 				ContentBlock cb;
 				cb.type = "text";
 				cb.text = ev.data.content;
@@ -809,9 +814,9 @@ class CopilotAgent : Agent
 				ItemStartedEvent startEv;
 				startEv.item_id   = toolId;
 				startEv.item_type = "tool_use";
-				if (toolName.startsWith("cydo-"))
+				if (ev.data.toolName.startsWith("cydo-"))
 				{
-					startEv.name        = toolName[5 .. $];
+					startEv.name        = ev.data.toolName[5 .. $];
 					startEv.tool_server = "cydo";
 					startEv.tool_source = "mcp";
 				}
@@ -829,6 +834,7 @@ class CopilotAgent : Agent
 				@JSONPartial static struct CpToolComplete
 				{
 					string toolCallId;
+					@JSONOptional Nullable!bool success;
 					JSONFragment result;
 				}
 				@JSONPartial static struct CpToolCompleteEvent { CpToolComplete data; }
@@ -847,6 +853,8 @@ class CopilotAgent : Agent
 				resCb.type = "text";
 				resCb.text = outputText;
 				resEv.content = JSONFragment(toJson([resCb]));
+				resEv.is_error = !ev.data.success.isNull && !ev.data.success.get;
+				resEv.tool_result = extractStructuredToolResult(ev.data.result);
 				const scopeInfo = toolScopes.get(toolId, HistoryToolScope.init);
 				toolScopes.remove(toolId);
 				evStrings = [toJson(compEv), toJson(resEv)];
@@ -905,8 +913,17 @@ class CopilotAgent : Agent
 
 	bool isHistoryPrompt(string rawLine)
 	{
-		@JSONPartial static struct TypeProbe { string type; }
-		try { return jsonParse!TypeProbe(rawLine).type == "user.message"; }
+		@JSONPartial static struct TypeProbe
+		{
+			string type;
+			@JSONOptional CpUserMsgData data;
+		}
+		try
+		{
+			auto probe = jsonParse!TypeProbe(rawLine);
+			return probe.type == "user.message"
+				&& !isImportedCorrection(probe.data);
+		}
 		catch (Exception) { return false; }
 	}
 
@@ -948,8 +965,7 @@ class CopilotAgent : Agent
 		import cydo.foundation.text.jsonl : jsonlRows;
 
 		@JSONPartial static struct TypeIdProbe { string type; string id;
-			@JSONPartial static struct Data { string content; }
-			Data data; }
+			CpUserMsgData data; }
 
 		PersistedHistoryBoundary[] ids;
 		foreach (line; content.jsonlRows)
@@ -961,7 +977,10 @@ class CopilotAgent : Agent
 				auto probe = jsonParse!TypeIdProbe(line);
 				if (probe.type != "user.message" && probe.type != "assistant.message")
 					continue;
-				if (probe.type == "user.message" && isSystemFramed(systemKeyword_, probe.data.content))
+				if (probe.type == "user.message"
+					&& (isImportedCorrection(probe.data)
+						|| (isSystemFramed(systemKeyword_, probe.data.content)
+							&& !hasCorrectionSubject(probe.data.content))))
 					continue;
 				if (probe.id.length > 0)
 					ids ~= PersistedHistoryBoundary(probe.id,
@@ -975,10 +994,7 @@ class CopilotAgent : Agent
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
 		string resultText)
 	{
-		// Inline SDK tool dispatch never reaches
-		// transport.d's interrupted MCP path; continuation e2e coverage pins its
-		// already-successful tool.execution_complete record instead.
-		return null;
+		assert(false, "Copilot corrects aborted tool calls in conversation");
 	}
 
 	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
@@ -1016,7 +1032,7 @@ class CopilotAgent : Agent
 		try
 		{
 			auto type = jsonParse!TypeProbe(line).type;
-			return type == "user.message" || type == "assistant.message";
+			return type == "assistant.message" || (type == "user.message" && isHistoryPrompt(line));
 		}
 		catch (Exception)
 			return false;
@@ -1108,11 +1124,25 @@ class CopilotAgent : Agent
 	}
 }
 
+@("Copilot replays a framed correction as meta and a bare legacy prompt as ordinary")
 unittest
 {
 	auto agent = new CopilotAgent;
-	assert(agent.repairInterruptedToolCall([`{"type":"tool.execution_complete"}`],
-		"mcp__cydo__SwitchMode", "RESULT") is null);
+	agent.setSystemKeyword("CYDO");
+	auto replay = agent.createHistoryReplay();
+	auto correction = replay.translateHistoryLine(
+		`{"type":"user.message","id":"imported","data":{"content":"[CYDO: Aborted tool call correction]\n\nThe Bash call was interrupted.\n\n[/CYDO]"}}`, 1);
+	assert(correction.length == 1);
+	auto meta = jsonParse!ItemStartedEvent(correction[0].translated);
+	assert(meta.type == "item/started" && meta.item_type == "user_message" && meta.is_meta);
+	assert(meta.uuid == "imported" && meta.content == [ContentBlock("text", "[CYDO: Aborted tool call correction]\n\nThe Bash call was interrupted.\n\n[/CYDO]")]);
+
+	auto legacy = replay.translateHistoryLine(
+		`{"type":"user.message","id":"legacy","data":{"content":"continue"}}`, 2);
+	assert(legacy.length == 1);
+	auto prompt = jsonParse!ItemStartedEvent(legacy[0].translated);
+	assert(prompt.type == "item/started" && prompt.item_type == "user_message" && !prompt.is_meta);
+	assert(prompt.uuid == "legacy" && prompt.content == [ContentBlock("text", "continue")]);
 }
 
 unittest
@@ -1244,14 +1274,10 @@ unittest
 
 private CopilotSession attachSession(SdkProcess server, int tid,
 	string sessionId, string resumeSessionId, string model, string workDir,
-	string[] cmdPrefix, ToolDispatchFn toolDispatch,
-	void delegate(string, McpResult) onToolResultDelivered,
-	void delegate(string, McpResult) onToolResultDeliveryFailed, SessionConfig config)
+	string[] cmdPrefix, SessionConfig config, string systemKeyword = "SYSTEM")
 {
-	auto session = new CopilotSession(server, tid, sessionId, model, workDir,
-		cmdPrefix, toolDispatch, config.agentName);
-	session.onToolResultDelivered_ = onToolResultDelivered;
-	session.onToolResultDeliveryFailed_ = onToolResultDeliveryFailed;
+	auto session = new CopilotSession(server, sessionId, model, workDir,
+		cmdPrefix, config.agentName, systemKeyword);
 
 	// Register before sending create/resume so events can be routed immediately.
 	server.registerSession(sessionId, session);
@@ -1267,6 +1293,77 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 		session.handleStartupFailure(e);
 	}
 
+	auto mcpServers = buildCopilotMcpServers(tid, config);
+	Promise!void finishSetup(bool resumed)
+	{
+		if (session.inputClosed)
+			return resolve();
+		if (mcpServers.json.length == 0)
+		{
+			session.onSessionStarted(model, workDir, resumed);
+			return resolve();
+		}
+		return server.sendRequest("session.mcp.list", toJson(SessionIdParams(sessionId)))
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					throw new Exception("session.mcp.list error: " ~ response.error.get.message);
+				import std.traits : EnumMembers;
+
+				enum McpStatus : string
+				{
+					connected = "connected",
+					failed = "failed",
+					needsAuth = "needs-auth",
+					pending = "pending",
+					disabled = "disabled",
+					stopped = "stopped",
+					notConfigured = "not_configured",
+				}
+				@JSONPartial struct McpServer { string name; string status; }
+				@JSONPartial struct McpServerFailure { string message; }
+				@JSONPartial struct McpHost
+				{
+					bool mcp3pEnabled;
+					string[] filteredServers;
+					string[] disabledServers;
+					McpServerFailure[string] failedServers;
+				}
+				@JSONPartial struct McpList { McpHost host; McpServer[] servers; }
+				auto list = response.result.deserializeTo!McpList();
+				enum diagnostic = "Copilot did not load CyDo's MCP server: ";
+				if (list.host.filteredServers.canFind("cydo"))
+					throw new Exception(diagnostic ~ (list.host.mcp3pEnabled
+						? "filtered by your organization's Copilot MCP registry policy"
+						: "third-party MCP servers are disabled by your organization's Copilot policy"));
+				if (auto failure = "cydo" in list.host.failedServers)
+					throw new Exception(diagnostic ~ failure.message);
+				if (list.host.disabledServers.canFind("cydo"))
+					throw new Exception(diagnostic ~ "disabled");
+				auto cydo = list.servers.find!(entry => entry.name == "cydo");
+				enforce(cydo.length != 0, diagnostic ~ "missing from session.mcp.list");
+				string status = cydo[0].status;
+				Nullable!McpStatus reportedStatus;
+				foreach (candidate; EnumMembers!McpStatus)
+					if (status == cast(string) candidate)
+						reportedStatus = candidate;
+				enforce(!reportedStatus.isNull, diagnostic ~ "unknown status " ~ status);
+				final switch (reportedStatus.get)
+				{
+				case McpStatus.pending:
+				case McpStatus.connected:
+					break;
+				case McpStatus.failed:
+				case McpStatus.needsAuth:
+				case McpStatus.disabled:
+				case McpStatus.stopped:
+				case McpStatus.notConfigured:
+					throw new Exception(diagnostic ~ status);
+				}
+				if (!session.inputClosed)
+					session.onSessionStarted(model, workDir, resumed);
+			});
+	}
+
 	server.onReady(() {
 		if (session.inputClosed)
 			return;
@@ -1276,7 +1373,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 				// session.resume replays history; set replayMode to suppress events.
 				session.startReplay();
 				return server.sendRequest("session.resume",
-					buildSessionResumeParams(sessionId, model, config))
+					buildSessionResumeParams(sessionId, model, config, mcpServers))
 				.then((JsonRpcResponse resp) {
 					if (resp.isError)
 					{
@@ -1287,19 +1384,15 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 						session.emitEvent(toJson(resumeErrEv));
 						throw new Exception(resumeErrEv.text);
 					}
-					// Confirmed exit will settle the registered session.
-					if (!session.inputClosed)
-						session.onSessionStarted(model, workDir, true);
+					return finishSetup(true);
 				});
 			}
 			return server.sendRequest("session.create",
-				buildSessionCreateParams(sessionId, model, workDir, config))
+				buildSessionCreateParams(sessionId, model, workDir, config, null, mcpServers))
 			.then((JsonRpcResponse resp) {
 				if (resp.isError)
 					throw new Exception("session.create error: " ~ resp.error.get.message);
-				// Confirmed exit will settle the registered session.
-				if (!session.inputClosed)
-					session.onSessionStarted(model, workDir);
+				return finishSetup(false);
 			});
 		}).except(&failSetup).ignoreResult();
 	}, &failSetup);
@@ -1311,12 +1404,11 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
 
-class CopilotSession : AgentSession, SdkSessionHandler
+class CopilotSession : AgentSession, SdkSessionHandler, AbortedToolCallCorrection
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	private SdkProcess server;
-	private int tid;
 	private string sessionId;
 	private string model;
 	private string workDir;
@@ -1327,10 +1419,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private bool turnAborted;
 	private bool replayMode; // true during session.resume replay
 	private bool closing_;
-	// Tool dispatch is unordered by contract, like the MCP side channel.
-	private ToolDispatchFn toolDispatch_;
-	private void delegate(string, McpResult) onToolResultDelivered_;
-	private void delegate(string, McpResult) onToolResultDeliveryFailed_;
 
 	// Streaming state: item tracking for item-based protocol.
 	private int nextItemIndex;
@@ -1353,7 +1441,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		string input; // tool input JSON
 		string text;  // accumulated output (currently unused for streaming)
 		string parentToolCallId; // parent tool_use id for sub-agent nesting
-		bool externallyHandled;  // completed by handleExternalToolRequested
 	}
 	private ToolItem[string] activeTools; // keyed by toolCallId
 
@@ -1408,6 +1495,21 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private PendingMessage[] expectedUserMessages;
 	private bool[string] matchedUserEchoIds;
 
+	private static final class PendingCorrection
+	{
+		string content;
+		Promise!void result;
+
+		this(string content)
+		{
+			this.content = content;
+			result = new Promise!void;
+		}
+	}
+	private PendingCorrection pendingCorrection_;
+	private string systemKeyword_;
+
+
 	// Callbacks
 	private SessionOutput output_;
 	package void delegate(string line) stderrHandler_;
@@ -1416,19 +1518,18 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private Nullable!MemoryKill memoryKill_;
 	private void delegate() toolCallsAbandonedHandler_;
 
-	this(SdkProcess server, int tid, string sessionId, string model, string workDir,
-		string[] cmdPrefix = null, ToolDispatchFn toolDispatch = null, string agentName = null)
+	this(SdkProcess server, string sessionId, string model, string workDir,
+		string[] cmdPrefix = null, string agentName = null, string systemKeyword = "SYSTEM")
 	{
 		this.server = server;
-		this.tid = tid;
 		this.sessionId = sessionId;
 		this.model = model;
 		this.workDir = workDir;
 		this.cmdPrefix_ = cmdPrefix;
-		this.toolDispatch_ = toolDispatch;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
 		this.agentName_ = agentName;
+		this.systemKeyword_ = systemKeyword;
 	}
 
 	/// Called to suppress events during session.resume history replay.
@@ -1469,7 +1570,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 				server.whenLaunchSettled(pauseAvailabilityChanged);
 		});
 
-		// Drain queued messages now that the session is ready.
+		// The correction precedes any queued continuation prompt.
+		if (pendingCorrection_ !is null)
+			deliverCorrection();
 		drainPendingMessages();
 	}
 
@@ -1555,7 +1658,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void drainReady()
 	{
-		if (inputClosed || !sessionReady_ || turnInProgress
+		if (inputClosed || !sessionReady_ || turnInProgress || pendingCorrection_ !is null
 			|| pendingMessages.length == 0)
 			return;
 		auto submission = pendingMessages[0];
@@ -1644,6 +1747,59 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		pendingMessages ~= submission;
 		drainPendingMessages();
 		return submission.promise;
+	}
+
+	Promise!void correctAbortedToolCall(string text)
+	{
+		if (inputClosed)
+			return reject!void(new Exception("Copilot session input is closed"));
+		enforce(pendingCorrection_ is null, "Copilot session already has a correction to deliver");
+		auto correction = new PendingCorrection(wrapKnownSystemMessage(
+			systemKeyword_, KnownSystemMessageKind.abortedToolCallCorrection, text));
+		pendingCorrection_ = correction;
+		if (sessionReady_)
+			deliverCorrection();
+		return correction.result;
+	}
+
+	private void deliverCorrection()
+	{
+		static struct ImportConversation
+		{
+			static struct UserMessage
+			{
+				static struct Data { string content; }
+				string type = "user.message";
+				Data data;
+			}
+			string sessionId;
+			UserMessage[] events;
+		}
+		auto correction = pendingCorrection_;
+		ImportConversation.UserMessage message;
+		message.data.content = correction.content;
+		server.sendRequest("session.history.importConversation",
+			toJson(ImportConversation(sessionId, [message])))
+		.then((JsonRpcResponse response) {
+			if (response.isError)
+				throw new JsonRpcException(response.error.get);
+			enforce(response.result.toJson() == "null",
+				"Copilot correction returned an unexpected result");
+		})
+		.then(() { settleCorrection(correction, null); },
+			(Exception error) { settleCorrection(correction, error); }).ignoreResult();
+	}
+
+	private void settleCorrection(PendingCorrection correction, Exception error)
+	{
+		if (pendingCorrection_ !is correction)
+			return;
+		pendingCorrection_ = null;
+		if (error is null)
+			correction.result.fulfill();
+		else
+			correction.result.reject(error);
+		drainPendingMessages();
 	}
 
 	void invalidatePendingSubmittedMessages()
@@ -1851,9 +2007,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "session.error":
 				handleSessionError(data);
 				break;
-			case "external_tool.requested":
-				handleExternalToolRequested(data);
-				break;
 			case "subagent.started":
 				handleSubagentStarted(data);
 				break;
@@ -1865,11 +2018,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "session.usage_info":
 			case "assistant.streaming_delta":
 			case "assistant.usage":
-			case "external_tool.completed":
 			case "permission.completed":
 			case "session.managed_settings_resolved":
 			case "session.skills_loaded":
 			case "session.mcp_servers_loaded":
+			case "session.mcp_server_tools_loaded":
 			case "session.mcp_server_status_changed":
 			case "session.custom_agents_updated":
 			case "instruction.update":
@@ -1884,6 +2037,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "session.usage_checkpoint":
 			case "session.indexed_search":
 			case "prompt_cache_prefix_change":
+			case "session.info":
+			case "agent.interrupted":
+			case "session.background_tasks_changed":
 				break;
 			default:
 				emitEvent(makeUnrecognizedEvent(
@@ -1898,97 +2054,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			return Nullable!SdkPermissionResult.init;
 		return Nullable!SdkPermissionResult(ending_.begun || inputClosed
 			? SdkPermissionResult.denied : SdkPermissionResult("approve-once"));
-	}
-
-	private void notifyDelivered(bool ok, McpResult reply)
-	{
-		auto callback = ok ? onToolResultDelivered_ : onToolResultDeliveryFailed_;
-		if (callback)
-		{
-			auto callerTid = to!string(tid);
-			output_.afterHeld(() { callback(callerTid, reply); });
-		}
-	}
-
-	/// Handle an external_tool.requested session event.
-	/// Execute the tool and send the result back via
-	/// session.tools.handlePendingToolCall.
-	///
-	/// The native start arrives on the same stream before the request and
-	/// carries the parent tool ID. Dispatch follows the request in the same
-	/// output queue. Only completion and result are emitted here.
-	private void handleExternalToolRequested(JSONFragment data)
-	{
-		import std.algorithm : startsWith;
-
-		if (ending_.begun || inputClosed || toolDispatch_ is null)
-			return;
-
-		@JSONPartial static struct ExtToolReq
-		{
-			string requestId;
-			@JSONOptional string toolCallId;
-			string toolName;
-			JSONFragment arguments;
-		}
-
-		ExtToolReq req;
-		try req = jsonParse!ExtToolReq(data.json);
-		catch (Exception) return;
-
-		if (req.requestId.length == 0 || req.toolName.length == 0)
-			return;
-
-		enforce(req.toolCallId.length, "Copilot external_tool.requested is missing toolCallId");
-
-		// Strip cydo- prefix for backend dispatch.
-		auto dispatchName = req.toolName;
-		if (dispatchName.startsWith("cydo-"))
-			dispatchName = dispatchName[5 .. $];
-		auto itemId = req.toolCallId;
-		auto tool = itemId in activeTools;
-		enforce(tool !is null,
-			"Copilot external_tool.requested has no preceding tool.execution_start for " ~ itemId);
-		tool.externallyHandled = true;
-		string inputJson = req.arguments.json.length > 0 ? req.arguments.json : "{}";
-
-		auto rawJson = currentRawJson_; // capture before async dispatch
-
-		output_.afterHeld(() {
-			toolDispatch_(dispatchName, to!string(tid), itemId, req.arguments, new ToolCallCancellation)
-			.then((McpResult mcpResult) {
-				// Emit completion events for the UI.
-				ItemCompletedEvent extCompEv;
-				extCompEv.item_id = itemId;
-				extCompEv.input   = JSONFragment(inputJson);
-				emitEvent(toJson(extCompEv), rawJson);
-
-				ItemResultEvent extResEv;
-				extResEv.item_id = itemId;
-				extResEv.content = JSONFragment(toJson(mcpResult.text));
-				emitEvent(toJson(extResEv), rawJson);
-
-				if (inputClosed)
-				{
-					notifyDelivered(false, mcpResult);
-					return;
-				}
-				HandlePendingToolCallParams tcp;
-				tcp.sessionId = sessionId;
-				tcp.requestId = req.requestId;
-				tcp.result    = ToolCallResultInner(mcpResult.text, mcpResult.isError ? "failure" : "success");
-				server.sendRequest("session.tools.handlePendingToolCall", toJson(tcp))
-					.then((JsonRpcResponse response) {
-						notifyDelivered(!response.isError, mcpResult);
-					}, (Exception) {
-						notifyDelivered(false, mcpResult);
-					}).except((Exception e) {
-						onNextTick(socketManager, () { throw e; });
-					}).ignoreResult();
-			}).except((Exception e) {
-				onNextTick(socketManager, () { throw e; });
-			}).ignoreResult();
-		});
 	}
 
 	/// Handle subagent.started — set the current sub-agent parent context
@@ -2043,6 +2108,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	void handleExit(int status)
 	{
 		alive_ = false;
+		if (pendingCorrection_ !is null)
+			settleCorrection(pendingCorrection_, new Exception("Copilot session exited before delivering correction"));
 		rejectUnsettledMessages(new Exception(
 			"Copilot session exited before accepting message submission"));
 		if (startupFailure_ is null)
@@ -2221,7 +2288,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		catch (Exception) return;
 
 		auto p = tc.toolCallId in activeTools;
-		if (p is null || p.externallyHandled)
+		if (p is null)
 			return;
 
 		// Extract result text: may be a plain string or an object with a
@@ -2239,6 +2306,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		ItemResultEvent tcResEv;
 		tcResEv.item_id = p.id;
 		tcResEv.content = JSONFragment(toJson(p.text));
+		tcResEv.is_error = !tc.success;
+		tcResEv.tool_result = extractStructuredToolResult(tc.result);
 		emitEvent(toJson(tcResEv), currentRawJson_);
 		activeTools.remove(tc.toolCallId);
 	}
@@ -2253,13 +2322,21 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void handleUserMessage(string eventId, JSONFragment data)
 	{
-		@JSONPartial static struct UserMessage { string content; }
 		assert(eventId.length > 0, "Copilot user.message has no native ID");
 		if (eventId in matchedUserEchoIds)
 			assert(false, "Copilot repeated a native user echo: " ~ eventId);
+		auto message = jsonParse!CpUserMsgData(data.json);
+		auto correction = correctionItem(eventId, message);
+		if (correction.length != 0)
+		{
+			assert(pendingCorrection_ !is null && message.content == pendingCorrection_.content,
+				"Copilot correction echo has no matching import");
+			matchedUserEchoIds[eventId] = true;
+			emitEvent(correction, currentRawJson_);
+			return;
+		}
 		assert(expectedUserMessages.length > 0,
 			"Copilot user.message has no queued originating send");
-		auto message = jsonParse!UserMessage(data.json);
 		auto submission = expectedUserMessages[0];
 		assert(message.content == submission.text,
 			"Copilot user.message content differs from its originating send");
@@ -2393,8 +2470,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		foreach (ref tool; activeTools)
 		{
-			if (tool.externallyHandled)
-				continue;
 			ItemCompletedEvent finToolEv;
 			finToolEv.item_id = tool.id;
 			finToolEv.input   = JSONFragment(tool.input.length > 0 ? tool.input : `{}`);
@@ -2644,55 +2719,6 @@ private:
 private struct SessionIdParams { string sessionId; }
 private struct SessionSendParams { string sessionId; string prompt; }
 
-private struct ToolCallResultInner { string textResultForLlm; string resultType; }
-private struct HandlePendingToolCallParams
-{
-	string sessionId;
-	string requestId;
-	ToolCallResultInner result;
-}
-
-version (unittest) private void assertRejectedToolDispatchIsFatal(string[] messages...)
-{
-	import cydo.foundation.testing : drainNextTicks;
-	import std.exception : collectException;
-
-	auto connection = new TestCopilotConnection;
-	auto server = makeTestSdkProcess(connection);
-	auto dispatch = new Promise!McpResult;
-	size_t dispatches;
-	auto session = new CopilotSession(server, 7, "dispatch-failure",
-		"test-model", "/test/workdir", null,
-		(string tool, string tid, string itemId, JSONFragment args,
-			ToolCallCancellation cancellation) {
-			dispatches++;
-			return dispatch;
-		});
-	server.registerSession("dispatch-failure", session);
-	foreach (message; messages)
-		connection.receive(message);
-	drainNextTicks();
-	assert(dispatches == 1);
-
-	auto failure = new Exception("dispatch rejected");
-	dispatch.reject(failure);
-	auto escaped = collectException(drainNextTicks());
-	drainNextTicks();
-	assert(escaped is failure);
-	assert(connection.sentMessages.length == 0);
-}
-
-unittest
-{
-	assertRejectedToolDispatchIsFatal(
-		`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"dispatch-failure","event":` ~
-		`{"id":"event-1","timestamp":"2026-07-24T00:00:00Z","type":"tool.execution_start",` ~
-		`"data":{"toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}}}`,
-		`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"dispatch-failure","event":` ~
-		`{"id":"event-2","timestamp":"2026-07-24T00:00:00Z","type":"external_tool.requested",` ~
-		`"data":{"requestId":"request-1","toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}}}`);
-}
-
 unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -2754,7 +2780,7 @@ unittest
 		SessionConfig config;
 		config.model = "test-model";
 		auto session = attachSession(server, 1, "create-success", null,
-			"test-model", "/test/workdir", null, null, null, null, config);
+			"test-model", "/test/workdir", null, config);
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto createRequest = connection.takeRequest("session.create");
 		auto createParams = jsonParse!SessionCreateParams(
@@ -2805,7 +2831,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
-		auto session = new CopilotSession(server, 7, "echo-order",
+		auto session = new CopilotSession(server, "echo-order",
 			"test-model", "/test/workdir");
 		server.registerSession("echo-order", session);
 		session.onSessionStarted("test-model", "/test/workdir");
@@ -2858,7 +2884,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
-		auto session = new CopilotSession(server, 2, "send-rejection",
+		auto session = new CopilotSession(server, "send-rejection",
 			"test-model", "/test/workdir");
 		string[] emitted;
 		session.onOutput = (TranslatedEvent event) {
@@ -2905,7 +2931,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
-		auto session = new CopilotSession(server, 3, "lifecycle-" ~ label,
+		auto session = new CopilotSession(server, "lifecycle-" ~ label,
 			"test-model", "/test/workdir");
 		session.onSessionStarted("test-model", "/test/workdir");
 		server.registerSession("lifecycle-" ~ label, session);
@@ -2988,7 +3014,7 @@ unittest
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
 		enum sessionId = "close-owner";
-		auto session = new CopilotSession(server, 4, sessionId,
+		auto session = new CopilotSession(server, sessionId,
 			"test-model", "/test/workdir");
 		server.registerSession(sessionId, session);
 		session.onSessionStarted("test-model", "/test/workdir");
@@ -3047,7 +3073,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, 7, "close-then-stop",
+		auto session = new CopilotSession(server, "close-then-stop",
 			"test-model", "/test/workdir");
 		server.registerSession("close-then-stop", session);
 		session.onSessionStarted("test-model", "/test/workdir");
@@ -3070,7 +3096,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, 7, "kill-after-reap", "test-model", "/test/workdir");
+		auto session = new CopilotSession(server, "kill-after-reap", "test-model", "/test/workdir");
 		server.registerSession("kill-after-reap", session);
 		session.onSessionStarted("test-model", "/test/workdir");
 		int[] statuses;
@@ -3089,7 +3115,7 @@ unittest
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, true);
 		auto pingRequest = connection.takeRequest("ping");
-		auto session = new CopilotSession(server, 5, "ping-failure",
+		auto session = new CopilotSession(server, "ping-failure",
 			"test-model", "/test/workdir");
 		server.registerSession("ping-failure", session);
 		auto queued = new TestCopilotSubmissionOutcome(
@@ -3113,7 +3139,7 @@ unittest
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
 		auto session = attachSession(server, 6, "auth-failure", null,
-			"test-model", "/test/workdir", null, null, null, null, SessionConfig.init);
+			"test-model", "/test/workdir", null, SessionConfig.init);
 		int[] exitStatuses;
 		int endings;
 		session.onEnding = (EndingCause cause, string reason) {
@@ -3152,7 +3178,7 @@ unittest
 		auto sessionId = resumeSessionId.length > 0
 			? resumeSessionId : "create-failure";
 		auto session = attachSession(server, 6, sessionId, resumeSessionId,
-			"test-model", "/test/workdir", null, null, null, null, config);
+			"test-model", "/test/workdir", null, config);
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto setupRequest = connection.takeRequest(expectedMethod);
 		if (resumeSessionId.length > 0)
@@ -3209,6 +3235,84 @@ unittest
 	exerciseSessionSetupFailure(null, "session.create");
 	exerciseSessionSetupFailure("resume-failure", "session.resume");
 
+	void exerciseMcpSetup(bool resume, string result, string failure = null)
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection);
+		enum sessionId = "mcp-setup";
+		SessionConfig config;
+		config.mcpSocketPath = "/test/cydo.sock";
+		config.toolPlaceholders = ["bashDescription": "Run a command"];
+		config.includeTools = ["Bash", "Ask"];
+		auto session = attachSession(server, 42, sessionId, resume ? sessionId : null,
+			"test-model", "/test/workdir", null, config);
+		string[] endings;
+		session.onEnding = (EndingCause cause, string reason) {
+			assert(cause == EndingCause.startupFailed);
+			endings ~= reason;
+		};
+		auto queued = new TestCopilotSubmissionOutcome(
+			session.sendMessage([ContentBlock("text", "queued for MCP")], "mcp-queued"));
+
+		finishAuthentication(connection, acceptedResponse(authenticated));
+		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
+		auto params = jsonParse!(JSONFragment[string])(setup.params.toJson());
+		assert("tools" !in params);
+		auto servers = jsonParse!(JSONFragment[string])(params["mcpServers"].json);
+		assert(servers.length == 1);
+		auto cydo = jsonParse!(JSONFragment[string])(servers["cydo"].json);
+		assert("tools" !in cydo);
+		assert(jsonParse!(string[string])(cydo["env"].json) == [
+			"CYDO_TID": "42", "CYDO_SOCKET": "/test/cydo.sock",
+			"CYDO_TOOL_PLACEHOLDERS": `{"bashDescription":"Run a command"}`,
+			"CYDO_INCLUDE_TOOLS": "Bash,Ask",
+		]);
+
+		connection.respond(setup, acceptedResponse());
+		drainNextTicksAndDueTimers();
+		auto list = connection.takeRequest("session.mcp.list");
+		assert(jsonParse!SessionIdParams(list.params.toJson()).sessionId == sessionId);
+		assert(!session.sessionReady_ && connection.sentMessages.length == 0);
+		assertPending(queued);
+
+		connection.respond(list, acceptedResponse(result));
+		drainNextTicksAndDueTimers();
+		if (failure is null)
+		{
+			assert(session.sessionReady_ && endings.length == 0);
+			auto send = connection.takeRequest("session.send");
+			assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "queued for MCP");
+			connection.respond(send, acceptedResponse());
+			drainNextTicksAndDueTimers();
+			assertAcceptedOnce(queued);
+		}
+		else
+		{
+			auto diagnostic = "Copilot did not load CyDo's MCP server: " ~ failure;
+			assert(endings == [diagnostic] && session.startupFailure == diagnostic);
+			assert(!session.sessionReady_);
+			assertRejectedOnce(queued, diagnostic);
+		}
+		assert(connection.sentMessages.length == 0);
+	}
+
+	exerciseMcpSetup(false, `{"host":{"mcp3pEnabled":false,"filteredServers":["cydo"]}}`,
+		"third-party MCP servers are disabled by your organization's Copilot policy");
+	exerciseMcpSetup(true, `{"host":{"mcp3pEnabled":true,"filteredServers":["cydo"]}}`,
+		"filtered by your organization's Copilot MCP registry policy");
+	exerciseMcpSetup(false, `{"host":{"mcp3pEnabled":true,"failedServers":{"cydo":{"message":"spawn refused","timestamp":1784851200000}}}}`,
+		"spawn refused");
+	exerciseMcpSetup(true, `{"servers":[{"name":"cydo","status":"pending"}],"host":{"mcp3pEnabled":true,"pendingConnections":["cydo"]}}`);
+	exerciseMcpSetup(false, `{"servers":[{"name":"cydo","status":"connected"}],"host":{}}`);
+	exerciseMcpSetup(false, `{"servers":[],"host":{"disabledServers":["cydo"]}}`, "disabled");
+	foreach (status; ["disabled", "stopped", "failed", "needs-auth", "not_configured", "future"])
+		exerciseMcpSetup(true,
+			`{"servers":[{"name":"cydo","status":` ~ toJson(status) ~ `}],"host":{}}`,
+			status == "future" ? "unknown status future" : status);
+	exerciseMcpSetup(true, `{"servers":[{"name":"other","status":"connected"}],"host":{}}`,
+		"missing from session.mcp.list");
+
+
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
@@ -3264,7 +3368,7 @@ unittest
 
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection);
-	auto session = new CopilotSession(server, 7, "pre-echo-order",
+	auto session = new CopilotSession(server, "pre-echo-order",
 		"test-model", "/test/workdir");
 	server.registerSession("pre-echo-order", session);
 	session.onSessionStarted("test-model", "/test/workdir");
@@ -3346,7 +3450,7 @@ unittest
 
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection);
-	auto session = new CopilotSession(server, 8, "two-nonce-pre-echo",
+	auto session = new CopilotSession(server, "two-nonce-pre-echo",
 		"test-model", "/test/workdir");
 	server.registerSession("two-nonce-pre-echo", session);
 	session.onSessionStarted("test-model", "/test/workdir");
@@ -3405,11 +3509,11 @@ unittest
 }
 
 version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForTest(
-	int tid, out void delegate() echo, out void delegate() reply)
+	out void delegate() echo, out void delegate() reply)
 {
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection, false, false);
-	auto session = new CopilotSession(server, tid, "shrink", "model", "/work");
+	auto session = new CopilotSession(server, "shrink", "model", "/work");
 	server.registerSession("shrink", session);
 	session.onSessionStarted("model", "/work");
 	echo = {
@@ -3435,11 +3539,11 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 	string[] order;
 	string[] rejections;
 
-	this(bool registerOutput = true, ToolDispatchFn dispatch = null)
+	this(bool registerOutput = true, string systemKeyword = "SYSTEM")
 	{
 		connection = new TestCopilotConnection;
 		server = makeTestSdkProcess(connection, false, false);
-		session = new CopilotSession(server, 1, "echo-order", "model", "/work", null, dispatch);
+		session = new CopilotSession(server, "echo-order", "model", "/work", null, null, systemKeyword);
 		server.registerSession("echo-order", session);
 		session.onSessionStarted("model", "/work");
 		if (registerOutput)
@@ -3521,6 +3625,136 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			"submission rejected");
 		connection.respond(request, response);
 	}
+}
+
+@("Copilot imports a correction before a queued prompt")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	enum sessionId = "correction";
+	auto session = new CopilotSession(server, sessionId, "model", "/work", null, null, "CYDO");
+	server.registerSession(sessionId, session);
+	ItemStartedEvent[] rows;
+	session.onOutput = (TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "item/started")
+			rows ~= jsonParse!ItemStartedEvent(event.translated);
+	};
+
+	enum body = "The Bash call was interrupted.";
+	enum framed = "[CYDO: Aborted tool call correction]\n\n" ~ body ~ "\n\n[/CYDO]";
+	int fulfilled;
+	session.correctAbortedToolCall(body).then(() { fulfilled++; },
+		(Exception error) { assert(false, error.msg); }).ignoreResult();
+	auto queued = new TestCopilotSubmissionOutcome(
+		session.sendMessage([ContentBlock("text", "continue")], "continue-nonce"));
+
+	assert(connection.sentMessages.length == 0);
+	session.onSessionStarted("model", "/work");
+	assert(connection.sentMessages.length == 1);
+	auto request = connection.takeRequest("session.history.importConversation");
+	auto params = jsonParse!(JSONFragment[string])(request.params.toJson());
+	assert(jsonParse!string(params["sessionId"].json) == sessionId);
+	auto events = jsonParse!(JSONFragment[])(params["events"].json);
+	assert(events.length == 1);
+	auto imported = jsonParse!(JSONFragment[string])(events[0].json);
+	assert(jsonParse!string(imported["type"].json) == "user.message");
+	auto data = jsonParse!(string[string])(imported["data"].json);
+	assert(data == ["content": framed]);
+
+	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"imported","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":`
+		~ imported["data"].json ~ `}}}`);
+	drainNextTicksAndDueTimers();
+	assert(rows.length == 1);
+	assert(rows[0].item_type == "user_message" && rows[0].uuid == "imported" && rows[0].is_meta);
+	assert(rows[0].content == [ContentBlock("text", framed)] && rows[0].correlation_id is null);
+	assert(fulfilled == 0 && queued.acceptedCount == 0 && queued.rejectedCount == 0);
+	assert(connection.sentMessages.length == 0);
+
+	JsonRpcResponse reply;
+	reply.result = jsonParse!(typeof(reply.result))("null");
+	connection.respond(request, reply);
+	drainNextTicksAndDueTimers();
+	assert(fulfilled == 1 && connection.sentMessages.length == 1);
+	auto send = connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "continue");
+	connection.respond(send, TestCopilotEchoOrder.success());
+	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"prompt","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"continue","messageId":"prompt-message"}}}}`);
+	drainNextTicksAndDueTimers();
+	assert(queued.acceptedCount == 1 && queued.rejectedCount == 0);
+	assert(rows.length == 2 && rows[1].uuid == "prompt" && !rows[1].is_meta);
+	assert(rows[1].correlation_id == "continue-nonce" && connection.sentMessages.length == 0);
+}
+
+@("Copilot rejects a correction on RPC error or closed input")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (closeInput; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = new CopilotSession(server, "correction-error", "model", "/work");
+		server.registerSession("correction-error", session);
+		session.onSessionStarted("model", "/work");
+		if (closeInput)
+		{
+			session.end(EndMode.terminate);
+			drainNextTicksAndDueTimers();
+		}
+		string[] errors;
+		session.correctAbortedToolCall("The Bash call was interrupted.").then(
+			() { assert(false, "correction unexpectedly fulfilled"); },
+			(Exception error) { errors ~= error.msg; }).ignoreResult();
+		if (!closeInput)
+		{
+			assert(connection.sentMessages.length == 1);
+			auto request = connection.takeRequest("session.history.importConversation");
+			JsonRpcResponse reply;
+			reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "import refused");
+			connection.respond(request, reply);
+		}
+		drainNextTicksAndDueTimers();
+		assert(errors == [closeInput ? "Copilot session input is closed" : "import refused"],
+			toJson(errors));
+		assert(connection.sentMessages.length == 0);
+	}
+}
+
+@("Copilot preserves structured MCP failures live and in history")
+unittest
+{
+	enum start = `{"type":"tool.execution_start","id":"start","timestamp":"2026-07-24T00:00:01Z","data":{"toolCallId":"bash-call","toolName":"cydo-Bash","mcpToolName":"Bash","arguments":{}}}`;
+	enum complete = `{"type":"tool.execution_complete","id":"end","timestamp":"2026-07-24T00:00:02Z","data":{"toolCallId":"bash-call","success":false,"result":{"content":"permission denied","structuredContent":{"exitCode":126}}}}`;
+
+	void assertFailure(TranslatedEvent[] events)
+	{
+		ItemResultEvent[] results;
+		foreach (event; events)
+			if (translatedEventHead(event.translated).type == "item/result")
+				results ~= jsonParse!ItemResultEvent(event.translated);
+		assert(results.length == 1);
+		assert(results[0].item_id == "bash-call" && results[0].is_error);
+		assert(jsonParse!(int[string])(results[0].tool_result.json) == ["exitCode": 126]);
+	}
+
+	auto session = new CopilotSession(null, "mcp-result", "model", "/work");
+	TranslatedEvent[] live;
+	session.onOutput = (TranslatedEvent event) { live ~= event; };
+	session.handleEvent(jsonParse!SdkEvent(start));
+	session.handleEvent(jsonParse!SdkEvent(complete));
+	assertFailure(live);
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto started = replay.translateHistoryLine(start, 1);
+	assert(started.length == 1);
+	auto tool = jsonParse!ItemStartedEvent(started[0].translated);
+	assert(tool.item_type == "tool_use" && tool.item_id == "bash-call");
+	assert(tool.name == "Bash" && tool.tool_source == "mcp" && tool.tool_server == "cydo");
+	assertFailure(replay.translateHistoryLine(complete, 2));
 }
 
 // An echo and following tool start in one batch retain their native order
@@ -3662,110 +3896,6 @@ unittest // Abandonment follows held tool start and precedes turn stop.
 	drainNextTicks();
 	assert(test.order == ["accepted", "user_message", "tool_start", "abandoned",
 		"turn_stop", "result"], toJson(test.order));
-}
-
-unittest // Native external requests dispatch after acceptance and preceding output.
-{
-	import std.algorithm : canFind;
-	import cydo.foundation.testing : drainNextTicks;
-
-	enum ResponseTiming { committed, received, pending }
-	foreach (timing; [ResponseTiming.committed, ResponseTiming.received, ResponseTiming.pending])
-	{
-		TestCopilotEchoOrder test;
-		test = new TestCopilotEchoOrder(false, (string tool, string tid, string itemId,
-			JSONFragment args, ToolCallCancellation cancellation) {
-			assert(tool == "Answer" && itemId == "answer");
-			test.order ~= "dispatch";
-			return new Promise!McpResult;
-		});
-		test.session.onOutput = (TranslatedEvent event) {
-			if (event.translated.canFind(`"item_type":"user_message"`))
-				test.order ~= "user_message";
-			if (event.translated.canFind(`"item_type":"tool_use"`))
-				test.order ~= "tool_start";
-			if (event.translated.canFind(`"delta_type":"input_json_delta"`))
-				test.order ~= "input_json_delta";
-		};
-		if (timing != ResponseTiming.pending)
-			test.connection.respond(test.request, test.success());
-		if (timing == ResponseTiming.committed)
-			drainNextTicks();
-
-		test.echo();
-		test.tool();
-		test.event("external_tool.requested", "answer-requested",
-			`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
-		if (timing != ResponseTiming.committed)
-		{
-			assert(test.order.length == 0, toJson(test.order));
-			if (timing == ResponseTiming.pending)
-				test.connection.respond(test.request, test.success());
-			drainNextTicks();
-		}
-		assert(test.order == ["accepted", "user_message", "tool_start", "input_json_delta",
-			"dispatch"], toJson(test.order));
-		assert(test.rejections.length == 0);
-	}
-}
-
-version (unittest) private void checkCopilotHeldToolDelivery(bool failed)
-{
-	import std.algorithm : canFind;
-	import cydo.foundation.testing : drainNextTicks;
-
-	auto dispatch = new Promise!McpResult;
-	auto test = new TestCopilotEchoOrder(false, (string tool, string tid, string itemId,
-		JSONFragment args, ToolCallCancellation cancellation) {
-		assert(tool == "Answer" && itemId == "answer");
-		return dispatch;
-	});
-	test.session.onOutput = (TranslatedEvent event) {
-		if (event.translated.canFind(`"item_type":"user_message"`))
-			test.order ~= "user_message";
-		if (event.translated.canFind(`"item_type":"tool_use"`))
-			test.order ~= "tool_start";
-		if (event.translated.canFind(`"type":"item/completed"`))
-			test.order ~= "tool_completed";
-		if (event.translated.canFind(`"type":"item/result"`))
-			test.order ~= "tool_result";
-	};
-	test.session.onToolResultDelivered_ = (string tid, McpResult result) {
-		assert(result.text == "done");
-		test.order ~= "delivered";
-	};
-	test.session.onToolResultDeliveryFailed_ = (string tid, McpResult result) {
-		assert(result.text == "done");
-		test.order ~= "delivery failed";
-	};
-	test.echo();
-	test.tool();
-	test.event("external_tool.requested", "answer-requested",
-		`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
-	dispatch.fulfill(McpResult("done"));
-	drainNextTicks();
-	assert(test.order.length == 0, toJson(test.order));
-
-	test.connection.respond(test.request, test.success());
-	drainNextTicks();
-	auto delivery = test.connection.takeRequest("session.tools.handlePendingToolCall");
-	auto reply = failed
-		? JsonRpcResponse.failure(delivery.id, JsonRpcErrorCode.invalidRequest, "delivery refused")
-		: test.success();
-	test.connection.respond(delivery, reply);
-	drainNextTicks();
-	assert(test.order == ["accepted", "user_message", "tool_start", "tool_completed",
-		"tool_result", failed ? "delivery failed" : "delivered"], toJson(test.order));
-}
-
-unittest // External tool delivery follows the held tool output.
-{
-	checkCopilotHeldToolDelivery(false);
-}
-
-unittest // External tool delivery failure follows the held tool output.
-{
-	checkCopilotHeldToolDelivery(true);
 }
 
 unittest // Two sends can overlap while their acceptance replies are pending.
@@ -3928,7 +4058,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 	import std.algorithm : canFind;
 
-	auto session = new CopilotSession(null, 1, "session-123", "", ".");
+	auto session = new CopilotSession(null, "session-123", "", ".");
 	TranslatedEvent[] output;
 	session.onOutput = (event) { output ~= event; };
 	auto internalSubmission = new CopilotSession.PendingMessage(
@@ -3997,7 +4127,7 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto session = new CopilotSession(null, 1, "session-123", "", ".");
+	auto session = new CopilotSession(null, "session-123", "", ".");
 	TurnEndReason[] reasons;
 	session.onOutput = (TranslatedEvent event) {
 		if (translatedEventHead(event.translated).type == "turn/result")
@@ -4025,7 +4155,7 @@ unittest
 {
 	foreach (terminal; ["assistant.turn_end", "session.idle", "interrupted"])
 	{
-		auto session = new CopilotSession(null, 1, "scoped-stops", "", ".", null, null);
+		auto session = new CopilotSession(null, "scoped-stops", "", ".");
 		TurnStopEvent[] stops;
 		session.onOutput = (TranslatedEvent event) {
 			if (translatedEventHead(event.translated).type == "turn/stop")
@@ -4064,92 +4194,9 @@ unittest
 
 unittest
 {
-	foreach (requestOrder; [["call-a", "call-b"], ["call-b", "call-a"]])
-	{
-		string[] dispatchedIds;
-		ToolDispatchFn dispatch = (string tool, string tid, string itemId,
-			JSONFragment args, ToolCallCancellation cancellation) {
-			assert(tool == "Ask");
-			dispatchedIds ~= itemId;
-			return new Promise!McpResult;
-		};
-		auto session = new CopilotSession(null, 1, "same-name-tools", "", ".", null, dispatch);
-		ItemStartedEvent[] starts;
-		session.onOutput = (TranslatedEvent event) {
-			auto started = jsonParse!ItemStartedEvent(event.translated);
-			if (started.type == "item/started")
-				starts ~= started;
-		};
-
-		void sendEvent(string type, string data)
-		{
-			SdkEvent event;
-			event.type = type;
-			event.timestamp = "2026-03-30T14:29:14.993Z";
-			event.data = jsonParse!(typeof(event.data))(data);
-			session.handleEvent(event);
-		}
-
-		auto startOrder = ["call-a", "call-b"];
-		foreach (id; startOrder)
-			sendEvent("tool.execution_start", format!(
-				`{"toolCallId":"%s","toolName":"cydo-Ask","parentToolCallId":"parent-%s","arguments":{}}`)(id, id));
-		assert(starts.length == startOrder.length, toJson(starts));
-		foreach (i, id; startOrder)
-		{
-			assert(starts[i].item_type == "tool_use");
-			assert(starts[i].item_id == id);
-			assert(starts[i].parent_tool_use_id == "parent-" ~ id);
-		}
-
-		foreach (id; requestOrder)
-			sendEvent("external_tool.requested", format!(
-				`{"requestId":"request-%s","toolCallId":"%s","toolName":"cydo-Ask","arguments":{}}`)(id, id));
-
-		assert(starts.length == startOrder.length, toJson(starts));
-		assert(dispatchedIds == requestOrder, toJson(dispatchedIds));
-	}
-}
-
-unittest
-{
-	import std.algorithm : canFind;
-	import std.exception : assertThrown;
-
-	string[] dispatchedIds;
-	ToolDispatchFn dispatch = (string tool, string tid, string itemId,
-		JSONFragment args, ToolCallCancellation cancellation) {
-		dispatchedIds ~= itemId;
-		return new Promise!McpResult;
-	};
-	auto session = new CopilotSession(null, 1, "request-before-start", "", ".", null, dispatch);
-	string[] output;
-	session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
-
-	SdkEvent request;
-	request.type = "external_tool.requested";
-	request.timestamp = "2026-03-30T14:29:14.993Z";
-	request.data = jsonParse!(typeof(request.data))(
-		`{"requestId":"request-early","toolCallId":"call-early","toolName":"cydo-Ask","arguments":{}}`);
-	void handleRequest()
-	{
-		try session.handleEvent(request);
-		catch (Exception error)
-		{
-			assert(error.msg.canFind("call-early"), error.msg);
-			throw error;
-		}
-	}
-	assertThrown!Exception(handleRequest());
-	assert(output.length == 0, toJson(output));
-	assert(dispatchedIds.length == 0, toJson(dispatchedIds));
-}
-
-unittest
-{
 	import std.algorithm.searching : canFind;
 
-	auto session = new CopilotSession(null, 1, "session-idle", "", ".");
+	auto session = new CopilotSession(null, "session-idle", "", ".");
 	int abandonments;
 	session.onToolCallsAbandoned = () { abandonments++; };
 
@@ -4198,14 +4245,6 @@ unittest
 
 // ---- Session create/resume param structs ----
 
-private struct ToolDefinition
-{
-	string name;
-	string description;
-	JSONFragment parameters;
-	bool skipPermission;
-}
-
 private struct SystemMessageParam
 {
 	string mode;
@@ -4221,7 +4260,7 @@ private struct SessionCreateParams
 	string workingDirectory;
 	bool streaming;
 	bool requestPermission;
-	JSONFragment tools;
+	@JSONOptional JSONFragment mcpServers;
 	@JSONOptional JSONFragment systemMessage;
 }
 
@@ -4231,159 +4270,13 @@ private struct SessionResumeParams
 	@JSONOptional string model;
 	bool streaming;
 	bool requestPermission;
-	JSONFragment tools;
+	@JSONOptional JSONFragment mcpServers;
 	@JSONOptional JSONFragment systemMessage;
-}
-
-/// Build tool definitions JSON array for session.create params.
-/// Only includes tools if an MCP socket is configured (tools backend is available).
-/// Tool names use `cydo-` prefix to avoid collisions with built-in or third-party tools.
-/// The prefix is stripped to canonical names for dispatch, and structured
-/// tool_server/tool_source fields are set for UI events.
-string buildToolDefinitions(SessionConfig config)
-{
-	import std.algorithm : canFind;
-
-	if (config.mcpSocketPath.length == 0)
-		return "[]";
-
-	// Names use cydo- prefix to match what the LLM sends in tool_calls.
-	ToolDefinition[] tools;
-	tools ~= ToolDefinition("cydo-Task",
-		taskToolDescription,
-		JSONFragment(`{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object"}}},"required":["tasks"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-Bash",
-		"Execute a shell command and return its output",
-		JSONFragment(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-SwitchMode",
-		"Switch this task to a different mode",
-		JSONFragment(`{"type":"object","properties":{"continuation":{"type":"string"}},"required":["continuation"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-Handoff",
-		handoffToolDescription,
-		JSONFragment(`{"type":"object","properties":{"continuation":{"type":"string"},"prompt":{"type":"string"}},"required":["continuation","prompt"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-AskUserQuestion",
-		"Ask the user one or more questions",
-		JSONFragment(`{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object"}}},"required":["questions"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-Ask",
-		askToolDescription,
-		JSONFragment(`{"type":"object","properties":{"message":{"type":"string"},"tid":{"type":"integer"}},"required":["message"]}`),
-		true);
-	tools ~= ToolDefinition("cydo-Answer",
-		answerToolDescription,
-		JSONFragment(`{"type":"object","properties":{"qid":{"type":"integer"},"message":{"type":"string"}},"required":["qid","message"]}`),
-		true);
-	if (config.includeTools.canFind("Request"))
-		tools ~= ToolDefinition("cydo-Request",
-			requestToolDescription ~ config.toolPlaceholders["singletons"],
-			JSONFragment(`{"type":"object","properties":{"to":{"type":"string"},"message":{"type":"string"}},"required":["to","message"]}`),
-			true);
-	if (config.includeTools.canFind("UnsandboxedCommand"))
-		tools ~= ToolDefinition("cydo-UnsandboxedCommand",
-			unsandboxedCommandToolDescription,
-			JSONFragment(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","description","cwd","timeout"]}`),
-			true);
-	if (config.includeTools.canFind("CreateWorktree"))
-		tools ~= ToolDefinition("cydo-CreateWorktree", createWorktreeToolDescription,
-			JSONFragment(`{"type":"object","properties":{}}`), true);
-	if (config.includeTools.canFind("CreateTask"))
-		tools ~= ToolDefinition("cydo-CreateTask",
-			createTaskToolDescription ~ "\n\nAvailable entry points:\n\n"
-				~ config.toolPlaceholders["creatable_entry_points"],
-			JSONFragment(`{"type":"object","properties":{"prompt":{"type":"string"},"title":{"type":"string"},"entry_point":{"type":"string"},"project":{"type":"string"},"start":{"type":"boolean"}},"required":["prompt"]}`),
-			true);
-	return toJson(tools);
-}
-
-unittest
-{
-	import std.algorithm : canFind;
-
-	SessionConfig config;
-	config.mcpSocketPath = "/tmp/cydo-mcp.sock";
-	auto defaultTools = jsonParse!(ToolDefinition[])(buildToolDefinitions(config));
-	assert(!defaultTools.canFind!(tool => tool.name == "cydo-Request"));
-	assert(!defaultTools.canFind!(tool => tool.name == "cydo-UnsandboxedCommand"));
-	assert(!defaultTools.canFind!(tool => tool.name == "cydo-CreateTask"));
-
-	config.includeTools = ["UnsandboxedCommand", "Request"];
-	config.toolPlaceholders = ["singletons": "- integrate: Integrate changes."];
-	auto tools = jsonParse!(ToolDefinition[])(buildToolDefinitions(config));
-
-	string[] expectedNames = [
-		"cydo-Task",
-		"cydo-Bash",
-		"cydo-SwitchMode",
-		"cydo-Handoff",
-		"cydo-AskUserQuestion",
-		"cydo-Ask",
-		"cydo-Answer",
-		"cydo-Request",
-		"cydo-UnsandboxedCommand",
-	];
-	string[] expectedSchemas = [
-		`{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object"}}},"required":["tasks"]}`,
-		`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`,
-		`{"type":"object","properties":{"continuation":{"type":"string"}},"required":["continuation"]}`,
-		`{"type":"object","properties":{"continuation":{"type":"string"},"prompt":{"type":"string"}},"required":["continuation","prompt"]}`,
-		`{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object"}}},"required":["questions"]}`,
-		`{"type":"object","properties":{"message":{"type":"string"},"tid":{"type":"integer"}},"required":["message"]}`,
-		`{"type":"object","properties":{"qid":{"type":"integer"},"message":{"type":"string"}},"required":["qid","message"]}`,
-		`{"type":"object","properties":{"to":{"type":"string"},"message":{"type":"string"}},"required":["to","message"]}`,
-		`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","description","cwd","timeout"]}`,
-	];
-
-	assert(tools.length == expectedNames.length);
-	foreach (i, ref tool; tools)
-	{
-		assert(tool.name == expectedNames[i]);
-		assert(tool.skipPermission);
-		assert(tool.parameters.json == expectedSchemas[i]);
-	}
-	assert(tools[0].description == taskToolDescription);
-	assert(tools[3].description == handoffToolDescription);
-	assert(tools[5].description == askToolDescription);
-	assert(tools[6].description == answerToolDescription);
-	assert(tools[$ - 1].description == unsandboxedCommandToolDescription);
-
-	config.includeTools ~= "CreateTask";
-	config.toolPlaceholders["creatable_entry_points"] = "- agentic: Orchestrated session";
-	auto withCreate = jsonParse!(ToolDefinition[])(buildToolDefinitions(config));
-	assert(withCreate.length == tools.length + 1);
-	auto create = withCreate[$ - 1];
-	assert(create.name == "cydo-CreateTask");
-	assert(create.skipPermission);
-	assert(create.parameters.json == `{"type":"object","properties":{"prompt":{"type":"string"},"title":{"type":"string"},"entry_point":{"type":"string"},"project":{"type":"string"},"start":{"type":"boolean"}},"required":["prompt"]}`);
-	assert(create.description == createTaskToolDescription
-		~ "\n\nAvailable entry points:\n\n- agentic: Orchestrated session");
-}
-
-unittest
-{
-	import std.algorithm : canFind, filter;
-	import std.array : array;
-
-	SessionConfig config;
-	config.mcpSocketPath = "/tmp/cydo-mcp.sock";
-	auto defaults = jsonParse!(ToolDefinition[])(buildToolDefinitions(config));
-	assert(!defaults.canFind!(tool => tool.name == "cydo-CreateWorktree"));
-
-	config.includeTools = ["CreateWorktree"];
-	auto tools = jsonParse!(ToolDefinition[])(buildToolDefinitions(config));
-	auto offered = tools.filter!(tool => tool.name == "cydo-CreateWorktree").array;
-	assert(offered.length == 1);
-	assert(offered[0].parameters.json == `{"type":"object","properties":{}}`);
-	assert(offered[0].description == createWorktreeToolDescription);
-	assert(offered[0].skipPermission);
 }
 
 /// Build JSON params string for session.create.
 string buildSessionCreateParams(string sessionId, string model, string workDir,
-	SessionConfig config, string configDir = null)
+	SessionConfig config, string configDir = null, JSONFragment mcpServers = JSONFragment.init)
 {
 	SessionCreateParams p;
 	p.configDir         = configDir;
@@ -4393,7 +4286,7 @@ string buildSessionCreateParams(string sessionId, string model, string workDir,
 	p.workingDirectory  = workDir;
 	p.streaming         = true;
 	p.requestPermission = true;
-	p.tools             = JSONFragment(buildToolDefinitions(config));
+	p.mcpServers        = mcpServers;
 	if (config.appendSystemPrompt.length > 0)
 	{
 		SystemMessageParam sm;
@@ -4405,14 +4298,14 @@ string buildSessionCreateParams(string sessionId, string model, string workDir,
 }
 
 /// Build JSON params string for session.resume.
-string buildSessionResumeParams(string sessionId, string model, SessionConfig config)
+string buildSessionResumeParams(string sessionId, string model, SessionConfig config, JSONFragment mcpServers)
 {
 	SessionResumeParams p;
 	p.sessionId         = sessionId;
 	p.model             = model;
 	p.streaming         = true;
 	p.requestPermission = true;
-	p.tools             = JSONFragment(buildToolDefinitions(config));
+	p.mcpServers        = mcpServers;
 	if (config.appendSystemPrompt.length > 0)
 	{
 		SystemMessageParam sm;
@@ -4440,11 +4333,10 @@ private struct CopilotMcpConfigServer
 }
 
 private struct CopilotMcpConfigServers { CopilotMcpConfigServer cydo; }
-private struct CopilotMcpConfig { CopilotMcpConfigServers mcpServers; }
 
 unittest
 {
-	auto session = new CopilotSession(null, 1, "client-generated-id",
+	auto session = new CopilotSession(null, "client-generated-id",
 		"test-model", "/test/workdir");
 	string[] order;
 	session.onOutput = (TranslatedEvent event) { order ~= "output"; };
@@ -4458,7 +4350,7 @@ unittest
 	assert(order == ["native:client-generated-id", "output"],
 		"Copilot must publish its native ID once before synthetic session/init");
 
-	auto lateSession = new CopilotSession(null, 2, "late-id", "test-model",
+	auto lateSession = new CopilotSession(null, "late-id", "test-model",
 		"/test/workdir");
 	lateSession.onSessionStarted("test-model", "/test/workdir", true);
 	string delivered;
@@ -4469,70 +4361,17 @@ unittest
 	assert(delivered == "late-id");
 }
 
-/// Generate a temporary MCP config file for Copilot's --additional-mcp-config flag.
-string generateCopilotMcpConfig(int tid, const ref NativeHistoryProfile profile,
-	string[string] placeholders = null,
-	string[] includeTools = null,
-	string mcpSocketPath = "")
+private JSONFragment buildCopilotMcpServers(int tid, SessionConfig config)
 {
 	import std.array : join;
-	import std.exception : enforce;
-	import std.file : exists, mkdirRecurse, write;
 
-	auto cydoBin = cydoBinaryPath;
-	if (cydoBin.length == 0)
-		return null;
-
-	enforce(profile.driver == AgentDriver.copilot,
-		"Copilot MCP config requires a Copilot native history profile");
-	auto configDir = buildPath(profile.root, "mcp-configs");
-	if (!exists(configDir))
-		mkdirRecurse(configDir);
-
-	auto configPath = buildPath(configDir, "cydo-" ~ to!string(tid) ~ ".json");
-
-	import ae.utils.array : nonNull;
-
-	auto cfg = CopilotMcpConfig(CopilotMcpConfigServers(CopilotMcpConfigServer(
-		cydoBin,
-		["mcp-server"],
-		CopilotMcpConfigEnv(
-			to!string(tid),
-			mcpSocketPath.nonNull,
-			toJson(placeholders),
-			includeTools is null ? "" : includeTools.join(","),
-		),
-	)));
-	write(configPath, toJson(cfg));
-	return configPath;
-}
-
-unittest
-{
-	import std.exception : assertThrown;
-	import std.file : exists, readText, rmdirRecurse;
-	import std.path : buildPath;
-
-	auto scratch = TestDir("cp");
-	auto root = scratch.path;
-	auto profile = NativeHistoryProfile(AgentDriver.copilot,
-		buildPath(root, "supplied-profile"));
-	auto placeholders = [
-		"singletons": "- integrate: Integrate changes.",
-		"creatable_entry_points": "- agentic: Orchestrated session",
-	];
-	auto configPath = generateCopilotMcpConfig(43, profile, placeholders);
-	assert(configPath == buildPath(profile.root, "mcp-configs", "cydo-43.json"));
-	assert(exists(configPath));
-	@JSONPartial struct ConfigServer { string[string] env; }
-	@JSONPartial struct Config { ConfigServer[string] mcpServers; }
-	auto configEnv = jsonParse!Config(readText(configPath)).mcpServers["cydo"].env;
-	assert(jsonParse!(string[string])(configEnv["CYDO_TOOL_PLACEHOLDERS"]) == placeholders);
-	foreach (key; ["CYDO_CREATABLE_TYPES", "CYDO_SWITCHMODES", "CYDO_HANDOFFS", "CYDO_SINGLETONS"])
-		assert(key !in configEnv);
-	auto wrongDriverProfile = NativeHistoryProfile(AgentDriver.codex,
-		buildPath(root, "wrong-driver"));
-	assertThrown!Exception(generateCopilotMcpConfig(43, wrongDriverProfile));
+	if (config.mcpSocketPath.length == 0)
+		return JSONFragment.init;
+	enforce(cydoBinaryPath.length > 0, "CyDo MCP requires the CyDo binary path");
+	return JSONFragment(toJson(CopilotMcpConfigServers(CopilotMcpConfigServer(
+		cydoBinaryPath, ["mcp-server"], CopilotMcpConfigEnv(
+			to!string(tid), config.mcpSocketPath, toJson(config.toolPlaceholders),
+			config.includeTools.join(","))))));
 }
 
 /// Extract plain text from a tool result JSONFragment.
@@ -4559,6 +4398,13 @@ string extractResultText(JSONFragment frag)
 	return "";
 }
 
+private JSONFragment extractStructuredToolResult(JSONFragment result)
+{
+	@JSONPartial static struct Result { @JSONOptional JSONFragment structuredContent; }
+	try return jsonParse!Result(result.json).structuredContent;
+	catch (Exception) return JSONFragment.init;
+}
+
 // A disconnect during the SDK handshake fails startup and prevents further RPCs.
 unittest
 {
@@ -4567,7 +4413,7 @@ unittest
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection, true, false);
 	connection.takeRequest("ping");
-	auto session = new CopilotSession(server, 1, "sdk-eof", "model", "/work");
+	auto session = new CopilotSession(server, "sdk-eof", "model", "/work");
 	server.registerSession("sdk-eof", session);
 	auto queued = new TestCopilotSubmissionOutcome(session.sendMessage(
 		[ContentBlock("text", "waiting for SDK readiness")], "sdk-eof-queued"));
@@ -4608,7 +4454,7 @@ unittest
 		auto agent = new CopilotAgent;
 		auto sdk = agent.sharedSdkServer_ = makeTestSdkProcess(connection, true, false);
 		auto ping = connection.takeRequest("ping");
-		auto session = new CopilotSession(sdk, 1, "starting", "model", "/work");
+		auto session = new CopilotSession(sdk, "starting", "model", "/work");
 		sdk.registerSession("starting", session);
 		int[] exits;
 		string[] order;
@@ -4685,7 +4531,7 @@ unittest
 		auto server = makeTestSdkProcess(connection, false, false);
 		auto sessionId = resumeId.length ? resumeId : "create-after-exit";
 		auto session = attachSession(server, 1, sessionId, resumeId,
-			"model", "/work", null, null, null, null, SessionConfig.init);
+			"model", "/work", null, SessionConfig.init);
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
 		auto queued = new TestCopilotSubmissionOutcome(session.sendMessage(
@@ -4718,7 +4564,7 @@ unittest
 		auto server = makeTestSdkProcess(connection, false, false);
 		auto sessionId = resumeId.length ? resumeId : "new-session";
 		auto session = attachSession(server, 1, sessionId, resumeId,
-			"model", "/work", null, null, null, null, SessionConfig.init);
+			"model", "/work", null, SessionConfig.init);
 		int[] exits;
 		enum error = "JSON-RPC connection closed: while setup is pending";
 		session.onExit = (int status) {
@@ -4764,7 +4610,7 @@ unittest
 		bool invalidatesHistory = actionIndex == 2;
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, 1, "send-after-exit", "model", "/work");
+		auto session = new CopilotSession(server, "send-after-exit", "model", "/work");
 		server.registerSession("send-after-exit", session);
 		session.onSessionStarted("model", "/work");
 		int[] exits;
@@ -4861,6 +4707,7 @@ unittest
 		refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "request refused");
 		connection.acceptAuthentication();
 		auto create = connection.takeRequest("session.create");
+		assert("mcpServers" !in jsonParse!(JSONFragment[string])(create.params.toJson()));
 		if (ending != Ending.pendingCreateEOF)
 			connection.respond(create, ending == Ending.createError ? refused : success);
 		if (ending != Ending.createEOF && ending != Ending.pendingCreateEOF
@@ -5051,7 +4898,7 @@ unittest
 	auto server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
 		"trap 'exit 42' TERM; echo ready >&2; while IFS= read -r line; do :; done; exit 4"]),
 		null, null, "copilot");
-	auto session = new CopilotSession(server, 1, sessionId, "model", "/work");
+	auto session = new CopilotSession(server, sessionId, "model", "/work");
 	server.registerSession(sessionId, session);
 	AgentSession route = session;
 	auto guard = HangGuard("Copilot SDK exit after termination", { server.kill(); });
@@ -5081,7 +4928,7 @@ version (linux) unittest
 	enum executable = "/nonexistent/copilot";
 	enum sessionId = "missing-executable";
 	auto server = new SdkProcess(SandboxInitLaunch([], [executable]), null, null, "copilot");
-	auto session = new CopilotSession(server, 1, sessionId, "model", "/work");
+	auto session = new CopilotSession(server, sessionId, "model", "/work");
 	server.registerSession(sessionId, session);
 	AgentSession agentSession = session;
 	int exits;
@@ -5100,7 +4947,7 @@ version (linux) unittest
 {
 	enum sessionId = "local-startup-failure";
 	auto server = new SdkProcess(SandboxInitLaunch([], ["/bin/cat"]), null, null, "copilot");
-	auto failing = new CopilotSession(server, 1, sessionId, "model", "/work");
+	auto failing = new CopilotSession(server, sessionId, "model", "/work");
 	server.registerSession(sessionId, failing);
 
 	AgentSession session = failing;
@@ -5195,7 +5042,7 @@ unittest
 {
 	foreach (arguments; [`{"path":"README.md"}`, `[]`, `"{broken"`, `null`])
 	{
-		auto session = new CopilotSession(null, 1, "tool-arguments", "", ".");
+		auto session = new CopilotSession(null, "tool-arguments", "", ".");
 		string[] output;
 		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
 
@@ -5219,7 +5066,7 @@ unittest
 @("Copilot rejects malformed tool start JSON before emitting events")
 unittest
 {
-	auto session = new CopilotSession(null, 1, "malformed-tool-start", "", ".");
+	auto session = new CopilotSession(null, "malformed-tool-start", "", ".");
 	session.onOutput = (TranslatedEvent event) { assert(false, event.translated); };
 	session.handleToolExecutionStart(JSONFragment(
 		`{"toolCallId":"call","toolName":"read","arguments":{broken}`));
@@ -5260,7 +5107,7 @@ unittest
 {
 	foreach (arguments; ["{}", "{ }", "{\n}"])
 	{
-		auto session = new CopilotSession(null, 1, "empty-tool-arguments", "", ".");
+		auto session = new CopilotSession(null, "empty-tool-arguments", "", ".");
 		string[] output;
 		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
 
@@ -5288,7 +5135,7 @@ unittest
 
 	void registerRoute(int tid, string sessionId)
 	{
-		auto session = new CopilotSession(server, tid, sessionId, "model", "/work");
+		auto session = new CopilotSession(server, sessionId, "model", "/work");
 		server.registerSession(sessionId, session);
 		session.onSessionStarted("model", "/work");
 		session.onEnding = (EndingCause cause, string reason) { endings[tid - 1] ~= reason; };
@@ -5341,7 +5188,7 @@ while ! test -f "$3"; do sleep 0.05; done
 printf x > "$2"
 SCRIPT", "writer-loss", termMarker, handshake.ackPath, release, ready]), null, null, null);
 	server.onReady({ write(ready, ""); }, (Exception e) { assert(handshake.fired(), e.msg); });
-	auto session = new CopilotSession(server, 1, "broken-pipe", "test-model", "/test");
+	auto session = new CopilotSession(server, "broken-pipe", "test-model", "/test");
 	server.registerSession("broken-pipe", session);
 
 	string[] endings;
@@ -5391,7 +5238,7 @@ unittest
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, 1, "late-echo", "model", "/work");
+		auto session = new CopilotSession(server, "late-echo", "model", "/work");
 		server.registerSession("late-echo", session);
 		session.onSessionStarted("model", "/work");
 		string[] echoed;
@@ -5460,7 +5307,7 @@ unittest
 
 	auto connection = new TestCopilotConnection;
 	auto owner = makeTestSdkProcess(connection);
-	auto session = new CopilotSession(owner, 1, "warning-test", "model", "/work");
+	auto session = new CopilotSession(owner, "warning-test", "model", "/work");
 	owner.registerSession("warning-test", session);
 	session.onSessionStarted("model", "/work");
 	string[] emitted;
@@ -5489,7 +5336,7 @@ unittest
 
 	auto connection = new TestCopilotConnection;
 	auto owner = makeTestSdkProcess(connection);
-	auto session = new CopilotSession(owner, 1, "event-test", "model", "/work");
+	auto session = new CopilotSession(owner, "event-test", "model", "/work");
 	owner.registerSession("event-test", session);
 	session.onSessionStarted("model", "/work");
 	string[] emitted;
@@ -5544,7 +5391,7 @@ unittest
 
 	auto connection = new TestCopilotConnection;
 	auto owner = makeTestSdkProcess(connection, false, false);
-	auto session = new CopilotSession(owner, 1, "permission-test", "model", "/work");
+	auto session = new CopilotSession(owner, "permission-test", "model", "/work");
 	owner.registerSession("permission-test", session);
 	session.onSessionStarted("model", "/work");
 
@@ -5626,7 +5473,7 @@ exec 3< "$1" 4> "$2"
 exit 23
 SCRIPT", "reap-first", releasePipe, handshake.ackPath, ready]), null, null, null);
 	owner.onReady({ write(ready, ""); }, (Exception e) { assert(handshake.fired(), e.msg); });
-	auto session = new CopilotSession(owner, 1, "reap-first", "test-model", "/work");
+	auto session = new CopilotSession(owner, "reap-first", "test-model", "/work");
 	owner.registerSession("reap-first", session);
 	EndingCause[] endings, endingsAtExit;
 	int[] exits;
@@ -5692,7 +5539,7 @@ unittest
 			exit 137
 SH", "test-copilot", release, phase]), null, null, "copilot");
 		auto session = attachSession(server, 1, "persisted-session", "persisted-session",
-			"model", "/work", null, null, null, null, SessionConfig.init);
+			"model", "/work", null, SessionConfig.init);
 		auto child = __traits(getMember, server, "process");
 		auto fixture = new FixtureProcessCleanup(child, descendants: true);
 		auto guard = HangGuard("Copilot attributed process exit during " ~ phase, &fixture.kill);
@@ -5726,7 +5573,7 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto session = new CopilotSession(null, 1, "abort-probe", "", ".");
+	auto session = new CopilotSession(null, "abort-probe", "", ".");
 	TurnEndReason[] reasons;
 	session.onOutput = (TranslatedEvent event) {
 		if (translatedEventHead(event.translated).type == "turn/result")

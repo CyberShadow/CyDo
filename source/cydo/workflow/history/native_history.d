@@ -578,7 +578,7 @@ unittest
 		LaunchGolden("codex", new CodexAgent(), "CYDO_CODEX_BIN", "codex",
 			"CODEX_HOME", ".codex", false),
 		LaunchGolden("copilot", new CopilotAgent(), "CYDO_COPILOT_BIN", "copilot",
-			"COPILOT_HOME", ".copilot", true),
+			"COPILOT_HOME", ".copilot", false),
 	];
 
 	string[] pathGolden(string executableDir, string profileRoot, string childHome,

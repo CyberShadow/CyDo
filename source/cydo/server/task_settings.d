@@ -1240,7 +1240,7 @@ unittest // Draft model overrides persist in order without a live session.
 	auto scratch = TestDir("task-settings-overrides");
 	write(configPath(scratch.path), "workspaces: {}\n"
 		~ "agents: {claude: {driver: claude}}\n");
-	auto state = new RuntimeState(scratch.path, RuntimeStateHost(wireAgentTools: (Agent) {}));
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost());
 	state.testConfig = loadRuntimeConfig(scratch.path);
 	auto agent = state.tryAgentByName("claude");
 	assert(agent !is null);

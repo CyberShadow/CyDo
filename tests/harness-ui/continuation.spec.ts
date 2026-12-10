@@ -3,9 +3,9 @@ import {
   assertPiContinuationHistory,
   defaultBackendDbPath,
   findTaskSession,
+  lookupTaskSession,
 } from "../lib/history";
 import { existsSync, readFileSync } from "node:fs";
-import type { AgentType } from "./fixtures";
 import {
   test,
   expect,
@@ -156,56 +156,65 @@ function assertClaudeContinuationResult(
   );
 }
 
-function assertCopilotContinuationResult(
-  rows: JsonRecord[],
-  tool: ContinuationTool,
-  successPrefix: string,
+function assertCopilotSwitchModeCorrection(
+  rawHistory: string,
+  wrapper: string,
+  preface: string,
+  promptTemplate: string,
 ) {
-  const starts = rows.filter(
-    (row) =>
-      row.type === "tool.execution_start" &&
-      isJsonRecord(row.data) &&
-      row.data.toolName === `cydo-${tool}`,
-  );
+  const rows = parseHistoryJsonl(rawHistory);
   const start = exactlyOne(
-    starts,
-    `Expected one Copilot cydo-${tool} tool.execution_start`,
+    rows.filter(
+      (row) =>
+        row.type === "tool.execution_start" &&
+        isJsonRecord(row.data) &&
+        row.data.toolName === "cydo-SwitchMode",
+    ),
+    "Expected one Copilot cydo-SwitchMode tool.execution_start",
   );
-  const startData = requireJsonRecord(start.data, `Copilot ${tool} start data`);
+  const startData = requireJsonRecord(start.data, "Copilot SwitchMode start data");
   const toolCallId = requireJsonString(
     startData.toolCallId,
-    `Copilot ${tool} tool call id`,
+    "Copilot SwitchMode tool call id",
   );
-  const completions = rows.filter(
+  const successfulCompletion = rows.some(
     (row) =>
       row.type === "tool.execution_complete" &&
       isJsonRecord(row.data) &&
-      row.data.toolCallId === toolCallId,
+      row.data.toolCallId === toolCallId &&
+      row.data.success === true,
   );
-  const completion = exactlyOne(
-    completions,
-    `Expected one Copilot ${tool} tool.execution_complete for ${toolCallId}`,
+  const correction = rows.findIndex(
+    (row) =>
+      row.type === "user.message" &&
+      isJsonRecord(row.data) &&
+      typeof row.data.content === "string" &&
+      row.data.content.includes("Your `SwitchMode` call") &&
+      row.data.content.includes("was accepted and took effect"),
   );
-  const completionData = requireJsonRecord(
-    completion.data,
-    `Copilot ${tool} completion data`,
+  const prompt = rows.findIndex(
+    (row) =>
+      row.type === "user.message" &&
+      isJsonRecord(row.data) &&
+      typeof row.data.content === "string" &&
+      row.data.content.startsWith(wrapper) &&
+      row.data.content.includes(preface) &&
+      row.data.content.includes(promptTemplate),
   );
-  expect(completionData.success).toBe(true);
-  const result = requireJsonRecord(
-    completionData.result,
-    `Copilot ${tool} completion result`,
+  expect(
+    successfulCompletion,
+    "Copilot leaves the interrupted call unsuccessful",
+  ).toBe(false);
+  expect(
+    correction,
+    "Correction follows the interrupted SwitchMode call",
+  ).toBeGreaterThan(rows.indexOf(start));
+  expect(prompt, "Continuation prompt follows the correction").toBeGreaterThan(
+    correction,
   );
-  const content = requireJsonString(
-    result.content,
-    `Copilot ${tool} completion result content`,
-  );
-  assertAcceptedContinuationText(content, successPrefix);
 }
 
-/// The agents whose history is a file CyDo corrects. Codex keeps its own
-/// history: it is told of the accepted call in its conversation instead.
 function assertRepairedContinuationHistory(
-  agentType: Exclude<AgentType, "codex" | "pi" | "agy">,
   rawHistory: string,
   tool: ContinuationTool,
 ) {
@@ -213,12 +222,7 @@ function assertRepairedContinuationHistory(
   const successPrefix =
     tool === "SwitchMode" ? "Mode switch to '" : "Handoff to '";
 
-  if (agentType === "claude") {
-    assertClaudeContinuationResult(rows, tool, successPrefix);
-  } else {
-    assertCopilotContinuationResult(rows, tool, successPrefix);
-    return;
-  }
+  assertClaudeContinuationResult(rows, tool, successPrefix);
 
   for (const fragment of rejectedContinuationHistoryFragments) {
     expect(
@@ -425,9 +429,14 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     expect(successor?.threadId).not.toBe(source?.threadId);
   } else if (agentType === "pi") {
     assertPiContinuationHistory(historyPathForTask(handingOffTid), "Handoff");
+  } else if (agentType === "copilot") {
+    const source = lookupTaskSession(handingOffTid);
+    const successor = lookupTaskSession(tidC);
+    expect(source.sessionId).toBeTruthy();
+    expect(successor.sessionId).toBeTruthy();
+    expect(successor.sessionId).not.toBe(source.sessionId);
   } else if (agentType !== "agy") {
     assertRepairedContinuationHistory(
-      agentType,
       readHistoryFile(historyPathForTask(handingOffTid)),
       "Handoff",
     );
@@ -710,10 +719,10 @@ test("keep_context continuation injects prompt template", async ({
     assistantText(page, "SwitchMode to plan successful."),
   ).toBeVisible();
 
+  const wrapper = "[SYSTEM: Mode switch:";
+  const preface = "`SwitchMode` to `plan` successful.";
+  const promptTemplate = "Get the initial draft";
   if (agentType === "codex") {
-    const wrapper = "[SYSTEM: Mode switch:";
-    const preface = "`SwitchMode` to `plan` successful.";
-    const promptTemplate = "Get the initial draft";
     const first = captured!().find((request) =>
       request.userText?.startsWith(wrapper),
     );
@@ -781,13 +790,11 @@ test("keep_context continuation injects prompt template", async ({
   }
 
   if (agentType === "agy") return;
-  assertRepairedContinuationHistory(
-    agentType,
-    readHistoryFile(historyPathForTask(currentTaskTid(page))),
-    "SwitchMode",
-  );
-
-  if (agentType !== "copilot") {
+  const history = readHistoryFile(historyPathForTask(currentTaskTid(page)));
+  if (agentType === "copilot") {
+    assertCopilotSwitchModeCorrection(history, wrapper, preface, promptTemplate);
+  } else {
+    assertRepairedContinuationHistory(history, "SwitchMode");
     const encodedNeedle = Buffer.from(
       "The user doesn't want to proceed",
     ).toString("base64");

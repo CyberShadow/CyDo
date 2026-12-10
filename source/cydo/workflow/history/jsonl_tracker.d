@@ -298,7 +298,7 @@ struct JsonlTracker
 			if (tid !in boundaryState)
 				boundaryState[tid] = BoundaryReconcileState.init;
 			if (kind == PersistedHistoryBoundaryKind.user && p.is_meta
-				&& context.agent.driver == AgentDriver.claude)
+				&& (context.agent.driver == AgentDriver.claude || context.agent.driver == AgentDriver.copilot))
 				return;
 			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
 			auto identity = uuid.length > 0 ? uuid : p.item_id;
@@ -5820,4 +5820,37 @@ unittest
 	assert(task.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
 	assert(diagnostics.length == 2, "expected a new diagnostic after resetting history");
 	assert(diagnostics[1].canFind("Live mirror row " ~ uuid ~ ": "));
+}
+
+@("Copilot correction rows are excluded from history boundary candidates")
+unittest
+{
+	import std.conv : to;
+	import ae.utils.json : toJson;
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+
+	auto agent = new CopilotAgent;
+	agent.setSystemKeyword("VERIFY");
+	auto replay = agent.createHistoryReplay();
+	JsonlTracker tracker;
+	setTestLiveContext(tracker, 1, agent);
+	tracker.historyGeneration = (int) => 0;
+
+	auto framed = wrapKnownSystemMessage("SYSTEM",
+		KnownSystemMessageKind.abortedToolCallCorrection, "The Bash call was interrupted.");
+	auto correction = toJson(["content": framed]);
+	auto ordinary = toJson(["content": framed, "messageId": "native-prompt"]);
+	auto legacy = toJson(["content": "continue"]);
+	foreach (index, data; [correction, ordinary, legacy])
+	{
+		auto id = "row-" ~ to!string(index);
+		auto journal = `{"type":"user.message","id":` ~ toJson(id) ~ `,"data":` ~ data ~ "}";
+		auto row = replay.translateHistoryLine(journal, cast(int) index + 1);
+		assert(row.length == 1);
+		tracker.noteLiveBoundaryCandidate(1, index + 1, row[0].translated);
+		auto candidates = tracker.boundaryState[1].liveByKind.get(PersistedHistoryBoundaryKind.user, null);
+		assert(candidates.length == index);
+		assert(agent.isForkableLine(journal) == (index != 0));
+	}
 }

@@ -2695,7 +2695,7 @@ unittest
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		void delegate() echo, reply;
-		auto session = makeCopilotSubmissionSessionForTest(tid, echo, reply);
+		auto session = makeCopilotSubmissionSessionForTest(echo, reply);
 		app.runtimeState.testAgentsByName["test"] = new CopilotAgent;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
@@ -2763,7 +2763,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	AgentSession[] sessions = [
 		cast(AgentSession) new CodexSession(null, fixture.tid, SessionConfig.init, "SYSTEM"),
-		new CopilotSession(null, fixture.tid, "copilot-undo", "", "."),
+		new CopilotSession(null, "copilot-undo", "", "."),
 	];
 	foreach (i, session; sessions)
 	{

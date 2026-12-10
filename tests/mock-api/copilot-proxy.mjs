@@ -148,19 +148,38 @@ function handleChatCompletions(socket, body) {
   }).join(', ');
   log(`chat completions msgs: [${msgRoles}]`);
 
-  // Detect tool-result follow-up: look for a role:"tool" message after the
-  // last assistant message. Copilot may append another user message after the
-  // tool result, so checking only the very last message is insufficient.
-  let lastAssistantIdx = -1;
+  let userText = null;
+  let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "assistant") { lastAssistantIdx = i; break; }
-  }
-  let toolResultMsg = null;
-  if (lastAssistantIdx >= 0) {
-    for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
-      if (messages[i].role === "tool") { toolResultMsg = messages[i]; break; }
+    const msg = messages[i];
+    if (msg.role === "user") {
+      if (typeof msg.content === "string") {
+        if (msg.content.startsWith("<system_reminder>")) continue;
+        userText = msg.content;
+        lastUserIdx = i;
+        break;
+      }
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === "text" && !part.text.startsWith("<system_reminder>")) {
+            userText = part.text;
+            break;
+          }
+        }
+        if (userText !== null) {
+          lastUserIdx = i;
+          break;
+        }
+      }
     }
   }
+
+  // A new user prompt after an older tool result starts its own request.
+  // Injected system reminders do not count as new user prompts.
+  const lastAssistantIdx = messages.findLastIndex((message) => message.role === "assistant");
+  const toolResultMsg = messages
+    .slice(Math.max(lastAssistantIdx, lastUserIdx) + 1)
+    .findLast((message) => message.role === "tool");
   if (toolResultMsg) {
     log(`tool-result follow-up: content=${JSON.stringify(toolResultMsg.content).slice(0, 200)}`);
     const chatId = nextChatId();
@@ -171,27 +190,6 @@ function handleChatCompletions(socket, body) {
       "[DONE]",
     ]);
     return;
-  }
-
-  let userText = null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        if (msg.content.startsWith("<system_reminder>")) continue;
-        userText = msg.content;
-        break;
-      }
-      if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (part.type === "text" && !part.text.startsWith("<system_reminder>")) {
-            userText = part.text;
-            break;
-          }
-        }
-        if (userText !== null) break;
-      }
-    }
   }
 
   log(`chat completions userText=${JSON.stringify(userText)}`);
@@ -357,11 +355,16 @@ function handleDecryptedRequest(id, socket, host, method, path, body) {
   logConn(id, `${host} ${method} ${path}`);
 
   if (host === "api.github.com") {
+    if (method === "GET" && path.split("?")[0] === "/copilot/mcp_registry") {
+      sendJson(socket, 200, "OK", { mcp_registries: [] });
+      return;
+    }
     if (method === "GET" && path.startsWith("/copilot_internal/user")) {
       sendJson(socket, 200, "OK", {
         login: "test-user",
         id: 12345,
         copilot_plan: "business",
+        ...(process.env.MOCK_COPILOT_MCP_POLICY === "disabled" ? {} : { is_mcp_enabled: true }),
         chat_enabled: true,
         telemetry: "disabled",
         public_key_fingerprint: "mock",

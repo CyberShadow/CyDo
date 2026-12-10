@@ -140,6 +140,7 @@ private:
 		case KnownSystemMessageKind.memoryKillResume:
 		case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		case KnownSystemMessageKind.modeSwitch:
+		case KnownSystemMessageKind.abortedToolCallCorrection:
 			return false;
 		}
 	}

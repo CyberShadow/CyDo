@@ -22,6 +22,7 @@ enum KnownSystemMessageKind
 	modeSwitch,
 	approveRetry,
 	backgroundWorkReminder,
+	abortedToolCallCorrection,
 }
 
 struct KnownSystemMessageMatch
@@ -71,6 +72,8 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 		return "Approve and retry";
 	case KnownSystemMessageKind.backgroundWorkReminder:
 		return "Background work still running";
+	case KnownSystemMessageKind.abortedToolCallCorrection:
+		return "Aborted tool call correction";
 	}
 }
 
@@ -195,7 +198,8 @@ bool tryParseStrictPositiveInt(string text, out int value)
 /// internal routing detail that the user never sees.
 ///
 /// Legacy subjects without "->" parse with edgeName == "" → label-only meta.
-bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch match)
+bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch match,
+	bool includeDriverOnlyKinds = false)
 {
 	import std.algorithm : startsWith, endsWith;
 	import std.algorithm.searching : countUntil;
@@ -387,6 +391,13 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		match.label = subject;
 		return true;
 	}
+	// Copilot also checks native provenance before classifying a framed row.
+	if (includeDriverOnlyKinds && subject == systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection))
+	{
+		match.kind = KnownSystemMessageKind.abortedToolCallCorrection;
+		match.label = subject;
+		return true;
+	}
 	return false;
 }
 
@@ -470,6 +481,7 @@ package(cydo) string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 	case KnownSystemMessageKind.approveRetry:
 	case KnownSystemMessageKind.backgroundWorkReminder:
+	case KnownSystemMessageKind.abortedToolCallCorrection:
 		return systemMessageSubject(kind);
 	case KnownSystemMessageKind.handoff:
 		return "Handoff: source -> target";
@@ -492,7 +504,7 @@ unittest
 		auto subject = sampleKnownSystemMessageSubject(kind);
 
 		KnownSystemMessageMatch m;
-		assert(tryKnownSystemMessageMatch(subject, m),
+		assert(tryKnownSystemMessageMatch(subject, m, true),
 			"tryKnownSystemMessageMatch failed for kind " ~ to!string(kind)
 			~ " with subject: " ~ subject);
 		assert(m.kind == kind,
