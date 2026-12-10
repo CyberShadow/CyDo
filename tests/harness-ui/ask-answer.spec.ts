@@ -155,6 +155,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       event.item_id === parentAskItemId,
     { sinceIndex: childAnswerStarted.index + 1 },
   );
+  expect(eventText(parentAskResult.event)).toMatch(/"incoming_event"\s*:/);
   expect(parseTaskResultItems(parentAskResult.event)).toEqual(
     expect.arrayContaining([
       expect.objectContaining({

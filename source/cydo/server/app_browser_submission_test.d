@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
-import cydo.protocol : BatchResultEnvelope,
+import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
@@ -110,7 +110,7 @@ import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
-version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
+version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, parseMailboxIncomingEvent, makeTestWorkflowToolsBackend;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
@@ -1649,8 +1649,9 @@ unittest
 	assert(remaining.length == 1 && remaining[0].tid == asker);
 	assert(results.length == 1, "Deleting the target must settle the blocked Ask once");
 	assert(results[0].isError);
-	assert(results[0].text == "Question " ~ questions[0].qid.to!string
-		~ ": Session ended while waiting for Ask response");
+	assert(parseMailboxIncomingEvent!FailedQuestionResult(results[0])
+		== FailedQuestionResult("failed", target, questions[0].qid, "Question " ~ questions[0].qid.to!string
+			~ ": Session ended while waiting for Ask response"));
 	assert(app.persistence.loadQuestions().length == 0);
 }
 

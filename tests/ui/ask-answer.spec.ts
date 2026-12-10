@@ -66,6 +66,11 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
     (item) =>
       item["status"] === "question" && item["message"] === "what approach?",
   );
+  await expect(
+    currentMessageList(page).getByText(
+      /Results for these will be returned by a later blocking Task/,
+    ),
+  ).toBeVisible();
   const firstQid = firstQuestion["qid"] as number;
   const secondQuestion = await waitForTaskEvent(
     events,

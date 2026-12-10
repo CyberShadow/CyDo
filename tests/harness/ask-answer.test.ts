@@ -297,6 +297,11 @@ harnessTest(
       answer.event.item_id,
       answer.index + 1,
     );
+    assert.match(resultFrameText(askResult.event), /"incoming_event"\s*:/);
+    assert.doesNotMatch(
+      resultFrameText(answerResult.event),
+      /"incoming_event"\s*:/,
+    );
     assert.ok(
       frameItems(askResult.event).some(
         (item) =>

@@ -421,6 +421,16 @@ harnessTest(
       "question",
       (item) => item.message === "what approach?",
     );
+    assert.ok(
+      toolResults(client, parent, "cydo:Task").some((result) =>
+        /"incoming_event"\s*:\s*\{\s*"status"\s*:\s*"question"/.test(
+          [
+            extractResultText(result.content),
+            JSON.stringify(result.toolResult),
+          ].join("\n"),
+        ),
+      ),
+    );
     const { qid: firstQid, tid: firstChild } = first;
     assert.ok(typeof firstQid === "number" && typeof firstChild === "number");
     const secondQid = await client.waitFor(

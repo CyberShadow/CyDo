@@ -1,3 +1,4 @@
+import type { CarrierResult } from "./generated/protocol";
 import { qualifiedToolKey } from "./toolIdentity";
 import type { ToolResult, ToolResultContent } from "./types";
 
@@ -199,6 +200,8 @@ const knownResultFields: Record<string, Set<string>> = {
   ]),
   "claude/NotebookEdit": new Set([]),
   "cydo:Task": new Set([
+    "incoming_event",
+    "result",
     "tasks",
     "content",
     "structuredContent",
@@ -215,6 +218,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "commits",
   ]),
   "cydo:Ask": new Set([
+    "incoming_event",
+    "result",
     "tasks",
     "content",
     "structuredContent",
@@ -231,6 +236,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "commits",
   ]),
   "cydo:Request": new Set([
+    "incoming_event",
+    "result",
     "tasks",
     "content",
     "structuredContent",
@@ -247,6 +254,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "commits",
   ]),
   "cydo:Answer": new Set([
+    "incoming_event",
+    "result",
     "tasks",
     "content",
     "structuredContent",
@@ -327,6 +336,14 @@ export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
       parsedObj.structuredContent,
     );
     if (structuredItems) return structuredItems;
+  }
+  if (parsedObj?.incoming_event !== undefined) {
+    const wrapped = parsedObj as typeof parsedObj & CarrierResult;
+    const { incoming_event, result, note } = wrapped;
+    const incoming = parseCydoTaskResultPayload(incoming_event);
+    return result != null && typeof result === "object"
+      ? [...(incoming ?? []), { ...result, note }]
+      : incoming;
   }
   const arr: unknown[] | null = Array.isArray(payload)
     ? payload

@@ -1664,6 +1664,10 @@ function renderCydoTaskInput(
 }
 
 function renderCydoTaskResult(name: string, taskItems: unknown[]): string {
+  return renderCydoResultPayload(name, { tasks: taskItems });
+}
+
+function renderCydoResultPayload(name: string, payload: unknown): string {
   return renderToString(
     withTaskLinks(
       h(ToolCall, {
@@ -1676,8 +1680,7 @@ function renderCydoTaskResult(name: string, taskItems: unknown[]): string {
           toolUseId: "tool-t1",
           content: [],
           isError: false,
-          // parseCydoTaskResultPayload recognises {tasks:[...]} in toolResult
-          toolResult: { tasks: taskItems },
+          toolResult: payload,
         },
       }),
     ),
@@ -1824,6 +1827,47 @@ describe("CyDo task result headers", () => {
       expect(fields).not.toContain("title:");
     },
   );
+
+  it.each([
+    ["Ask", { status: "answered", tid: 99, qid: 5 }, "Answered by"],
+    ["Task", { tasks: [{ status: "success", tid: 99 }] }, null],
+  ] as const)(
+    "preserves the task link and caption for a wrapped %s result",
+    (name, incomingEvent, caption) => {
+      const container = document.createElement("div");
+      container.innerHTML = renderCydoResultPayload(name, {
+        incoming_event: incomingEvent,
+      });
+      const result = container.querySelector('[data-testid="tool-result"]')!;
+      expect(
+        result
+          .querySelector('[data-testid="cydo-task-spec-open"]')
+          ?.getAttribute("href"),
+      ).toBe("/task/99");
+      expect(
+        result.querySelector(".task-link-caption")?.textContent ?? null,
+      ).toBe(caption);
+    },
+  );
+
+  it("shows the delivery note with an unrelated incoming question", () => {
+    const note =
+      "Results for these will be returned by a later blocking Task/Ask/Answer call.";
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoResultPayload("Task", {
+      result: { tasks: [42], status: "running" },
+      incoming_event: {
+        status: "question",
+        tid: 99,
+        qid: 5,
+        message: "Proceed?",
+      },
+      note,
+    });
+    const result = container.querySelector('[data-testid="tool-result"]')!;
+    expect(result.textContent).toContain(note);
+    expect(result.textContent).toContain("Proceed?");
+  });
 
   it("keeps the original result header for items without a task id", () => {
     const container = document.createElement("div");

@@ -110,7 +110,7 @@ import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
-version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
+version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, parseMailboxIncomingEvent, makeTestWorkflowToolsBackend;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
@@ -3093,7 +3093,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			{
 				backend.handleAnswer(createdTid.to!string, new RecordingEnricher, qid, "first answer").ignoreResult();
 				drainNextTicks();
-				assert(!answer.isError && answer.text.jsonParse!AnswerResult.message == "first answer");
+				assert(!answer.isError && parseMailboxIncomingEvent!AnswerResult(answer).message == "first answer");
 				backend.onToolCallDelivered(asker, answer);
 			}
 			if (batchDuringConsumerExit)
@@ -3181,7 +3181,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				backend.handleAnswer(createdTid.to!string, new RecordingEnricher, secondQid, "fresh-session answer").ignoreResult();
 				drainNextTicks();
 				assert(secondAskSettled && !secondAnswer.isError
-					&& secondAnswer.text.jsonParse!AnswerResult.message == "fresh-session answer");
+					&& parseMailboxIncomingEvent!AnswerResult(secondAnswer).message == "fresh-session answer");
 			}
 			if (crashAfterPresentation)
 			{

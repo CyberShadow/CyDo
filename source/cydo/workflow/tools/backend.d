@@ -48,7 +48,7 @@ import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
 import cydo.protocol : TaskReloadReason;
-import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CarrierWait, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
+import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -324,7 +324,7 @@ unittest
 	drainNextTicks();
 	assert(resolved);
 	assert(result.isError);
-	auto batch = jsonParse!BatchResultEnvelope(result.text);
+	auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(result);
 	auto taskResult = jsonParse!TaskResult(batch.tasks[0].json);
 	assert(taskResult.status == "error");
 	assert(taskResult.summary == "simulated child session startup failure");
@@ -1171,7 +1171,7 @@ public:
 		if (cancellation.cancelled)
 			return resolve(McpResult(cancelled, true));
 
-		return awaitEvent(parentTid, call);
+		return awaitEvent(parentTid, call, handle.batchId);
 	}
 
 	Promise!McpResult handleAsk(string callerTidStr, ToolCallEnricher call, string message,
@@ -1234,7 +1234,7 @@ public:
 			host_.broadcastFocusHint(askerTid, targetTid);
 			if (announceTarget)
 				call.enrich(CydoItemEnrichedEvent(target_tid: targetTid));
-			return awaitEvent(askerTid, call);
+			return awaitEvent(askerTid, call, 0, qid);
 		});
 	}
 
@@ -2776,7 +2776,7 @@ public:
 	}
 
 private:
-	Promise!McpResult awaitEvent(int tid, ToolCallEnricher call)
+	Promise!McpResult awaitEvent(int tid, ToolCallEnricher call, ulong batchId = 0, int qid = 0)
 	{
 		auto recipient = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		auto terminalGeneration = requireTask(tid, "Mailbox waiter must belong to a task")
@@ -2800,6 +2800,7 @@ private:
 				}
 
 			MailboxEvent ev;
+			string endError;
 			while (true)
 			{
 				if (!mailbox(tid).events.any!(event => accepts(event)))
@@ -2812,7 +2813,11 @@ private:
 					publishWait(tid);
 				}
 				try ev = mailbox(tid).take(accepts).await;
-				catch (Exception e) return McpResult(e.msg, true);
+				catch (Exception e)
+				{
+					endError = e.msg;
+					break;
+				}
 				auto task = host_.getTask(tid);
 				if (task is null || task.status == TaskStatus.completed
 					|| task.status == TaskStatus.failed)
@@ -2820,7 +2825,8 @@ private:
 					if (deliverable(tid, ev))
 						mailbox(tid).putBack([ev]);
 					pump(tid);
-					return McpResult(sessionEnded, true);
+					endError = sessionEnded;
+					break;
 				}
 				if (!deliverable(tid, ev))
 					continue;
@@ -2830,8 +2836,11 @@ private:
 				mailbox(tid).putBack([ev]);
 				pump(tid);
 			}
+			bool ended = endError !is null;
 			McpResult result;
-			final switch (ev.kind)
+			if (ended)
+				result = McpResult.structured(toJson(FailedQuestionResult(status: "ended", error: endError)), true);
+			else final switch (ev.kind)
 			{
 				case MailboxEvent.Kind.batch:
 					result = envelopeResult(BatchHandle(tid, ev.batchId));
@@ -2854,11 +2863,35 @@ private:
 					break;
 				}
 				case MailboxEvent.Kind.failed:
-					result = McpResult(ev.error, true);
+					result = McpResult.structured(toJson(FailedQuestionResult(
+						"failed", ev.answererTid, ev.qid, ev.error)), true);
 					break;
 			}
-			result.settleDelivery = deliveryAttempt(tid, [ev], recipient, terminalGeneration);
-			return result;
+			auto wrapped = CarrierResult(incoming_event: result.structuredContent);
+			auto question = qid in questions_;
+			auto handle = BatchHandle(tid, batchId);
+			bool pendingBatch = batchId && (ended || ev.batchId != batchId)
+				&& batchRegistry_.exists(handle);
+			bool pendingQuestion = question !is null && question.state != QuestionState.cancelled
+				&& (ended || !(ev.qid == qid
+					&& (ev.kind == MailboxEvent.Kind.answer || ev.kind == MailboxEvent.Kind.failed)));
+			if (pendingBatch || pendingQuestion)
+			{
+				auto wait = describeWait(tid);
+				auto outcome = pendingBatch
+					? CallOutcome(tasks: batchRegistry_.children(handle),
+						status: wait.batches.any!(batch => batch.batch_id == batchId) ? "running" : "ready")
+					: CallOutcome(qid: question.qid, tid: question.answererTid,
+						status: wait.questions.any!(item => item.qid == question.qid) ? "open" : "ready");
+				wrapped.result = Nullable!CallOutcome(outcome);
+				wrapped.note = "Results for these will be returned by a later blocking Task/Ask/Answer call, "
+					~ "or delivered to you as a system message when you end your turn. "
+					~ "Ending your turn does not end your task while they are pending.";
+			}
+			auto response = McpResult.structured(toJson(wrapped), result.isError);
+			if (!ended)
+				response.settleDelivery = deliveryAttempt(tid, [ev], recipient, terminalGeneration);
+			return response;
 		});
 	}
 
@@ -3373,7 +3406,7 @@ import std.typecons : Nullable;
 	assert(resolved,
 		"Task MCP call stayed pending after child session startup failure");
 	assert(result.isError);
-	auto batch = jsonParse!BatchResultEnvelope(result.text);
+	auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(result);
 	assert(batch.tasks.length == 1);
 	auto taskResult = jsonParse!TaskResult(batch.tasks[0].json);
 	assert(taskResult.status == "error");
@@ -3843,6 +3876,173 @@ version (unittest) LaunchedTask delegate() prepareTestTask(ValidatedTask validat
 	drainNextTicks();
 	assert(launch !is null);
 	return launch;
+}
+
+version (unittest) package(cydo) T parseMailboxIncomingEvent(T)(McpResult result)
+{
+	return result.text.jsonParse!CarrierResult.incoming_event.json.jsonParse!T;
+}
+
+version (unittest) private auto mailboxIncomingEvent(McpResult result)
+{
+	import std.json : parseJSON;
+
+	return parseJSON(result.text)["incoming_event"];
+}
+
+@("Overlapping Task calls omit requests whose results already reached another carrier")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	auto b = f.makeBackend();
+
+	McpResult[] first, second;
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult result) { first ~= result; }).ignoreResult();
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(3)], new ToolCallCancellation)
+		.then((McpResult result) { second ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(first.length == 0 && second.length == 0 && b.describeWait(1).batches.length == 2);
+
+	f.tasks[3].resultText = "second batch reaches first carrier";
+	assert(b.finalizeCompletedSubTask(3));
+	drainNextTicks();
+	assert(first.length == 1 && second.length == 0);
+	auto firstPayload = parseJSON(first[0].text);
+	assert(firstPayload["incoming_event"]["tasks"][0]["tid"].integer == 3);
+	assert(firstPayload["result"] == parseJSON(`{"tasks":[2],"status":"running"}`));
+	assert(firstPayload["note"].str ==
+		"Results for these will be returned by a later blocking Task/Ask/Answer call, "
+		~ "or delivered to you as a system message when you end your turn. "
+		~ "Ending your turn does not end your task while they are pending.");
+	b.onToolCallDelivered("1", first[0]);
+	assert(f.persistence.loadTaskDeps().length == 1);
+
+	f.tasks[2].resultText = "first batch reaches second carrier";
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(second.length == 1 && !second[0].isError);
+	auto secondPayload = parseJSON(second[0].text);
+	assert(secondPayload["incoming_event"]["tasks"][0]["tid"].integer == 2);
+	b.onToolCallDelivered("1", second[0]);
+	assert(f.persistence.loadTaskDeps().length == 0);
+	assert(secondPayload.object.length == 1,
+		"The second call's own batch was delivered and removed before this result: " ~ second[0].text);
+}
+
+@("Ask result can be ready after its own answer races behind a failed batch")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [2]);
+
+	McpResult[] asked, follow;
+	McpResult question;
+	b.handleAsk("1", new RecordingEnricher, "speech — 東京?", 3, new ToolCallCancellation)
+		.then((McpResult result) { asked ~= result; }).ignoreResult();
+	b.awaitEvent(3, new RecordingEnricher)
+		.then((McpResult result) { question = result; }).ignoreResult();
+	drainNextTicks();
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("3", question);
+	assert(asked.length == 0);
+	f.tasks[2].status = TaskStatus.failed;
+	f.tasks[2].resultText = "failed batch first";
+	assert(b.recordChildTerminal(2));
+	b.handleAnswer("3", new RecordingEnricher, qid, "own answer second").ignoreResult();
+	drainNextTicks();
+	assert(asked.length == 1 && asked[0].isError);
+	auto payload = parseJSON(asked[0].text);
+	assert(payload["incoming_event"]["tasks"][0]["status"].str == "error");
+	assert(payload["result"] == parseJSON(format!(`{"qid":%d,"tid":3,"status":"ready"}`)(qid)));
+	assert(payload["note"].str ==
+		"Results for these will be returned by a later blocking Task/Ask/Answer call, "
+		~ "or delivered to you as a system message when you end your turn. "
+		~ "Ending your turn does not end your task while they are pending.");
+	b.onToolCallDelivered("1", asked[0]);
+	b.awaitEvent(1, new RecordingEnricher)
+		.then((McpResult result) { follow ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(follow.length == 1 && !follow[0].isError);
+	assert(parseJSON(follow[0].text).object.length == 1);
+	assert(parseMailboxIncomingEvent!AnswerResult(follow[0]).message == "own answer second");
+	b.onToolCallDelivered("1", follow[0]);
+	assert(!b.hasOutstandingWork(1));
+}
+
+@("Overlapping Ask and Request carriers omit already delivered questions")
+unittest
+{
+	foreach (request; [false, true])
+	{
+		import cydo.domain.task_types.definition : SingletonAudience;
+		import std.json : parseJSON;
+
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].turns.observeTurn();
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
+		f.tasks[3].status = TaskStatus.active;
+		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+		f.integratorTid = 3;
+		auto b = f.makeBackend();
+
+		McpResult[] askResults, secondResults;
+		McpResult askQuestion, secondQuestion;
+		b.awaitEvent(2, new RecordingEnricher)
+			.then((McpResult result) { askQuestion = result; }).ignoreResult();
+		b.awaitEvent(3, new RecordingEnricher)
+			.then((McpResult result) { secondQuestion = result; }).ignoreResult();
+		drainNextTicks();
+		b.handleAsk("1", new RecordingEnricher, "first", 2, new ToolCallCancellation)
+			.then((McpResult result) { askResults ~= result; }).ignoreResult();
+		drainNextTicks();
+		auto secondCall = new RecordingEnricher;
+		auto cancellation = new ToolCallCancellation;
+		auto second = request
+			? b.handleRequest("1", secondCall, "integrator", "second", cancellation)
+			: b.handleAsk("1", secondCall, "second", 3, cancellation);
+		second.then((McpResult result) { secondResults ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(askResults.length == 0 && secondResults.length == 0);
+		auto askQid = parseMailboxIncomingEvent!QuestionResult(askQuestion).qid;
+		auto secondQid = parseMailboxIncomingEvent!QuestionResult(secondQuestion).qid;
+		b.onToolCallDelivered("2", askQuestion);
+		b.onToolCallDelivered("3", secondQuestion);
+
+		b.handleAnswer("3", new RecordingEnricher, secondQid, "second answer reaches first carrier").ignoreResult();
+		drainNextTicks();
+		assert(askResults.length == 1 && secondResults.length == 0 && !askResults[0].isError);
+		auto askPayload = parseJSON(askResults[0].text);
+		assert(askPayload["incoming_event"]["qid"].integer == secondQid);
+		assert(askPayload["result"] == parseJSON(format!(`{"qid":%d,"tid":2,"status":"open"}`)(askQid)));
+		b.onToolCallDelivered("1", askResults[0]);
+		auto questions = f.persistence.loadQuestions();
+		assert(questions.length == 1 && questions[0].qid == askQid);
+
+		b.handleAnswer("2", new RecordingEnricher, askQid, "first answer reaches second carrier").ignoreResult();
+		drainNextTicks();
+		assert(secondResults.length == 1 && !secondResults[0].isError);
+		auto secondPayload = parseJSON(secondResults[0].text);
+		assert(secondPayload["incoming_event"]["qid"].integer == askQid);
+		b.onToolCallDelivered("1", secondResults[0]);
+		assert(f.persistence.loadQuestions().length == 0 && !b.hasOutstandingWork(1));
+		assert(secondPayload.object.length == 1,
+			"The request's own reply was delivered and removed before this result: " ~ secondResults[0].text);
+	}
 }
 
 version (unittest) Promise!McpResult awaitTestMailboxEvent(WorkflowToolsBackend backend, int tid)
@@ -4335,7 +4535,7 @@ unittest
 	backend.handleAsk("2", new RecordingEnricher, "question for the successor", 1, new ToolCallCancellation)
 		.then((McpResult result) { answers ~= result; }).ignoreResult();
 	drainNextTicks();
-	auto qid = jsonParse!QuestionResult(incoming.text).qid;
+	auto qid = parseMailboxIncomingEvent!QuestionResult(incoming).qid;
 	backend.onToolCallDelivered("1", incoming);
 	assert(backend.questions_[qid].presented);
 	assert(!backend.handleSwitchMode("1", "keep").isError);
@@ -4684,7 +4884,7 @@ unittest
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { result = r; }).ignoreResult();
 		drainNextTicks();
 		assert(result.isError);
-		auto json = result.text.jsonParse!BatchResultEnvelope.tasks[0].json;
+		auto json = parseMailboxIncomingEvent!BatchResultEnvelope(result).tasks[0].json;
 		auto slot = json.jsonParse!TaskResult;
 		assert(slot.tid == 2 && slot.status == "error" && slot.error == child.resultText);
 		assert(slot.summary == child.resultText);
@@ -5027,6 +5227,44 @@ unittest
 		assert(call.events.length == 0);
 	}
 
+	// A batch can release an Ask or Request while its own question remains open.
+	foreach (request; [false, true])
+	{
+		import std.json : parseJSON;
+
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].turns.observeTurn();
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
+		f.tasks[3].status = TaskStatus.active;
+		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+		f.integratorTid = 3;
+		auto b = f.makeBackend();
+		f.createHeldBatch(b, 1, [2]);
+
+		McpResult[] results;
+		auto call = new RecordingEnricher;
+		auto cancellation = new ToolCallCancellation;
+		auto pending = request
+			? b.handleRequest("1", call, "integrator", "review this", cancellation)
+			: b.handleAsk("1", call, "review this", 3, cancellation);
+		pending.then((McpResult r) { results ~= r; }).ignoreResult();
+		drainNextTicks();
+		auto qid = f.persistence.loadQuestions()[0].qid;
+		assert(results.length == 0);
+
+		f.tasks[2].resultText = "batch finished first";
+		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
+		assert(results.length == 1 && !results[0].isError);
+		auto payload = parseJSON(results[0].text);
+		assert(payload.object.length == 3 && payload["note"].str.length > 0);
+		assert(payload["result"] == parseJSON(format!(`{"qid":%d,"tid":3,"status":"open"}`)(qid)));
+		auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(results[0]);
+		assert(batch.tasks.length == 1);
+		assert(batch.tasks[0].json.jsonParse!TaskResult.summary == "batch finished first");
+	}
+
 	// Request releases the asker at Answer while the integrator's turn continues.
 	foreach (status; [TaskStatus.active, TaskStatus.waiting])
 	{
@@ -5052,7 +5290,7 @@ unittest
 		assert(f.tasks[1].status == TaskStatus.waiting && requested.text.length == 0);
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		drainNextTicks();
-		auto question = presented.text.jsonParse!QuestionResult;
+		auto question = parseMailboxIncomingEvent!QuestionResult(presented);
 		assert(question.message == "land this");
 		assert(f.persistence.loadQuestions() == [b.questions_[question.qid]]);
 		f.tasks[2].status = status;
@@ -5062,7 +5300,9 @@ unittest
 		}).ignoreResult();
 		drainNextTicks();
 
-		assert(!requested.isError && requested.text.jsonParse!AnswerResult.message == "landed");
+		assert(!requested.isError && parseMailboxIncomingEvent!AnswerResult(requested).message == "landed");
+		import std.json : parseJSON;
+		assert(parseJSON(requested.text).object.length == 1);
 		assert(!delivered.isError && delivered.text.jsonParse!AnswerResult.status == "delivered");
 		assert(f.focusHints[$ - 1] == [2, 1]);
 		assert(requestCall.events == [target, waiting, waitingEnrichment(CarrierWait.init)]);
@@ -5118,7 +5358,7 @@ unittest
 		}).ignoreResult();
 		drainNextTicks();
 		assert(!presented.isError);
-		assert(presented.text.jsonParse!QuestionResult.message
+		assert(parseMailboxIncomingEvent!QuestionResult(presented).message
 			== buildPath(scratch.path, ".cydo", "tasks", "1", "worktree"));
 	}
 
@@ -5633,7 +5873,7 @@ unittest
 		assert(b.finalizeCompletedSubTask(2));
 		drainNextTicks();
 		assert(!batchResult.isError
-			&& batchResult.text.jsonParse!BatchResultEnvelope.tasks.length == 1);
+			&& parseMailboxIncomingEvent!BatchResultEnvelope(batchResult).tasks.length == 1);
 		auto originalBatchResult = batchResult.text;
 		assert(originalBatchResult.canFind("original batch result"));
 		b.onToolCallDelivered("1", batchResult);
@@ -5676,7 +5916,7 @@ unittest
 				answerResult = r;
 			}).ignoreResult();
 			drainNextTicks();
-			assert(!askResult.isError && askResult.text.jsonParse!AnswerResult.message == "follow-up answer");
+			assert(!askResult.isError && parseMailboxIncomingEvent!AnswerResult(askResult).message == "follow-up answer");
 			assert(!answerResult.isError && answerResult.text.jsonParse!AnswerResult.status == "delivered");
 			assert(f.focusHints[firstFollowUpHint .. $].filter!(hint => hint == [2, 1]).array == [[2, 1]]);
 		}
@@ -5720,9 +5960,9 @@ unittest
 		assert(askOutcomes == 1 && reminders == (outcome == FollowUpOutcome.unanswered ? 1 : 0));
 		if (failed)
 		{
-			assert(askResult.isError && askResult.text == format!"Question %d: first detail\nπ second detail"(qid));
+			assert(askResult.isError && mailboxIncomingEvent(askResult)["error"].str == format!"Question %d: first detail\nπ second detail"(qid));
 			assert(otherAskOutcomes == 1 && otherAskResult.isError
-				&& otherAskResult.text == format!"Question %d: first detail\nπ second detail"(otherQid));
+				&& mailboxIncomingEvent(otherAskResult)["error"].str == format!"Question %d: first detail\nπ second detail"(otherQid));
 			b.onToolCallDelivered("3", otherAskResult);
 			assert(!b.hasPendingChildQuestion(2) && b.mailbox(3).empty);
 		}
@@ -5779,7 +6019,7 @@ unittest
 		}).ignoreResult();
 		drainNextTicks();
 		assert(grandparentDone && !parentDone && !askDone);
-		auto q = grandparentResult.text.jsonParse!QuestionResult;
+		auto q = parseMailboxIncomingEvent!QuestionResult(grandparentResult);
 		assert(q.tid == 3 && q.qid > 0);
 		assert(call.events == [
 			waitingEnrichment(CarrierWait(null, [WaitingQuestion(q.qid, 1)], 0)),
@@ -5794,18 +6034,18 @@ unittest
 			CydoItemEnrichedEvent(target_tid: 3),
 			waitingEnrichment(CarrierWait([WaitingBatch(2, [2], 0)], null, 0)),
 		]);
-		assert(askResult.text.jsonParse!AnswerResult.qid == q.qid);
+		assert(parseMailboxIncomingEvent!AnswerResult(askResult).qid == q.qid);
 		f.tasks[3].resultText = "grandchild done";
 		assert(b.finalizeCompletedSubTask(3));
 		drainNextTicks();
 		assert(parentDone && !answerDone);
-		assert(parentResult.text.jsonParse!BatchResultEnvelope.tasks[0]
+		assert(parseMailboxIncomingEvent!BatchResultEnvelope(parentResult).tasks[0]
 			.json.jsonParse!TaskResult.tid == 3);
 		f.tasks[2].resultText = "child done";
 		assert(b.finalizeCompletedSubTask(2));
 		drainNextTicks();
 		assert(answerDone);
-		assert(answerResult.text.jsonParse!BatchResultEnvelope.tasks[0]
+		assert(parseMailboxIncomingEvent!BatchResultEnvelope(answerResult).tasks[0]
 			.json.jsonParse!TaskResult.tid == 2);
 	}
 
@@ -5824,7 +6064,7 @@ unittest
 		b.onTaskTerminal(1);
 		drainNextTicks();
 		assert(askResult.isError);
-		b.handleAnswer("2", new RecordingEnricher, presented.text.jsonParse!QuestionResult.qid,
+		b.handleAnswer("2", new RecordingEnricher, parseMailboxIncomingEvent!QuestionResult(presented).qid,
 			"late").then((McpResult r) { late = r; }).ignoreResult();
 		drainNextTicks();
 		assert(late.isError && late.text.canFind("cancelled"));
@@ -5848,8 +6088,8 @@ unittest
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { first = r; }).ignoreResult();
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { second = r; }).ignoreResult();
 		drainNextTicks();
-		assert(first.text.jsonParse!QuestionResult.status == "question");
-		assert(second.text.jsonParse!BatchResultEnvelope.tasks.length == 1);
+		assert(parseMailboxIncomingEvent!QuestionResult(first).status == "question");
+		assert(parseMailboxIncomingEvent!BatchResultEnvelope(second).tasks.length == 1);
 	}
 
 	// Answer acknowledges immediately without an obligation and carries while
@@ -5864,7 +6104,7 @@ unittest
 		McpResult presented, delivered;
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		drainNextTicks();
-		auto qid = presented.text.jsonParse!QuestionResult.qid;
+		auto qid = parseMailboxIncomingEvent!QuestionResult(presented).qid;
 		b.handleAnswer("2", new RecordingEnricher, qid, "reply").then((McpResult r) {
 			delivered = r;
 		}).ignoreResult();
@@ -5887,7 +6127,7 @@ unittest
 		bool answerDone;
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		drainNextTicks();
-		b.handleAnswer("2", new RecordingEnricher, presented.text.jsonParse!QuestionResult.qid,
+		b.handleAnswer("2", new RecordingEnricher, parseMailboxIncomingEvent!QuestionResult(presented).qid,
 			"reply").then((McpResult r) {
 			answerDone = true; answerResult = r;
 		}).ignoreResult();
@@ -5896,7 +6136,7 @@ unittest
 		f.tasks[3].resultText = "done";
 		assert(b.finalizeCompletedSubTask(3));
 		drainNextTicks();
-		assert(answerDone && answerResult.text.jsonParse!BatchResultEnvelope.tasks.length == 1);
+		assert(answerDone && parseMailboxIncomingEvent!BatchResultEnvelope(answerResult).tasks.length == 1);
 	}
 
 	// A busy answerer can answer only after the idle pump delivers the question.
@@ -5934,7 +6174,7 @@ unittest
 		drainNextTicks();
 		assert(!answerResult.isError);
 		assert(answerResult.text.jsonParse!AnswerResult.status == "delivered");
-		assert(askResult.text.jsonParse!AnswerResult.qid == qid);
+		assert(parseMailboxIncomingEvent!AnswerResult(askResult).qid == qid);
 	}
 
 	// Idle pump sends held question and batch in one accepted message.
@@ -5976,7 +6216,7 @@ unittest
 		b.handleAsk("1", new RecordingEnricher, "parent asks child", 2, new ToolCallCancellation).ignoreResult();
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		drainNextTicks();
-		assert(presented.text.jsonParse!QuestionResult.status == "question");
+		assert(parseMailboxIncomingEvent!QuestionResult(presented).status == "question");
 		b.onToolCallDelivered("2", presented);
 		assert(b.hasPendingChildQuestion(2));
 		b.handleAsk("3", new RecordingEnricher, "held question", 2, new ToolCallCancellation).ignoreResult();
@@ -5997,7 +6237,7 @@ unittest
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		b.handleAsk("1", new RecordingEnricher, "question", 2, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
-		auto qid = presented.text.jsonParse!QuestionResult.qid;
+		auto qid = parseMailboxIncomingEvent!QuestionResult(presented).qid;
 		f.tasks[1].status = TaskStatus.failed;
 		b.onTaskTerminal(1);
 		assert((qid in b.questions_) !is null);
@@ -6079,7 +6319,7 @@ unittest
 			failures ~= r;
 		}).ignoreResult();
 		drainNextTicks();
-		assert(!presented.isError && presented.text.jsonParse!QuestionResult.qid > 0);
+		assert(!presented.isError && parseMailboxIncomingEvent!QuestionResult(presented).qid > 0);
 		b.onToolCallDelivered("1", presented);
 		assert(b.hasPendingChildQuestion(1));
 		assert(f.focusHints == [[2, 1]]);
@@ -6098,7 +6338,14 @@ unittest
 		drainNextTicks();
 		assert(failures.length == 1);
 		auto failure = failures[0];
-		assert(failure.isError && failure.text.canFind(rejection));
+		assert(failure.isError);
+		import std.json : parseJSON;
+		auto payload = parseJSON(failure.text);
+		assert(payload.object.length == 1);
+		auto event = payload["incoming_event"];
+		assert(event["status"].str == "failed" && event["tid"].integer == 1
+			&& event["qid"].integer == mailboxIncomingEvent(presented)["qid"].integer
+			&& event["error"].str.canFind(rejection));
 		assert(!b.hasPendingChildQuestion(1));
 		b.onToolCallDelivered("2", failure);
 		assert(b.questions_.length == 0 && f.persistence.loadQuestions().length == 0);
@@ -6251,7 +6498,7 @@ unittest
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { presented = r; }).ignoreResult();
 		b.handleAsk("4", new RecordingEnricher, "second", 2, new ToolCallCancellation).then((McpResult r) { second = r; }).ignoreResult();
 		drainNextTicks();
-		assert(presented.text.jsonParse!QuestionResult.message == "first");
+		assert(parseMailboxIncomingEvent!QuestionResult(presented).message == "first");
 		b.onToolCallDelivered("2", presented);
 		f.tasks[2].status = TaskStatus.completed;
 		b.onTaskTerminal(2);
@@ -6448,7 +6695,7 @@ unittest
 		McpResult question;
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
 		drainNextTicks();
-		assert(question.text.jsonParse!QuestionResult.message == "question");
+		assert(parseMailboxIncomingEvent!QuestionResult(question).message == "question");
 		assert(b.mailbox(2).empty);
 
 		f.tasks[1].status = TaskStatus.failed;
@@ -6494,7 +6741,7 @@ unittest
 		assert(b.mailbox(1).hasWaiter);
 		b.deliveryAttempt(1, [front, back], null, 0)(false);
 		drainNextTicks();
-		assert(result.text == "older", "Put-back did not wake an existing carrier");
+		assert(mailboxIncomingEvent(result)["error"].str == "older", "Put-back did not wake an existing carrier");
 		assert(!b.mailbox(1).hasWaiter && b.mailbox(1).events == [back]);
 		b.onToolCallDelivered("1", result);
 	}
@@ -6509,7 +6756,7 @@ unittest
 		McpResult question;
 		b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
 		drainNextTicks();
-		assert(question.text.jsonParse!QuestionResult.message == "question");
+		assert(parseMailboxIncomingEvent!QuestionResult(question).message == "question");
 		b.onToolCallDelivered("2", question);
 		f.shuttingDown = true;
 		assertThrown!AssertError(b.onMcpDeliveryFailed("2", question));
@@ -6611,7 +6858,7 @@ unittest
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[3].turns.observeTurn();
 		b.handleAsk("1", new RecordingEnricher, "incoming", 3, new ToolCallCancellation).ignoreResult();
-		auto question = present(b, 3).text.jsonParse!QuestionResult;
+		auto question = parseMailboxIncomingEvent!QuestionResult(present(b, 3));
 		assertDelivered(b, question.qid);
 	}
 
@@ -6702,7 +6949,7 @@ unittest
 		auto b = f.makeBackend();
 		McpResult response;
 		b.handleAsk("2", new RecordingEnricher, "question", -1, new ToolCallCancellation).then((McpResult r) { response = r; }).ignoreResult();
-		auto question = present(b, 1).text.jsonParse!QuestionResult;
+		auto question = parseMailboxIncomingEvent!QuestionResult(present(b, 1));
 		f.sendFailure = "reminder rejected";
 		b.sendPendingChildAnswerReminder(1, null);
 		assert(f.sendCalls == 1);
@@ -6718,7 +6965,7 @@ unittest
 		if (answered)
 		{
 			assert(!response.isError && response.text.length);
-			assert(response.text.jsonParse!AnswerResult.message == "actual answer");
+			assert(parseMailboxIncomingEvent!AnswerResult(response).message == "actual answer");
 			assert(b.mailbox(2).empty, "Reminder failure followed the answer");
 			b.onToolCallDelivered("2", response);
 		}
@@ -7046,7 +7293,7 @@ unittest
 	assert(b.finalizeCompletedSubTask(3));
 	drainNextTicks();
 	assert(results.length == 1 && results[0].isError);
-	auto batch = results[0].text.jsonParse!BatchResultEnvelope;
+	auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(results[0]);
 	auto first = batch.tasks[0].json.jsonParse!TaskResult;
 	auto second = batch.tasks[1].json.jsonParse!TaskResult;
 	assert(first.status == "success" && first.summary == "first agent returned");
@@ -7169,7 +7416,7 @@ unittest
 		assert(b.finalizeCompletedSubTask(3));
 		drainNextTicks();
 		assert(results.length == 1 && results[0].isError == (failure != Failure.none));
-		auto batch = results[0].text.jsonParse!BatchResultEnvelope;
+		auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(results[0]);
 		assert(batch.tasks.length == 2);
 		auto first = batch.tasks[0].json.jsonParse!TaskResult;
 		auto second = batch.tasks[1].json.jsonParse!TaskResult;
@@ -7266,8 +7513,10 @@ unittest
 	});
 	drainNextTicks();
 
-	assert(carrier.length == 1 && carrier[0].isError
-		&& carrier[0].text == "Session ended while waiting for Ask response");
+	assert(carrier.length == 1 && carrier[0].isError);
+	auto ended = mailboxIncomingEvent(carrier[0]);
+	assert(ended["status"].str == "ended"
+		&& ended["error"].str == "Session ended while waiting for Ask response");
 	assert(asker.length == 1 && asker[0].isError
 		&& asker[0].text.canFind("Session ended while waiting for Ask response"));
 	b.onToolCallDelivered("1", asker[0]);
@@ -7291,7 +7540,7 @@ unittest
 		.then((McpResult r) { carrier ~= r; }).ignoreResult();
 	b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
 	drainNextTicks();
-	auto qid = question.text.jsonParse!QuestionResult.qid;
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
 	b.onToolCallDelivered("2", question);
 	assert(b.mailbox(1).hasWaiter);
 
@@ -7305,7 +7554,7 @@ unittest
 	drainNextTicks();
 
 	assert(carrier.length == 1 && carrier[0].isError
-		&& carrier[0].text == "Session ended while waiting for Ask response");
+		&& mailboxIncomingEvent(carrier[0])["error"].str == "Session ended while waiting for Ask response");
 	assert((qid in b.questions_) is null && b.mailbox(1).empty);
 }
 
@@ -7336,7 +7585,7 @@ unittest
 	drainNextTicks();
 
 	assert(carrier.length == 1 && carrier[0].isError
-		&& carrier[0].text == "Session ended while waiting for Ask response");
+		&& mailboxIncomingEvent(carrier[0])["error"].str == "Session ended while waiting for Ask response");
 	assert(b.batchRegistry_.exists(handle));
 
 	f.shuttingDown = false;
@@ -7348,6 +7597,45 @@ unittest
 	b.onToolCallDelivered("1", nextCarrier[0]);
 	assert(!b.batchRegistry_.exists(handle) && b.mailbox(1).empty);
 	assert(f.sendCalls == 0);
+}
+
+@("Ended Task reports its outstanding batch whether running or ready")
+unittest
+{
+	import std.json : parseJSON;
+
+	foreach (completeBeforeEnd; [false, true])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].turns.observeTurn();
+		auto b = f.makeBackend();
+		McpResult ended;
+		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation)
+			.then((McpResult r) { ended = r; }).ignoreResult();
+		drainNextTicks();
+		assert(ended.text.length == 0 && b.describeWait(1).batches[0].running == [2]);
+		if (completeBeforeEnd)
+		{
+			f.tasks[2].resultText = "child completes just before parent ends";
+			assert(b.finalizeCompletedSubTask(2));
+			assert(!b.mailbox(1).hasWaiter && b.mailbox(1).empty);
+		}
+		f.shuttingDown = true;
+		f.tasks[1].status = TaskStatus.failed;
+		b.onTaskTerminal(1);
+		drainNextTicks();
+		const payload = parseJSON(ended.text);
+		assert(ended.isError && ended.settleDelivery is null && payload["incoming_event"] == parseJSON(
+			`{"status":"ended","error":"Session ended while waiting for Ask response"}`));
+		const batch = f.persistence.loadTaskDeps();
+		assert(batch.length == 1 && batch[0].childTids == [2] && b.hasOutstandingWork(1));
+		assert((batch[0].results[0].length > 0) == completeBeforeEnd);
+		const expectedStatus = completeBeforeEnd ? "ready" : "running";
+		assert(payload.object.length == 3 && payload["note"].str.length > 0);
+		assert(payload["result"] == parseJSON(format!(`{"tasks":[2],"status":"%s"}`)(expectedStatus)));
+		assert(b.mailbox(1).events.length == (completeBeforeEnd ? 1 : 0));
+	}
 }
 
 // A live carrier skips a cancelled handoff and returns the next question.
@@ -7501,7 +7789,7 @@ unittest
 		{
 			b.handleAsk("1", new RecordingEnricher, message, 2, new ToolCallCancellation).ignoreResult();
 			b.awaitEvent(2, new RecordingEnricher).then((McpResult r) {
-				presented ~= r.text.jsonParse!QuestionResult;
+				presented ~= parseMailboxIncomingEvent!QuestionResult(r);
 				b.onToolCallDelivered("2", r);
 			}).ignoreResult();
 			drainNextTicks();
@@ -7530,7 +7818,7 @@ unittest
 				childAnswer = r;
 			}).ignoreResult();
 			b.awaitEvent(1, new RecordingEnricher).then((McpResult r) {
-				presented ~= r.text.jsonParse!QuestionResult;
+				presented ~= parseMailboxIncomingEvent!QuestionResult(r);
 				b.onToolCallDelivered("1", r);
 			}).ignoreResult();
 			drainNextTicks();
@@ -7548,7 +7836,7 @@ unittest
 		}).ignoreResult();
 		drainNextTicks();
 		assert(!answered.isError && answered.text.jsonParse!AnswerResult.status == "delivered");
-		assert(!childAnswer.isError && childAnswer.text.jsonParse!AnswerResult.message == "parent answer");
+		assert(!childAnswer.isError && parseMailboxIncomingEvent!AnswerResult(childAnswer).message == "parent answer");
 	}
 }
 
@@ -9073,7 +9361,7 @@ unittest
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult result) { question = result; }).ignoreResult();
 		drainNextTicks();
 		b.onToolCallDelivered("1", question);
-		auto qid = question.text.jsonParse!QuestionResult.qid;
+		auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
 
 		auto error = new Exception("injected reminder failure");
 		final switch (failure)
@@ -9234,7 +9522,7 @@ unittest
 	assert(b.mailbox(1).empty && b.pendingBatchParent(2) == 1);
 
 	McpResult answer;
-	b.handleAnswer("1", new RecordingEnricher, first.text.jsonParse!QuestionResult.qid, "answer")
+	b.handleAnswer("1", new RecordingEnricher, parseMailboxIncomingEvent!QuestionResult(first).qid, "answer")
 		.then((McpResult result) { answer = result; }).ignoreResult();
 	drainNextTicks();
 	assert(!answer.isError && answer.text.jsonParse!AnswerResult.status == "delivered");
@@ -9267,7 +9555,7 @@ version (unittest) private int presentReminderTestQuestion(WorkflowToolsBackend 
 	b.handleAsk(asker, new RecordingEnricher, text, 1, new ToolCallCancellation).ignoreResult();
 	drainNextTicks();
 	assert(!question.isError);
-	auto qid = question.text.jsonParse!QuestionResult.qid;
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
 	assert(qid > 0);
 	b.onToolCallDelivered("1", question);
 	return qid;
@@ -9745,9 +10033,9 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		drainNextTicks();
 		assert(answers.length == 1 && answers[0].isError == failed);
 		if (failed)
-			assert(answers[0].text == format!"Question %d: first detail\nπ second detail"(qid));
+			assert(mailboxIncomingEvent(answers[0])["error"].str == format!"Question %d: first detail\nπ second detail"(qid));
 		else
-			assert(answers[0].text.jsonParse!AnswerResult.message == "follow-up answer");
+			assert(parseMailboxIncomingEvent!AnswerResult(answers[0]).message == "follow-up answer");
 		b.onToolCallDelivered("4", answers[0]);
 		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.bits == 0);
 		assert(f.tasks[2].status == TaskStatus.completed);
@@ -9774,7 +10062,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 	assert(b.finalizeCompletedSubTask(siblingTid));
 	drainNextTicks();
 	assert(batches.length == 1 && !batches[0].isError);
-	auto tasks = batches[0].text.jsonParse!BatchResultEnvelope.tasks;
+	auto tasks = parseMailboxIncomingEvent!BatchResultEnvelope(batches[0]).tasks;
 	assert(tasks.length == 2);
 	assert(tasks[0].json == original);
 	auto child = tasks[0].json.jsonParse!TaskResult;
@@ -10028,7 +10316,7 @@ unittest
 		auto qid = f.persistence.loadQuestions()[0].qid;
 		assert(!backend.questions_[qid].presented);
 		if (viaMcp)
-			assert(jsonParse!QuestionResult(question.text).qid == qid);
+			assert(parseMailboxIncomingEvent!QuestionResult(question).qid == qid);
 		else
 		{
 			assert(f.sendCalls == 1 && f.tasks[2].turns.busy && !f.tasks[2].turns.turnOpen);
@@ -10188,7 +10476,7 @@ version (unittest) private void testMailboxInputClosed(bool queued, bool batch, 
 		McpResult outgoing;
 		b.awaitEvent(3, new RecordingEnricher).then((McpResult item) { outgoing = item; }).ignoreResult();
 		drainNextTicks();
-		auto qid = outgoing.text.jsonParse!QuestionResult.qid;
+		auto qid = parseMailboxIncomingEvent!QuestionResult(outgoing).qid;
 		b.onToolCallDelivered("3", outgoing);
 		b.handleAnswer("3", new RecordingEnricher, qid, "own answer").ignoreResult();
 	}
@@ -10198,7 +10486,7 @@ version (unittest) private void testMailboxInputClosed(bool queued, bool batch, 
 		assert(ownResults[0].text.canFind("batch payload"));
 	else
 	{
-		auto answer = ownResults[0].text.jsonParse!AnswerResult;
+		auto answer = parseMailboxIncomingEvent!AnswerResult(ownResults[0]);
 		assert(answer.status == "answered" && answer.message == "own answer");
 	}
 	assert(b.mailbox(2).events == [incoming] && !b.questions_[incoming.qid].presented);
@@ -10307,8 +10595,8 @@ unittest
 	drainNextTicks();
 	assert(second.length == 1 && !second[0].isError && b.mailbox(2).empty);
 
-	auto firstQid = first[0].text.jsonParse!QuestionResult.qid;
-	auto secondQid = second[0].text.jsonParse!QuestionResult.qid;
+	auto firstQid = parseMailboxIncomingEvent!QuestionResult(first[0]).qid;
+	auto secondQid = parseMailboxIncomingEvent!QuestionResult(second[0]).qid;
 	first[0].settleDelivery(false);
 	second[0].settleDelivery(false);
 
@@ -10341,7 +10629,7 @@ unittest
 	b.handleAsk("1", new RecordingEnricher, "first question", 2, new ToolCallCancellation).ignoreResult();
 	drainNextTicks();
 	assert(first.length == 1 && !first[0].isError && second.length == 0 && b.mailbox(2).hasWaiter);
-	auto firstQid = first[0].text.jsonParse!QuestionResult.qid;
+	auto firstQid = parseMailboxIncomingEvent!QuestionResult(first[0]).qid;
 
 	int[] qids;
 	b.handleAsk("1", new RecordingEnricher, "second question", 2, new ToolCallCancellation).ignoreResult();
@@ -10393,7 +10681,7 @@ unittest
 	drainNextTicks();
 
 	assert(second.length == 1 && second[0].isError
-		&& second[0].text == "Session ended while waiting for Ask response");
+		&& mailboxIncomingEvent(second[0])["error"].str == "Session ended while waiting for Ask response");
 	assert(b.mailbox(1).events == [firstEvent, secondEvent],
 		"Returning the second batch after termination reversed batch push order");
 }
@@ -11186,7 +11474,7 @@ unittest
 	McpResult question;
 	b.awaitEvent(4, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
 	drainNextTicks();
-	auto qid = question.text.jsonParse!QuestionResult.qid;
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
 	b.onToolCallDelivered("4", question);
 	assert(b.describeWait(1).questions == [WaitingQuestion(qid, 4)]);
 	b.handleAnswer("4", new RecordingEnricher, qid, "reply").ignoreResult();
@@ -11241,13 +11529,16 @@ unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 
-	foreach (createsBatch; [false, true])
+	import std.json : parseJSON;
+
+	enum Scenario { ask, running, ready }
+	foreach (scenario; [Scenario.ask, Scenario.running, Scenario.ready])
 	{
 		auto scratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(scratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
-		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].status = scenario == Scenario.ready ? TaskStatus.completed : TaskStatus.active;
 		auto b = f.makeBackend();
 		void delegate(int) onExit;
 		auto session = makeCodexSubmissionSessionForTest(1, onExit);
@@ -11266,15 +11557,26 @@ unittest
 		canWrite = true;
 		auto call = new RecordingEnricher;
 		McpResult[] results;
-		auto result = createsBatch
+		auto result = scenario != Scenario.ask
 			? b.registerBatchAndAwait("1", call, [LaunchedTask(3)], new ToolCallCancellation)
 			: b.handleAsk("1", call, "outgoing question", 3, new ToolCallCancellation);
 		result.then((McpResult r) { results ~= r; }).ignoreResult();
 		drainNextTicks();
 
-		assert(results.length == 1 && results[0].text.jsonParse!QuestionResult.qid == qid);
+		assert(results.length == 1 && parseMailboxIncomingEvent!QuestionResult(results[0]).qid == qid);
 		assert(call.events.length == 0);
-		auto expected = createsBatch
+		auto payload = parseJSON(results[0].text);
+		assert(payload.object.length == 3 && payload["note"].str.length > 0);
+		if (scenario == Scenario.ready)
+		{
+			assert(payload["result"] == parseJSON(`{"tasks":[3],"status":"ready"}`));
+			continue;
+		}
+		auto expectedResult = scenario == Scenario.running
+			? parseJSON(`{"tasks":[3],"status":"running"}`)
+			: parseJSON(format!(`{"qid":%d,"tid":3,"status":"open"}`)(qid + 1));
+		assert(payload["result"] == expectedResult);
+		auto expected = scenario == Scenario.running
 			? CarrierWait([WaitingBatch(3, [3], 0)], null, 1)
 			: CarrierWait(null, [WaitingQuestion(qid + 1, 3)], 1);
 		assert(sibling.events.length == 4);
@@ -11305,6 +11607,8 @@ unittest
 @("A Task publishes slot progress and stops publishing after it returns")
 unittest
 {
+	import std.json : parseJSON;
+
 	auto scratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].turns.observeTurn();
@@ -11331,7 +11635,8 @@ unittest
 	assert(b.recordChildTerminal(3));
 	drainNextTicks();
 	assert(results.length == 1 && !results[0].isError);
-	assert(results[0].text.jsonParse!BatchResultEnvelope.tasks.length == 2);
+	auto payload = parseJSON(results[0].text);
+	assert(payload.object.length == 1 && payload["incoming_event"]["tasks"].array.length == 2);
 	auto settledEvents = call.events.dup;
 	f.tasks[4] = TaskData(4, "local", f.projectPath);
 	f.tasks[4].status = TaskStatus.active;
@@ -11343,6 +11648,8 @@ unittest
 @("An Answer shows batch progress only when it has to block")
 unittest
 {
+	import std.json : parseJSON;
+
 	foreach (immediate; [false, true])
 	{
 		auto scratch = TestDir("bi");
@@ -11357,7 +11664,7 @@ unittest
 		b.handleAsk("3", new RecordingEnricher, "first question", 1, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
 		b.onToolCallDelivered("1", question);
-		auto qid = question.text.jsonParse!QuestionResult.qid;
+		auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
 		if (immediate)
 		{
 			b.handleAsk("2", new RecordingEnricher, "next question", 1, new ToolCallCancellation).ignoreResult();
@@ -11374,7 +11681,8 @@ unittest
 		{
 			assert(call.events == [target]);
 			assert(results.length == 1 && !results[0].isError);
-			assert(results[0].text.jsonParse!QuestionResult.message == "next question");
+			auto payload = parseJSON(results[0].text);
+			assert(payload.object.length == 1 && payload["incoming_event"]["message"].str == "next question");
 			continue;
 		}
 
@@ -11389,7 +11697,8 @@ unittest
 		assert(b.recordChildTerminal(2));
 		drainNextTicks();
 		assert(results.length == 1 && !results[0].isError);
-		assert(results[0].text.jsonParse!BatchResultEnvelope.tasks.length == 2);
+		auto payload = parseJSON(results[0].text);
+		assert(payload.object.length == 1 && payload["incoming_event"]["tasks"].array.length == 2);
 	}
 }
 
@@ -11417,8 +11726,8 @@ unittest
 	drainNextTicks();
 	b.onToolCallDelivered("2", firstQuestion);
 	b.onToolCallDelivered("3", secondQuestion);
-	auto firstQid = firstQuestion.text.jsonParse!QuestionResult.qid;
-	auto secondQid = secondQuestion.text.jsonParse!QuestionResult.qid;
+	auto firstQid = parseMailboxIncomingEvent!QuestionResult(firstQuestion).qid;
+	auto secondQid = parseMailboxIncomingEvent!QuestionResult(secondQuestion).qid;
 	auto remaining = WaitingQuestion(secondQid, 3);
 	auto both = waitingEnrichment(CarrierWait(null, [WaitingQuestion(firstQid, 2), remaining], 0));
 	assert(sibling.events == [both]);
@@ -11432,6 +11741,8 @@ unittest
 @("A handoff updates the running child shown by the Task carrier")
 unittest
 {
+	import std.json : parseJSON;
+
 	auto scratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].turns.observeTurn();
@@ -11440,7 +11751,9 @@ unittest
 		PendingContinuation.Kind.handoff, "continue", "successor prompt");
 	auto b = f.makeBackend();
 	auto call = new RecordingEnricher;
-	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation).ignoreResult();
+	McpResult result;
+	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult r) { result = r; }).ignoreResult();
 	drainNextTicks();
 	b.spawnContinuation(2);
 	drainNextTicks();
@@ -11448,9 +11761,38 @@ unittest
 		waitingEnrichment(CarrierWait([WaitingBatch(2, [2], 0)], null, 0)),
 		waitingEnrichment(CarrierWait([WaitingBatch(2, [3], 0)], null, 0)),
 	]);
+
+	b.handleAsk("3", new RecordingEnricher, "wake parent", 1, new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(parseMailboxIncomingEvent!QuestionResult(result).tid == 3);
+	assert(parseJSON(result.text)["result"] == parseJSON(`{"tasks":[3],"status":"running"}`));
 }
 
+@("Deleting a pending child updates the Task carrier result")
+unittest
+{
+	import std.json : parseJSON;
 
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	foreach (tid; [3, 4])
+	{
+		f.tasks[tid] = TaskData(tid, "local", f.projectPath);
+		f.tasks[tid].status = TaskStatus.active;
+	}
+	auto b = f.makeBackend();
+	McpResult result;
+	b.registerBatchAndAwait("1", new RecordingEnricher,
+		[LaunchedTask(2), LaunchedTask(3)], new ToolCallCancellation)
+		.then((McpResult r) { result = r; }).ignoreResult();
+	drainNextTicks();
+	b.removeDeletedBatchChild(2);
+	b.handleAsk("4", new RecordingEnricher, "wake parent", 1, new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(parseMailboxIncomingEvent!QuestionResult(result).tid == 4);
+	assert(parseJSON(result.text)["result"] == parseJSON(`{"tasks":[3],"status":"running"}`));
+}
 
 @("Request refuses new singleton creation before target lookup and request rendering")
 unittest
@@ -11498,7 +11840,7 @@ unittest
 	drainNextTicks();
 	auto presented = awaitCreateTaskResult(backend.awaitEvent(2, new RecordingEnricher));
 	assert(!presented.isError, presented.text);
-	auto question = presented.text.jsonParse!QuestionResult;
+	auto question = parseMailboxIncomingEvent!QuestionResult(presented);
 	assert(question.message == "land this");
 	assert(call.events == [
 		CydoItemEnrichedEvent(target_tid: 2),
@@ -11507,7 +11849,7 @@ unittest
 	assert(f.singletonForTaskCalls == 0);
 	auto delivery = awaitCreateTaskResult(backend.handleAnswer("2", new RecordingEnricher,
 		question.qid, "landed"));
-	assert(!delivery.isError && !answer.isError && answer.text.jsonParse!AnswerResult.message == "landed");
+	assert(!delivery.isError && !answer.isError && parseMailboxIncomingEvent!AnswerResult(answer).message == "landed");
 	backend.onToolCallDelivered("1", answer);
 }
 
@@ -12043,13 +12385,13 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 				assert(!delivery.isError && delivery.text.canFind("late batch delivery"));
 				break;
 			case Case.lateAnswer:
-				assert(!delivery.isError && delivery.text.jsonParse!AnswerResult.message == "late answer delivery");
+				assert(!delivery.isError && parseMailboxIncomingEvent!AnswerResult(delivery).message == "late answer delivery");
 				break;
 			case Case.lateFailure:
 				assert(delivery.isError && delivery.text.canFind("Session ended while waiting for Ask response"));
 				break;
 			case Case.latePresentation:
-				assert(!delivery.isError && delivery.text.jsonParse!QuestionResult.tid == child);
+				assert(!delivery.isError && parseMailboxIncomingEvent!QuestionResult(delivery).tid == child);
 				assert(b.presentedQuestionFor(t, child) == 0);
 				break;
 			}
@@ -12078,7 +12420,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 					runner.resettleIdle(tid);
 				};
 				assert(task.turns.quiescent && reminders.length == 0);
-				auto qid = delivery.text.jsonParse!QuestionResult.qid;
+				auto qid = parseMailboxIncomingEvent!QuestionResult(delivery).qid;
 				assert(b.presentedQuestionFor(t, child) == qid);
 				auto before = answererSettles;
 				final switch (answererChange)
@@ -12131,7 +12473,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			}
 			if (incomingQuestion)
 			{
-				auto qid = delivery.text.jsonParse!QuestionResult.qid;
+				auto qid = parseMailboxIncomingEvent!QuestionResult(delivery).qid;
 				assert(b.presentedQuestionFor(t, child) == qid);
 				assert(reminders.length == 1 && reminders[0].canFind("late child question"),
 					"presentation commit must break the wait cycle without another agent event");
@@ -12139,7 +12481,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 				b.handleAnswer("2", new RecordingEnricher, qid, "reply after reminder").ignoreResult();
 				drainNextTicks();
 				assert(childAnswers.length == 1 && !childAnswers[0].isError);
-				assert(childAnswers[0].text.jsonParse!AnswerResult.message == "reply after reminder");
+				assert(parseMailboxIncomingEvent!AnswerResult(childAnswers[0]).message == "reply after reminder");
 				b.onToolCallDelivered("3", childAnswers[0]);
 				originalSession.result(false, "child answered");
 				drainNextTicks();
@@ -12342,7 +12684,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 				b.handleAsk("3", new RecordingEnricher, "release the Task carrier", t,
 					new ToolCallCancellation).ignoreResult();
 				drainNextTicks();
-				assert(childQuestions.length == 1 && childQuestions[0].text.jsonParse!QuestionResult.tid == child);
+				assert(childQuestions.length == 1 && parseMailboxIncomingEvent!QuestionResult(childQuestions[0]).tid == child);
 				b.onToolCallDelivered("2", childQuestions[0]);
 				if (scanDuringTurn)
 					completeWhileBusy();
@@ -12415,7 +12757,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			new ToolCallCancellation)
 			.then((McpResult result) { incomingAskResults ~= result; }).ignoreResult();
 		drainNextTicks();
-		assert(asks.length == 1 && asks[0].text.jsonParse!QuestionResult.tid == (reciprocalAsk ? answerer : interrupter));
+		assert(asks.length == 1 && parseMailboxIncomingEvent!QuestionResult(asks[0]).tid == (reciprocalAsk ? answerer : interrupter));
 		b.onToolCallDelivered("2", asks[0]);
 		// Keep the first question open in the C1 cases. It is older than
 		// the cycle questions and its asker is outside the wait set.
@@ -12423,7 +12765,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			transition(interrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
 
 		McpResult[] childAnswers, secondChildAnswers;
-		auto unrelatedQid = asks[0].text.jsonParse!QuestionResult.qid;
+		auto unrelatedQid = parseMailboxIncomingEvent!QuestionResult(asks[0]).qid;
 		int childQid, secondChildQid;
 		if (!askOnly)
 		{
@@ -12445,11 +12787,20 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			drainNextTicks();
 			assert(taskResults.length == 1 && !taskResults[0].isError);
 			if (cycles)
-				childQid = taskResults[0].text.jsonParse!QuestionResult.qid;
+				childQid = parseMailboxIncomingEvent!QuestionResult(taskResults[0]).qid;
 			else if (leaveAskOpen)
-				assert(taskResults[0].text.jsonParse!QuestionResult.tid == secondInterrupter);
+				assert(parseMailboxIncomingEvent!QuestionResult(taskResults[0]).tid == secondInterrupter);
 			else
-				assert(taskResults[0].text.jsonParse!AnswerResult.message == "the answer");
+			{
+				import std.json : parseJSON;
+
+				auto payload = parseJSON(taskResults[0].text);
+				assert(payload.object.length == 3 && payload["note"].str.length > 0);
+				assert(payload["result"] == parseJSON(format!(`{"tasks":[%d],"status":"running"}`)(child)));
+				auto expectedAnswer = toJson(AnswerResult("answered", answerer, qid,
+					f.tasks[answerer].title, "the answer", null));
+				assert(payload["incoming_event"] == parseJSON(expectedAnswer));
+			}
 			b.onToolCallDelivered("2", taskResults[0]);
 			if (leaveAskOpen)
 				transition(secondInterrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
@@ -12463,7 +12814,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 					.then((McpResult result) { secondChildAnswers ~= result; }).ignoreResult();
 				drainNextTicks();
 				assert(incoming.length == 1 && !incoming[0].isError);
-				secondChildQid = incoming[0].text.jsonParse!QuestionResult.qid;
+				secondChildQid = parseMailboxIncomingEvent!QuestionResult(incoming[0]).qid;
 				b.onToolCallDelivered("2", incoming[0]);
 				// Resolved on a carrier so the wait set now consists only of
 				// the two child slots.
@@ -12471,7 +12822,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 					.then((McpResult result) { incoming ~= result; }).ignoreResult();
 				b.handleAnswer("4", new RecordingEnricher, qid, "the answer").ignoreResult();
 				drainNextTicks();
-				assert(incoming.length == 2 && incoming[1].text.jsonParse!AnswerResult.qid == qid);
+				assert(incoming.length == 2 && parseMailboxIncomingEvent!AnswerResult(incoming[1]).qid == qid);
 				b.onToolCallDelivered("2", incoming[1]);
 			}
 		}
@@ -12579,7 +12930,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			socketManager.loop();
 			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
 			assert(parentResults.length == 1 && !parentResults[0].isError);
-			auto report = parentResults[0].text.jsonParse!BatchResultEnvelope.tasks[0].json.jsonParse!TaskResult;
+			auto report = parseMailboxIncomingEvent!BatchResultEnvelope(parentResults[0]).tasks[0].json.jsonParse!TaskResult;
 			assert(report.tid == t && report.status == "success" && report.summary.length == 0);
 			McpResult late;
 			b.handleAnswer("4", new RecordingEnricher, qid, "late answer")
@@ -12629,7 +12980,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			foreach (index, result; [childAnswers[0], secondChildAnswers[0]])
 			{
 				auto failedQid = index == 0 ? childQid : secondChildQid;
-				assert(result.text == format!(
+				assert(mailboxIncomingEvent(result)["error"].str == format!(
 					"Question %d was not answered: task 2 is waiting on you and ended its turn without answering.\n"
 					~ "Stop here: park your work, then end your turn with a report of your progress so far. Task 2 can resume you with a follow-up question."
 				)(failedQid));
@@ -12755,7 +13106,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			if (batchChild)
 			{
 				assert(parentResults.length == 1 && !parentResults[0].isError);
-				auto report = parentResults[0].text.jsonParse!BatchResultEnvelope.tasks[0].json.jsonParse!TaskResult;
+				auto report = parseMailboxIncomingEvent!BatchResultEnvelope(parentResults[0]).tasks[0].json.jsonParse!TaskResult;
 				assert(report.summary == "after delivery" && report.tid == t);
 			}
 		}

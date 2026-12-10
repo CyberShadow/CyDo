@@ -277,7 +277,8 @@ string generateAll() pure
 		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
 		DirectoryEntry, DirectoryListing,
 		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileTexts, GitFileDiff,
-		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage))
+		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage,
+		CallOutcome, CarrierResult, FailedQuestionResult))
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";

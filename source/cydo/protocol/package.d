@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 45;
+enum protocolRevision = 47;
 
 enum WorkspaceRouteSegment : string
 {
@@ -1656,6 +1656,29 @@ struct AnswerResult
 struct BatchResultEnvelope
 {
 	JSONFragment[] tasks;
+}
+
+struct CallOutcome
+{
+	@JSONOptional int[] tasks;
+	@JSONOptional int qid;
+	@JSONOptional int tid;
+	string status;
+}
+
+struct CarrierResult
+{
+	@JSONOptional Nullable!CallOutcome result;
+	JSONFragment incoming_event;
+	@JSONOptional string note;
+}
+
+struct FailedQuestionResult
+{
+	string status;
+	@JSONOptional int tid;
+	@JSONOptional int qid;
+	string error;
 }
 
 /// Decompose a raw tool name (e.g. `mcp__server__tool` or `mcp_server_tool`)

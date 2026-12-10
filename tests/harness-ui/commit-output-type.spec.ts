@@ -14,6 +14,7 @@ function taskResultItems(payload: unknown): Record<string, unknown>[] | null {
     const value = payload as Record<string, unknown>;
     if (value.structuredContent)
       return taskResultItems(value.structuredContent);
+    if (value.incoming_event) return taskResultItems(value.incoming_event);
     if (Array.isArray(value.tasks))
       return value.tasks as Record<string, unknown>[];
     return [value];

@@ -93,9 +93,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.mcp.payloads : TaskResult;
 	import cydo.mcp : McpResult, ToolCallCancellation;
 	import cydo.mcp.tools : LaunchedTask, ToolCallEnricher;
-	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent, TaskReloadMessage, TaskReloadReason;
+	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent, FailedQuestionResult, TaskReloadMessage, TaskReloadReason;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
-	import cydo.workflow.tools.backend : RecordingEnricher, WorkflowToolsBackend, WorkflowToolsHost, awaitTestMailboxEvent;
+	import cydo.workflow.tools.backend : RecordingEnricher, WorkflowToolsBackend, WorkflowToolsHost, awaitTestMailboxEvent, parseMailboxIncomingEvent;
 
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-recorded-yield", (GitMetadataLaunchFixture fixture) {
@@ -747,8 +747,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				import std.format : format;
 				drainNextTicks();
 				auto reason = probe.presentedAsk ? "Agent turn failed" : "Session ended while waiting for Ask response";
-				assert(answers.length == 1 && answers[0].isError
-					&& answers[0].text == format!"Question %d: %s"(qid, reason));
+				assert(answers.length == 1 && answers[0].isError);
+				assert(parseMailboxIncomingEvent!FailedQuestionResult(answers[0])
+					== FailedQuestionResult("failed", 2, qid, format!"Question %d: %s"(qid, reason)));
 				backend.onToolCallDelivered("3", answers[0]);
 				assert(childSubmissions.length == (probe.presentedAsk ? 1 : 0));
 			}
@@ -871,7 +872,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		else
 		{
 			assert(delivered.length == 1 && delivered[0].isError == failed);
-			auto envelope = delivered[0].text.jsonParse!BatchResultEnvelope;
+			auto envelope = parseMailboxIncomingEvent!BatchResultEnvelope(delivered[0]);
 			assert(envelope.tasks.length == 1 && envelope.tasks[0].json == stored);
 			auto result = envelope.tasks[0].json.jsonParse!TaskResult;
 			assert(result.tid == 2 && result.status == (failed ? "error" : "success")
@@ -906,7 +907,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			backend.handleAnswer("2", new TestEnricher, qid, reply).ignoreResult();
 			drainNextTicks();
 			assert(answers.length == 1 && !answers[0].isError);
-			auto answer = answers[0].text.jsonParse!AnswerResult;
+			auto answer = parseMailboxIncomingEvent!AnswerResult(answers[0]);
 			assert(answer.status == "answered" && answer.tid == 2 && answer.qid == qid
 				&& answer.message == reply);
 			backend.onToolCallDelivered("3", answers[0]);
