@@ -238,14 +238,76 @@ void drainNextTicks()
 
 /// Drain promise callbacks and run timers already due without waiting for I/O
 /// or advancing the clock to a future deadline.
+/// Refresh ae's cached clock as its event loop does on wake, so callbacks
+/// schedule new deadlines from the current time.
 void drainNextTicksAndDueTimers()
 {
 	import core.time : MonoTime;
+	import ae.net.asockets : socketManager;
 	import ae.sys.timing : mainTimer;
 
 	do
+	{
+		socketManager.now = MonoTime.currTime();
 		drainNextTicks();
-	while (mainTimer.prod(MonoTime.currTime()));
+		socketManager.now = MonoTime.currTime();
+	} while (mainTimer.prod(socketManager.now));
+}
+
+unittest
+{
+	import core.time : Duration, MonoTime, minutes;
+
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : mainTimer;
+
+	const previousNow = socketManager.now;
+	scope (exit) socketManager.now = previousNow;
+	socketManager.now = MonoTime.currTime() - 2.minutes;
+
+	bool outerRan, innerRan;
+	auto inner = new TimerTask((_, __) { innerRan = true; });
+	scope (exit)
+		if (inner.isWaiting())
+			inner.cancel();
+
+	setTimeout({
+		outerRan = true;
+		// ae adapters schedule from the cached clock.
+		mainTimer.add(inner, socketManager.now + 1.minutes);
+	}, Duration.zero);
+
+	drainNextTicksAndDueTimers();
+	assert(outerRan, "The due timer did not run");
+	assert(!innerRan, "The timer scheduled one minute ahead fired during the drain");
+}
+
+@("a next-tick callback schedules timers from the current clock")
+unittest
+{
+	import core.time : MonoTime, minutes;
+
+	import ae.net.asockets : onNextTick, socketManager;
+	import ae.sys.timing : mainTimer;
+
+	const previousNow = socketManager.now;
+	scope (exit) socketManager.now = previousNow;
+	socketManager.now = MonoTime.currTime() - 2.minutes;
+
+	bool scheduled, fired;
+	auto task = new TimerTask((_, __) { fired = true; });
+	scope (exit)
+		if (task.isWaiting())
+			task.cancel();
+
+	onNextTick(socketManager, {
+		mainTimer.add(task, socketManager.now + 1.minutes);
+		scheduled = true;
+	});
+
+	drainNextTicksAndDueTimers();
+	assert(scheduled, "The next-tick callback did not run");
+	assert(!fired, "The timer scheduled one minute ahead fired during the drain");
 }
 
 /// An owned temporary directory for fixtures.
