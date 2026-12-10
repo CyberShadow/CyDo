@@ -1358,7 +1358,7 @@ unittest
 
 	auto observer = new TestWebSocket;
 	scope(exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(observer);
+	registerTestWebSocket(app, observer);
 	app.clientHub.subscribe(observer, tid);
 
 	enum nonce = "00000000-0000-4000-8000-000000000051";
@@ -1399,7 +1399,7 @@ unittest
 
 	auto observer = new TestWebSocket;
 	scope(exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(observer);
+	registerTestWebSocket(app, observer);
 	app.clientHub.subscribe(observer, tid);
 
 	enum nonce = "00000000-0000-4000-8000-000000000051";
@@ -1577,8 +1577,8 @@ version (linux) unittest
 	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto second = new TestWebSocket;
 	scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(first);
-	app.clientHub.add(second);
+	registerTestWebSocket(app, first);
+	registerTestWebSocket(app, second);
 	auto gate = new Promise!(immutable(ubyte)[]);
 	app.heicConverter = makeGatedStartupConverter(gate, &app.broadcastServerStatus);
 	assert(first.sent.length == 0 && second.sent.length == 0);
@@ -2316,10 +2316,7 @@ unittest
 	{
 		auto peer = new TestWebSocket;
 		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
-		peer.handleDisconnect = (string reason, DisconnectType type) {
-			app.onWebSocketDisconnected(peer, reason, type);
-		};
-		app.onWebSocketAccepted(peer, "frontend-test");
+		registerTestWebSocket(app, peer, "frontend-test", true);
 
 		void save(string draft, string rawTrigger)
 		{
@@ -2342,19 +2339,19 @@ unittest
 		save("seed", `"blur"`);
 		save("edit", `{"source":"edit"}`);
 		assert(logger.writes == [
-			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=controlled-edit"(tid),
+			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=2 build=frontend-test trigger=controlled-edit"(tid),
 			format!"draft-write tid=%d status=active site=acceptance-clear old_len=4 old_hash=19b25856 new_len=0 new_hash=e3b0c442"(tid),
-			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=edit"(tid),
-			format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=262121c5 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=blur"(tid),
-			format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=19b25856 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=unknown"(tid),
+			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=262121c5 conn=2 build=frontend-test trigger=edit"(tid),
+			format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=262121c5 new_len=4 new_hash=19b25856 conn=2 build=frontend-test trigger=blur"(tid),
+			format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=19b25856 new_len=4 new_hash=262121c5 conn=2 build=frontend-test trigger=unknown"(tid),
 		], logger.writes.to!string);
 		assert(logger.warnings == [
-			format!"draft-writeback tid=%d status=active conn=1 build=frontend-test trigger=blur"(tid),
+			format!"draft-writeback tid=%d status=active conn=2 build=frontend-test trigger=blur"(tid),
 		], logger.warnings.to!string);
 	}
 	assert(logger.connections == [
-		"draft-connection event=open conn=1 build=frontend-test",
-		"draft-connection event=close conn=1 build=frontend-test type=requested reason=test complete",
+		"draft-connection event=open conn=2 build=frontend-test",
+		"draft-connection event=close conn=2 build=frontend-test type=requested reason=test complete",
 	], logger.connections.to!string);
 }
 
@@ -2436,7 +2433,7 @@ unittest
 	td.agentName = "test";
 	auto draftSender = new TestWebSocket;
 	scope(exit) draftSender.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.clientHub.add(draftSender);
+	registerTestWebSocket(fixture.app, draftSender);
 	assert(td.draft == "");
 	WsMessage setDraft;
 	setDraft.type = "set_draft";
@@ -2640,12 +2637,6 @@ unittest
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 
-	// Wire disconnection the way transport.d wires every real socket, so
-	// disconnect() drives both the connection state and clientHub removal
-	// through the same path production uses.
-	fixture.socket.handleDisconnect = (string reason, DisconnectType type) {
-		fixture.app.onWebSocketDisconnected(fixture.socket, reason, type);
-	};
 	assert(fixture.socket.state == ConnectionState.connected);
 	fixture.socket.disconnect();
 	fixture.socket.sent = null;
@@ -2888,7 +2879,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto bystander = new TestWebSocket();
 	scope(exit) bystander.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.clientHub.add(bystander);
+	registerTestWebSocket(fixture.app, bystander);
 	fixture.app.clientHub.subscribe(bystander, fixture.tid);
 	fixture.app.tasks[fixture.tid].archiving = true;
 

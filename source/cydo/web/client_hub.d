@@ -185,6 +185,12 @@ class ClientHub
 	}
 }
 
+version (unittest) package(cydo) void addTestClient(ClientHub hub, TestWebSocket ws)
+{
+	ws.handleDisconnect = (reason, type) => hub.remove(ws);
+	hub.add(ws);
+}
+
 unittest
 {
 	import ae.net.asockets : DisconnectType;
@@ -196,9 +202,9 @@ unittest
 	scope (exit) included.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto unsubscribed = new TestWebSocket();
 	scope (exit) unsubscribed.disconnectIfConnected("test complete", DisconnectType.requested);
-	hub.add(excluded);
-	hub.add(included);
-	hub.add(unsubscribed);
+	addTestClient(hub, excluded);
+	addTestClient(hub, included);
+	addTestClient(hub, unsubscribed);
 	hub.subscribe(excluded, 7);
 	hub.subscribe(included, 7);
 

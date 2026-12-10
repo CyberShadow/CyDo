@@ -252,7 +252,7 @@ unittest
 
 	auto observer = new TestWebSocket();
 	scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(observer);
+	registerTestWebSocket(app, observer);
 	app.clientHub.subscribe(observer, tid);
 
 	auto request = WsMessage(type: "set_task_type", tid: tid,

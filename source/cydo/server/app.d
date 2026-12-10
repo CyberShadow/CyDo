@@ -1,5 +1,7 @@
 module cydo.server.app;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 
 import core.lifetime : move;
@@ -1308,12 +1310,17 @@ class App
 		infof("shutdown() complete");
 	}
 
-	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
+	private void openDraftConnection(WebSocketAdapter ws, string frontendBuildId)
 	{
 		auto connection = DraftConnection(++nextDraftConnectionId,
 			frontendBuildId.length ? frontendBuildId : "-");
 		draftConnections[ws] = connection;
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
+	}
+
+	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
+	{
+		openDraftConnection(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.add(ws);
 		ws.send(Data(buildServerStatus(
@@ -7889,5 +7896,18 @@ package(cydo) void applyConfiguredLogLevel(string level)
 		case "warning":  (cast()sharedLog).logLevel = LogLevel.warning; break;
 		case "error":    (cast()sharedLog).logLevel = LogLevel.error; break;
 		default: assert(false);
+	}
+}
+
+version (unittest) package(cydo.server) void registerTestWebSocket(App app, TestWebSocket ws,
+	string frontendBuildId = "", bool sendInitialSnapshots = false)
+{
+	ws.handleDisconnect = (reason, type) => app.onWebSocketDisconnected(ws, reason, type);
+	if (sendInitialSnapshots)
+		app.onWebSocketAccepted(ws, frontendBuildId);
+	else
+	{
+		app.openDraftConnection(ws, frontendBuildId);
+		app.clientHub.add(ws);
 	}
 }

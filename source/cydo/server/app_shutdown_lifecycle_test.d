@@ -315,8 +315,7 @@ unittest
 
 unittest
 {
-	import ae.net.asockets : ConnectionState, IConnection;
-	import ae.sys.dataset : joinData;
+	import ae.net.asockets : ConnectionState;
 	import ae.utils.array : as;
 	import std.algorithm : canFind;
 
@@ -334,7 +333,7 @@ unittest
 		(ProcessState state) => resolve(state), ProcessState.Alive);
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(ws);
+	registerTestWebSocket(app, ws);
 	app.clientHub.subscribe(ws, tid);
 
 	auto target = new GatedSubmissionSession;
@@ -802,7 +801,7 @@ unittest
 	));
 	auto socket = new TestWebSocket;
 	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	app.clientHub.subscribe(socket, tid);
 
 	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
@@ -824,7 +823,7 @@ unittest
 
 	auto fresh = new TestWebSocket;
 	scope(exit) fresh.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(fresh);
+	registerTestWebSocket(app, fresh);
 	enum outside = `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`;
 	app.handleWsMessage(fresh, outside);
 	assert(fresh.sent.length == 1);
@@ -984,12 +983,8 @@ unittest
 			"Single-task and bulk child counts agree");
 
 	auto ws = new TestWebSocket;
-	scope(exit)
-	{
-		ws.disconnectIfConnected("test complete", DisconnectType.requested);
-		app.clientHub.remove(ws);
-	}
-	app.onWebSocketAccepted(ws);
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, ws, "", true);
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 3,
 			"Each snapshot task samples the binding for capabilities, taskAlive and taskCanKill");
@@ -1197,4 +1192,32 @@ unittest
 	drainNextTicksAndDueTimers();
 
 	assert(accepted && echoes == 1 && task.status == TaskStatus.waiting);
+}
+
+@("a timer-driven WebSocket disconnect removes the silent peer from the client hub")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.foundation.testing.websocket : expireWebSocketDeadline;
+
+	auto scratch = TestDir("websocket-keepalive");
+	auto app = new App(buildPath(scratch.path, "config"));
+	auto socket = new TestWebSocket(null, TestWebSocket.PongDelivery.silent);
+	scope (exit)
+		socket.disconnectIfConnected();
+	registerTestWebSocket(app, socket);
+	assert(app.clientHub.snapshotClients() == [socket]);
+
+	expireWebSocketDeadline(socket);
+	drainNextTicksAndDueTimers();
+	assert(socket.state == ConnectionState.connected);
+	assert(socket.pings == 1 && socket.pongs == 0);
+
+	expireWebSocketDeadline(socket);
+	drainNextTicksAndDueTimers();
+	assert(socket.state == ConnectionState.disconnected);
+	assert(socket.disconnectReason == "Time-out");
+	assert(app.clientHub.snapshotClients().length == 0);
+	app.clientHub.sendTo(socket, Data("late delivery".representation));
+	assert(socket.sent.length == 0);
 }

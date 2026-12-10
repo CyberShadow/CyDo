@@ -89,7 +89,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import ae.net.asockets : DisconnectType;
 	import ae.net.http.websocket : WebSocketAdapter;
 	import cydo.domain.tasks.model : parseTaskStatus, TaskHistoryStartMessage, Watermark;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.mcp.payloads : TaskResult;
@@ -374,7 +374,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				sendReplaySupplementalState: (WebSocketAdapter socket, int tid) {},
 				onHistorySubscribed: (int tid) {},
 			));
-			hub.add(ws);
+			addTestClient(hub, ws);
 			hub.subscribe(ws, 2);
 			host.resetHistoryWatermarkAfterExit = (int tid) {
 				child.history.reset(Watermark.none());
@@ -1230,7 +1230,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import ae.sys.data : Data;
 	import ae.net.asockets : DisconnectType;
 	import ae.net.http.websocket : WebSocketAdapter;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.domain.tasks.history_operations : HistoryOperations;
 	import cydo.web.snapshots : buildTaskEntry;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
@@ -1284,7 +1284,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	auto hub = new ClientHub;
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	hub.add(ws);
+	addTestClient(hub, ws);
 	hub.subscribe(ws, 1);
 	int startupHistoryResets;
 	int historyUnsubscriptions;
@@ -1651,7 +1651,7 @@ unittest
 	import cydo.workflow.tasks.mutations : rejectBusyCodexRevertForTest;
 	import ae.sys.data : Data;
 	import ae.net.asockets : ConnectionState, DisconnectType;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto scratch = TestDir("tr");
@@ -1691,7 +1691,7 @@ unittest
 		auto ws = new TestWebSocket;
 		scope(exit)
 			ws.disconnectIfConnected("test complete", DisconnectType.requested);
-		hub.add(ws);
+		addTestClient(hub, ws);
 		hub.subscribe(ws, 1);
 		with (runner.host_)
 		{

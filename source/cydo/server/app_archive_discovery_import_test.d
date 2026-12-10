@@ -586,7 +586,7 @@ unittest
 	app.agentsByName[task.agentName] = agent;
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(ws);
+	registerTestWebSocket(app, ws);
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
 		app.historyOperationsForTask(tid)));
 
@@ -735,7 +735,7 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: (int tid) => tid in app.tasks));
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	AgentConfig testConfig;
 	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	app.config.agents["test"] = testConfig;
@@ -1311,7 +1311,7 @@ unittest
 		scope (exit) liveSubscriber.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		foreach (socket; [origin, rejected, subscriber, liveSubscriber])
-			app.clientHub.add(socket);
+			registerTestWebSocket(app, socket);
 		app.clientHub.subscribe(subscriber, fixture.tid);
 		app.clientHub.subscribe(liveSubscriber, fixture.tid);
 		fixture.blockedRead = new Promise!DriverHistory;
@@ -1375,7 +1375,7 @@ unittest
 		auto origin = new TestWebSocket();
 		scope (exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
 		foreach (socket; [subscriber, observer, outsider, origin])
-			app.clientHub.add(socket);
+			registerTestWebSocket(app, socket);
 		auto tid = fixture.tid;
 		app.clientHub.subscribe(subscriber, tid);
 		app.clientHub.subscribe(observer, tid);
@@ -1777,11 +1777,7 @@ unittest
 
 	auto scratch = TestDir("import-reload");
 	auto fixture = new CodexOfferFixture(scratch.path);
-	scope (exit)
-	{
-		fixture.app.clientHub.remove(fixture.base.socket);
-		fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	}
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto task = tid in app.tasks;
@@ -1864,21 +1860,13 @@ unittest
 	{
 		auto scratch = TestDir("import-refusal");
 		auto fixture = new CodexOfferFixture(scratch.path);
-		scope (exit)
-		{
-			fixture.app.clientHub.remove(fixture.base.socket);
-			fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		}
+		scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto socket = fixture.base.socket;
 		auto observer = new TestWebSocket;
-		scope (exit)
-		{
-			app.clientHub.remove(observer);
-			observer.disconnectIfConnected("test complete", DisconnectType.requested);
-		}
-		app.clientHub.add(observer);
+		scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
+		registerTestWebSocket(app, observer);
 		fixture.requestHistory();
 		socket.sent = null;
 		observer.sent = null;

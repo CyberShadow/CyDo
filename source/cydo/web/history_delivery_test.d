@@ -35,7 +35,7 @@ unittest
 	import ae.net.asockets : DisconnectType;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	enum tid = 74;
 	enum rawFrame = `{"tid":74, "unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"}}`;
@@ -77,7 +77,7 @@ unittest
 	auto ws = new TestWebSocket();
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto hub = new ClientHub();
-	hub.add(ws);
+	addTestClient(hub, ws);
 
 	size_t subscribeCalls;
 	HistoryEventPipelineHost host;
@@ -146,7 +146,7 @@ unittest
 	import ae.utils.json : JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	// A synthesized diagnostic is an in-memory history event, rather than a
 	// transient broadcast. Keep its typed payload intact so request_history can
@@ -159,7 +159,7 @@ unittest
 	auto ws = new TestWebSocket();
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto hub = new ClientHub();
-	hub.add(ws);
+	addTestClient(hub, ws);
 	hub.subscribe(ws, tid);
 	HistoryEventPipelineHost host;
 	host.getTask = (int t) => t == tid ? &td : null;
@@ -259,7 +259,7 @@ unittest
 	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
 	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
 	import cydo.protocol : SessionInitEvent, SessionMetadataEvent;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	foreach (status; ["completed", "inProgress"])
 	foreach (resumeBeforeLoad; [true, false])
@@ -282,7 +282,7 @@ unittest
 		auto ws = new TestWebSocket();
 		scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto hub = new ClientHub;
-		hub.add(ws);
+		addTestClient(hub, ws);
 		pipeline.host_.subscribe = &hub.subscribe;
 		auto recordBroadcast = pipeline.host_.sendToSubscribed;
 		pipeline.host_.sendToSubscribed = (int t, Data data) {
@@ -376,7 +376,7 @@ unittest
 {
 	import ae.net.asockets : DisconnectType;
 	import cydo.protocol : TaskReloadMessage, TaskReloadReason;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	auto fixture = new DriverHistoryPipelineFixture;
 	auto ws = new TestWebSocket;
@@ -385,7 +385,7 @@ unittest
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
 	auto hub = new ClientHub;
-	hub.add(ws);
+	addTestClient(hub, ws);
 	int subscriptions;
 	fixture.pipeline.host_.subscribe = (WebSocketAdapter socket, int tid, Nullable!HistoryOperations operations) {
 		hub.subscribe(socket, tid, operations);
@@ -438,13 +438,13 @@ unittest
 {
 	import ae.net.asockets : DisconnectType;
 	import cydo.protocol : ItemDeltaEvent;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	auto f = new DriverHistoryPipelineFixture;
 	auto hub = new ClientHub;
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	hub.add(ws);
+	addTestClient(hub, ws);
 	auto pipeline = f.pipeline;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
@@ -494,7 +494,7 @@ unittest
 version (unittest) private final class ResourceHistoryTabs
 {
 	import ae.net.asockets : DisconnectType;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	ClientHub hub;
 	TestWebSocket requester;
@@ -507,8 +507,8 @@ version (unittest) private final class ResourceHistoryTabs
 		scope (failure) requester.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		survivor = new TestWebSocket;
 		scope (failure) survivor.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
-		hub.add(requester);
-		hub.add(survivor);
+		addTestClient(hub, requester);
+		addTestClient(hub, survivor);
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
@@ -616,7 +616,7 @@ unittest
 	import cydo.agent.contract : TaskResource;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.web.client_hub : ClientHub;
+	import cydo.web.client_hub : ClientHub, addTestClient;
 	import std.array : join;
 	import std.file : write;
 
@@ -644,7 +644,7 @@ unittest
 	auto hub = new ClientHub;
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	hub.add(ws);
+	addTestClient(hub, ws);
 
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		subscribers: &hub.subscribers,
@@ -918,6 +918,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
+	import cydo.web.client_hub : addTestClient;
 
 	enum prefix = `{"type":"turn/stop","uuid":"child-prefix"}`;
 	enum live = `{"type":"turn/stop","uuid":"child-live"}`;
@@ -929,7 +930,7 @@ unittest
 	openProvisionalResourceTabs(f, tabs);
 	auto queued = new TestWebSocket;
 	scope (exit) queued.disconnectIfConnected("test complete", DisconnectType.requested);
-	tabs.hub.add(queued);
+	addTestClient(tabs.hub, queued);
 
 	pipeline.resolveResource(f.tid);
 	assert(f.task.history.needsResourceRecheck);

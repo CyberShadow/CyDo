@@ -2053,7 +2053,7 @@ unittest
 	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 
 	enum nonce = "00000000-0000-4000-8000-000000000093";
 	app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "hello", nonce)));
@@ -2107,7 +2107,7 @@ unittest
 
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	auto interrupt = toJson(WsMessage(type: "interrupt", tid: tid));
 
 	auto before = socket.sent.length;
@@ -2327,7 +2327,7 @@ unittest
 	assert(!caps.fork && caps.interrupt);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	app.handleWsMessage(socket, toJson(WsMessage(type: "fork_task", tid: tid)));
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "This task does not support fork_task");

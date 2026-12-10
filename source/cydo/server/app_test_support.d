@@ -670,7 +670,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			}
 		});
 		scope (failure) socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
-		app.clientHub.add(socket);
+		registerTestWebSocket(app, socket);
 		app.clientHub.subscribe(socket, tid);
 		app.tasks[tid].processQueue = new TaskProcessQueue(
 			(ProcessState state) { return resolve(state); },
@@ -883,7 +883,7 @@ JSONL";
 		withDeferredBrowserTranscript(transcript, "claude", (fixture) {
 			auto observer = new TestWebSocket();
 			scope(exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
-			fixture.app.clientHub.add(observer);
+			registerTestWebSocket(fixture.app, observer);
 			fixture.app.clientHub.subscribe(observer, fixture.tid);
 
 			submitBrowserTestMessage(fixture, nonce);
@@ -965,7 +965,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	});
 	scope (exit)
 		sender.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(sender);
+	registerTestWebSocket(app, sender);
 	app.handleRequestHistory(sender, RequestHistory(tid: tid,
 		start_before: scenario == HistorySubmissionCase.invalidWindow ? 1 : 0));
 	app.handleUserMessage(sender, message);
@@ -1019,7 +1019,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	assert(fixture.session.sendCalls == 3 && task.history.length == 3);
 	auto outsider = new TestWebSocket;
 	scope(exit) outsider.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(outsider);
+	registerTestWebSocket(app, outsider);
 	app.handleUserMessage(outsider, message);
 	assert(outsider.sent.length == 1);
 	assert(jsonParse!TestPublicationProbe(outsider.sent[0]).type == "cydo/submission_duplicate");
@@ -2956,10 +2956,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			auto sender = new TestWebSocket;
 			scope (exit) {
-				fixture.app.clientHub.remove(sender);
 				sender.disconnectIfConnected("probe complete", DisconnectType.requested);
 			}
-			fixture.app.clientHub.add(sender);
+			registerTestWebSocket(fixture.app, sender);
 			enum nonce = "00000000-0000-4000-8000-000000000105";
 			auto request = WsMessage(tid: createdTid);
 			if (scenario == "pending-successor-kill-wire")
@@ -3163,12 +3162,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		// creation socket stays unsubscribed in these routing scenarios.
 		fixture.app.clientHub.unsubscribeAll(createdTid);
 		auto tab = new TestWebSocket;
-		scope(exit)
-		{
-			fixture.app.clientHub.remove(tab);
-			tab.disconnectIfConnected("test complete", DisconnectType.requested);
-		}
-		fixture.app.clientHub.add(tab);
+		scope (exit) tab.disconnectIfConnected("test complete", DisconnectType.requested);
+		registerTestWebSocket(fixture.app, tab);
 		fixture.app.clientHub.subscribe(tab, createdTid);
 		auto request = WsMessage(tid: createdTid);
 		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
@@ -3904,11 +3899,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 			// Stdout closure settles the rewind before exit. Deliver its queued
 			// callbacks before releasing the peer that keeps the loop alive.
 			scope (exit)
-				if (fixture.socket.state == ConnectionState.connected)
-				{
-					app.clientHub.remove(fixture.socket);
-					fixture.socket.disconnect("Claude process exited", DisconnectType.requested);
-				}
+				fixture.socket.disconnectIfConnected("Claude process exited", DisconnectType.requested);
 			drainNextTicks();
 		};
 		driver.close();
@@ -3953,7 +3944,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 			assert(error.message.canFind("Claude exited before mirroring its rewind marker"), error.message);
 			auto sender = new TestWebSocket;
 			scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
-			app.clientHub.add(sender);
+			registerTestWebSocket(app, sender);
 			app.clientHub.subscribe(sender, tid);
 			enum correlation = "00000000-0000-4000-8000-000000000003";
 			app.handleUserMessage(sender, WsMessage(type: "message", tid: tid, correlation_id: correlation));
@@ -5292,9 +5283,6 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 		base = new GatedSubmissionFixture(":memory:", root);
 		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		app = base.app;
-		base.socket.handleDisconnect = (string reason, DisconnectType type) {
-			app.onWebSocketDisconnected(base.socket, reason, type);
-		};
 		tid = base.tid;
 		task = tid in app.tasks;
 		task.projectPath = root;

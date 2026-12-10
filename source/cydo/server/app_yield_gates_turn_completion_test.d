@@ -1375,7 +1375,7 @@ unittest
 
 	auto socket = new TestWebSocket;
 	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	auto remove = WsMessage(type: "remove_draft_images", tid: tid, ids: [existing],
 		correlation_id: "remove-image");
 	app.handleWsMessage(socket, toJson(remove));
@@ -1465,7 +1465,7 @@ unittest
 	auto owner = createResourceTestOwner(app);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	ResourceDiscovery discovery(string id, string title = null, string parent = null,
 		ResourceRunState state = ResourceRunState.unknown)
 	{
@@ -1551,7 +1551,7 @@ unittest
 
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	auto frames = socket.sent.length;
 	error = collectException(app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: owner)));
 	assert(error !is null && error.msg == "Task has virtual children");
@@ -2122,7 +2122,7 @@ unittest
 
 	auto writer = new TestWebSocket;
 	scope (exit) writer.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(writer);
+	registerTestWebSocket(app, writer);
 
 	// A missing Claude resource publishes the typed flag even before a switch.
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
@@ -2237,7 +2237,7 @@ unittest
 		auto app = fixture.app;
 		auto writer = new TestWebSocket;
 		scope (exit) writer.disconnectIfConnected("test complete", DisconnectType.requested);
-		app.clientHub.add(writer);
+		registerTestWebSocket(app, writer);
 		auto owner = fixture.tid;
 		app.clientHub.unsubscribeAll(owner);
 		fixture.configureInitialSubmission(root);

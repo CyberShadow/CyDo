@@ -593,7 +593,7 @@ unittest
 	assert(accepted.inFlightUiNonceLineage[atomicNonce] == accepted.history.lineage);
 	auto peer = new TestWebSocket;
 	scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.clientHub.add(peer);
+	registerTestWebSocket(fixture.app, peer);
 	auto replay = testBrowserSubmission(acceptedTid, "duplicate first send", atomicNonce);
 	fixture.app.handleUserMessage(peer, replay);
 	fixture.app.handleUserMessage(fixture.socket, replay);
@@ -696,10 +696,7 @@ unittest
 	auto disconnectingSocket = new TestWebSocket();
 	scope (exit)
 		disconnectingSocket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.clientHub.add(disconnectingSocket);
-	disconnectingSocket.handleDisconnect = (string reason, DisconnectType type) {
-		fixture.app.onWebSocketDisconnected(disconnectingSocket, reason, type);
-	};
+	registerTestWebSocket(fixture.app, disconnectingSocket);
 	fixture.app.handleCreateTaskMsg(disconnectingSocket,
 		createMessage("disconnected direct first message", "00000000-0000-4000-8000-000000000033"));
 	auto disconnectingTid = latestTid();
@@ -1803,10 +1800,7 @@ unittest
 					*gate = SetInfo!bool(false);
 			});
 			scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-			socket.handleDisconnect = (string reason, DisconnectType type) {
-				app.onWebSocketDisconnected(socket, reason, type);
-			};
-			app.clientHub.add(socket);
+			registerTestWebSocket(app, socket);
 			int tid;
 			if (launchPath == LaunchPath.createWithContent)
 			{

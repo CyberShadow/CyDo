@@ -252,7 +252,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 		resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	app.tasks.clear();
 	app.tasks[1] = TaskData(1, "a", a);
 	app.tasks[2] = TaskData(2, "b", b);
@@ -462,11 +462,7 @@ unittest
 	scope (exit) (cast()sharedLog).logLevel = oldLogLevel;
 
 	auto socket = new TestWebSocket;
-	scope (exit)
-	{
-		socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		app.onWebSocketDisconnected(socket, "test complete", DisconnectType.requested);
-	}
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 
 	void assertCatalog(string payload, string displayName)
 	{
@@ -480,7 +476,7 @@ unittest
 		assert(optional.front.unavailable_reason.canFind(credential), payload);
 	}
 
-	app.onWebSocketAccepted(socket);
+	registerTestWebSocket(app, socket, "", true);
 	auto bootstrap = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
 	assert(!bootstrap.empty, "Bootstrap should send the agent catalog");
 	assertCatalog(bootstrap.front, "Before reload");
@@ -784,12 +780,8 @@ unittest
 	assert(app.taskPathResolver.effectiveCwd(task) == checkout);
 
 	auto socket = new TestWebSocket;
-	scope (exit)
-	{
-		app.clientHub.remove(socket);
-		socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	}
-	app.clientHub.add(socket);
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, socket);
 	TaskListEntry[] reloadUpdates()
 	{
 		auto start = socket.sent.length;
@@ -863,12 +855,8 @@ unittest // A create-first load rejects until the watcher observes a repair.
 		correlation_id: "create-with-broken-task-types");
 	{
 		auto socket = new TestWebSocket;
-		scope (exit)
-		{
-			app.clientHub.remove(socket);
-			socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		}
-		app.clientHub.add(socket);
+		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		registerTestWebSocket(app, socket);
 		app.handleCreateTaskMsg(socket, message);
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
@@ -877,12 +865,8 @@ unittest // A create-first load rejects until the watcher observes a repair.
 
 	fixture.repairThroughWatcher();
 	auto socket = new TestWebSocket;
-	scope (exit)
-	{
-		app.clientHub.remove(socket);
-		socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	}
-	app.clientHub.add(socket);
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, socket);
 	message.correlation_id = "create-after-repair";
 	app.handleCreateTaskMsg(socket, message);
 	assert(submissionRejectionCount(socket.sent) == 0);
@@ -931,7 +915,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	), new TreeTurns);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.clientHub.add(socket);
+	registerTestWebSocket(app, socket);
 	app.clientHub.subscribe(socket, tid);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
@@ -1596,7 +1580,7 @@ unittest
 			if (payload.canFind(`"type":"task_reload"`))
 				(*reloadCountRef)++;
 		});
-		app.clientHub.add(socket);
+		registerTestWebSocket(app, socket);
 		return app;
 	}
 
@@ -1612,11 +1596,7 @@ unittest
 		int* reloadCount;
 		TestWebSocket socket;
 		auto app = buildFixture(dbPath, tid, reloadCount, socket);
-		scope(exit)
-		{
-			socket.disconnectIfConnected("test complete", DisconnectType.requested);
-			app.clientHub.remove(socket);
-		}
+		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 
 		assert(!app.tasks[tid].history.isLoaded);
 		auto historyResolution = app.historyPipeline.ensureHistoryLoadedForExit(tid);
@@ -1641,11 +1621,7 @@ unittest
 		int* reloadCount;
 		TestWebSocket socket;
 		auto app = buildFixture(dbPath, tid, reloadCount, socket);
-		scope(exit)
-		{
-			socket.disconnectIfConnected("test complete", DisconnectType.requested);
-			app.clientHub.remove(socket);
-		}
+		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		app.tasks[tid].history.reset(Watermark.unreadable());
 		app.tasks[tid].history.load((ulong) => LoadedHistory.init);
 		assert(app.tasks[tid].history.isLoaded);
