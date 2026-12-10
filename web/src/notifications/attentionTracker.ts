@@ -77,9 +77,11 @@ export class AttentionTracker {
         const previous = this.known.get(entry.tid);
         if (frame.needsAttention === true) {
           this.known.set(entry.tid, entry);
-          return previous
-            ? []
-            : [{ type: "show", task: notificationTask(entry) }];
+          if (!previous)
+            return [{ type: "show", task: notificationTask(entry) }];
+          return entryChanged(previous, entry)
+            ? [{ type: "update", task: notificationTask(entry) }]
+            : [];
         }
         if (frame.needsAttention !== false)
           throw new Error("Expected an attention flag");

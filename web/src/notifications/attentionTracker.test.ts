@@ -107,6 +107,50 @@ it("shows new attention with fallback text and null project, then dismisses it o
   expect(tracker.accept(update(4, false))).toEqual([]);
 });
 
+it("shows a fallback body before updating it when the live body arrives", () => {
+  const tracker = new AttentionTracker();
+  tracker.accept(snapshot([]));
+  const attention = update(4, true);
+
+  expect(tracker.accept(attention)).toEqual([
+    {
+      type: "show",
+      task: { tid: 4, title: "Task 4", body: "Awaiting input", project: null },
+    },
+  ]);
+  expect(
+    tracker.accept({ ...attention, notificationBody: "Review requested" }),
+  ).toEqual([
+    {
+      type: "update",
+      task: {
+        tid: 4,
+        title: "Task 4",
+        body: "Review requested",
+        project: null,
+      },
+    },
+  ]);
+});
+
+it("updates live attention when only the project changes", () => {
+  const tracker = new AttentionTracker();
+  tracker.accept(snapshot([]));
+  const attention = update(4, true);
+  const project = { workspace: "local", name: "another-project" };
+  tracker.accept({
+    ...attention,
+    project: { ...project, name: "project" },
+  });
+
+  expect(tracker.accept({ ...attention, project })).toEqual([
+    {
+      type: "update",
+      task: { tid: 4, title: "Task 4", body: "Awaiting input", project },
+    },
+  ]);
+});
+
 it.each([
   { workspace: "", name: "project" },
   { workspace: "local", name: "" },
