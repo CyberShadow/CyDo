@@ -119,7 +119,7 @@ describe("TaskModel", () => {
       { rowBase: 0 },
     );
 
-    model.requestHistory(2);
+    model.requestHistory(2, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -196,7 +196,7 @@ describe("TaskModel", () => {
       { rowBase: null },
     );
 
-    model.requestHistory(1);
+    model.requestHistory(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -225,7 +225,7 @@ describe("TaskModel", () => {
       extras: { vendorReplay: "same metadata" },
     };
     model.applyEvent(1, message, 1, undefined, { base: null });
-    model.requestHistory(1);
+    model.requestHistory(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -256,7 +256,7 @@ describe("TaskModel", () => {
         tid: 1,
       }),
     );
-    model.requestHistory(1);
+    model.requestHistory(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -444,7 +444,7 @@ it.each([
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     expect(model.tasks.get(1)?.messages).toEqual([]);
 
-    model.requestHistory(1);
+    model.requestHistory(1, "replace");
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     model.applyControl({
       type: "task_history_start",
@@ -607,7 +607,7 @@ it("routes a creating receipt and ignores a receipt referencing that row", () =>
 it("rejects history bookkeeping for an unknown task without creating it", () => {
   const model = new TaskModel();
   expect(() => {
-    model.requestHistory(5);
+    model.requestHistory(5, "replace");
   }).toThrow("Cannot request history for unknown task 5");
   expect(model.tasks.has(5)).toBe(false);
 });
@@ -699,7 +699,7 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
 
   for (const phase of ["live", "replay"] as const) {
     if (phase === "replay") {
-      model.requestHistory(tid);
+      model.requestHistory(tid, "replace");
       model.applyControl({
         type: "task_history_start",
         outline: [],
@@ -718,7 +718,9 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
     if (phase === "replay")
       model.applyControl({ type: "task_history_end", tid });
     expect(copies, phase).toBeGreaterThan(0);
-    expect(copies, phase).toBeLessThan(150 * count);
+    expect(copies, phase).toBeLessThan(
+      (2 * Object.keys(model.tasks.get(tid)!).length + 30) * count,
+    );
     expect(model.tasks.get(tid)?.messages).toEqual([]);
 
     const [first] = receiptAndCancellation(tid, 0);

@@ -1,19 +1,56 @@
 import { expect, it, vi } from "vitest";
 import { HistoryRequests } from "./historyRequests";
 
+function start(requests: HistoryRequests, tid: number) {
+  requests.receive({
+    type: "task_history_start",
+    outline: [],
+    tid,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+    epoch: "test",
+    generation: 1,
+  });
+}
+
+function end(
+  requests: HistoryRequests,
+  tid: number,
+  beforeSettlement?: () => void,
+) {
+  requests.receive({ type: "task_history_end", tid });
+  beforeSettlement?.();
+  requests.settled(tid);
+}
+
+function reject(requests: HistoryRequests, tid: number, message: string) {
+  requests.receive({
+    type: "error",
+    operation: "request_history",
+    tid,
+    message,
+  });
+  requests.settled(tid, message);
+}
+
 it("accepts an explicit request only after previous history completes", () => {
   const send = vi.fn();
   const capture = vi.fn();
   const requests = new HistoryRequests(send);
   requests.subscribe(1);
   expect(requests.tryExplicitReload(1, capture)).toBe(false);
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(capture).not.toHaveBeenCalled();
   expect(requests.tryExplicitReload(1, capture)).toBe(true);
-  expect(send.mock.calls).toEqual([[1], [1]]);
-  requests.start(1);
-  requests.complete(1, () => {
+  expect(send.mock.calls).toEqual([
+    [1, true, undefined],
+    [1, false, undefined],
+  ]);
+  start(requests, 1);
+  end(requests, 1, () => {
     expect(capture).not.toHaveBeenCalled();
   });
   expect(capture).toHaveBeenCalledOnce();
@@ -27,17 +64,21 @@ it("sends overlapping server reloads without attributing their replies", () => {
   requests.reloadSubscribed(1);
   requests.subscribe(2);
   requests.subscribe(2);
-  expect(send.mock.calls).toEqual([[1], [1], [2]]);
+  expect(send.mock.calls).toEqual([
+    [1, true, undefined],
+    [1, false, undefined],
+    [2, true, undefined],
+  ]);
 
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(requests.pendingTids()).toEqual([1, 2]);
 
-  requests.start(2);
-  requests.complete(2, () => {});
+  start(requests, 2);
+  end(requests, 2, () => {});
   expect(requests.pendingTids()).toEqual([1]);
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(requests.pendingTids()).toEqual([]);
 });
 
@@ -46,20 +87,24 @@ it("captures an explicit reload only when an overlapping server reload's reply s
   const capture = vi.fn();
   const requests = new HistoryRequests(send);
   requests.subscribe(1);
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
 
   expect(requests.tryExplicitReload(1, capture)).toBe(true);
   requests.reloadSubscribed(1);
-  expect(send.mock.calls).toEqual([[1], [1], [1]]);
+  expect(send.mock.calls).toEqual([
+    [1, true, undefined],
+    [1, false, undefined],
+    [1, false, undefined],
+  ]);
 
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(capture).not.toHaveBeenCalled();
   expect(requests.pendingTids()).toEqual([1]);
 
-  requests.start(1);
-  requests.complete(1, () => {
+  start(requests, 1);
+  end(requests, 1, () => {
     expect(capture).not.toHaveBeenCalled();
   });
   expect(capture.mock.calls).toEqual([[undefined]]);
@@ -72,11 +117,11 @@ it("captures a final successful reply after an overlapping history error", () =>
   expect(requests.tryExplicitReload(1, capture)).toBe(true);
   requests.reloadSubscribed(1);
 
-  requests.reject(1, "boom");
+  reject(requests, 1, "boom");
   expect(capture).not.toHaveBeenCalled();
 
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(capture.mock.calls).toEqual([[undefined]]);
 });
 
@@ -86,11 +131,11 @@ it("captures a final history error after an overlapping successful reply", () =>
   expect(requests.tryExplicitReload(1, capture)).toBe(true);
   requests.reloadSubscribed(1);
 
-  requests.start(1);
-  requests.complete(1, () => {});
+  start(requests, 1);
+  end(requests, 1, () => {});
   expect(capture).not.toHaveBeenCalled();
 
-  requests.reject(1, "boom");
+  reject(requests, 1, "boom");
   expect(capture.mock.calls).toEqual([["boom"]]);
 });
 
@@ -98,23 +143,23 @@ it("rejects a history end before its start", () => {
   const requests = new HistoryRequests(vi.fn());
   requests.subscribe(7);
   expect(() => {
-    requests.complete(7, vi.fn());
+    end(requests, 7, vi.fn());
   }).toThrow("Unexpected history end for tid 7");
 });
 
 it("rejects a history start without a request", () => {
   const requests = new HistoryRequests(vi.fn());
   expect(() => {
-    requests.start(7);
+    start(requests, 7);
   }).toThrow("Unexpected history start for tid 7");
 });
 
 it("rejects a second start for the same history request", () => {
   const requests = new HistoryRequests(vi.fn());
   requests.subscribe(7);
-  requests.start(7);
+  start(requests, 7);
   expect(() => {
-    requests.start(7);
+    start(requests, 7);
   }).toThrow("Unexpected history start for tid 7");
 });
 
@@ -122,17 +167,17 @@ it("drains a deleted task’s outstanding history without applying its replay", 
   const requests = new HistoryRequests(vi.fn());
   requests.subscribe(1);
   requests.reloadSubscribed(1);
-  requests.start(1);
+  start(requests, 1);
 
   requests.removeTask(1);
   expect(requests.pendingTids()).toEqual([1]);
 
-  const finishReplay = vi.fn();
-  requests.complete(1, finishReplay);
-  expect(finishReplay).not.toHaveBeenCalled();
+  end(requests, 1, () => {
+    expect(requests.isDeleted(1)).toBe(true);
+  });
   expect(requests.pendingTids()).toEqual([1]);
 
-  requests.reject(1, "Task history is unavailable");
+  reject(requests, 1, "Task history is unavailable");
   expect(requests.pendingTids()).toEqual([]);
   expect(requests.isDeleted(1)).toBe(false);
 });

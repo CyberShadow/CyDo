@@ -1,3 +1,8 @@
+import {
+  seedRetainedTask,
+  stashOf,
+  type StashedHistory,
+} from "../historyReplayReset";
 import type { HistoryReferences } from "../frameDispatch";
 import { eventFindings } from "./diagnostics";
 import { acknowledgePromptDraft } from "../promptControls";
@@ -11,6 +16,7 @@ import type {
 import {
   applyAgentUsage,
   applyTaskControl,
+  assertHistorySync,
   assertNever,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
@@ -19,7 +25,11 @@ import {
   taskStateFromCreated,
   taskStateFromEntry,
 } from "../taskFrames";
-import { makeTaskState, type TaskState } from "../types";
+import {
+  makeTaskState,
+  type HistoryRequestKind,
+  type TaskState,
+} from "../types";
 
 export class TaskModel {
   readonly tasks = new Map<number, TaskState>();
@@ -27,6 +37,18 @@ export class TaskModel {
   agentUsage: Record<string, AgentUsageMessage> = {};
   devMode: boolean | undefined;
   private readonly findings = new Set<string>();
+
+  constructor(
+    private readonly stashedHistory = new Map<number, StashedHistory>(),
+  ) {}
+
+  stashHistory() {
+    for (const [tid, task] of this.tasks) {
+      const stash = stashOf(task);
+      if (stash) this.stashedHistory.set(tid, stash);
+    }
+    return this.stashedHistory;
+  }
 
   childTids(parentTid: number, relationType: string) {
     return [...this.tasks.entries()]
@@ -47,8 +69,13 @@ export class TaskModel {
       this.findings.add(`Task ${tid}: ${finding}`);
   }
 
-  private update(tid: number, update: (state: TaskState) => TaskState) {
-    this.tasks.set(tid, update(this.tasks.get(tid) ?? makeTaskState(tid)));
+  private set(tid: number, task: TaskState) {
+    assertHistorySync(task);
+    this.tasks.set(tid, task);
+  }
+
+  update(tid: number, update: (state: TaskState) => TaskState) {
+    this.set(tid, update(this.tasks.get(tid) ?? makeTaskState(tid)));
   }
 
   applyEvent(
@@ -57,9 +84,12 @@ export class TaskModel {
     seq?: number,
     ts?: number,
     refs?: HistoryReferences,
+    cursor?: number,
   ) {
     this.classify(tid, event);
-    this.update(tid, (state) => reduceTaskEvent(state, event, seq, ts, refs));
+    this.update(tid, (state) =>
+      reduceTaskEvent(state, event, seq, ts, refs, cursor),
+    );
   }
 
   applyUnconfirmed(
@@ -74,7 +104,7 @@ export class TaskModel {
   ) {
     const task = this.tasks.get(tid);
     if (task)
-      this.tasks.set(
+      this.set(
         tid,
         reduceUnconfirmedUserMessage(
           task,
@@ -89,33 +119,41 @@ export class TaskModel {
       );
   }
 
-  requestHistory(tid: number) {
+  requestHistory(tid: number, kind: HistoryRequestKind) {
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
-    this.tasks.set(tid, enqueueHistoryRequest(task, "replace"));
+    this.set(tid, enqueueHistoryRequest(task, kind));
   }
 
-  private snapshot(entry: TaskListEntry) {
+  private snapshot(entry: TaskListEntry, stash?: StashedHistory) {
     const previous = this.tasks.get(entry.tid);
-    this.tasks.set(
-      entry.tid,
-      taskStateFromEntry(entry, previous, previous?.uuid),
+    const seeded = taskStateFromEntry(
+      entry,
+      stash ? undefined : previous,
+      stash?.carried.uuid ?? previous?.uuid,
     );
+    this.set(entry.tid, stash ? seedRetainedTask(seeded, stash) : seeded);
   }
 
   applyControl(msg: ControlMessage) {
     switch (msg.type) {
       case "tasks_list":
         msg.tasks.forEach((entry) => {
-          this.snapshot(entry);
+          const stash =
+            entry.status === "importable"
+              ? undefined
+              : this.stashedHistory.get(entry.tid);
+          this.snapshot(entry, stash);
+          this.stashedHistory.delete(entry.tid);
         });
+        if (msg.complete) this.stashedHistory.clear();
         break;
       case "task_updated":
         this.snapshot(msg.task);
         break;
       case "task_created":
-        this.tasks.set(msg.tid, taskStateFromCreated(msg));
+        this.set(msg.tid, taskStateFromCreated(msg));
         break;
       case "task_deleted": {
         const task = this.tasks.get(msg.tid);
@@ -126,7 +164,7 @@ export class TaskModel {
       case "cydo/submission_rejected": {
         if (msg.tid === undefined) break;
         const task = this.tasks.get(msg.tid);
-        if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));
+        if (task) this.set(msg.tid, applyTaskControl(task, msg));
         break;
       }
       case "cydo/submission_duplicate":
@@ -147,13 +185,13 @@ export class TaskModel {
       case "permission_prompt_timeout_cancelled":
       case "permission_prompt": {
         const task = this.tasks.get(msg.tid);
-        if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));
+        if (task) this.set(msg.tid, applyTaskControl(task, msg));
         break;
       }
       case "draft_updated": {
         const task = this.tasks.get(msg.tid);
         if (task) {
-          this.tasks.set(msg.tid, applyTaskControl(task, msg));
+          this.set(msg.tid, applyTaskControl(task, msg));
           this.draftStore.applyRemote(task.uuid, msg);
         }
         break;

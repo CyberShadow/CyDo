@@ -13,6 +13,7 @@ import { Channel, TaskStore, type TaskReader } from "./taskStore";
 import { workspaceAcceptsTasks } from "./browseOnly";
 import type { DraftImageUploads } from "./draftImageUploads";
 import type { HistoryReferences } from "./frameDispatch";
+import { HistoryChannel } from "./historyChannel";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
@@ -92,7 +93,9 @@ import {
   applyAgentUsage,
   applyTaskControl,
   hasHistoryBoundary,
-  isReplaying,
+  assertHistorySync,
+  frameOrigin,
+  isFullHistoryReplay,
   historyBusy,
   stagesHistoryReplay,
   reduceTaskEventIn,
@@ -107,7 +110,13 @@ import {
   insertOptimisticUserInput,
   optimisticRowIndex,
 } from "./taskFrames";
-import { loadingView, placeOptimisticAfterHistory } from "./historyReplayReset";
+import {
+  loadingView,
+  placeOptimisticAfterHistory,
+  seedRetainedTask,
+  stashOf,
+  type StashedHistory,
+} from "./historyReplayReset";
 import { deepFreeze } from "./testing/deepFreeze";
 import { WriteBatch } from "./writeBatch";
 import {
@@ -696,6 +705,7 @@ function sealTask(uuid: string): void {
 }
 
 function markDirty(dirty: Set<string>, uuid: string, next: TaskState): void {
+  assertHistorySync(next);
   liveStates.set(uuid, next);
   dirty.add(uuid);
 }
@@ -772,7 +782,7 @@ function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
   const operations = useMemo(() => {
     const publishState = (state: TaskState) => {
-      const ordered = isReplaying(state)
+      const ordered = isFullHistoryReplay(state)
         ? placeOptimisticAfterHistory(state)
         : state;
       return import.meta.env.DEV || import.meta.env.MODE === "test"
@@ -781,8 +791,9 @@ function useTaskPublication() {
     };
 
     const stageReplay = (uuid: string, next: TaskState) => {
-      if (!isReplaying(next) || !store.getTask(uuid))
+      if (!isFullHistoryReplay(next) || !store.getTask(uuid))
         throw new Error(`Cannot stage replay for task ${uuid}`);
+      assertHistorySync(next);
       liveStates.set(uuid, next);
       sealTask(uuid);
     };
@@ -818,6 +829,7 @@ function useTaskPublication() {
         }
         return;
       }
+      assertHistorySync(next);
       liveStates.set(uuid, next);
       sealTask(uuid);
       if (publication === "if-present" && !store.getTask(uuid)) return;
@@ -826,6 +838,7 @@ function useTaskPublication() {
 
     const commitTasks = (entries: Map<string, TaskState>) => {
       for (const [uuid, state] of entries) {
+        assertHistorySync(state);
         liveStates.set(uuid, state);
         sealTask(uuid);
       }
@@ -844,7 +857,7 @@ function useTaskPublication() {
           continue;
 
         let state: TaskState;
-        if (isReplaying(live)) {
+        if (isFullHistoryReplay(live)) {
           const published = store.getTask(uuid);
           if (!published)
             throw new Error(`Missing published replay task ${uuid}`);
@@ -906,6 +919,13 @@ function useTaskPublication() {
 
 function readBrowserRoute(): ReturnType<typeof parseRoute> {
   return parseRoute(location.pathname);
+}
+
+function historyRequestWorkspace(
+  task: TaskState | undefined,
+  workspace: string | null,
+): string {
+  return task?.status === "importable" ? (workspace ?? "") : "";
 }
 
 function getActiveTaskId(): string | null {
@@ -1221,8 +1241,8 @@ export function useTaskManager(
   // Texts of the messages this client asked to un-send, by nonce: restored
   // to the composer once the agent confirms the withdrawal.
   const unsendRequestsRef = useRef(new Map<string, string>());
-  // Track which tasks have had history requested (avoid duplicate requests), keyed by uuid
-  const requestedHistoryRef = useRef(new Map<string, string>());
+  const historyChannelRef = useRef(new HistoryChannel());
+  const stashedHistoryRef = useRef(new Map<number, StashedHistory>());
   const deletedHistoryRequestsRef = useRef(
     new Map<number, { outstanding: number; started: boolean }>(),
   );
@@ -1324,7 +1344,6 @@ export function useTaskManager(
       removeTask(uuid);
       ordinaryDraftStore.retire(uuid);
       tidToUuid.delete(tid);
-      requestedHistoryRef.current.delete(uuid);
     },
     [ordinaryDraftStore, removeTask],
   );
@@ -1455,37 +1474,55 @@ export function useTaskManager(
     ): TaskState | undefined => {
       const config = historyConfigRef.current;
       if (!config) throw new Error("History request requires server status");
+      const candidate =
+        task.resume?.phase === "awaiting" && !historyBusy(task)
+          ? task.resume.candidate
+          : undefined;
+      const resume = candidate?.history.historyCheckpoint;
       const budget =
-        maxEvents ?? historyRequestBudget(task) ?? config.initial_events;
+        maxEvents ??
+        historyRequestBudget(
+          candidate ? { ...task, ...candidate.history } : task,
+        ) ??
+        config.initial_events;
+      const requested = enqueueHistoryRequest(
+        { ...task, historyWindowRequest: budget },
+        resume ? "resume" : kind,
+      );
       if (
         !connRef.current?.requestHistory(
           task.tid!,
           workspace,
           budget,
           startBefore,
+          ...(resume ? [resume] : []),
         )
       )
         return;
-      requestedHistoryRef.current.set(task.uuid, workspace);
-      return enqueueHistoryRequest(
-        { ...task, historyWindowRequest: budget },
-        kind,
-      );
+      historyChannelRef.current.sent(task.tid!, workspace);
+      return requested;
     },
     [],
+  );
+
+  const ensureHistory = useCallback(
+    (task: TaskState, workspace: string) =>
+      historyChannelRef.current.covers(task.tid!, workspace)
+        ? task
+        : requestHistory(task, "replace", workspace),
+    [requestHistory],
   );
 
   const requestTaskHistory = useCallback(
     (tid: number) => {
       const task = findByTid(tid);
       if (!task) throw new Error(`History request requires task ${tid}`);
-      if (requestedHistoryRef.current.get(task.uuid) === "") return true;
-      const requested = requestHistory(task, "replace", "");
+      const requested = ensureHistory(task, "");
       if (!requested) return false;
-      commitTask(task.uuid, requested, "if-present");
+      if (requested !== task) commitTask(task.uuid, requested, "if-present");
       return true;
     },
-    [commitTask, requestHistory],
+    [commitTask, ensureHistory],
   );
 
   const expandHistory = useCallback(
@@ -1495,7 +1532,7 @@ export function useTaskManager(
         throw new Error(
           `History expansion requires a loaded window for task ${tid}`,
         );
-      if (historyBusy(task)) return;
+      if (historyChannelRef.current.inFlight(tid) || historyBusy(task)) return;
       const workspace =
         task.status === "importable"
           ? (readBrowserRoute().workspace ?? "")
@@ -2093,6 +2130,7 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
+      const origin = frameOrigin(prev, seq);
       const batch = batchFor(uuid);
       const updated = reduceUnconfirmedUserMessageIn(
         batch,
@@ -2104,8 +2142,9 @@ export function useTaskManager(
         seq,
         correlationId,
         base,
+        origin,
       );
-      const replaying = isReplaying(prev);
+      const replaying = isFullHistoryReplay(prev);
       const next = replaying ? batch.object(updated) : updated;
       if (replaying) {
         next.historyReceived = (next.historyReceived ?? 0) + 1;
@@ -2139,6 +2178,7 @@ export function useTaskManager(
       seq?: number,
       ts?: number,
       refs?: HistoryReferences,
+      cursor?: number,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const effects =
@@ -2152,6 +2192,7 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
+      const origin = frameOrigin(prev, seq);
       const updated = reduceTaskEventIn(
         batchFor(uuid),
         prev,
@@ -2159,6 +2200,8 @@ export function useTaskManager(
         seq,
         ts,
         refs,
+        cursor,
+        origin,
       );
       let recoveredDraft: string | undefined;
       if (
@@ -2264,7 +2307,7 @@ export function useTaskManager(
   );
 
   const applyTaskSnapshotEntry = useCallback(
-    (entry: TaskSnapshotEntry) => {
+    (entry: TaskSnapshotEntry, stash?: StashedHistory) => {
       const existing = findByTid(entry.tid);
       const observation = taskObservationFromEntry(
         entry,
@@ -2282,8 +2325,8 @@ export function useTaskManager(
       }
       const updated = taskStateFromEntry(
         entry,
-        existing,
-        tidToUuid.get(entry.tid),
+        stash ? undefined : existing,
+        stash?.carried.uuid ?? tidToUuid.get(entry.tid),
       );
       const loadingIdentity =
         existing?.taskType !== updated.taskType
@@ -2340,7 +2383,7 @@ export function useTaskManager(
       }
       return {
         updated: {
-          ...updated,
+          ...(stash ? seedRetainedTask(updated, stash) : updated),
           ordinaryDraftPresent: ordinaryDraftStore.presence(updated.uuid),
         },
         effects,
@@ -2432,7 +2475,7 @@ export function useTaskManager(
             ? msg.tid
             : undefined;
       const historyReply =
-        msg.type === "task_history_start"
+        msg.type === "task_history_start" || msg.type === "task_history_resume"
           ? "start"
           : msg.type === "task_history_end"
             ? "end"
@@ -2653,7 +2696,6 @@ export function useTaskManager(
               desired.attempt.delivery === "atomic-create"
             ) {
               const task = findByTid(tid)!;
-              requestedHistoryRef.current.set(task.uuid, "");
               commitTask(task.uuid, enqueueHistoryRequest(task, "replace"));
             }
             executeDraftEffects(result.effects);
@@ -2716,14 +2758,23 @@ export function useTaskManager(
           const updates = new Map<string, TaskState>();
           const effects: DraftEffect[] = [];
           for (const entry of msg.tasks) {
-            const result = applyTaskSnapshotEntry(entry);
+            const stash =
+              entry.status === "importable"
+                ? undefined
+                : stashedHistoryRef.current.get(entry.tid);
+            const result = applyTaskSnapshotEntry(entry, stash);
             if (!result) continue;
-            updates.set(result.updated.uuid, result.updated);
+            stashedHistoryRef.current.delete(entry.tid);
+            const updated = stash
+              ? (ensureHistory(result.updated, "") ?? result.updated)
+              : result.updated;
+            updates.set(updated.uuid, updated);
             effects.push(...result.effects);
           }
           commitTasks(updates);
           executeDraftEffects(effects);
           if (msg.complete) {
+            stashedHistoryRef.current.clear();
             tasksListPhaseRef.current = "complete";
             tasksListEpochRef.current = epoch;
             setTasksListEpoch(epoch);
@@ -2937,6 +2988,7 @@ export function useTaskManager(
           if (final !== reset) flushOutbox(tid);
           break;
         }
+        case "task_history_resume":
         case "task_history_start": {
           const { tid } = msg;
           if (tombstoneTidToEditorRef.current.has(tid)) break;
@@ -3051,7 +3103,9 @@ export function useTaskManager(
           if (updated !== t) commitTask(t.uuid, updated);
           if (output) {
             const { uuid } = t;
+            const epoch = openConnectionEpochRef.current;
             setTimeout(() => {
+              if (!isCurrentOpenEpoch(epoch)) return;
               const cur = liveStates.get(uuid);
               if (!cur) return;
               const cleared = { ...cur, undoResult: null };
@@ -3180,6 +3234,7 @@ export function useTaskManager(
       updateTaskSettings,
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
+      ensureHistory,
       requestHistory,
       flushOutbox,
       recoverSubmission,
@@ -3208,6 +3263,7 @@ export function useTaskManager(
           seq?: number;
           ts?: number;
           refs?: HistoryReferences;
+          cursor?: number;
         }
       | {
           kind: "unconfirmed";
@@ -3243,14 +3299,20 @@ export function useTaskManager(
       const batch = buffer;
       buffer = [];
       const dirty = new Set<string>();
+      const historyTids = new Set<number>();
       for (const item of batch) {
         if (!isCurrentOpenEpoch(item.epoch)) continue;
         if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
           continue;
         if (item.kind === "draftUpdated")
           handleDraftUpdatedMessage(item.msg, item.receipt);
-        else if (item.kind === "control") handleControlMessage(dirty, item.msg);
-        else if (item.kind === "unconfirmed")
+        else if (item.kind === "control") {
+          const { msg } = item;
+          handleControlMessage(dirty, msg);
+          if ("tid" in msg && msg.tid !== undefined) historyTids.add(msg.tid);
+          if (msg.type === "tasks_list")
+            for (const entry of msg.tasks) historyTids.add(entry.tid);
+        } else if (item.kind === "unconfirmed")
           handleUnconfirmedUserMessage(
             dirty,
             item.tid,
@@ -3271,8 +3333,19 @@ export function useTaskManager(
             item.seq,
             item.ts,
             item.refs,
+            item.cursor,
           );
         }
+      }
+      for (const tid of historyTids) {
+        if (tombstoneTidToEditorRef.current.has(tid)) continue;
+        const task = findByTid(tid);
+        if (
+          task &&
+          historyChannelRef.current.inFlight(tid) !==
+            task.historyRequests.length
+        )
+          throw new Error(`History request count differs for task ${tid}`);
       }
       publishDirtyTasks(dirty);
     };
@@ -3402,10 +3475,15 @@ export function useTaskManager(
         setTaskSettings(taskSettingsRef.current);
         setWorkspacesReceived(false);
         historyConfigRef.current = undefined;
+        for (const task of liveStates.values()) {
+          if (task.tid === null) continue;
+          const stash = stashOf(task);
+          if (stash) stashedHistoryRef.current.set(task.tid, stash);
+        }
         clearTasks();
         tidToUuid.clear();
         ordinaryDraftStore.clear();
-        requestedHistoryRef.current.clear();
+        historyChannelRef.current = new HistoryChannel();
         outboxReplayedEpochRef.current = null;
         tasksListEpochRef.current = null;
         tasksListAcceptedTidsRef.current.clear();
@@ -3429,6 +3507,7 @@ export function useTaskManager(
           const { protocol_mismatch: _, ...rest } = prev;
           return rest;
         });
+        historyChannelRef.current = new HistoryChannel();
         openConnectionEpochRef.current = connectionEpochRef.current;
         outboxAttemptedNoncesRef.current.clear();
         tasksListAcceptedTidsRef.current.clear();
@@ -3453,14 +3532,14 @@ export function useTaskManager(
       outbox.acceptSend(tid, nonce);
     };
 
-    conn.onTaskMessage = (tid, msg, seq, ts, refs) => {
+    conn.onTaskMessage = (tid, msg, seq, ts, refs, cursor) => {
       const nonce = browserSubmissionNonce(msg);
       if (
         nonce !== undefined &&
         isCurrentOpenEpoch(openConnectionEpochRef.current)
       )
         acceptOutboxSend(tid, nonce);
-      enqueue({ kind: "task", tid, msg, seq, ts, refs });
+      enqueue({ kind: "task", tid, msg, seq, ts, refs, cursor });
     };
     conn.onUnconfirmedUserMessage = (
       tid,
@@ -3492,13 +3571,19 @@ export function useTaskManager(
     };
     conn.onControlMessage = (msg) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
-      if (
-        msg.type === "task_reload" ||
-        (msg.type === "error" && msg.operation === "request_history")
-      ) {
-        const uuid = tidToUuid.get(msg.tid);
-        if (uuid !== undefined) requestedHistoryRef.current.delete(uuid);
+      if (msg.type === "task_created" && msg.correlation_id) {
+        const editorId = correlationToEditorRef.current.get(msg.correlation_id);
+        const editor = editorId
+          ? getEditor(draftStore.state, editorId)
+          : undefined;
+        if (
+          editor?.remote.kind === "creating" &&
+          editor.desired.kind === "submitting" &&
+          editor.desired.attempt.delivery === "atomic-create"
+        )
+          historyChannelRef.current.expect(msg.tid, "");
       }
+      historyChannelRef.current.receive(msg);
       if (msg.type === "cydo/submission_duplicate") {
         acceptOutboxSend(msg.tid, msg.browser_nonce);
         enqueue({ kind: "control", msg }, true);
@@ -3536,6 +3621,7 @@ export function useTaskManager(
       cancelDraftTimers();
       if (controlledImageStore) resetControlledImageStore(controlledImageStore);
       draftImageUploads?.dispose();
+      stashedHistoryRef.current.clear();
       clearTasks();
       ordinaryDraftStore.clear();
       tidToUuid.clear();
@@ -3681,8 +3767,10 @@ export function useTaskManager(
   const activeHistoryTask =
     activeHistoryTid === null ? undefined : findByTid(activeHistoryTid);
   const activeHistoryUuid = activeHistoryTask?.uuid;
-  const activeHistoryWorkspace =
-    activeHistoryTask?.status === "importable" ? (activeWorkspace ?? "") : "";
+  const activeHistoryWorkspace = historyRequestWorkspace(
+    activeHistoryTask,
+    activeWorkspace,
+  );
   useEffect(() => {
     const tid = activeHistoryTid;
     if (
@@ -3696,11 +3784,9 @@ export function useTaskManager(
     if (controlledOwnerByTidRef.current.has(tid)) return;
     const t = findByTid(tid);
     if (!t) return;
-    if (requestedHistoryRef.current.get(t.uuid) !== activeHistoryWorkspace) {
-      const requested = requestHistory(t, "replace", activeHistoryWorkspace);
-      if (!requested) return;
-      commitTask(t.uuid, requested, "if-present");
-    }
+    const requested = ensureHistory(t, activeHistoryWorkspace);
+    if (!requested) return;
+    if (requested !== t) commitTask(t.uuid, requested, "if-present");
     flushOutbox(tid);
   }, [
     connected,
@@ -3711,7 +3797,7 @@ export function useTaskManager(
     tombstoned,
     ui.history,
     commitTask,
-    requestHistory,
+    ensureHistory,
     flushOutbox,
   ]);
 

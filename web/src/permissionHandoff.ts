@@ -7,7 +7,8 @@ export function permissionAwaitingAgent(
   task: TaskState,
 ): PermissionPromptState | undefined {
   const submitted = task.submittedPermission;
-  if (!submitted || !task.alive) return undefined;
+  if (!submitted || !task.alive || task.pendingPermission === undefined)
+    return undefined;
   const block = task.blocks.get(
     task.itemIdMap.get(submitted.toolUseId) ?? submitted.toolUseId,
   );

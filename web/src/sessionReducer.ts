@@ -309,6 +309,7 @@ function reduceSessionInitBootstrap(
     agent: msg.agent,
     agent_name: msg.agent_name,
   });
+  t.livePermissionMode = undefined;
   t.sessionStatus = null;
   t.compactOutputChars = null;
   t.turnWorking = false;
@@ -372,24 +373,17 @@ function reduceSystemStatus(
       ? msg.status
       : null;
   const compactOutputChars = status ? (msg.compact_output_chars ?? null) : null;
-  const permission = msg.permission_mode;
+  const permission = msg.permission_mode || s.livePermissionMode;
   if (
-    permission &&
-    s.sessionInfo &&
-    permission !== s.sessionInfo.permission_mode
-  ) {
-    const t = b.object(s);
-    t.sessionInfo = b.object(s.sessionInfo);
-    t.sessionInfo.permission_mode = permission;
-    t.sessionStatus = status;
-    t.compactOutputChars = compactOutputChars;
-    return t;
-  }
-  if (s.sessionStatus === status && s.compactOutputChars === compactOutputChars)
+    s.sessionStatus === status &&
+    s.compactOutputChars === compactOutputChars &&
+    s.livePermissionMode === permission
+  )
     return s;
   const t = b.object(s);
   t.sessionStatus = status;
   t.compactOutputChars = compactOutputChars;
+  t.livePermissionMode = permission;
   return t;
 }
 
@@ -1487,6 +1481,7 @@ export function replaceHistoryBoundaryIn(
   s: SessionState,
   event: AgnosticEvent & { history_boundary?: HistoryBoundary },
   seq: number,
+  invalidatePreview: boolean,
 ): SessionState {
   const boundary =
     event.type === "cydo/boundary_patch"
@@ -1568,7 +1563,7 @@ export function replaceHistoryBoundaryIn(
   const t = b.object(s);
   t.replacementEvents = b.map(t.replacementEvents);
   t.replacementEvents.set(seq, event);
-  return invalidateUndoPreviewIn(b, t);
+  return invalidatePreview ? invalidateUndoPreviewIn(b, t) : t;
 }
 
 function reduceItemStartedUserMessage(
@@ -2532,8 +2527,9 @@ export function reduceMessageIn(
   skip = false,
 ): SessionState {
   validateHistoryReferences(msg, seq, refs);
+  if (skip) return s;
   const state = msg.type === "process/stderr" ? s : beginStoredFrame(b, s, seq);
-  return skip ? state : reduceEvent(b, state, msg, seq, ts, refs);
+  return reduceEvent(b, state, msg, seq, ts, refs);
 }
 
 function reduceEvent(
@@ -2863,7 +2859,7 @@ export function replaceHistoryBoundary(
   seq: number,
 ): SessionState {
   const batch = new WriteBatch();
-  const next = replaceHistoryBoundaryIn(batch, s, event, seq);
+  const next = replaceHistoryBoundaryIn(batch, s, event, seq, true);
   batch.close();
   return next;
 }

@@ -744,6 +744,7 @@ describe("permission prompt responses", () => {
         capabilities: testTaskCapabilities,
         ...makeTaskState(tid, true, false, "Permission task", true),
         status: "active" as const,
+        pendingPermission: null,
         submittedPermission: {
           draft: { reasonOpen: false, reason: "" },
           toolUseId,

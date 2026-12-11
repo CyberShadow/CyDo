@@ -74,7 +74,8 @@ describe("session/status reducer", () => {
     });
 
     expect(next.sessionStatus).toBe("compacting");
-    expect(next.sessionInfo?.permission_mode).toBe("acceptEdits");
+    expect(next.sessionInfo?.permission_mode).toBe("default");
+    expect(next.livePermissionMode).toBe("acceptEdits");
     expect(next.messages).toHaveLength(0);
   });
 
@@ -109,7 +110,8 @@ describe("session/status reducer", () => {
     expect(next.sessionStatus).toBeNull();
     expect(next.compactOutputChars).toBeNull();
     expect(next.messages.some((m) => m.subtype === "status")).toBe(false);
-    expect(next.sessionInfo?.permission_mode).toBe("acceptEdits");
+    expect(next.sessionInfo?.permission_mode).toBe("default");
+    expect(next.livePermissionMode).toBe("acceptEdits");
   });
 
   it("preserves unknown status strings as transient UI text", () => {

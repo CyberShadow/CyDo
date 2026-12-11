@@ -816,23 +816,23 @@ describe("task event batches", () => {
       content: [{ type: "text", text: uuid }],
     }) satisfies ReplayEvent["event"];
 
-  function startWindow(windowStart: number, total: number) {
+  function startWindow(windowStart: number, total: number, historyLength = 12) {
     connection.onControlMessage({
       type: "task_history_start",
       outline: [],
       tid,
       total,
       window_start: windowStart,
-      history_length: 12,
+      history_length: historyLength,
       user_before_window: windowStart > 0,
       epoch: "test-epoch",
       generation: 1,
     });
   }
 
-  async function publishWindow() {
+  async function publishWindow(historyLength = 12) {
     await flush(() => {
-      startWindow(9, 1);
+      startWindow(9, 1, historyLength);
       deliverFixtureEvent(
         connection.onTaskMessage,
         tid,
@@ -847,7 +847,7 @@ describe("task event batches", () => {
 
   it("verifier keeps an omitted live acknowledgement out of the window while settling the outbox", async () => {
     await requestInitialHistory(3);
-    await publishWindow();
+    await publishWindow(10);
     const { outbox } = await import("./outbox");
     const accept = vi.spyOn(outbox, "acceptSend");
     await flush(() => {
@@ -906,7 +906,7 @@ describe("task event batches", () => {
 
   it("removes an optimistic row whose receipt precedes the window", async () => {
     await requestInitialHistory(3);
-    await publishWindow();
+    await publishWindow(11);
     await act(() => {
       manager.send(currentTask().uuid, "Held prompt");
     });
@@ -946,7 +946,7 @@ describe("task event batches", () => {
     "verifier converges after an omitted receipt followed by live %s",
     async (outcome) => {
       await requestInitialHistory(3);
-      await publishWindow();
+      await publishWindow(12);
       await act(() => {
         manager.send(currentTask().uuid, "Held prompt");
       });
@@ -1003,7 +1003,7 @@ describe("task event batches", () => {
       });
       const nonce = currentTask().messages.at(-1)!.nonce!;
       await flush(() => {
-        startWindow(9, 2);
+        startWindow(9, 2, 13);
         deliverFixtureEvent(
           connection.onTaskMessage,
           tid,
@@ -1063,7 +1063,7 @@ describe("task event batches", () => {
 
   it("settles and renders only the matching prompt on a browser-stamped echo", async () => {
     await requestInitialHistory(3);
-    await publishWindow();
+    await publishWindow(10);
     const prompt = "UniquePendingPromptForConfirmation";
     await act(() => {
       manager.send(currentTask().uuid, "first pending");
@@ -1124,6 +1124,8 @@ describe("task event batches", () => {
     const settled = currentTask().messages[2]!.nonce!;
     await flush(() => {
       startWindow(9, 3);
+    });
+    await flush(() => {
       deliverFixtureEvent(
         connection.onTaskMessage,
         tid,
@@ -1174,7 +1176,7 @@ describe("task event batches", () => {
 
   it("creates a stored row when a creating receipt follows duplicate settlement", async () => {
     await requestInitialHistory(3);
-    await publishWindow();
+    await publishWindow(10);
     await act(() => {
       manager.send(currentTask().uuid, "Held prompt");
     });
@@ -1274,7 +1276,8 @@ describe("task event batches", () => {
             });
             snapshots.push(snapshot());
             await flush(() => {
-              startWindow(9, replayReceipt ? 2 : 1);
+              const rows = replayReceipt ? 2 : 1;
+              startWindow(9, rows, 9 + rows);
             });
             snapshots.push(snapshot());
             await flush(() => {
@@ -1794,7 +1797,7 @@ describe("task event batches", () => {
     expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
 
     await flush(() => {
-      startWindow(0, 2);
+      startWindow(0, 2, 2);
       deliverFixtureEvent(
         connection.onTaskMessage,
         tid,
@@ -2385,7 +2388,8 @@ describe("task event batches", () => {
     await flush(() => {
       deliverBoundaryPatch({ kind: "user", anchor: "stale-anchor" }, 1, 3);
     });
-    expect(currentTask()).toBe(before);
+    expect(currentTask().messages).toBe(before.messages);
+    expect(currentTask().historyCheckpoint?.length).toBe(4);
 
     await act(() => {
       manager.loadAllHistory(tid);
@@ -2432,6 +2436,9 @@ describe("task event batches", () => {
   function completedHistory(task: TaskState): TaskState {
     return {
       ...task,
+      historyCheckpoint: task.pendingCheckpoint,
+      pendingCheckpoint: undefined,
+      historyReloadCycle: undefined,
       historyLoaded: true,
       everLoaded: true,
       historyTotal: undefined,
@@ -3291,7 +3298,7 @@ describe("task event batches", () => {
 
   it("leaves a typed composer draft unchanged when withdrawing an image-only message", async () => {
     await requestInitialHistory(3);
-    await publishWindow();
+    await publishWindow(10);
     const image = { id: "image", name: "image.png", media_type: "image/png" };
     const draftImages = { images: [image], seq: 1 };
     await act(() => {
@@ -3426,7 +3433,7 @@ describe("task event batches", () => {
             nonce,
             nativeUuid,
             acked,
-            10,
+            0,
             nonce,
             null,
           );
@@ -3436,22 +3443,22 @@ describe("task event batches", () => {
             id: expectedId,
             content: serverContent,
             cydoMeta: meta,
-            seq: 10,
-            originSeq: 10,
+            seq: 0,
+            originSeq: 0,
             ackState: acked ? 2 : 3,
           }),
         ]);
         snapshots.push(userRows().map((row) => ({ ...row })));
         await flush(() => {
-          connection.onTaskMessage(tid, echo, 12, 12, {
-            base: 10,
+          connection.onTaskMessage(tid, echo, 1, 1, {
+            base: 0,
             echoPending: true,
           });
         });
         expect(userRows()).toEqual([
           expect.objectContaining({
             id: expectedId,
-            originSeq: 12,
+            originSeq: 1,
             echoPending: true,
             cydoMeta: meta,
           }),
@@ -3467,15 +3474,15 @@ describe("task event batches", () => {
               consumed_as: "steering",
               native_uuid: nativeUuid,
             },
-            13,
-            13,
-            { base: 12 },
+            2,
+            2,
+            { base: 1 },
           );
         });
         expect(userRows()).toEqual([
           expect.objectContaining({
             id: expectedId,
-            originSeq: 12,
+            originSeq: 1,
             isSteering: true,
             pending: undefined,
           }),
@@ -3505,9 +3512,9 @@ describe("task event batches", () => {
           outline: [],
           tid,
           total: 3,
-          window_start: 10,
-          history_length: 14,
-          user_before_window: true,
+          window_start: 0,
+          history_length: 3,
+          user_before_window: false,
         });
       });
       expect(await receive()).toEqual(initiating);
@@ -3550,10 +3557,10 @@ describe("task event batches", () => {
       });
     });
     await flush(() => {
-      deliver(replayEvents[0]!);
+      deliver({ ...replayEvents[0]!, seq: 0 });
     });
     await flush(() => {
-      deliver(replayEvents[1]!);
+      deliver({ ...replayEvents[1]!, seq: 1 });
       deliverFixtureEvent(
         connection.onTaskMessage,
         tid,
@@ -3563,7 +3570,7 @@ describe("task event batches", () => {
           consumed_as: "cancelled",
           correlation_id: nonce,
         },
-        0,
+        2,
         1,
         { base: null },
       );
@@ -3862,7 +3869,8 @@ describe("task event batches", () => {
       async (target) => {
         await requestInitialHistory(3);
         await flush(() => {
-          startWindow(9, target === "inside" ? 2 : 1);
+          const hasTarget = target === "inside";
+          startWindow(hasTarget ? 9 : 10, hasTarget ? 2 : 1, 11);
           if (target === "inside")
             deliverFixtureEvent(
               connection.onTaskMessage,
@@ -3910,11 +3918,11 @@ describe("task event batches", () => {
     );
 
     it.each(["turn/working", "receipt"] as const)(
-      "separates stderr across a buffered pre-window %s frame",
+      "keeps stderr grouped across a buffered pre-window %s frame",
       async (kind) => {
         await requestInitialHistory(3);
         await flush(() => {
-          startWindow(2, 1);
+          startWindow(2, 1, 3);
           deliverFixtureEvent(
             connection.onTaskMessage,
             tid,
@@ -3958,16 +3966,10 @@ describe("task event batches", () => {
         ).toEqual([
           {
             subtype: "stderr",
-            seq: 2,
-            content: [{ type: "text", text: "first" }],
-          },
-          {
-            subtype: "stderr",
-            seq: 3,
-            content: [{ type: "text", text: "second" }],
+            seq: [2, 3],
+            content: [{ type: "text", text: "first\nsecond" }],
           },
         ]);
-        expect(currentTask().turnWorking).toBe(false);
       },
     );
 

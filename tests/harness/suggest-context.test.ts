@@ -60,7 +60,7 @@ harnessTest(
   "suggestion history includes the final assistant reply with inline options",
   {},
   async ({ client, agentType, backend }) => {
-    const { conversation, directory } = await traceConversation(
+    const { conversation, directory, tid, traceId } = await traceConversation(
       client,
       agentType,
       backend.env.XDG_DATA_HOME!,
@@ -81,6 +81,16 @@ harnessTest(
       JSON.parse(readFileSync(join(directory, "meta.json"), "utf8")).format,
       2,
     );
+    const offset = client.frames.length;
+    client.disconnect();
+    await client.reconnect();
+    await client.waitForHistory();
+    assert.ok(
+      client.frames.slice(offset).some(
+        (frame) => "type" in frame && frame.type === "task_history_resume" && frame.tid === tid,
+      ),
+    );
+    assert.equal(client.tasks.get(tid)?.suggestionTraceId, traceId);
   },
 );
 

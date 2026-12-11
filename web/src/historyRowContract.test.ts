@@ -450,7 +450,7 @@ it.each(
             tid: 1,
             total: split,
             window_start: cut,
-            history_length: frames.at(-1)!.seq + 1,
+            history_length: selected[split]?.seq ?? frames.at(-1)!.seq + 1,
             user_before_window: cut > 0,
             epoch: "test-epoch",
             generation: 1,

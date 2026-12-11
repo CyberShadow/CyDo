@@ -88,14 +88,20 @@ export class HarnessClient {
   }
 
   private createHistoryRequests() {
-    return new HistoryRequests((tid, options) => {
+    return new HistoryRequests((tid, allowResume, options) => {
+      const state = this.tasks.get(tid)?.resume;
+      const resume =
+        allowResume && state?.phase === "awaiting"
+          ? state.candidate.history.historyCheckpoint
+          : undefined;
       this.send({
         type: "request_history",
         tid,
         max_events: options?.maxEvents,
         start_before: options?.startBefore,
+        ...(resume && { resume }),
       });
-      this.model.requestHistory(tid);
+      this.model.requestHistory(tid, resume ? "resume" : "replace");
     });
   }
 
@@ -127,12 +133,12 @@ export class HarnessClient {
               this.received.push(msg);
               this.control(msg);
             },
-            onTaskMessage: (tid, event, seq, ts, refs) => {
+            onTaskMessage: (tid, event, seq, ts, refs, cursor) => {
               this.received.push(
                 seq === undefined ? { tid, event } : { tid, event, seq },
               );
               if (!this.historyRequests.isDeleted(tid))
-                this.model.applyEvent(tid, event, seq, ts, refs);
+                this.model.applyEvent(tid, event, seq, ts, refs, cursor);
             },
             onUnconfirmedUserMessage: (
               tid,
@@ -174,31 +180,39 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
+    this.historyRequests.receive(msg);
+    const historyTid =
+      msg.type === "task_history_end" ||
+      (msg.type === "error" && msg.operation === "request_history")
+        ? msg.tid
+        : undefined;
+    if (historyTid !== undefined) {
+      if (!this.historyRequests.isDeleted(historyTid))
+        this.model.applyControl(msg);
+      this.historyRequests.settled(
+        historyTid,
+        msg.type === "error" ? msg.message : undefined,
+      );
+    }
     const expected = this.expectedServerError;
     if (msg.type === "error" && expected?.matches(msg)) {
       this.expectedServerError = undefined;
       expected.receive(msg);
       return;
     }
-    if (msg.type === "error" && msg.operation === "request_history") {
-      if (!this.historyRequests.isDeleted(msg.tid))
-        this.model.applyControl(msg);
-      this.historyRequests.reject(msg.tid, msg.message);
-      return;
-    }
-    if (msg.type === "task_history_end") {
-      this.historyRequests.complete(msg.tid, () => {
-        this.model.applyControl(msg);
-      });
-      return;
-    }
-    if (msg.type === "task_history_start") {
-      this.historyRequests.start(msg.tid);
+    if (historyTid !== undefined) return;
+    if (
+      msg.type === "task_history_start" ||
+      msg.type === "task_history_resume"
+    ) {
       if (this.historyRequests.isDeleted(msg.tid)) return;
     }
     this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":
+        for (const entry of msg.tasks)
+          if (this.tasks.get(entry.tid)?.resume?.phase === "awaiting")
+            this.historyRequests.subscribe(entry.tid);
         this.ready ||= msg.complete;
         break;
       case "task_created": {
@@ -212,7 +226,7 @@ export class HarnessClient {
           this.atomicCreates.delete(msg.correlation_id)
         ) {
           this.historyRequests.expectReply(msg.tid);
-          this.model.requestHistory(msg.tid);
+          this.model.requestHistory(msg.tid, "replace");
         } else {
           this.historyRequests.subscribe(msg.tid);
         }
@@ -501,10 +515,10 @@ export class HarnessClient {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingAskUser!;
     const correlation_id = crypto.randomUUID();
-    this.tasks.set(tid, {
-      ...task,
+    this.model.update(tid, (state) => ({
+      ...state,
       pendingAskUser: { ...pending, draft, pendingDraftEdit: correlation_id },
-    });
+    }));
     this.send({
       type: "set_ask_user_draft",
       tid,
@@ -534,14 +548,14 @@ export class HarnessClient {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingPermission!;
     const correlation_id = crypto.randomUUID();
-    this.tasks.set(tid, {
-      ...task,
+    this.model.update(tid, (state) => ({
+      ...state,
       pendingPermission: {
         ...pending,
         draft,
         pendingDraftEdit: correlation_id,
       },
-    });
+    }));
     this.send({
       type: "set_permission_draft",
       tid,
@@ -706,7 +720,7 @@ export class HarnessClient {
     this.assertHealthy();
     for (const diagnostic of this.model.unknownAgentData())
       this.priorDiagnostics.add(diagnostic);
-    this.model = new TaskModel();
+    this.model = new TaskModel(this.model.stashHistory());
     this.historyRequests = this.createHistoryRequests();
     this.ready = false;
     this.close();

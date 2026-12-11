@@ -31,7 +31,7 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
         : reduceMessage(state, op.event, op.seq, op.ts, op.refs);
     case "boundary":
       return batch
-        ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq)
+        ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq, true)
         : replaceHistoryBoundary(state, op.event, op.seq);
     case "reject":
       return applyTaskControl(state, {

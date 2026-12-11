@@ -63,3 +63,91 @@ test("codex AskUserQuestion with delimiter text shows selected answer", { tag: "
     page.locator(".tool-call .ask-answer", { hasText: "Yes" }),
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
+
+test("keeps an answered prompt hidden while reconnect history is pending", async ({
+  page,
+  context,
+  agentType,
+}) => {
+  let closeSocket: (() => Promise<void>) | undefined;
+  let reconnect = false;
+  let connectRetry: (() => void) | undefined;
+  let resumeTid: number | undefined;
+  let endHeld = false;
+  const held: Array<() => void> = [];
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      if (!reconnect) {
+        socket.connectToServer();
+        closeSocket = () => socket.close();
+        return;
+      }
+      connectRetry = () => {
+        const server = socket.connectToServer();
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.type === "task_history_resume") resumeTid = frame.tid;
+          if (
+            resumeTid !== undefined &&
+            frame.tid === resumeTid &&
+            frame.type === "task_state"
+          )
+            held.push(() => socket.send(payload));
+          else if (held.length > 0) {
+            held.push(() => socket.send(payload));
+            if (frame.tid === resumeTid && frame.type === "task_history_end")
+              endHeld = true;
+          } else socket.send(payload);
+        });
+      };
+    },
+  );
+
+  const timeout = responseTimeout(agentType);
+  const form = page.locator(".ask-user-form");
+  const answer = ".tool-call .ask-answer";
+  await enterSession(page);
+  await sendMessage(
+    page,
+    "call askuserquestion Is the original decision settled?",
+  );
+  await expect(form).toBeVisible({ timeout });
+
+  if (!closeSocket) throw new Error("Missing original WebSocket");
+  reconnect = true;
+  await closeSocket();
+  await expect.poll(() => connectRetry, { timeout }).toBeDefined();
+
+  const peer = await context.newPage();
+  try {
+    await peer.goto(page.url());
+    await expect(peer.locator(".ask-user-form")).toBeVisible({ timeout });
+    await peer.locator(".ask-option-btn", { hasText: "Yes" }).click();
+    await peer.locator(".ask-submit-btn").click();
+    await expect(peer.locator(answer, { hasText: "Yes" })).toBeVisible({
+      timeout,
+    });
+    await expect(peer.locator(".banner-processing:visible")).toHaveCount(0, {
+      timeout,
+    });
+
+    connectRetry!();
+    await expect.poll(() => endHeld, { timeout }).toBe(true);
+    await expect(page.locator(answer, { hasText: "Yes" })).toBeVisible({
+      timeout,
+    });
+    await expect(form).toHaveCount(0);
+    for (const forward of held.splice(0)) forward();
+    await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    await expect(page.locator(answer, { hasText: "Yes" })).toBeVisible({
+      timeout,
+    });
+    await expect(form).toHaveCount(0);
+  } finally {
+    await peer.close();
+  }
+});

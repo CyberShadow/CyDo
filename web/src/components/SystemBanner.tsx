@@ -37,6 +37,7 @@ function actionIcon(icon: string) {
 interface Props {
   isActive?: boolean;
   sessionInfo?: SessionInfo | null;
+  livePermissionMode?: string;
   tid?: number;
   createdByTid?: number;
   modified?: boolean;
@@ -109,6 +110,7 @@ export function isCompactingStatus(status: string): boolean {
 export const SystemBanner = memo(function SystemBanner({
   isActive = true,
   sessionInfo,
+  livePermissionMode,
   tid,
   createdByTid,
   modified,
@@ -503,6 +505,7 @@ export const SystemBanner = memo(function SystemBanner({
           agentDisplayName={agentDisplayName}
           poolAgentLabel={poolAgentLabel}
           sessionInfo={sessionInfo}
+          livePermissionMode={livePermissionMode}
           taskType={taskType}
           entryPoint={entryPoint}
           cost={cost}

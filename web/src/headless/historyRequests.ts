@@ -1,38 +1,37 @@
-import { assertHistoryReplyPhase } from "../historyReplyPhase";
+import { HistoryChannel } from "../historyChannel";
+import type { ControlMessage } from "../protocol";
 
 export interface HistoryWindowOptions {
   maxEvents?: number;
   startBefore?: number;
 }
 
-interface HistoryRequest {
-  outstanding: number;
-  started: boolean;
-  deleted?: true;
-  // Replies are atomic replays on a FIFO socket. The server resets its
-  // store before broadcasting task_reload, which adds a replacement request.
-  // The last outstanding reply therefore reflects the latest lineage known
-  // to the client and is sent after the explicit request reaches the server.
-  capture?: (error?: string) => void;
-}
-
 export class HistoryRequests {
-  private readonly requests = new Map<number, HistoryRequest>();
+  private readonly channel = new HistoryChannel();
+  private readonly wanted = new Set<number>();
+  private readonly deleted = new Set<number>();
+  private readonly captures = new Map<number, (error?: string) => void>();
 
   constructor(
     private readonly send: (
       tid: number,
+      allowResume: boolean,
       options?: HistoryWindowOptions,
     ) => void,
   ) {}
 
+  receive(msg: ControlMessage) {
+    this.channel.receive(msg);
+  }
+
   subscribe(tid: number) {
-    if (!this.requests.has(tid)) this.sendRequest(tid);
+    this.wanted.add(tid);
+    this.ensureHistory(tid, true);
   }
 
   reloadSubscribed(tid: number) {
-    if (!this.requests.has(tid)) return;
-    this.sendRequest(tid);
+    // H1 permits a fresh full request on reload even with a reply outstanding.
+    if (this.wanted.has(tid)) this.sendRequest(tid, false);
   }
 
   tryExplicitReload(
@@ -40,69 +39,51 @@ export class HistoryRequests {
     capture: (error?: string) => void,
     options?: HistoryWindowOptions,
   ): boolean {
-    if (this.requests.get(tid)?.outstanding) return false;
-    this.sendRequest(tid, options).capture = capture;
+    if (this.channel.inFlight(tid)) return false;
+    this.wanted.add(tid);
+    this.sendRequest(tid, false, options);
+    this.captures.set(tid, capture);
     return true;
   }
 
-  start(tid: number) {
-    const request = this.requests.get(tid);
-    assertHistoryReplyPhase("start", request, tid);
-    request.started = true;
-  }
-
-  complete(tid: number, finishReplay: () => void) {
-    const request = this.requests.get(tid);
-    assertHistoryReplyPhase("end", request, tid);
-    if (!request.deleted) finishReplay();
-    request.started = false;
-    this.settle(tid, request);
-  }
-
-  reject(tid: number, message: string) {
-    const request = this.requests.get(tid);
-    assertHistoryReplyPhase("error", request, tid);
-    this.settle(tid, request, message);
-  }
-
-  private settle(tid: number, request: HistoryRequest, error?: string) {
-    --request.outstanding;
-    if (request.outstanding > 0) return;
-    const capture = request.capture;
-    request.capture = undefined;
+  settled(tid: number, error?: string) {
+    if (this.channel.inFlight(tid)) return;
+    const capture = this.captures.get(tid);
+    this.captures.delete(tid);
+    this.deleted.delete(tid);
     capture?.(error);
-    if (request.deleted) this.requests.delete(tid);
   }
 
   removeTask(tid: number) {
-    const request = this.requests.get(tid);
-    if (request?.outstanding) request.deleted = true;
-    else this.requests.delete(tid);
+    this.wanted.delete(tid);
+    if (this.channel.inFlight(tid)) this.deleted.add(tid);
   }
 
   isDeleted(tid: number) {
-    return this.requests.get(tid)?.deleted === true;
+    return this.deleted.has(tid);
   }
 
   pendingTids() {
-    return [...this.requests]
-      .filter(([, request]) => request.outstanding > 0)
-      .map(([tid]) => tid);
+    return [...this.wanted, ...this.deleted].filter((tid) =>
+      this.channel.inFlight(tid),
+    );
   }
 
   expectReply(tid: number) {
-    const request: HistoryRequest = this.requests.get(tid) ?? {
-      outstanding: 0,
-      started: false,
-    };
-    ++request.outstanding;
-    this.requests.set(tid, request);
-    return request;
+    this.wanted.add(tid);
+    this.channel.expect(tid, "");
   }
 
-  private sendRequest(tid: number, options?: HistoryWindowOptions) {
-    if (options === undefined) this.send(tid);
-    else this.send(tid, options);
-    return this.expectReply(tid);
+  private ensureHistory(tid: number, allowResume: boolean) {
+    if (!this.channel.covers(tid, "")) this.sendRequest(tid, allowResume);
+  }
+
+  private sendRequest(
+    tid: number,
+    allowResume: boolean,
+    options?: HistoryWindowOptions,
+  ) {
+    this.send(tid, allowResume, options);
+    this.channel.sent(tid, "");
   }
 }

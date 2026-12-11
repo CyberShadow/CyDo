@@ -7,6 +7,8 @@ import {
   sendMessage,
   killSession,
   assistantText,
+  currentTaskTid,
+  responseTimeout,
 } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -453,5 +455,127 @@ test(
       }),
     ).toHaveCount(0);
     expect(readFileSync(testFile, "utf8").trimEnd()).toBe(fourthContent);
+  },
+);
+
+// Claude supports files-only undo through a stored file checkpoint.
+test(
+  "falls back after a stopped peer reverts files while resume is pending",
+  { tag: "@claude-only" },
+  async ({ page, context, backend, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    const file = `${backend.wsDir}/reconnect-file-revert.txt`;
+    let tid: number;
+    let disconnect: (() => Promise<void>) | undefined;
+    let socketCount = 0;
+    let sawResumeRequest = false;
+    let release = false;
+    const pending: (() => void)[] = [];
+    const wire: string[] = [];
+    const faults: string[] = [];
+    page.on("pageerror", (error) => faults.push(error.message));
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        const reconnect = ++socketCount === 2;
+        disconnect = () => socket.close();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            reconnect &&
+            frame.type === "request_history" &&
+            frame.tid === tid &&
+            !release
+          ) {
+            sawResumeRequest ||= frame.resume !== undefined;
+            pending.push(() => server.send(payload));
+            return;
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            reconnect &&
+            frame.tid === tid &&
+            (frame.type === "task_reload" ||
+              frame.type?.startsWith("task_history_"))
+          ) {
+            wire.push(frame.type);
+          }
+          socket.send(payload);
+        });
+      },
+    );
+
+    await enterSession(page);
+    for (const [index, content] of [
+      "original-content",
+      "changed-content",
+    ].entries()) {
+      await sendMessage(page, `create file ${file} with content ${content}`);
+      await expect(assistantText(page, "Done.")).toHaveCount(index + 1, {
+        timeout,
+      });
+    }
+    await killSession(page, agentType);
+    expect(readFileSync(file, "utf8").trimEnd()).toBe("changed-content");
+    tid = currentTaskTid(page);
+
+    const peer = await context.newPage();
+    try {
+      let peerHistoryEnds = 0;
+      await peer.routeWebSocket(
+        (url) => url.pathname === "/_/ws",
+        (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((payload) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.tid === tid && frame.type === "task_history_end")
+              peerHistoryEnds++;
+            socket.send(payload);
+          });
+        },
+      );
+      await peer.goto(page.url());
+      await expect(assistantText(peer, "Done.")).toHaveCount(2, { timeout });
+      const endsBeforeUndo = peerHistoryEnds;
+      await disconnect!();
+      await expect.poll(() => sawResumeRequest, { timeout }).toBe(true);
+
+      await openUndoMenu(
+        peer.locator(".message-wrapper", {
+          has: peer.locator(".user-message", { hasText: "changed-content" }),
+        }),
+      );
+      await chooseUndo(peer, "Undo files only");
+      await expect(peer.locator(".undo-result-banner")).toBeVisible({
+        timeout,
+      });
+      await expect
+        .poll(() => peerHistoryEnds, { timeout })
+        .toBeGreaterThan(endsBeforeUndo);
+      expect(readFileSync(file, "utf8").trimEnd()).toBe("original-content");
+      await expect.poll(() => wire, { timeout }).toContain("task_reload");
+      await expect.poll(() => pending.length, { timeout }).toBe(2);
+
+      release = true;
+      for (const send of pending.splice(0)) send();
+      await expect
+        .poll(() => wire, { timeout })
+        .toEqual([
+          "task_reload",
+          "task_history_start",
+          "task_history_end",
+          "task_history_start",
+          "task_history_end",
+        ]);
+      await expect(assistantText(page, "Done.")).toHaveCount(2, { timeout });
+      await expect(assistantText(peer, "Done.")).toHaveCount(2, { timeout });
+      expect(faults).toEqual([]);
+    } finally {
+      await peer.close();
+    }
   },
 );

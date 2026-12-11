@@ -224,3 +224,98 @@ workspaces:
     });
   });
 });
+
+test.describe("Reconnect during permission handoff", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+    permissions:
+      policy: ask
+      prompt_timeout: 3600
+`,
+  });
+
+  // Claude exposes the permission form and delivers a native tool result after approval.
+  test(
+    "keeps a submitted permission hidden until its reconnect bundle",
+    { tag: "@claude-only" },
+    async ({ page, agentType }) => {
+      const timeout = responseTimeout(agentType);
+      let holdNotifications = false;
+      let close: (() => Promise<void>) | undefined;
+      let readyToResume: (() => void) | undefined;
+      let submitted = false;
+      let resuming = false;
+      let resumed = false;
+      let snapshotHeld = false;
+      let release = false;
+      const held: (() => void)[] = [];
+      await page.routeWebSocket(
+        (url) => url.pathname === "/_/ws",
+        (socket) => {
+          const reconnect = resuming;
+          const server = socket.connectToServer();
+          close = () => socket.close();
+          socket.onMessage((payload) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.type === "permission_prompt_response") {
+              submitted = true;
+              holdNotifications = true;
+            }
+            if (reconnect && frame.type === "request_history" && frame.resume) {
+              readyToResume = () => server.send(payload);
+              return;
+            }
+            server.send(payload);
+          });
+          server.onMessage((payload) => {
+            if (!reconnect && holdNotifications) return;
+            const { type } = JSON.parse(payload.toString());
+            if (resumed && !release) {
+              if (type === "task_state") snapshotHeld = true;
+              held.push(() => socket.send(payload));
+              return;
+            }
+            if (type === "task_history_resume") resumed = true;
+            socket.send(payload);
+          });
+        },
+      );
+
+      await enterSession(page);
+      await sendMessage(
+        page,
+        "run command echo permission-handoff > handoff.md",
+      );
+      const form = page.locator(".permission-prompt-form");
+      await expect(form).toBeVisible({ timeout });
+      await form.locator(".permission-allow-btn").click();
+      await expect.poll(() => submitted).toBe(true);
+      resuming = true;
+      await close!();
+      await expect.poll(() => readyToResume).toBeDefined();
+      await expect(page.locator(".session-loading:visible")).toBeVisible({
+        timeout,
+      });
+      await expect(form).toHaveCount(0);
+      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+      readyToResume!();
+      await expect.poll(() => snapshotHeld, { timeout }).toBe(true);
+      await expect(
+        page.locator(".message.user-message", {
+          hasText: "permission-handoff",
+        }),
+      ).toBeVisible({ timeout });
+      await expect(form).toHaveCount(0);
+      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+      release = true;
+      for (const forward of held.splice(0)) forward();
+      await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+      expect(resumed).toBe(true);
+      await expect(form).toHaveCount(0);
+      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+    },
+  );
+});

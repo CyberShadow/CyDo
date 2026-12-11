@@ -1,3 +1,4 @@
+import { fieldsOfClass, type FieldsOf } from "./taskStateFields";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import type { TaskHistoryStartMessage, TaskReloadMessage } from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
@@ -221,39 +222,139 @@ type TaskResetLifecycle = Pick<
   | "hasPendingQuestion"
 >;
 
+type HistoryFields<C extends "history" | "window" | "carried"> = {
+  [K in FieldsOf<C>]-?: TaskState[K];
+};
+
+export type HistoryProjection = HistoryFields<"history" | "window">;
+
+function splitOutboxRows(messages: TaskState["messages"]) {
+  const outboxRows: DisplayMessage[] = [];
+  const historyRows: DisplayMessage[] = [];
+  for (const row of messages) {
+    (isOutboxOwnedUserInput(row) ? outboxRows : historyRows).push(row);
+  }
+  return {
+    historyRows: outboxRows.length ? historyRows : messages,
+    outboxRows,
+  };
+}
+
+function emptyHistoryProjection(task: TaskState): HistoryFields<"history"> {
+  return {
+    messages: splitOutboxRows(task.messages).outboxRows,
+    streamingMessageCount: 0,
+    lastStderrRowId: undefined,
+    replacementEvents: new Map(),
+    sessionInfo: null,
+    historyIdentity: undefined,
+    totalCost: undefined,
+    storedSubmissions: undefined,
+    trackedFiles: new Map(),
+    trackedEditPathsByToolUseId: new Map(),
+    blocks: new Map(),
+    itemIdMap: new Map(),
+    itemEnrichments: new Map(),
+  };
+}
+
+export interface StashedHistory {
+  history: HistoryProjection & {
+    historyCheckpoint: NonNullable<TaskState["historyCheckpoint"]>;
+  };
+  carried: HistoryFields<"carried">;
+}
+
+const historyFields = fieldsOfClass("history", "window");
+const carriedFields = fieldsOfClass("carried");
+
+export function stashHistory(task: TaskState): StashedHistory {
+  const { historyCheckpoint } = task;
+  if (!historyCheckpoint)
+    throw new Error("Cannot stash history without a checkpoint");
+  const { historyRows } = splitOutboxRows(task.messages);
+  const history = Object.fromEntries(
+    historyFields.map((field) => [field, task[field]]),
+  ) as HistoryProjection;
+  return {
+    history: { ...history, messages: historyRows, historyCheckpoint },
+    carried: carryHistoryState(task),
+  };
+}
+
+function carryHistoryState(task: TaskState) {
+  return Object.fromEntries(
+    carriedFields.map((field) => [field, task[field]]),
+  ) as HistoryFields<"carried">;
+}
+
+export function stashOf(task: TaskState): StashedHistory | undefined {
+  // Import preview history is resolved in the requested workspace.
+  if (task.status === "importable") return undefined;
+  if (task.resume?.phase === "awaiting") {
+    return {
+      ...task.resume.candidate,
+      carried: carryHistoryState(task),
+    };
+  }
+  return task.historyCheckpoint ? stashHistory(task) : undefined;
+}
+
+export function seedRetainedTask(
+  seeded: TaskState,
+  candidate: StashedHistory,
+): TaskState {
+  return {
+    ...seeded,
+    ...candidate.carried,
+    messages: [],
+    resume: { phase: "awaiting", candidate },
+  };
+}
+
+export function graftHistory(
+  task: TaskState,
+  candidate: StashedHistory,
+): TaskState {
+  if (!task.messages.every(isOutboxOwnedUserInput))
+    throw new Error("Cannot graft history over a loaded transcript");
+  return {
+    ...task,
+    ...candidate.history,
+    driver: candidate.history.historyIdentity?.driver ?? task.driver,
+    agentName: candidate.history.historyIdentity?.agentName ?? task.agentName,
+    messages: task.messages.length
+      ? [...candidate.history.messages, ...task.messages]
+      : candidate.history.messages,
+    historyLoaded: true,
+  };
+}
+
 function resetTaskTimeline(
   task: TaskState,
   lifecycle: TaskResetLifecycle,
 ): TaskState {
   return {
     ...task,
-    messages: task.messages.filter(isOutboxOwnedUserInput),
-    streamingMessageCount: 0,
-    lastStderrRowId: undefined,
-    replacementEvents: new Map(),
-    sessionInfo: null,
+    ...emptyHistoryProjection(task),
     sessionStatus: null,
     compactOutputChars: null,
+    livePermissionMode: undefined,
     turnWorking: false,
-    totalCost: undefined,
-    msgIdCounter: task.msgIdCounter,
+    historyOperations: null,
+    pendingAskUser: undefined,
+    pendingPermission: undefined,
+    historyCheckpoint: undefined,
+    pendingCheckpoint: undefined,
+    resume: undefined,
     historyLoaded: false,
+    submittedPermission: undefined,
     historyTotal: undefined,
     historyReceived: undefined,
-    storedSubmissions: undefined,
-    historyOperations: null,
     error: undefined,
     undoPending: undefined,
     suggestionTraceId: undefined,
     serverDraft: undefined,
-    pendingAskUser: undefined,
-    pendingPermission: undefined,
-    submittedPermission: undefined,
-    trackedFiles: new Map(),
-    trackedEditPathsByToolUseId: new Map(),
-    blocks: new Map(),
-    itemIdMap: new Map(),
-    itemEnrichments: new Map(),
     ...lifecycle,
   };
 }
@@ -280,6 +381,8 @@ export function resetTaskForHistoryReplay(
   return {
     ...reset,
     historyTotal: total,
+    // The full replay snapshot compares capabilities against the same socket’s last state.
+    historyOperations: task.historyOperations,
     historyReceived: 0,
     preReloadDrafts: task.preReloadDrafts,
     error: task.error,
@@ -325,6 +428,12 @@ export function resetTaskForReload(
   };
 }
 
+export function historyHeaderOutline(
+  message: Pick<TaskHistoryStartMessage, "outline">,
+) {
+  return { outlinePrefix: message.outline };
+}
+
 export function beginTaskHistoryReplay(
   task: TaskState,
   message: TaskHistoryStartMessage,
@@ -339,7 +448,7 @@ export function beginTaskHistoryReplay(
     historyRowLineage: { epoch, generation },
     messageIdEpoch: task.messageIdEpoch + (replaced ? 1 : 0),
     historyWindowStart: message.window_start,
-    outlinePrefix: message.outline,
+    ...historyHeaderOutline(message),
     historyLength: message.history_length,
     historyUserBeforeWindow: message.user_before_window,
   };

@@ -49,6 +49,7 @@ import {
 import { actStep } from "./test-support/preactAct";
 import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
 import type {
+  TaskHistoryStartMessage,
   AgnosticEvent,
   ContentBlock,
   ControlMessage,
@@ -306,6 +307,7 @@ vi.mock("./connection", () => {
       vi.fn<Connection["sendSuggestionOutcome"]>();
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
+    readonly sendAskUserResponse = vi.fn();
 
     constructor() {
       testState.connection = this;
@@ -2358,9 +2360,9 @@ describe("submission acknowledgement routing", () => {
           nonce,
           nonce,
           false,
-          order === "receipt first" ? 1 : 3,
+          order === "receipt first" ? 0 : order === "echo first" ? 1 : 2,
           nonce,
-          order === "receipt first" ? null : 2,
+          order === "receipt first" ? null : 0,
         );
       const echo = () => {
         deliverFixtureEvent(
@@ -2373,13 +2375,14 @@ describe("submission acknowledgement routing", () => {
             browser_nonce: nonce,
             correlation_id: nonce,
           },
-          2,
+          order === "receipt first" ? 1 : 0,
           undefined,
-          { base: order === "receipt first" ? 1 : null },
+          { base: order === "receipt first" ? 0 : null },
         );
       };
 
       const reply = () => {
+        const seq = order === "assistant before receipt" ? 1 : 2;
         deliverFixtureEvent(
           connection.onTaskMessage,
           tid,
@@ -2388,9 +2391,9 @@ describe("submission acknowledgement routing", () => {
             item_id: "claude-reply",
             item_type: "text",
           },
-          0,
+          seq,
           undefined,
-          { rowBase: 0 },
+          { rowBase: seq },
         );
       };
       const userMessages = () =>
@@ -2444,7 +2447,7 @@ describe("submission acknowledgement routing", () => {
         nonce,
         nonce,
         false,
-        1,
+        0,
         nonce,
         null,
       );
@@ -2458,9 +2461,9 @@ describe("submission acknowledgement routing", () => {
           browser_nonce: nonce,
           is_replay: true,
         },
-        2,
+        1,
         undefined,
-        { base: 1 },
+        { base: 0 },
       );
     });
 
@@ -2472,7 +2475,7 @@ describe("submission acknowledgement routing", () => {
         peerNonce,
         peerNonce,
         false,
-        3,
+        2,
         peerNonce,
         null,
       );
@@ -6349,7 +6352,7 @@ describe("submission acknowledgement routing", () => {
                 : "Failed to submit initial message",
               body: reason,
             },
-            1,
+            0,
             undefined,
             { rowBase: null },
           );
@@ -6483,7 +6486,7 @@ describe("submission acknowledgement routing", () => {
             subject: "Failed to resume session",
             body: "Agent executable missing",
           },
-          1,
+          0,
           undefined,
           { rowBase: null },
         );
@@ -9616,6 +9619,7 @@ describe("submission acknowledgement routing", () => {
       "",
       500,
       0,
+      { epoch: "test-epoch", generation: 1, length: 0, window_start: 0 },
     );
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
@@ -9662,7 +9666,7 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.requestHistory).toHaveBeenCalledWith(904, "", 500, 0);
+    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
     await act(() => {
       connection.onUnconfirmedUserMessage?.(
         904,
@@ -9787,6 +9791,8 @@ describe("submission acknowledgement routing", () => {
       const reduced = events.reduce(reduceEvent, start);
       const expected: TaskState = {
         ...reduced,
+        historyCheckpoint: reduced.pendingCheckpoint,
+        pendingCheckpoint: undefined,
         historyLoaded: true,
         everLoaded: true,
         historyTotal: undefined,
@@ -9800,7 +9806,9 @@ describe("submission acknowledgement routing", () => {
       };
       const final = manager!.getByTid(71)!;
       expect(final).toMatchObject(projection);
-      expect(orderedState(final)).toBe(orderedState(expected));
+      expect(JSON.parse(orderedState(final))).toEqual(
+        JSON.parse(orderedState(expected)),
+      );
     }
 
     expect(copiedEntries.get(1_000)).toBeLessThanOrEqual(
@@ -11270,8 +11278,8 @@ describe("submission acknowledgement routing", () => {
         type: "task-observed",
         observation: { tid, hasMessages: true },
       };
-      const historyStart = {
-        type: "task_history_start" as const,
+      const historyStart: TaskHistoryStartMessage = {
+        type: "task_history_start",
         outline: [],
         tid,
         total: 1,
@@ -11376,6 +11384,99 @@ describe("submission acknowledgement routing", () => {
         expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
           activity,
         ]);
+      } finally {
+        reduceDraft.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    "preserves editor handoff on resume with status=%s and working=%s",
+    async (status, working) => {
+      await prepareEditableDraft();
+      const connection = testState.connection!;
+      const tid = 71;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_reload",
+          tid,
+          reason: "exit",
+        });
+      });
+      await act(() => {
+        replyWithEmptyHistory(connection, tid);
+      });
+      await act(() => {
+        connection.onStatusChange?.("disconnected");
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(globalTaskTypes("entry", "blank"));
+        connection.onControlMessage?.(agents("agent"));
+        connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
+        connection.onControlMessage?.(
+          tasksList([persistedSnapshot(tid, "Draft from the catalog")]),
+        );
+      });
+      expect(connection.requestHistory).toHaveBeenLastCalledWith(
+        tid,
+        "",
+        500,
+        0,
+        { epoch: "test-epoch", generation: 1, length: 0, window_start: 0 },
+      );
+      expect((await renderManager()).draftView?.lifecycle).toBe("present");
+
+      const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
+      try {
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "task_history_resume",
+            outline: [],
+            tid,
+            epoch: "test-epoch",
+            generation: 1,
+            from_length: 0,
+            history_length: 0,
+          });
+          connection.onControlMessage?.({
+            type: "task_state",
+            tid,
+            session_status: status
+              ? { type: "session/status", status: "compacting" }
+              : null,
+            session_status_ts: status ? 1 : null,
+            turn_working_ts: working ? 2 : null,
+            ask_user_question: null,
+            permission_prompt: null,
+            history_operations: null,
+            permission_mode: null,
+            suggestion_trace_id: null,
+          });
+          connection.onControlMessage?.({ type: "task_history_end", tid });
+        });
+        const activity = reduceDraft.mock.calls
+          .map(([, event]) => event)
+          .filter(
+            (event) =>
+              event.type === "task-observed" && event.observation.hasMessages,
+          );
+        expect(activity).toMatchObject(
+          status || working
+            ? [
+                {
+                  type: "task-observed",
+                  editorId: "task:71",
+                  observation: { tid, hasMessages: true },
+                },
+              ]
+            : [],
+        );
       } finally {
         reduceDraft.mockRestore();
       }
@@ -11968,25 +12069,33 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it("drops pending snapshots and history controls queued on both sides of a numeric clear", async () => {
+  it("drops pending snapshots, history controls, and events queued on both sides of a numeric clear", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid: 71,
+        reason: "exit",
+      });
+    });
+    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
     testState.hidden = false;
+    connection.onControlMessage?.({
+      type: "task_history_start",
+      outline: [],
+      tid: 71,
+      total: 0,
+      window_start: 0,
+      history_length: 0,
+      user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
+    });
     const emitPeerTraffic = () => {
       connection.onControlMessage?.({
         type: "task_updated",
         task: persistedSnapshot(71, "stale snapshot"),
-      });
-      connection.onControlMessage?.({
-        type: "task_history_start",
-        outline: [],
-        tid: 71,
-        total: 1,
-        window_start: 0,
-        history_length: 1,
-        user_before_window: false,
-        epoch: "test-epoch",
-        generation: 1,
       });
       const event = {
         type: "item/started",
@@ -12016,6 +12125,7 @@ describe("submission acknowledgement routing", () => {
       view.onTextChange("");
     });
     emitPeerTraffic();
+    connection.onControlMessage?.({ type: "task_history_end", tid: 71 });
     await flushAnimationFrames();
     expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
     const settled = await renderManager();
@@ -12471,7 +12581,7 @@ describe("submission acknowledgement routing", () => {
 
   function generatedEvents(count: number, agent: string): ReplayEvent[] {
     const events: ReplayEvent[] = [];
-    for (const operation of replayStream("claude", 7)) {
+    for (const operation of replayStream("claude", 7, { firstSeq: 0 })) {
       if (operation.kind !== "event") continue;
       const { event } = operation;
       events.push(

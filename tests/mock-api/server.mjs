@@ -6,7 +6,7 @@
 
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import {
   matchPattern,
   matchesContext,
@@ -15,6 +15,9 @@ import {
   geminiTextBlocks,
   matchUsageHeadersFixture,
   stallBeforeHeaders,
+  historyResumeText,
+  holdHistoryResume,
+  holdResponseUntilFile,
   stallOnFollowupMarker,
   waitForBackgroundCommandsRelease,
 } from "./patterns.mjs";
@@ -67,6 +70,7 @@ function streamTextResponse(
   text,
   model = "claude-sonnet-4-20250514",
   stopReason = "end_turn",
+  hold = false,
 ) {
   const msgId = nextMsgId();
   sseEvent(res, "message_start", {
@@ -82,27 +86,56 @@ function streamTextResponse(
       usage: { input_tokens: 10, output_tokens: 1 },
     },
   });
-  sseEvent(res, "content_block_start", {
-    type: "content_block_start",
-    index: 0,
-    content_block: { type: "text", text: "" },
-  });
-  sseEvent(res, "content_block_delta", {
-    type: "content_block_delta",
-    index: 0,
-    delta: { type: "text_delta", text },
-  });
-  sseEvent(res, "content_block_stop", {
-    type: "content_block_stop",
-    index: 0,
-  });
-  sseEvent(res, "message_delta", {
-    type: "message_delta",
-    delta: { stop_reason: stopReason, stop_sequence: null },
-    usage: { output_tokens: text.length },
-  });
-  sseEvent(res, "message_stop", { type: "message_stop" });
-  res.end();
+  const openBlock = (index) =>
+    sseEvent(res, "content_block_start", {
+      type: "content_block_start",
+      index,
+      content_block: { type: "text", text: "" },
+    });
+  const writeDelta = (index, text) =>
+    sseEvent(res, "content_block_delta", {
+      type: "content_block_delta",
+      index,
+      delta: { type: "text_delta", text },
+    });
+  const closeBlock = (index) =>
+    sseEvent(res, "content_block_stop", {
+      type: "content_block_stop",
+      index,
+    });
+  const finish = (index) => {
+    closeBlock(index);
+    sseEvent(res, "message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { output_tokens: text.length },
+    });
+    sseEvent(res, "message_stop", { type: "message_stop" });
+    res.end();
+  };
+  const streamBlock = (index) => {
+    openBlock(index);
+    if (hold)
+      holdHistoryResume(
+        res,
+        (chunk) => writeDelta(index, chunk),
+        () => finish(index),
+      );
+    else {
+      writeDelta(index, text);
+      finish(index);
+    }
+  };
+  if (hold === "echo") {
+    holdResponseUntilFile(res, "history-resume-prefix.release", () => streamBlock(0));
+  } else if (hold && res.socket?.server !== piServer) {
+    // Claude emits its initial transcript mirror as it starts streaming.
+    // Finish delivering this context before opening the resumable text block.
+    openBlock(0);
+    writeDelta(0, "Preparing streamed reply");
+    closeBlock(0);
+    holdResponseUntilFile(res, "history-resume-prefix.release", () => streamBlock(1));
+  } else streamBlock(0);
 }
 
 // A thinking-block signature carrying the server's block_kind tag. Real
@@ -642,6 +675,7 @@ async function oaiStreamTextResponse(
   text,
   totalTokensOverride,
   reasoningSummary,
+  hold = false,
 ) {
   const respId = nextRespId();
   const msgId = nextMsgId();
@@ -693,7 +727,9 @@ async function oaiStreamTextResponse(
     });
   }
   const outputIndex = reasoningSummary ? 1 : 0;
-  oaiStreamTextItem(res, msgId, text, outputIndex);
+  const streamed = oaiStreamTextItem(res, msgId, text, outputIndex, hold);
+  if (streamed) await streamed;
+  if (res.destroyed) return;
   oaiSseEvent(res, "response.completed", {
     type: "response.completed",
     response: {
@@ -710,7 +746,7 @@ async function oaiStreamTextResponse(
   res.end();
 }
 
-function oaiStreamTextItem(res, msgId, text, outputIndex) {
+function oaiStreamTextItem(res, msgId, text, outputIndex, hold = false) {
   oaiSseEvent(res, "response.output_item.added", {
     type: "response.output_item.added",
     output_index: outputIndex,
@@ -721,20 +757,33 @@ function oaiStreamTextItem(res, msgId, text, outputIndex) {
       content: [],
     },
   });
-  oaiSseEvent(res, "response.output_text.delta", {
-    type: "response.output_text.delta",
-    delta: text,
-  });
-  oaiSseEvent(res, "response.output_item.done", {
-    type: "response.output_item.done",
-    output_index: outputIndex,
-    item: {
-      type: "message",
-      role: "assistant",
-      id: msgId,
-      content: [{ type: "output_text", text }],
-    },
-  });
+  const writeDelta = (delta) =>
+    oaiSseEvent(res, "response.output_text.delta", {
+      type: "response.output_text.delta",
+      delta,
+    });
+  const finish = () => {
+    oaiSseEvent(res, "response.output_item.done", {
+      type: "response.output_item.done",
+      output_index: outputIndex,
+      item: {
+        type: "message",
+        role: "assistant",
+        id: msgId,
+        content: [{ type: "output_text", text }],
+      },
+    });
+  };
+  if (hold)
+    return new Promise((resolve) => {
+      holdHistoryResume(res, writeDelta, () => {
+        finish();
+        resolve();
+      });
+      res.once("close", resolve);
+    });
+  writeDelta(text);
+  finish();
 }
 
 function oaiStreamLegacyMalformedTextResponse(res, text, totalTokensOverride) {
@@ -1357,6 +1406,17 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (!isToolOutput && intent?.type === "history_resume") {
+      void oaiStreamTextResponse(
+        res,
+        historyResumeText,
+        undefined,
+        undefined,
+        true,
+      );
+      return;
+    }
+
     if (intentText === "hold turn for rejected steer") {
       if (rejectedSteerCarrier)
         throw new Error("The mock already holds a steer carrier response");
@@ -1727,19 +1787,6 @@ function attachDangerousToolUseVerdicts(res) {
 }
 
 const piRetriedPrompts = new Set();
-
-function holdResponseUntilFile(res, filename, respond) {
-  const workspace = "/tmp/cydo-test-workspace";
-  const marker = `${workspace}/${filename}`;
-  const release = () => {
-    if (!existsSync(marker) || res.writableEnded || res.destroyed) return;
-    watcher.close();
-    respond();
-  };
-  const watcher = watch(workspace, release);
-  res.once("close", () => watcher.close());
-  release();
-}
 
 function handlePiFixture(res, prompt, model) {
   const text = prompt?.replace(/\n+\[\/SYSTEM\]\s*$/, "").trimEnd();
@@ -2183,7 +2230,11 @@ function handleMessages(req, res) {
       intent.text = `image received: ${details.join(", ")}`;
     }
 
-    if (intent.type === "check_context") {
+    if (intent.type === "history_resume_echo") {
+      streamTextResponse(res, historyResumeText, model, undefined, "echo");
+    } else if (intent.type === "history_resume") {
+      streamTextResponse(res, historyResumeText, model, undefined, true);
+    } else if (intent.type === "check_context") {
       const found = matchesContext(parsed, intent.contextChecks);
       streamTextResponse(
         res,
@@ -2333,7 +2384,7 @@ function handleMessages(req, res) {
 // Gemini GenerateContent API (Antigravity CLI / agy)
 // ---------------------------------------------------------------------------
 
-function geminiSend(res, stream, model, parts, totalTokens) {
+function geminiResponse(model, parts, totalTokens, finishReason = "STOP") {
   const promptTokens = 10;
   const candidateTokens =
     totalTokens != null
@@ -2342,14 +2393,14 @@ function geminiSend(res, stream, model, parts, totalTokens) {
           1,
           parts.reduce((sum, p) => sum + (p.text ? p.text.length : 10), 0),
         );
-  const response = {
+  return {
     candidates: [
       {
         content: {
           role: "model",
           parts,
         },
-        finishReason: "STOP",
+        finishReason,
       },
     ],
     usageMetadata: {
@@ -2359,7 +2410,10 @@ function geminiSend(res, stream, model, parts, totalTokens) {
     },
     modelVersion: model,
   };
-  const payload = { response };
+}
+
+function geminiSend(res, stream, model, parts, totalTokens) {
+  const payload = { response: geminiResponse(model, parts, totalTokens) };
   if (stream) {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -2606,6 +2660,24 @@ function handleGeminiGenerateContent(req, res) {
         Connection: "keep-alive",
       });
       // Keep connection open until killed.
+      return;
+    }
+    if (intent.type === "history_resume") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      const write = (response) =>
+        res.write(`data: ${JSON.stringify({ response })}\n\n`);
+      holdHistoryResume(
+        res,
+        (text) => write(geminiResponse(model, [{ text }], undefined, null)),
+        () => {
+          write(geminiResponse(model, []));
+          res.end();
+        },
+      );
       return;
     }
     if (intent.type === "text") {

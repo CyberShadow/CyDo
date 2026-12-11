@@ -389,6 +389,7 @@ export function sessionChrome(task: TaskState) {
     effectiveCwd: task.effectiveCwd,
     resumable: task.resumable,
     sessionInfo: task.sessionInfo,
+    livePermissionMode: task.livePermissionMode,
     status: task.status,
     taskType: task.taskType,
     tid: task.tid,
@@ -502,7 +503,7 @@ export const askDraft = (task: TaskState) => ({
   draft: task.pendingAskUser?.draft,
 });
 export const permissionDraft = (task: TaskState) => ({
-  draft: (task.pendingPermission ?? task.submittedPermission)?.draft,
+  draft: (task.pendingPermission ?? permissionAwaitingAgent(task))?.draft,
 });
 
 export function fileViewerData(task: TaskState) {

@@ -10,7 +10,7 @@ import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
+import { holdHistoryResume, matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -77,6 +77,10 @@ function sendSse(socket, chunks, delayBeforeLast = 0) {
     `Transfer-Encoding: chunked\r\n` +
     `\r\n`;
   socket.write(response);
+  if (typeof chunks === "function") {
+    chunks(writeChunks);
+    return;
+  }
   if (delayBeforeLast === 0) {
     writeChunks(chunks, true);
     return;
@@ -203,6 +207,23 @@ function handleChatCompletions(socket, body) {
 
 function respondToIntent(socket, intent, parsed, userText) {
   const chatId = nextChatId();
+
+  if (intent.type === "history_resume") {
+    const chunk = (delta, finish_reason = null) => ({
+      id: chatId,
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta, finish_reason }],
+    });
+    sendSse(socket, (write) => {
+      write([chunk({ role: "assistant", content: "" })], false);
+      holdHistoryResume(
+        socket,
+        (content) => write([chunk({ content })], false),
+        () => write([chunk({}, "stop"), "[DONE]"], true),
+      );
+    });
+    return;
+  }
 
   if (intent.type === "check_context") {
     const found = matchesContext(parsed, intent.contextChecks);

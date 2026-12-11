@@ -569,6 +569,8 @@ function startHistory(socket: MockWebSocket, tid: number, length: number) {
     total: length,
     window_start: 0,
     history_length: length,
+    epoch: "0123456789abcdef0123456789abcdef",
+    generation: 1,
     user_before_window: false,
   });
 }

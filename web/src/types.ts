@@ -387,7 +387,15 @@ export interface ItemEnrichment {
   spawnedTids?: ReadonlyMap<number, number>;
 }
 
-export type HistoryRequestKind = "replace" | "expand";
+export type HistoryRequestKind = "replace" | "expand" | "resume";
+
+export interface HistoryCheckpoint {
+  epoch: string;
+  generation: number;
+  length: number;
+  window_start: number;
+  cursor?: number;
+}
 
 export type RecoveredDraft = { readonly seq: number; readonly text: string };
 
@@ -404,6 +412,7 @@ export interface TaskState {
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
   sessionStatus?: string | null;
+  livePermissionMode?: string;
   compactOutputChars?: number | null;
   turnWorking: boolean;
   isProcessing: boolean;
@@ -437,11 +446,20 @@ export interface TaskState {
   historyTotal?: number;
   /** Number of history events received so far during loading. */
   historyReceived?: number;
+  historyIdentity?: Pick<TaskState, "driver" | "agentName">;
   historyWindowStart: number;
   outlinePrefix: readonly HistoryOutlineEntry[];
   storedSubmissions?: StoredSubmissions;
   optimisticNonces?: ReadonlySet<string>;
   historyLength: number;
+  historyCheckpoint?: HistoryCheckpoint;
+  pendingCheckpoint?: HistoryCheckpoint;
+  resume?:
+    | {
+        phase: "awaiting";
+        candidate: import("./historyReplayReset").StashedHistory;
+      }
+    | { phase: "applying"; historyLength: number };
   historyUserBeforeWindow: boolean;
   historyWindowRequest?: number;
   historyRequests: readonly HistoryRequestKind[];
@@ -511,7 +529,7 @@ export interface TaskState {
     draft: AskUserQuestionDraft;
     pendingDraftEdit?: string;
   } | null;
-  /** Pending PermissionPrompt from the agent, waiting for Allow/Deny. */
+  /** Pending permission prompt. Undefined until the server establishes it. */
   pendingPermission?: PermissionPromptState | null;
   /** The PermissionPrompt last answered here; shown as sending until the
    *  agent takes the answer (its tool_use block's permission stage). */

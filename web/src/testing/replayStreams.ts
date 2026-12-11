@@ -65,14 +65,16 @@ export function* replayStream(
   {
     windowed = false,
     topLevelSidechain,
+    firstSeq = windowed ? 0 : 1,
     askUserQuestion,
   }: {
     windowed?: boolean;
     topLevelSidechain?: "block" | "turn";
+    firstSeq?: number;
     askUserQuestion?: AskUserQuestionOutcome;
   } = {},
 ): Generator<ReplayOperation> {
-  let seq = windowed ? -1 : 0;
+  let seq = firstSeq - 1;
   const references = replayReferenceRecorder(driver);
   function* emit(
     event: BoundaryEvent,

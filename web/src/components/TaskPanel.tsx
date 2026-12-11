@@ -52,6 +52,7 @@ interface Props {
   taskType?: string;
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
+  livePermissionMode?: string;
   cost?: number;
   createdAt?: number;
   lastActive?: number;
@@ -83,6 +84,7 @@ export function TaskPanel({
   taskType,
   entryPoint,
   sessionInfo,
+  livePermissionMode,
   cost,
   createdAt,
   lastActive,
@@ -315,7 +317,7 @@ export function TaskPanel({
                 )}
                 <div class="task-panel-row">
                   <dt>Permissions</dt>
-                  <dd>{sessionInfo.permission_mode}</dd>
+                  <dd>{livePermissionMode ?? sessionInfo.permission_mode}</dd>
                 </div>
                 {sessionInfo.api_key_source && (
                   <div class="task-panel-row">

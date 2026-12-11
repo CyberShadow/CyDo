@@ -48,19 +48,24 @@ harnessTest(
       .at(-1);
     assert.ok(settledHeader);
 
+    const cursor = client.frames.length;
     client.disconnect();
     await client.reconnect();
-    assert.equal(client.tasks.get(tid)?.blocks.size, 0);
-    const cursor = client.frames.length;
-    assert.deepEqual(historyTexts(await client.reloadHistory(tid)), expected);
-    const [replayHeader, ...extraHeaders] = taskFrames(
-      client,
-      tid,
-      cursor,
-    ).filter((frame) => "type" in frame && frame.type === "task_history_start");
-    assert.ok(replayHeader);
-    assert.equal(extraHeaders.length, 0);
-    assert.equal(replayHeader.generation, settledHeader.generation);
+    await client.waitForHistory();
+    const reconnectFrames = taskFrames(client, tid, cursor);
+    const resumes = reconnectFrames.filter(
+      (frame) => "type" in frame && frame.type === "task_history_resume",
+    );
+    assert.equal(resumes.length, 1);
+    assert.equal(resumes[0]!.generation, settledHeader.generation);
+    assert.ok(
+      !reconnectFrames.some(
+        (frame) => "type" in frame && frame.type === "task_history_start",
+      ),
+    );
+    const resumed = client.tasks.get(tid);
+    assert.ok(resumed?.historyLoaded);
+    assert.deepEqual(historyTexts(resumed), expected);
     await expect(assistantText(view, "release-ready")).toBeVisible();
   },
 );

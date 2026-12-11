@@ -2,12 +2,14 @@ import {
   taskListEntry,
   taskCreatedMessage,
 } from "./testFixtures/controlMessages";
+import { seedRetainedTask, stashHistory, stashOf } from "./historyReplayReset";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import { expect, it } from "vitest";
 import type {
   ControlMessage,
   ItemStartedEvent,
+  SystemInitMessage,
   TaskListEntry,
 } from "./protocol";
 import {
@@ -15,9 +17,12 @@ import {
   acknowledgeRecoveredDrafts,
   appendRecoveredDraft,
   applyTaskControl,
+  assertHistorySync,
   reduceUnconfirmedUserMessage,
+  reduceTaskEvent as reduceStoredEvent,
   enqueueHistoryRequest,
   taskStateFromCreated,
+  settleHistoryRequestError,
   taskStateFromEntry,
   insertOptimisticUserInput,
 } from "./taskFrames";
@@ -944,25 +949,51 @@ it("preserves the native work signal when history finishes during a prompt", () 
   });
 });
 
-it("invalidates a preserved undo preview when the replay snapshot reports work", () => {
-  const replaying = startEmptyHistory({
-    ...makeTaskState(tid),
-    undoPending: shownUndoPreview,
-  });
-  expect(replaying.undoPending).toBe(shownUndoPreview);
-  const snapshot = applyTaskControl(replaying, {
-    ...emptyTaskSnapshot,
-    turn_working_ts: 1234,
-  });
-  const finished = applyTaskControl(snapshot, {
-    type: "task_history_end",
-    tid,
-  });
-  expect(finished.undoPending).toMatchObject({
-    kind: "stale",
-    shown: shownUndoPreview,
-  });
-});
+it.each(["idle", "turn:changed"] as const)(
+  "reconciles an open undo preview against the pre-replay Codex state (%s)",
+  (state) => {
+    const task = {
+      ...makeTaskState(tid),
+      historyOperations: { fork: {}, undo: {}, codex_undo_state: "idle" },
+      undoPending: shownUndoPreview,
+    } satisfies TaskState;
+    const boundary = { kind: "user", anchor: "line:12" } as const;
+    const replaying = startCheckpointReplay(2, 0, task);
+    const original = reduceStoredEvent(
+      replaying,
+      { ...userEvent, history_boundary: boundary },
+      0,
+      undefined,
+      { base: null },
+    );
+    expect(original.undoPending).toBe(shownUndoPreview);
+    const patched = reduceStoredEvent(
+      original,
+      { type: "cydo/boundary_patch", boundary, native_uuid_ambiguous: false },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    expect(patched.undoPending).toBe(shownUndoPreview);
+    expect(patched.replacementEvents.get(0)).toMatchObject({
+      history_boundary: boundary,
+    });
+    const snapshot = applyTaskControl(patched, {
+      ...emptyTaskSnapshot,
+      history_operations: { fork: {}, undo: {}, codex_undo_state: state },
+      turn_working_ts: 1234,
+    });
+    const finished = applyTaskControl(snapshot, {
+      type: "task_history_end",
+      tid,
+    });
+    expect(finished.undoPending).toMatchObject(
+      state === "idle"
+        ? shownUndoPreview
+        : { kind: "stale", shown: shownUndoPreview },
+    );
+  },
+);
 
 const snapshotPermission = {
   tool_use_id: "permission",
@@ -1486,3 +1517,494 @@ it.each([
     expect(afterPatch.historyReceived).toBe(expectedFrames);
   },
 );
+
+const lineage = { epoch: "0123456789abcdef0123456789abcdef", generation: 1 };
+
+function startCheckpointReplay(
+  length: number,
+  windowStart = 0,
+  task = makeTaskState(tid),
+) {
+  return applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+    type: "task_history_start",
+    outline: [],
+    tid,
+    ...lineage,
+    total: length - windowStart,
+    history_length: length,
+    window_start: windowStart,
+    user_before_window: windowStart > 0,
+  });
+}
+
+function endCheckpointReplay(task: TaskState) {
+  return applyTaskControl(task, { type: "task_history_end", tid });
+}
+
+it("publishes a checkpoint only when a full replay ends and invalidates it on start and reload", () => {
+  const started = startCheckpointReplay(0);
+  expect(started.historyCheckpoint).toBeUndefined();
+  const loaded = endCheckpointReplay(started);
+  expect(loaded.historyCheckpoint).toEqual({
+    ...lineage,
+    length: 0,
+    window_start: 0,
+  });
+  const replacing = startCheckpointReplay(0, 0, loaded);
+  expect(replacing.historyCheckpoint).toBeUndefined();
+  for (const task of [loaded, replacing]) {
+    const reloaded = applyTaskControl(task, {
+      type: "task_reload",
+      tid,
+      reason: "exit",
+    });
+    expect(reloaded.historyCheckpoint).toBeUndefined();
+    expect(reloaded.pendingCheckpoint).toBeUndefined();
+  }
+});
+
+it("preserves the prefix and advances only through applied resume frames", () => {
+  const textStart = {
+    type: "item/started",
+    item_type: "text",
+    item_id: "stream",
+    content: [],
+  } as const;
+  const delta = {
+    type: "item/delta",
+    item_id: "stream",
+    delta_type: "text_delta",
+    content: "é",
+  } as const;
+  const started = reduceStoredEvent(
+    startCheckpointReplay(2),
+    { ...textStart, content: [] },
+    0,
+    0,
+    { rowBase: 0 },
+  );
+  const loaded = endCheckpointReplay(
+    reduceStoredEvent(started, delta, 1, 0, { base: 0 }, 2),
+  );
+  expect(loaded.historyCheckpoint).toEqual({
+    ...lineage,
+    length: 2,
+    window_start: 0,
+    cursor: 2,
+  });
+
+  const resumed = applyTaskControl(
+    enqueueHistoryRequest(
+      seedRetainedTask(makeTaskState(tid), stashHistory(loaded)),
+      "resume",
+    ),
+    {
+      type: "task_history_resume",
+      outline: [],
+      tid,
+      ...lineage,
+      from_length: 2,
+      history_length: 3,
+    },
+  );
+  expect(resumed.messages).toBe(loaded.messages);
+  const partial = reduceStoredEvent(
+    resumed,
+    { ...delta, content: "😀" },
+    1,
+    1,
+    { base: 0 },
+    6,
+  );
+  expect(partial.historyCheckpoint).toEqual({
+    ...lineage,
+    length: 2,
+    window_start: 0,
+    cursor: 6,
+  });
+  expect(() => reduceStoredEvent(partial, delta, 1, 1, { base: 0 }, 6)).toThrow(
+    /sequence/,
+  );
+  const next = reduceStoredEvent(partial, userEvent, 2, 2, { base: null });
+  expect(next.historyCheckpoint).toEqual({
+    ...lineage,
+    length: 3,
+    window_start: 0,
+  });
+  expect(endCheckpointReplay(next).historyRequests).toEqual([]);
+});
+
+it.each(["before", "after"] as const)(
+  "does not retain an import preview promoted %s the bundle ends",
+  (when) => {
+    const preview = reduceTaskEvent(
+      applyTaskControl(
+        enqueueHistoryRequest(
+          { ...makeTaskState(tid), status: "importable" },
+          "replace",
+        ),
+        {
+          type: "task_history_start",
+          outline: [],
+          tid,
+          ...lineage,
+          total: 1,
+          window_start: 0,
+          history_length: 1,
+          user_before_window: false,
+        },
+      ),
+      userEvent,
+      0,
+      undefined,
+      { base: null },
+    );
+    const promote = (task: TaskState) =>
+      taskStateFromEntry(
+        { ...entry, status: "completed", workspace: "local" },
+        task,
+        task.uuid,
+      );
+    const promoted =
+      when === "before"
+        ? endCheckpointReplay(promote(preview))
+        : promote(endCheckpointReplay(preview));
+    expect(promoted.historyLoaded).toBe(true);
+    expect(promoted.historyCheckpoint).toBeUndefined();
+    expect(stashOf(promoted)).toBeUndefined();
+  },
+);
+
+it("ignores pre-window rows and throws on a live sequence gap", () => {
+  const stderr = { type: "process/stderr", text: "first" } as const;
+  const loaded = endCheckpointReplay(
+    reduceTaskEvent(startCheckpointReplay(2, 1), stderr, 1),
+  );
+  const omitted = reduceTaskEvent(
+    loaded,
+    { ...userEvent, item_id: "omitted" },
+    0,
+    undefined,
+    { base: null },
+  );
+  expect(omitted.messages).toBe(loaded.messages);
+  expect(omitted.historyCheckpoint).toBe(loaded.historyCheckpoint);
+  const next = reduceTaskEvent(omitted, { ...stderr, text: "second" }, 2);
+  expect(next.messages).toMatchObject([
+    { seq: [1, 2], content: [{ type: "text", text: "first\nsecond" }] },
+  ]);
+  expect(() =>
+    reduceTaskEvent(loaded, { ...userEvent, item_id: "gap" }, 3),
+  ).toThrow(/sequence/);
+});
+
+it.each(["receipt", "echo"] as const)(
+  "settles a pre-window %s without changing the stored projection",
+  (kind) => {
+    const stderr = { type: "process/stderr", text: "first" } as const;
+    const loaded = endCheckpointReplay(
+      reduceTaskEvent(startCheckpointReplay(2, 1), stderr, 1),
+    );
+    const nonce = "pre-window-submission";
+    const pending = insertOptimisticUserInput(loaded, {
+      id: "opt-1",
+      nonce,
+      content: [{ type: "text", text: "accepted" }],
+    });
+    const settled =
+      kind === "receipt"
+        ? reduceUnconfirmedUserMessage(
+            pending,
+            userEvent,
+            nonce,
+            undefined,
+            true,
+            0,
+            undefined,
+            null,
+          )
+        : reduceTaskEvent(
+            pending,
+            { ...userEvent, browser_nonce: nonce },
+            0,
+            undefined,
+            { base: null },
+          );
+    expect(settled.optimisticNonces?.has(nonce)).toBe(false);
+    expect(settled.messages).toEqual(loaded.messages);
+    expect(settled.historyCheckpoint).toBe(loaded.historyCheckpoint);
+    const next = reduceTaskEvent(settled, { ...stderr, text: "second" }, 2);
+    expect(next.messages).toMatchObject([
+      { seq: [1, 2], content: [{ type: "text", text: "first\nsecond" }] },
+    ]);
+  },
+);
+
+it("matches continuous idle permission mode and the open prompt across history bundles", () => {
+  const init: SystemInitMessage = {
+    type: "session/init",
+    model: "claude-sonnet",
+    agent_version: "1.0.0",
+    session_id: "sid-1",
+    cwd: "/tmp/project",
+    tools: [],
+    permission_mode: "default",
+    agent: "claude",
+  };
+  const replayRows = (task: TaskState) =>
+    reduceTaskEvent(reduceStoredEvent(task, init, 0), userEvent, 1, undefined, {
+      base: null,
+    });
+  const idle = endCheckpointReplay(
+    applyTaskControl(replayRows(startCheckpointReplay(2)), emptyTaskSnapshot),
+  );
+  const status = {
+    type: "session/status",
+    permission_mode: "acceptEdits",
+  } as const;
+  const live = applyTaskControl(reduceStoredEvent(idle, status), {
+    ...snapshotQuestion,
+    type: "ask_user_question",
+    tid,
+  });
+  const finish = (task: TaskState) =>
+    endCheckpointReplay(
+      applyTaskControl(task, {
+        ...emptyTaskSnapshot,
+        permission_mode: "acceptEdits",
+        ask_user_question: snapshotQuestion,
+      }),
+    );
+  const resumed = applyTaskControl(
+    enqueueHistoryRequest(
+      seedRetainedTask(makeTaskState(tid), stashHistory(idle)),
+      "resume",
+    ),
+    {
+      type: "task_history_resume",
+      outline: [],
+      tid,
+      ...lineage,
+      from_length: 2,
+      history_length: 2,
+    },
+  );
+  const window = finish(
+    reduceTaskEvent(startCheckpointReplay(2, 1), userEvent, 1, undefined, {
+      base: null,
+    }),
+  );
+  const expanded = applyTaskControl(enqueueHistoryRequest(window, "expand"), {
+    type: "task_history_start",
+    outline: [],
+    tid,
+    ...lineage,
+    total: 2,
+    history_length: 2,
+    window_start: 0,
+    user_before_window: false,
+  });
+  const comparable = ({
+    sessionInfo,
+    sessionStatus,
+    livePermissionMode,
+    pendingAskUser,
+  }: TaskState) => ({
+    sessionInfo,
+    sessionStatus,
+    livePermissionMode,
+    pendingAskUser,
+  });
+  expect(live).toMatchObject({
+    sessionStatus: null,
+    livePermissionMode: "acceptEdits",
+    pendingAskUser: { toolUseId: snapshotQuestion.tool_use_id },
+  });
+  expect(comparable(finish(replayRows(startCheckpointReplay(2))))).toEqual(
+    comparable(live),
+  );
+  expect(
+    comparable(finish(replayRows(startCheckpointReplay(2, 0, live)))),
+  ).toEqual(comparable(live));
+  expect(comparable(finish(resumed))).toEqual(comparable(live));
+  expect(comparable(finish(replayRows(expanded)))).toEqual(comparable(live));
+  expect(
+    applyTaskControl(live, emptyTaskSnapshot).livePermissionMode,
+  ).toBeUndefined();
+});
+
+it.each([
+  {
+    type: "turn/result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    duration_ms: 1,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  },
+  { type: "process/exit", code: 0 },
+] as const)(
+  "preserves catalog processing through historical $type inside a resume bundle",
+  (event) => {
+    const loaded = endCheckpointReplay(
+      startCheckpointReplay(0, 0, {
+        ...makeTaskState(tid),
+        isProcessing: true,
+      }),
+    );
+    const started = applyTaskControl(
+      enqueueHistoryRequest(
+        seedRetainedTask(
+          {
+            ...makeTaskState(tid),
+            isProcessing: true,
+            undoPending: shownUndoPreview,
+          },
+          stashHistory(loaded),
+        ),
+        "resume",
+      ),
+      {
+        type: "task_history_resume",
+        outline: [],
+        tid,
+        ...lineage,
+        from_length: 0,
+        history_length: 1,
+      },
+    );
+    const refs = event.type === "turn/result" ? { rowBase: null } : undefined;
+    const suffix = reduceTaskEvent(started, event, 0, undefined, refs);
+    const completed = endCheckpointReplay(
+      applyTaskControl(suffix, { ...emptyTaskSnapshot, turn_working_ts: 1235 }),
+    );
+    expect(completed).toMatchObject({
+      historyCheckpoint: { ...lineage, length: 1, window_start: 0 },
+      isProcessing: true,
+      turnWorking: true,
+      undoPending: shownUndoPreview,
+    });
+    expect(
+      reduceTaskEvent(completed, event, 1, undefined, refs).isProcessing,
+    ).toBe(false);
+  },
+);
+
+it.each([
+  [
+    "loaded projection",
+    { historyCheckpoint: { ...lineage, length: 0, window_start: 0 } },
+  ],
+  [
+    "full replay",
+    { pendingCheckpoint: { ...lineage, length: 0, window_start: 0 } },
+  ],
+  [
+    "unloaded projection",
+    {
+      resume: {
+        phase: "awaiting",
+        candidate: stashHistory(endCheckpointReplay(startCheckpointReplay(0))),
+      },
+      historyLoaded: true,
+    },
+  ],
+  ["active reply", { resume: { phase: "applying", historyLength: 0 } }],
+  ["at the head", { historyRequests: ["replace", "resume"] }],
+] as const)(
+  "rejects an invalid history sync state requiring %s",
+  (error, fields) => {
+    expect(() => {
+      assertHistorySync({ ...makeTaskState(tid), ...fields });
+    }).toThrow(error);
+  },
+);
+
+it("keeps an awaiting candidate across catalog updates and a second disconnect", () => {
+  const loaded = endCheckpointReplay(startCheckpointReplay(0));
+  const candidate = stashOf(loaded)!;
+  const entry = taskListEntry({
+    tid,
+    alive: true,
+    resumable: true,
+    agent_bound: true,
+    isProcessing: false,
+    browse_only: false,
+    child_count: 0,
+  });
+  const update = (task: TaskState) => {
+    const next = taskStateFromEntry(entry, task, task.uuid);
+    assertHistorySync(next);
+    return next;
+  };
+  expect(update(loaded).historyLoaded).toBe(true);
+  const awaiting = update(
+    enqueueHistoryRequest(
+      seedRetainedTask(
+        taskStateFromEntry(entry, undefined, loaded.uuid),
+        candidate,
+      ),
+      "resume",
+    ),
+  );
+  expect(stashOf(awaiting)?.history).toBe(candidate.history);
+  const applying = update(
+    applyTaskControl(awaiting, {
+      type: "task_history_resume",
+      outline: [],
+      tid,
+      ...lineage,
+      from_length: 0,
+      history_length: 0,
+    }),
+  );
+  expect(update(endCheckpointReplay(applying)).historyLoaded).toBe(true);
+
+  const fallback = applyTaskControl(awaiting, {
+    type: "task_history_start",
+    outline: [],
+    tid,
+    ...lineage,
+    total: 0,
+    history_length: 0,
+    window_start: 0,
+    user_before_window: false,
+  });
+  assertHistorySync(fallback);
+  expect(fallback.resume).toBeUndefined();
+  const rejected = settleHistoryRequestError(awaiting);
+  assertHistorySync(rejected);
+  expect(rejected).toMatchObject({
+    resume: undefined,
+    historyLoaded: true,
+    historyRequests: [],
+  });
+});
+
+it("restashes validated history without connection-local submissions", () => {
+  const loaded = endCheckpointReplay(
+    reduceTaskEvent(startCheckpointReplay(1), userEvent, 0, undefined, {
+      base: null,
+    }),
+  );
+  const before = insertOptimisticUserInput(
+    appendRecoveredDraft(loaded, "Already acknowledged"),
+    {
+      id: "opt-1",
+      nonce: "rejected-by-peer",
+      content: [{ type: "text", text: "Rejected" }],
+    },
+  );
+  const candidate = stashOf(before)!;
+  const awaiting = enqueueHistoryRequest(
+    seedRetainedTask(makeTaskState(tid), candidate),
+    "resume",
+  );
+  const restashed = stashOf(awaiting)!;
+  expect(restashed.history).toBe(candidate.history);
+  expect(restashed.history.messages).toEqual(loaded.messages);
+  expect(awaiting.messages).toEqual([]);
+  expect(awaiting.optimisticNonces).toBeUndefined();
+  expect(awaiting.recoveredDrafts).toEqual([]);
+  expect(awaiting.recoveredDraftSeq).toBe(0);
+});

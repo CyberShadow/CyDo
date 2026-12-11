@@ -1,6 +1,34 @@
 // Shared pattern matching module for mock API servers.
 // Imported by server.mjs (Claude/Codex) and copilot-proxy.mjs (Copilot).
 
+import { existsSync, watch } from "node:fs";
+
+const historyResumePrefix = "History resume prefix";
+const historyResumeChunks = [" é😀", ' "quoted" \\ path\n', "second line"];
+export const historyResumeText =
+  historyResumePrefix + historyResumeChunks.join("");
+
+export function holdResponseUntilFile(stream, filename, respond) {
+  const workspace = "/tmp/cydo-test-workspace";
+  const marker = `${workspace}/${filename}`;
+  const release = () => {
+    if (!existsSync(marker) || stream.writableEnded || stream.destroyed) return;
+    watcher.close();
+    respond();
+  };
+  const watcher = watch(workspace, release);
+  stream.once("close", () => watcher.close());
+  release();
+}
+
+export function holdHistoryResume(stream, writeDelta, finish) {
+  writeDelta(historyResumePrefix);
+  holdResponseUntilFile(stream, "history-resume-tail.release", () => {
+    for (const chunk of historyResumeChunks) writeDelta(chunk);
+    holdResponseUntilFile(stream, "history-resume-end.release", finish);
+  });
+}
+
 export const waitForBackgroundCommandsRelease =
   "while [ ! -f /tmp/cydo-test-workspace/background-commands.release ]; do sleep 0.1; done";
 
@@ -180,6 +208,14 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
 
   if (usageFixture) {
     return { type: "text", text: `usage-headers-${usageFixture}` };
+  }
+
+  if (/\bstream held Claude echo fixture\b/.test(userText)) {
+    return { type: "history_resume_echo" };
+  }
+
+  if (/\bstream held history resume fixture\b/.test(userText)) {
+    return { type: "history_resume" };
   }
 
   // Semantic-shell section fixtures should match even when nested inside

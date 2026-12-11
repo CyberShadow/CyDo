@@ -15,7 +15,9 @@ import type {
 } from "./protocol";
 import {
   beginTaskHistoryReplay,
+  historyHeaderOutline,
   excludeReloadDraft,
+  graftHistory,
   isOutboxOwnedUserInput,
   mergeReloadDrafts,
   placeOptimisticAfterHistory,
@@ -220,6 +222,7 @@ export function taskStateFromEntry(
   const needsHistory =
     !existing.resumable &&
     entry.resumable &&
+    existing.historyCheckpoint === undefined &&
     existing.messages.length === 0 &&
     existing.historyLoaded;
   return {
@@ -320,7 +323,21 @@ export function enqueueHistoryRequest(
   task: TaskState,
   kind: HistoryRequestKind,
 ): TaskState {
-  return { ...task, historyRequests: [...task.historyRequests, kind] };
+  if (
+    kind === "resume" &&
+    (task.resume?.phase !== "awaiting" || task.historyRequests.length !== 0)
+  )
+    throw new Error("Resume request requires an awaiting candidate");
+  return {
+    ...task,
+    resume:
+      kind !== "resume" &&
+      task.historyRequests.length === 0 &&
+      task.resume?.phase === "awaiting"
+        ? undefined
+        : task.resume,
+    historyRequests: [...task.historyRequests, kind],
+  };
 }
 
 export function historyBusy(task: TaskState): boolean {
@@ -328,7 +345,7 @@ export function historyBusy(task: TaskState): boolean {
 }
 
 export function stagesHistoryReplay(task: TaskState): boolean {
-  return task.historyRequests[0] === "expand" && isReplaying(task);
+  return task.historyRequests[0] === "expand" && isFullHistoryReplay(task);
 }
 
 function finishReloadDrafts(task: TaskState): TaskState {
@@ -350,7 +367,8 @@ export function settleHistoryRequestError(task: TaskState): TaskState {
   return finishReloadDrafts({
     ...task,
     historyRequests,
-    ...(kind === "replace"
+    resume: undefined,
+    ...(kind === "replace" || kind === "resume"
       ? {
           historyLoaded: true,
           historyTotal: undefined,
@@ -399,10 +417,15 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         msg.undo_history_appended,
       );
     case "task_state": {
-      const current = reduceTaskEvent(task, {
-        ...(msg.session_status ?? { type: "session/status" }),
-        permission_mode: msg.permission_mode ?? undefined,
-      });
+      const withoutLiveStatus = {
+        ...task,
+        sessionStatus: null,
+        compactOutputChars: null,
+      };
+      const current =
+        msg.session_status === null
+          ? withoutLiveStatus
+          : reduceTaskEvent(withoutLiveStatus, msg.session_status);
       const ask = applyPromptControl(current, {
         type: "ask_user_question",
         tid: msg.tid,
@@ -421,6 +444,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         {
           ...working,
           suggestionTraceId: msg.suggestion_trace_id ?? undefined,
+          livePermissionMode: msg.permission_mode ?? undefined,
           submittedPermission:
             msg.permission_prompt?.tool_use_id ===
             task.submittedPermission?.toolUseId
@@ -481,9 +505,30 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "ask_user_draft_updated":
     case "permission_draft_updated":
       return applyPromptDraftUpdate(task, msg);
-    case "task_history_resume":
-      return task;
-    case "task_history_start":
+    case "task_history_resume": {
+      assertHistoryReplyPhase("start", {
+        outstanding: task.historyRequests.length,
+        started: task.historyReplyStarted,
+      });
+      const candidate =
+        task.resume?.phase === "awaiting" ? task.resume.candidate : undefined;
+      const checkpoint = candidate?.history.historyCheckpoint;
+      if (
+        task.historyRequests[0] !== "resume" ||
+        !candidate ||
+        checkpoint?.epoch !== msg.epoch ||
+        checkpoint.generation !== msg.generation ||
+        checkpoint.length !== msg.from_length
+      )
+        throw new Error("Resume header does not match the history checkpoint");
+      return {
+        ...graftHistory(task, candidate),
+        ...historyHeaderOutline(msg),
+        historyReplyStarted: true,
+        resume: { phase: "applying", historyLength: msg.history_length },
+      };
+    }
+    case "task_history_start": {
       assertHistoryReplyPhase("start", {
         outstanding: task.historyRequests.length,
         started: task.historyReplyStarted,
@@ -491,14 +536,40 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return {
         ...beginTaskHistoryReplay(task, msg),
         historyReplyStarted: true,
+        historyCheckpoint: undefined,
+        // Preview history stays ineligible even if this task is promoted
+        // before the bundle ends or before the next socket opens.
+        pendingCheckpoint:
+          task.status === "importable"
+            ? undefined
+            : {
+                epoch: msg.epoch,
+                generation: msg.generation,
+                length: msg.history_length,
+                window_start: msg.window_start,
+              },
       };
+    }
     case "task_history_end":
       assertHistoryReplyPhase("end", {
         outstanding: task.historyRequests.length,
         started: task.historyReplyStarted,
       });
+      if (task.resume?.phase === "applying") {
+        if (task.historyCheckpoint?.length !== task.resume.historyLength)
+          throw new Error("Resume ended before reaching its history length");
+        return {
+          ...placeOptimisticAfterHistory(task),
+          historyLength: task.resume.historyLength,
+          resume: undefined,
+          historyRequests: task.historyRequests.slice(1),
+          historyReplyStarted: false,
+        };
+      }
       return finishReloadDrafts({
         ...placeOptimisticAfterHistory(task),
+        historyCheckpoint: task.pendingCheckpoint,
+        pendingCheckpoint: undefined,
         historyLoaded: true,
         everLoaded: true,
         historyTotal: undefined,
@@ -519,14 +590,80 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   }
 }
 
-export function isReplaying(task: TaskState): boolean {
+export function isFullHistoryReplay(task: TaskState): boolean {
   return !task.historyLoaded && task.historyTotal !== undefined;
 }
 
-function isLiveBeforeHistoryWindow(task: TaskState, seq: number | undefined) {
-  return (
-    seq !== undefined && !isReplaying(task) && seq < task.historyWindowStart
-  );
+type FrameOrigin = "live" | "historical" | "beforeWindow";
+
+export function frameOrigin(
+  task: TaskState | undefined,
+  seq: number | undefined,
+): FrameOrigin {
+  if (task?.historyReplyStarted) return "historical";
+  return task && seq !== undefined && seq < task.historyWindowStart
+    ? "beforeWindow"
+    : "live";
+}
+
+export function assertHistorySync(task: TaskState): void {
+  const full = isFullHistoryReplay(task);
+  const applying = task.resume?.phase === "applying";
+  const [head] = task.historyRequests;
+  if (task.historyCheckpoint && (!task.historyLoaded || task.pendingCheckpoint))
+    throw new Error("History checkpoint requires a loaded projection");
+  if (task.pendingCheckpoint && (!task.historyReplyStarted || !full))
+    throw new Error("Pending history checkpoint requires a full replay");
+  if (
+    task.resume?.phase === "awaiting" &&
+    (task.historyLoaded ||
+      task.historyCheckpoint ||
+      task.historyReplyStarted ||
+      (head !== undefined && head !== "resume") ||
+      !task.messages.every(isOutboxOwnedUserInput))
+  )
+    throw new Error("Awaiting resume requires an unloaded projection");
+  if (
+    applying !== (head === "resume" && task.historyReplyStarted && !full) ||
+    (applying && !task.historyCheckpoint)
+  )
+    throw new Error(
+      "Applying resume requires a validated checkpoint and active reply",
+    );
+  if (task.historyRequests.indexOf("resume", 1) !== -1)
+    throw new Error("Resume request must be at the head");
+}
+
+function applyCheckpoint(
+  batch: WriteBatch,
+  task: TaskState,
+  seq: number,
+  cursor: number | undefined,
+  origin: FrameOrigin,
+): TaskState {
+  if (origin === "beforeWindow") return task;
+  const pending = task.pendingCheckpoint;
+  if (pending && seq === pending.length - 1) {
+    const next = batch.object(task);
+    next.pendingCheckpoint = { ...pending, cursor };
+    return next;
+  }
+  const checkpoint = task.historyCheckpoint;
+  if (!checkpoint) return task;
+  const { length } = checkpoint;
+  if (
+    seq !== length &&
+    !(
+      seq === length - 1 &&
+      cursor !== undefined &&
+      checkpoint.cursor !== undefined &&
+      cursor > checkpoint.cursor
+    )
+  )
+    throw new Error(`Invalid history sequence ${seq} at checkpoint ${length}`);
+  const next = batch.object(task);
+  next.historyCheckpoint = { ...checkpoint, length: seq + 1, cursor };
+  return next;
 }
 
 export function reduceTaskEventIn(
@@ -536,18 +673,28 @@ export function reduceTaskEventIn(
   seq?: number,
   ts?: number,
   refs?: HistoryReferences,
+  cursor?: number,
+  origin = frameOrigin(task, seq),
 ): TaskState {
-  const replaying = isReplaying(task);
-  if (replaying && seq !== undefined) {
+  const fullReplay = isFullHistoryReplay(task);
+  if (fullReplay && seq !== undefined) {
     task = batch.object(task);
     task.historyReceived = (task.historyReceived ?? 0) + 1;
   }
-  const beforeWindow = isLiveBeforeHistoryWindow(task, seq);
+  const beforeWindow = origin === "beforeWindow";
+  if (seq !== undefined)
+    task = applyCheckpoint(batch, task, seq, cursor, origin);
   if (msg.type === "cydo/boundary_patch") {
     const target = refs?.base;
     if (target == null) throw new Error("Boundary patch requires a base");
-    if (target < task.historyWindowStart) return task;
-    return replaceHistoryBoundaryIn(batch, task, msg, target);
+    if (beforeWindow || target < task.historyWindowStart) return task;
+    return replaceHistoryBoundaryIn(
+      batch,
+      task,
+      msg,
+      target,
+      origin === "live",
+    );
   }
   const nonce = browserSubmissionNonce(msg);
   if (nonce !== undefined)
@@ -556,17 +703,35 @@ export function reduceTaskEventIn(
   if (beforeWindow) return updated;
   if (
     seq !== undefined &&
+    msg.type === "session/init" &&
+    (msg.agent !== undefined || msg.agent_name !== undefined)
+  ) {
+    updated = batch.object(updated);
+    updated.historyIdentity = {
+      driver: msg.agent ?? updated.historyIdentity?.driver,
+      agentName: msg.agent_name ?? updated.historyIdentity?.agentName,
+    };
+  }
+  if (
+    seq !== undefined &&
     (hasHistoryBoundary(msg) ||
       (msg.type === "item/started" &&
         msg.item_type === "user_message" &&
         msg.native_uuid_ambiguous))
   )
-    updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
+    updated = replaceHistoryBoundaryIn(
+      batch,
+      updated,
+      msg,
+      seq,
+      origin === "live",
+    );
   if (
-    msg.type === "turn/working" ||
-    (msg.type === "turn/result" &&
-      !("parent_tool_use_id" in msg && msg.parent_tool_use_id) &&
-      !("is_sidechain" in msg && msg.is_sidechain))
+    origin === "live" &&
+    (msg.type === "turn/working" ||
+      (msg.type === "turn/result" &&
+        !("parent_tool_use_id" in msg && msg.parent_tool_use_id) &&
+        !("is_sidechain" in msg && msg.is_sidechain)))
   )
     updated = invalidateUndoPreviewIn(batch, updated);
   if (msg.type === "user_message/consumed" && msg.consumed_as === "cancelled") {
@@ -581,7 +746,7 @@ export function reduceTaskEventIn(
     }
   }
   if (
-    !replaying &&
+    origin === "live" &&
     (msg.type === "turn/result" || msg.type === "process/exit")
   ) {
     updated = batch.object(updated);
@@ -596,9 +761,10 @@ export function reduceTaskEvent(
   seq?: number,
   ts?: number,
   refs?: HistoryReferences,
+  cursor?: number,
 ): TaskState {
   const batch = new WriteBatch();
-  const updated = reduceTaskEventIn(batch, task, msg, seq, ts, refs);
+  const updated = reduceTaskEventIn(batch, task, msg, seq, ts, refs, cursor);
   batch.close();
   return updated;
 }
@@ -730,9 +896,16 @@ export function reduceUnconfirmedUserMessageIn(
   seq?: number,
   correlationId?: string,
   base?: number | null,
+  origin = frameOrigin(prev, seq),
 ): TaskState {
-  const beforeWindow = seq !== undefined && seq < prev.historyWindowStart;
-  const state = beginStoredFrame(batch, prev, seq);
+  const beforeWindow = origin === "beforeWindow";
+  const checkpointed =
+    seq === undefined
+      ? prev
+      : applyCheckpoint(batch, prev, seq, undefined, origin);
+  const state = beforeWindow
+    ? checkpointed
+    : beginStoredFrame(batch, checkpointed, seq);
   if (browserNonce === undefined && !nativeUuid) return state;
   if (base === undefined)
     throw new Error("Missing history base on unconfirmed user event");

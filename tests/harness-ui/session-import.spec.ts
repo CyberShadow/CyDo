@@ -1,6 +1,7 @@
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
+import type { Page } from "@playwright/test";
 /**
  * E2E tests for the session import feature.
  *
@@ -732,3 +733,702 @@ workspaces:
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+const checkOverlappingImportScopes =
+  (reload: boolean) =>
+  async ({ page }: { page: Page }) => {
+    const { workDir, workerHome } = createWorkDir(
+      reload ? "reconnect-scope-reload" : "reconnect-scope",
+    );
+    const marker = "import-preview-reconnect-scope";
+    const latest = "import-preview-short-window";
+    const afterRescan = "import-preview-after-rescan";
+    const profileRoot = `${workerHome}/.claude`;
+    const sessionId = randomUUID();
+    createClaudeSession(workerHome, profileRoot, marker, sessionId);
+    runClaude(workerHome, profileRoot, `reply with "${latest}"`, [
+      "--resume",
+      sessionId,
+    ]);
+    writeTestConfig(
+      `${workerHome}/.config/cydo/config.yaml`,
+      `workspaces:
+  first:
+    root: ${projectPath}
+  second:
+    root: ${projectPath}
+`,
+    );
+    const errors: Error[] = [];
+    let lane = 0;
+    let close: (() => Promise<void>) | undefined;
+    let tid: number;
+    const held: (() => void)[] = [];
+    const replies: string[] = [];
+    let release = false;
+    const reloads: string[] = [];
+    const requests: Array<{ resume?: unknown; workspace: string }> = [];
+    page.on("pageerror", (error) => errors.push(error));
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        const reconnecting = lane > 0;
+        const server = socket.connectToServer();
+        close = () => socket.close();
+        if (!reconnecting) return;
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.type === "request_history" && frame.tid === tid) {
+            requests.push(frame);
+            if (!release) {
+              held.push(() =>
+                server.send(
+                  frame.workspace === "second"
+                    ? JSON.stringify({ ...frame, max_events: 1 })
+                    : payload,
+                ),
+              );
+              return;
+            }
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.tid === tid && frame.type?.startsWith("task_history_"))
+            replies.push(frame.type);
+          if (frame.tid === tid && frame.type === "task_reload")
+            reloads.push(frame.reason);
+          socket.send(payload);
+        });
+      },
+    );
+    try {
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(`${BACKEND_URL}/first/cydo-test-workspace/import`);
+          await page
+            .locator(".sidebar .sidebar-label", { hasText: marker })
+            .click();
+          const reply = page.locator(".message.user-message", {
+            hasText: marker,
+          });
+          await expect(reply).toBeVisible();
+          await expect(page).toHaveURL(
+            /\/first\/cydo-test-workspace\/task\/\d+$/,
+          );
+          tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+          lane = 1;
+          await close!();
+          await expect
+            .poll(() => requests[0])
+            .toMatchObject({ workspace: "first" });
+          expect(requests[0]?.resume).toBeUndefined();
+          await expect(page.locator(".session-loading:visible")).toBeVisible();
+          const navigate = async (workspace: string) => {
+            const path = `/${workspace}/cydo-test-workspace/task/${tid}`;
+            await page.evaluate((path) => {
+              history.pushState(null, "", path);
+              window.dispatchEvent(new PopStateEvent("popstate"));
+            }, path);
+            await expect(page).toHaveURL(`${BACKEND_URL}${path}`);
+          };
+          await navigate("second");
+          await expect.poll(() => requests[1]?.workspace).toBe("second");
+          if (reload) {
+            await page
+              .locator(".sidebar .sidebar-item.sidebar-archive-node", {
+                hasText: "Import (1)",
+              })
+              .click();
+            await expect(page).toHaveURL(/\/import$/);
+            runClaude(workerHome, profileRoot, `reply with "${afterRescan}"`, [
+              "--resume",
+              sessionId,
+            ]);
+            const rescan = page.getByRole("button", {
+              name: "Rescan for importable sessions",
+            });
+            await rescan.click();
+            await expect.poll(() => reloads).toEqual(["history_lineage"]);
+            await expect(rescan).toBeEnabled();
+            expect(held).toHaveLength(2);
+            expect(replies).toEqual([]);
+
+            // Let the first scope finish while the second reply can still replace it.
+            held[0]!();
+            await expect
+              .poll(() => replies)
+              .toEqual(["task_history_start", "task_history_end"]);
+            // Drain the browser's frame batch before revisiting the task.
+            await page.evaluate(async () => {
+              for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+            });
+          }
+          await navigate("first");
+          await expect
+            .poll(() => requests)
+            .toEqual([
+              expect.objectContaining({
+                workspace: "first",
+              }),
+              expect.objectContaining({ workspace: "second" }),
+              expect.objectContaining({ workspace: "first" }),
+            ]);
+          expect(requests[1]?.resume).toBeUndefined();
+          expect(requests[2]?.resume).toBeUndefined();
+          expect(held).toHaveLength(3);
+          release = true;
+          if (!reload) {
+            expect(replies).toEqual([]);
+            held[0]!();
+          }
+          held[1]!();
+          await expect
+            .poll(() => replies)
+            .toEqual([
+              "task_history_start",
+              "task_history_end",
+              "task_history_start",
+              "task_history_end",
+            ]);
+          const shortWindowMarker = page
+            .locator(".message", { hasText: reload ? afterRescan : latest })
+            .last();
+          await expect(shortWindowMarker).toBeVisible();
+          await expect(reply).toHaveCount(0);
+          held[2]!();
+          await expect
+            .poll(() => replies.slice(4))
+            .toEqual(["task_history_start", "task_history_end"]);
+          await expect(reply).toHaveCount(1);
+          await expect(reply).toBeVisible();
+          if (reload) await expect(shortWindowMarker).toBeVisible();
+          await expect(page).toHaveURL(
+            /\/first\/cydo-test-workspace\/task\/\d+$/,
+          );
+          await expect(page.locator(".error-boundary-message")).toHaveCount(0);
+          expect(errors).toEqual([]);
+        },
+        { baseURL: BACKEND_URL },
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  };
+
+// Claude import discovery supplies real native history previews for both workspaces.
+test(
+  "returns to the active import preview after overlapping reconnect replies",
+  { tag: "@claude-only" },
+  checkOverlappingImportScopes(false),
+);
+
+// Claude discovery observes an updated native session during the rescan.
+test(
+  "restores a revisited import scope after a rescan with overlapping replies",
+  { tag: "@claude-only" },
+  checkOverlappingImportScopes(true),
+);
+
+// Claude provides the native import fixture for both workspaces.
+test(
+  "retries a failed import scope on its next visit",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    const { workDir, workerHome } = createWorkDir("scope-retry-error-v2");
+    const marker = "import-scope-retry-marker";
+    createClaudeSession(workerHome, `${workerHome}/.claude`, marker);
+    writeTestConfig(
+      `${workerHome}/.config/cydo/config.yaml`,
+      `workspaces:
+  first:
+    root: ${projectPath}
+  second:
+    root: ${projectPath}
+`,
+    );
+    let tid: number;
+    const requests: string[] = [];
+    const replies: string[] = [];
+    const errors: string[] = [];
+    const pageErrors: Error[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e));
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            frame.type === "request_history" &&
+            (tid === undefined || frame.tid === tid)
+          ) {
+            requests.push(frame.workspace);
+
+            if (
+              frame.workspace === "second" &&
+              requests.filter((w) => w === "second").length === 1
+            ) {
+              // Make this request fail at the real server while retaining a valid scope for retry.
+              server.send(
+                JSON.stringify({ ...frame, start_before: 2147483647 }),
+              );
+              return;
+            }
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.tid === tid || tid === undefined) {
+            if (frame.type?.startsWith("task_history_")) {
+              replies.push(frame.type);
+            }
+            if (
+              frame.type === "error" &&
+              frame.operation === "request_history"
+            ) {
+              errors.push(frame.message);
+            }
+          }
+          socket.send(payload);
+        });
+      },
+    );
+    const navigate = (path: string) =>
+      page.evaluate((path) => {
+        history.pushState(null, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, path);
+    try {
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(`${BACKEND_URL}/first/cydo-test-workspace/import`);
+          await page
+            .locator(".sidebar .sidebar-label", { hasText: marker })
+            .click();
+          const reply = page.locator(".message.user-message", {
+            hasText: marker,
+          });
+          await expect(reply).toBeVisible({ timeout: 5000 });
+          tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+          await expect
+            .poll(() => replies, { timeout: 5000 })
+            .toEqual(["task_history_start", "task_history_end"]);
+          const second = `/second/cydo-test-workspace/task/${tid}`;
+          await navigate(second);
+          await expect
+            .poll(() => errors, { timeout: 5000 })
+            .toEqual(["History start_before exceeds history length"]);
+          await expect(
+            page.getByText("History start_before exceeds history length", {
+              exact: true,
+            }),
+          ).toBeVisible();
+          await expect
+            .poll(() => requests, { timeout: 5000 })
+            .toEqual(["first", "second"]);
+          await navigate("/second/cydo-test-workspace/import");
+          await expect(reply).toBeHidden({ timeout: 5000 });
+          await navigate(second);
+          await expect(page).toHaveURL(
+            /\/second\/cydo-test-workspace\/task\/\d+$/,
+          );
+          await expect(reply).toBeVisible({ timeout: 5000 });
+          expect(pageErrors).toEqual([]);
+          await expect
+            .poll(() => requests, { timeout: 5000 })
+            .toEqual(["first", "second", "second"]);
+          await expect
+            .poll(() => replies, { timeout: 5000 })
+            .toEqual([
+              "task_history_start",
+              "task_history_end",
+              "task_history_start",
+              "task_history_end",
+            ]);
+        },
+        { baseURL: BACKEND_URL },
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+);
+
+// Claude supplies the same native preview through three workspace routes.
+test(
+  "returns to the active import scope after another scope succeeds and a third fails",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    const { workDir, workerHome } = createWorkDir("scope-overlap");
+    const marker = "import-scope-overlap-marker";
+    createClaudeSession(workerHome, `${workerHome}/.claude`, marker);
+    writeTestConfig(
+      `${workerHome}/.config/cydo/config.yaml`,
+      `workspaces:
+  first:
+    root: ${projectPath}
+  second:
+    root: ${projectPath}
+  third:
+    root: ${projectPath}
+`,
+    );
+    let tid: number | undefined;
+    let close: (() => Promise<void>) | undefined;
+    let hold = false;
+    let socketNumber = 0;
+    const held: (() => void)[] = [];
+    const requests: { socket: number; scope: string; resume: boolean }[] = [];
+    const replies: { socket: number; type: string; message?: string }[] = [];
+    const errors: Error[] = [];
+    page.on("pageerror", (e) => errors.push(e));
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        const lane = ++socketNumber;
+        close = () => socket.close();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            frame.type === "request_history" &&
+            (tid === undefined || frame.tid === tid)
+          ) {
+            requests.push({
+              socket: lane,
+              scope: frame.workspace,
+              resume: !!frame.resume,
+            });
+            const send = () =>
+              server.send(
+                frame.workspace === "third"
+                  ? JSON.stringify({ ...frame, start_before: 2147483647 })
+                  : payload,
+              );
+            if (hold) held.push(send);
+            else send();
+          } else server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            (tid === undefined || frame.tid === tid) &&
+            (frame.type?.startsWith("task_history_") ||
+              (frame.type === "error" && frame.operation === "request_history"))
+          )
+            replies.push({
+              socket: lane,
+              type: frame.type,
+              message: frame.message,
+            });
+          socket.send(payload);
+        });
+      },
+    );
+    const navigate = async (scope: string) => {
+      const path = `/${scope}/cydo-test-workspace/task/${tid}`;
+      await page.evaluate((path) => {
+        history.pushState(null, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, path);
+      await expect(page).toHaveURL(`${BACKEND_URL}${path}`);
+      for (let i = 0; i < 4; i++)
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+    };
+    try {
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(`${BACKEND_URL}/first/cydo-test-workspace/import`);
+          await page
+            .locator(".sidebar .sidebar-label", { hasText: marker })
+            .click();
+          const row = page.locator(".message.user-message", {
+            hasText: marker,
+          });
+          await expect(row).toBeVisible();
+          tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+          await expect
+            .poll(() => replies.map((r) => r.type))
+            .toEqual(["task_history_start", "task_history_end"]);
+          hold = true;
+          await navigate("second");
+          await expect.poll(() => held.length).toBe(1);
+          await navigate("third");
+          await expect.poll(() => held.length).toBe(2);
+          await navigate("first");
+          await expect.poll(() => held.length).toBe(3);
+          hold = false;
+          held.forEach((send) => send());
+          await expect(
+            page.getByText("History start_before exceeds history length", {
+              exact: true,
+            }),
+          ).toBeVisible();
+          await expect
+            .poll(() =>
+              replies
+                .filter((reply) => reply.socket === 1)
+                .map((reply) => reply.type),
+            )
+            .toEqual([
+              "task_history_start",
+              "task_history_end",
+              "task_history_start",
+              "task_history_end",
+              "error",
+              "task_history_start",
+              "task_history_end",
+            ]);
+          await expect(row).toHaveCount(1);
+          for (let i = 0; i < 4; i++)
+            await page.evaluate(() => new Promise(requestAnimationFrame));
+          const prior = requests
+            .filter((r) => r.socket === 1)
+            .map((r) => r.scope);
+          await close!();
+          await expect
+            .poll(() => requests.find((r) => r.socket === 2))
+            .toBeTruthy();
+          await expect(row).toBeVisible();
+          expect(errors).toEqual([]);
+          expect(requests.find((r) => r.socket === 2)?.scope).toEqual("first");
+          expect(prior).toEqual(["first", "second", "third", "first"]);
+        },
+        { baseURL: BACKEND_URL },
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+);
+
+// Claude supplies the real preview and rejects a request beyond its history.
+test(
+  "keeps a failed import scope empty after reconnect",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    const { workDir, workerHome } = createWorkDir("native-error-reconnect");
+    const marker = "scope-native-error-reconnect-marker";
+    const sessionId = randomUUID();
+    const firstProfile = `${workerHome}/.claude`;
+    createClaudeSession(workerHome, firstProfile, marker, sessionId);
+    writeTestConfig(
+      `${workerHome}/.config/cydo/config.yaml`,
+      `workspaces:
+  first:
+    root: ${projectPath}
+  second:
+    root: ${projectPath}
+`,
+    );
+
+    let tid: number | undefined;
+    let lane = 0;
+    let close: (() => Promise<void>) | undefined;
+    const wire: Array<{
+      lane: number;
+      type: string;
+      workspace?: string;
+      resume?: boolean;
+      message?: string;
+    }> = [];
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        const socketLane = ++lane;
+        close = () => socket.close();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            frame.type === "request_history" &&
+            (tid === undefined || frame.tid === tid)
+          )
+            wire.push({
+              lane: socketLane,
+              type: frame.type,
+              workspace: frame.workspace,
+              resume: Boolean(frame.resume),
+            });
+          server.send(
+            frame.type === "request_history" && frame.workspace === "second"
+              ? JSON.stringify({ ...frame, start_before: 2147483647 })
+              : payload,
+          );
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            (tid === undefined || frame.tid === tid) &&
+            (frame.type?.startsWith("task_history_") ||
+              (frame.type === "error" && frame.operation === "request_history"))
+          )
+            wire.push({
+              lane: socketLane,
+              type: frame.type,
+              message: frame.message,
+            });
+          socket.send(payload);
+        });
+      },
+    );
+    const denied = "History start_before exceeds history length";
+    const navigate = (path: string) =>
+      page.evaluate((path) => {
+        history.pushState(null, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, path);
+
+    try {
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(`${BACKEND_URL}/first/cydo-test-workspace/import`);
+          await page
+            .locator(".sidebar .sidebar-label", { hasText: marker })
+            .click();
+          const row = page.locator(".message.user-message:visible", {
+            hasText: marker,
+          });
+          await expect(row).toBeVisible();
+          tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+          const firstPath = `/first/cydo-test-workspace/task/${tid}`;
+          const secondPath = `/second/cydo-test-workspace/task/${tid}`;
+          await navigate(secondPath);
+          await expect
+            .poll(
+              () =>
+                wire.find((x) => x.lane === 1 && x.type === "error")?.message,
+            )
+            .toContain(denied);
+          await expect(page).toHaveURL(`${BACKEND_URL}${secondPath}`);
+          await expect(page.getByText(denied, { exact: true })).toBeVisible();
+          await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+          await close!();
+          await expect
+            .poll(
+              () =>
+                wire.find((x) => x.lane === 2 && x.type === "error")?.message,
+            )
+            .toContain(denied);
+          await expect(page.getByText(denied, { exact: true })).toBeVisible();
+          await expect(page).toHaveURL(`${BACKEND_URL}${secondPath}`);
+          expect(wire.filter((frame) => frame.lane === 2)).toEqual([
+            {
+              lane: 2,
+              type: "request_history",
+              workspace: "second",
+              resume: false,
+            },
+            { lane: 2, type: "error", message: denied },
+          ]);
+          await expect(row).toHaveCount(0);
+          expect(pageErrors).toEqual([]);
+
+          // A new visit to the approved scope must still work.
+          await navigate(firstPath);
+          await expect(page).toHaveURL(`${BACKEND_URL}${firstPath}`);
+          await expect(row).toHaveCount(1);
+        },
+        { baseURL: BACKEND_URL },
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+);
+
+// Claude supplies a native preview that can be promoted on the same task ID.
+test(
+  "reconnects with a full load after promoting a completed preview",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    const { workDir, workerHome } = createWorkDir("promoted-preview-reconnect");
+    const marker = "promoted-preview-reconnect-marker";
+    createClaudeSession(workerHome, `${workerHome}/.claude`, marker);
+    writeTestConfig(
+      `${workerHome}/.config/cydo/config.yaml`,
+      `workspaces:
+  local:
+    root: ${projectPath}
+`,
+    );
+    let tid: number;
+    let lane = 0;
+    let close: (() => Promise<void>) | undefined;
+    let holdRegular = false;
+    const requests: { workspace: string; resume?: unknown }[] = [];
+    const replies: string[] = [];
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        const reconnecting = ++lane > 1;
+        close = () => socket.close();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.type === "request_history" && frame.tid === tid) {
+            if (reconnecting) requests.push(frame);
+            else if (holdRegular) return;
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (
+            reconnecting &&
+            frame.tid === tid &&
+            frame.type?.startsWith("task_history_")
+          )
+            replies.push(frame.type);
+          socket.send(payload);
+        });
+      },
+    );
+    try {
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(`${BACKEND_URL}/local/cydo-test-workspace/import`);
+          await page
+            .locator(".sidebar .sidebar-label", { hasText: marker })
+            .click();
+          const row = page.locator(".message.user-message:visible", {
+            hasText: marker,
+          });
+          await expect(row).toBeVisible();
+          tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+          const promote = page.getByRole("button", { name: "Import Session" });
+          holdRegular = true;
+          await promote.click();
+          await expect(promote).toHaveCount(0);
+          await expect(
+            page.locator(".btn-banner-resume:visible"),
+          ).toBeVisible();
+          expect(Number(new URL(page.url()).pathname.split("/").at(-1))).toBe(
+            tid,
+          );
+          await close!();
+          await expect
+            .poll(() => replies)
+            .toEqual(["task_history_start", "task_history_end"]);
+          await expect(row).toHaveCount(1);
+          expect(
+            requests.map(({ workspace, resume }) => [workspace, resume]),
+          ).toEqual([["", undefined]]);
+        },
+        { baseURL: BACKEND_URL },
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+);

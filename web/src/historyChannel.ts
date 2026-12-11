@@ -1,0 +1,113 @@
+import { assertHistoryReplyPhase } from "./historyReplyPhase";
+import type { ControlMessage } from "./protocol";
+
+interface HistoryChannelEntry {
+  requests: string[];
+  preReloadRequests: number;
+  readonly outstanding: number;
+  started: boolean;
+  subscriptionScope?: string;
+  subscriptionCovers: boolean;
+  deleted: boolean;
+}
+
+/** Socket facts, updated in wire order independently of projection reduction. */
+export class HistoryChannel {
+  private readonly entries = new Map<number, HistoryChannelEntry>();
+
+  sent(tid: number, workspace: string) {
+    this.expect(tid, workspace);
+  }
+
+  expect(tid: number, workspace: string) {
+    const entry: HistoryChannelEntry = this.entries.get(tid) ?? {
+      requests: [],
+      preReloadRequests: 0,
+      get outstanding() {
+        return this.requests.length;
+      },
+      started: false,
+      subscriptionCovers: false,
+      deleted: false,
+    };
+    entry.requests.push(workspace);
+    this.entries.set(tid, entry);
+  }
+
+  receive(msg: ControlMessage) {
+    switch (msg.type) {
+      case "task_history_start":
+      case "task_history_resume":
+        this.reply("start", msg.tid);
+        break;
+      case "task_history_end":
+        this.reply("end", msg.tid);
+        break;
+      case "error":
+        if (msg.operation === "request_history") this.reply("error", msg.tid);
+        break;
+      case "task_reload":
+        this.invalidate(msg.tid, false);
+        break;
+      case "task_deleted":
+        this.invalidate(msg.tid, true);
+        break;
+    }
+  }
+
+  invalidate(tid: number, deleted: boolean) {
+    const entry = this.entries.get(tid);
+    if (!entry) return;
+    entry.subscriptionScope = undefined;
+    entry.subscriptionCovers = false;
+    entry.preReloadRequests = entry.outstanding;
+    if (deleted) {
+      entry.deleted = true;
+      if (!entry.outstanding) this.entries.delete(tid);
+    }
+  }
+
+  reply(reply: "start" | "end" | "error", tid: number) {
+    const entry = this.entries.get(tid);
+    assertHistoryReplyPhase(reply, entry, tid);
+    if (reply === "start") {
+      entry.started = true;
+    } else {
+      const workspace = entry.requests.shift()!;
+      const preReload = entry.preReloadRequests > 0;
+      if (preReload) entry.preReloadRequests--;
+      entry.started = false;
+      if (entry.deleted) {
+        if (!entry.outstanding) this.entries.delete(tid);
+      } else if (reply === "end") {
+        entry.subscriptionScope = workspace;
+        entry.subscriptionCovers = !preReload;
+      }
+    }
+  }
+
+  covers(tid: number, workspace: string): boolean {
+    const entry = this.entries.get(tid);
+    if (!entry) return false;
+    // The last pending reply can replace the projection even if its write
+    // predates the reload. Only newer writes can provide coverage.
+    if (entry.outstanding)
+      return (
+        entry.outstanding > entry.preReloadRequests &&
+        entry.requests.at(-1) === workspace
+      );
+    return entry.subscriptionCovers && entry.subscriptionScope === workspace;
+  }
+
+  subscribed(tid: number): boolean {
+    return this.workspace(tid) !== undefined;
+  }
+
+  inFlight(tid: number): number {
+    return this.entries.get(tid)?.outstanding ?? 0;
+  }
+
+  workspace(tid: number): string | undefined {
+    return this.entries.get(tid)?.subscriptionScope;
+  }
+}

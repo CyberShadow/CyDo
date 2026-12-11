@@ -6,6 +6,9 @@ import {
   sendMessage,
   assistantText,
   responseTimeout,
+  currentTaskTid,
+  chooseUndo,
+  openUndoMenu,
   type Page,
 } from "./fixtures";
 import { withTestAgentEnvironment } from "../lib/config";
@@ -87,17 +90,30 @@ test(
 
 // Claude and Codex produce enough visible history across these five turns to exercise reconnect.
 test(
-  "restores the initial history window after a WebSocket reconnect",
+  "keeps the expanded history window after a WebSocket reconnect",
   { tag: ["@claude-only", "@codex-only"] },
   async ({ page, agentType }) => {
     let closeSocket: (() => Promise<void>) | undefined;
     let connections = 0;
+    const historyStarts: number[] = [];
+    const historyResumes: number[] = [];
+    let reconnectSocket = false;
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
-        socket.connectToServer();
+        const server = socket.connectToServer();
         connections++;
         closeSocket = () => socket.close();
+        if (reconnectSocket) {
+          server.onMessage((message) => {
+            const frame = JSON.parse(message.toString());
+            if (frame.type === "task_history_start")
+              historyStarts.push(frame.tid);
+            if (frame.type === "task_history_resume")
+              historyResumes.push(frame.tid);
+            socket.send(message);
+          });
+        }
       },
     );
     const timeout = responseTimeout(agentType);
@@ -109,12 +125,15 @@ test(
 
     const before = connections;
     if (!closeSocket) throw new Error("CyDo WebSocket route was not captured");
+    reconnectSocket = true;
     await closeSocket();
     await expect.poll(() => connections, { timeout }).toBeGreaterThan(before);
-    await expect(loadAll).toBeEnabled({ timeout });
+    await expect.poll(() => historyResumes.length, { timeout }).toBe(1);
+    await expect(loadAll).toHaveCount(0);
+    await expect(assistantText(page, markers[0])).toBeVisible({ timeout });
     await expect(assistantText(page, markers[4])).toBeVisible({ timeout });
-    await expect(assistantText(page, markers[0])).toHaveCount(0);
     await replyWith(page, "window-reconnected-reply", timeout);
+    expect(historyStarts).not.toContain(historyResumes[0]);
   },
 );
 
@@ -235,5 +254,183 @@ test(
     } finally {
       rmSync(release, { force: true });
     }
+  },
+);
+
+// Claude exercises generation fallback after native conversation rewind.
+test(
+  "keeps an undone turn out of the reconnect pane before fallback",
+  { tag: "@claude-only" },
+  async ({ page, context }) => {
+    let close: (() => Promise<void>) | undefined;
+    let retry: (() => void) | undefined;
+    let reconnecting = false;
+    let sawFallback = false;
+    let resumeRequested = false;
+    let tid: number;
+    const withheld: Array<() => void> = [];
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        if (!reconnecting) {
+          socket.connectToServer();
+          close = () => socket.close();
+          return;
+        }
+        retry = () => {
+          const server = socket.connectToServer();
+          socket.onMessage((payload) => {
+            const f = JSON.parse(payload.toString());
+            if (f.type === "request_history" && f.tid === tid && f.resume)
+              resumeRequested = true;
+            server.send(payload);
+          });
+          server.onMessage((payload) => {
+            const f = JSON.parse(payload.toString());
+            if (f.type === "task_history_start" && f.tid === tid)
+              sawFallback = true;
+            if (sawFallback) withheld.push(() => socket.send(payload));
+            else socket.send(payload);
+          });
+        };
+      },
+    );
+
+    await enterSession(page);
+    await sendMessage(page, 'Please reply with "retained-control-marker"');
+    await expect(assistantText(page, "retained-control-marker")).toBeVisible();
+    await sendMessage(page, 'Please reply with "undone-reconnect-marker"');
+    const removed = assistantText(page, "undone-reconnect-marker");
+    await expect(removed).toBeVisible();
+    await expect(page.locator(".banner-processing:visible")).toHaveCount(0);
+    tid = currentTaskTid(page);
+    reconnecting = true;
+    await close!();
+    await expect.poll(() => retry).toBeDefined();
+
+    const peer = await context.newPage();
+    try {
+      await peer.goto(page.url());
+      await expect(
+        assistantText(peer, "undone-reconnect-marker"),
+      ).toBeVisible();
+      await openUndoMenu(
+        peer
+          .locator(".message-wrapper", {
+            has: peer.locator(".user-message", {
+              hasText: "undone-reconnect-marker",
+            }),
+          })
+          .last(),
+      );
+      await chooseUndo(peer, "Undo conversation");
+      await expect(assistantText(peer, "undone-reconnect-marker")).toHaveCount(
+        0,
+      );
+      await expect(
+        assistantText(peer, "retained-control-marker"),
+      ).toBeVisible();
+      retry!();
+      await expect.poll(() => sawFallback).toBe(true);
+      expect(resumeRequested).toBe(true);
+      await expect(page.locator(".session-loading:visible")).toBeVisible();
+      await expect(removed).toHaveCount(0);
+      for (const forward of withheld.splice(0)) forward();
+      await expect(
+        assistantText(page, "retained-control-marker"),
+      ).toBeVisible();
+      await expect(removed).toHaveCount(0);
+    } finally {
+      await peer.close();
+    }
+  },
+);
+
+// Claude exercises peer acceptance followed by native rewind during the disconnect gap.
+test(
+  "keeps an open Codex undo preview through an unchanged full replay",
+  { tag: "@codex-only" },
+  async ({ page, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    let tid: number;
+    let delayExpansion = false;
+    let releaseExpansion: (() => void) | undefined;
+    let expanding = false;
+    let beforeUndoState: string | undefined;
+    let afterUndoState: string | undefined;
+    let countBoundaryRows = 0;
+    let previews = 0;
+    await page.routeWebSocket(
+      (u) => u.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((payload) => {
+          const f = JSON.parse(payload.toString());
+          if (f.type === "undo_task" && f.dry_run && f.tid === tid) {
+            ++previews;
+          }
+          if (
+            delayExpansion &&
+            f.tid === tid &&
+            f.type === "request_history" &&
+            f.max_events === undefined
+          ) {
+            delayExpansion = false;
+            releaseExpansion = () => {
+              expanding = true;
+              server.send(payload);
+            };
+            return;
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const f = JSON.parse(payload.toString());
+          if (f.type === "task_state") {
+            if (expanding)
+              afterUndoState = f.history_operations?.codex_undo_state;
+            else beforeUndoState = f.history_operations?.codex_undo_state;
+          }
+          if (
+            expanding &&
+            (f.event?.history_boundary ||
+              f.event?.type === "cydo/boundary_patch")
+          )
+            countBoundaryRows++;
+          socket.send(payload);
+        });
+      },
+    );
+    await openWindow(page, timeout);
+    tid = currentTaskTid(page);
+    await expect.poll(() => beforeUndoState, { timeout: 5000 }).toBeTruthy();
+    delayExpansion = true;
+    await page.getByTestId("history-load-all").click();
+    await expect.poll(() => releaseExpansion, { timeout: 5000 }).toBeDefined();
+    const menu = await openUndoMenu(
+      page
+        .locator(".message-wrapper", {
+          has: page.locator(".user-message", { hasText: markers[4] }),
+        })
+        .last(),
+    );
+    const confirm = menu.getByRole("menuitem", {
+      name: "Undo conversation",
+      exact: true,
+    });
+    await expect(confirm).toBeEnabled({ timeout: 5000 });
+    expect(previews).toBe(1);
+    releaseExpansion!();
+    await expect(assistantText(page, markers[0])).toBeVisible({
+      timeout: 10000,
+    });
+    await expect
+      .poll(() => afterUndoState, { timeout: 5000 })
+      .toBe(beforeUndoState);
+    expect(countBoundaryRows).toBeGreaterThan(0);
+    for (let i = 0; i < 3; i++)
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+    expect(previews).toBe(1);
+    await expect(confirm).toBeEnabled({ timeout: 3000 });
   },
 );
