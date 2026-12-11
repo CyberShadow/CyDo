@@ -1,0 +1,2903 @@
+module cydo.server.app_browser_submission_test;
+
+version (unittest):
+
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
+import core.lifetime : move;
+import core.time : MonoTime, seconds;
+import std.algorithm : sort, uniq;
+import std.array : appender, join;
+import std.exception : collectException, enforce;
+import std.file : FileException, exists, isFile, thisExePath;
+import std.format : format;
+import std.logger : tracef, infof, warningf, errorf, fatalf;
+import std.stdio : File, stderr;
+import std.string : representation, strip;
+import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
+import ae.utils.main : main;
+import ae.net.asockets : socketManager, DisconnectType, onNextTick;
+import ae.net.http.websocket : WebSocketAdapter;
+import ae.net.ssl.openssl;
+import ae.sys.data : Data;
+import ae.sys.dataset : DataVec;
+import ae.sys.pidfile : createPidFile;
+import ae.sys.timing : setInterval, TimerTask;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.promise : Promise, resolve, reject;
+import std.typecons : Nullable;
+import ae.utils.promise.concurrency : threadAsync;
+import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
+import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
+	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations,
+	mcpToolDescriptionMaxChars;
+import cydo.mcp.tools;
+import cydo.workflow.workspace.tree_turns : TreeTurns;
+import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
+import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
+import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
+import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline;
+import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
+	WorktreePreparationFailure;
+import cydo.web.client_hub : ClientHub;
+import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
+import cydo.web.control : ControlServer;
+import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+	NativeSessionCandidates, NativeSessionOwners,
+	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
+	ImportableTaskSpec;
+import cydo.web.request_policy : isLoopbackListenAddress;
+import cydo.web.snapshots : buildAgentsList, buildNoticesList,
+	buildServerStatus, buildTaskEntry, buildTasksListPackets, buildTaskTypesList,
+	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
+import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
+import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
+	HistoryEventPipelineHost, LocalUserProvenance;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
+import cydo.workflow.history.abbrev : MessageTextFields, messageText;
+import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
+import cydo.runtime.logging : installRobustLogger;
+import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
+	SystemMessageNormalizerHost;
+import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
+version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
+import cydo.workflow.sessions.capabilities : taskCapabilities;
+import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
+version (unittest) import cydo.workflow.tasks.mutations : makeTestTaskMutationService;
+import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
+import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
+import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
+	PermissionSettings, ToolCallRuling;
+import cydo.domain.task_types.catalog : TaskTypeCatalog;
+import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
+	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
+import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
+	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
+	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
+	RawSourceReady, TransportAdapter, WebSocketCallbacks;
+import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
+	readGitCommitSubjects;
+import cydo.workflow.usage.service : PlanUsageService;
+version (unittest) import cydo.agent.resolver : testTaskAgent;
+import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
+import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
+import cydo.protocol : BatchResultEnvelope,
+	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	extractContentText, translatedEventAs;
+import cydo.agent.process : ExecFailure, SandboxInitLaunch;
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
+import cydo.agent.drivers.codex : CodexSession;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
+import cydo.runtime.config.paths : configPath;
+import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
+import cydo.server.config_resolution : loadRuntimeConfig;
+import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
+import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
+version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
+import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
+import cydo.server.environment : consumeServerEnvironment;
+import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
+	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
+	resolveAgent, resolveModelClass, resolveSystemPromptSource;
+import cydo.foundation.text.template_functions : PromptConfigException;
+import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
+import cydo.foundation.system.known_messages : KnownSystemMessageKind,
+	sessionStartSubject, systemMessagePrefix, wrapKnownSystemMessage,
+	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
+import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
+import cydo.agent.queue_operation : isQueueOperationType;
+import cydo.agent.session : NativeRunOutcome, NativeRunView;
+import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState, RawHistorySource;
+import cydo.domain.tasks.model;
+import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
+import cydo.foundation.text.title : truncateTitle;
+import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
+import cydo.workflow.workspace.worktree;
+version (unittest) import ae.net.http.server : HttpServer;
+version (unittest)
+{
+	import std.json : parseJSON;
+	import configy.attributes : SetInfo;
+	import core.exception : AssertError;
+	import std.algorithm : canFind, count, countUntil;
+	import std.conv : to;
+	import std.exception : assertThrown;
+	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.process : environment, execute;
+	import ae.net.asockets : ConnectionState, IConnection;
+	import ae.sys.dataset : joinData;
+	import ae.utils.array : as;
+
+	import cydo.agent.contract : SessionConfig;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.runtime.launch.types : ProcessLaunch;
+}
+version (unittest)
+	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent;
+version (unittest)
+	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
+version (unittest) private import cydo.foundation.testing : drainNextTicks;
+version (unittest) import cydo.runtime.config : PoolStrategy;
+version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+import cydo.server.app;
+import cydo.server.app_test_support;
+
+@("Codex undo scope covers every native turn the revert removes")
+unittest
+{
+	import ae.utils.array : as;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, RouteOwnerKind, SO, SessionThreadStartResult, TestCodexConnection;
+	import cydo.agent.drivers.codex.rpc : ThreadRevertParams;
+	import cydo.agent.drivers.codex.history : CodexHistoryMode;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.domain.tasks.model : parseTaskEnvelope, UndoPreviewMessage, UndoResultMessage;
+	import cydo.workflow.history.operations : HistoryBoundaryEvent;
+
+	foreach (rejectedStartOnly; [true, false])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "test";
+		task.agentSessionId = "submission-thread";
+		auto agent = cast(CodexAgent) app.agentsByName["test"];
+		agent.setSystemKeyword("SYSTEM");
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = agent.makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
+		SessionThreadStartResult started;
+		started.thread.id = task.agentSessionId;
+		started.model = "model";
+		session.onThreadStarted(started, null, scratch.path, "");
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		auto access = HistoryAccess.driverServed(agent,
+			NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+		fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+		task.history.reset(Watermark.driverServed());
+		LoadedHistory loaded;
+		task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
+			`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:earlier","kind":"user"}}`))).representation), null);
+		session.onLiveTurn = (string) {};
+		session.onOutput = (TranslatedEvent event) => app.historyPipeline.broadcastTask(tid, event);
+
+		app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+			taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
+			getTask: (int lookupTid) => lookupTid in app.tasks,
+			historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
+
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+			servedHistoryMode: (int) => CodexHistoryMode.paginated,
+			nativeSessionState: (int) => session.threadIdle
+				? NativeSessionState.liveReady : NativeSessionState.liveBusy,
+			sessionForTask: (int) => session,
+			writableSession: (int) => session,
+			historyOperationsChanged: (int) {},
+			unsubscribeTaskHistorySubscribers: (int) {},
+			emitTaskReload: (int, TaskReloadReason reason, string anchor) {
+				assert(reason == TaskReloadReason.undo && anchor == "before:earlier");
+			},
+			broadcastTaskUpdate: (int) {},
+		));
+
+		auto undo = WsMessage(type: "undo_task", tid: tid, anchor: "before:earlier",
+			dry_run: true, revert_conversation: true, correlation_id: "preview");
+		UndoPreviewMessage preview()
+		{
+			auto request = undo;
+			request.dry_run = true;
+			app.handleUndoTaskMsg(fixture.socket, request);
+			return jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
+		}
+
+		auto original = preview();
+		assert(original.messages_removed == 1);
+		undo.dry_run = false;
+		undo.expected_scope = original.scope_;
+		void assertUndoRefused()
+		{
+			auto before = fixture.socket.sent.length;
+			app.handleUndoTaskMsg(fixture.socket, undo);
+			assert(fixture.socket.sent.length == before + 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message.canFind("The conversation changed since Undo was opened"));
+			assert(task.nativeUndoState == NativeUndoState.idle && connection.sentMessages.length == 0);
+		}
+
+		enum rejectedNonce = "00000000-0000-4000-8000-000000000033";
+		auto rejectedClaim = task.turns.claim(TurnPurpose.mainWork);
+		bool rejected;
+		app.sendPreparedTaskMessage(tid, session, rejectedClaim,
+			[ContentBlock("text", "rejected prompt")], nonce: rejectedNonce,
+			source: MessageSource.user, browserOriginated: true).then((SubmissionOutcome outcome) {
+				assert(outcome.rejection !is null && outcome.rejection.msg.canFind("submission rejected"));
+				task.turns.release(rejectedClaim);
+				rejected = true;
+			}).ignoreResult();
+		auto rejectedStart = connection.takeRequest("turn/start");
+		auto transitional = preview();
+		assert(transitional.messages_removed == original.messages_removed && transitional.scope_.length == 0);
+		assertUndoRefused();
+		undo.expected_scope = transitional.scope_;
+		assertUndoRefused();
+		undo.expected_scope = original.scope_;
+		JsonRpcResponse rejection;
+		rejection.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "submission rejected");
+		connection.respond(rejectedStart, rejection);
+		drainNextTicksAndDueTimers();
+		string openTurn;
+		assert(rejected && session.openNativeTurn(openTurn) && openTurn is null);
+		assert(preview().scope_ == original.scope_);
+
+		if (!rejectedStartOnly)
+		{
+			enum kind = KnownSystemMessageKind.backgroundWorkReminder;
+			enum body = "Remember the background work";
+			auto prompt = wrapKnownSystemMessage(app.config.system_keyword, kind, body);
+			bool committed;
+			app.sendKnownSystemMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), kind, body)
+				.then((SubmissionOutcome outcome) {
+					assert(outcome.rejection is null);
+					committed = true;
+				}).ignoreResult();
+			auto start = connection.takeRequest("turn/start");
+			assert(!committed);
+			assertUndoRefused();
+			connection.respond(start, JsonRpcResponse(result: jsonParse!SO(`{"turn":{"id":"internal"}}`)));
+			UndoPreviewMessage running;
+			onNextTick(socketManager, {
+				running = preview();
+				assert(running.messages_removed == 2 && running.scope_ != original.scope_);
+				assertUndoRefused();
+
+				connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread",`
+					~ `"turn":{"id":"internal","rootTurnId":"internal"}}}`);
+				deliverCodexUserEchoForTest(session, prompt, "internal");
+				enum item = `"threadId":"submission-thread","turnId":"internal","item":{"id":"reply","type":"agentMessage","text":"Done"}`;
+				connection.receiveNotification(`{"method":"item/started","params":{` ~ item ~ "}}");
+				connection.receiveNotification(`{"method":"item/completed","params":{` ~ item ~ "}}");
+				connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread",`
+					~ `"turn":{"id":"internal","status":"completed"}}}`);
+				assert(!session.openNativeTurn(openTurn));
+				assert(preview().scope_.length == 0);
+				assertUndoRefused();
+			});
+			drainNextTicksAndDueTimers();
+			assert(committed);
+
+			bool completedBoundary;
+			foreach (ref stored; task.history)
+				stored.enter((scope const(ubyte)[] bytes) {
+					auto event = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+					if (!event.isUnconfirmed)
+					{
+						auto anchor = event.event.history_boundary.anchor;
+						assert(anchor != "before:internal");
+						completedBoundary = completedBoundary || anchor == "through:internal";
+					}
+				});
+			assert(completedBoundary);
+			auto fresh = preview();
+			assert(fresh.messages_removed == 2 && fresh.scope_ == running.scope_);
+			assertUndoRefused();
+			undo.expected_scope = fresh.scope_;
+		}
+		app.handleUndoTaskMsg(fixture.socket, undo);
+		auto revert = connection.takeRequest("thread/revert");
+		assert(jsonParse!ThreadRevertParams(toJson(revert.params)).beforeTurnId == "earlier");
+		connection.respond(revert, JsonRpcResponse(result: jsonParse!SO(`{"thread":{"id":"submission-thread"}}`)));
+		drainNextTicksAndDueTimers();
+		assert(jsonParse!UndoResultMessage(fixture.socket.sent[$ - 1]).type == "undo_result");
+		server.shutdown();
+		drainNextTicksAndDueTimers();
+	}
+}
+
+@("History operations publish a counted append with unchanged capabilities")
+unittest
+{
+	import cydo.domain.tasks.model : HistoryOperationsMessage;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+
+	HistoryOperationsMessage nextUpdate(bool append)
+	{
+		auto start = fixture.socket.sent.length;
+		app.scheduleHistoryOperations(tid);
+		if (append)
+			app.scheduleHistoryOperationsUpdate(tid, true);
+		drainNextTicksAndDueTimers();
+		auto frames = fixture.socket.sent[start .. $];
+		assert(frames.length == 1);
+		return jsonParse!HistoryOperationsMessage(frames[0]);
+	}
+
+	auto baseline = nextUpdate(false);
+	auto appended = nextUpdate(true);
+	assert(baseline.type == "history_operations" && baseline.tid == tid);
+	assert(appended.type == baseline.type && appended.tid == baseline.tid);
+	assert(appended.history_operations == baseline.history_operations);
+	assert(!baseline.undo_history_appended && appended.undo_history_appended);
+	auto published = fixture.socket.sent.length;
+	app.scheduleHistoryOperations(tid);
+	drainNextTicksAndDueTimers();
+	assert(fixture.socket.sent.length == published);
+}
+
+@("Admitted Task dispatch keeps the caller busy while registering a batch")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.conv : to;
+	import std.typecons : tuple;
+
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (scenario; [
+		tuple(TaskStatus.alive, false),
+		tuple(TaskStatus.pending, false),
+		tuple(TaskStatus.completed, false),
+		tuple(TaskStatus.waiting, false),
+		tuple(TaskStatus.alive, true),
+	])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		app.config.system_keyword = "SYSTEM";
+		auto tid = fixture.tid;
+		auto parent = &app.tasks[tid];
+		auto origin = scenario[0];
+		parent.status = origin;
+		parent.agentName = "test";
+		if (origin == TaskStatus.completed)
+		{
+			parent.parentTid = app.createTask("local", parent.projectPath, "test");
+			parent.relationType = "subtask";
+		}
+		auto aside = scenario[1] ? parent.turns.claim(TurnPurpose.aside) : null;
+
+		int earlierChild;
+		if (origin == TaskStatus.alive && aside is null)
+		{
+			earlierChild = app.createTask("local", parent.projectPath, "test");
+			app.tasks[earlierChild].status = TaskStatus.active;
+			app.tasks[earlierChild].parentTid = tid;
+			app.persistence.addTaskDep(tid, earlierChild, cast(ulong) earlierChild, 0);
+		}
+		int child;
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int id) => id in app.tasks,
+			reserveTask: (string workspace, string project, string agent) {
+				assert(parent.turns.busy, "The caller must be busy before the handler creates a child");
+				assert(parent.turns.turnOpen == (aside is null));
+				assert(parent.status == (origin == TaskStatus.waiting ? TaskStatus.waiting : TaskStatus.active));
+				if (earlierChild)
+				{
+					app.tasks[earlierChild].status = TaskStatus.completed;
+					app.tasks[earlierChild].resultText = "Earlier child result";
+					assert(app.workflowTools.recordChildTerminal(earlierChild));
+				}
+				child = app.reserveTask(workspace, project, agent);
+				return child;
+			},
+			registerReservedTask: (int id, string workspace, string project, string agent) {
+				app.registerReservedTask(id, workspace, project, agent);
+			},
+			persistTaskType: &app.persistence.setTaskType,
+			persistWorkflowAssignment: &app.persistence.recordFirstSubmission,
+			persistParentTid: &app.persistence.setParentTid,
+			persistRelationType: &app.persistence.setRelationType,
+			persistTitle: &app.persistence.setTitle,
+			taskTypesForProject: (string) => [TaskTypeDef(name: "worker")],
+			promptSearchPath: (string) => [scratch.path],
+			resolveTaskAgent: (DjinjaTemplate, string agent, string) => agent,
+			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
+			taskProducesCommitOutput: (string project, string taskType) => false,
+			outputPath: (const TaskData*) => "",
+			taskSystemPromptForMessage: (const TaskData*, TaskTypeDef*, Nullable!string) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			systemKeyword: () => app.config.system_keyword,
+			broadcastTaskCreated: (TaskCreatedMessage) {},
+			broadcastTaskUpdate: &app.broadcastTaskUpdate,
+			broadcastFocusHint: (int, int) {},
+			shuttingDown: () => false,
+			wakeSession: (int id, TaskWakeWrite write) {
+				assert(id == child, "A child result must not wake the caller during dispatch");
+				app.transitionTask(id, TaskStatus.pending, TaskStatus.active);
+				return write(fixture.session);
+			},
+			sendTaskMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+				const(ContentBlock)[] echo, string meta, string nonce, void delegate(TaskData*) commit) {
+				app.tasks[id].turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			},
+			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+				string meta, string nonce, void delegate(TaskData*) commit) {
+				assert(false, "Unexpected mailbox wake message");
+				return resolve(SubmissionOutcome());
+			},
+			transitionTask: &app.transitionTask,
+			transitionTaskFrom: &app.transitionTask,
+			persistAddTaskDep: &app.persistence.addTaskDep,
+			persistTaskDepResult: &app.persistence.setTaskDepResult,
+			persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
+			loadTaskDeps: &app.persistence.loadTaskDeps,
+			loadQuestions: &app.persistence.loadQuestions,
+		));
+		app.workflowTools.rebuildWaits();
+		app.openToolCalls(tid);
+		McpResult[] results;
+		app.dispatchTool("Task", tid.to!string, "task-call",
+			JSONFragment(`{"tasks":[{"description":"Child task","task_type":"worker","prompt":"Do the work"}]}`),
+			new ToolCallCancellation).then((McpResult result) { results ~= result; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+
+		assert(child != 0 && app.tasks[child].parentTid == tid);
+		assert(app.workflowTools.hasLiveBatchOwner(child));
+		assert(parent.status == TaskStatus.waiting);
+		if (aside !is null)
+			parent.turns.accept(aside);
+		assert(parent.turns.turnPurpose == (aside is null ? TurnPurpose.mainWork : TurnPurpose.aside));
+
+		if (!earlierChild)
+		{
+			assert(results.length == 0);
+			app.tasks[child].status = TaskStatus.completed;
+			app.tasks[child].resultText = "Child result";
+			assert(app.workflowTools.recordChildTerminal(child));
+			drainNextTicks();
+		}
+		assert(results.length == 1 && !results[0].isError);
+		assert(results[0].text.canFind(earlierChild ? "Earlier child result" : "Child result"));
+		app.workflowTools.onToolCallDelivered(tid.to!string, results[0]);
+	}
+}
+
+@("Compact refuses a writable Claude session before its native history is bound")
+unittest
+{
+	import cydo.agent.drivers.claude : killAndAwaitExit;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto session = new ClaudeCodeSession("true",
+		wrapperPrefix: ["sh", "-c", "exec sleep 60", "hold-open"]);
+	scope (exit)
+	{
+		fixture.socket.disconnect("test complete", DisconnectType.requested);
+		killAndAwaitExit(session);
+	}
+
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+	app.tasks[tid].status = TaskStatus.alive;
+	assert(session.idle && app.taskSessionRunner.canWrite(tid, session));
+	assert(app.taskSessionRunner.historyOwner(tid) == HistoryOwner.unbound);
+	auto operations = app.historyOperationsForTask(tid);
+	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
+	assert(!operations.compact.ready);
+
+	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == tid);
+	assert(error.message == "Context can only be compacted while the agent is running and idle");
+	assert(app.tasks[tid].turns.quiescent);
+}
+
+@("Compact refuses an idle bound Claude session after its transcript disappears")
+unittest
+{
+	import std.file : remove, write;
+	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
+	import cydo.domain.tasks.model : HistoryOperationsMessage;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	enum sessionId = "compact-session";
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto driver = ClaudeUndoTestSession(sessionId, ["sh", "-c", "exec sleep 60", "hold-open"]);
+	scope (exit)
+	{
+		fixture.socket.disconnect("test complete", DisconnectType.requested);
+		app.tasks.remove(tid);
+		driver.close();
+	}
+
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.alive;
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	auto agent = app.agentsByName["claude"];
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto transcript = buildPath(scratch.sub("projects"), sessionId ~ ".jsonl");
+	write(transcript, "");
+	agent.registerHistoryPath(sessionId, transcript, profile);
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.config,
+		currentNativeHistoryEnv: () => &app.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+	);
+	configureControllableSessionHost(host, agent);
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	runner.installControllableSession(tid, driver.session, agent, profile, sessionId);
+
+	auto sent = fixture.socket.sent.length;
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto ready = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(ready.type == "history_operations" && ready.tid == tid);
+	assert(ready.history_operations.compact.ready);
+
+	remove(transcript);
+	assert(driver.session.idle && runner.canWrite(tid, driver.session));
+	assert(runner.liveHistoryBinding(tid, driver.session) !is null);
+	assert(task.turns.quiescent);
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto unavailable = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(unavailable.type == "history_operations" && unavailable.tid == tid);
+	assert(unavailable.history_operations.compact == CompactOperation.init);
+
+	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	assert(fixture.socket.sent.length == sent + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[sent]);
+	assert(error.type == "error" && error.tid == tid);
+	assert(error.message == "Context can only be compacted while the agent is running and idle");
+	assert(task.turns.quiescent);
+}
+
+@("Codex compaction accepts native work while ending and releases an unstarted claim")
+unittest
+{
+	import cydo.agent.drivers.codex : failedCodexCompactTrace, makeCodexCompactSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TurnResultEvent;
+
+	@JSONPartial static struct EventType { @JSONOptional string type; }
+	enum Scenario { nativeTurnThenEof, endBeforeTurn, ack }
+	foreach (scenario; [Scenario.nativeTurnThenEof, Scenario.endBeforeTurn, Scenario.ack])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.status = TaskStatus.alive;
+
+		void delegate(string[], bool) receive;
+		void delegate() eof;
+		auto session = makeCodexCompactSessionForTest(tid, receive, eof);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		int[] exits;
+		session.onExit = (int status) {
+			exits ~= status;
+			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+		};
+		TurnResultEvent[] results;
+		session.onOutput = (TranslatedEvent event) {
+			if (translatedEventAs!EventType(event.translated).type != "turn/result")
+				return;
+			assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(task.status == TaskStatus.alive && exits.length == 0);
+			results ~= translatedEventAs!TurnResultEvent(event.translated);
+		};
+		auto claim = app.taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
+		app.startCodexCompaction(tid, session, claim, (string message) {
+			WebSocketAdapter ws = fixture.socket;
+			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+		});
+
+		final switch (scenario)
+		{
+		case Scenario.nativeTurnThenEof:
+			receive(failedCodexCompactTrace.dup, false);
+			task.ending = true;
+			eof();
+			break;
+		case Scenario.endBeforeTurn:
+			assert(!claim.accepted && !task.turns.quiescent);
+			receive(null, false);
+			task.ending = true;
+			session.end(EndMode.finishTurn);
+			break;
+		case Scenario.ack:
+			receive(null, true);
+			break;
+		}
+		drainNextTicksAndDueTimers();
+		ErrorMessage[] errors;
+		foreach (line; fixture.socket.sent)
+			if (jsonParse!EventType(line).type == "error")
+				errors ~= jsonParse!ErrorMessage(line);
+		final switch (scenario)
+		{
+		case Scenario.nativeTurnThenEof:
+			assert(claim.accepted && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(results.length == 1 && results[0].is_error);
+			assert(task.status == TaskStatus.alive && exits == [0] && errors.length == 0);
+			break;
+		case Scenario.endBeforeTurn:
+			assert(!claim.accepted && task.turns.quiescent && results.length == 0);
+			assert(errors.length == 1 && errors[0].tid == tid);
+			assert(errors[0].message == "Codex session closed during compaction" && exits == [0]);
+			break;
+		case Scenario.ack:
+			assert(claim.accepted && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(task.status == TaskStatus.active && errors.length == 0 && exits.length == 0);
+			break;
+		}
+	}
+}
+
+unittest
+{
+	foreach (mode; 0 .. 3)
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto td = &app.tasks[tid];
+		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
+		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		bool boundClaude = mode != 2;
+		runner.binding.agent = boundClaude ? app.agentsByName["claude"] : app.agentsByName["test"];
+		if (mode == 0)
+		{
+			app.agentsByName.remove("claude");
+			app.config.agents.remove("claude");
+		}
+		else if (mode == 1)
+			app.agentsByName["claude"] = app.agentsByName["test"];
+
+		if (mode == 2)
+		{
+			import cydo.agent.drivers.codex.history : CodexHistoryMode;
+
+			td.history.reset(Watermark.driverServed());
+			LoadedHistory loaded;
+			td.history.completeDriverLoad(td.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+		}
+
+		auto caps = app.currentTaskCapabilities(*td);
+		assert(caps.send == (mode != 0) && !caps.fork);
+		assert(caps.respond == (mode != 0) && caps.unsend == (mode == 1));
+		enum nonce = "00000000-0000-4000-8000-000000000077";
+		app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "bound agent send", nonce));
+		drainNextTicks();
+		if (mode == 0)
+			assert(fixture.session.sendCalls == 0);
+		else
+		{
+			assert(fixture.session.sendCalls == 1);
+			assert(fixture.session.nativeSubmissionUuids == [boundClaude ? nonce : null]);
+			assert(td.nativeSubmissionCount == (boundClaude ? 1 : 0));
+			fixture.session.accept(0, boundClaude
+				? AgentSubmissionReceipt.localEnqueued : AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			if (!boundClaude)
+			{
+				assert(nonce in td.recentNonces);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "bound agent send", nonce));
+				assert(fixture.session.sendCalls == 1);
+				assert(fixture.socket.sent[$ - 1].canFind("duplicate"));
+			}
+		}
+
+		if (mode == 0)
+		{
+			fixture.configureInitialSubmission(projectScratch.path);
+			app.config.suggestions = false;
+			app.appendClaudeMirrorEvent(tid,
+				`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`);
+			app.onTaskTurnCompletedAlive(tid);
+			drainNextTicks();
+			assert(td.needsAttention && td.notificationBody.length == 0);
+
+			runner.binding = typeof(runner.binding).init;
+			assert(runner.taskAgent(tid) is null);
+			assert(app.currentTaskCapabilities(*td) == TaskCapabilities(manage: true, configure: true));
+		}
+		else if (mode == 1)
+		{
+			auto promptScratch = TestDir("a");
+			auto root = promptScratch.path;
+			mkdirRecurse(buildPath(root, "system_prompts"));
+			mkdirRecurse(buildPath(root, "prompts"));
+			write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+			write(buildPath(root, "system_prompts", "master.md"), "{{role_prompt}}");
+			write(buildPath(root, "system_prompts", "role.md"), "Role marker");
+			auto definitions = buildPath(root, "task-types.yaml");
+			write(definitions, "task_types:\n  test:\n    model_class: large\n"
+				~ "    system_prompt_template: system_prompts/role.md\n");
+			fixture.configureInitialSubmission(root);
+			td.projectPath = root;
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
+			auto typeDef = app.taskTypeCatalog.getTaskTypesForProject(root).byName("test");
+			assert(typeDef !is null);
+			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template) is null,
+				"The live Claude session supplies the developer prompt after the driver swap");
+			runner.binding.agent = app.agentsByName["claude"];
+			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template).canFind("Role marker"),
+				"A live Codex session needs the same prompt in the message");
+		}
+	}
+}
+
+@("live Claude middle-turn undo requires a compatible configured alias")
+unittest
+{
+	import cydo.protocol : HistoryBoundaryKind;
+	import cydo.domain.tasks.history_operations : HistoryOperation;
+		import cydo.workflow.history.operations : allowsOperation;
+
+	auto workspaceScratch = TestDir("a");
+	auto workspace = workspaceScratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", workspace);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.agentSessionId = "undo-session";
+	auto claude = app.agentsByName["claude"];
+	fixture.configureInitialSubmission(workspace);
+	app.config.sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false),
+	);
+	app.config.sandbox.env["HOME"] = workspace;
+	auto profile = buildPath(workspace, "claude-profile");
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = claude;
+	runner.binding.profile = NativeHistoryProfile(AgentDriver.claude, profile);
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: delegate TaskData*(int) {
+			assert(0, "An incompatible destination must be refused before entering Undo");
+		},
+	));
+
+	const boundary = HistoryBoundary("before:middle", HistoryBoundaryKind.user, "");
+	assert(app.taskAlive(tid));
+	assert(runner.resolveHistoryChildDestination(*task, claude, runner.binding.profile)
+		.profile.sameHistory(runner.binding.profile));
+	assert(app.currentTaskCapabilities(*task).undo);
+	assert(allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+		HistoryOperation.undo));
+
+	void assertUndoRefused(string reason, bool diagnostic = false)
+	{
+		assert(app.taskSessionRunner.taskAgent(tid) is claude);
+		assert(!app.currentTaskCapabilities(*task).undo);
+		assert(!allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+			HistoryOperation.undo));
+		foreach (preview; [true, false])
+		{
+			auto before = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "undo_task", tid: tid,
+				anchor: boundary.anchor, dry_run: preview, revert_conversation: true,
+				correlation_id: preview ? "middle-undo-preview" : null)));
+			assert(fixture.socket.sent.length > before);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message == reason);
+			assert(diagnostic == (fixture.socket.sent.length > before + 1));
+			if (preview)
+				assert(error.operation == "undo_preview" && error.correlation_id == "middle-undo-preview");
+		}
+	}
+
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile ~ "-changed";
+	assertUndoRefused("Undo failed: History children cannot move between native history profiles");
+
+	app.agentsByName.remove("claude");
+	app.config.agents.remove("claude");
+	assertUndoRefused("Unknown configured agent: claude", true);
+
+	app.config.agents["claude"] = app.config.agents["test"];
+	app.agentsByName["claude"] = app.agentsByName["test"];
+	assertUndoRefused("Undo failed: History children cannot convert between native history drivers");
+}
+
+// A turn/start reply received just before EOF must commit and ACK while
+// the application can still use the session and its history generation.
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	void delegate(int) replyThenExit;
+	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
+	auto task = &fixture.app.tasks[fixture.tid];
+	auto generation = task.history.generation;
+	enum nonce = "last-turn-nonce";
+	int[] exits;
+	session.onExit = (int status) {
+		assert(nonce in task.recentNonces);
+		assert(task.history.generation == generation);
+		assert(fixture.publicationOrder == ["unconfirmed", "task_update"]);
+		exits ~= status;
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
+		task.history.reset(Watermark.none());
+	};
+
+	bool committed;
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "last turn")],
+		null, null, nonce, false, null, MessageSource.user, true)
+		.then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			committed = true;
+		}).ignoreResult();
+	assert(fixture.publicationOrder.length == 0);
+	replyThenExit(42);
+	drainNextTicksAndDueTimers();
+
+	assert(committed && exits == [42]);
+	assert(fixture.submissionMessages.length == 1
+		&& fixture.submissionMessages[0].canFind("last turn"));
+	assert(fixture.app.sessionForTask(fixture.tid) is null);
+}
+
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	enum previousActivity = 42;
+	app.persistence.setLastActive(tid, previousActivity);
+	app.tasks[tid].lastActive = previousActivity;
+
+	bool committed;
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted work")],
+		nonce: "last-active-nonce")
+		.then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			committed = true;
+		}).ignoreResult();
+	assert(fixture.session.gates.length == 1);
+	assert(app.persistence.loadTasks()[0].lastActive == previousActivity);
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(committed);
+	assert(app.tasks[tid].lastActive > previousActivity);
+	assert(app.persistence.loadTasks()[0].lastActive == app.tasks[tid].lastActive);
+}
+
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest, retireCodexResourceOwnerForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	void delegate(int) replyThenExit;
+	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
+	auto task = &fixture.app.tasks[fixture.tid];
+	bool cancelled;
+	session.onExit = (int status) {
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
+	};
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")]).then((SubmissionOutcome outcome) {
+		assert(fixture.app.sessionForTask(fixture.tid) is null);
+		cancelled = outcome.cancelled;
+	}).ignoreResult();
+	session.end(EndMode.finishTurn);
+	drainNextTicksAndDueTimers();
+	assert(fixture.app.sessionForTask(fixture.tid) is session && !cancelled);
+	retireCodexResourceOwnerForTest(session);
+	drainNextTicksAndDueTimers();
+	assert(fixture.app.sessionForTask(fixture.tid) is null && cancelled);
+}
+
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto source = fixture.session;
+	auto replacement = new GatedSubmissionSession;
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, replacement);
+	Exception failure;
+	void send(AgentSession target)
+	{
+		failure = null;
+		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "message")]).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
+	}
+	send(source);
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) failure && replacement.sendCalls == 0);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
+
+	send(replacement);
+	replacement.reject(0, "driver refused the message");
+	drainNextTicks();
+	assert(failure !is null && failure.msg == "driver refused the message");
+
+	send(replacement);
+	replacement.end(EndMode.finishTurn);
+	replacement.reject(1, "closed");
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) failure);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
+}
+
+@("Claude retires a browser resend of a persisted user UUID")
+unittest
+{
+	verifyPersistedBrowserDuplicate(canonicalBrowserTranscript, persistedBrowserNonce);
+}
+
+@("A persisted Claude nonce gets the same duplicate reply before and after subscribing")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto task = &app.tasks[fixture.tid];
+		assert(task.recentNonces.length == 0 && task.cancelledNonces.length == 0);
+		app.clientHub.unsubscribeAll(fixture.tid);
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assertBrowserDuplicate(fixture, persistedBrowserNonce);
+		assert(!app.clientHub.isSubscribed(fixture.socket, fixture.tid));
+		assert(persistedBrowserNonce !in task.cancelledNonces);
+
+		app.handleRequestHistory(fixture.socket, RequestHistory(tid: fixture.tid));
+		assert(app.clientHub.isSubscribed(fixture.socket, fixture.tid));
+		fixture.socket.sent = null;
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assertBrowserDuplicate(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0);
+	});
+}
+
+@("Claude retires browser resends of both UUIDs in a persisted merge")
+unittest
+{
+	import cydo.agent.drivers.claude_queue : claudeTwoSendMergeFixture;
+
+	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, persistedBrowserNonce);
+	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, "00000000-0000-4000-8000-000000000002");
+}
+
+@("Claude retires a browser resend of steering consumed in the transcript")
+unittest
+{
+	verifyPersistedBrowserDuplicate(steeringBrowserTranscript, persistedBrowserNonce);
+}
+
+@("A cancelled browser nonce takes priority over a persisted Claude receipt")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto td = &fixture.app.tasks[fixture.tid];
+		enum reason = "Submission cancelled when the session ended";
+		td.cancelledNonces[persistedBrowserNonce] = BrowserSubmissionRejection(
+			BrowserSubmissionRejectionKind.session_ended, reason);
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.socket.sent.length == 1);
+		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[0]);
+		assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
+			&& receipt.reason == reason && receipt.correlation_id == persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0 && !td.history.isLoaded);
+	});
+}
+
+@("Claude sends a fresh nonce when the transcript contains a different user UUID")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+	});
+}
+
+@("Claude remaps a browser nonce whose persisted user row was rewound")
+unittest
+{
+	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
+
+	withDeferredBrowserTranscript(nativeRewind, "claude", (fixture) {
+		// The rewind marker cuts the user row for "alert-two".
+		enum nonce = "86312dc4-ea4d-4950-97bd-a0bd1defba3d";
+		submitBrowserTestMessage(fixture, nonce);
+		assert(fixture.session.sendCalls == 1);
+		auto nativeUuid = fixture.session.nativeSubmissionUuids[0];
+		assert(nativeUuid.length && nativeUuid != nonce);
+		acceptClaudeBrowserTestMessage(fixture, nonce);
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+		assert(receipt.native_uuid == nativeUuid && receipt.browser_nonce == nonce);
+	});
+}
+
+@("Claude remaps a legacy shared browser nonce and pairs its new native echo")
+unittest
+{
+	import std.file : append;
+
+	enum nonce = "01d1f1a2-9785-409e-b4fb-32bf13cf435e";
+	foreach (attached; [false, true])
+		withDeferredBrowserTranscript(import("claude-repeated-user-uuid.ldjson"), "claude", (fixture) {
+			auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
+			auto tracker = &fixture.app.jsonlTracker;
+			TestDir mirrorScratch;
+			scope(exit) tracker.stopJsonlWatch(fixture.tid);
+			if (attached)
+			{
+				fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+				mirrorScratch = fixture.attachClaudeMirror(fixture.tid, access.path, true);
+			}
+			submitBrowserTestMessage(fixture, nonce);
+			assert(fixture.session.sendCalls == 1);
+			auto uuid = fixture.session.nativeSubmissionUuids[0];
+			assert(uuid.length && uuid != nonce);
+			acceptClaudeBrowserTestMessage(fixture, nonce);
+			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+			assert(receipt.native_uuid == uuid && receipt.browser_nonce == nonce);
+
+			if (!attached)
+				mirrorScratch = fixture.attachClaudeMirror(fixture.tid, access.path, true);
+			fixture.app.historyPipeline.broadcastTask(fixture.tid,
+				fixture.session.nativeUserEcho("browser submission", null, uuid));
+			auto row = format!`{"type":"user","uuid":"%s","message":{"role":"user","content":"browser submission"}}`(uuid);
+			append(access.path, row ~ "\n");
+			tracker.ingestMirrorRows(fixture.tid, [row]);
+			auto task = &fixture.app.tasks[fixture.tid];
+			auto envelope = jsonParse!TaskEventEnvelope(task.history.lastEventContents());
+			auto echo = jsonParse!ItemStartedEvent(envelope.event.json);
+			assert(echo.uuid == uuid && echo.browser_nonce == nonce && echo.correlation_id == nonce);
+			assert(echo.history_boundary.anchor == uuid && !echo.native_uuid_ambiguous);
+			fixture.socket.sent = null;
+			submitBrowserTestMessage(fixture, nonce);
+			assertBrowserDuplicate(fixture, nonce);
+			assert(fixture.session.sendCalls == 1);
+		});
+}
+
+@("Claude remaps a browser nonce that matches a queued native submission")
+unittest
+{
+	enum nonce = "01d1f1a2-9785-409e-b4fb-32bf13cf435e";
+	withDeferredBrowserTranscript(import("claude-repeated-user-uuid.ldjson"), "claude", (fixture) {
+		submitBrowserTestMessage(fixture, nonce);
+		acceptClaudeBrowserTestMessage(fixture, nonce);
+		auto first = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+		assert(first.native_uuid.length && first.native_uuid != nonce);
+
+		auto task = &fixture.app.tasks[fixture.tid];
+		auto queued = task.nativeSubmission(first.native_uuid);
+		assert(queued.found && !queued.stdoutSeen && queued.tailState == SubmissionTailState.pending);
+
+		submitBrowserTestMessage(fixture, first.native_uuid);
+		assert(fixture.session.sendCalls == 2);
+		auto secondUuid = fixture.session.nativeSubmissionUuids[1];
+		assert(secondUuid.length && secondUuid != first.native_uuid && secondUuid != nonce);
+		fixture.session.accept(1, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(fixture.submissionMessages.length == 2);
+		auto second = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[1]);
+		assert(second.native_uuid == secondUuid && second.browser_nonce == first.native_uuid);
+		assert(task.nativeSubmissionCount == 2 && task.nativeSubmission(first.native_uuid) == queued);
+	});
+}
+
+@("Claude remaps a browser nonce that is present beyond the replay watermark")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.tasks[fixture.tid].history.reset(Watermark.atBytes(1));
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+		auto nativeUuid = fixture.session.nativeSubmissionUuids[0];
+		assert(nativeUuid.length && nativeUuid != persistedBrowserNonce);
+	});
+}
+
+@("A same-process browser resend receives a duplicate receipt after acceptance")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+		fixture.socket.sent = null;
+
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assertBrowserDuplicate(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1 && fixture.submissionMessages.length == 1);
+	});
+}
+
+@("Non-Claude browser admission submits without loading deferred history")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "test", (fixture) {
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+		assert(!fixture.app.tasks[fixture.tid].history.isLoaded);
+	});
+}
+
+@("A Claude browser send stays cancelled when its own deferred history load resets lineage")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto td = &fixture.app.tasks[fixture.tid];
+		auto lineage = td.history.lineage;
+		// A transcript becoming unavailable between snapshot and load resets history.
+		fixture.resolveHistoryWith((int) =>
+			TaskHistoryResolution.unavailable(UnavailableHistory(
+				UnavailableHistoryKind.context, "claude", "browser-session",
+				"The derived history file does not exist")));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(td.history.isLoaded && td.history.lineage != lineage);
+		assert(fixture.session.sendCalls == 0);
+		auto first = fixture.socket.sent[$-1];
+		auto receipt = jsonParse!SubmissionRejectionProbe(first);
+		assert(receipt.kind == "history_cancelled" && receipt.correlation_id == freshBrowserNonce);
+		fixture.app.clientHub.subscribe(fixture.socket, fixture.tid);
+		fixture.socket.sent = null;
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 0 && fixture.socket.sent == [first]);
+	});
+}
+
+@("Claude sends a browser nonce matching a cancelled consumed event")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+			toJson(UserMessageConsumedEvent(uuid: freshBrowserNonce,
+				consumed_as: "cancelled", correlation_id: freshBrowserNonce)));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+	});
+}
+
+@("Claude sends a browser nonce matching the native UUID of a cancelled consumed event")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+			toJson(UserMessageConsumedEvent(uuid: "enqueue-1",
+				consumed_as: "cancelled", native_uuid: freshBrowserNonce)));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+	});
+}
+
+@("Claude rejects a browser send when a resolved transcript becomes unreadable before replay")
+unittest
+{
+	import std.uuid : randomUUID;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto scratch = TestDir("a");
+	auto dir = scratch.path;
+	auto path = buildPath(dir, "session.jsonl");
+	write(path, canonicalBrowserTranscript);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	td.history.reset(watermarkFromPath(path));
+	assert(!td.history.isLoaded);
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int tid) {
+		assert(tid == fixture.tid);
+		auto resolution = TaskHistoryResolution.access(
+			HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "browser-session", path));
+		// Replace the resolved file before the replay opens it, even under root.
+		remove(path);
+		mkdirRecurse(path);
+		return resolution;
+	});
+
+	submitBrowserTestMessage(fixture, freshBrowserNonce);
+	assert(fixture.session.sendCalls == 0);
+	assertBrowserRejection(fixture.socket, freshBrowserNonce, fixture.tid,
+		BrowserSubmissionRejectionKind.delivery_failed);
+}
+
+@("Claude rejects a persisted browser nonce when the detached transcript suffix becomes unreadable")
+unittest
+{
+	import std.file : getSize, symlink;
+
+	auto unreadable = TestDir("a");
+	foreach (i; 0 .. 64)
+		write(buildPath(unreadable.path, format("entry-%02d", i)), "");
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto access = app.resolveTaskHistory(tid).requireAccess();
+		auto resolution = TaskHistoryResolution.access(access);
+		app.historyPipeline.ensureHistoryLoaded(tid);
+		assert(app.tasks[tid].history.hasPersistedUserIdentity(persistedBrowserNonce));
+
+		fixture.resolveHistoryWith((int lookupTid) {
+			assert(lookupTid == tid);
+			// Stat still reports growth, but reading the directory fails even under root.
+			remove(access.path);
+			symlink(unreadable.path, access.path);
+			assert(getSize(access.path) > canonicalBrowserTranscript.length);
+			return resolution;
+		});
+
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0);
+		assertBrowserRejection(fixture.socket, persistedBrowserNonce, tid,
+			BrowserSubmissionRejectionKind.delivery_failed);
+	});
+}
+
+@("A message rejects an inline image after a draft image reference")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "test";
+	fixture.session.acceptsImages = true;
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000050");
+	message.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: stored.id),
+		ContentBlock("text", "photo"), ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]));
+
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
+		BrowserSubmissionRejectionKind.attachment_rejected);
+	assert(rejection["attachment"].integer == 1);
+	assert(rejection["reason"].str == "inline images are not supported");
+	assert(fixture.session.sendCalls == 0);
+	assert(!fixture.app.persistence.loadDraftImage(fixture.tid, stored.id).isNull);
+}
+
+@("A subscribed Claude browser and its observer receive one local-enqueue receipt")
+unittest
+{
+	import std.algorithm : filter;
+	import std.array : array;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "claude";
+	app.tasks[tid].agentSessionId = "claude-session";
+
+	auto observer = new SubmissionCaptureWebSocket;
+	scope(exit) observer.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(observer);
+	app.clientHub.subscribe(observer, tid);
+
+	enum nonce = "00000000-0000-4000-8000-000000000051";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	auto receipts = fixture.socket.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
+	assert(receipts.length == 1);
+	auto receipt = jsonParse!UnconfirmedUserEventEnvelope(receipts[0]);
+	assert(receipt.tid == tid && receipt.browser_nonce == nonce && !receipt.agent_acked);
+	assert(observer.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array == receipts);
+	assert(app.tasks[tid].history.length == 1);
+}
+
+@("Driver history ends before deferred browser receipts, preserving send order and deduplication")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.ordered); }
+
+@("An initial asynchronous history error settles the deferred nonce for every tab")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.invalidWindow); }
+
+@("A disconnected browser's deferred submission is dropped")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.disconnected); }
+
+@("An unsubscribed browser submission is rejected before agent dispatch or storage")
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	app.clientHub.unsubscribeAll(tid);
+
+	auto observer = new SubmissionCaptureWebSocket;
+	scope(exit) observer.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(observer);
+	app.clientHub.subscribe(observer, tid);
+
+	enum nonce = "00000000-0000-4000-8000-000000000051";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 0 && task.history.length == 0);
+	assert(fixture.socket.sent.length == 1 && observer.sent.length == 0);
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.socket.sent[0]);
+	assert(rejection.tid == tid && rejection.correlation_id == nonce
+		&& rejection.kind == BrowserSubmissionRejectionKind.validation
+		&& rejection.reason == "Request task history before sending a message");
+}
+
+@("Delayed acceptance preserves draft edits saved after submission")
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = &fixture.app.tasks[fixture.tid];
+	task.agentName = "test";
+	fixture.session.acceptsImages = true;
+	enum submittedDraft = "draft being submitted";
+	enum newerDraft = "new draft saved before acceptance";
+
+	void saveDraft(string draft)
+	{
+		fixture.app.handleSetDraftMsg(fixture.socket, WsMessage(type: "set_draft",
+			tid: fixture.tid, content: JSONFragment(toJson(draft))));
+		assert(task.draft == draft && fixture.app.persistence.loadTasks()[0].draft == draft);
+	}
+
+	enum submittedId = "00000000-0000-4000-8000-000000000201";
+	enum newerId = "00000000-0000-4000-8000-000000000202";
+	enum unreferencedId = "00000000-0000-4000-8000-000000000203";
+	auto submittedImage = fixture.uploadTestDraftPng(fixture.tid, submittedId);
+	auto unreferencedImage = fixture.uploadTestDraftPng(fixture.tid, unreferencedId);
+	saveDraft(submittedDraft);
+	auto message = testBrowserSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000054");
+	message.content = JSONFragment(toJson([ContentBlock("text", submittedDraft),
+		ContentBlock(type: "draft_image", id: submittedId)]));
+	fixture.app.handleUserMessage(fixture.socket, message);
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000055"));
+	drainNextTicks();
+	assert(task.draftImages == [submittedImage, unreferencedImage]);
+	assert(fixture.session.sendCalls == 2);
+	saveDraft(newerDraft);
+	assert(fixture.session.correlations == ["00000000-0000-4000-8000-000000000054", "00000000-0000-4000-8000-000000000055"]);
+	auto delivered = fixture.session.contents[0];
+	assert(delivered == [ContentBlock("text", submittedDraft),
+		ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]);
+
+	auto newerImage = fixture.uploadTestDraftPng(fixture.tid, newerId);
+	assert(task.draftImages == [submittedImage, unreferencedImage, newerImage]);
+	foreach (i, nonce; fixture.session.correlations)
+	{
+		fixture.session.accept(i, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(nonce in task.recentNonces);
+		assert(task.draft == newerDraft, "Accepting " ~ nonce ~ " erased the newer in-memory draft");
+		assert(fixture.app.persistence.loadTasks()[0].draft == newerDraft,
+			"Accepting " ~ nonce ~ " erased the newer persisted draft");
+		assert(task.draftImages == [unreferencedImage, newerImage]);
+		assert(fixture.app.persistence.loadDraftImage(fixture.tid, submittedId).isNull);
+		assert(!fixture.app.persistence.loadDraftImage(fixture.tid, unreferencedId).isNull);
+		assert(!fixture.app.persistence.loadDraftImage(fixture.tid, newerId).isNull);
+	}
+}
+
+@("A missing draft image reports its attachment index")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "test";
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000054");
+	message.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: stored.id),
+		ContentBlock("text", "photo"), ContentBlock(type: "draft_image",
+			id: "00000000-0000-4000-8000-000000000202")]));
+
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
+		BrowserSubmissionRejectionKind.attachment_rejected);
+	assert(rejection["attachment"].integer == 1);
+	assert(rejection["reason"].str == "image is no longer in the draft");
+	assert(fixture.session.sendCalls == 0);
+}
+
+@("A rejected delivery keeps its referenced draft images")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = &fixture.app.tasks[fixture.tid];
+	task.agentName = "test";
+	fixture.session.acceptsImages = true;
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000054");
+	message.content = JSONFragment(toJson([ContentBlock("text", "photo"),
+		ContentBlock(type: "draft_image", id: stored.id)]));
+
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.reject(0, "native refusal");
+	drainNextTicks();
+
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	assert(task.draftImages == [stored]);
+	assert(!fixture.app.persistence.loadDraftImage(fixture.tid, stored.id).isNull);
+}
+
+unittest
+{
+	foreach (undo; [true, false])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto task = &fixture.app.tasks[fixture.tid];
+		task.agentName = "test";
+		if (undo)
+			task.beginConfirmedNativeUndo();
+		else
+			task.archiving = true;
+		auto message = testBrowserSubmission(fixture.tid, "blocked message", "00000000-0000-4000-8000-000000000056");
+		fixture.app.handleUserMessage(fixture.socket, message);
+		assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid, undo
+			? BrowserSubmissionRejectionKind.native_undo_refused
+			: BrowserSubmissionRejectionKind.task_archiving);
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 0);
+	}
+}
+
+version (linux) @("Draft image upload refuses HEIC while the converter is starting") unittest
+{
+	import ae.net.http.common : HttpStatusCode;
+	import cydo.runtime.image.converter : makeGatedStartupConverter;
+	import cydo.web.transport : DraftImageUploadResult;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto gate = new Promise!(immutable(ubyte)[]);
+	fixture.app.heicConverter = makeGatedStartupConverter(gate, &fixture.app.broadcastServerStatus);
+	enum id = "00000000-0000-4000-8000-000000000058";
+
+	size_t responses;
+	fixture.app.uploadDraftImage(fixture.tid, id, "photo.heic", "image/heic",
+		cast(immutable(ubyte)[]) testHeicBytes, (DraftImageUploadResult result) {
+			responses++;
+			assert(result.status == HttpStatusCode.UnprocessableContent);
+			assert(result.reason ==
+				"HEIC conversion is unavailable on this server: checking the HEIC converter");
+		});
+	drainNextTicks();
+	assert(responses == 1 && fixture.app.persistence.loadDraftImage(fixture.tid, id).isNull);
+	gate.fulfill(testJpegBytes);
+	drainNextTicks();
+}
+
+version (linux) unittest
+{
+	import cydo.runtime.image.converter : makeGatedStartupConverter;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	auto first = new SubmissionCaptureWebSocket;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	auto second = new SubmissionCaptureWebSocket;
+	scope (exit) second.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(first);
+	app.clientHub.add(second);
+	auto gate = new Promise!(immutable(ubyte)[]);
+	app.heicConverter = makeGatedStartupConverter(gate, &app.broadcastServerStatus);
+	assert(first.sent.length == 0 && second.sent.length == 0);
+	gate.fulfill(testJpegBytes);
+	drainNextTicks();
+
+	foreach (client; [first, second])
+	{
+		assert(client.sent.length == 1);
+		auto packet = parseJSON(client.sent[0]);
+		assert(packet["type"].str == "server_status");
+		assert(packet["heic_conversion"]["available"].boolean);
+	}
+}
+
+unittest
+{
+	import std.conv : to;
+
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
+	auto asker = app.persistence.createTask();
+	auto target = app.persistence.createTask();
+	app.tasks[asker] = TaskData(asker, "local", "/tmp/cydo-app-delete-ask");
+	app.tasks[asker].status = TaskStatus.waiting;
+	app.tasks[target] = TaskData(target, "local", "/tmp/cydo-app-delete-ask");
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int tid) => tid in app.tasks,
+	));
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	auto agent = new ClaudeCodeAgent;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: &app.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+		afterWorkspacesSettled: lookup => resolve().then(lookup),
+		canReceiveAsk: (int tid) => true,
+		tasksShareWorkspace: (int, int) => true,
+		shuttingDown: () => false,
+		persistInsertQuestion: &app.persistence.insertQuestion,
+		persistDeleteQuestion: &app.persistence.deleteQuestion,
+		broadcastFocusHint: (int, int) {},
+	));
+
+	McpResult[] results;
+	app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, "question for pending task", target, new ToolCallCancellation)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	auto questions = app.persistence.loadQuestions();
+	assert(questions.length == 1);
+	assert(questions[0].askerTid == asker && questions[0].answererTid == target);
+	assert(questions[0].text == "question for pending task");
+	assert(results.length == 0);
+
+	WsMessage deletion;
+	deletion.type = "delete_task";
+	deletion.tid = target;
+	app.handleDeleteTaskMsg(deletion);
+	drainNextTicks();
+
+	assert(target !in app.tasks);
+	auto remaining = app.persistence.loadTasks();
+	assert(remaining.length == 1 && remaining[0].tid == asker);
+	assert(results.length == 1, "Deleting the target must settle the blocked Ask once");
+	assert(results[0].isError);
+	assert(results[0].text == "Question " ~ questions[0].qid.to!string
+		~ ": Session ended while waiting for Ask response");
+	assert(app.persistence.loadQuestions().length == 0);
+}
+
+unittest
+{
+	import std.algorithm : canFind;
+
+	enum Sibling { completesAfterDeletion, alreadyRecorded, none }
+
+	foreach (sibling; [Sibling.completesAfterDeletion, Sibling.alreadyRecorded, Sibling.none])
+	{
+		auto f = new PendingBatchDeletionFixture(sibling != Sibling.none);
+		f.app.tasks[f.parent].status = TaskStatus.waiting;
+		f.app.workflowTools.rebuildWaits();
+
+		if (sibling == Sibling.alreadyRecorded)
+			f.completeSibling();
+		assert(f.deliveries.length == 0 && f.focusHints.length == 0);
+
+		f.deletePendingChild();
+		if (sibling == Sibling.completesAfterDeletion)
+		{
+			auto batches = f.app.persistence.loadTaskDeps();
+			assert(batches.length == 1 && batches[0].childTids == [f.survivor]);
+			assert(f.deliveries.length == 0 && f.focusHints.length == 0);
+			f.completeSibling();
+		}
+
+		assert(f.deliveries.length == 1, "Deleting the legacy pending slot must let the batch settle");
+		if (sibling == Sibling.none)
+		{
+			assert(f.deliveries[0].canFind("<task_results>\n[]\n</task_results>"));
+			assert(f.focusHints.length == 0);
+		}
+		else
+		{
+			assert(f.deliveries[0].canFind("survivor-result"));
+			assert(f.focusHints == [[f.survivor, f.parent]]);
+		}
+		f.assertBatchCleared();
+	}
+}
+
+unittest // A privileged refusal during restart settles the restored batch.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	foreach (restoredStatus; [TaskStatus.active, TaskStatus.waiting, TaskStatus.alive])
+	{
+		auto f = new PendingBatchDeletionFixture(false);
+		auto app = f.app;
+		auto child = &app.tasks[f.deleted];
+		child.status = restoredStatus;
+		child.agentSessionId = "restored-child-session";
+		child.firstSubmissionAccepted = true;
+		child.overrides.system_prompt_template = "Saved role";
+		app.persistence.setStatus(f.deleted, cast(string) restoredStatus);
+		app.persistence.setAgentSessionId(f.deleted, child.agentSessionId);
+		app.persistence.setOverrides(f.deleted, toJson(child.overrides));
+		app.tasks[f.parent].status = TaskStatus.waiting;
+		app.tasks[f.parent].processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
+		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+		app.config.workspaces = [WorkspaceConfig(name: "local")];
+		auto defs = repositoryTestPath("defs");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
+			(string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+
+		auto agent = new TestClaudePromptAgent;
+		string diagnostic;
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			snapshotTaskIds: () => [f.deleted],
+			isSingletonTask: (const TaskData*) => false,
+			hasOutstandingWork: &app.workflowTools.hasOutstandingWork,
+			hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
+			pump: &app.workflowTools.pump,
+			publishTaskSnapshot: (int id) {},
+			agentForTask: (int id) => agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+			currentConfig: () => &app.config,
+			shuttingDown: () => false,
+			taskTypeCatalog: app.taskTypeCatalog,
+			resetHistoryWatermarkOnly: (int id) => false,
+			unsubscribeTaskHistorySubscribers: (int) {},
+			emitTaskReload: (int) {},
+			persistResultText: &app.persistence.setResultText,
+			transitionTaskFrom: (int id, TaskStatus[] expected, TaskStatus to, TaskNotificationChange) {
+				assert(id == f.deleted && expected.canFind(child.status));
+				child.status = to;
+				app.persistence.setStatus(id, cast(string) to);
+			},
+			appendTaskDiagnostic: (int id, string subject, string body) {
+				assert(id == f.deleted && subject == "Failed to resume session");
+
+				diagnostic = body;
+			},
+			recordChildTerminal: &app.workflowTools.recordChildTerminal,
+		));
+		child.processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(f.deleted));
+		app.resumeInFlightTasks();
+		drainNextTicks();
+
+		assert(child.status == TaskStatus.failed && !child.processQueue.alivePending && !child.processQueue.deadPending);
+		assert(app.taskSessionRunner.sessionForTask(f.deleted) is null);
+		assert(child.overrides.system_prompt_template.get == "Saved role");
+		assert(diagnostic.canFind("sandbox.allow_privileged_task_overrides"));
+		assert(f.deliveries.length == 1 && f.deliveries[0].canFind("System prompt template")
+			&& f.deliveries[0].canFind("sandbox.allow_privileged_task_overrides"));
+		f.assertBatchCleared();
+	}
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-claude-alias-native-uuid.sqlite");
+	if (exists(dbPath)) remove(dbPath);
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	AgentConfig config;
+	config.driver = typeof(config.driver)(AgentDriver.claude, true);
+	fixture.app.config.agents["work-claude"] = config;
+	fixture.app.agentsByName["work-claude"] = new TestClaudePromptAgent;
+	auto aliasTid = fixture.app.persistence.createTask();
+	fixture.app.tasks[aliasTid] = TaskData(aliasTid, "local", "/tmp/alias");
+	auto task = &fixture.app.tasks[aliasTid];
+	task.taskType = "test";
+	task.agentName = "work-claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName[task.agentName];
+	task.status = TaskStatus.active;
+	task.history.reset(Watermark.none());
+	task.processQueue = new TaskProcessQueue(
+		(ProcessState state) { return resolve(state); }, ProcessState.Alive);
+	fixture.app.clientHub.subscribe(fixture.socket, aliasTid);
+
+	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), fixture.app.tasks[aliasTid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "alias prompt")])
+		.ignoreResult();
+	assert(fixture.session.gates.length == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(task.nativeSubmissionCount == 1);
+}
+
+unittest
+{
+	import cydo.domain.policy.permissions : ToolCallDecision;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	enum agentName = "work-claude";
+	auto agent = new TestClaudePromptAgent;
+	AgentConfig agentConfig;
+	agentConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	agentConfig.permissions.policy = SetInfo!string("ask");
+	app.config.agents[agentName] = agentConfig;
+	app.config.workspaces = [WorkspaceConfig(task.workspace, task.projectPath)];
+	app.agentsByName[agentName] = agent;
+	task.agentName = agentName;
+
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = agent;
+	runner.binding.sessionConfig.permissions = resolvePermissionSettings(app.config, task.agentName, task.workspace);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
+		appendTaskDiagnostic: (int id, string subject, string reason) {},
+		canReceiveAsk: (int tid) => true,
+		getTask: (int id) => id in app.tasks,
+		taskTypesForProject: (string path) => TaskTypeDef[].init,
+		entryPointsForProject: (string path) => UserEntryPointDef[].init,
+		permissionSettings: &app.permissionSettings,
+	));
+
+	app.config.agents[agentName].permissions.policy = SetInfo!string("allow");
+	auto ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
+		JSONFragment(`{"command":"echo hello"}`));
+	assert(ruling.decision == ToolCallDecision.ask);
+
+	app.config.agents.remove(agentName);
+	app.agentsByName.remove(agentName);
+	ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
+		JSONFragment(`{"command":"echo hello"}`));
+	assert(ruling.decision == ToolCallDecision.deny);
+	auto caps = app.currentTaskCapabilities(*task);
+	assert(caps.stop && !caps.send && !caps.respond);
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-transaction.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto app = new App(buildPath(dbPathScratch.path, "config"));
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
+	app.persistence = Persistence(dbPath, Durability.fast);
+	app.initializeDraftImageService();
+	auto tid = app.persistence.createTask();
+	app.tasks[tid] = TaskData(tid, "local", buildPath(dbPathScratch.path, "project"));
+	app.tasks[tid].agentName = "test";
+	app.tasks[tid].taskType = "test";
+	app.tasks[tid].status = TaskStatus.active;
+	app.tasks[tid].processQueue = new TaskProcessQueue(
+		(ProcessState state) => resolve(state), ProcessState.Alive);
+	app.tasks[tid].history.reset(Watermark.none());
+	AgentConfig testConfig;
+	testConfig.driver = typeof(testConfig.driver)(AgentDriver.codex, true);
+	app.config.agents["test"] = testConfig;
+	app.agentsByName["test"] = new TestCodexPromptAgent;
+	app.jsonlTracker.getTask = (int lookupTid) {
+		auto task = lookupTid in app.tasks;
+		return task is null ? null : task;
+	};
+	app.jsonlTracker.resolveTaskHistory = (int lookupTid) =>
+		TaskHistoryResolution.noSession();
+
+	size_t userEventBroadcasts;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int lookupTid) {
+			auto task = lookupTid in app.tasks;
+			return task is null ? null : task;
+		},
+		sendToSubscribed: (int broadcastTid, Data data) {
+			assert(broadcastTid == tid);
+			userEventBroadcasts++;
+		},
+	));
+	app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int lookupTid) {
+			auto task = lookupTid in app.tasks;
+			return task is null ? null : task;
+		},
+		suggestionsEnabled: () => app.config.suggestions,
+	));
+	auto session = new GatedSubmissionSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+	TranslatedEvent[] userEchoes;
+	session.onOutput = (TranslatedEvent event) {
+		auto plan = app.planHistoryBroadcast(tid, event);
+		assert(!plan.consumeCurrent);
+		userEchoes ~= plan.currentEvent;
+	};
+
+	void assertCorrelation(TranslatedEvent event, string expectedNonce)
+	{
+		auto user = jsonParse!ItemStartedEvent(event.translated);
+		assert(user.correlation_id == expectedNonce && user.browser_nonce == expectedNonce);
+	}
+
+	bool fulfilled;
+	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "gated submission")], null,
+		null, "submission-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		fulfilled = true;
+	}).ignoreResult();
+
+	assert(session.sendCalls == 1);
+	assert(!fulfilled);
+	assert(app.tasks[tid].turns.busy && !app.tasks[tid].turns.turnOpen);
+	assert(app.tasks[tid].history.length == 0);
+	assert(("submission-nonce" in app.tasks[tid].recentNonces) is null);
+	assert(app.tasks[tid].nativeSubmissionCount == 0);
+	assert(app.tasks[tid].pendingSubmissions.length == 0);
+	assert(userEventBroadcasts == 0);
+
+	session.acceptAndEmitUserEcho(0, "gated submission");
+	drainNextTicks();
+
+	assert(fulfilled);
+	assert(app.tasks[tid].turns.busy);
+	assert(app.tasks[tid].history.length == 1);
+	assert(("submission-nonce" in app.tasks[tid].recentNonces) !is null);
+	assert(userEventBroadcasts == 1);
+	assert(userEchoes.length == 1);
+	assertCorrelation(userEchoes[0], "submission-nonce");
+	assert(app.tasks[tid].nativeSubmissionCount == 0);
+
+	bool secondFulfilled;
+	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "following submission")], null,
+		null, "following-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		secondFulfilled = true;
+	}).ignoreResult();
+	assert(session.sendCalls == 2);
+	assert(!secondFulfilled);
+	session.acceptAndEmitUserEcho(1, "following submission");
+	drainNextTicks();
+
+	assert(secondFulfilled);
+	assert(app.tasks[tid].history.length == 2);
+	assert(userEventBroadcasts == 2);
+	assert(userEchoes.length == 2);
+	assertCorrelation(userEchoes[1], "following-nonce");
+	assert(app.tasks[tid].nativeSubmissionCount == 0);
+}
+
+@("Early Claude stdout echo reports one ordering violation and leaves delivery running")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
+	foreach (tailFirst; [false, true])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		app.tasks[tid].agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
+		auto mirrorScratch = fixture.attachClaudeMirror(tid);
+		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+		enum nonce = "00000000-0000-4000-8000-000000000088";
+		bool accepted;
+		app.sendTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "early echo")], null,
+			null, nonce, false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			accepted = true;
+		}).ignoreResult();
+		auto uuid = fixture.session.nativeSubmissionUuids[0];
+		app.historyPipeline.broadcastTask(tid,
+			fixture.session.nativeUserEcho("early echo", null, uuid));
+		assert(fixture.liveProvenances ==
+			[LocalUserProvenance.ordinary, LocalUserProvenance.registeredLocal]);
+		auto published = jsonParse!TaskEventEnvelope(app.tasks[tid].history.lastEventContents());
+		auto user = jsonParse!ItemStartedEvent(published.event.json);
+		assert(user.uuid == uuid && user.correlation_id == nonce && user.browser_nonce == nonce);
+		assert(!app.tasks[tid].unconsumedNativeSubmission(uuid));
+
+		void ingestTail()
+		{
+			app.jsonlTracker.ingestMirrorRows(tid, [
+				format(`{"type":"user","uuid":"%s","message":{"role":"user","content":"early echo"}}`, uuid)]);
+		}
+		if (tailFirst)
+		{
+			ingestTail();
+			assert(app.tasks[tid].nativeSubmission(uuid).tailState == SubmissionTailState.canonical);
+		}
+
+		auto beforeReceipt = fixture.submissionMessages.length;
+		fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(accepted);
+		assert(fixture.submissionMessages.length == beforeReceipt + 1);
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[beforeReceipt]);
+		assert(receipt.native_uuid == uuid && receipt.browser_nonce == nonce);
+
+		if (!tailFirst)
+			ingestTail();
+		assert(!app.tasks[tid].nativeSubmission(uuid).found);
+
+		app.historyPipeline.broadcastTask(tid,
+			TranslatedEvent(`{"type":"turn/stop","item_id":"message-after-echo","api_block_count":0}`, null));
+		auto historyEvent = jsonParse!TaskEventEnvelope(app.tasks[tid].history.lastEventContents());
+		assert(jsonParse!TestPublicationProbe(historyEvent.event.json).type == "turn/stop");
+
+		@JSONPartial static struct DiagnosticProbe { string subject, severity, body; }
+		TaskEventSeqEnvelope[] diagnostics;
+		foreach (payload; fixture.socket.sent)
+		{
+			auto event = jsonParse!TestPublicationProbe(payload).event.json;
+			auto type = event.length > 0 ? jsonParse!TestPublicationProbe(event).type : null;
+			if (type == "cydo/task_diagnostic" || type == "user_message/merged")
+				diagnostics ~= jsonParse!TaskEventSeqEnvelope(payload);
+		}
+		assert(diagnostics.length == 1);
+		auto publication = diagnostics[0];
+		size_t storedDiagnostics;
+		foreach (seq, ref entry; app.tasks[tid].history)
+		{
+			auto stored = parseRawTaskEnvelope(cast(string) entry.toGC());
+			if (stored.isUnconfirmed
+				|| jsonParse!TestPublicationProbe(stored.event).type != "cydo/task_diagnostic")
+				continue;
+			storedDiagnostics++;
+			assert(seq == publication.seq && stored.ts == publication.ts
+				&& stored.event == publication.event.json);
+		}
+		assert(storedDiagnostics == 1);
+
+		auto diagnostic = jsonParse!DiagnosticProbe(publication.event.json);
+		assert(diagnostic.subject == "Send ordering violation"
+			&& diagnostic.severity == "error");
+		auto body = diagnostic.body;
+		assert(body.canFind(format("tid=%s uuid=%s browser_nonce=%s generation=%s",
+			tid, uuid, nonce, app.tasks[tid].history.generation)), body);
+		assert(body.canFind("stdout echo before receipt")
+			&& body.canFind("reserved") && body.canFind("stdinEnqueueRequested")
+			&& body.canFind("stdoutEchoObserved"), body);
+	}
+}
+
+@("Unavailable deferred Claude history cancels a browser submission before writing")
+unittest
+{
+	enum nonce = "00000000-0000-4000-8000-00000000000e";
+	auto fixture = deferredClaudeHistoryFixture();
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	auto lineage = td.history.lineage;
+	td.inFlightUiNonceLineage[nonce] = lineage;
+
+	app.dispatchBrowserSubmission(fixture.socket, tid, nonce, lineage,
+		[ContentBlock("text", "browser prompt")], null, null);
+	drainNextTicks();
+
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected" && receipt.tid == tid
+		&& receipt.correlation_id == nonce && receipt.kind == "history_cancelled");
+	assert(fixture.session.sendCalls == 0);
+	assert(td.nativeSubmissionCount == 0 && td.pendingSubmissions.length == 0);
+	assert(fixture.submissionMessages.length == 0);
+	assert(fixture.publicationOrder.canFind("task_reload"));
+	auto cancellation = nonce in td.cancelledNonces;
+	assert(cancellation !is null && cancellation.kind == BrowserSubmissionRejectionKind.history_cancelled);
+}
+
+@("Unavailable deferred Claude history loads before a harness submission")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
+	auto fixture = deferredClaudeHistoryFixture();
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	auto lineage = td.history.lineage;
+
+	bool accepted;
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")]).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		accepted = true;
+	}).ignoreResult();
+
+	assert(fixture.session.sendCalls == 1);
+	assert(td.history.isLoaded && td.history.lineage != lineage);
+	assert(td.history.length == 1);
+	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
+	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.subject == "Failed to load session history");
+	assert(fixture.publicationOrder.canFind("task_reload"));
+	auto uuid = fixture.session.nativeSubmissionUuids[0];
+	assert(uuid.length > 0 && td.nativeSubmission(uuid).found);
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+
+	assert(accepted);
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.native_uuid == uuid);
+}
+
+@("An accepted Claude submission survives a lineage reset before receipt publication")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+
+	bool accepted;
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		accepted = true;
+	}).ignoreResult();
+	assert(fixture.session.sendCalls == 1 && td.nativeSubmissionCount == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	assert(fixture.submissionMessages.length == 0);
+
+	app.resetSubmissionLineage(tid, Watermark.none());
+	drainNextTicks();
+
+	assert(accepted);
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.native_uuid.length == 0);
+	assert(td.nativeSubmissionCount == 0);
+}
+
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+	import std.uuid : UUID;
+
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-harness-native-uuid.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.correlation_id == "question:1" && envelope.browser_nonce.length == 0);
+	assert(envelope.native_uuid.length > 0);
+	assert(!UUID(envelope.native_uuid).empty);
+	assert(envelope.native_uuid == fixture.session.nativeSubmissionUuids[0]);
+	assert(!fixture.app.tasks[fixture.tid].unconsumedNativeSubmission(envelope.native_uuid));
+	auto echo = fixture.app.planHistoryBroadcast(fixture.tid,
+		fixture.session.nativeUserEcho("harness prompt", null, envelope.native_uuid));
+	assert(testUserCorrelation(echo.currentEvent) == "question:1");
+	assert(jsonParse!ItemStartedEvent(echo.currentEvent.translated).browser_nonce.length == 0);
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-invalid-browser-nonce.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	foreach (nonce; ["not-a-uuid", "", "A32A27AF-7CC1-429D-888D-637C6CFCF9DD",
+		"00000000-0000-0000-0000-000000000000"])
+	{
+		fixture.socket.sent = null;
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(fixture.tid, "invalid browser submission", nonce));
+		assert(td.inFlightUiNonceLineage.length == 0);
+		assert(td.nativeSubmissionCount == 0);
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 0);
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		auto rejection = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+		assert(rejection.kind == "invalid_message_nonce");
+		assert(rejection.correlation_id == nonce);
+		assert(rejection.tid == fixture.tid);
+	}
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-browser-nonce.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	auto message = testBrowserSubmission(fixture.tid, "browser submission",
+		"00000000-0000-4000-8000-000000000002");
+	fixture.app.handleUserMessage(fixture.socket, message);
+	fixture.app.handleUserMessage(fixture.socket, message);
+
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
+		.inFlightUiNonceLineage) !is null);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1 && fixture.session.gates.length == 1);
+	assert(fixture.session.nativeSubmissionUuids == [message.correlation_id]);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1
+		&& !fixture.app.tasks[fixture.tid].nativeSubmission(
+			fixture.session.nativeSubmissionUuids[0]).stdoutSeen);
+
+	fixture.session.reject(0, "submission rejected");
+	drainNextTicks();
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
+		.inFlightUiNonceLineage) is null);
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid].recentNonces)
+		is null);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
+
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 2 && fixture.session.gates.length == 2);
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
+		.inFlightUiNonceLineage) !is null);
+}
+
+@("Deleting an unpublished fork audits and removes its persisted draft")
+unittest
+{
+	import cydo.domain.storage.persistence : createForkTask;
+	import std.algorithm : any;
+	import std.conv : to;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
+	auto childTid = createForkTask(app.persistence, fixture.tid, "fork-session",
+		app.tasks[fixture.tid].projectPath, "local", "Fork source");
+	app.persistence.setDraft(childTid, "fork draft");
+	assert(childTid !in app.tasks);
+	assert(app.persistence.loadTasks().any!(row => row.tid == childTid));
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	app.deleteWorkflowTask(childTid);
+
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 1 && rows[0].tid == fixture.tid);
+	assert(childTid !in app.tasks);
+	assert(logger.writes == [
+		format!"draft-write tid=%d status=completed site=task-delete old_len=10 old_hash=20677293 new_len=0 new_hash=e3b0c442"(childTid),
+	], logger.writes.to!string);
+}
+
+@("Draft writeback warns only when a browser restores the exact accepted draft")
+unittest
+{
+	import std.conv : to;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "test";
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
+	app.heicConverter = new UnavailableHeicConverter("not configured");
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	auto peer = new SubmissionCaptureWebSocket;
+	peer.handleDisconnect = (string reason, DisconnectType type) {
+		app.onWebSocketDisconnected(peer, reason, type);
+	};
+	app.onWebSocketAccepted(peer, "frontend-test");
+
+	void save(string draft, string rawTrigger)
+	{
+		app.handleWsMessage(peer, format!`{"type":"set_draft","tid":%d,"content":%s,"trigger":%s}`(
+			tid, toJson(draft), rawTrigger));
+		assert(app.persistence.loadTasks()[0].draft == draft);
+	}
+
+	save("seed", `"controlled-edit"`);
+	assert(logger.warnings.length == 0);
+	app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(tid, "seed", "00000000-0000-4000-8000-000000000056"));
+	drainNextTicks();
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].draft == "");
+
+	save("edit", `"edit"`);
+	assert(logger.warnings.length == 0);
+	save("seed", `"blur"`);
+	save("edit", `{"source":"edit"}`);
+	assert(logger.writes == [
+		format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=controlled-edit"(tid),
+		format!"draft-write tid=%d status=active site=acceptance-clear old_len=4 old_hash=19b25856 new_len=0 new_hash=e3b0c442"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=edit"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=262121c5 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=blur"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=19b25856 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=unknown"(tid),
+	], logger.writes.to!string);
+	assert(logger.warnings == [
+		format!"draft-writeback tid=%d status=active conn=1 build=frontend-test trigger=blur"(tid),
+	], logger.warnings.to!string);
+	peer.disconnect("test complete", DisconnectType.requested);
+	assert(logger.connections == [
+		"draft-connection event=open conn=1 build=frontend-test",
+		"draft-connection event=close conn=1 build=frontend-test type=requested reason=test complete",
+	], logger.connections.to!string);
+}
+
+unittest // Reject malformed answer drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
+	foreach (draft; [
+		`null`,
+		`[{"selectedOptions":null,"other":false,"customText":""}]`,
+		`[{"selectedOptions":[null],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":null}]`,
+		`[{"selectedOptions":[],"other":null,"customText":""}]`,
+		`[null]`,
+		`[{"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"customText":""}]`,
+		`[{"selectedOptions":[],"other":false}]`,
+		`{}`,
+		`[[]]`,
+		`[{"selectedOptions":{},"other":false,"customText":""}]`,
+		`[{"selectedOptions":[false],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":0,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","extra":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","customText":""}]`,
+	])
+	{
+		assertThrown(app.handleSetAskUserDraftMsg(null,
+			WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(draft))));
+	}
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`[]`)));
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
+}
+
+unittest // Reject malformed permission drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
+	foreach (draft; [
+		`null`,
+		`{"reasonOpen":true,"reason":null}`,
+		`{"reasonOpen":null,"reason":""}`,
+		`{"reasonOpen":true,"reason":[null]}`,
+		`{"reason":""}`,
+		`{"reasonOpen":true}`,
+		`[]`,
+		`{"reasonOpen":1,"reason":""}`,
+		`{"reasonOpen":true,"reason":false}`,
+		`{"reasonOpen":true,"reason":"","extra":true}`,
+		`{"reasonOpen":true,"reason":"","reason":""}`,
+	])
+	{
+		assertThrown(app.handleSetPermissionDraftMsg(null,
+			WsMessage(tid: 42, tool_use_id: "permission", draft: JSONFragment(draft))));
+	}
+	app.handleSetPermissionDraftMsg(null, WsMessage(tid: 42, tool_use_id: "permission",
+		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-acceptance.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "test";
+	auto draftSender = new SubmissionCaptureWebSocket;
+	scope(exit) draftSender.disconnect("test complete", DisconnectType.requested);
+	fixture.app.clientHub.add(draftSender);
+	assert(td.draft == "");
+	WsMessage setDraft;
+	setDraft.type = "set_draft";
+	setDraft.tid = fixture.tid;
+	setDraft.content = JSONFragment(toJson("first draft"));
+	fixture.app.handleSetDraftMsg(draftSender, setDraft);
+	assert(draftSender.sent.length == 0);
+	assert(fixture.socket.sent.length == 1);
+	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
+	assert(firstDraft.type == "draft_updated" && firstDraft.tid == fixture.tid
+		&& firstDraft.old_draft == "" && firstDraft.new_draft == "first draft");
+	setDraft.content = JSONFragment(toJson("recovered draft"));
+	setDraft.correlation_id = "draft-write";
+	fixture.app.handleSetDraftMsg(draftSender, setDraft);
+	assert(draftSender.sent.length == 1);
+	assertTaskWriteResult(draftSender.sent[0], setDraft);
+	assert(fixture.socket.sent.length == 2);
+	auto recoveryFrame = parseJSON(fixture.socket.sent[1]);
+	assert(recoveryFrame["type"].str == "draft_updated" && recoveryFrame["tid"].integer == fixture.tid
+		&& recoveryFrame["old_draft"].str == "first draft" && recoveryFrame["new_draft"].str == "recovered draft"
+		&& "correlation_id" !in recoveryFrame);
+	fixture.socket.sent = null;
+	fixture.publicationOrder = null;
+	td.status = TaskStatus.waiting;
+	fixture.app.persistence.setStatus(fixture.tid, cast(string) td.status);
+	td.description = "";
+	td.firstSubmissionAccepted = false;
+	td.title = "";
+	td.draft = "saved retry draft";
+	fixture.app.persistence.setDraft(fixture.tid, td.draft);
+	td.lastSuggestions = GeneratedSuggestions(["pending suggestion"]);
+	auto suggestionHandle = new Promise!string;
+	td.suggestGenHandle = suggestionHandle;
+	td.suggestGeneration = 41;
+	Persistence.TaskRow readPersistedTask()
+	{
+		foreach (row; fixture.app.persistence.loadTasks())
+			if (row.tid == fixture.tid)
+				return row;
+		assert(false, "Expected persisted browser task row");
+	}
+	auto message = testBrowserSubmission(fixture.tid, "first browser message",
+		"00000000-0000-4000-8000-000000000003");
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+
+	assert(fixture.session.sendCalls == 1);
+	assert(td.status == TaskStatus.waiting);
+	assert(td.description.length == 0 && td.title.length == 0
+		&& td.draft == "saved retry draft");
+	assert(td.history.length == 0 && td.turns.busy && !td.turns.turnOpen);
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) is null);
+	assert(td.nativeSubmissionCount == 0
+		&& td.pendingSubmissions.length == 0);
+	assert(fixture.submissionMessages.length == 0 && fixture.socket.sent.length == 0
+		&& fixture.titlePromptReads == 0);
+	assert(td.lastSuggestions.items == ["pending suggestion"]
+		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
+	assert(readPersistedTask().draft == "saved retry draft");
+
+	fixture.publicationOrder = null;
+	fixture.submissionMessages = null;
+	fixture.submissionTids = null;
+	fixture.socket.sent = null;
+	fixture.session.reject(0, "first submission rejected");
+	drainNextTicks();
+	assert(td.status == TaskStatus.waiting);
+	assert(td.description.length == 0 && td.title.length == 0
+		&& td.draft == "saved retry draft");
+	assert(td.history.length == 1 && !td.turns.busy);
+	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
+	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.subject == "Failed to submit message"
+		&& diagnostic.body == "first submission rejected");
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) is null
+		&& ("00000000-0000-4000-8000-000000000003" in td.inFlightUiNonceLineage) is null);
+	assert(td.nativeSubmissionCount == 0);
+	assert(fixture.titlePromptReads == 0);
+	assert(td.lastSuggestions.items == ["pending suggestion"]
+		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
+	assert(readPersistedTask().draft == "saved retry draft");
+	assert(fixture.socket.sent.length == 3);
+	auto sentEvent = jsonParse!TestPublicationProbe(fixture.socket.sent[0]).event;
+	assert(jsonParse!TestDiagnosticProbe(sentEvent.json) == diagnostic);
+	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[1]).type == "task_updated");
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[2]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-000000000003"
+		&& receipt.tid == fixture.tid
+		&& receipt.kind == "delivery_failed"
+		&& receipt.reason == "first submission rejected");
+	foreach (payload; fixture.socket.sent)
+	{
+		auto publication = jsonParse!TestPublicationProbe(payload);
+		assert(publication.type != "task_reload"
+			&& publication.unconfirmedUserEvent.json.length == 0);
+	}
+
+	fixture.publicationOrder = null;
+	fixture.submissionMessages = null;
+	fixture.submissionTids = null;
+	fixture.socket.sent = null;
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 2);
+	assert(toJson(fixture.session.contents[0]) == toJson(fixture.session.contents[1]));
+	assert(td.status == TaskStatus.waiting && td.description.length == 0
+		&& td.title.length == 0 && td.draft == "saved retry draft");
+	assert(readPersistedTask().draft == "saved retry draft");
+
+	td.archiving = true;
+	fixture.app.handleUserMessage(fixture.socket, message);
+	assert(fixture.socket.sent.length == 0,
+		"An in-flight nonce replay must not be refused while archiving");
+	td.archiving = false;
+
+	fixture.session.accept(1, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(td.status == TaskStatus.waiting && readPersistedTask().status == TaskStatus.waiting);
+	assert(td.description == "first browser message");
+	assert(td.title == truncateTitle("first browser message", 80));
+	assert(td.draft.length == 0 && td.history.length == 2 && td.turns.busy);
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) !is null);
+	assert(td.nativeSubmissionCount == 0);
+	assert(fixture.titlePromptReads == 1);
+	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is suggestionHandle
+		&& td.suggestGeneration == 42);
+	assert(readPersistedTask().draft.length == 0);
+	assert(fixture.publicationOrder == ["title_update", "draft_updated",
+		"unconfirmed", "task_update"]);
+	bool sentDraftClear;
+	foreach (payload; fixture.socket.sent)
+	{
+		auto publication = jsonParse!TestPublicationProbe(payload);
+		if (publication.type == "draft_updated")
+		{
+			auto draft = jsonParse!DraftUpdatedMessage(payload);
+			assert(draft.old_draft == "saved retry draft" && draft.new_draft.length == 0);
+			sentDraftClear = true;
+		}
+		if (publication.type == "task_updated")
+		{
+			auto task = jsonParse!TaskUpdatedMessage(payload).task;
+			assert(task.status == "waiting" && task.isProcessing);
+		}
+	}
+	assert(sentDraftClear);
+
+	fixture.socket.sent = null;
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 2);
+	assertBrowserDuplicate(fixture, message.correlation_id);
+
+	fixture.socket.sent = null;
+	td.archiving = true;
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 2);
+	assertBrowserDuplicate(fixture, message.correlation_id);
+
+	td.archiving = false;
+	td.status = TaskStatus.alive;
+	fixture.app.persistence.setStatus(fixture.tid, cast(string) td.status);
+	td.turns.closeTurnForTest();
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, "new turn", "00000000-0000-4000-8000-000000000004"));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 3 && td.status == TaskStatus.alive);
+	fixture.session.accept(2, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(td.status == TaskStatus.active && readPersistedTask().status == TaskStatus.active);
+}
+
+unittest
+{
+	// A browser can disconnect after submitting but before the async
+	// sendMessage continuation fires. The continuation still holds the now-
+	// stale ws it captured; sending a rejection to it must not crash the
+	// single-threaded backend (a bare ws.send would assert on a disconnected
+	// socket) and must not be delivered, since there is no longer a browser
+	// to receive it.
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-submission-disconnect.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.status = TaskStatus.waiting;
+	td.description = "";
+	td.firstSubmissionAccepted = false;
+	td.title = "";
+
+	auto message = testBrowserSubmission(fixture.tid, "disconnecting message",
+		"00000000-0000-4000-8000-000000000005");
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+
+	// Wire disconnection the way transport.d wires every real socket, so
+	// disconnect() drives both the connection state and clientHub removal
+	// through the same path production uses.
+	fixture.socket.handleDisconnect = (string reason, DisconnectType type) {
+		fixture.app.onWebSocketDisconnected(fixture.socket, reason, type);
+	};
+	fixture.socket.disconnect();
+	fixture.socket.sent = null;
+	fixture.session.reject(0, "submission rejected after disconnect");
+	drainNextTicks();
+
+	assert(fixture.socket.sent.length == 0,
+		"A disconnected client must not receive a submission rejection");
+	assert(td.status == TaskStatus.waiting);
+	assert(("00000000-0000-4000-8000-000000000005" in td.recentNonces) is null
+		&& ("00000000-0000-4000-8000-000000000005" in td.inFlightUiNonceLineage) is null);
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-history-cancelled.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto message = testBrowserSubmission(fixture.tid, "cancelled browser submission",
+		"00000000-0000-4000-8000-000000000006");
+	fixture.app.handleUserMessage(fixture.socket, message);
+	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+	drainNextTicks();
+
+	assert(fixture.session.sendCalls == 0);
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]).kind == "history_cancelled");
+	assert(fixture.app.tasks[fixture.tid].history.length == 0);
+}
+
+@("Copilot history shrink settles written submissions by echo evidence")
+unittest
+{
+	import cydo.agent.drivers.copilot : makeCopilotSubmissionSessionForTest;
+	import cydo.protocol : translatedEventHead;
+
+	foreach (echoed; [false, true])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		void delegate() echo, reply;
+		auto session = makeCopilotSubmissionSessionForTest(tid, echo, reply);
+		app.agentsByName["test"] = new CopilotAgent;
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
+		app.jsonlTracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.noLiveBinding();
+		size_t userEchoes;
+		session.onOutput = (TranslatedEvent event) {
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+			{
+				++userEchoes;
+				app.historyPipeline.appendAndBroadcastTaskEvent(tid, event);
+			}
+		};
+
+		enum nonce = "00000000-0000-4000-8000-000000000009";
+		auto message = testBrowserSubmission(tid, "prompt", nonce);
+		app.handleUserMessage(fixture.socket, message);
+		drainNextTicks();
+		if (echoed)
+			echo();
+		assert(userEchoes == 0 && nonce in app.tasks[tid].inFlightUiNonceLineage);
+
+		app.jsonlTracker.onLineageInvalidated(tid);
+		drainNextTicks();
+		if (!echoed)
+			echo();
+		reply();
+		drainNextTicks();
+		assert(userEchoes == (echoed ? 1 : 0));
+		assert(submissionRejectionCount(fixture.socket.sent) == (echoed ? 0 : 1));
+		if (echoed)
+			{
+			import std.algorithm : filter;
+			import std.array : array;
+
+			auto receipts = fixture.socket.sent
+				.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
+			assert(nonce in app.tasks[tid].recentNonces && receipts.length == 0);
+		}
+		else
+		{
+			auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+			assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == nonce
+				&& receipt.tid == tid && receipt.kind == "history_cancelled");
+			app.clientHub.subscribe(fixture.socket, tid);
+			app.handleUserMessage(fixture.socket, message);
+			drainNextTicks();
+			assert(submissionRejectionCount(fixture.socket.sent) == 2);
+			assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]) == receipt);
+			assert(userEchoes == 0 && nonce !in app.tasks[tid].recentNonces);
+		}
+	}
+}
+
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotSession;
+
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-driver-history-cancellation.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	AgentSession[] sessions = [
+		cast(AgentSession) new CodexSession(null, fixture.tid, SessionConfig.init, "SYSTEM"),
+		new CopilotSession(null, fixture.tid, "copilot-undo", "", "."),
+	];
+	foreach (i, session; sessions)
+	{
+		// Both drivers buffer messages before app-server readiness. Undo
+		// invalidates those messages before stopping the session.
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
+		fixture.socket.sent = null;
+		auto nonce = ["00000000-0000-4000-8000-000000000007",
+			"00000000-0000-4000-8000-000000000008"][i];
+		fixture.app.handleWsMessage(fixture.socket,
+			toJson(testBrowserSubmission(fixture.tid, "queued before undo", nonce)));
+		drainNextTicks();
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(nonce in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
+
+		fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+		drainNextTicks();
+
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]).kind == "history_cancelled");
+		assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
+	}
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-queued-native-undo.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	enum nonce = "00000000-0000-4000-8000-000000000008";
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, "queued before undo", nonce));
+	fixture.app.tasks[fixture.tid].beginConfirmedNativeUndo();
+	drainNextTicks();
+
+	assert(fixture.session.sendCalls == 0);
+	assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
+	void assertPairedRefusal(string expectedNonce)
+	{
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		auto error = parseJSON(fixture.socket.sent[$ - 2]);
+		auto receipt = parseJSON(fixture.socket.sent[$ - 1]);
+		assert(error["type"].str == "error" && error["tid"].integer == fixture.tid);
+		assert(receipt["type"].str == "cydo/submission_rejected"
+			&& receipt["correlation_id"].str == expectedNonce
+			&& receipt["tid"].integer == fixture.tid
+			&& receipt["kind"].str == "native_undo_refused"
+			&& receipt["reason"].str == error["message"].str);
+	}
+
+	assertPairedRefusal(nonce);
+	fixture.socket.sent = null;
+	enum entryNonce = "00000000-0000-4000-8000-000000000009";
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, "new send during undo", entryNonce));
+	assert(fixture.session.sendCalls == 0);
+	assert(fixture.socket.sent.length == 2);
+	assertPairedRefusal(entryNonce);
+}
+
+unittest
+{
+	// A tid supplied for a task that no longer exists — as opposed to the
+	// create-path's omitted tid, covered by the create-validation-nonce
+	// assertion — must still carry that tid back on the receipt.
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-task-unavailable.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto missingTid = fixture.tid + 1;
+	assert(missingTid !in fixture.app.tasks);
+	auto message = testBrowserSubmission(missingTid, "message for a missing task",
+		"00000000-0000-4000-8000-00000000000a");
+	fixture.app.handleUserMessage(fixture.socket, message);
+
+	assert(fixture.session.sendCalls == 0);
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000a"
+		&& receipt.tid == missingTid
+		&& receipt.kind == "task_unavailable");
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-task-archiving.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].archiving = true;
+	auto message = testBrowserSubmission(fixture.tid, "message during archiving",
+		"00000000-0000-4000-8000-00000000000b");
+	fixture.app.handleUserMessage(fixture.socket, message);
+
+	assert(fixture.session.sendCalls == 0);
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000b"
+		&& receipt.tid == fixture.tid
+		&& receipt.kind == "task_archiving");
+}
+
+unittest
+{
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-receipt-routing.sqlite");
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto bystander = new SubmissionCaptureWebSocket();
+	scope(exit) bystander.disconnect("test complete", DisconnectType.requested);
+	fixture.app.clientHub.add(bystander);
+	fixture.app.clientHub.subscribe(bystander, fixture.tid);
+	fixture.app.tasks[fixture.tid].archiving = true;
+
+	auto message = testBrowserSubmission(fixture.tid, "message during archiving",
+		"00000000-0000-4000-8000-00000000000c");
+	fixture.app.handleUserMessage(fixture.socket, message);
+
+	assert(fixture.session.sendCalls == 0);
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.tid == fixture.tid
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000c"
+		&& receipt.kind == "task_archiving");
+	assert(submissionRejectionCount(bystander.sent) == 1);
+	assert(jsonParse!SubmissionRejectionProbe(bystander.sent[$ - 1]) == receipt);
+}
