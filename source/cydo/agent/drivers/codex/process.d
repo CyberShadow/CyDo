@@ -742,14 +742,14 @@ class AppServerProcess : NativeRunHost
 		}
 	}
 	/// Send a JSON-RPC request to the Codex server.
-	package Promise!JsonRpcResponse sendRequest(string method, string params)
+	package Promise!JsonRpcResponse sendRequest(string method, string params, void delegate() onDispatched = null)
 	{
 		if (dead)
 			return reject!JsonRpcResponse(new Exception("Codex app-server is not running"));
 		JsonRpcRequest req;
 		req.method = method;
 		req.params = params.jsonParse!SO;
-		return codec.sendRequest(req);
+		return codec.sendRequest(req, onDispatched);
 	}
 
 	package Promise!JsonRpcResponse unsubscribeThread(string threadId)

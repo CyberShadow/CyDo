@@ -320,15 +320,19 @@ package(cydo.agent) final class AgentRpcCodec
 		codec.handleRequest = handler;
 	}
 
-	Promise!JsonRpcResponse sendRequest(JsonRpcRequest request)
+	Promise!JsonRpcResponse sendRequest(JsonRpcRequest request, void delegate() onDispatched = null)
 	{
 		// The codec registers the request before writing. Check writability first.
 		if (inputClosed && inputClosed())
 			return reject!JsonRpcResponse(new Exception("agent input is closed"));
+		Promise!JsonRpcResponse response;
 		try
-			return codec.sendRequest(request);
+			response = codec.sendRequest(request);
 		catch (Exception e)
 			return reject!JsonRpcResponse(e);
+		if (onDispatched !is null)
+			onDispatched();
+		return response;
 	}
 
 	void sendNotification(JsonRpcRequest request)

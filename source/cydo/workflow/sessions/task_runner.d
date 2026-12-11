@@ -3804,6 +3804,7 @@ public:
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
 							exitCode, host_.applyTaskTransition);
+						host_.publishTaskSnapshot(tid);
 					};
 				return;
 			}

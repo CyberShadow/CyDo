@@ -14,7 +14,7 @@ import core.lifetime : move;
 
 import std.exception : enforce;
 import std.file : exists, read, readText;
-import std.logger : warningf;
+import std.logger : errorf, warningf;
 import std.string : representation;
 import std.typecons : Nullable;
 
@@ -178,7 +178,8 @@ version (unittest) void rejectBusyCodexRevertForTest(TaskData* task)
 		broadcastTaskUpdate: (int tid) {},
 	));
 	auto socket = MutationReplySocket((Data data) { reply = cast(string) data.toGC(); });
-	auto revert = service.new CodexRevert(socket, task.tid, TaskMutationService.CodexRevertKind.busy, "anchor");
+	auto revert = service.new CodexRevert(socket, task.tid, "anchor");
+	revert.markDispatchedAfterStopForTest();
 	revert.settle(new Exception("revert rejected"));
 	assert(jsonParse!ErrorMessage(reply).message == "Undo failed: revert rejected");
 	assert(task.applyCodexUndoStopStatus is null);
@@ -908,7 +909,7 @@ private:
 		void function(Agent, AgentSession, int, string, HistoryBoundary, ProcessLaunch, SessionConfig,
 			void delegate(string) completed, void delegate(string) failed) fork;
 		string function(ref HistoryStore, size_t, AgentSession, out int, out bool) undoScope;
-		Promise!void function(AgentSession, HistoryBoundary) undo;
+		Promise!void function(AgentSession, HistoryBoundary, void delegate()) undo;
 		void function(Agent, string, HistoryBoundary, ProcessLaunch,
 			void delegate(string), void delegate(string)) coldFork;
 		bool stopsBeforeBackup;
@@ -927,8 +928,8 @@ private:
 				=> (cast(CodexAgent) agent).forkHistory(owner, childTid, sessionId, boundary, launch,
 					config, completed, failed),
 			&codexUndoScope,
-			(AgentSession owner, HistoryBoundary boundary)
-				=> (cast(CodexSession) owner).revertThread(codexTurnId(boundary)),
+			(AgentSession owner, HistoryBoundary boundary, void delegate() dispatched)
+				=> (cast(CodexSession) owner).revertThread(codexTurnId(boundary), dispatched),
 		),
 		AgentDriver.copilot: NativeHistoryMutation(
 			HistoryOperationMechanism.copilot_native, "Copilot", "session", UndoCountUnit.history_entries,
@@ -942,8 +943,10 @@ private:
 					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
 			},
 			&copilotUndoScope,
-			(AgentSession owner, HistoryBoundary boundary)
-				=> (cast(CopilotSession) owner).truncateHistory(boundary),
+			(AgentSession owner, HistoryBoundary boundary, void delegate() dispatched) {
+				dispatched();
+				return (cast(CopilotSession) owner).truncateHistory(boundary);
+			},
 			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
 				void delegate(string) completed, void delegate(string) failed) {
 				(cast(CopilotAgent) agent).coldForkHistory(sessionId, boundary, launch)
@@ -1062,11 +1065,26 @@ private:
 		);
 	}
 
+	private static void reportNativeOperationFailure(MutationReplySocket ws, int tid,
+		string message, void delegate(Exception) onFailure)
+	{
+		import std.algorithm : startsWith;
+
+		if (onFailure is null)
+			ws.sendError(tid, message);
+		else
+		{
+			enum prefix = "Undo failed: ";
+			assert(message.startsWith(prefix));
+			onFailure(new Exception(message[prefix.length .. $]));
+		}
+	}
+
 	void materializeNativeHistoryChild(MutationReplySocket ws, int tid,
 		HistoryAccess source, HistoryBoundary boundary, const(NativeHistoryMutation)* mutation,
 		AgentSession forkOwner, void delegate() closeOwner,
 		NativeHistoryChildSpec childSpec, HistoryOperationLaunchContext destination,
-		NativeHistoryChildMaterialized onMaterialized, void delegate() onFailure = null)
+		NativeHistoryChildMaterialized onMaterialized, void delegate(Exception) onFailure = null)
 	{
 		import std.datetime : Clock;
 
@@ -1101,10 +1119,8 @@ private:
 			if (settled)
 				return;
 			settled = true;
-			scope (exit) ws.sendError(tid, childSpec.failurePrefix ~ ": " ~ message);
-			scope (exit)
-				if (onFailure)
-					onFailure();
+			scope (exit) reportNativeOperationFailure(ws, tid,
+				childSpec.failurePrefix ~ ": " ~ message, onFailure);
 			try
 				cleanupFailure();
 			catch (Exception e)
@@ -1235,7 +1251,7 @@ private:
 	/// is resumed into an operation of its own for the fork.
 	void backUpNativeHistory(MutationReplySocket ws, int tid, HistoryAccess source,
 		const(NativeHistoryMutation)* mutation, AgentSession owner, HistoryOperationLaunchContext destination,
-		NativeHistorySource sourceLaunch, void delegate() continueUndo, void delegate() onFailure)
+		NativeHistorySource sourceLaunch, void delegate() continueUndo, void delegate(Exception) onFailure)
 	{
 		NativeHistoryChildSpec childSpec;
 		childSpec.titleSuffix = " (pre-undo)";
@@ -1255,13 +1271,12 @@ private:
 					}
 					catch (Exception e)
 					{
-						scope(exit) ws.sendError(tid, childSpec.failurePrefix ~ ": " ~ e.msg);
-						onFailure();
-						return;
+						return reportNativeOperationFailure(ws, tid,
+							childSpec.failurePrefix ~ ": " ~ e.msg, onFailure);
 					}
 					try continueUndo();
 					catch (Exception e)
-						ws.sendError(tid, "Undo failed: " ~ e.msg);
+						onFailure(e);
 				}, onFailure);
 		}
 		if (owner !is null || mutation.coldFork !is null)
@@ -1278,13 +1293,11 @@ private:
 	void withNativeHistoryOperation(MutationReplySocket ws, int tid, HistoryAccess source,
 		NativeHistorySource sourceLaunch, const(NativeHistoryMutation)* mutation, string failurePrefix,
 		void delegate(AgentSession owner, void delegate() closeOwner) run,
-		void delegate() onFailure = null)
+		void delegate(Exception) onFailure = null)
 	{
 		void fail(string message)
 		{
-			scope(exit) ws.sendError(tid, failurePrefix ~ ": " ~ message);
-			if (onFailure)
-				onFailure();
+			reportNativeOperationFailure(ws, tid, failurePrefix ~ ": " ~ message, onFailure);
 		}
 		NativeHistoryOwner operation;
 		try
@@ -1576,9 +1589,12 @@ private:
 				return fail(undoScopeChanged);
 
 
-			Promise!void request(AgentSession owner) { return mutation.undo(owner, boundary); }
+			Promise!void request(AgentSession owner, void delegate() dispatched)
+			{
+				return mutation.undo(owner, boundary, dispatched);
+			}
 			if (!needsBackup)
-				(new NativeHistoryRevert(ws, tid, NativeHistoryRevertKind.live, boundary.anchor, session)).dispatch(session, &request);
+				(new NativeHistoryRevert(ws, tid, boundary.anchor, session)).dispatch(session, &request);
 			else
 			{
 				NativeHistorySource sourceLaunch;
@@ -1589,181 +1605,233 @@ private:
 				}
 				catch (Exception e)
 					return fail(e.msg);
-				td.beginNativeUndoBackup(host_.historyOperationsChanged);
-				void releaseBackupClaim()
-				{
-					if (auto current = host_.getTask(tid))
-					{
-						current.releaseNativeUndoBackup(host_.historyOperationsChanged);
-					}
-				}
+				auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
 				// Copilot supports SDK forks only after a busy owner has stopped.
-				bool tookStop = mapped !is null && (session is null
-					|| mutation.stopsBeforeBackup);
-				void backupFailed()
+				const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
+				void revert()
 				{
-					scope (exit)
-						if (tookStop)
-							finishNativeHistoryUndoStop(tid, true);
-					releaseBackupClaim();
+					revertStoppedNativeHistory(undo, access, mutation, sourceLaunch, &request);
 				}
 				void backUp()
 				{
 					backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
-						scope (failure)
-							if (tookStop)
-								finishNativeHistoryUndoStop(tid, true);
-						releaseBackupClaim();
-						if (session !is null && host_.sessionForTask(tid) is session)
-							stopAndRevertBusyNativeHistory(
-								new NativeHistoryRevert(ws, tid, NativeHistoryRevertKind.busy, boundary.anchor), access, mutation, sourceLaunch, &request);
+						undo.backedUp();
+						if (!tookStop && session !is null && host_.sessionForTask(tid) is session)
+							undo.stop(&revert);
 						else
-						{
-							auto kind = tookStop ? NativeHistoryRevertKind.busy : NativeHistoryRevertKind.stopped;
-							auto revert = new NativeHistoryRevert(ws, tid, kind, boundary.anchor, null, mutation.wakesAfterStoppedUndo);
-							try
-								host_.requestTaskDead(tid, {
-									revertStoppedNativeHistory(revert, access, mutation, sourceLaunch, &request);
-								}, EndMode.cancelTurn).except(&revert.settle).ignoreResult();
-							catch (Exception e)
-								revert.settle(e);
-						}
-					}, &backupFailed);
+							host_.requestTaskDead(tid, &revert, EndMode.cancelTurn)
+								.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+					}, &undo.settle);
 				}
 				if (tookStop)
-					stopForNativeHistoryUndo(tid, &backUp, (Exception e) {
-						scope(exit) fail(e.msg);
-						backupFailed();
-					});
+					undo.stop(&backUp);
 				else
-					backUp();
+				{
+					try backUp();
+					catch (Exception e) undo.settle(e);
+				}
 			}
 		}, (string reason) => fail("Undo failed: " ~ reason));
 	}
 
-	enum NativeHistoryRevertKind { live, stopped, busy }
+	alias RevertRequest = Promise!void delegate(AgentSession, void delegate());
 
 	class NativeHistoryRevert
 	{
 		int tid;
 		private MutationReplySocket ws_;
-		private NativeHistoryRevertKind kind_;
+		private enum Phase { backingUp, reverting }
+		private Phase phase_;
+		private bool stopClaimed_;
+		private bool revertDispatched_;
 		private AgentSession live_;
 		private bool wakesAfterStoppedUndo_;
+		private bool copilot_;
 		private string anchor_;
 		private void delegate() closeOwner_;
 		private Promise!void closeSettled_;
 		private NativeHistorySourceOperation privateOwner_;
 		private bool settled_;
 
-		this(MutationReplySocket ws, int tid, NativeHistoryRevertKind kind, string anchor,
-			AgentSession live = null, bool wakesAfterStoppedUndo = false)
+		this(MutationReplySocket ws, int tid, string anchor, bool wakesAfterStoppedUndo = false)
 		{
 			this.tid = tid;
 			ws_ = ws;
-			kind_ = kind;
-			live_ = live;
-			wakesAfterStoppedUndo_ = wakesAfterStoppedUndo;
 			anchor_ = anchor;
-			host_.getTask(tid).beginConfirmedNativeUndo(host_.historyOperationsChanged);
+			wakesAfterStoppedUndo_ = wakesAfterStoppedUndo;
+			auto task = host_.getTask(tid);
+			scope (failure) task.releaseNativeUndoBackup((int) {});
+			task.beginNativeUndoBackup(host_.historyOperationsChanged);
+		}
+
+		this(MutationReplySocket ws, int tid, string anchor, AgentSession live)
+		{
+			assert(live !is null);
+			this.tid = tid;
+			ws_ = ws;
+			anchor_ = anchor;
+			live_ = live;
+			phase_ = Phase.reverting;
+			auto task = host_.getTask(tid);
+			scope (failure) task.clearNativeUndoRefusalBeforeDispatch((int) {});
+			task.beginConfirmedNativeUndo(host_.historyOperationsChanged);
+		}
+
+		void stop(void delegate() granted)
+		{
+			try
+			{
+				claimStop();
+				if (auto live = host_.sessionForTask(tid))
+					live.invalidatePendingSubmittedMessages();
+				host_.requestTaskDead(tid, granted, EndMode.cancelTurn)
+					.except(&settle).except(&failFastNativeUndo).ignoreResult();
+			}
+			catch (Exception e)
+				settle(e);
+		}
+
+		private void claimStop()
+		{
+			assert(!stopClaimed_ && live_ is null && !settled_);
+			stopClaimed_ = true;
+			host_.getTask(tid).setUndoStopInProgress(true, host_.historyOperationsChanged);
+		}
+
+		version (unittest) void markDispatchedAfterStopForTest()
+		{
+			claimStop();
+			backedUp();
+			revertDispatched_ = true;
+		}
+
+		void backedUp()
+		{
+			assert(phase_ == Phase.backingUp && !settled_);
+			auto task = host_.getTask(tid);
+			task.releaseNativeUndoBackup((int) {});
+			phase_ = Phase.reverting;
+			task.beginConfirmedNativeUndo(host_.historyOperationsChanged);
 		}
 
 		void attach(void delegate() closeOwner, Promise!void closeSettled = null,
 			NativeHistorySourceOperation privateOwner = null)
 		{
-			assert(closeOwner_ is null && kind_ != NativeHistoryRevertKind.live);
+			assert(closeOwner_ is null && live_ is null);
 			closeOwner_ = closeOwner;
 			closeSettled_ = closeSettled;
 			privateOwner_ = privateOwner;
 		}
 
-		void dispatch(AgentSession session, Promise!void delegate(AgentSession) sendRequest)
+		void dispatch(AgentSession session, RevertRequest sendRequest)
 		{
 			Promise!void request;
 			try
 			{
-				if (kind_ != NativeHistoryRevertKind.live)
+				if (live_ is null)
 					requireSourceAgent(host_.getTask(tid), "Undo failed");
-				request = sendRequest(session);
+				request = sendRequest(session, () { revertDispatched_ = true; });
 			}
 			catch (Exception e)
 				return settle(e);
-			request.then(() { settle(null); }, &settle).ignoreResult();
+			request.then(() { settle(null); }, &settle).except(&failFastNativeUndo).ignoreResult();
 		}
 
 		void settle(Exception failure)
 		{
-			assert(!settled_, "Codex revert settled twice");
+			assert(!settled_, "Native history revert settled twice");
 			settled_ = true;
+			assert(failure !is null || phase_ == Phase.reverting);
 
-			Exception closeFailure;
-			try
-			{
-				if (closeOwner_)
-					closeOwner_();
-			}
-			catch (Exception error)
-				closeFailure = error;
+			if (closeOwner_)
+				closeOwner_();
 			if (closeSettled_ is null)
-				finish(failure is null ? closeFailure : failure);
-			else
-				closeSettled_.then(() { finish(failure, closeFailure); }, (Exception error) {
-					finish(failure, error);
-				}).ignoreResult();
+				return finish(failure);
+			closeSettled_.then(() { finish(failure); }, (Exception error) {
+				finish(failure, error);
+			}).except(&failFastNativeUndo).ignoreResult();
 		}
 
 		private void finish(Exception failure, Exception closeFailure = null)
 		{
+			auto task = host_.getTask(tid);
+			void delegate() applyStopStatus;
+			if (task !is null)
+			{
+				if (phase_ == Phase.backingUp)
+				{
+					task.releaseNativeUndoBackup((int) {});
+				}
+				else if (failure is null)
+					task.completeVerifiedNativeUndoCleanup((int) {});
+				else
+					task.clearNativeUndoRefusalBeforeDispatch((int) {});
+				if (stopClaimed_)
+				{
+					task.setUndoStopInProgress(false, (int) {});
+					applyStopStatus = task.applyCodexUndoStopStatus;
+					task.applyCodexUndoStopStatus = null;
+				}
+			}
+
+			void recordFailure(Exception error)
+			{
+				if (failure is null)
+					failure = error;
+				else
+					errorf("Secondary native undo settlement failure for task %d: %s", tid, error.msg);
+			}
+
+			bool publishedStopStatus;
+			void publishStopStatus()
+			{
+				if (failure !is null && applyStopStatus !is null)
+				{
+					auto publish = applyStopStatus;
+					applyStopStatus = null;
+					publishedStopStatus = true;
+					publish();
+				}
+			}
+
+			if (live_ !is null && failure !is null
+				&& host_.sessionForTask(tid) is live_ && live_.alive)
+				host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
+
 			try
 			{
-				bool stopPending = kind_ == NativeHistoryRevertKind.busy;
-				scope (exit)
-					if (stopPending)
-						finishNativeHistoryUndoStop(tid, true);
-				if (cast(TaskAgentUnavailable) failure)
+				try
 				{
-					auto task = host_.getTask(tid);
 					enforce(task !is null, "Task not found");
-					task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
-					throw failure;
+					if (revertDispatched_ || (copilot_ && !cast(TaskAgentUnavailable) failure))
+					{
+						task.history.reset(Watermark.driverServed());
+						host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
+					}
 				}
-				if (kind_ == NativeHistoryRevertKind.live && failure !is null
-					&& host_.sessionForTask(tid) is live_ && live_.alive)
-				{
-					host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
-				}
+				catch (Exception e)
+					recordFailure(e);
 
-				auto task = host_.getTask(tid);
-				enforce(task !is null, "Task not found");
-				final switch (kind_)
-				{
-				case NativeHistoryRevertKind.live:
-					break;
-				case NativeHistoryRevertKind.stopped:
-					break;
-				case NativeHistoryRevertKind.busy:
-					finishNativeHistoryUndoStop(tid, failure !is null);
-					stopPending = false;
-					break;
-				}
-
-				if (failure is null)
-					task.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
-				else
-					task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
-
-				task.history.reset(Watermark.driverServed());
-				host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
-				host_.historyOperationsChanged(tid);
-				if (failure is null && !task.wasKilledByUser && !task.treeKilled
-					&& (privateOwner_ is null || !privateOwner_.closedByUser)
-					&& (kind_ == NativeHistoryRevertKind.busy
-						|| (kind_ == NativeHistoryRevertKind.stopped && wakesAfterStoppedUndo_)))
-					resumeAfterUndo(tid);
-				host_.broadcastTaskUpdate(tid);
+				publishStopStatus();
+				if (task !is null)
+					host_.historyOperationsChanged(tid);
 			}
 			catch (Exception e)
-				failure = e;
+			{
+				recordFailure(e);
+				try publishStopStatus();
+				catch (Exception statusError) recordFailure(statusError);
+			}
+			if (task !is null)
+			{
+				if (failure is null && !task.wasKilledByUser && !task.treeKilled
+					&& (privateOwner_ is null || !privateOwner_.closedByUser)
+					&& (stopClaimed_ || wakesAfterStoppedUndo_))
+					resumeAfterUndo(tid);
+				if (phase_ == Phase.reverting && !publishedStopStatus)
+					host_.broadcastTaskUpdate(tid);
+			}
+
 			if (failure is null)
 			{
 				ws_.sendUndoResult(tid, "");
@@ -1779,8 +1847,9 @@ private:
 	/// Resume a stopped thread into a private operation for the revert.
 	void revertStoppedNativeHistory(NativeHistoryRevert revert, HistoryAccess access,
 		const(NativeHistoryMutation)* mutation, NativeHistorySource sourceLaunch,
-		Promise!void delegate(AgentSession) sendRequest)
+		RevertRequest sendRequest)
 	{
+		revert.copilot_ = mutation.mechanism == HistoryOperationMechanism.copilot_native;
 		NativeHistoryOwner operation;
 		try
 		{
@@ -1792,70 +1861,32 @@ private:
 		revert.attach(operation.close, operation.closeSettled, operation.source);
 		operation.whenReady((AgentSession owner) {
 			revert.dispatch(owner, sendRequest);
-		}, &revert.settle).ignoreResult();
+		}, &revert.settle).except(&failFastNativeUndo).ignoreResult();
 	}
 
-	private void finishNativeHistoryUndoStop(int tid, bool failed)
+	version (unittest) final class CodexRevert : NativeHistoryRevert
 	{
-		auto task = host_.getTask(tid);
-		if (task is null)
-			return;
-		task.setUndoStopInProgress(false, host_.historyOperationsChanged);
-		auto applyStopStatus = task.applyCodexUndoStopStatus;
-		task.applyCodexUndoStopStatus = null;
-		if (failed && applyStopStatus !is null)
-			applyStopStatus();
-	}
-
-	private void stopForNativeHistoryUndo(int tid, void delegate() granted,
-		void delegate(Exception) failed)
-	{
-		auto td = host_.getTask(tid);
-		td.setUndoStopInProgress(true, host_.historyOperationsChanged);
-		try
+		this(MutationReplySocket ws, int tid, string anchor, CodexSession live = null)
 		{
-			if (auto live = host_.sessionForTask(tid))
-				live.invalidatePendingSubmittedMessages();
-			host_.requestTaskDead(tid, granted, EndMode.cancelTurn).except(failed).ignoreResult();
-		}
-		catch (Exception e)
-			failed(e);
-	}
-
-	void stopAndRevertBusyNativeHistory(NativeHistoryRevert revert, HistoryAccess access,
-		const(NativeHistoryMutation)* mutation, NativeHistorySource sourceLaunch,
-		Promise!void delegate(AgentSession) sendRequest)
-	{
-		stopForNativeHistoryUndo(revert.tid, {
-			revertStoppedNativeHistory(revert, access, mutation, sourceLaunch, sendRequest);
-		}, &revert.settle);
-	}
-
-	alias CodexRevertKind = NativeHistoryRevertKind;
-
-	final class CodexRevert : NativeHistoryRevert
-	{
-		this(MutationReplySocket ws, int tid, CodexRevertKind kind, string anchor, CodexSession live = null)
-		{
-			super(ws, tid, kind, anchor, live);
+			if (live is null)
+				super(ws, tid, anchor);
+			else
+				super(ws, tid, anchor, live);
 		}
 
 		void dispatch(CodexSession session, string turnId)
 		{
-			super.dispatch(session, (AgentSession owner) => (cast(CodexSession) owner).revertThread(turnId));
+			super.dispatch(session, (AgentSession owner, void delegate() dispatched) =>
+				(cast(CodexSession) owner).revertThread(turnId, dispatched));
 		}
 	}
 
-	void revertStoppedCodexThread(CodexRevert revert, HistoryAccess access, string turnId, NativeHistorySource captured)
+	version (unittest) void revertStoppedCodexThread(CodexRevert revert, HistoryAccess access,
+		string turnId, NativeHistorySource captured)
 	{
 		revertStoppedNativeHistory(revert, access, AgentDriver.codex in nativeHistoryMutations, captured,
-			(AgentSession owner) => (cast(CodexSession) owner).revertThread(turnId));
-	}
-
-	void stopAndRevertBusyCodexThread(CodexRevert revert, HistoryAccess access, string turnId, NativeHistorySource captured)
-	{
-		stopAndRevertBusyNativeHistory(revert, access, AgentDriver.codex in nativeHistoryMutations, captured,
-			(AgentSession owner) => (cast(CodexSession) owner).revertThread(turnId));
+			(AgentSession owner, void delegate() dispatched) =>
+				(cast(CodexSession) owner).revertThread(turnId, dispatched));
 	}
 
 	/// Start the task's session again on the history an undo left.
@@ -1881,9 +1912,12 @@ private:
 			// The runner records a launch failure if the process queue could not start.
 			if (!cast(SessionSubmissionCancelled) error && !cast(TaskWakeFailed) error)
 				throw error;
-		}).except((Exception error) {
-			onNextTick(socketManager, { throw error; });
-		}).ignoreResult();
+		}).except(&failFastNativeUndo).ignoreResult();
+	}
+
+	private void failFastNativeUndo(Exception error)
+	{
+		onNextTick(socketManager, { throw error; });
 	}
 
 	static string[] compactEditableRawEvent(string proposed, string original)
@@ -3020,11 +3054,13 @@ unittest
 			return idle;
 		}
 
-		override Promise!void revertThread(string beforeTurnId)
+		override Promise!void revertThread(string beforeTurnId, void delegate() onDispatched = null)
 		{
-			reverts ~= beforeTurnId;
 			if (throwOnRevert)
 				throw new Exception("revert dispatch failed");
+			reverts ~= beforeTurnId;
+			if (onDispatched !is null)
+				onDispatched();
 			revert = new Promise!void;
 			return revert;
 		}
@@ -3118,10 +3154,11 @@ unittest
 
 	host.getTask = (int value) => value == tid ? &task : null;
 	bool sourceAvailable = true;
+	string expectedDiagnostic = "Undo failed";
 	host.historySourceAgent = (const TaskData* task) =>
 		testTaskAgent(task.agentName, sourceAvailable ? agent : null);
 	host.appendTaskDiagnostic = (int id, string subject, string message) {
-		assert(id == tid && subject == "Undo failed" && !sourceAvailable);
+		assert(id == tid && subject == expectedDiagnostic && !sourceAvailable);
 		assert(message == "Unknown configured agent: " ~ task.agentName);
 	};
 	host.sessionForTask = (int) => alive ? session : null;
@@ -3134,13 +3171,27 @@ unittest
 		catch (Exception e) fail(e.msg);
 	};
 	host.servedHistoryMode = (int) => mode;
-	host.historyOperationsChanged = (int) {};
+	bool observeSettlement, throwAfterReset;
+	ulong generationBeforeUndo;
+	host.historyOperationsChanged = (int) {
+		if (!observeSettlement)
+			return;
+		effects ~= "history operations";
+		if (throwAfterReset && task.history.generation > generationBeforeUndo)
+		{
+			throwAfterReset = false;
+			throw new Exception("history publication failed");
+		}
+	};
 	host.nativeSessionState = (int) => !alive ? NativeSessionState.dead
 		: session.idle ? NativeSessionState.liveReady : NativeSessionState.liveBusy;
 	string expectedUndoAnchor;
 	host.emitTaskReload = (int, TaskReloadReason reason, string anchor) {
 		assert(reason == TaskReloadReason.undo);
 		assert(anchor == expectedUndoAnchor);
+		if (observeSettlement)
+			assert(task.history.generation > generationBeforeUndo
+				&& !task.history.isLoaded && task.history.isDriverServed);
 		effects ~= "reload";
 	};
 	bool expectResume, rejectStop;
@@ -3252,33 +3303,76 @@ unittest
 	assert(originalPreview.messages_removed == 1);
 	assertScopeRefused("1 465c49ce69b998fd4f6d15bd24f74a9e9fc651f4902cbafb055252008e2d66f7");
 
-	// An undo refuses an invalid destination and releases its claim if
-	// reopening the source fails.
-	foreach (failToOpen; [true, false])
+	// Both stopped-operation startup and child materialization can fail
+	// while a confirmed undo holds the backup claim.
+	enum StoppedBackup { openFailure, destinationFailure, refusal }
+	foreach (failure; [StoppedBackup.openFailure, StoppedBackup.destinationFailure, StoppedBackup.refusal])
 	{
 		replies = null;
 		alive = false;
-		openFails = failToOpen;
-		backupDestinationFails = !failToOpen;
+		task.status = TaskStatus.completed;
+		const generation = task.history.generation;
+		openFails = failure == StoppedBackup.openFailure;
+		backupDestinationFails = failure == StoppedBackup.destinationFailure;
+		auto backupHost = host;
+		backupHost.historyOperationsChanged = (int) {
+			if (task.nativeUndoState == NativeUndoState.backingUp && failure == StoppedBackup.refusal)
+				sourceAvailable = false;
+		};
+		expectedDiagnostic = "Undo failed: pre-undo backup";
 		auto request = undo("before:t2", false, originalPreview.scope_);
 		request.correlation_id = "confirm-codex";
-		service.handleUndoTaskMsg(reply, request);
+		makeTestTaskMutationService(backupHost).handleUndoTaskMsg(reply, request);
 		backupDestinationFails = false;
-		assert(task.nativeUndoState == NativeUndoState.idle && task.historyOperations == 0);
+		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
+			&& task.applyCodexUndoStopStatus is null && task.status == TaskStatus.completed);
+		assert(effects.length == 0 && task.history.isLoaded && task.history.generation == generation);
 		assert(replies.length == 1, toJson(replies));
 		auto error = jsonParse!ErrorMessage(replies[0]);
 		assert(error.type == "error" && error.tid == tid && error.operation == "undo"
 			&& error.correlation_id == request.correlation_id);
-		assert(error.message == (failToOpen ? "Undo failed: pre-undo backup: operation open failed"
-			: "backup destination unavailable"));
+		string reason;
+		final switch (failure)
+		{
+		case StoppedBackup.openFailure: reason = "Undo failed: pre-undo backup: operation open failed"; break;
+		case StoppedBackup.destinationFailure: reason = "backup destination unavailable"; break;
+		case StoppedBackup.refusal: reason = "Undo failed: pre-undo backup: Unknown configured agent: codex"; break;
+		}
+		assert(error.message == reason, replies[0]);
+		sourceAvailable = true;
 		assert(session.reverts.length == 0 && privateSession.reverts.length == 0);
 	}
 
 	alive = true;
 
-	alias Kind = TaskMutationService.CodexRevertKind;
+	enum Kind { live, stopped, busy }
+	enum unavailable = "Unknown configured agent: codex";
+
+	// Lose the source agent after confirmation, before materializing the backup
+	// with the still-writable busy owner.
+	auto liveBackupHost = host;
+	liveBackupHost.historyOperationsChanged = (int) {
+		if (task.nativeUndoState == NativeUndoState.backingUp)
+			sourceAvailable = false;
+	};
+	session.idle = false;
+	task.status = TaskStatus.active;
+	expectedDiagnostic = "Undo failed: pre-undo backup";
+	const liveBackupGeneration = task.history.generation;
+	replies = null;
+	makeTestTaskMutationService(liveBackupHost).handleUndoTaskMsg(reply,
+		undo("before:t2", false, originalPreview.scope_));
+	drainNextTicks();
+	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message
+		== "Undo failed: pre-undo backup: " ~ unavailable);
+	assert(effects.length == 0 && session.reverts.length == 0);
+	assert(task.history.isLoaded && task.history.generation == liveBackupGeneration);
+	assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
+		&& task.applyCodexUndoStopStatus is null && task.status == TaskStatus.active);
+	expectedDiagnostic = "Undo failed";
 	enum Outcome { verified, rejected, exited, closed, dispatchFailure,
-		openFailure, routeFailure, stopFailure, openRefusal, dispatchRefusal, killedThenVerified }
+		openFailure, routeFailure, stopFailure, openRefusal, dispatchRefusal,
+		publicationThrows, killedThenVerified }
 
 	@JSONPartial struct ReplyType { string type; }
 	void replyInOrder(Data data)
@@ -3291,9 +3385,10 @@ unittest
 		Kind.live: [Outcome.verified, Outcome.rejected, Outcome.exited, Outcome.closed,
 			Outcome.dispatchFailure],
 		Kind.stopped: [Outcome.verified, Outcome.rejected, Outcome.openFailure,
-			Outcome.routeFailure],
+			Outcome.routeFailure, Outcome.openRefusal, Outcome.dispatchRefusal],
 		Kind.busy: [Outcome.verified, Outcome.rejected, Outcome.routeFailure,
-			Outcome.stopFailure, Outcome.openRefusal, Outcome.dispatchRefusal, Outcome.killedThenVerified],
+			Outcome.stopFailure, Outcome.openRefusal, Outcome.dispatchRefusal,
+			Outcome.publicationThrows, Outcome.killedThenVerified],
 	].byKeyValue)
 	foreach (outcome; row.value)
 	{
@@ -3302,11 +3397,16 @@ unittest
 		bool busy = kind == Kind.busy;
 		bool killed = outcome == Outcome.killedThenVerified;
 		bool verified = outcome == Outcome.verified || killed;
-		bool refused = outcome == Outcome.openRefusal || outcome == Outcome.dispatchRefusal;
+		bool publicationThrows = outcome == Outcome.publicationThrows;
+		bool reset = verified || outcome == Outcome.rejected
+			|| outcome == Outcome.exited || outcome == Outcome.closed || publicationThrows;
+		bool successfulReply = verified && !publicationThrows;
+		bool stopExited = busy && outcome != Outcome.stopFailure;
 		sourceAvailable = true;
-		expectedUndoAnchor = verified ? "anchor" : null;
+		expectedUndoAnchor = verified || publicationThrows ? "anchor" : null;
 		auto scenario = toJson(kind) ~ " " ~ toJson(outcome);
 		loadHistory();
+		generationBeforeUndo = task.history.generation;
 		task.status = kind == Kind.stopped ? TaskStatus.completed : TaskStatus.active;
 		alive = kind != Kind.stopped;
 		session = makeSession();
@@ -3336,10 +3436,13 @@ unittest
 			return resolve(ProcessState.Dead);
 		}, alive ? ProcessState.Alive : ProcessState.Dead);
 
-		auto replySocket = MutationReplySocket(&replyInOrder)
-			.leased(service.host_.beginHistoryOperation(tid));
-		auto transaction = service.new CodexRevert(replySocket,
-			tid, kind, "anchor", live ? session : null);
+		auto socket = MutationReplySocket(&replyInOrder);
+		auto transaction = live ? service.new CodexRevert(socket, tid, "anchor", session)
+			: service.new CodexRevert(socket, tid, "anchor");
+		if (!live)
+			transaction.backedUp();
+		observeSettlement = true;
+		throwAfterReset = publicationThrows;
 		if (live)
 		{
 			session.throwOnRevert = outcome == Outcome.dispatchFailure;
@@ -3354,14 +3457,17 @@ unittest
 		}
 		else if (busy)
 		{
-			service.stopAndRevertBusyCodexThread(transaction, access, "t2", NativeHistorySource.init);
+			transaction.stop(() => service.revertStoppedCodexThread(transaction, access, "t2", NativeHistorySource.init));
 			drainNextTicks();
-			assert(task.undoStopInProgress && effects == ["cancel"]);
+			assert(task.undoStopInProgress && effects == ["history operations", "cancel"]);
 			if (outcome == Outcome.stopFailure)
 				stopFailure.reject(new Exception("busy stop failed"));
 			else
 			{
 				alive = false;
+				task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0,
+					JSONFragment(`{"type":"process/exit","code":0}`))).representation), null);
+				effects ~= "exit";
 				if (killed)
 				{
 					task.wasKilledByUser = task.sessionKilled = true;
@@ -3369,15 +3475,19 @@ unittest
 				}
 				else
 					task.applyCodexUndoStopStatus = () {
-						task.status = TaskStatus.failed;
-						effects ~= "status";
-					};
+					task.status = TaskStatus.failed;
+					effects ~= "status";
+					host.broadcastTaskUpdate(tid);
+				};
 				sourceAvailable = outcome != Outcome.openRefusal;
 				stopped.fulfill(ProcessState.Dead);
 			}
 		}
 		else
+		{
+			sourceAvailable = outcome != Outcome.openRefusal;
 			service.revertStoppedCodexThread(transaction, access, "t2", NativeHistorySource.init);
+		}
 
 		drainNextTicks();
 		if (!live && outcome != Outcome.openFailure && outcome != Outcome.stopFailure
@@ -3398,8 +3508,10 @@ unittest
 		if (auto response = reverted.revert)
 		{
 			assert(reverted.reverts == ["t2"]);
-			if (verified)
+			if (verified || publicationThrows)
+			{
 				response.fulfill();
+			}
 			else
 				response.reject(new Exception(outcome == Outcome.rejected && busy
 					? "Codex app-server exited during a thread request" : "revert rejected"));
@@ -3408,34 +3520,63 @@ unittest
 
 		string[] expected;
 		if (busy)
-		{
-			expected ~= "cancel";
-			if (!verified && outcome != Outcome.stopFailure)
-				expected ~= "status";
-		}
-		if (!refused)
+			expected ~= ["history operations", "cancel"];
+		if (stopExited)
+			expected ~= "exit";
+		if (reset)
 			expected ~= "reload";
+		if (stopExited && !successfulReply && !publicationThrows)
+			expected ~= ["status", "update"];
+		expected ~= "history operations";
+		if (publicationThrows)
+			expected ~= ["status", "update"];
 		if (expectResume)
 			expected ~= "resume";
-		if (!refused)
+		if (!stopExited || successfulReply)
 			expected ~= "update";
-		expected ~= verified ? "reply:undo_result" : "reply:error";
+		expected ~= successfulReply ? "reply:undo_result" : "reply:error";
 		assert(effects == expected, scenario ~ ": " ~ toJson(effects));
 		assert(replies.length == 1);
-		if (busy && outcome == Outcome.rejected)
-			assert(replies[0].canFind("Undo failed: Codex app-server exited during a thread request"));
-		assert(task.history.isLoaded == refused && task.history.isDriverServed);
-		if (refused)
+		if (successfulReply)
+			assert(replies[0] == toJson(UndoResultMessage("undo_result", tid, "", null)).representation);
+		else
+		{
+			string reason;
+			final switch (outcome)
+			{
+			case Outcome.verified, Outcome.killedThenVerified: assert(0);
+			case Outcome.rejected, Outcome.exited, Outcome.closed:
+				reason = outcome == Outcome.rejected && busy
+					? "Codex app-server exited during a thread request" : "revert rejected";
+				break;
+			case Outcome.dispatchFailure: reason = "revert dispatch failed"; break;
+			case Outcome.openFailure: reason = "operation open failed"; break;
+			case Outcome.routeFailure: reason = "Codex fork source owner closed before its route was ready"; break;
+			case Outcome.stopFailure: reason = "busy stop failed"; break;
+			case Outcome.openRefusal, Outcome.dispatchRefusal: reason = unavailable; break;
+			case Outcome.publicationThrows: reason = "history publication failed"; break;
+			}
+			assert(jsonParse!ErrorMessage(replies[0]).message == "Undo failed: " ~ reason, replies[0]);
+		}
+		assert(task.history.isLoaded == !reset && task.history.isDriverServed);
+		if (reset)
+			assert(task.history.generation > generationBeforeUndo);
+		else
+		{
+			assert(task.history.generation == generationBeforeUndo);
+			assert(task.history.length == (stopExited ? 6 : 5));
+			if (stopExited)
+				assert(task.history.lastEventContents().canFind(`"type":"process/exit"`));
+		}
+		if (!reset)
 			assert(reverted.reverts.length == 0);
 		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
 			&& task.historyOperations == 0);
 		assert(task.applyCodexUndoStopStatus is null);
+		assert(task.status == (kind == Kind.stopped ? TaskStatus.completed
+			: killed || (stopExited && !verified) ? TaskStatus.failed : TaskStatus.active));
 		if (busy)
-		{
-			assert(task.status == (expectResume || outcome == Outcome.stopFailure
-				? TaskStatus.active : TaskStatus.failed));
 			assert(!task.processQueue.alivePending);
-		}
 		task.wasKilledByUser = task.sessionKilled = false;
 		if (live)
 			assert(session.closed == !verified);
@@ -3443,6 +3584,7 @@ unittest
 			&& outcome != Outcome.openRefusal)
 			assert(privateSession.closed);
 		assertThrown!AssertError(transaction.settle(null));
+		observeSettlement = false;
 	}
 
 	sourceAvailable = true;
@@ -3730,8 +3872,10 @@ unittest
 
 	replies = null;
 	__traits(getMember, revertAgent.sessions[0], "startupOutstanding_") = true;
-	auto busyUndo = service.new CodexRevert(MutationReplySocket(reply), tid, Kind.busy, "anchor");
-	service.stopAndRevertBusyCodexThread(busyUndo, access, "t2", NativeHistorySource.init);
+	effects = null;
+	auto busyUndo = service.new CodexRevert(MutationReplySocket(reply), tid, "anchor");
+	busyUndo.backedUp();
+	busyUndo.stop(() => service.revertStoppedCodexThread(busyUndo, access, "t2", NativeHistorySource.init));
 	drainNextTicks();
 	assert(reverting is null && replies.length == 0);
 	revertAgent.confirmedExit(0);
@@ -3756,9 +3900,9 @@ unittest
 	const stoppedGeneration = task.history.generation;
 	reverting.revert.fulfill();
 	drainNextTicks();
-	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
+	assert(replies.length == 1 && replies[0] == toJson(UndoResultMessage("undo_result", tid, "", null)).representation);
 	assert(resumes == 1 && revertAgent.sessions.length == 2);
-	assert(effects[$ - 2 .. $] == ["exit", "reload"]);
+	assert(effects == ["exit", "reload"]);
 	assert(task.history.generation > stoppedGeneration && !task.history.isLoaded && task.history.isDriverServed);
 	assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
 		&& task.applyCodexUndoStopStatus is null && task.status == TaskStatus.active);
@@ -4197,7 +4341,10 @@ unittest
 	// End owns the idle route before its state transition starts. A failed
 	// backup must finish the stopped parent even when child cleanup throws.
 	auto openPrivateOperation = host.openCodexForkSourceOperation;
-	foreach (throwFromCleanup; [false, true])
+	auto reloadChild = host.emitTaskReload;
+	enum BackupFailure { open, fork, cleanup, refusal, handoff, publication }
+	foreach (failure; [BackupFailure.open, BackupFailure.fork, BackupFailure.cleanup,
+		BackupFailure.refusal, BackupFailure.handoff, BackupFailure.publication])
 	{
 		runner.resumeTask(tid).ignoreResult();
 		drainNextTicks();
@@ -4214,20 +4361,59 @@ unittest
 		auto endingPreview = previewAt("before:t2");
 
 		auto reloads = 0;
+		auto opens = 0;
+		size_t[] stoppedPublications;
+		auto appliedStops = 0;
+		auto forksBeforeUndo = revertAgent.forkCalls;
+		sourceAvailable = true;
+		host.historySourceAgent = (const TaskData* source) =>
+			testTaskAgent(source.agentName, sourceAvailable ? revertAgent : null);
+		host.appendTaskDiagnostic = (int id, string subject, string message) {
+			assert(id == tid && subject == "Undo failed: pre-undo backup" && message == unavailable);
+		};
 		auto cleanupCalls = 0;
 		const exitsBeforeUndo = exitEvents;
+		void publishSnapshot(int id)
+		{
+			if (id != tid || task.status != TaskStatus.completed)
+				return;
+			assert(!task.ending && exitEvents == exitsBeforeUndo + 1);
+			stoppedPublications ~= task.historyOperations;
+			if (failure == BackupFailure.publication && task.historyOperations > 0)
+				throw new Exception("stopped status publication failed");
+		}
+		runner.host_.applyTaskTransition = (int id, TaskStatus[] from,
+			TaskStatus status, TaskNotificationChange notification) {
+			assert(id == tid && status == TaskStatus.completed);
+			++appliedStops;
+			applyStopStatus(id, from, status, notification);
+		};
+		runner.host_.publishTaskSnapshot = &publishSnapshot;
+		host.broadcastTaskUpdate = &publishSnapshot;
+		host.historyOperationsChanged = (int id) {
+			if (failure == BackupFailure.handoff && task.nativeUndoState == NativeUndoState.inFlight)
+				throw new Exception("backup handoff failed");
+		};
 		host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
-			assert(id == tid && reason == TaskReloadReason.undo && anchor is null);
+			if (id != tid)
+				return reloadChild(id, reason, anchor);
+			assert(reason == TaskReloadReason.undo && anchor is null);
 			++reloads;
 		};
 		host.deleteTask = (int id) {
 			assert(id != tid && id in forkChildren);
 			++cleanupCalls;
-			throw new Exception("cannot delete staged child");
+			if (failure == BackupFailure.cleanup)
+				throw new Exception("cannot delete staged child");
+			forkDatabase.deleteTask(id);
+			forkChildren.remove(id);
 		};
+		const nativeFork = failure == BackupFailure.fork || failure == BackupFailure.cleanup
+			|| failure == BackupFailure.handoff || failure == BackupFailure.publication;
 		host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source, NativeHistorySource captured) {
 			assert(runner.sessionForTask(id) is null);
-			if (throwFromCleanup)
+			++opens;
+			if (nativeFork)
 				return openPrivateOperation(id, source, captured);
 			throw new Exception("backup operation unavailable");
 		};
@@ -4237,10 +4423,11 @@ unittest
 		assert(ending.reverts.length == 0 && replies.length == 0);
 		assert(task.nativeUndoState == NativeUndoState.backingUp && task.undoStopInProgress);
 		assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn && !ending.inputClosed);
+		sourceAvailable = failure != BackupFailure.refusal;
 		drainNextTicksAndDueTimers();
 		assert(ending.inputClosed);
 
-		if (throwFromCleanup)
+		if (nativeFork)
 		{
 			auto forks = revertAgent.forkCalls;
 			revertAgent.heldFork = new Promise!ThreadForkOutcome;
@@ -4250,15 +4437,34 @@ unittest
 			assert(revertAgent.forkCalls == forks + 1);
 			assert(replies.length == 0 && reloads == 0 && cleanupCalls == 0);
 			assert(task.nativeUndoState == NativeUndoState.backingUp);
-			revertAgent.heldFork.reject(new Exception("asynchronous fork failure"));
+			if (failure == BackupFailure.handoff)
+				revertAgent.heldFork.fulfill(ThreadForkOutcome(true, "backup-thread"));
+			else
+				revertAgent.heldFork.reject(new Exception("asynchronous fork failure"));
 			drainNextTicks();
-			assert(cleanupCalls == 1);
+			assert(cleanupCalls == (failure == BackupFailure.handoff ? 0 : 1));
+			assert(reverting.reverts.length == 0);
+			revertAgent.heldFork = null;
 		}
 		assert(replies.length == 1, toJson(replies));
 		auto error = jsonParse!ErrorMessage(replies[0]);
-		assert(error.tid == tid && error.message == "Undo failed: pre-undo backup: " ~
-			(throwFromCleanup ? "asynchronous fork failure; child cleanup failed: cannot delete staged child"
-				: "backup operation unavailable"), replies[0]);
+		string reason;
+		final switch (failure)
+		{
+		case BackupFailure.open: reason = "pre-undo backup: backup operation unavailable"; break;
+		case BackupFailure.fork, BackupFailure.publication:
+			reason = "pre-undo backup: asynchronous fork failure";
+			break;
+		case BackupFailure.cleanup:
+			reason = "pre-undo backup: asynchronous fork failure; child cleanup failed: cannot delete staged child";
+			break;
+		case BackupFailure.refusal: reason = "pre-undo backup: " ~ unavailable; break;
+		case BackupFailure.handoff: reason = "backup handoff failed"; break;
+		}
+		assert(error.tid == tid && error.message == "Undo failed: " ~ reason, replies[0]);
+		assert(opens == (failure == BackupFailure.refusal ? 0 : 1));
+		assert(revertAgent.forkCalls == forksBeforeUndo + (nativeFork ? 1 : 0));
+		assert(ending.reverts.length == 0);
 		assert(reloads == 0, "Undo backup failure does not reset history");
 		assert(exitEvents == exitsBeforeUndo + 1, "Undo stop must publish one session exit");
 		assert(task.history.isLoaded && task.history.generation == initialGeneration);
@@ -4269,8 +4475,12 @@ unittest
 		assert(jsonParse!HistoryBoundaryEvent(parseRawTaskEnvelope(
 			task.history.lastEventContents()).event).type == "process/exit");
 		assert(task.status == TaskStatus.completed);
-		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
-			&& task.historyOperations == 0);
+		assert(appliedStops == 1, "Undo backup failure must apply the stopped status exactly once");
+		assert(stoppedPublications == [1, 0],
+			"Publish the stopped status and then the released history-operation lease");
+		runner.host_.applyTaskTransition = &applyStopStatus;
+		runner.host_.publishTaskSnapshot = (int) {};
+		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress);
 		assert(task.applyCodexUndoStopStatus is null);
 	}
 }
@@ -4304,10 +4514,9 @@ unittest
 		requestTaskDead: (int id, void delegate() granted, EndMode mode) => task.processQueue.requestDead(granted),
 
 	));
-	auto transaction = service.new CodexRevert(MutationReplySocket.init,
-		1, TaskMutationService.CodexRevertKind.busy, null);
-	service.stopAndRevertBusyCodexThread(transaction, HistoryAccess.init, "started",
-		NativeHistorySource.init);
+	auto transaction = service.new CodexRevert(MutationReplySocket.init, 1, null);
+	transaction.backedUp();
+	transaction.stop(() { assert(false, "stop unexpectedly completed"); });
 	drainNextTicksAndDueTimers();
 	assert(task.undoStopInProgress && cast(SubmissionHistoryCancelled) rejection);
 	deliverCodexUserEchoForTest(session, "pending before undo");
@@ -5659,15 +5868,12 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	enum CloseOutcome { success, rejected, threw }
 	foreach (undoError; [null, new Exception("truncate failed")])
-		foreach (outcome; [CloseOutcome.success, CloseOutcome.rejected, CloseOutcome.threw])
+		foreach (closeError; [null, new Exception("private owner exited unsuccessfully")])
 		{
-			auto closeError = outcome == CloseOutcome.success
-				? null : new Exception("private owner close failed");
 			TaskData task = TaskData(1, "", "");
 			task.history.reset(Watermark.driverServed());
-			task.setUndoStopInProgress(true, (int) {});
+			auto generationBeforeUndo = task.history.generation;
 			string[] effects, replies, diagnostics;
 			auto exited = new Promise!void;
 			TaskMutationServiceHost host;
@@ -5690,12 +5896,10 @@ unittest
 			};
 			auto service = new TaskMutationService(host);
 			auto reply = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-			auto revert = service.new NativeHistoryRevert(reply, 1,
-				TaskMutationService.NativeHistoryRevertKind.busy, "anchor");
+			auto revert = service.new NativeHistoryRevert(reply, 1, "anchor");
+			revert.markDispatchedAfterStopForTest();
 			revert.attach({
 				effects ~= "close";
-				if (outcome == CloseOutcome.threw)
-					throw closeError;
 			}, exited);
 			revert.settle(undoError);
 			drainNextTicksAndDueTimers();
@@ -5703,14 +5907,16 @@ unittest
 			assert(diagnostics.length == 0);
 
 			effects ~= "exit";
-			if (outcome == CloseOutcome.rejected)
+			if (closeError !is null)
 				exited.reject(closeError);
 			else
 				exited.fulfill();
 			drainNextTicksAndDueTimers();
 			assert(effects == (undoError is null
 				? ["close", "exit", "reload", "resume"] : ["close", "exit", "reload"]));
-			assert(!task.undoStopInProgress && replies.length == 1);
+			assert(task.history.generation > generationBeforeUndo);
+			assert(task.nativeUndoState == NativeUndoState.idle
+				&& !task.undoStopInProgress && replies.length == 1);
 			if (undoError is null)
 			{
 				auto result = jsonParse!UndoResultMessage(replies[0]);
@@ -5725,18 +5931,26 @@ unittest
 		}
 }
 
+version (linux) version (unittest)
+private enum PrivateCopilotUndo { succeeded, killed, rejected }
+
 version (linux)
 @("Busy Copilot undo waits for the private SDK to exit after stdin EOF")
-unittest { checkPrivateCopilotUndoExit(false); }
+unittest { checkPrivateCopilotUndoExit(PrivateCopilotUndo.succeeded); }
 
 version (linux)
 @("Kill closes a private Copilot undo with a held successful truncate without waking the task")
-unittest { checkPrivateCopilotUndoExit(true); }
+unittest { checkPrivateCopilotUndoExit(PrivateCopilotUndo.killed); }
+
+version (linux)
+@("Rejected Copilot truncate settles busy undo once after the private SDK exits")
+unittest { checkPrivateCopilotUndoExit(PrivateCopilotUndo.rejected); }
 
 version (linux) version (unittest)
-private void checkPrivateCopilotUndoExit(bool kill)
+private void checkPrivateCopilotUndoExit(PrivateCopilotUndo outcome)
 {
 	import core.time : msecs;
+	import std.algorithm : canFind;
 	import ae.sys.timing : setTimeout;
 	import cydo.agent.drivers.copilot : TestCopilotHistorySdk;
 	import cydo.foundation.testing : HangGuard;
@@ -5744,15 +5958,23 @@ private void checkPrivateCopilotUndoExit(bool kill)
 	import std.file : exists, write;
 
 	auto dir = TestDir("copilot-private-exit");
-	auto fixture = new TestCopilotHistorySdk(dir.path, "resume", kill ? "holdTruncateReply" : "success");
+	const kill = outcome == PrivateCopilotUndo.killed;
+	const rejected = outcome == PrivateCopilotUndo.rejected;
+	string fault;
+	final switch (outcome)
+	{
+	case PrivateCopilotUndo.succeeded: fault = "success"; break;
+	case PrivateCopilotUndo.killed: fault = "holdTruncateReply"; break;
+	case PrivateCopilotUndo.rejected: fault = "rejectTruncate"; break;
+	}
+	auto fixture = new TestCopilotHistorySdk(dir.path, "resume", fault);
 	auto agent = new CopilotAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(AgentDriver.copilot, dir.path), "source");
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.driverServed());
 	task.agentName = "copilot";
-	if (!kill)
-		task.setUndoStopInProgress(true, (int) {});
+	const originalLineage = task.history.lineage;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int) => &task,
 		publishTaskSnapshot: (int) {},
@@ -5762,6 +5984,7 @@ private void checkPrivateCopilotUndoExit(bool kill)
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead);
 	string[] replies;
 	bool reloaded, woke, checkedEOF;
+	int stopStatusPublications;
 	NativeHistorySourceOperation operation;
 	auto guard = HangGuard("Copilot private owner exit gate", {
 		write(fixture.releasePath, "");
@@ -5772,11 +5995,21 @@ private void checkPrivateCopilotUndoExit(bool kill)
 
 	TaskMutationServiceHost host;
 	host.getTask = (int) => &task;
+	host.sessionForTask = (int) => cast(AgentSession) null;
+	host.requestTaskDead = (int tid, void delegate() granted, EndMode mode) {
+		assert(!kill && tid == 1 && mode == EndMode.cancelTurn && task.undoStopInProgress);
+		task.applyCodexUndoStopStatus = () { stopStatusPublications++; };
+		granted();
+		return resolve();
+	};
 	host.historySourceAgent = (const TaskData*) => testTaskAgent("copilot", agent);
 	host.historyOperationsChanged = (int) {};
 	host.emitTaskReload = (int tid, TaskReloadReason reason, string anchor) {
 		assert(checkedEOF && !runner.nativeHistorySourceOperationInProgress(tid));
-		assert(tid == 1 && reason == TaskReloadReason.undo && anchor == "user");
+		assert(tid == 1 && reason == TaskReloadReason.undo);
+		assert(anchor == (rejected ? null : "user"));
+		assert(!reloaded && task.history.lineage == originalLineage + 1);
+		assert(task.history.watermark == Watermark.driverServed());
 		reloaded = true;
 	};
 	host.broadcastTaskUpdate = (int) {};
@@ -5802,13 +6035,21 @@ private void checkPrivateCopilotUndoExit(bool kill)
 		replies ~= cast(string) data.toGC();
 		guard.cancel();
 	});
-	auto revert = service.new NativeHistoryRevert(reply, 1,
-		kill ? TaskMutationService.NativeHistoryRevertKind.stopped : TaskMutationService.NativeHistoryRevertKind.busy,
-		"user", null, kill);
+	auto revert = service.new NativeHistoryRevert(reply, 1, "user", kill);
+	assert(task.nativeUndoState == NativeUndoState.backingUp);
+	revert.backedUp();
+	assert(task.nativeUndoState == NativeUndoState.inFlight);
 	auto mutation = AgentDriver.copilot in TaskMutationService.nativeHistoryMutations;
-	service.revertStoppedNativeHistory(revert, access, mutation, NativeHistorySource.init,
-		(AgentSession session) => (cast(CopilotSession) session)
-			.truncateHistory(HistoryBoundary("user", HistoryBoundaryKind.user)));
+	void openPrivateOwner()
+	{
+		service.revertStoppedNativeHistory(revert, access, mutation, NativeHistorySource.init,
+			(AgentSession session, void delegate() dispatched) =>
+				mutation.undo(session, HistoryBoundary("user", HistoryBoundaryKind.user), dispatched));
+	}
+	if (kill)
+		openPrivateOwner();
+	else
+		revert.stop(&openPrivateOwner);
 
 	void checkEOF()
 	{
@@ -5819,6 +6060,7 @@ private void checkPrivateCopilotUndoExit(bool kill)
 			return;
 		}
 		assert(runner.nativeHistorySourceOperationInProgress(1) && !reloaded && !woke && replies.length == 0);
+		assert(task.history.lineage == originalLineage);
 		checkedEOF = true;
 		write(fixture.releasePath, "");
 	}
@@ -5839,8 +6081,20 @@ private void checkPrivateCopilotUndoExit(bool kill)
 	else
 		setTimeout(&checkEOF, 10.msecs);
 	socketManager.loop();
-	assert(!guard.fired() && checkedEOF && reloaded && woke == !kill);
-	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
+	assert(!guard.fired() && checkedEOF && reloaded);
+	assert(woke == (outcome == PrivateCopilotUndo.succeeded));
+	assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress);
+	assert(task.applyCodexUndoStopStatus is null);
+	assert(stopStatusPublications == (rejected ? 1 : 0));
+	assert(replies.length == 1);
+	if (rejected)
+	{
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == 1);
+		assert(error.message.canFind("operation refused"), error.message);
+	}
+	else
+		assert(jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
 }
 
 @("Copilot response undo counts the selected reply and rejects a preview after another reply finishes")

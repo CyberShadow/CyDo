@@ -2080,9 +2080,10 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			|| expectedEchoMessages_.any!(submission => submission.echoLifetime == EchoLifetime.awaiting);
 	}
 
-	protected Promise!JsonRpcResponse sendCodexRequest(string method, string params)
+	protected Promise!JsonRpcResponse sendCodexRequest(string method, string params,
+		void delegate() onDispatched = null)
 	{
-		return server.sendRequest(method, params);
+		return server.sendRequest(method, params, onDispatched);
 	}
 
 	package void startThread(string method, string params, string resumeId, string workDir)
@@ -2428,7 +2429,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	/// Send a request that needs the thread idle and to itself: submissions
 	/// wait for it. `accept` checks the response and throws to reject.
 	private Promise!void sendThreadRequest(string method, string params,
-		void delegate(JsonRpcResponse) accept)
+		void delegate(JsonRpcResponse) accept, void delegate() onDispatched = null)
 	{
 		if (inputClosed)
 			return reject!void(new Exception("Codex session is no longer alive"));
@@ -2454,7 +2455,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		}
 		Promise!JsonRpcResponse responsePromise;
 		try
-			responsePromise = sendCodexRequest(method, params);
+			responsePromise = sendCodexRequest(method, params, onDispatched);
 		catch (Exception e)
 		{
 			settle(() { rejectRequest(e); });
@@ -2544,7 +2545,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	/// Codex would interrupt a running turn to do it, so the session must be
 	/// idle. What remains of the thread is then all read from Codex again:
 	/// the caller resets the task's history when this fulfills.
-	Promise!void revertThread(string beforeTurnId)
+	Promise!void revertThread(string beforeTurnId, void delegate() onDispatched = null)
 	{
 		enforce(beforeTurnId.length > 0, "Codex revert requires a turn");
 		enforce(threadIdle, "Codex thread/revert requires a live, idle session");
@@ -2552,7 +2553,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			toJson(ThreadRevertParams(threadId, beforeTurnId)), (JsonRpcResponse response) {
 				enforce(response.getResult!ThreadStartResult().thread.id == threadId,
 					"thread/revert returned a different thread");
-			});
+			}, onDispatched);
 	}
 
 	/// Codex records a tool call cut short by the session's end as aborted
@@ -4303,10 +4304,12 @@ unittest
 		}
 
 		override protected Promise!JsonRpcResponse sendCodexRequest(string method,
-			string params)
+			string params, void delegate() onDispatched = null)
 		{
 			methods ~= method;
 			sentParams ~= params;
+			if (onDispatched !is null)
+				onDispatched();
 			JsonRpcResponse response;
 			response.result = jsonParse!SO(method == "turn/start"
 				? "{\"turn\":{\"id\":\"started-turn\"}}"

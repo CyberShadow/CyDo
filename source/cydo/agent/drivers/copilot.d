@@ -6479,7 +6479,8 @@ process.stdin.on("data", chunk => {
         response.result = { protocolVersion: 3 };
       if (fault === "malformedPing")
         response.result = "not an object";
-    } else if (fault === "rpcError") {
+    } else if (fault === "rpcError" ||
+               (method === "session.history.truncate" && fault === "rejectTruncate")) {
       delete response.result;
       response.error = { code: -32603, message: "operation refused" };
     }
