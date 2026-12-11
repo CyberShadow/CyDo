@@ -24,15 +24,15 @@ import ae.sys.timing : setTimeout, TimerTask;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_context : ClaudeContextChains, ClaudeContextDiagnosticLedger;
-import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, isClaudeRootUser;
-import cydo.agent.drivers.claude_queue : ClaudeHistoryRowEligibility;
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+import cydo.agent.drivers.claude_queue : ClaudeHistoryRowEligibility, replayHistoryRowEligible;
 import cydo.agent.contract : Agent, PersistedHistoryBoundary,
 	PersistedHistoryBoundaryKind;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.foundation.platform.inotify : RefCountedINotify;
 import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark;
-import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
+import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl, JsonlRowDigest, jsonlRowDigest;
 import cydo.agent.contract : LiveHistoryContext, HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
@@ -60,7 +60,8 @@ struct JsonlTracker
 	private struct ClaudeBoundaryRow
 	{
 		string uuid;
-		string promptRow;
+		// An all-zero digest denotes a non-prompt row under the SHA-256 identity assumption.
+		JsonlRowDigest promptRow;
 		int line;
 
 		this(const ref ClaudeCodeAgent.ClassifiedRow input)
@@ -68,7 +69,7 @@ struct JsonlTracker
 			uuid = input.probe.uuid;
 			line = uuid.length ? 0 : input.line;
 			if (uuid.length && input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt)
-				promptRow = input.row;
+				promptRow = input.digest;
 		}
 	}
 	struct PersistedBoundaryCandidate {
@@ -88,7 +89,7 @@ struct JsonlTracker
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
 		bool[string] liveClaudeUserUuids;
 		bool[string] queueCanonicalIdentities;
-		bool[string] queueCanonicalRows;
+		bool[JsonlRowDigest] queueCanonicalRows;
 		bool[string] nonCanonicalLocalIdentities;
 		string liveMessageAnchor;
 		ubyte[] partialLine;
@@ -116,13 +117,13 @@ struct JsonlTracker
 		private bool attached;
 		private string path;
 		private ulong historyGeneration;
-		private bool[string] fedRows;
-		private bool[string] seenUuidRows;
+		private bool[JsonlRowDigest] fedRows;
+		private bool[JsonlRowDigest] seenUuidRows;
 		private ClaudeCodeAgent.HistoryMessageSequence messages;
 		private ClaudeContextChains chains;
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
-		private bool[string] inactiveContextRows;
+		private bool[JsonlRowDigest] inactiveContextRows;
 		// From here, mirror rows were appended after the attach read.
 		private bool pastAttachRead;
 
@@ -135,28 +136,28 @@ struct JsonlTracker
 			{
 				auto input = &rows[line - 1];
 				if (input.probe.uuid.length)
-					inactiveContextRows[input.row] = true;
+					inactiveContextRows[input.digest] = true;
 			}
 		}
 
-		private bool recordNew(string row)
+		private bool recordNew(JsonlRowDigest digest)
 		{
-			if (row in fedRows)
+			if (digest in fedRows)
 				return false;
-			fedRows[row] = true;
+			fedRows[digest] = true;
 			return true;
 		}
 
 		void noteBaseline(const ref ClassifiedRow input)
 		{
 			if (input.probe.uuid.length > 0)
-				recordNew(input.row);
+				recordNew(input.digest);
 		}
 
 		size_t deliveredPrefixLength(const(ClassifiedRow)[] rows)
 		{
 			foreach (i, ref input; rows)
-				if (input.probe.uuid.length && input.row !in fedRows)
+				if (input.probe.uuid.length && input.digest !in fedRows)
 					return i;
 			return rows.length;
 		}
@@ -165,7 +166,7 @@ struct JsonlTracker
 		{
 			if (input.probe.uuid.length == 0)
 				return pastAttachRead;
-			if (!recordNew(input.row))
+			if (!recordNew(input.digest))
 				return false;
 			pastAttachRead = true;
 			return true;
@@ -364,7 +365,7 @@ struct JsonlTracker
 		if (canonicalIdentity !in state.queueCanonicalIdentities)
 		{
 			state.queueCanonicalIdentities[canonicalIdentity] = true;
-			state.queueCanonicalRows[row] = true;
+			state.queueCanonicalRows[jsonlRowDigest(row)] = true;
 		}
 	}
 
@@ -681,27 +682,27 @@ struct JsonlTracker
 
 		auto feed = &claudeFeeds[tid];
 		string firstUndelivered;
-		bool[string] readDelivered;
+		bool[JsonlRowDigest] readDelivered;
 		ClaudeHistoryRowEligibility delivery;
 		foreach (ref input; deliveredPrefix)
-			delivery.rememberUuid(input.row, input.probe.uuid);
+			delivery.remember(input.probe.uuid, input.digest);
 		foreach (ref input; inputs)
 		{
 			auto uuid = input.probe.uuid;
 			bool admit;
-			if (delivery.includesDelivery(input.row))
+			if (delivery.includes(input.row, false, uuid, input.digest))
 			{
-				delivery.rememberUuid(input.row, uuid);
+				delivery.remember(uuid, input.digest);
 				if (uuid.length == 0)
 					admit = admitUuidless;
-				else if (feed.recordNew(input.row))
+				else if (feed.recordNew(input.digest))
 				{
 					if (firstUndelivered.length == 0)
 						firstUndelivered = uuid;
-					readDelivered[input.row] = true;
+					readDelivered[input.digest] = true;
 					admit = true;
 				}
-				else if (firstUndelivered.length && input.row !in readDelivered)
+				else if (firstUndelivered.length && input.digest !in readDelivered)
 				{
 					rejectClaudeHistory(tid, format("Claude transcript row %s was delivered before earlier row %s",
 						uuid, firstUndelivered));
@@ -723,9 +724,9 @@ struct JsonlTracker
 		auto feed = tid in claudeFeeds;
 		if (input.probe.uuid.length)
 		{
-			if (input.row in feed.seenUuidRows)
+			if (input.digest in feed.seenUuidRows)
 				return true;
-			feed.seenUuidRows[input.row] = true;
+			feed.seenUuidRows[input.digest] = true;
 		}
 		auto promptUuid = input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt ? input.probe.uuid : null;
 		return admitClaudeQueueRow(tid, input.row, input.line, !deliver, promptUuid);
@@ -1123,7 +1124,7 @@ struct JsonlTracker
 				continue;
 			bool deliver = feed.admitMirror(input);
 			auto isInactive = input.line > 0 ? (input.line in inactive) !is null
-				: (input.row in feed.inactiveContextRows) !is null;
+				: (input.digest in feed.inactiveContextRows) !is null;
 			if (deliver)
 			{
 				if (includeClaudeContextRow(feed.mirrorContextEligibility, input, isInactive)
@@ -1138,19 +1139,15 @@ struct JsonlTracker
 	private static bool includeClaudeContextRow(ref ClaudeHistoryRowEligibility eligibility,
 		const ref ClassifiedRow input, bool inactive)
 	{
-		import cydo.agent.queue_operation : isQueueOperationType;
-
-		if (!eligibility.includes(input.row, inactive))
+		if (!replayHistoryRowEligible(input.row, inactive, false))
 			return false;
-		auto probe = &input.probe;
-		auto wire = &probe.wire;
-		auto rootUserUuid = probe.type == "user" && isClaudeRootUser(wire.parent_tool_use_id, wire.isSidechain)
-			? probe.uuid : null;
-		if (isQueueOperationType(probe.type))
-			eligibility.remember(input.row, rootUserUuid, ClaudeCodeAgent.transcriptUuid(wire.operation),
-				ClaudeCodeAgent.transcriptUuid(wire.reason), ClaudeCodeAgent.transcriptUuid(wire.commandUuid));
-		else
-			eligibility.remember(input.row, rootUserUuid, null, null, null);
+		auto wire = &input.probe.wire;
+		auto identity = ClaudeHistoryRowEligibility.contextIdentity(input.probe,
+			ClaudeCodeAgent.transcriptUuid(wire.operation), ClaudeCodeAgent.transcriptUuid(wire.reason),
+			ClaudeCodeAgent.transcriptUuid(wire.commandUuid));
+		if (!eligibility.includes(input.row, inactive, identity, input.digest))
+			return false;
+		eligibility.remember(identity, input.digest);
 		return true;
 	}
 
@@ -1421,7 +1418,7 @@ struct JsonlTracker
 				auto boundary = candidate.boundary;
 				if (!continuation)
 				{
-					candidate.requiresExactIdentity = (input.row in state.queueCanonicalRows) !is null;
+					candidate.requiresExactIdentity = (input.digest in state.queueCanonicalRows) !is null;
 					state.persistedByKind[boundary.kind] ~= candidate;
 				}
 				drainLiveBoundaries(tid, boundary.kind);

@@ -756,11 +756,22 @@ class ClaudeCodeAgent : Agent
 		return field.json.length && field.json[0] == '"' ? jsonParse!string(field.json) : null;
 	}
 
+	import cydo.foundation.text.jsonl : JsonlRowDigest, jsonlRowDigest;
+
 	package(cydo) struct ClassifiedRow
 	{
 		string row;
 		HistoryRow probe;
 		int line;
+		JsonlRowDigest digest;
+
+		this(string row, HistoryRow probe, int line = 0)
+		{
+			this.row = row;
+			this.probe = probe;
+			this.line = line;
+			this.digest = jsonlRowDigest(row);
+		}
 	}
 
 	package(cydo) static struct HistoryPromptUuids
@@ -776,7 +787,7 @@ class ClaudeCodeAgent : Agent
 		}
 
 		private UserRow[string] users;
-		private ubyte[32][] firstPromptDigests;
+		private JsonlRowDigest[] firstPromptDigests;
 
 		bool observe(const ref ClassifiedRow input)
 		{
@@ -788,8 +799,7 @@ class ClaudeCodeAgent : Agent
 				row = &users.require(uuid.idup);
 			if (input.probe.kind != HistoryRowKind.prompt || row.state == RowState.ambiguous)
 				return false;
-			import std.digest.sha : sha256Of;
-			auto digest = sha256Of(input.row);
+			auto digest = input.digest;
 			if (row.state == RowState.user)
 			{
 				row.digestIndex = firstPromptDigests.length;
@@ -13608,7 +13618,7 @@ unittest
 	foreach (key, _; verdict.users)
 		assert(!input.overlap(key).length);
 	assert(verdict.firstPromptDigests.length == 1);
-	assert(!(cast(const(ubyte)[]) input).overlap(verdict.firstPromptDigests[0][]).length);
+	assert(!(cast(const(ubyte)[]) input).overlap(verdict.firstPromptDigests[0].bytes[]).length);
 
 	assert(verdict.contains("prompt") && !verdict.ambiguous("prompt"));
 	assert(verdict.containsUser("tool-result") && !verdict.contains("tool-result"));

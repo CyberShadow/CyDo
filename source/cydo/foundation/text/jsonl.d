@@ -104,3 +104,17 @@ unittest
 	assert(jsonlRows(row ~ "\n").array == [row]);
 	assert(parseJSON(jsonlRows(row).front)["content"].str == payload);
 }
+
+/// Row identity assumes that SHA-256 does not collide.
+struct JsonlRowDigest
+{
+	ubyte[32] bytes;
+}
+
+/// Hash a framed JSONL row, with the CR before LF already stripped.
+JsonlRowDigest jsonlRowDigest(const(char)[] row)
+{
+	import std.digest.sha : sha256Of;
+
+	return JsonlRowDigest(sha256Of(row));
+}

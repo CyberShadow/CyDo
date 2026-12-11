@@ -96,7 +96,7 @@ import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_branches : ClaudeRewindRow;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
 import cydo.agent.drivers.claude_history_user : claudeQueueBoolean, claudeQueueObject, claudeQueueProbe, claudeQueueString, requireClaudeQueueUuid;
-import cydo.foundation.text.jsonl : jsonlRows;
+import cydo.foundation.text.jsonl : jsonlRows, JsonlRowDigest, jsonlRowDigest;
 
 public import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 
@@ -136,30 +136,30 @@ package(cydo) bool replayHistoryRowEligible(string row, bool inactive, bool dupl
 
 package(cydo) struct ClaudeHistoryRowEligibility
 {
-	private bool[string] seen;
+	private bool[JsonlRowDigest] seen;
 
-	bool includes(string row, bool inactive) const
+	bool includes(string row, bool inactive, string identity, JsonlRowDigest digest) const
 	{
-		return replayHistoryRowEligible(row, inactive, (row in seen) !is null);
+		return replayHistoryRowEligible(row, inactive, identity.length && (digest in seen) !is null);
 	}
 
-	// Delivery still visits inactive rows. Only empty and byte-identical
-	// repeats of UUID-bearing rows are absent from its ordering scan.
-	bool includesDelivery(string row) const
+	void remember(string identity, JsonlRowDigest digest)
 	{
-		return includes(row, false);
+		if (identity.length)
+			seen[digest] = true;
 	}
 
-	void rememberUuid(string row, string uuid)
+	static string contextIdentity(const ref ClaudeCodeAgent.HistoryRow history,
+		lazy string operation, lazy string reason, lazy string commandUuid)
 	{
-		if (uuid.length)
-			seen[row] = true;
-	}
+		import cydo.agent.drivers.claude_history_user : isClaudeRootUser;
+		import cydo.agent.queue_operation : isQueueOperationType;
 
-	void remember(string row, string rootUserUuid, string operation, string reason, string commandUuid)
-	{
-		rememberUuid(row, rootUserUuid.length ? rootUserUuid
-			: operation == "remove" && reason == "absorbed_mid_turn" ? commandUuid : null);
+		if (history.type == "user" && isClaudeRootUser(history.wire.parent_tool_use_id, history.wire.isSidechain))
+			return history.uuid;
+		if (isQueueOperationType(history.type) && operation == "remove" && reason == "absorbed_mid_turn")
+			return commandUuid;
+		return null;
 	}
 }
 
@@ -338,13 +338,16 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 
 		if ((lineNum in inactiveLines) !is null)
 			continue;
-		if (!eligibility.includes(line, false))
+		auto identity = ClaudeHistoryRowEligibility.contextIdentity(history,
+			history.queue.operation, history.queue.reason, history.queue.commandUuid);
+		auto digest = identity.length ? jsonlRowDigest(line) : JsonlRowDigest.init;
+		if (!eligibility.includes(line, false, identity, digest))
 		{
 			duplicateRows[lineNum] = true;
 			continue;
 		}
-		auto row = Row.fromHistory(history, lineNum, run.dequeues.length > 0);
-		eligibility.remember(line, row.uuid, row.operation, row.reason, row.commandUuid);
+		auto row = Row.fromHistory(history, lineNum, run.dequeues.length > 0, identity);
+		eligibility.remember(identity, digest);
 		if (row.attachmentSource.length)
 			attachmentPrompts[row.attachmentSource] ~= AttachmentPrompt(lineNum, row.attachmentPrompt, row.attachmentOrigin);
 		// Some bookkeeping rows omit the CLI version.
@@ -714,7 +717,7 @@ struct Row
 	bool hasMergeMembers;
 	string promptContent;
 
-	static Row fromHistory(const ref ClaudeCodeAgent.HistoryRow history, int lineNum, bool runOpen)
+	static Row fromHistory(const ref ClaudeCodeAgent.HistoryRow history, int lineNum, bool runOpen, string identity)
 	{
 		import cydo.agent.queue_operation : isQueueOperationType;
 
@@ -762,11 +765,8 @@ struct Row
 		}
 		else if (history.type == "user")
 		{
-			import cydo.agent.drivers.claude_history_user : isClaudeRootUser;
-
 			row.kind = RowKind.user;
-			if (isClaudeRootUser(wire.parent_tool_use_id, wire.isSidechain))
-				row.uuid = history.uuid;
+			row.uuid = identity;
 			row.hasMergeMembers = history.queue.mergeMembers.length
 				&& !claudeQueueString(wire.parent_tool_use_id, lineNum, "parent_tool_use_id").length
 				&& !history.isSidechain;
@@ -2172,4 +2172,24 @@ unittest
 		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 5),
 		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4),
 	]);
+}
+
+@("Claude queue marks only byte-identical root users and absorbed removals as duplicates")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum userVariant = `{"type": "user","version":"2.1.330","uuid":"u1","message":{"role":"user","content":"Start"}}`;
+	auto removal = History.remove(History.textUuid, History.promptText);
+	auto classification = classifyClaudeQueueRecords([
+		History.start,
+		History.start,
+		userVariant,
+		History.enqueue(History.promptText),
+		removal,
+		removal,
+	].join("\n"), null);
+
+	assert(classification.duplicateRows == [2: true, 6: true]);
 }
