@@ -7,7 +7,6 @@ import type { StoredSubmissions } from "./storedSubmissions";
 // wire-protocol types in protocol.ts.
 
 import type {
-  AssistantContentBlock,
   DraftImageList,
   AskUserQuestionDraftAnswer,
   PermissionPromptDraft,
@@ -35,6 +34,19 @@ import type { PatchHunk } from "./lib/patches";
 export type { HistoryBoundary } from "./protocol";
 
 export type { CydoMeta } from "./protocol";
+
+export interface AssistantContentBlock {
+  type: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  tool_server?: string;
+  tool_source?: string;
+  input?: unknown;
+  caller?: { type: string; tool_id?: string };
+  extras?: Record<string, unknown>;
+  [key: string]: unknown;
+}
 
 export interface DisplayMessage {
   id: string;

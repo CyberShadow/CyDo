@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy;
+import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -2698,11 +2698,11 @@ unittest
 		body = body[switchStart .. $];
 		auto switchEnd = body.indexOf("default:");
 		assert(switchEnd >= 0);
-		auto labels = regex(`(?m)^\s*case\s+"([^"]+)"((?:\s*,\s*"[^"]+")*)\s*:`);
-		auto quoted = regex(`"([^"]+)"`);
+		auto labels = regex(`(?m)^\s*case\s+WsRequestType\.\w+(?:\s*,\s*WsRequestType\.\w+)*\s*:`);
+		auto members = regex(`WsRequestType\.(\w+)`);
 		string[] result;
 		foreach (label; body[0 .. switchEnd].matchAll(labels))
-			foreach (value; label[0].matchAll(quoted))
+			foreach (value; label[0].matchAll(members))
 				result ~= value[1];
 		return result.sort().release;
 	}

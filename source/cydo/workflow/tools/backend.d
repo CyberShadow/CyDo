@@ -46,7 +46,7 @@ import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus;
+import cydo.protocol : AskUserQuestionResponse, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
@@ -1687,7 +1687,7 @@ public:
 
 	void handleAskUserResponse(WsMessage json)
 	{
-		import std.json : JSONOptions, parseJSON;
+		import std.json : JSONOptions, JSONType, parseJSON;
 		import std.string : stripRight;
 
 		enforce(json.tool_use_id.length > 0, "AskUserQuestion response requires a tool_use_id");
@@ -1707,19 +1707,21 @@ public:
 			return;
 		}
 
-		// Retain duplicate members so the field counts reject them.
-		auto payload = parseJSON(jsonParse!string(json.content.json),
-			JSONOptions.strictParsing | JSONOptions.preserveObjectOrder);
-		auto fields = payload.orderedObject;
+		auto content = jsonParse!string(json.content.json);
+		auto payload = jsonParse!AskUserQuestionResponse(content);
+		// Typed decoding does not reject duplicate members or distinguish
+		// null from omission. Check the original object for these cases.
+		auto fields = parseJSON(content,
+			JSONOptions.strictParsing | JSONOptions.preserveObjectOrder).orderedObject;
 		enforce(fields.length == 1 && (fields[0].key == "answers" || fields[0].key == "error"),
 			"AskUserQuestion response requires exactly one of answers or error");
 		auto field = &fields[0];
 		McpResult result;
 		if (field.key == "error")
 		{
-			auto error = field.value.str;
-			enforce(error.length > 0, "AskUserQuestion response error must be non-empty");
-			result = McpResult(error, true);
+			enforce(field.value.type == JSONType.string && payload.error.length > 0,
+				"AskUserQuestion response error must be a non-empty string");
+			result = McpResult(payload.error, true);
 		}
 		else
 		{
@@ -1732,25 +1734,22 @@ public:
 			foreach (i, ref answer; submitted)
 			{
 				auto question = &pending.questions[i];
+				auto parsed = &payload.answers[i];
 				auto answerFields = answer.objectNoRef;
 				auto options = "selectedOptions" in answerFields;
 				auto custom = "customText" in answerFields;
 				enforce(options !is null && answer.orderedObject.length == 1 + (custom !is null),
 					"AskUserQuestion answer requires selectedOptions and allows customText");
-				string customText;
-				if (custom !is null)
-				{
-					customText = custom.str;
-					enforce(customText.length > 0,
-						"AskUserQuestion response customText must be non-empty when present");
-				}
-				string[] selectedOptions;
+				enforce(options.type == JSONType.array, "AskUserQuestion selectedOptions must be an array");
 				foreach (option; options.array)
-					selectedOptions ~= option.str;
-				enforceAnswerShape(*question, selectedOptions, customText.length != 0);
+					enforce(option.type == JSONType.string, "AskUserQuestion selectedOptions must contain only strings");
+				if (custom !is null)
+					enforce(custom.type == JSONType.string && parsed.customText.length > 0,
+						"AskUserQuestion response customText must be non-empty when present");
+				enforceAnswerShape(*question, parsed.selectedOptions, parsed.customText.length != 0);
 
 				value.answers[i] = AskUserQuestionAnswer(question.question,
-					selectedOptions, customText);
+					parsed.selectedOptions, parsed.customText);
 			}
 			auto note = host_.readPromptFile("prompts/ask_user_question_answered.md",
 				td.projectPath, null).stripRight;
@@ -1825,30 +1824,13 @@ public:
 			return;
 		}
 
-		string rawContent = json.content.json !is null
-			? jsonParse!string(json.content.json)
-			: "{}";
 		PermissionDecision decision;
 		try
 		{
-			import std.json : parseJSON;
-
-			auto parsed = parseJSON(rawContent);
-			if (auto behavior = "behavior" in parsed)
-			{
-				if (behavior.str == "allow")
-					decision = PermissionDecision(true);
-				else
-				{
-					string denyMsg = "User denied permission";
-					if (auto msg = "message" in parsed)
-						if (msg.str.length > 0)
-							denyMsg = msg.str;
-					decision = PermissionDecision(false, denyMsg);
-				}
-			}
-			else
-				decision = PermissionDecision(false, "Invalid response");
+			auto response = jsonParse!PermissionPromptResponse(jsonParse!string(json.content.json));
+			decision = response.behavior == PermissionPromptBehavior.allow
+				? PermissionDecision(true)
+				: PermissionDecision(false, response.message.length ? response.message : "User denied permission");
 		}
 		catch (Exception)
 			decision = PermissionDecision(false, "Invalid response");
@@ -7889,7 +7871,7 @@ private final class AskUserResponseTest
 	bool answered;
 	McpResult result;
 
-	this(string note = "")
+	this(string note = "", string firstOption = "East, Central")
 	{
 		task = TaskData(tid, "local", project);
 		task.taskType = "conversation";
@@ -7920,16 +7902,16 @@ private final class AskUserResponseTest
 		host.persistLastActive = (int id, long lastActive) {};
 		host.broadcastTaskUpdate = (int id) {};
 		backend = makeTestWorkflowToolsBackend(host);
-		open();
+		open(firstOption);
 	}
 
-	void open()
+	void open(string firstOption = "East, Central")
 	{
 		import cydo.protocol : AskOption;
 
 		answered = false;
 		backend.handleAskUserQuestion("1", [
-			AskQuestion("Regions", "Which regions?", [AskOption("East, Central"), AskOption("West")], true),
+			AskQuestion("Regions", "Which regions?", [AskOption(firstOption), AskOption("West")], true),
 			AskQuestion("Timing", "When?", [AskOption("Now"), AskOption("Later")]),
 		]).then((McpResult value) {
 			answered = true;
@@ -7988,6 +7970,17 @@ unittest
 	assert(!f.answered && f.clears == 1 && f.task.hasPendingQuestion);
 	f.respond(`{"error":"Dismissed"}`);
 	assert(f.answered && f.clears == 2 && !f.task.hasPendingQuestion);
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto f = new AskUserResponseTest("", "");
+	assertThrown(f.respond(`{"answers":[{"selectedOptions":[null]},{"selectedOptions":[]}]}`));
+	assert(!f.answered && f.task.hasPendingQuestion);
+	f.respond(`{"answers":[{"selectedOptions":[""]},{"selectedOptions":[]}]}`);
+	f.assertCompleted();
 }
 
 unittest
@@ -8265,6 +8258,33 @@ unittest // Answering permission prompts advances the queue in FIFO order.
 	socketManager.loop();
 	assert(t.decisions["second"] == makePermissionDenyJson("Second call denied"));
 	assert(t.clears == 1);
+}
+
+unittest // Invalid responses deny the head and advance the queue.
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (content; [
+		"{",
+		"{}",
+		`{"behavior":"allow","extra":true}`,
+		`{"behavior":"unknown","message":"declined"}`,
+	])
+	{
+		auto t = new PermissionQueueTest;
+		socketManager.loop();
+		assert(t.shown == ["first"]);
+
+		t.respond("first", content);
+		socketManager.loop();
+		assert(t.decisions["first"] == makePermissionDenyJson("Invalid response"));
+		assert(("second" in t.decisions) is null);
+		assert(t.shown == ["first", "second"]);
+
+		t.respond("second");
+		socketManager.loop();
+		assert(t.clears == 1);
+	}
 }
 
 unittest // An answer for a queued prompt cannot settle either request.

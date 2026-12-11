@@ -94,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -2390,7 +2390,7 @@ unittest
 			assert(app.persistence.loadTasks()[0].draft == draft);
 		}
 
-		save("seed", `"controlled-edit"`);
+		save("seed", `"controlled_edit"`);
 		assert(logger.warnings.length == 0);
 		app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(tid, "seed", "00000000-0000-4000-8000-000000000056"));
@@ -2404,7 +2404,7 @@ unittest
 		save("seed", `"blur"`);
 		save("edit", `{"source":"edit"}`);
 		assert(logger.writes == [
-			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=2 build=frontend-test trigger=controlled-edit"(tid),
+			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=2 build=frontend-test trigger=controlled_edit"(tid),
 			format!"draft-write tid=%d status=active site=acceptance-clear old_len=4 old_hash=19b25856 new_len=0 new_hash=e3b0c442"(tid),
 			format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=262121c5 conn=2 build=frontend-test trigger=edit"(tid),
 			format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=262121c5 new_len=4 new_hash=19b25856 conn=2 build=frontend-test trigger=blur"(tid),

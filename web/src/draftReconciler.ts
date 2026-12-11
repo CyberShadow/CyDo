@@ -1206,7 +1206,7 @@ function submit(
   const flushed = flushFields(
     replaceEditor(state, editorId, nextEditor),
     editorId,
-    "submission-flush",
+    "submission_flush",
   );
   return { state: flushed.state, effects: [...effects, ...flushed.effects] };
 }
@@ -1271,7 +1271,7 @@ function rejectSubmission(
       };
 }
 
-export type DraftFlushTrigger = "controlled-pagehide" | "controlled-teardown";
+export type DraftFlushTrigger = "controlled_pagehide" | "controlled_teardown";
 
 function flush(
   state: DraftState,
@@ -1363,7 +1363,7 @@ function saveTimerDue(
   return flushFields(
     replaceEditor(state, event.editorId, { ...current, saveSchedule: null }),
     event.editorId,
-    "controlled-edit",
+    "controlled_edit",
   );
 }
 
@@ -1403,7 +1403,7 @@ function taskCreated(
     current.desired.attempt.delivery === "atomic-create"
   )
     return { state: next, effects: [] };
-  const flushed = flushFields(next, editorId, "controlled-task-created");
+  const flushed = flushFields(next, editorId, "controlled_task_created");
   const editor = getEditor(flushed.state, editorId);
   return isPresentEditing(editor)
     ? {

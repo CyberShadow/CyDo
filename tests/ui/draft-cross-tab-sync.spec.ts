@@ -12,29 +12,32 @@ import {
   taskDetailsToggle,
 } from "./fixtures";
 import type { Page } from "./fixtures";
+import type {
+  DraftUpdatedMessage,
+  TaskListEntry,
+  TaskUpdatedMessage,
+  WsMessage,
+} from "../../web/src/protocol";
 
 type SocketMessage = string | Buffer;
 
-type TaskFrame = {
-  tid?: number;
-  draft?: string;
-  entry_point?: string;
-  agent_name?: string;
-  overrides?: { effort?: string; prompt_template?: string };
-};
+type TaskFrame = Partial<
+  Pick<
+    TaskListEntry,
+    "tid" | "draft" | "entry_point" | "agent_name" | "overrides"
+  >
+>;
 
-type ControlFrame = {
-  type?: string;
-  tid?: number;
-  correlation_id?: string;
-  content?: unknown;
-  entry_point?: string;
-  agent_name?: string;
-  selection_overrides?: { effort?: string; prompt_template?: string };
-  old_draft?: string;
-  new_draft?: string;
-  task?: TaskFrame;
-};
+type ControlFrame = Partial<
+  Pick<
+    WsMessage,
+    "type" | "tid" | "correlation_id" | "content" | "entry_point" | "agent_name"
+  > &
+    Pick<WsMessage, "selection_overrides"> &
+    Pick<DraftUpdatedMessage, "old_draft" | "new_draft"> & {
+      [K in keyof Pick<TaskUpdatedMessage, "task">]: TaskFrame;
+    }
+>;
 
 type ObservedControl = {
   sequence: number;

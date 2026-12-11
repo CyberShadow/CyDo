@@ -1888,7 +1888,7 @@ export function useTaskManager(
             break;
 
           case "clear-task-draft": {
-            saveDraft(effect.tid, "", "controlled-clear");
+            saveDraft(effect.tid, "", "controlled_clear");
             const list = findByTid(effect.tid)?.serverDraftImages;
             if (list) {
               for (const { id } of taskAttachmentView(effect.tid, list)
@@ -1904,7 +1904,7 @@ export function useTaskManager(
               ordinaryDraftStore.ensure(task.uuid, effect.text);
               ordinaryDraftStore.write(task.uuid, effect.text);
               ordinaryDraftStore.save(task.uuid, (draft) =>
-                saveDraft(effect.tid, draft, "restore-started-draft"),
+                saveDraft(effect.tid, draft, "restore_started_draft"),
               );
             }
             break;
@@ -3351,7 +3351,7 @@ export function useTaskManager(
       }
     };
     const onPageHide = () => {
-      flushPendingDraftSaves("controlled-pagehide");
+      flushPendingDraftSaves("controlled_pagehide");
     };
     if (typeof window !== "undefined")
       window.addEventListener("pagehide", onPageHide);
@@ -3556,7 +3556,7 @@ export function useTaskManager(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (typeof window !== "undefined")
         window.removeEventListener("pagehide", onPageHide);
-      flushPendingDraftSaves("controlled-teardown");
+      flushPendingDraftSaves("controlled_teardown");
       cancelDraftTimers();
       if (controlledImageStore) resetControlledImageStore(controlledImageStore);
       draftImageUploads?.dispose();
@@ -3769,7 +3769,7 @@ export function useTaskManager(
         ordinaryDraftStore.ensure(task.uuid, entry.recoveredDraft);
         ordinaryDraftStore.write(task.uuid, entry.recoveredDraft);
         ordinaryDraftStore.save(task.uuid, (draft) =>
-          saveDraft(entry.tid, draft, "recovery-replay"),
+          saveDraft(entry.tid, draft, "recovery_replay"),
         );
         continue;
       }

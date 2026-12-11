@@ -22,7 +22,7 @@ import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSubmissionReceipt, AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
-import cydo.protocol : ContentBlock, TranslatedEvent, TaskStatus;
+import cydo.protocol : ContentBlock, TranslatedEvent, TaskStatus, WsMessage;
 import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, ProcessLaunch;
@@ -51,7 +51,7 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 {
 	import ae.net.asockets : socketManager;
 	import std.process : environment;
-	import cydo.domain.tasks.model : PendingPermission, WsMessage;
+	import cydo.domain.tasks.model : PendingPermission;
 	import cydo.protocol : PermissionPromptMessage;
 	import cydo.mcp : McpResult, ToolCallCancellation;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
@@ -2946,9 +2946,9 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 	import cydo.agent.contract : HistoryAccess;
 	import cydo.agent.session : EndingCause;
 	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
-	import cydo.domain.tasks.model : Watermark, WsMessage;
+	import cydo.domain.tasks.model : Watermark;
 	import cydo.domain.tasks.history_operations : NativeSessionState;
-	import cydo.protocol : CarrierWait, CydoTaskWaitingEvent, ErrorMessage, TaskReloadReason, UndoPreviewMessage, WaitingBatch;
+	import cydo.protocol : CarrierWait, CydoTaskWaitingEvent, ErrorMessage, TaskReloadReason, UndoPreviewMessage, WaitingBatch, WsMessage, WsRequestType;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.workflow.sessions.task_runner : HistoryOwner;
 	import cydo.workflow.tasks.mutations : TaskMutationServiceHost, makeTestTaskMutationService;
@@ -3070,7 +3070,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 			},
 		));
 		auto reply = (Data data) { replies ~= cast(string) data.toGC(); };
-		auto request = WsMessage(type: "undo_task", tid: 1, anchor: "removed",
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: 1, anchor: "removed",
 			dry_run: true, revert_conversation: true);
 		service.handleUndoTaskMsg(reply, request);
 		assert(replies.length == 1);

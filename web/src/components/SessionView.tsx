@@ -2,6 +2,10 @@ import {
   SuggestionChipContext,
   createSuggestionChipStore,
 } from "./SuggestionChip";
+import type {
+  AskUserQuestionResponse,
+  PermissionPromptResponse,
+} from "../protocol";
 import { PaneContext } from "../mountedPanes";
 import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
@@ -1554,13 +1558,19 @@ const AskUserFormHost = memo(function AskUserFormHost({
       }}
       insertTextRef={insertTextRef}
       onSubmit={(answers) => {
-        onAskUserResponse(tid, toolUseId, JSON.stringify({ answers }));
+        onAskUserResponse(
+          tid,
+          toolUseId,
+          JSON.stringify({ answers } satisfies AskUserQuestionResponse),
+        );
       }}
       onAbort={() => {
         onAskUserResponse(
           tid,
           toolUseId,
-          JSON.stringify({ error: "User refused to answer questions" }),
+          JSON.stringify({
+            error: "User refused to answer questions",
+          } satisfies AskUserQuestionResponse),
         );
       }}
     />
@@ -1608,7 +1618,7 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
     onPermissionPromptResponse(
       tid,
       toolUseId,
-      JSON.stringify({ behavior: "allow" }),
+      JSON.stringify({ behavior: "allow" } satisfies PermissionPromptResponse),
     );
   };
 
@@ -1619,7 +1629,7 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
       JSON.stringify({
         behavior: "deny",
         ...(message ? { message } : {}),
-      }),
+      } satisfies PermissionPromptResponse),
     );
   };
 

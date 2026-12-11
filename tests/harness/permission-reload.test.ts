@@ -89,7 +89,7 @@ for (const [change, alias] of [
       for (const type of [
         "permission_prompt_cancel_timeout",
         "permission_prompt_response",
-      ]) {
+      ] as const) {
         const message =
           change === "removal"
             ? "Unknown configured agent: reload-alias"

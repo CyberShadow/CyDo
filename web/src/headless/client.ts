@@ -13,7 +13,8 @@ import type {
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
-  UserContentBlock,
+  AskUserQuestionResponse,
+  WsRequest,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
@@ -316,7 +317,7 @@ export class HarnessClient {
     );
   }
 
-  private send(frame: Record<string, unknown>) {
+  private send(frame: WsRequest) {
     if (!this.socket || !this.connected)
       throw new Error("WebSocket handshake is incomplete");
     const wire = JSON.stringify(frame);
@@ -452,8 +453,10 @@ export class HarnessClient {
   private async writeTaskSettings(
     tid: number,
     write:
-      | { type: "set_task_type"; task_type: string }
-      | { type: "set_task_overrides"; overrides: TaskOverrides },
+      | (Pick<Required<WsRequest>, "task_type"> & { type: "set_task_type" })
+      | (Pick<Required<WsRequest>, "overrides"> & {
+          type: "set_task_overrides";
+        }),
   ): Promise<{ error?: string }> {
     const correlation_id = crypto.randomUUID();
     const firstFrame = this.frames.length;
@@ -474,7 +477,7 @@ export class HarnessClient {
     return { error: result.error };
   }
 
-  sendMessage(tid: number, text: string, attachments: UserContentBlock[] = []) {
+  sendMessage(tid: number, text: string, attachments: ContentBlock[] = []) {
     const correlation_id = crypto.randomUUID();
     this.send({
       type: "message",
@@ -520,7 +523,7 @@ export class HarnessClient {
       type: "ask_user_response",
       tid,
       tool_use_id: this.tasks.get(tid)!.pendingAskUser!.toolUseId,
-      content: JSON.stringify({ answers }),
+      content: JSON.stringify({ answers } satisfies AskUserQuestionResponse),
     });
   }
 

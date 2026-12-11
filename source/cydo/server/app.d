@@ -94,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, AgentInfoEntry, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, AgentInfoEntry, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -1741,39 +1741,39 @@ class App
 	{
 		switch (command)
 		{
-		case "message":
+		case WsRequestType.message:
 			return Nullable!TaskAction(TaskAction.send);
-		case "interrupt":
+		case WsRequestType.interrupt:
 			return Nullable!TaskAction(TaskAction.interrupt);
-		case "kill", "close_stdin":
+		case WsRequestType.kill, WsRequestType.close_stdin:
 			return Nullable!TaskAction(TaskAction.stop);
-		case "resume":
+		case WsRequestType.resume:
 			return Nullable!TaskAction(TaskAction.resume);
-		case "fork_task":
+		case WsRequestType.fork_task:
 			return Nullable!TaskAction(TaskAction.fork);
-		case "undo_task":
+		case WsRequestType.undo_task:
 			return Nullable!TaskAction(TaskAction.undo);
-		case "edit_message":
+		case WsRequestType.edit_message:
 			return Nullable!TaskAction(TaskAction.edit_message);
-		case "edit_raw_event":
+		case WsRequestType.edit_raw_event:
 			return Nullable!TaskAction(TaskAction.edit_raw_event);
-		case "unsend_message":
+		case WsRequestType.unsend_message:
 			return Nullable!TaskAction(TaskAction.unsend);
-		case "set_draft", "remove_draft_images":
+		case WsRequestType.set_draft, WsRequestType.remove_draft_images:
 			return Nullable!TaskAction(TaskAction.draft);
-		case "set_task_type", "set_entry_point", "set_agent_name", "set_task_overrides", "set_draft_selection":
+		case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_task_overrides, WsRequestType.set_draft_selection:
 			return Nullable!TaskAction(TaskAction.configure);
-		case "permission_prompt_response", "permission_prompt_cancel_timeout",
-			"ask_user_response", "set_ask_user_draft", "set_permission_draft":
+		case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
+			WsRequestType.ask_user_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
 			return Nullable!TaskAction(TaskAction.respond);
-		case "approve_retry":
+		case WsRequestType.approve_retry:
 			return Nullable!TaskAction(TaskAction.approve_retry);
-		case "set_archived", "set_task_title", "dismiss_attention",
-			"suggestion_feedback", "delete_task":
+		case WsRequestType.set_archived, WsRequestType.set_task_title, WsRequestType.dismiss_attention,
+			WsRequestType.suggestion_feedback, WsRequestType.delete_task:
 			return Nullable!TaskAction(TaskAction.manage);
-		case "promote_task":
+		case WsRequestType.promote_task:
 			return Nullable!TaskAction(TaskAction.promote);
-		case "background_tool_call":
+		case WsRequestType.background_tool_call:
 			return Nullable!TaskAction(TaskAction.background_tool_call);
 		default:
 			return Nullable!TaskAction.init;
@@ -1802,16 +1802,16 @@ class App
 		string subject;
 		switch (command)
 		{
-		case "permission_prompt_response", "permission_prompt_cancel_timeout":
+		case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout:
 			subject = "Permission denied";
 			break;
-		case "resume":
+		case WsRequestType.resume:
 			subject = "Failed to resume session";
 			break;
-		case "fork_task":
+		case WsRequestType.fork_task:
 			subject = "Fork failed";
 			break;
-		case "undo_task":
+		case WsRequestType.undo_task:
 			subject = "Undo failed";
 			break;
 		default:
@@ -1836,10 +1836,10 @@ class App
 	private static bool rejectsPausedCommand(string command)
 	{
 		import std.algorithm : canFind;
-		if (command == "set_archived" || command == "set_task_overrides" || command == "compact_task")
+		if (command == WsRequestType.set_archived || command == WsRequestType.set_task_overrides || command == WsRequestType.compact_task)
 			return true;
 		auto action = commandAction(command);
-		return command != "kill" && !action.isNull && [PausedActions].canFind(action.get);
+		return command != WsRequestType.kill && !action.isNull && [PausedActions].canFind(action.get);
 	}
 
 	private bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json)
@@ -1849,10 +1849,10 @@ class App
 		enum reason = "Task is paused";
 		switch (json.type)
 		{
-			case "undo_task":
+			case WsRequestType.undo_task:
 				TaskMutationService.rejectUndoTask(ws, json, reason);
 				return true;
-			case "set_task_overrides":
+			case WsRequestType.set_task_overrides:
 				finishTaskWrite(ws, json, reason);
 				return true;
 			default:
@@ -1868,7 +1868,7 @@ class App
 		try
 		{
 			json = jsonParse!WsMessage(text);
-			if (json.type == "request_history")
+			if (json.type == WsRequestType.request_history)
 				historyRequest = jsonParse!RequestHistory(text);
 		}
 		catch (Exception e)
@@ -1887,14 +1887,14 @@ class App
 			auto tid = "tid" in fields;
 			const hasTid = tid !is null && tid.type == JSONType.integer
 				&& tid.integer >= int.min && tid.integer <= int.max;
-			if (type !is null && type.type == JSONType.string && type.str == "request_history" && hasTid)
+			if (type !is null && type.type == JSONType.string && type.str == WsRequestType.request_history && hasTid)
 			{
 				historyPipeline.rejectHistoryRequest(ws, cast(int) tid.integer, "Invalid history request");
 				return;
 			}
 			auto dryRun = "dry_run" in fields;
 			auto id = "correlation_id" in fields;
-			if (type is null || type.type != JSONType.string || type.str != "undo_task"
+			if (type is null || type.type != JSONType.string || type.str != WsRequestType.undo_task
 				|| id is null || id.type != JSONType.string || id.str.length == 0)
 				throw e;
 			if (hasTid)
@@ -1906,9 +1906,9 @@ class App
 			return;
 		}
 
-		const settingWrite = json.type == "set_entry_point" || json.type == "set_agent_name"
-			|| json.type == "set_task_title" || json.type == "set_task_overrides"
-			|| json.type == "set_task_type" || json.type == "set_draft_selection";
+		const settingWrite = json.type == WsRequestType.set_entry_point || json.type == WsRequestType.set_agent_name
+			|| json.type == WsRequestType.set_task_title || json.type == WsRequestType.set_task_overrides
+			|| json.type == WsRequestType.set_task_type || json.type == WsRequestType.set_draft_selection;
 		if (settingWrite && json.correlation_id.length == 0)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
@@ -1917,13 +1917,13 @@ class App
 
 		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
-		if (task !is null && json.type != "message" && effectivelyPaused(*task)
+		if (task !is null && json.type != WsRequestType.message && effectivelyPaused(*task)
 			&& rejectPausedTaskRequest(ws, json))
 			return;
 
 		// Browser submissions check send after nonce deduplication.
-		if (task !is null && json.type != "message" && json.type != "request_history"
-			&& !(task.paused && json.type == "kill"))
+		if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history
+			&& !(task.paused && json.type == WsRequestType.kill))
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -1933,9 +1933,9 @@ class App
 				if (!decision.admitted)
 				{
 					if (json.correlation_id.length &&
-						(json.type == "set_draft" || json.type == "remove_draft_images" || settingWrite))
+						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images || settingWrite))
 						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
-					auto reply = json.type == "undo_task"
+					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => ws.send(data), json)
 						: MutationReplySocket((Data data) => ws.send(data));
 					return reportTaskRefusal(reply, json.tid, decision, json.type);
@@ -1949,57 +1949,57 @@ class App
 		}
 
 		version (unittest)
-			if (json.type != "message" && interceptTaskCommand !is null
+			if (json.type != WsRequestType.message && interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
 
 		switch (json.type)
 		{
-			case "pause", "unpause":
+			case WsRequestType.pause, WsRequestType.unpause:
 				auto reason = task is null ? "Task does not exist"
-					: json.type == "pause" ? taskSessionRunner.pauseTask(json.tid)
+					: json.type == WsRequestType.pause ? taskSessionRunner.pauseTask(json.tid)
 					: taskSessionRunner.unpauseTask(json.tid);
 				if (reason !is null)
 					ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 				break;
-			case "create_task":       handleCreateTaskMsg(ws, json); break;
-			case "request_history":   handleRequestHistory(ws, historyRequest); break;
-			case "message":           handleUserMessage(ws, json); break;
-			case "resume":            handleResumeMsg(ws, json); break;
-			case "interrupt":         handleInterruptMsg(ws, json); break;
-			case "unsend_message":    handleUnsendMessage(ws, json); break;
-			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
-			case "compact_task":      handleCompactTaskMsg(ws, json); break;
-			case "close_stdin":       handleCloseStdinMsg(json); break;
-			case "kill":              handleKillMsg(ws, json); break;
-			case "dismiss_attention": handleDismissAttention(json); break;
-			case "fork_task":         handleForkTaskMsg(ws, json); break;
-			case "undo_task":         handleUndoTaskMsg(ws, json); break;
-			case "edit_message":      handleEditMessage(ws, json); break;
-			case "edit_raw_event":    handleEditRawEvent(ws, json); break;
-			case "set_archived":      handleSetArchivedMsg(ws, json); break;
-			case "set_task_title":    handleSetTaskTitleMsg(ws, json); break;
-			case "suggestion_feedback": handleSuggestionFeedbackMsg(ws, json); break;
-			case "suggestion_outcome": handleSuggestionOutcomeMsg(ws, json); break;
-			case "set_task_overrides": handleSetTaskOverridesMsg(ws, json); break;
-			case "request_task_settings": handleRequestTaskSettingsMsg(ws, json); break;
-			case "request_task_prompts": handleRequestTaskPromptsMsg(ws, json); break;
-			case "set_draft":         draftSync.setDraft(ws, json); break;
-			case "remove_draft_images": handleRemoveDraftImages(ws, json); break;
-			case "delete_task":       handleDeleteTaskMsg(json); break;
-			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
-			case "set_ask_user_draft": draftSync.setAskUserDraft(ws, json); break;
-			case "set_permission_draft": draftSync.setPermissionDraft(ws, json); break;
-			case "permission_prompt_response": workflowTools.handlePermissionPromptResponse(json); break;
-			case "permission_prompt_cancel_timeout": workflowTools.handlePermissionPromptTimeoutCancel(json); break;
-			case "approve_retry":     handleApproveRetryMsg(ws, json); break;
-			case "refresh_workspaces": handleRefreshWorkspacesMsg(); break;
-			case "promote_task":     handlePromoteTaskMsg(ws, json); break;
-			case "set_task_type":    handleSetTaskTypeMsg(ws, json); break;
-			case "set_entry_point":  handleSetEntryPointMsg(ws, json); break;
-			case "set_agent_name":   handleSetAgentNameMsg(ws, json); break;
-			case "set_draft_selection": handleSetDraftSelectionMsg(ws, json); break;
-			case "request_task_types": handleRequestTaskTypesMsg(ws, json); break;
+			case WsRequestType.create_task:       handleCreateTaskMsg(ws, json); break;
+			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
+			case WsRequestType.message:           handleUserMessage(ws, json); break;
+			case WsRequestType.resume:            handleResumeMsg(ws, json); break;
+			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
+			case WsRequestType.unsend_message:    handleUnsendMessage(ws, json); break;
+			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
+			case WsRequestType.compact_task:      handleCompactTaskMsg(ws, json); break;
+			case WsRequestType.close_stdin:       handleCloseStdinMsg(json); break;
+			case WsRequestType.kill:              handleKillMsg(ws, json); break;
+			case WsRequestType.dismiss_attention: handleDismissAttention(json); break;
+			case WsRequestType.fork_task:         handleForkTaskMsg(ws, json); break;
+			case WsRequestType.undo_task:         handleUndoTaskMsg(ws, json); break;
+			case WsRequestType.edit_message:      handleEditMessage(ws, json); break;
+			case WsRequestType.edit_raw_event:    handleEditRawEvent(ws, json); break;
+			case WsRequestType.set_archived:      handleSetArchivedMsg(ws, json); break;
+			case WsRequestType.set_task_title:    handleSetTaskTitleMsg(ws, json); break;
+			case WsRequestType.suggestion_feedback: handleSuggestionFeedbackMsg(ws, json); break;
+			case WsRequestType.suggestion_outcome: handleSuggestionOutcomeMsg(ws, json); break;
+			case WsRequestType.set_task_overrides: handleSetTaskOverridesMsg(ws, json); break;
+			case WsRequestType.request_task_settings: handleRequestTaskSettingsMsg(ws, json); break;
+			case WsRequestType.request_task_prompts: handleRequestTaskPromptsMsg(ws, json); break;
+			case WsRequestType.set_draft:         draftSync.setDraft(ws, json); break;
+			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
+			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
+			case WsRequestType.ask_user_response: workflowTools.handleAskUserResponse(json); break;
+			case WsRequestType.set_ask_user_draft: draftSync.setAskUserDraft(ws, json); break;
+			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
+			case WsRequestType.permission_prompt_response: workflowTools.handlePermissionPromptResponse(json); break;
+			case WsRequestType.permission_prompt_cancel_timeout: workflowTools.handlePermissionPromptTimeoutCancel(json); break;
+			case WsRequestType.approve_retry:     handleApproveRetryMsg(ws, json); break;
+			case WsRequestType.refresh_workspaces: handleRefreshWorkspacesMsg(); break;
+			case WsRequestType.promote_task:     handlePromoteTaskMsg(ws, json); break;
+			case WsRequestType.set_task_type:    handleSetTaskTypeMsg(ws, json); break;
+			case WsRequestType.set_entry_point:  handleSetEntryPointMsg(ws, json); break;
+			case WsRequestType.set_agent_name:   handleSetAgentNameMsg(ws, json); break;
+			case WsRequestType.set_draft_selection: handleSetDraftSelectionMsg(ws, json); break;
+			case WsRequestType.request_task_types: handleRequestTaskTypesMsg(ws, json); break;
 			default: break;
 		}
 	}
@@ -3530,14 +3530,8 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		@JSONPartial static struct DeniedCall
-		{
-			string tool_name;
-			JSONFragment input;
-		}
 		auto call = jsonParse!DeniedCall(json.content.json);
-		@JSONPartial static struct CommandInput { @JSONOptional string command; }
-		auto command = jsonParse!CommandInput(call.input.json).command;
+		auto command = jsonParse!RetryCommandInput(call.input.json).command;
 		auto text = readPromptFile("prompts/approve_and_retry.md", tasks[tid].projectPath, [
 			"tool_name": call.tool_name,
 			"noun": command.length > 0 ? "command" : "call",
@@ -4348,7 +4342,8 @@ class App
 	private void handleSuggestionOutcomeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		if (auto error = derivedTextJobs.recordSuggestionOutcome(
-			json.tid, json.trace_id, json.chip_index, json.action, json.note))
+			json.tid, json.trace_id, json.chip_index,
+			json.action.isNull ? "" : cast(string) json.action.get, json.note))
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 

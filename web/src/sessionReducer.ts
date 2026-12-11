@@ -10,6 +10,7 @@ import {
   type HistoryReferences,
 } from "./frameDispatch";
 import type {
+  AssistantContentBlock,
   TaskState as SessionState,
   DisplayMessage,
   NativeTaskRun,
@@ -40,7 +41,6 @@ import { normalizeFilePath } from "./lib/localFileLinks";
 import type {
   AgnosticEvent,
   AgentContextEvent,
-  AssistantContentBlock,
   ResultMessage,
   SystemInitMessage,
   SystemMetadataMessage,
@@ -1488,11 +1488,10 @@ function reduceItemStartedUserMessage(
   const { local_command_recovery: localCommandRecovery, ...displayEvent } =
     event;
   const content = event.content ?? [];
-  const blocks: AssistantContentBlock[] =
-    content.length > 0
-      ? (content as AssistantContentBlock[])
-      : [{ type: "text" as const, text: "" }];
+  const blocks =
+    content.length > 0 ? content : [{ type: "text" as const, text: "" }];
 
+  const displayBlocks = blocks as AssistantContentBlock[];
   const eventNonce = event.browser_nonce;
   const eventCydoMeta = event.meta;
   let state = s;
@@ -1536,7 +1535,7 @@ function reduceItemStartedUserMessage(
     const echoMsg = b.adopt<DisplayMessage>({
       id,
       type: "user" as const,
-      content: blocks,
+      content: displayBlocks,
       ackState: 3,
       pending: true,
       isSidechain: event.is_sidechain,
@@ -1572,7 +1571,7 @@ function reduceItemStartedUserMessage(
   const echoMsg = b.adopt<DisplayMessage>({
     id,
     type: "user" as const,
-    content: blocks,
+    content: displayBlocks,
     isSidechain: event.is_sidechain,
     isSynthetic: event.is_synthetic || undefined,
     localCommandRecovery,

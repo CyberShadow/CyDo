@@ -1,3 +1,4 @@
+import type { WsMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -204,10 +205,7 @@ test("new task opens a blank composition after local promotion", async ({
   page.on("websocket", (ws) => {
     ws.on("framesent", (frame) => {
       try {
-        const message = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          tid?: number;
-        };
+        const message = JSON.parse(frame.payload.toString()) as Partial<Pick<WsMessage, "type" | "tid">>;
         if (message.type === "delete_task" && typeof message.tid === "number")
           deletedTasks.push(message.tid);
       } catch {
@@ -253,10 +251,7 @@ test("new task is blank after leaving a directly opened persisted draft", async 
   page.on("websocket", (ws) => {
     ws.on("framesent", (frame) => {
       try {
-        const message = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          tid?: number;
-        };
+        const message = JSON.parse(frame.payload.toString()) as Partial<Pick<WsMessage, "type" | "tid">>;
         if (message.type === "delete_task" && typeof message.tid === "number")
           deletedTasks.push(message.tid);
       } catch {

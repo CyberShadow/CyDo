@@ -22,7 +22,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
@@ -2972,39 +2972,6 @@ ItemStartedEvent buildSyntheticUserEvent(string text,
 	ev.is_steering = isSteering;
 	ev.pending     = pending;
 	return ev;
-}
-
-struct WsMessage
-{
-	string type;
-	string title;
-	@JSONOptional TaskOverrides overrides;
-	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
-	@JSONOptional string[] ids;
-	@JSONOptional JSONFragment draft;
-	int tid = -1;
-	int seq = -1;
-	string workspace;
-	string project_path;
-	string anchor;
-	string task_type;
-	string entry_point;
-	string agent_name;
-	bool dry_run;
-	bool revert_conversation;
-	bool revert_files;
-	@JSONOptional string expected_scope;
-	@JSONOptional int max_events;
-	@JSONOptional int start_before;
-	string correlation_id;
-	string tool_use_id;
-	string trace_id;
-	int chip_index = -1;
-	string action;
-	string note;
-	@JSONOptional JSONFragment trigger;
-	@JSONOptional Nullable!TaskOverrides selection_overrides;
-	@JSONOptional string instructions;
 }
 
 unittest

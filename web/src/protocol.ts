@@ -1,4 +1,9 @@
-import type { AgnosticEvent, TaskEventEnvelope } from "./generated/protocol";
+import type {
+  AgnosticEvent,
+  TaskEventEnvelope,
+  WsMessage,
+  WsRequestType,
+} from "./generated/protocol";
 
 // Agent-agnostic protocol types.
 //
@@ -10,6 +15,14 @@ import type { AgnosticEvent, TaskEventEnvelope } from "./generated/protocol";
 // ---------------------------------------------------------------------------
 
 export type {
+  AskUserQuestionResponse,
+  AskUserQuestionSubmittedAnswer,
+  DeniedCall,
+  DraftSaveTrigger,
+  PermissionPromptResponse,
+  SuggestionOutcomeAction,
+  WsMessage,
+  WsRequestType,
   AgentInfoEntry,
   AgentsListMessage,
   AskOption,
@@ -163,32 +176,6 @@ export type ControlResponseMessage = ControlResponseEvent;
 export type ExitMessage = ProcessExitEvent;
 export type StderrMessage = ProcessStderrEvent;
 
-// ---------------------------------------------------------------------------
-// Hand-written types: not generated (no corresponding D struct)
-// ---------------------------------------------------------------------------
-
-export interface AssistantContentBlock {
-  type: string;
-  text?: string;
-  id?: string;
-  name?: string;
-  tool_server?: string;
-  tool_source?: string;
-  input?: unknown;
-  caller?: { type: string; tool_id?: string };
-  extras?: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
-export interface UserContentBlock {
-  type: string;
-  text?: string;
-  tool_use_id?: string;
-  content?: unknown;
-  is_error?: boolean;
-  [key: string]: unknown;
-}
-
 export const agnosticEventTypes = {
   "session/init": true,
   "session/metadata": true,
@@ -231,14 +218,13 @@ export type TaskMessage = Omit<TaskEventEnvelope, "ts">;
 
 export type EntryPointInfo = import("./generated/protocol").EntryPointEntry;
 
-export interface AskUserQuestionSubmittedAnswer {
-  selectedOptions: string[];
-  customText?: string;
-}
-
 export type UsageUiConfig = import("./generated/protocol").ServerUsageUi;
 export type SidebarUiConfig = Partial<
   import("./generated/protocol").ServerSidebarUi
 >;
 export type HistoryUiConfig = import("./generated/protocol").ServerHistoryUi;
 export type UiConfig = Partial<import("./generated/protocol").ServerUi>;
+
+export type WsRequest = Partial<Omit<WsMessage, "type">> & {
+  type: WsRequestType;
+};

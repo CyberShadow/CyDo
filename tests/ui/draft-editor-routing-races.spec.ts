@@ -8,34 +8,32 @@ import {
   responseTimeout,
 } from "./fixtures";
 import type { Page } from "./fixtures";
+import type {
+  TaskListEntry as WireTaskListEntry,
+  TasksListMessage,
+  TaskCreatedMessage,
+  WsMessage,
+} from "../../web/src/protocol";
 
 type SocketMessage = string | Buffer;
 
-type TaskListEntry = {
-  tid: number;
-  parent_tid: number;
-  child_count: number;
-  archived: boolean;
+type TaskListEntry = Pick<
+  WireTaskListEntry,
+  "tid" | "parent_tid" | "child_count" | "archived"
+>;
+
+type TaskListFrame = Pick<TasksListMessage, "type" | "complete"> & {
+  [K in keyof Pick<TasksListMessage, "tasks">]: readonly TaskListEntry[];
 };
 
-type TaskListFrame = {
-  type: "tasks_list";
-  complete: boolean;
-  tasks: readonly TaskListEntry[];
-};
-
-type ControlFrame = {
-  type?: string;
-  complete?: boolean;
-  tid?: number;
-  parent_tid?: number;
-  relation_type?: string;
-  correlation_id?: string;
-  content?: unknown;
-  entry_point?: string;
-  agent_name?: string;
-  tasks?: readonly TaskListEntry[];
-};
+type ControlFrame = Partial<
+  Pick<
+    WsMessage,
+    "type" | "tid" | "correlation_id" | "content" | "entry_point" | "agent_name"
+  > &
+    Pick<TaskCreatedMessage, "parent_tid" | "relation_type"> &
+    Omit<TaskListFrame, "type">
+>;
 
 type TaskCreated = {
   tid: number;

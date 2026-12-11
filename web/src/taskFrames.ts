@@ -1,3 +1,4 @@
+import type { AssistantContentBlock } from "./types";
 import type { ItemStartedEvent } from "./protocol";
 import { matchesHistoryReceipt } from "./historyReferenceTargets";
 import { browserSubmissionMessageId, mintMessageId } from "./messageId";
@@ -6,7 +7,6 @@ import type { AgentUsageMessage } from "./protocol";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   AgnosticEvent,
-  AssistantContentBlock,
   ControlMessage,
   HistoryBoundary,
   TaskCreatedMessage,
@@ -705,9 +705,9 @@ export function reduceUnconfirmedUserMessageIn(
 
   const receiptEvent = msg as Partial<ItemStartedEvent>;
   const meta = receiptEvent.meta;
-  const content = (receiptEvent.content as
-    | AssistantContentBlock[]
-    | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
+  const content = receiptEvent.content ?? [
+    { type: "text" as const, text: extractTextContent(msg) },
+  ];
 
   next = batch.object(next);
   const receipt: DisplayMessage = {
@@ -716,7 +716,7 @@ export function reduceUnconfirmedUserMessageIn(
         ? mintMessageId(next, "pending", seq)
         : browserSubmissionMessageId(browserNonce),
     type: "user",
-    content,
+    content: content as AssistantContentBlock[],
     seq,
     originSeq: seq,
     storedUser: true,

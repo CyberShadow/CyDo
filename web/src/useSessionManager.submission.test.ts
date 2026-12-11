@@ -3167,7 +3167,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "next local edit",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
   });
@@ -3832,8 +3832,8 @@ describe("submission acknowledgement routing", () => {
     });
     await waitForManagerCall(() => {
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "local A", "controlled-edit", fieldWriteId()],
-        [92, "local B", "controlled-edit", fieldWriteId()],
+        [91, "local A", "controlled_edit", fieldWriteId()],
+        [92, "local B", "controlled_edit", fieldWriteId()],
       ]);
     });
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -4130,7 +4130,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledWith(
       91,
       "edited before catalog",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
@@ -4382,7 +4382,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "new text",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
     expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
@@ -4459,7 +4459,7 @@ describe("submission acknowledgement routing", () => {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           95,
           "local edit",
-          "controlled-edit",
+          "controlled_edit",
           fieldWriteId(),
         );
       expect(imageStore.entries.get(view.editorId)).toBe(image);
@@ -4522,7 +4522,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         96,
         edit,
-        "controlled-edit",
+        "controlled_edit",
         fieldWriteId(),
       );
     },
@@ -6294,7 +6294,7 @@ describe("submission acknowledgement routing", () => {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           61,
           pending.text,
-          "controlled-edit",
+          "controlled_edit",
           fieldWriteId(),
         );
         await act(() =>
@@ -6311,7 +6311,7 @@ describe("submission acknowledgement routing", () => {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           61,
           pending.text,
-          "controlled-edit",
+          "controlled_edit",
           fieldWriteId(),
         );
       }
@@ -6435,14 +6435,14 @@ describe("submission acknowledgement routing", () => {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           tid,
           "",
-          "controlled-clear",
+          "controlled_clear",
           expect.any(String),
         );
       else
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           tid,
           "",
-          "controlled-clear",
+          "controlled_clear",
         );
       expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(
         tid,
@@ -8189,7 +8189,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       tid,
       text,
-      "recovery-replay",
+      "recovery_replay",
       replayId,
     );
     expect(connection.sendMessage).not.toHaveBeenCalled();
@@ -8281,7 +8281,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       tid,
       text,
-      "recovery-replay",
+      "recovery_replay",
       replayId,
     );
     await act(() =>
@@ -8331,7 +8331,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       71,
       edited,
-      "controlled-edit",
+      "controlled_edit",
       writeId,
     );
     const replacement = testState.outboxEntries[0]!;
@@ -8511,7 +8511,7 @@ describe("submission acknowledgement routing", () => {
           expect([tid, draft, trigger]).toEqual([
             901,
             text,
-            index === 0 ? "recovery" : "recovery-replay",
+            index === 0 ? "recovery" : "recovery_replay",
           ]);
           return id as string;
         },
@@ -10006,7 +10006,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         tid,
         text,
-        "recovery-replay",
+        "recovery_replay",
         retryWrite,
       );
       expect(testState.outboxEntries).toMatchObject(recovery);
@@ -10524,7 +10524,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledWith(
       tid,
       "latest detached text",
-      "controlled-task-created",
+      "controlled_task_created",
       fieldWriteId(),
     );
     const acknowledged = await renderManager();
@@ -11071,7 +11071,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         71,
         "detached pagehide edit",
-        "controlled-pagehide",
+        "controlled_pagehide",
         fieldWriteId(),
       );
     } finally {
@@ -11101,7 +11101,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       71,
       "pending teardown edit",
-      "controlled-teardown",
+      "controlled_teardown",
       fieldWriteId(),
     );
   });
@@ -11184,7 +11184,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "one local edit",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
@@ -11264,7 +11264,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       71,
       "two route changes",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
   });
@@ -11308,7 +11308,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       96,
       "latest submitted text",
-      "submission-flush",
+      "submission_flush",
       fieldWriteId(),
     );
     expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
@@ -11339,7 +11339,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "latest local edit",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
   });
@@ -11376,7 +11376,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "settled local text",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
   });
@@ -11427,7 +11427,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "edit 4",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
   });
@@ -11468,8 +11468,8 @@ describe("submission acknowledgement routing", () => {
         });
       }
       expect(connection.saveDraft.mock.calls).toEqual([
-        [95, "first settled edit", "controlled-edit", fieldWriteId()],
-        [95, "second settled edit", "controlled-edit", fieldWriteId()],
+        [95, "first settled edit", "controlled_edit", fieldWriteId()],
+        [95, "second settled edit", "controlled_edit", fieldWriteId()],
       ]);
     },
   );
@@ -11665,7 +11665,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         95,
         "settled local text",
-        "controlled-edit",
+        "controlled_edit",
         fieldWriteId(),
       );
       testState.route.tid = "95";
@@ -11955,7 +11955,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       task.tid,
       "edit A",
-      "controlled-edit",
+      "controlled_edit",
       fieldWriteId(),
     );
     const firstWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
@@ -12158,8 +12158,8 @@ describe("submission acknowledgement routing", () => {
         window.dispatchEvent(new Event("pagehide"));
       });
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "edit 91", "controlled-pagehide", fieldWriteId()],
-        [92, "edit 92", "controlled-pagehide", fieldWriteId()],
+        [91, "edit 91", "controlled_pagehide", fieldWriteId()],
+        [92, "edit 92", "controlled_pagehide", fieldWriteId()],
       ]);
       await act(() => {
         vi.runOnlyPendingTimers();

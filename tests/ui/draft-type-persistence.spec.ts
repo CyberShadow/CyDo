@@ -4,6 +4,7 @@ import {
   enterSession,
 } from "./fixtures";
 import type { Page } from "./fixtures";
+import type { WsMessage } from "../../web/src/protocol";
 
 async function snapshotTids(page: Page): Promise<Set<string>> {
   const tids = await page
@@ -28,14 +29,12 @@ async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
   return newTid!;
 }
 
-type ControlFrame = {
-  type?: string;
-  tid?: number;
-  correlation_id?: string;
-  content?: unknown;
-  entry_point?: string;
-  agent_name?: string;
-};
+type ControlFrame = Partial<
+  Pick<
+    WsMessage,
+    "type" | "tid" | "correlation_id" | "content" | "entry_point" | "agent_name"
+  >
+>;
 
 type CreatedTask = {
   tid: number;

@@ -1,3 +1,4 @@
+import type { DraftUpdatedMessage, WsMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -72,8 +73,8 @@ test("server clears the persisted draft after accepting its first message", asyn
   page,
   agentType,
 }) => {
-  const sent: Array<{ type: string; tid?: number; content?: string }> = [];
-  const received: Array<{ type: string; tid?: number; new_draft?: string }> =
+  const sent: Array<Pick<WsMessage, "type" | "content"> & Partial<Pick<WsMessage, "tid">>> = [];
+  const received: Array<Pick<DraftUpdatedMessage, "type"> & Partial<Pick<DraftUpdatedMessage, "tid" | "new_draft">>> =
     [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/_/ws") return;

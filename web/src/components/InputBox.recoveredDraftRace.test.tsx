@@ -917,7 +917,7 @@ describe("ordinary draft scalar delivery", () => {
     });
     actSync(() => {
       window.dispatchEvent(new window.Event("pagehide"));
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("", "submit-clear");
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("", "submit_clear");
     });
   });
 

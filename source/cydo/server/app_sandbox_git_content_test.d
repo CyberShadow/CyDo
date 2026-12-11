@@ -90,7 +90,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus;
+import cydo.protocol : SuggestionOutcomeAction, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -495,17 +495,17 @@ unittest
 		return id;
 	}
 
-	void send(string id, int index, string action, string sentText)
+	void send(string id, int index, SuggestionOutcomeAction action, string sentText)
 	{
 		app.handleWsMessage(socket, toJson(WsMessage(
 			type: "suggestion_outcome", tid: tid, trace_id: id,
-			chip_index: index, action: action, note: sentText)));
+			chip_index: index, action: Nullable!SuggestionOutcomeAction(action), note: sentText)));
 	}
 
 	void reject(string id, string message, string sentText = "Run lint")
 	{
 		auto before = socket.sent.length;
-		send(id, 1, "click", sentText);
+		send(id, 1, SuggestionOutcomeAction.click, sentText);
 		assert(socket.sent.length == before + 1);
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == tid);
@@ -523,7 +523,7 @@ unittest
 	reject(wrongTask, "Suggestion trace belongs to a different task");
 	assert(!exists(buildPath(root, wrongTask, "outcome.json")));
 
-	send(clicked, 1, "click", "Run lint");
+	send(clicked, 1, SuggestionOutcomeAction.click, "Run lint");
 	auto original = readText(clickPath);
 	auto click = parseJSON(original);
 	assert(click["action"].str == "click");
@@ -534,7 +534,7 @@ unittest
 	assert(readText(clickPath) == original);
 
 	auto filled = trace(tid, 2);
-	send(filled, 1, "fill", "Run lints");
+	send(filled, 1, SuggestionOutcomeAction.fill, "Run lints");
 	auto fill = parseJSON(readText(buildPath(root, filled, "outcome.json")));
 	assert(fill["action"].str == "fill");
 	assert(fill["chip_text"].str == "Run lint");
@@ -542,7 +542,7 @@ unittest
 	assert(fill["edit_distance"].integer == 1);
 
 	auto typed = trace(tid, 3);
-	send(typed, -1, "typed", "Run test");
+	send(typed, -1, SuggestionOutcomeAction.typed, "Run test");
 	auto outcome = parseJSON(readText(buildPath(root, typed, "outcome.json")));
 	assert(outcome["action"].str == "typed");
 	assert(outcome["chip_index"].integer == -1);

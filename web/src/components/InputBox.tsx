@@ -893,9 +893,9 @@ function OrdinaryInputBox({
     if (textRef.current) {
       ordinaryDraftStore.discard(sessionId);
       saveDraftDebounced.cancel();
-      onSaveDraft?.("", "submit-clear");
+      onSaveDraft?.("", "submit_clear");
     } else {
-      saveDraftDebounced.flush("submit-clear");
+      saveDraftDebounced.flush("submit_clear");
     }
     const accepted = sendMessage(
       trimmed,

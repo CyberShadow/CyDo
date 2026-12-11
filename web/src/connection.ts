@@ -10,6 +10,11 @@ import type {
   AgnosticEvent,
   AskUserQuestionDraftAnswer,
   ControlMessage,
+  DeniedCall,
+  DraftSaveTrigger,
+  SuggestionOutcomeAction,
+  WsRequest,
+  WsMessage,
   ContentBlock,
   PermissionPromptDraft,
   TaskOverrides,
@@ -26,25 +31,7 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
-export type SuggestionOutcomeAction = "click" | "fill" | "drag" | "typed";
-
-export type DraftSaveTrigger =
-  | "mount"
-  | "registration"
-  | "edit"
-  | "blur"
-  | "pagehide"
-  | "unmount"
-  | "submit-clear"
-  | "controlled-edit"
-  | "controlled-task-created"
-  | "controlled-pagehide"
-  | "controlled-teardown"
-  | "controlled-clear"
-  | "recovery"
-  | "recovery-replay"
-  | "submission-flush"
-  | "restore-started-draft";
+export type { DraftSaveTrigger, SuggestionOutcomeAction } from "./protocol";
 
 export class Connection {
   constructor(private readonly frontendBuildId = "") {}
@@ -268,29 +255,25 @@ export class Connection {
     };
   }
 
-  private send(data: string): boolean {
+  private send(data: WsRequest): boolean {
     if (this.status === "connected" && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(data);
+      this.ws.send(JSON.stringify(data));
       return true;
     }
     return false;
   }
 
   sendMessage(tid: number, content: ContentBlock[], nonce: string) {
-    return this.send(
-      JSON.stringify({
-        type: "message",
-        tid,
-        content,
-        correlation_id: nonce,
-      }),
-    );
+    return this.send({
+      type: "message",
+      tid,
+      content,
+      correlation_id: nonce,
+    });
   }
 
   setTaskTitle(tid: number, title: string, correlation_id: string) {
-    this.send(
-      JSON.stringify({ type: "set_task_title", tid, title, correlation_id }),
-    );
+    this.send({ type: "set_task_title", tid, title, correlation_id });
   }
 
   setTaskOverrides(
@@ -298,33 +281,29 @@ export class Connection {
     overrides: TaskOverrides,
     correlation_id: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "set_task_overrides",
-        tid,
-        overrides,
-        correlation_id,
-      }),
-    );
+    this.send({
+      type: "set_task_overrides",
+      tid,
+      overrides,
+      correlation_id,
+    });
   }
 
   requestTaskPrompts(tid: number, content: string) {
-    this.send(JSON.stringify({ type: "request_task_prompts", tid, content }));
+    this.send({ type: "request_task_prompts", tid, content });
   }
 
   requestTaskSettings(tid: number) {
-    this.send(JSON.stringify({ type: "request_task_settings", tid }));
+    this.send({ type: "request_task_settings", tid });
   }
 
   setTaskType(tid: number, taskType: string, correlation_id: string) {
-    this.send(
-      JSON.stringify({
-        type: "set_task_type",
-        tid,
-        task_type: taskType,
-        correlation_id,
-      }),
-    );
+    this.send({
+      type: "set_task_type",
+      tid,
+      task_type: taskType,
+      correlation_id,
+    });
   }
 
   setDraftSelection(
@@ -336,92 +315,83 @@ export class Connection {
     }: { entryPoint?: string; agent?: string; overrides?: TaskOverrides },
     correlation_id: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "set_draft_selection",
-        tid,
-        entry_point: entryPoint,
-        agent_name: agent,
-        selection_overrides: overrides,
-        correlation_id,
-      }),
-    );
+    this.send({
+      type: "set_draft_selection",
+      tid,
+      entry_point: entryPoint,
+      agent_name: agent,
+      selection_overrides: overrides,
+      correlation_id,
+    });
   }
 
   setEntryPoint(tid: number, entryPoint: string, correlation_id: string) {
-    this.send(
-      JSON.stringify({
-        type: "set_entry_point",
-        tid,
-        entry_point: entryPoint,
-        correlation_id,
-      }),
-    );
+    this.send({
+      type: "set_entry_point",
+      tid,
+      entry_point: entryPoint,
+      correlation_id,
+    });
   }
 
   setAgentName(tid: number, agentName: string, correlation_id: string) {
-    this.send(
-      JSON.stringify({
-        type: "set_agent_name",
-        tid,
-        agent_name: agentName,
-        correlation_id,
-      }),
-    );
+    this.send({
+      type: "set_agent_name",
+      tid,
+      agent_name: agentName,
+      correlation_id,
+    });
   }
 
   approveRetry(tid: number, toolName: string, input: unknown) {
-    this.send(
-      JSON.stringify({
-        type: "approve_retry",
-        tid,
-        content: { tool_name: toolName, input },
-      }),
-    );
+    this.send({
+      type: "approve_retry",
+      tid,
+      content: {
+        tool_name: toolName,
+        input: input as DeniedCall["input"],
+      } satisfies DeniedCall,
+    });
   }
 
   unsendMessage(tid: number, nonce: string) {
-    this.send(
-      JSON.stringify({ type: "unsend_message", tid, correlation_id: nonce }),
-    );
+    this.send({ type: "unsend_message", tid, correlation_id: nonce });
   }
 
   backgroundToolCall(tid: number, toolUseId: string) {
-    this.send(
-      JSON.stringify({
-        type: "background_tool_call",
-        tid,
-        tool_use_id: toolUseId,
-      }),
-    );
+    this.send({
+      type: "background_tool_call",
+      tid,
+      tool_use_id: toolUseId,
+    });
   }
 
-  compactTask(tid: number, instructions?: string) {
-    this.send(JSON.stringify({ type: "compact_task", tid, instructions }));
+  compactTask(tid: number, instructions?: WsMessage["instructions"]) {
+    this.send({ type: "compact_task", tid, instructions });
   }
 
   sendInterrupt(tid: number) {
-    this.send(JSON.stringify({ type: "interrupt", tid }));
+    this.send({ type: "interrupt", tid });
   }
 
   sendKill(tid: number) {
-    this.send(JSON.stringify({ type: "kill", tid }));
+    this.send({ type: "kill", tid });
   }
 
   setPaused(tid: number, paused: boolean) {
-    this.send(JSON.stringify({ type: paused ? "pause" : "unpause", tid }));
+    this.send({ type: paused ? "pause" : "unpause", tid });
   }
 
   sendCloseStdin(tid: number) {
-    this.send(JSON.stringify({ type: "close_stdin", tid }));
+    this.send({ type: "close_stdin", tid });
   }
 
   resumeTask(tid: number) {
-    this.send(JSON.stringify({ type: "resume", tid }));
+    this.send({ type: "resume", tid });
   }
 
   promoteTask(tid: number, workspace: string) {
-    this.send(JSON.stringify({ type: "promote_task", tid, workspace }));
+    this.send({ type: "promote_task", tid, workspace });
   }
 
   createTask(
@@ -432,17 +402,15 @@ export class Connection {
     agentName?: string,
     correlationId?: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "create_task",
-        workspace: workspace ?? "",
-        project_path: projectPath ?? "",
-        entry_point: entryPoint ?? "",
-        content: content ?? [],
-        agent_name: agentName,
-        correlation_id: correlationId ?? "",
-      }),
-    );
+    this.send({
+      type: "create_task",
+      workspace: workspace ?? "",
+      project_path: projectPath ?? "",
+      entry_point: entryPoint ?? "",
+      content: content ?? [],
+      agent_name: agentName,
+      correlation_id: correlationId ?? "",
+    });
   }
 
   requestHistory(
@@ -458,11 +426,11 @@ export class Connection {
       ...(maxEvents !== 0 && { max_events: maxEvents }),
       ...(startBefore !== 0 && { start_before: startBefore }),
     };
-    return this.send(JSON.stringify(request));
+    return this.send(request);
   }
 
   forkTask(tid: number, anchor: string) {
-    this.send(JSON.stringify({ type: "fork_task", tid, anchor }));
+    this.send({ type: "fork_task", tid, anchor });
   }
 
   undoTask(
@@ -474,30 +442,24 @@ export class Connection {
     expectedScope?: string,
     correlationId?: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "undo_task",
-        tid,
-        anchor,
-        dry_run: dryRun,
-        correlation_id: correlationId,
-        revert_conversation: revertConversation ?? true,
-        revert_files: revertFiles ?? true,
-        ...(expectedScope !== undefined
-          ? { expected_scope: expectedScope }
-          : {}),
-      }),
-    );
+    this.send({
+      type: "undo_task",
+      tid,
+      anchor,
+      dry_run: dryRun,
+      correlation_id: correlationId,
+      revert_conversation: revertConversation ?? true,
+      revert_files: revertFiles ?? true,
+      expected_scope: expectedScope,
+    });
   }
 
   dismissAttention(tid: number) {
-    this.send(JSON.stringify({ type: "dismiss_attention", tid }));
+    this.send({ type: "dismiss_attention", tid });
   }
 
   setArchived(tid: number, archived: boolean) {
-    this.send(
-      JSON.stringify({ type: "set_archived", tid, content: String(archived) }),
-    );
+    this.send({ type: "set_archived", tid, content: String(archived) });
   }
 
   saveDraft(
@@ -513,7 +475,7 @@ export class Connection {
       correlation_id,
       trigger,
     };
-    return this.send(JSON.stringify(request));
+    return this.send(request);
   }
 
   removeDraftImages(tid: number, ids: string[]) {
@@ -522,11 +484,11 @@ export class Connection {
       tid,
       ids,
     };
-    return this.send(JSON.stringify(request));
+    return this.send(request);
   }
 
   deleteTask(tid: number) {
-    this.send(JSON.stringify({ type: "delete_task", tid }));
+    this.send({ type: "delete_task", tid });
   }
 
   setAskUserDraft(
@@ -540,18 +502,16 @@ export class Connection {
       tool_use_id: toolUseId,
       draft,
     };
-    this.send(JSON.stringify(request));
+    this.send(request);
   }
 
   sendAskUserResponse(tid: number, toolUseId: string, content: string) {
-    this.send(
-      JSON.stringify({
-        type: "ask_user_response",
-        tid,
-        tool_use_id: toolUseId,
-        content,
-      }),
-    );
+    this.send({
+      type: "ask_user_response",
+      tid,
+      tool_use_id: toolUseId,
+      content,
+    });
   }
 
   setPermissionDraft(
@@ -565,17 +525,15 @@ export class Connection {
       tool_use_id: toolUseId,
       draft,
     };
-    this.send(JSON.stringify(request));
+    this.send(request);
   }
 
   sendPermissionPromptCancelTimeout(tid: number, toolUseId: string) {
-    this.send(
-      JSON.stringify({
-        type: "permission_prompt_cancel_timeout",
-        tid,
-        tool_use_id: toolUseId,
-      }),
-    );
+    this.send({
+      type: "permission_prompt_cancel_timeout",
+      tid,
+      tool_use_id: toolUseId,
+    });
   }
 
   sendPermissionPromptResponse(
@@ -583,29 +541,25 @@ export class Connection {
     toolUseId: string,
     content: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "permission_prompt_response",
-        tid,
-        tool_use_id: toolUseId,
-        content,
-      }),
-    );
+    this.send({
+      type: "permission_prompt_response",
+      tid,
+      tool_use_id: toolUseId,
+      content,
+    });
   }
 
   editMessage(tid: number, anchor: string, content: string) {
-    this.send(JSON.stringify({ type: "edit_message", tid, anchor, content }));
+    this.send({ type: "edit_message", tid, anchor, content });
   }
 
   sendSuggestionFeedback(tid: number, traceId: string, note: string) {
-    this.send(
-      JSON.stringify({
-        type: "suggestion_feedback",
-        tid,
-        trace_id: traceId,
-        note,
-      }),
-    );
+    this.send({
+      type: "suggestion_feedback",
+      tid,
+      trace_id: traceId,
+      note,
+    });
   }
 
   sendSuggestionOutcome(
@@ -615,34 +569,30 @@ export class Connection {
     action: SuggestionOutcomeAction,
     sentText: string,
   ) {
-    this.send(
-      JSON.stringify({
-        type: "suggestion_outcome",
-        tid,
-        trace_id: traceId,
-        chip_index: chipIndex,
-        action,
-        note: sentText,
-      }),
-    );
+    this.send({
+      type: "suggestion_outcome",
+      tid,
+      trace_id: traceId,
+      chip_index: chipIndex,
+      action,
+      note: sentText,
+    });
   }
 
   editRawEvent(tid: number, seq: number, content: string) {
-    this.send(JSON.stringify({ type: "edit_raw_event", tid, seq, content }));
+    this.send({ type: "edit_raw_event", tid, seq, content });
   }
 
   requestTaskTypes(workspace: string, projectPath: string) {
-    this.send(
-      JSON.stringify({
-        type: "request_task_types",
-        workspace,
-        project_path: projectPath,
-      }),
-    );
+    this.send({
+      type: "request_task_types",
+      workspace,
+      project_path: projectPath,
+    });
   }
 
   refreshWorkspaces() {
-    this.send(JSON.stringify({ type: "refresh_workspaces" }));
+    this.send({ type: "refresh_workspaces" });
   }
 
   private scheduleReconnect() {

@@ -12,8 +12,8 @@ import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.storage.persistence : draftHash, logDraftWrite;
-import cydo.domain.tasks.model : TaskData, WsMessage;
-import cydo.protocol : DraftUpdatedMessage, TaskStatus;
+import cydo.domain.tasks.model : TaskData;
+import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):
@@ -78,21 +78,18 @@ final class DraftSync
 		td.draft = draft;
 		host.persistDraft(tid, draft);
 		auto connection = connections.get(senderWs, Connection(0, "-"));
-		// Diagnostic metadata never needs to deserialize an arbitrary JSON value.
+		// Diagnostic metadata never prevents saving the draft.
 		auto rawTrigger = json.trigger.json;
-		string trigger;
-		switch (rawTrigger)
+		string trigger = rawTrigger.length ? "unknown" : "-";
+		triggerToken: switch (rawTrigger)
 		{
-			case `"mount"`: case `"registration"`: case `"edit"`: case `"blur"`: case `"pagehide"`:
-			case `"unmount"`: case `"submit-clear"`: case `"controlled-edit"`:
-			case `"controlled-task-created"`: case `"controlled-pagehide"`: case `"controlled-teardown"`:
-			case `"controlled-clear"`: case `"recovery"`: case `"recovery-replay"`:
-			case `"submission-flush"`: case `"restore-started-draft"`:
-				trigger = rawTrigger[1 .. $ - 1];
-				break;
-			default:
-				trigger = rawTrigger.length ? "unknown" : "-";
-				break;
+			static foreach (member; __traits(allMembers, DraftSaveTrigger))
+			{
+				case `"` ~ member ~ `"`:
+					trigger = member;
+					break triggerToken;
+			}
+			default: break;
 		}
 		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
 		logDraftWrite(tid, td.status, "browser", oldDraft, draft, browser);

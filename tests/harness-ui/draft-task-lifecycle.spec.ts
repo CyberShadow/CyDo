@@ -1,3 +1,4 @@
+import type { ContentBlock, WsMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -34,12 +35,10 @@ async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
 }
 
 test("fast type and send before task_created", async ({ page, agentType }) => {
-  type ContentBlock = { type: string; text?: string };
-  const sends: Array<{
-    type: string;
-    correlation_id?: string;
-    content?: ContentBlock[];
-  }> = [];
+  const sends: Array<Pick<WsMessage, "type"> &
+    Partial<Pick<WsMessage, "correlation_id">> & {
+      content?: Pick<ContentBlock, "type" | "text">[];
+    }> = [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname === "/_/ws") {
       socket.on("framesent", ({ payload }) =>

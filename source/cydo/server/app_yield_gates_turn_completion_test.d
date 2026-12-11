@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage;
+import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -551,8 +551,12 @@ unittest
 			final switch (sender)
 			{
 			case Sender.approveRetry:
+				import std.exception : assertThrown;
+				assertThrown(app.handleApproveRetryMsg(fixture.socket, WsMessage(
+					type: "approve_retry", tid: fixture.tid,
+					content: JSONFragment(`{"tool_name":"Bash","input":{"command":[]}}`))));
 				app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
-					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`))));
+					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"},"extra":true}`))));
 				break;
 			case Sender.compaction:
 				assert(app.maybeSendCompactionReminderSteering(fixture.tid));

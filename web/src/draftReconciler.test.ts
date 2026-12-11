@@ -348,7 +348,7 @@ describe("identity-keyed draft editors", () => {
     ).toEqual([
       expect.objectContaining({
         type: "write-field",
-        trigger: "controlled-edit",
+        trigger: "controlled_edit",
         tid: 71,
         field: "text",
         value: "local A",
@@ -664,7 +664,7 @@ describe("identity-keyed draft editors", () => {
       trace.dispatch({
         type: "flush",
         editorId,
-        trigger: "controlled-pagehide",
+        trigger: "controlled_pagehide",
       }),
     ).toEqual([]);
     expect(trace.state).toBe(idle);
@@ -682,7 +682,7 @@ describe("identity-keyed draft editors", () => {
       trace.dispatch({
         type: "flush",
         editorId,
-        trigger: "controlled-pagehide",
+        trigger: "controlled_pagehide",
       }),
     ).toEqual([
       {
@@ -693,7 +693,7 @@ describe("identity-keyed draft editors", () => {
       },
       {
         type: "write-field",
-        trigger: "controlled-pagehide",
+        trigger: "controlled_pagehide",
         editorId,
         tid: 71,
         field: "text",
@@ -918,7 +918,7 @@ describe("identity-keyed draft editors", () => {
     ).toEqual([
       {
         type: "write-field",
-        trigger: "controlled-edit",
+        trigger: "controlled_edit",
         editorId: "task:72",
         tid: 72,
         field: "text",
@@ -1476,7 +1476,7 @@ describe("draft reducer validation and full observations", () => {
     const trace = editorTrace();
     reject(
       trace,
-      { type: "flush", editorId: a, trigger: "controlled-teardown" },
+      { type: "flush", editorId: a, trigger: "controlled_teardown" },
       "Unknown draft editor",
     );
     expect(() => createProjectKey("bad\0workspace", "/ok")).toThrow(
@@ -2063,7 +2063,7 @@ it("adopts a post-result peer write and ignores a pre-result peer write", () => 
   const effects = trace.dispatch({
     type: "flush",
     editorId,
-    trigger: "controlled-pagehide",
+    trigger: "controlled_pagehide",
   });
   const write = effects.find(
     (effect) =>
@@ -2105,7 +2105,7 @@ it("writes a local revert after declining a newer peer value", () => {
   });
   trace.dispatch({ type: "edit-text", editorId, text: "A" });
   expect(
-    trace.dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" }),
+    trace.dispatch({ type: "flush", editorId, trigger: "controlled_pagehide" }),
   ).toContainEqual(
     expect.objectContaining({ type: "write-field", value: "A" }),
   );
@@ -2129,7 +2129,7 @@ it.each([false, true])(
     });
     trace.dispatch({ type: "edit-text", editorId, text: "after" });
     const write = trace
-      .dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" })
+      .dispatch({ type: "flush", editorId, trigger: "controlled_pagehide" })
       .find((effect) => effect.type === "write-field");
     if (!write) throw new Error("Expected a text write");
     const refused = {
@@ -2170,7 +2170,7 @@ it("treats a peer return to the old text as a change after our private receipt",
   });
   trace.dispatch({ type: "edit-text", editorId, text: "Local" });
   const write = trace
-    .dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" })
+    .dispatch({ type: "flush", editorId, trigger: "controlled_pagehide" })
     .find((effect) => effect.type === "write-field");
   if (!write) throw new Error("Expected a controlled text write");
   trace.dispatch({ type: "write-result", editorId, id: write.id });

@@ -1,7 +1,7 @@
 module cydo.protocol;
 
 import std.typecons : Nullable;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras, JSONPartial, jsonParse, toJson;
+import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
 struct TSType
@@ -1454,13 +1454,196 @@ struct DraftImageUploadResponse
 	long seq;
 }
 
+enum WsRequestType : string
+{
+	create_task = "create_task",
+	request_history = "request_history",
+	message = "message",
+	resume = "resume",
+	pause = "pause",
+	unpause = "unpause",
+	interrupt = "interrupt",
+	unsend_message = "unsend_message",
+	background_tool_call = "background_tool_call",
+	compact_task = "compact_task",
+	close_stdin = "close_stdin",
+	kill = "kill",
+	dismiss_attention = "dismiss_attention",
+	fork_task = "fork_task",
+	undo_task = "undo_task",
+	edit_message = "edit_message",
+	edit_raw_event = "edit_raw_event",
+	set_archived = "set_archived",
+	set_task_title = "set_task_title",
+	suggestion_feedback = "suggestion_feedback",
+	suggestion_outcome = "suggestion_outcome",
+	set_task_overrides = "set_task_overrides",
+	request_task_settings = "request_task_settings",
+	request_task_prompts = "request_task_prompts",
+	set_draft = "set_draft",
+	remove_draft_images = "remove_draft_images",
+	delete_task = "delete_task",
+	ask_user_response = "ask_user_response",
+	set_ask_user_draft = "set_ask_user_draft",
+	set_permission_draft = "set_permission_draft",
+	permission_prompt_response = "permission_prompt_response",
+	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
+	approve_retry = "approve_retry",
+	refresh_workspaces = "refresh_workspaces",
+	promote_task = "promote_task",
+	set_task_type = "set_task_type",
+	set_entry_point = "set_entry_point",
+	set_agent_name = "set_agent_name",
+	set_draft_selection = "set_draft_selection",
+	request_task_types = "request_task_types",
+}
+
+enum DraftSaveTrigger
+{
+	mount,
+	registration,
+	edit,
+	blur,
+	pagehide,
+	unmount,
+	submit_clear,
+	controlled_edit,
+	controlled_task_created,
+	controlled_pagehide,
+	controlled_teardown,
+	controlled_clear,
+	recovery,
+	recovery_replay,
+	submission_flush,
+	restore_started_draft,
+}
+
+enum SuggestionOutcomeAction : string
+{
+	click = "click",
+	fill = "fill",
+	drag = "drag",
+	typed = "typed",
+}
+
+struct WsMessage
+{
+	string type;
+	string title;
+	@JSONOptional TaskOverrides overrides;
+	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
+	@JSONOptional string[] ids;
+	@JSONOptional JSONFragment draft;
+	int tid = -1;
+	int seq = -1;
+	string workspace;
+	string project_path;
+	string anchor;
+	string task_type;
+	string entry_point;
+	string agent_name;
+	bool dry_run;
+	bool revert_conversation;
+	bool revert_files;
+	@JSONOptional string expected_scope;
+	@JSONOptional int max_events;
+	@JSONOptional int start_before;
+	string correlation_id;
+	string tool_use_id;
+	string trace_id;
+	int chip_index = -1;
+	@JSONOptional Nullable!SuggestionOutcomeAction action;
+	string note;
+	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
+	@JSONOptional Nullable!TaskOverrides selection_overrides;
+	@JSONOptional string instructions;
+}
+
+@JSONPartial struct DeniedCall
+{
+	string tool_name;
+	@JSONRequired @TSType("RetryCommandInput & Record<string, unknown>") JSONFragment input;
+}
+
+// The original tool input can contain any of the tool's arguments.
+@JSONPartial struct RetryCommandInput
+{
+	@JSONOptional string command;
+}
+
+struct AskUserQuestionSubmittedAnswer
+{
+	@JSONRequired string[] selectedOptions;
+	@JSONOptional string customText;
+}
+
+struct AskUserQuestionResponse
+{
+	@JSONOptional AskUserQuestionSubmittedAnswer[] answers;
+	@JSONOptional string error;
+}
+
+enum PermissionPromptBehavior { allow, deny }
+
+struct PermissionPromptResponse
+{
+	@JSONRequired PermissionPromptBehavior behavior;
+	@JSONOptional string message;
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto shell = jsonParse!DeniedCall(
+		`{"tool_name":"Bash","input":{"command":"pwd","timeout":1000}}`);
+	assert(shell.tool_name == "Bash");
+	assert(shell.input.json == `{"command":"pwd","timeout":1000}`);
+	assert(jsonParse!RetryCommandInput(shell.input.json).command == "pwd");
+
+	auto edit = jsonParse!DeniedCall(`{"tool_name":"Edit","input":{"path":"README.md"}}`);
+	assert(jsonParse!RetryCommandInput(edit.input.json).command is null);
+	assert(jsonParse!DeniedCall(`{"input":{},"extra":true}`).tool_name is null);
+	assertThrown(jsonParse!DeniedCall(`{"tool_name":[],"input":{}}`));
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto response = jsonParse!AskUserQuestionResponse(
+		`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[],"customText":"East"}]}`);
+	assert(response.answers == [
+		AskUserQuestionSubmittedAnswer(["West"]),
+		AskUserQuestionSubmittedAnswer([], "East"),
+	]);
+	assert(response.error is null);
+	assert(jsonParse!AskUserQuestionResponse(`{"error":"Refused"}`).error == "Refused");
+	assertThrown(jsonParse!AskUserQuestionResponse(`{"answers":[],"extra":true}`));
+	assertThrown(jsonParse!AskUserQuestionResponse(`{"answers":[{"selectedOptions":[],"extra":true}]}`));
+	assertThrown(jsonParse!AskUserQuestionResponse(`{"answers":[{"customText":"East"}]}`));
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto allowed = jsonParse!PermissionPromptResponse(`{"behavior":"allow"}`);
+	assert(allowed.behavior == PermissionPromptBehavior.allow && allowed.message is null);
+	auto denied = jsonParse!PermissionPromptResponse(`{"behavior":"deny","message":"User declined"}`);
+	assert(denied.behavior == PermissionPromptBehavior.deny && denied.message == "User declined");
+	assertThrown(jsonParse!PermissionPromptResponse(`{"message":"User declined"}`));
+	assertThrown(jsonParse!PermissionPromptResponse(`{"behavior":"ask"}`));
+	assertThrown(jsonParse!PermissionPromptResponse(`{"behavior":"allow","extra":true}`));
+}
+
 struct SetDraftRequest
 {
 	string type = "set_draft";
 	int tid = -1;
 	@JSONOptional string content;
 	@JSONOptional string correlation_id;
-	@JSONOptional string trigger;
+	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 }
 
 struct RemoveDraftImagesRequest

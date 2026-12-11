@@ -216,7 +216,8 @@ alias ServerControlMessages = AliasSeq!(
 	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage);
 alias BrowserRequests = AliasSeq!(RequestHistory, SetDraftRequest, RemoveDraftImagesRequest,
-	SetAskUserDraftRequest, SetPermissionDraftRequest);
+	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
+	AskUserQuestionResponse, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse);
 
@@ -317,7 +318,7 @@ string generateAll() pure
 {
 	string out_;
 
-	static foreach (E; DepEnums)
+	static foreach (E; AliasSeq!(DepEnums, WsRequestType, DraftSaveTrigger))
 		out_ ~= generateEnum!E() ~ "\n";
 
 	// Dependency structs first (so they're declared before event structs reference them)

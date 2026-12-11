@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
-import type { AgnosticEvent, UserContentBlock } from "../../web/src/protocol";
+import type { AgnosticEvent, ContentBlock } from "../../web/src/protocol";
 import {
   extractResultText,
   getCydoTaskResultItems,
@@ -375,7 +375,7 @@ async function acceptedSteer(
   client: HarnessClient,
   tid: number,
   prompt: string,
-  attachments?: UserContentBlock[],
+  attachments?: ContentBlock[],
 ) {
   const correlation = client.sendMessage(tid, prompt, attachments);
   await client.waitFor(`agent acceptance of ${prompt}`, () =>

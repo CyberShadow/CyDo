@@ -8,30 +8,40 @@ import {
   taskDetailsToggle,
 } from "./fixtures";
 import type { Page } from "./fixtures";
+import type {
+  DraftUpdatedMessage,
+  FocusHintMessage,
+  ItemStartedEvent,
+  ProjectTaskTypesListMessage,
+  SequencedUserReceipt,
+  TaskListEntry,
+  TasksListMessage,
+  TaskUpdatedMessage,
+  WsMessage,
+} from "../../web/src/protocol";
 
 type SocketMessage = string | Buffer;
 
-type ControlFrame = {
-  type?: string;
-  complete?: boolean;
-  tid?: number;
-  from_tid?: number;
-  to_tid?: number;
-  correlation_id?: string;
-  browser_nonce?: string;
-  unconfirmedUserEvent?: { item_type?: string };
-  content?: unknown;
-  new_draft?: string;
-  entry_point?: string;
-  agent_name?: string;
-  selection_overrides?: { effort?: string };
-  title?: string;
-  entry_points?: unknown;
-  task?: {
-    tid?: number;
-    draft?: string;
-  };
-};
+type ControlFrame = Partial<
+  Pick<
+    WsMessage,
+    "type" | "tid" | "correlation_id" | "content" | "entry_point" | "agent_name"
+  > &
+    Pick<WsMessage, "selection_overrides" | "title"> &
+    Pick<TasksListMessage, "complete"> &
+    Pick<FocusHintMessage, "from_tid" | "to_tid"> &
+    Pick<SequencedUserReceipt, "browser_nonce"> &
+    Pick<DraftUpdatedMessage, "new_draft"> &
+    Pick<ProjectTaskTypesListMessage, "entry_points"> & {
+      [K in keyof Pick<SequencedUserReceipt, "unconfirmedUserEvent">]: Partial<
+        Pick<ItemStartedEvent, "item_type">
+      >;
+    } & {
+      [K in keyof Pick<TaskUpdatedMessage, "task">]: Partial<
+        Pick<TaskListEntry, "tid" | "draft">
+      >;
+    }
+>;
 
 type CreateRequest = {
   correlationId: string | null;
