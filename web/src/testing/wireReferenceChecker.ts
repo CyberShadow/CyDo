@@ -13,19 +13,26 @@ import {
   type HistoryReferenceField,
   type HistoryReferenceKind,
 } from "../historyReferenceTargets";
-import type { AgnosticEvent } from "../protocol";
+import type {
+  AgnosticEvent,
+  SequencedUserReceipt,
+  TaskEventSeqEnvelope,
+} from "../protocol";
 
-export interface WireReferenceFrame {
-  seq: number;
-  event?: AgnosticEvent;
-  unconfirmedUserEvent?: AgnosticEvent;
-  browser_nonce?: string;
-  native_uuid?: string;
-  correlation_id?: string;
-  base?: number | null;
-  anchor_base?: number | null;
-  launcher_base?: number | null;
-}
+export type WireReferenceFrame = Omit<
+  TaskEventSeqEnvelope,
+  "tid" | "ts" | "event"
+> &
+  Partial<
+    Pick<TaskEventSeqEnvelope, "event"> &
+      Pick<
+        SequencedUserReceipt,
+        | "unconfirmedUserEvent"
+        | "browser_nonce"
+        | "native_uuid"
+        | "correlation_id"
+      >
+  >;
 
 type Start = Extract<AgnosticEvent, { type: "item/started" }>;
 

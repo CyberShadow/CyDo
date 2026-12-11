@@ -1,7 +1,9 @@
 import { serverEndpoints } from "../serverEndpoints";
 import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type {
-  AgnosticEvent,
+  TaskEventEnvelope,
+  TaskEventSeqEnvelope,
+  TaskHistoryBoundaryReplacedEnvelope,
   AskUserQuestionDraftAnswer,
   AskUserQuestionSubmittedAnswer,
   PermissionPromptDraft,
@@ -22,13 +24,9 @@ import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
 
 type ReceivedFrame =
-  | { tid: number; event: AgnosticEvent; seq?: number }
-  | {
-      type: "task_history_boundary_replaced";
-      tid: number;
-      seq: number;
-      event: AgnosticEvent;
-    }
+  | (Pick<TaskEventEnvelope, "tid" | "event"> &
+      Partial<Pick<TaskEventSeqEnvelope, "seq">>)
+  | Omit<TaskHistoryBoundaryReplacedEnvelope, "ts">
   | ControlMessage;
 
 export class HarnessClient {

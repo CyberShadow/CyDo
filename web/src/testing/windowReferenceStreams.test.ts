@@ -10,16 +10,12 @@ import {
   transcript,
   type HistoryOperation,
 } from "../historyWindowTestHelpers";
-import type { AgnosticEvent } from "../protocol";
+import type { AgnosticEvent, TaskEventSeqEnvelope } from "../protocol";
 import { makeTaskState } from "../types";
 import fixture from "./window-reference-streams.json";
 
-interface Frame {
-  seq: number;
-  event: object;
-  base?: number | null;
-  anchor_base?: number | null;
-}
+type Frame = Pick<TaskEventSeqEnvelope, "seq" | "base" | "anchor_base"> &
+  Record<Extract<keyof TaskEventSeqEnvelope, "event">, object>;
 
 const streams = fixture.map(({ name, driver, frames, cuts }) => ({
   name,

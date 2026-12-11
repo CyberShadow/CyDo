@@ -10,7 +10,7 @@ import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
 	tryMatchTemplate, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch;
-import cydo.protocol : translatedEventAs;
+import cydo.protocol : CydoMeta, CydoMetaSeverity, translatedEventAs;
 version (unittest) import cydo.protocol : translatedEventHead, translatedEventParses;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 
@@ -26,17 +26,8 @@ struct SystemMessageNormalizerHost
 }
 
 string buildCydoMeta(string label, string[string] vars = null,
-	string bodyVar = null, bool bodyMarkdown = false, string severity = null)
+	string bodyVar = null, bool bodyMarkdown = false, CydoMetaSeverity severity = CydoMetaSeverity.none)
 {
-	struct CydoMeta
-	{
-		string label;
-		@JSONOptional string[string] vars;
-		@JSONOptional string bodyVar;
-		@JSONOptional bool bodyMarkdown;
-		@JSONOptional string severity;
-	}
-
 	CydoMeta meta;
 	meta.label = label;
 	meta.vars = vars;

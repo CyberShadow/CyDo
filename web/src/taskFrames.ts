@@ -1,3 +1,4 @@
+import type { ItemStartedEvent } from "./protocol";
 import { matchesHistoryReceipt } from "./historyReferenceTargets";
 import { browserSubmissionMessageId, mintMessageId } from "./messageId";
 import type { HistoryReferences } from "./frameDispatch";
@@ -38,7 +39,6 @@ import { browserSubmissionNonce } from "./userText";
 import { WriteBatch } from "./writeBatch";
 import {
   makeTaskState,
-  type CydoMeta,
   type DisplayMessage,
   type HistoryRequestKind,
   type TaskState,
@@ -698,8 +698,9 @@ export function reduceUnconfirmedUserMessageIn(
     return next;
   }
 
-  const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
-  const content = ((msg as Record<string, unknown>).content as
+  const receiptEvent = msg as Partial<ItemStartedEvent>;
+  const meta = receiptEvent.meta;
+  const content = (receiptEvent.content as
     | AssistantContentBlock[]
     | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
 

@@ -68,6 +68,29 @@ template getJSONName(alias sym)
 	}();
 }
 
+template fieldTypeName(T, alias field)
+{
+	static if (hasUDA!(field, TSType))
+	{
+		static assert(is(T == JSONFragment), "@TSType requires a JSONFragment field");
+		enum fieldTypeName = (){
+			foreach (attr; __traits(getAttributes, field))
+				static if (is(typeof(attr) == TSType))
+					return attr.text;
+			assert(false);
+		}();
+	}
+	else
+		enum fieldTypeName = tsTypeName!T;
+}
+
+private struct InvalidTSTypeField
+{
+	@TSType("number") string value;
+}
+
+static assert(!__traits(compiles, fieldTypeName!(string, InvalidTSTypeField.tupleof[0])));
+
 // ---------------------------------------------------------------------------
 // Automatic struct discovery
 // ---------------------------------------------------------------------------
@@ -173,7 +196,9 @@ template collectDependencies(Structs...)
 		alias collectDependencies = collectDependencies!(Structs, Added);
 }
 
-alias RootStructs = AliasSeq!(EventStructs, RequestHistory);
+alias TaskEnvelopes = AliasSeq!(TaskEventEnvelope, TaskEventSeqEnvelope,
+	TaskHistoryBoundaryReplacedEnvelope, UnconfirmedUserEventEnvelope, SequencedUserReceipt);
+alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes, RequestHistory);
 alias EmittedStructs = collectDependencies!RootStructs;
 
 private template isDependencyStruct(T)
@@ -204,6 +229,11 @@ string generateStruct(S)() pure
 	static foreach (i, FT; Fields!S)
 	{{
 		enum fname = FieldNameTuple!S[i];
+		enum fieldType = fieldTypeName!(FT, S.tupleof[i]);
+		static if (is(FT == enum) && hasUDA!(S.tupleof[i], JSONOptional))
+			enum tsType = "Exclude<" ~ fieldType ~ ", \"" ~ (S.init.tupleof[i]).to!string ~ "\">";
+		else
+			enum tsType = fieldType;
 
 		// JSONExtras — emit as index signature at end, skip the field itself
 		static if (is(FT == JSONExtras))
@@ -211,7 +241,7 @@ string generateStruct(S)() pure
 			hasExtras = true;
 		}
 		// `extras` fields of type JSONFragment carry opaque key/value pairs (always an object).
-		else static if (is(FT == JSONFragment) && fname == "extras")
+		else static if (is(FT == JSONFragment) && fname == "extras" && !hasUDA!(S.tupleof[i], TSType))
 		{
 			out_ ~= "  extras?: Record<string, unknown>;\n";
 		}
@@ -221,7 +251,6 @@ string generateStruct(S)() pure
 			enum jsonName = getJSONName!(S.tupleof[i]);
 			enum fieldKey = (jsonName !is null && jsonName.length > 0) ? jsonName : fname;
 			enum optional = hasUDA!(S.tupleof[i], JSONOptional);
-			enum tsType = tsTypeName!FT;
 
 			// Emit string `type` field as a literal type if it has a non-empty default
 			static if (is(FT == string) && fname == "type")
@@ -311,8 +340,14 @@ string generateAll() pure
 	out_ ~= generateStruct!TaskPromptsMessage() ~ "\n";
 
 	// Event structs
-	static foreach (S; EventStructs)
+	static foreach (S; AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes))
 		out_ ~= generateStruct!S() ~ "\n";
+
+	out_ ~= "export type AgnosticEvent = StopHookSummary";
+	static foreach (S; EventStructs)
+		static if (!is(S == BrowserSubmissionDuplicateEvent) && !is(S == BrowserSubmissionRejectedEvent))
+			out_ ~= " | " ~ S.stringof;
+	out_ ~= ";\n\n";
 
 	return out_;
 }
@@ -321,6 +356,14 @@ string generateAll() pure
 enum protocolTypeScript = generateAll();
 static assert(protocolTypeScript.indexOf(`export type TaskDiagnosticSeverity = "info" | "warning" | "error";`) >= 0);
 static assert(protocolTypeScript.indexOf("severity: TaskDiagnosticSeverity;") >= 0);
+
+private enum OptionalEnumValues : string { added = "added", deleted = "deleted" }
+private struct OptionalEnumDefault
+{
+	@JSONOptional OptionalEnumValues value = OptionalEnumValues.deleted;
+}
+static assert(generateStruct!OptionalEnumDefault().indexOf(
+	`value?: Exclude<OptionalEnumValues, "deleted">;`) >= 0);
 
 private enum CodegenTestEnum : string { added = "A", deleted = "D" }
 static assert(generateEnum!CodegenTestEnum() == "export type CodegenTestEnum = \"added\" | \"deleted\";\n");

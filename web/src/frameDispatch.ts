@@ -1,6 +1,12 @@
 import { historyReferenceTargets } from "./historyReferenceTargets";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
-import type { AgnosticEvent, ControlMessage } from "./protocol";
+import type {
+  AgnosticEvent,
+  ControlMessage,
+  SequencedUserReceipt,
+  TaskEventSeqEnvelope,
+  TaskHistoryBoundaryReplacedEnvelope,
+} from "./protocol";
 
 function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
   if (
@@ -55,11 +61,11 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
   });
 }
 
-export interface HistoryReferences {
-  base?: number | null;
-  anchorBase?: number | null;
-  launcherBase?: number | null;
-}
+export type HistoryReferences = {
+  base?: TaskEventSeqEnvelope["base"];
+  anchorBase?: TaskEventSeqEnvelope["anchor_base"];
+  launcherBase?: TaskEventSeqEnvelope["launcher_base"];
+};
 
 type ReferenceRule = "absent" | "nullable" | "non-null";
 
@@ -196,24 +202,26 @@ export function dispatchServerFrame(
   handlers: FrameHandlers,
   gate?: ServerFrameGate,
 ) {
-  const seq = typeof raw.seq === "number" ? raw.seq : undefined;
+  const envelope = raw as Partial<TaskEventSeqEnvelope>;
+  const userReceipt = raw as Partial<SequencedUserReceipt>;
+  const seq = typeof envelope.seq === "number" ? envelope.seq : undefined;
   const refs: HistoryReferences | undefined =
     "base" in raw || "anchor_base" in raw || "launcher_base" in raw
       ? {
-          base: readBase(raw.base, "base"),
-          anchorBase: readBase(raw.anchor_base, "anchor_base"),
-          launcherBase: readBase(raw.launcher_base, "launcher_base"),
+          base: readBase(envelope.base, "base"),
+          anchorBase: readBase(envelope.anchor_base, "anchor_base"),
+          launcherBase: readBase(envelope.launcher_base, "launcher_base"),
         }
       : undefined;
-  const tid = raw.tid;
+  const tid = envelope.tid;
   const taskEnvelope = raw.type === undefined && typeof tid === "number";
   const ordinary =
     taskEnvelope && !("unconfirmedUserEvent" in raw)
-      ? (raw.event as AgnosticEvent | undefined)
+      ? envelope.event
       : undefined;
   const receipt = taskEnvelope && "unconfirmedUserEvent" in raw;
   const browserNonce = receipt
-    ? validateBrowserNonce(raw.browser_nonce)
+    ? validateBrowserNonce(userReceipt.browser_nonce)
     : undefined;
   if (
     ordinary?.type === "item/started" &&
@@ -223,7 +231,9 @@ export function dispatchServerFrame(
   if (raw.type === "cydo/submission_duplicate")
     validateBrowserNonce(raw.browser_nonce);
   const nativeUuid =
-    typeof raw.native_uuid === "string" ? raw.native_uuid : undefined;
+    typeof userReceipt.native_uuid === "string"
+      ? userReceipt.native_uuid
+      : undefined;
   validateHistoryReferences(
     receipt && (browserNonce || nativeUuid) ? "receipt" : ordinary,
     seq,
@@ -241,18 +251,21 @@ export function dispatchServerFrame(
       throw new Error("Invalid tasks list message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "task_history_boundary_replaced") {
+    const replacement = raw as Partial<TaskHistoryBoundaryReplacedEnvelope>;
     if (
-      typeof raw.tid !== "number" ||
-      typeof raw.seq !== "number" ||
-      !raw.event
+      typeof replacement.tid !== "number" ||
+      typeof replacement.seq !== "number" ||
+      !replacement.event
     )
       throw new Error("Invalid task replacement envelope");
     if (!accept()) return;
     handlers.onHistoryBoundaryReplaced?.(
-      raw.tid,
-      raw.event as AgnosticEvent,
-      raw.seq,
-      typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined,
+      replacement.tid,
+      replacement.event,
+      replacement.seq,
+      typeof replacement.ts === "number" && replacement.ts !== 0
+        ? replacement.ts
+        : undefined,
     );
   } else if (raw.type === "history_operations") {
     if (!isHistoryOperationsMessage(raw))
@@ -295,7 +308,7 @@ export function dispatchServerFrame(
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (taskEnvelope) {
     if (receipt) {
-      if (typeof raw.seq !== "number") {
+      if (typeof userReceipt.seq !== "number") {
         if (!accept(null)) return;
         handlers.reportClientError(
           "Unconfirmed user event is missing its sequence",
@@ -306,17 +319,21 @@ export function dispatchServerFrame(
       if (!accept()) return;
       handlers.onUnconfirmedUserMessage?.(
         tid,
-        raw.unconfirmedUserEvent as AgnosticEvent,
+        userReceipt.unconfirmedUserEvent as AgnosticEvent,
         browserNonce,
         nativeUuid,
-        raw.agent_acked === true,
-        raw.seq,
-        typeof raw.correlation_id === "string" ? raw.correlation_id : undefined,
+        userReceipt.agent_acked === true,
+        userReceipt.seq,
+        typeof userReceipt.correlation_id === "string"
+          ? userReceipt.correlation_id
+          : undefined,
         refs?.base,
       );
     } else if (ordinary) {
       const ts =
-        typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined;
+        typeof envelope.ts === "number" && envelope.ts !== 0
+          ? envelope.ts
+          : undefined;
       if (accept()) handlers.onTaskMessage?.(tid, ordinary, seq, ts, refs);
     } else {
       if (!accept(null)) return;

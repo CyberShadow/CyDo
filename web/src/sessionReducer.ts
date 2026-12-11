@@ -1,3 +1,4 @@
+import type { StopHookSummary } from "./protocol";
 // Pure task state reducers — no React dependency.
 //
 // Mutate only values owned by the current write batch, acquiring the parent
@@ -19,7 +20,6 @@ import type {
   FileEditSource,
   FileEditStatus,
   Block,
-  CydoMeta,
   ItemEnrichment,
 } from "./types";
 import type { HistoryBoundary } from "./types";
@@ -395,24 +395,21 @@ function reduceSystemStatus(
 function reduceStopHookSummary(
   b: WriteBatch,
   s: SessionState,
-  msg: {
-    hookCount: number;
-    hookInfos: Array<{ command: string; durationMs: number }>;
-    hookErrors: Array<unknown>;
-    preventedContinuation: boolean;
-    hasOutput: boolean;
-    [key: string]: unknown;
-  },
+  msg: StopHookSummary,
   seq?: number,
 ): SessionState {
   const parts: string[] = [];
   for (const hook of msg.hookInfos) {
-    parts.push(`${hook.command} (${hook.durationMs}ms)`);
+    parts.push(
+      typeof hook === "string"
+        ? "undefined (undefinedms)"
+        : `${hook.command} (${hook.durationMs}ms)`,
+    );
   }
   const summary = parts.join(", ");
   const prefix = msg.preventedContinuation
     ? "Stop hook prevented continuation"
-    : `Stop hook${msg.hookCount > 1 ? "s" : ""}`;
+    : `Stop hook${Number(msg.hookCount) > 1 ? "s" : ""}`;
   const text = `${prefix}: ${summary}`;
 
   const t = b.object(s);
@@ -1451,12 +1448,11 @@ export function replaceHistoryBoundaryIn(
     throw new Error(
       `History replacement matched ${rawMatches} raw contributions at seq ${seq}`,
     );
-  const existing = raw[rawIndex] as {
-    type?: string;
-    item_type?: string;
-    item_id?: string;
-    uuid?: string;
-  };
+  const existing = raw[rawIndex] as Partial<
+    Pick<AgnosticEvent, "type"> &
+      Pick<ItemStartedEvent, "item_type" | "item_id"> &
+      Pick<TurnStopEvent, "uuid">
+  >;
   const existingMatchesBoundary = isUserBoundary
     ? existing.type === "item/started" && existing.item_type === "user_message"
     : existing.type === "turn/stop";
@@ -1466,10 +1462,14 @@ export function replaceHistoryBoundaryIn(
     );
   if (
     isUserBoundary &&
-    existing.item_id !== (event as { item_id?: string }).item_id
+    existing.item_id !==
+      (event as Partial<Pick<ItemStartedEvent, "item_id">>).item_id
   )
     throw new Error("Replacement target item identity does not match");
-  if (!isUserBoundary && existing.uuid !== (event as { uuid?: string }).uuid)
+  if (
+    !isUserBoundary &&
+    existing.uuid !== (event as Pick<TurnStopEvent, "uuid">).uuid
+  )
     throw new Error("Replacement target turn identity does not match");
   const t = b.object(s);
   t.replacementEvents = b.map(t.replacementEvents);
@@ -1494,7 +1494,7 @@ function reduceItemStartedUserMessage(
       : [{ type: "text" as const, text: "" }];
 
   const eventNonce = event.browser_nonce;
-  const eventCydoMeta = (event as unknown as { meta?: CydoMeta }).meta;
+  const eventCydoMeta = event.meta;
   let state = s;
   const scope = {
     parent: event.parent_tool_use_id,

@@ -1,3 +1,4 @@
+import type { CydoMeta } from "./protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
 //
@@ -32,14 +33,7 @@ import type { PatchHunk } from "./lib/patches";
 
 export type { HistoryBoundary } from "./protocol";
 
-/** Metadata for system-generated user messages (prompt templates, nudges). */
-export interface CydoMeta {
-  label: string;
-  vars?: Record<string, string>;
-  bodyVar?: string;
-  bodyMarkdown?: boolean;
-  severity?: "info" | "error";
-}
+export type { CydoMeta } from "./protocol";
 
 export interface DisplayMessage {
   id: string;

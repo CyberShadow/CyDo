@@ -1,7 +1,14 @@
+import type {
+  AgnosticEvent,
+  TaskDiagnosticEvent,
+  TaskEventEnvelope,
+  TaskStartedEvent,
+  TaskUpdatedEvent,
+  TurnResultEvent,
+} from "../../web/src/protocol";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TaskDiagnosticEvent } from "../../web/src/generated/protocol";
 import {
   currentTaskTid,
   enterSession,
@@ -24,14 +31,8 @@ test(
   "a nested Claude subagent retains its read-only task through native revival and restart",
   { tag: "@claude-only" },
   async ({ page, agentType, backend }) => {
-    const observed: Array<{
-      tid: number;
-      event: {
-        type: string;
-        description?: string;
-        task_id?: string;
-        status?: string;
-      } & Partial<Pick<TaskDiagnosticEvent, "severity" | "subject" | "body">>;
+    const observed: Array<Pick<TaskEventEnvelope, "tid"> & {
+      event: Pick<AgnosticEvent, "type"> & Partial<Pick<TaskStartedEvent, "description" | "task_id">> & Pick<TaskUpdatedEvent, "status"> & Partial<Pick<TaskDiagnosticEvent, "severity" | "subject" | "body">>;
     }> = [];
     page.on("websocket", (socket) => {
       socket.on("framereceived", ({ payload }) => {
@@ -170,14 +171,8 @@ test(
   "interrupting a Claude subagent ends its run and lets its owner finish",
   { tag: "@claude-only" },
   async ({ page, agentType, backend }) => {
-    const observed: Array<{
-      tid: number;
-      event: {
-        type: string;
-        task_id?: string;
-        status?: string;
-        subtype?: string;
-      };
+    const observed: Array<Pick<TaskEventEnvelope, "tid"> & {
+      event: Pick<AgnosticEvent, "type"> & Partial<Pick<TaskUpdatedEvent, "task_id" | "status"> & Pick<TurnResultEvent, "subtype">>;
     }> = [];
     page.on("websocket", (socket) => {
       socket.on("framereceived", ({ payload }) => {

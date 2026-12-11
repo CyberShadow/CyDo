@@ -3,7 +3,7 @@
 import { TaskStore } from "./taskStore";
 import { useState, useEffect, useRef, useCallback } from "preact/hooks";
 import type { TaskManager, TypeInfo } from "./useSessionManager";
-import type { AgnosticEvent } from "./protocol";
+import type { SequencedUserReceipt, TaskEventSeqEnvelope } from "./protocol";
 import { makeTaskState } from "./types";
 import type { TaskState, TaskStatus } from "./types";
 import { dispatchServerFrame } from "./frameDispatch";
@@ -40,23 +40,7 @@ interface ExportTaskEntry {
   entry_point?: string;
 }
 
-type ExportEventEnvelope = { tid: number; seq: number } & (
-  | {
-      ts: number;
-      event: AgnosticEvent;
-      base?: number | null;
-      anchor_base?: number | null;
-      launcher_base?: number | null;
-    }
-  | {
-      unconfirmedUserEvent: AgnosticEvent;
-      base?: number | null;
-      browser_nonce?: string;
-      native_uuid?: string;
-      agent_acked?: boolean;
-      correlation_id?: string;
-    }
-);
+type ExportEventEnvelope = TaskEventSeqEnvelope | SequencedUserReceipt;
 
 interface ExportData {
   tasks: ExportTaskEntry[];
@@ -126,23 +110,21 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
     const batch = new WriteBatch();
     const events = data.events?.[String(entry.tid)] ?? [];
     for (const frame of events) {
-      dispatchServerFrame(frame, {
-        onTaskMessage: (_tid, event, seq, _ts, refs) => {
-          state = reduceTaskEventIn(batch, state, event, seq, undefined, refs);
-        },
-        onUnconfirmedUserMessage: (
-          _tid,
-          event,
-          nonce,
-          uuid,
-          acked,
-          seq,
-          correlation,
-          base,
-        ) => {
-          state = reduceUnconfirmedUserMessageIn(
-            batch,
-            state,
+      dispatchServerFrame(
+        { ...frame },
+        {
+          onTaskMessage: (_tid, event, seq, _ts, refs) => {
+            state = reduceTaskEventIn(
+              batch,
+              state,
+              event,
+              seq,
+              undefined,
+              refs,
+            );
+          },
+          onUnconfirmedUserMessage: (
+            _tid,
             event,
             nonce,
             uuid,
@@ -150,14 +132,26 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
             seq,
             correlation,
             base,
-          );
+          ) => {
+            state = reduceUnconfirmedUserMessageIn(
+              batch,
+              state,
+              event,
+              nonce,
+              uuid,
+              acked,
+              seq,
+              correlation,
+              base,
+            );
+          },
+          onHistoryBoundaryReplaced: null,
+          onControlMessage: null,
+          reportClientError: (message) => {
+            throw new Error(message);
+          },
         },
-        onHistoryBoundaryReplaced: null,
-        onControlMessage: null,
-        reportClientError: (message) => {
-          throw new Error(message);
-        },
-      });
+      );
     }
     batch.close();
     taskMap.set(state.uuid, state);

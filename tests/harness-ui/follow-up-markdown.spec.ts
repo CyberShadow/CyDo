@@ -1,6 +1,6 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 import type { Page } from "./fixtures";
-import type { AgnosticEvent } from "../../web/src/protocol";
+import type { AgnosticEvent, TaskEventEnvelope } from "../../web/src/protocol";
 
 // Follow-up bodies must be rendered as Markdown (agent-authored content).
 // This test drives the same parent→completed-child Ask flow as ask-answer.spec.ts
@@ -102,16 +102,13 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
   ).toBeVisible();
 });
 
-type ObservedEvent = { index: number; tid: number; event: AgnosticEvent };
+type ObservedEvent = Pick<TaskEventEnvelope, "tid" | "event"> & { index: number };
 
 function observeTaskEvents(page: Page): ObservedEvent[] {
   const events: ObservedEvent[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
-      const data = JSON.parse(frame.payload.toString()) as {
-        tid?: number;
-        event?: AgnosticEvent;
-      };
+      const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskEventEnvelope, "tid" | "event">>;
       if (typeof data.tid === "number" && data.event?.type) {
         events.push({ index: events.length, tid: data.tid, event: data.event });
       }

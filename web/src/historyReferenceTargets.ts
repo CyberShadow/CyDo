@@ -1,4 +1,9 @@
-import type { AgnosticEvent, ItemStartedEvent } from "./protocol";
+import type {
+  AgnosticEvent,
+  ItemStartedEvent,
+  TaskEventEnvelope,
+  TaskEventSeqEnvelope,
+} from "./protocol";
 
 export type HistoryReferenceKind =
   | "block"
@@ -14,7 +19,10 @@ interface Target {
   nullable: boolean;
 }
 
-export type HistoryReferenceField = "base" | "anchor_base" | "launcher_base";
+export type HistoryReferenceField = Exclude<
+  keyof TaskEventSeqEnvelope,
+  keyof TaskEventEnvelope | "seq"
+>;
 
 export function isUserEcho(event: AgnosticEvent | undefined): boolean {
   return (

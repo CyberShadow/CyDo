@@ -4,6 +4,11 @@ import std.typecons : Nullable;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
+struct TSType
+{
+	string text;
+}
+
 version (unittest) size_t translatedEventParses;
 
 T translatedEventAs(T, C)(C[] translated) if (is(immutable C == immutable char))
@@ -277,7 +282,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 51;
+enum protocolRevision = 50;
 
 enum WorkspaceRouteSegment : string
 {
@@ -1069,6 +1074,32 @@ struct LocalCommandRecovery
 	@JSONOptional string command;
 }
 
+@JSONPartial struct HookInfo
+{
+	@JSONOptional JSONFragment command, durationMs;
+}
+
+enum StopHookSummarySubtype { stop_hook_summary }
+
+@JSONPartial struct StopHookSummary
+{
+	string type = "system";
+	StopHookSummarySubtype subtype;
+	@TSType("HookInfo[] | string") JSONFragment hookInfos;
+	@JSONOptional JSONFragment hookCount, hookErrors, preventedContinuation, hasOutput;
+}
+
+enum CydoMetaSeverity { none, info, error }
+
+struct CydoMeta
+{
+	string label;
+	@JSONOptional string[string] vars;
+	@JSONOptional string bodyVar;
+	@JSONOptional bool bodyMarkdown;
+	@JSONOptional CydoMetaSeverity severity;
+}
+
 struct ItemStartedEvent
 {
 	string type = "item/started";
@@ -1101,6 +1132,7 @@ struct ItemStartedEvent
 	/// Present only for submissions from a browser.
 	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
+	@JSONOptional CydoMeta meta;
 }
 
 /// item/delta — incremental content for the active item.
@@ -1506,7 +1538,7 @@ struct TaskEventEnvelope
 {
 	int tid;
 	long ts;           // AbsTime.stdTime; 0 = not available
-	JSONFragment event;
+	@TSType("AgnosticEvent") JSONFragment event;
 }
 
 struct Base
@@ -1557,10 +1589,10 @@ struct TaskEventSeqEnvelope
 	int tid;
 	int seq;
 	long ts;           // AbsTime.stdTime; 0 = not available
-	JSONFragment event;
-	@JSONOptional JSONFragment base;
-	@JSONOptional JSONFragment anchor_base;
-	@JSONOptional JSONFragment launcher_base;
+	@TSType("AgnosticEvent") JSONFragment event;
+	@JSONOptional @TSType("number | null") JSONFragment base;
+	@JSONOptional @TSType("number | null") JSONFragment anchor_base;
+	@JSONOptional @TSType("number | null") JSONFragment launcher_base;
 }
 
 TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
@@ -1585,7 +1617,7 @@ struct TaskHistoryBoundaryReplacedEnvelope
 	int tid;
 	int seq;
 	long ts;
-	JSONFragment event;
+	@TSType("AgnosticEvent") JSONFragment event;
 }
 
 /// Envelope for an unconfirmed user event broadcast.
@@ -1594,12 +1626,47 @@ struct TaskHistoryBoundaryReplacedEnvelope
 @JSONPartial struct UnconfirmedUserEventEnvelope
 {
 	int tid;
-	@JSONName("unconfirmedUserEvent") JSONFragment unconfirmedUserEvent;
+	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
 	/// Present only for submissions from a browser.
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
 	@JSONOptional bool agent_acked;
+}
+
+struct SequencedUserReceipt
+{
+	int tid;
+	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
+	@JSONOptional string correlation_id;
+	/// Present only for submissions from a browser.
+	@JSONOptional string browser_nonce;
+	@JSONOptional string native_uuid;
+	@JSONOptional bool agent_acked;
+	int seq;
+	@JSONOptional @TSType("number | null") JSONFragment base;
+}
+
+unittest
+{
+	auto envelope = UnconfirmedUserEventEnvelope(7,
+		JSONFragment(`{"type":"item/started","item_type":"user_message"}`),
+		"correlation", "browser", "native", true);
+	auto stored = toJson(envelope);
+
+	auto withBase = jsonParse!SequencedUserReceipt(sequencedUserReceipt(stored, 4, Base(2)));
+	assert(withBase.tid == envelope.tid);
+	assert(withBase.unconfirmedUserEvent.json == envelope.unconfirmedUserEvent.json);
+	assert(withBase.correlation_id == envelope.correlation_id);
+	assert(withBase.browser_nonce == envelope.browser_nonce);
+	assert(withBase.native_uuid == envelope.native_uuid);
+	assert(withBase.agent_acked);
+	assert(withBase.seq == 4);
+	assert(withBase.base.json == "2");
+
+	auto withoutBase = jsonParse!SequencedUserReceipt(sequencedUserReceipt(stored, 5, Base.init));
+	assert(withoutBase.seq == 5);
+	assert(withoutBase.base.json is null);
 }
 
 // ── Permission response structs ────────────────────────────────────────────

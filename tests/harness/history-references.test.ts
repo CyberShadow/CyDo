@@ -1,23 +1,25 @@
 import assert from "node:assert/strict";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { HarnessClient } from "../../web/src/headless/client";
-import type { AgnosticEvent } from "../../web/src/protocol";
+import type {
+  AgnosticEvent,
+  TaskEventSeqEnvelope,
+  SequencedUserReceipt,
+} from "../../web/src/protocol";
 import { createWireReferenceChecker } from "../../web/src/testing/wireReferenceChecker";
 import { harnessTest } from "../lib/harness";
 import { claudeHasEnqueued } from "../lib/history";
 
-type StoredFrame = {
-  tid: number;
-  browser_nonce?: string;
-  native_uuid?: string;
-  seq: number;
-  base?: number | null;
-  anchor_base?: number | null;
-  launcher_base?: number | null;
-} & (
-  | { event: AgnosticEvent; unconfirmedUserEvent?: never }
-  | { unconfirmedUserEvent: AgnosticEvent; event?: never }
-);
+type StoredFrame =
+  | (Omit<TaskEventSeqEnvelope, "ts"> & {
+      unconfirmedUserEvent?: never;
+    } & Partial<Pick<SequencedUserReceipt, "browser_nonce" | "native_uuid">>)
+  | (SequencedUserReceipt & { event?: never } & Partial<
+        Pick<
+          TaskEventSeqEnvelope,
+          "anchor_base" | "launcher_base"
+        >
+      >);
 
 function storedFrames(frames: readonly Record<string, unknown>[]) {
   const envelopes = frames.filter(

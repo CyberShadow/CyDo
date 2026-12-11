@@ -3,6 +3,8 @@ import {
   expectUniqueMessageIds,
   userReferenceIdentityDifferences,
 } from "./compareWindowIds";
+import type { WireReferenceFrame } from "./wireReferenceChecker";
+import type { SequencedUserReceipt } from "../protocol";
 import { expect, it } from "vitest";
 import {
   append,
@@ -15,16 +17,14 @@ import { makeTaskState, type TaskState } from "../types";
 import { replayReferenceRecorder } from "./replayReferences";
 import streams from "./user-reference-streams.json";
 
-interface FixtureFrame {
-  seq: number;
-  base?: number | null;
-  event?: object;
-  unconfirmedUserEvent?: object;
-  browser_nonce?: string;
-  native_uuid?: string;
-  correlation_id?: string;
-  agent_acked?: boolean;
-}
+type FixtureFrame = Omit<WireReferenceFrame, "event" | "unconfirmedUserEvent"> &
+  Partial<
+    Record<
+      Extract<keyof WireReferenceFrame, "event" | "unconfirmedUserEvent">,
+      object
+    >
+  > &
+  Pick<SequencedUserReceipt, "agent_acked">;
 
 const fixtures: {
   name: string;

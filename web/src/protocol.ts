@@ -1,4 +1,8 @@
-import type { DraftImageList } from "./generated/protocol";
+import type {
+  AgnosticEvent,
+  DraftImageList,
+  TaskEventEnvelope,
+} from "./generated/protocol";
 
 // Agent-agnostic protocol types.
 //
@@ -10,6 +14,13 @@ import type { DraftImageList } from "./generated/protocol";
 // ---------------------------------------------------------------------------
 
 export type {
+  AgnosticEvent,
+  CydoMeta,
+  StopHookSummary,
+  TaskEventEnvelope,
+  TaskEventSeqEnvelope,
+  TaskHistoryBoundaryReplacedEnvelope,
+  SequencedUserReceipt,
   AgentUsageMessage,
   AgentUsageMeasureMessage,
   AgentUsageRowMessage,
@@ -98,37 +109,15 @@ import type {
   SessionInitEvent,
   SessionMetadataEvent,
   SessionStatusEvent,
-  TurnWorkingEvent,
   SessionCompactedEvent,
   TurnResultEvent,
   SessionSummaryEvent,
-  SessionCostEvent,
   SessionRateLimitEvent,
   TaskStartedEvent,
   TaskNotificationEvent,
-  TaskUpdatedEvent,
-  TurnRetractedEvent,
   ControlResponseEvent,
   ProcessStderrEvent,
   ProcessExitEvent,
-  TaskDiagnosticEvent,
-  AgentNoticeEvent,
-  AgentContextEvent,
-  CommandOutputEvent,
-  ItemStartedEvent,
-  ItemDeltaEvent,
-  ItemAbandonedEvent,
-  ItemCompletedEvent,
-  ItemResultEvent,
-  ItemDeniedEvent,
-  ItemPermissionEvent,
-  TurnStopEvent,
-  TurnDeltaEvent,
-  UserMessageConsumedEvent,
-  UserMessageOriginEvent,
-  AgentUnrecognizedEvent,
-  CydoItemEnrichedEvent,
-  CydoTaskWaitingEvent,
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsMessage,
@@ -179,64 +168,7 @@ export interface UserContentBlock {
   [key: string]: unknown;
 }
 
-export interface SystemStopHookSummaryMessage {
-  type: "system";
-  subtype: "stop_hook_summary";
-  hookCount: number;
-  hookInfos: Array<{
-    command: string;
-    durationMs: number;
-    [key: string]: unknown;
-  }>;
-  hookErrors: Array<unknown>;
-  preventedContinuation: boolean;
-  hasOutput: boolean;
-  [key: string]: unknown;
-}
-
-// ---------------------------------------------------------------------------
-// Union event types
-// ---------------------------------------------------------------------------
-
-// Agent-agnostic event union (live stream + JSONL history)
-export type AgnosticEvent =
-  | SessionInitEvent
-  | SessionMetadataEvent
-  | SessionStatusEvent
-  | TurnWorkingEvent
-  | SessionCompactedEvent
-  | SystemStopHookSummaryMessage
-  | TaskStartedEvent
-  | TaskNotificationEvent
-  | TaskUpdatedEvent
-  | TurnRetractedEvent
-  | TurnResultEvent
-  | SessionSummaryEvent
-  | SessionCostEvent
-  | SessionRateLimitEvent
-  | ItemStartedEvent
-  | ItemDeltaEvent
-  | ItemAbandonedEvent
-  | ItemCompletedEvent
-  | ItemResultEvent
-  | ItemDeniedEvent
-  | ItemPermissionEvent
-  | TurnDeltaEvent
-  | TurnStopEvent
-  | UserMessageConsumedEvent
-  | UserMessageOriginEvent
-  | ControlResponseEvent
-  | ProcessExitEvent
-  | TaskDiagnosticEvent
-  | AgentNoticeEvent
-  | AgentContextEvent
-  | CommandOutputEvent
-  | ProcessStderrEvent
-  | AgentUnrecognizedEvent
-  | CydoItemEnrichedEvent
-  | CydoTaskWaitingEvent;
-
-export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
+export const agnosticEventTypes = {
   "session/init": true,
   "session/metadata": true,
   "session/status": true,
@@ -272,9 +204,9 @@ export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
   "agent/unrecognized": true,
   "cydo/item_enriched": true,
   "cydo/task_waiting": true,
-};
+} satisfies Record<AgnosticEvent["type"], true>;
 
-export type TaskMessage = { tid: number; event: AgnosticEvent };
+export type TaskMessage = Omit<TaskEventEnvelope, "ts">;
 
 // Control messages from our backend (not Claude Code) — plain interfaces
 export interface TaskCreatedMessage {

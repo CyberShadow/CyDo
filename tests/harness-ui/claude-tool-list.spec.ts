@@ -1,3 +1,4 @@
+import type { SessionInitEvent } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -46,7 +47,7 @@ test(
     const toolLists: string[][] = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
-        let data: { event?: { type?: string; tools?: string[] } };
+        let data: { event?: Partial<Pick<SessionInitEvent, "type" | "tools">> };
         try {
           data = JSON.parse(frame.payload.toString());
         } catch {

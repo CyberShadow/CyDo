@@ -8049,19 +8049,6 @@ unittest
 
 private string translateStopHookSummary(string rawLine)
 {
-	@JSONPartial static struct HookInfo
-	{
-		@JSONOptional JSONFragment command, durationMs;
-	}
-
-	@JSONPartial static struct StopHookSummary
-	{
-		string type;
-		string subtype;
-		JSONFragment hookInfos;
-		@JSONOptional JSONFragment hookCount, hookErrors, preventedContinuation, hasOutput;
-	}
-
 	try
 	{
 		auto summary = jsonParse!StopHookSummary(rawLine);

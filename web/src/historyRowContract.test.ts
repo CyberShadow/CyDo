@@ -1,3 +1,5 @@
+import type { WireReferenceFrame } from "./testing/wireReferenceChecker";
+import type { SequencedUserReceipt } from "./protocol";
 import userReferenceStreams from "./testing/user-reference-streams.json";
 import {
   applyTaskControl,
@@ -342,16 +344,17 @@ it("Load all closes Copilot's historically outstanding nested tools", () => {
   expect(expanded.messages.filter((row) => row.streaming)).toEqual([]);
 });
 
-interface UserReferenceFrame {
-  seq: number;
-  base?: number | null;
-  event?: object;
-  unconfirmedUserEvent?: object;
-  browser_nonce?: string;
-  correlation_id?: string;
-  native_uuid?: string;
-  agent_acked?: boolean;
-}
+type UserReferenceFrame = Omit<
+  WireReferenceFrame,
+  "event" | "unconfirmedUserEvent"
+> &
+  Partial<
+    Record<
+      Extract<keyof WireReferenceFrame, "event" | "unconfirmedUserEvent">,
+      object
+    >
+  > &
+  Pick<SequencedUserReceipt, "agent_acked">;
 
 const receiptStreams: {
   name: string;
