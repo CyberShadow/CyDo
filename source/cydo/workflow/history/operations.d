@@ -15,8 +15,8 @@ CompactionMechanism compactionMechanism(AgentDriver driver)
 	{
 	case AgentDriver.claude: return CompactionMechanism.claude_command;
 	case AgentDriver.codex: return CompactionMechanism.codex_native;
+	case AgentDriver.pi: return CompactionMechanism.pi_native;
 	case AgentDriver.copilot:
-	case AgentDriver.pi:
 	case AgentDriver.agy: return CompactionMechanism.none;
 	}
 }
@@ -343,7 +343,7 @@ unittest
 	assert(compactionMechanism(AgentDriver.claude) == CompactionMechanism.claude_command);
 	assert(compactionMechanism(AgentDriver.codex) == CompactionMechanism.codex_native);
 	assert(compactionMechanism(AgentDriver.copilot) == CompactionMechanism.none);
-	assert(compactionMechanism(AgentDriver.pi) == CompactionMechanism.none);
+	assert(compactionMechanism(AgentDriver.pi) == CompactionMechanism.pi_native);
 	HistoryOperations operations;
 	assert("compact" !in parseJSON(toJson(operations)).object);
 	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude), true, true);

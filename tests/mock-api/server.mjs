@@ -1826,6 +1826,19 @@ function handleMessages(req, res) {
       matchPattern(userText).type === "stall"
     ) return;
 
+    if (
+      piServer && res.socket?.server === piServer &&
+      userText?.startsWith("<conversation>") &&
+      userText.includes("Create a structured context checkpoint summary")
+    ) {
+      if (userText.includes("COMPACT_FAILURE_FIXTURE")) {
+        piProviderError(res, 400, "invalid_request_error", "COMPACT_PROBE_REFUSED");
+      } else {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        streamTextResponse(res, "Pi compaction summary", model);
+      }
+      return;
+    }
     const fixturePrompt = interruptedReplyPrompt(userText);
     if (
       piServer && res.socket?.server === piServer && parsed.tools?.length &&

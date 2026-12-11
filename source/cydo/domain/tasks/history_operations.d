@@ -19,7 +19,7 @@ struct HistoryOperationKinds
 }
 
 /// How the task's agent compacts its context on request.
-enum CompactionMechanism { none, claude_command, codex_native }
+enum CompactionMechanism { none, claude_command, codex_native, pi_native }
 
 struct CompactOperation
 {

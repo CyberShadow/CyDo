@@ -105,6 +105,7 @@ import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
+import cydo.agent.drivers.pi.session : PiSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
@@ -4222,6 +4223,11 @@ class App
 					}
 				}).except(&failFast).ignoreResult();
 		}
+		else if (auto pi = cast(PiSession) target)
+		{
+			assert(operation.mechanism == CompactionMechanism.pi_native);
+			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), &refuse);
+		}
 		else
 		{
 			auto codex = cast(CodexSession) target;
@@ -4233,9 +4239,15 @@ class App
 	package(cydo.server) void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
 		void delegate(string) refuse)
 	{
-		codex.compactThread().then(() {
+		acceptNativeCompaction(tid, codex, claim, codex.compactThread(), refuse);
+	}
+
+	private void acceptNativeCompaction(int tid, AgentSession session, TurnClaim claim,
+		Promise!void acceptance, void delegate(string) refuse)
+	{
+		acceptance.then(() {
 			// The output barrier keeps exit and unmapping behind acceptance.
-			assert(sessionForTask(tid) is codex, "Compact acceptance lost its mapped session");
+			assert(sessionForTask(tid) is session, "Compact acceptance lost its mapped session");
 			tasks[tid].turns.accept(claim);
 			if (!taskSessionRunner.sessionEnding(tid))
 				activateRunningTurn(tid, false);
@@ -4915,9 +4927,11 @@ class App
 
 		auto target = sessionForTask(tid);
 		auto codex = cast(CodexSession) target;
+		auto pi = cast(PiSession) target;
 		auto binding = taskSessionRunner.liveHistoryBinding(tid, target);
 		const manual = (binding !is null && binding.manualClaudeCompaction)
-			|| (codex !is null && codex.manualCompactionInProgress);
+			|| (codex !is null && codex.manualCompactionInProgress)
+			|| (pi !is null && pi.manualCompactionInProgress);
 		Agent compactAgent;
 		if (manual)
 		{
@@ -7320,6 +7334,8 @@ class App
 			return CompactOperation(CompactionMechanism.claude_command, true, canCompact && claude.idle);
 		if (auto codex = cast(CodexSession) session)
 			return CompactOperation(CompactionMechanism.codex_native, false, canCompact && codex.threadIdle);
+		if (auto pi = cast(PiSession) session)
+			return CompactOperation(CompactionMechanism.pi_native, true, canCompact && pi.idle);
 		return CompactOperation.init;
 	}
 
@@ -7370,7 +7386,8 @@ class App
 			if (configured !is null)
 			{
 				auto mechanism = compactionMechanism(configured.driver);
-				operations.compact = CompactOperation(mechanism, mechanism == CompactionMechanism.claude_command, false);
+				operations.compact = CompactOperation(mechanism,
+					mechanism == CompactionMechanism.claude_command || mechanism == CompactionMechanism.pi_native, false);
 			}
 		}
 		if (auto codex = cast(CodexSession) session)

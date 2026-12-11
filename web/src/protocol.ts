@@ -422,7 +422,10 @@ export interface HistoryOperationKinds {
   provisional_user?: HistoryOperationMechanism;
   agent_turn?: HistoryOperationMechanism;
 }
-export type CompactionMechanism = "claude_command" | "codex_native";
+export type CompactionMechanism =
+  | "claude_command"
+  | "codex_native"
+  | "pi_native";
 export interface CompactOperation {
   mechanism: CompactionMechanism;
   instructions?: boolean;

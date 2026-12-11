@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -21,6 +21,7 @@ import {
 const boundary = ".compact-boundary-message";
 const initialReply = "before-manual-compact";
 const followUpReply = "after-manual-compact";
+const piRetainedReply = "retained-pi-context";
 const notReady =
   "Context can only be compacted while the agent is running and idle";
 const followUpPrompt = `Please reply with "${followUpReply}"`;
@@ -39,7 +40,32 @@ function waitForCompactReady(
   );
 }
 
-async function startIdleTask(client: HarnessClient, agentType: string) {
+function shortenPiCompactionWindow() {
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  assert.ok(agentDir, "PI_CODING_AGENT_DIR is required");
+  const path = join(agentDir, "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  writeFileSync(
+    path,
+    JSON.stringify({ ...settings, compaction: { keepRecentTokens: 12 } }),
+  );
+}
+
+async function addPiCompactionHistory(client: HarnessClient, tid: number) {
+  // A second turn leaves Pi an earlier complete turn to summarize.
+  client.sendMessage(tid, `Please reply with "${piRetainedReply}"`);
+  await expect(
+    lastAssistantText(taskView(client, tid), piRetainedReply),
+  ).toBeVisible();
+  await client.waitForTurnIdle(tid);
+}
+
+async function startIdleTask(
+  client: HarnessClient,
+  agentType: string,
+  withCompactionHistory = false,
+) {
+  if (withCompactionHistory && agentType === "pi") shortenPiCompactionWindow();
   const tid = await client.createTask(
     agentType,
     `Please reply with "${initialReply}"`,
@@ -48,6 +74,8 @@ async function startIdleTask(client: HarnessClient, agentType: string) {
     lastAssistantText(taskView(client, tid), initialReply),
   ).toBeVisible();
   await client.waitForTurnIdle(tid);
+  if (withCompactionHistory && agentType === "pi")
+    await addPiCompactionHistory(client, tid);
   return tid;
 }
 
@@ -126,15 +154,15 @@ async function expectCompactRejected(
   await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
 }
 
-// Copilot, Pi, and Antigravity have no manual compaction capability.
+// Copilot and Antigravity have no manual compaction capability.
 harnessTest(
   "compacts an idle task and accepts a follow-up",
   {
-    except: ["copilot", "pi", "agy"],
-    because: "Manual compaction supports Claude and Codex",
+    except: ["copilot", "agy"],
+    because: "Manual compaction supports Claude, Codex, and Pi",
   },
   async ({ client, agentType }) => {
-    const tid = await startIdleTask(client, agentType);
+    const tid = await startIdleTask(client, agentType, true);
     const view = taskView(client, tid);
     await waitForCompactReady(client, tid, true);
 
@@ -143,6 +171,30 @@ harnessTest(
     await expect(view.locator(boundary)).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
+    const liveBoundary = client.tasks
+      .get(tid)!
+      .messages.find((message) => message.type === "compact_boundary");
+    assert.ok(liveBoundary);
+    if (agentType === "pi") {
+      const replay = await client.reloadHistory(tid);
+      const replayBoundaries = replay.messages.filter(
+        (message) => message.type === "compact_boundary",
+      );
+      assert.ok(liveBoundary.nativeId);
+      assert.deepEqual(
+        replayBoundaries.map(({ nativeId, compactMetadata }) => ({
+          nativeId,
+          compactMetadata,
+        })),
+        [
+          {
+            nativeId: liveBoundary.nativeId,
+            compactMetadata: liveBoundary.compactMetadata,
+          },
+        ],
+      );
+      await expect(view.locator(boundary)).toHaveCount(1);
+    }
     assert.ok(
       taskFrames(client, tid, cursor).some(
         (frame) =>
@@ -182,15 +234,15 @@ harnessTest(
   },
 );
 
-// Claude and Codex both compact, but only Claude accepts focus instructions.
+// The live driver determines the compaction mechanism and instruction support.
 harnessTest(
   "compacts with the live driver after config reload",
   {
-    except: ["copilot", "pi", "agy"],
-    because: "Claude and Codex have distinct manual compaction mechanisms",
+    except: ["copilot", "agy"],
+    because: "Claude, Codex, and Pi have distinct manual compaction mechanisms",
   },
   async ({ client, agentType, backend }) => {
-    const tid = await startIdleTask(client, agentType);
+    const tid = await startIdleTask(client, agentType, true);
     await waitForCompactReady(client, tid, true);
 
     const replacement = agentType === "claude" ? "codex" : "claude";
@@ -227,10 +279,16 @@ agents:
     const compact = task.historyOperations?.compact;
     assert.equal(
       compact?.mechanism,
-      agentType === "claude" ? "claude_command" : "codex_native",
+      {
+        claude: "claude_command",
+        codex: "codex_native",
+        pi: "pi_native",
+        copilot: undefined,
+        agy: undefined,
+      }[agentType],
     );
     assert.equal(compact?.ready, true);
-    assert.equal(Boolean(compact?.instructions), agentType === "claude");
+    assert.equal(Boolean(compact?.instructions), agentType !== "codex");
 
     if (agentType === "codex") {
       await expectCompactRejected(
@@ -244,7 +302,7 @@ agents:
     const requestCursor = client.frames.length;
     client.compactTask(
       tid,
-      agentType === "claude" ? "Keep COMPACT_FOCUS_MARKER" : undefined,
+      agentType === "codex" ? undefined : "Keep COMPACT_FOCUS_MARKER",
     );
     await expect(taskView(client, tid).locator(boundary)).toBeVisible();
     await client.waitForTurnIdle(tid);
@@ -274,6 +332,15 @@ for (const {
     reminderCount: 1,
   },
   {
+    driver: "pi",
+    title:
+      "compacts a live Pi task without a role reminder after its configured agent is removed",
+    because: "Pi keeps task-mode prompts in its developer prompt",
+    reloadedAgent: "compact-replacement-agent",
+    mechanism: "pi_native",
+    reminderCount: 0,
+  },
+  {
     driver: "claude",
     title:
       "compacts a live Claude task without a role reminder after its configured driver changes to Codex",
@@ -299,6 +366,7 @@ agents:
 `,
     },
     async ({ client, backend }) => {
+      if (driver === "pi") shortenPiCompactionWindow();
       const tid = await client.createTask(
         configuredCompactAgent,
         `Please reply with "${initialReply}"`,
@@ -308,6 +376,7 @@ agents:
       const view = taskView(client, tid);
       await expect(lastAssistantText(view, initialReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
+      if (driver === "pi") await addPiCompactionHistory(client, tid);
       await waitForCompactReady(client, tid, true);
 
       const reloadCursor = client.frames.length;
@@ -352,7 +421,8 @@ agents:
           (frame) =>
             "event" in frame &&
             frame.event.type === "cydo/task_diagnostic" &&
-            frame.event.subject === "Failed to deliver post-compaction reminder",
+            frame.event.subject ===
+              "Failed to deliver post-compaction reminder",
         );
       client.compactTask(tid);
       await expect(view.locator(boundary)).toHaveCount(1);
@@ -512,6 +582,41 @@ harnessTest(
   },
 );
 
+// Pi forwards focus instructions to its model provider's summary request.
+harnessTest(
+  "forwards Pi compaction focus instructions to the summarizer",
+  { only: ["pi"], because: "Pi includes focus in the provider summary prompt" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType, true);
+    const compact = await waitForCompactReady(client, tid, true);
+    assert.equal(compact.mechanism, "pi_native");
+    assert.equal(compact.instructions, true);
+
+    const focus = "Keep PI_COMPACT_FOCUS_MARKER";
+    const cursor = client.frames.length;
+    client.compactTask(tid, focus);
+    await expect(taskView(client, tid).locator(boundary)).toHaveCount(1);
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+    assert.deepEqual(taskErrors(client, tid, cursor), []);
+
+    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is required");
+    const requests = readFileSync(capture, "utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line): { userText: string | null } => JSON.parse(line));
+    const summaries = requests.filter(({ userText }) =>
+      userText?.includes("Create a structured context checkpoint summary"),
+    );
+    assert.equal(summaries.length, 1);
+    assert.match(
+      summaries[0]!.userText!,
+      /\nAdditional focus: Keep PI_COMPACT_FOCUS_MARKER$/,
+    );
+  },
+);
+
 // Codex's native compaction RPC has no instructions field.
 harnessTest(
   "rejects focus instructions for Codex",
@@ -558,6 +663,35 @@ harnessTest(
   },
 );
 
+// The Pi provider fixture holds a regular turn open until the test releases it.
+harnessTest(
+  "rejects compaction during a streaming Pi turn",
+  { only: ["pi"], because: "The Pi mock provider can hold an in-flight reply" },
+  async ({ client, agentType, backend }) => {
+    const tid = await startIdleTask(client, agentType);
+    await waitForCompactReady(client, tid, true);
+
+    const cursor = client.frames.length;
+    client.sendMessage(tid, "pi hold compact-readiness");
+    try {
+      await client.waitFor("Pi turn starts", () =>
+        taskFrames(client, tid, cursor).some(
+          (frame) => "event" in frame && frame.event.type === "turn/working",
+        ),
+      );
+      await waitForCompactReady(client, tid, false);
+      await expectCompactRejected(client, tid, notReady);
+    } finally {
+      writeFileSync(join(backend.wsDir, "pi-compact-readiness.release"), "");
+    }
+    await expect(
+      lastAssistantText(taskView(client, tid), "Released compact-readiness"),
+    ).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+  },
+);
+
 // The Claude process can be paused to hold the interval between End and exit.
 harnessTest(
   "withdraws compact readiness while the session is ending",
@@ -601,29 +735,33 @@ harnessTest(
   },
 );
 
-// Claude and Codex expose the compact operation even when the session has ended.
+// Supported drivers expose the compact operation even after the session ends.
 harnessTest(
   "rejects compaction after the task ends",
   {
-    except: ["copilot", "pi", "agy"],
-    because: "Manual compaction supports Claude and Codex",
+    except: ["copilot", "agy"],
+    because: "Manual compaction supports Claude, Codex, and Pi",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
     await waitForCompactReady(client, tid, true);
     await endTask(client, tid);
-    await waitForCompactReady(client, tid, false);
+    const compact = await waitForCompactReady(client, tid, false);
+    if (agentType === "pi") {
+      assert.equal(compact.mechanism, "pi_native");
+      assert.equal(compact.instructions, true);
+    }
     await expectCompactRejected(client, tid, notReady);
     assert.equal(client.tasks.get(tid)?.alive, false);
   },
 );
 
-// Copilot, Pi, and Antigravity publish history operations without manual compaction.
+// Copilot and Antigravity publish history operations without manual compaction.
 harnessTest(
   "omits and rejects unsupported compaction",
   {
-    only: ["copilot", "pi", "agy"],
-    because: "Copilot, Pi, and Antigravity have no manual compaction capability",
+    only: ["copilot", "agy"],
+    because: "CyDo does not support manual compaction for Copilot or Antigravity",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -718,12 +856,15 @@ for (const { title, entryPoint, target } of [
   );
 }
 
-// A Codex compact turn rejects both starting and steering a normal turn.
+// Codex and Pi queue prompts behind native compaction.
 harnessTest(
-  "delivers a Codex message submitted alongside compaction",
-  { only: ["codex"], because: "Codex queues messages behind its compact turn" },
+  "delivers a message submitted alongside native compaction",
+  {
+    only: ["codex", "pi"],
+    because: "Codex and Pi queue prompts during native compaction",
+  },
   async ({ client, agentType }) => {
-    const tid = await startIdleTask(client, agentType);
+    const tid = await startIdleTask(client, agentType, true);
     await waitForCompactReady(client, tid, true);
 
     client.compactTask(tid);
@@ -888,7 +1029,10 @@ harnessTest(
 // Codex embeds the task role and needs a reminder after compaction.
 harnessTest(
   "restores the live Codex task role after its configured driver changes",
-  { only: ["codex"], because: "Codex embeds task-mode prompts in user messages" },
+  {
+    only: ["codex"],
+    because: "Codex embeds task-mode prompts in user messages",
+  },
   async ({ client, agentType, backend }) => {
     const tid = await client.createTask(
       agentType,
@@ -966,14 +1110,15 @@ agents:
   },
 );
 
-// Claude and Codex both have native compaction summary requests.
+// Each supported driver sends a provider request for its compaction summary.
 harnessTest(
   "preserves the task report when manual compaction fails",
   {
-    except: ["copilot", "pi", "agy"],
-    because: "Claude and Codex send a native compaction summary request",
+    except: ["copilot", "agy"],
+    because: "Claude, Codex, and Pi send compaction summary requests",
   },
   async ({ client, agentType, backend }) => {
+    if (agentType === "pi") shortenPiCompactionWindow();
     const marker = "COMPACT_FAILURE_FIXTURE";
     const tid = await client.createTask(
       agentType,
@@ -983,6 +1128,7 @@ harnessTest(
       lastAssistantText(taskView(client, tid), initialReply),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
+    if (agentType === "pi") await addPiCompactionHistory(client, tid);
     await waitForCompactReady(client, tid, true);
 
     const cursor = client.frames.length;
@@ -996,6 +1142,19 @@ harnessTest(
               frame.event.text.includes("COMPACT_PROBE_REFUSED"))),
       ),
     );
+    if (agentType === "pi") {
+      const failed = taskFrames(client, tid, cursor).find(
+        (frame) => "event" in frame && frame.event.type === "turn/result",
+      );
+      assert.ok(
+        failed && "event" in failed && failed.event.type === "turn/result",
+      );
+      assert.match(
+        failed.event.errors?.join("\n") ?? "",
+        /COMPACT_PROBE_REFUSED/,
+      );
+      await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+    }
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
     await endTask(client, tid);
@@ -1004,6 +1163,9 @@ harnessTest(
       `${backend.workDir}/data/cydo/cydo.db`,
       `SELECT status, result_text FROM tasks WHERE tid = ${tid}`,
     );
-    assert.deepEqual(task, { status: "completed", result_text: initialReply });
+    assert.deepEqual(task, {
+      status: "completed",
+      result_text: agentType === "pi" ? piRetainedReply : initialReply,
+    });
   },
 );

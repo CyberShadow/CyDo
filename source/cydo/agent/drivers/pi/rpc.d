@@ -18,6 +18,7 @@ enum CommandType : string
 {
 	prompt = "prompt",
 	abort = "abort",
+	compact = "compact",
 	clear_queue = "clear_queue",
 	get_state = "get_state",
 	get_available_models = "get_available_models",
@@ -54,10 +55,13 @@ struct Request(CommandType command)
 	}
 	else static if (command == CommandType.set_thinking_level)
 		string level;
+	else static if (command == CommandType.compact)
+		@JSONOptional string customInstructions;
 	else static if (command == CommandType.get_entries)
 		@JSONOptional string since;
 }
 
+alias Compact = Request!(CommandType.compact);
 alias Abort = Request!(CommandType.abort);
 alias ClearQueue = Request!(CommandType.clear_queue);
 alias GetState = Request!(CommandType.get_state);
@@ -574,7 +578,7 @@ private bool knownReply(string command, JSONFragment data)
 			|| isThinkingLevel(jsonParse!LevelProbe(data.json).level);
 	case "clear_queue":
 		return jsonParse!ClearQueueReply(data.json).extras.length == 0;
-	case "abort", "set_thinking_level":
+	case "compact", "abort", "set_thinking_level":
 		return true;
 	default:
 		return false;

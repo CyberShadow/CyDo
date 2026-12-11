@@ -48,6 +48,7 @@ import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
+import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, TaskStatus, ownerTid, resourceIdentity;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
@@ -3129,6 +3130,9 @@ public:
 				host_.ingestTranscriptRows(tid, rows);
 			};
 		}
+
+		if (auto pi = cast(PiSession) session)
+			pi.onIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
 
 		auto sharedTmpRun = started.sharedTmpRun;
 		session.onExit = (int exitCode) {

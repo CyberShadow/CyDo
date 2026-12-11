@@ -28,7 +28,9 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
       unknown
     >;
     if (
-      (mechanism !== "claude_command" && mechanism !== "codex_native") ||
+      (mechanism !== "claude_command" &&
+        mechanism !== "codex_native" &&
+        mechanism !== "pi_native") ||
       (instructions !== undefined && typeof instructions !== "boolean") ||
       (ready !== undefined && typeof ready !== "boolean")
     )

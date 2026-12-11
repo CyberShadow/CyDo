@@ -1,6 +1,6 @@
 module cydo.agent.drivers.pi.session;
 
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.pi.rpc;
@@ -70,6 +70,15 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private string leaf;
 	private string compactionsThrough;
 	private Promise!void historyCheck;
+	private final class ManualCompaction
+	{
+		Promise!void acceptance;
+		SessionOutput.Barrier barrier;
+		bool started, ended, aborted;
+		Exception boundaryFailure;
+	}
+	private ManualCompaction manualCompaction;
+	void delegate() onIdleChanged;
 	private void delegate(string) nativeStarted, nativePersisted, stderrHandler;
 	private void delegate(string, string) registerPath;
 	private string journalId, unregisteredJournalPath;
@@ -167,6 +176,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		auto failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
 		foreach (command; unanswered)
 			command.complete(Record.init, failure);
+		if (manualCompaction !is null)
+			finishCompaction(failure);
 		void finish()
 		{
 			cleanup();
@@ -272,6 +283,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 					enforce(phase == Phase.starting, "Pi startup was retired");
 					auto model = modelKey(state.model);
 					phase = Phase.running;
+					notifyIdleChanged(false);
 					emit(SessionInitEvent(session_id: state.sessionId, model: model,
 						cwd: config.workDir, tools: tools, agent_version: actual, agent: "pi",
 						agent_name: config.agentName));
@@ -521,7 +533,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			}
 		auto message = text.join("\n");
 		submission.prompt.message = message.length ? message : "";
+		const wasIdle = idle;
 		queued ~= submission;
+		notifyIdleChanged(wasIdle);
 		ready.then(() => output.whenIdle(&sendNext), (Exception error) {}).ignoreResult();
 		return submission.receipt;
 	}
@@ -571,7 +585,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private void sendNext()
 	{
 		// Keep prompts and queue clears out of transitions that can change how a prompt runs.
-		if (!canWrite() || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
+		if (!canWrite() || manualCompaction !is null || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
 			|| (ending.begun && !finishingTurn()))
 			return;
 		// Redrive retained steers before dispatching another user submission.
@@ -694,6 +708,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void receive(string raw)
 	{
+		const wasIdle = idle;
+		scope (exit) notifyIdleChanged(wasIdle);
 		auto parsed = classify(raw);
 		if (!parsed.known)
 		{
@@ -834,15 +850,34 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 				correctionError = new Exception("Pi correction failed: " ~ record.error);
 			unknown("Pi extension error: " ~ record.error, raw);
 			break;
+		case RecordType.compaction_start:
+			if (record.reason == "manual")
+			{
+				auto operation = manualCompaction;
+				assert(operation !is null && !operation.started);
+				operation.started = true;
+				operation.acceptance.fulfill();
+				output.commit(operation.barrier);
+				emit(TurnWorkingEvent(), raw);
+				if (abort == AbortState.deferred)
+					sendAbort();
+			}
+			break;
 		case RecordType.compaction_end:
+			if (record.reason == "manual")
+			{
+				assert(manualCompaction !is null && manualCompaction.started && !manualCompaction.ended);
+				manualCompaction.ended = true;
+				manualCompaction.aborted = record.aborted;
+			}
 			if (!record.aborted && record.result)
-				publishCompaction(record.result, raw);
+				publishCompaction(record.result, raw, record.reason == "manual" ? manualCompaction : null);
 			break;
 		case RecordType.agent_end, RecordType.turn_start, RecordType.turn_end,
 			RecordType.tool_execution_start, RecordType.tool_execution_update,
 			RecordType.tool_execution_end, RecordType.entry_appended,
 			RecordType.thinking_level_changed, RecordType.bash_execution_update,
-			RecordType.compaction_start, RecordType.session_info_changed,
+			RecordType.session_info_changed,
 			RecordType.summarization_retry_attempt_start, RecordType.summarization_retry_finished,
 			RecordType.summarization_retry_scheduled:
 			break;
@@ -851,7 +886,91 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		}
 	}
 
-	private void publishCompaction(JSONFragment payload, string raw)
+	@property bool manualCompactionInProgress() const
+	{
+		return manualCompaction !is null;
+	}
+
+	@property bool idle()
+	{
+		return phase == Phase.running && !ending.begun && canWrite()
+			&& !runActive && manualCompaction is null && !switchingModel && inFlight is null
+			&& abort == AbortState.none && clearing == QueueClear.none && !queued.length
+			&& !echoes.any!(s => s.accepted && s.steering);
+	}
+
+	private void notifyIdleChanged(bool wasIdle)
+	{
+		if (onIdleChanged && wasIdle != idle)
+			onIdleChanged();
+	}
+
+	/// Reserve the session through the native reply and journal boundary.
+	Promise!void compact(string instructions)
+	{
+		enforce(idle, "Pi compact requires a live, idle session");
+		auto operation = manualCompaction = new ManualCompaction;
+		operation.acceptance = new Promise!void;
+		operation.barrier = new SessionOutput.Barrier;
+		output.hold(operation.barrier);
+		notifyIdleChanged(true);
+		writeRpc(Compact(customInstructions: instructions.length ? instructions : null), (record, failure) {
+			if (!operation.started)
+			{
+				assert(failure !is null);
+				finishCompaction(failure);
+				return;
+			}
+			if (record.type != RecordType.response)
+			{
+				finishCompaction(failure);
+				return;
+			}
+			// RPC shutdown unsubscribes from events before disposal aborts compaction.
+			if (!operation.ended && ending.begun && failure !is null)
+			{
+				finishCompaction(failure);
+				return;
+			}
+			enforce(operation.ended, "Pi replied before ending manual compaction");
+			if (!failure)
+				parseReply!CompactionResult(record);
+			historyCheck.then(() {
+				if (manualCompaction is operation)
+					finishCompaction(failure is null ? operation.boundaryFailure : failure);
+			}).ignoreResult();
+		});
+		return operation.acceptance;
+	}
+
+	private void finishCompaction(Exception failure)
+	{
+		auto operation = manualCompaction;
+		assert(operation !is null);
+		if (operation.started)
+		{
+			auto assistant = AgentMessage(stopReason: "stop");
+			if (operation.aborted)
+				assistant.stopReason = "aborted";
+			else if (failure)
+				assistant = AgentMessage(stopReason: "error", errorMessage: failure.msg);
+			emit(turnResult(assistant));
+		}
+		else
+		{
+			assert(failure !is null);
+			operation.acceptance.reject(failure);
+			output.commit(operation.barrier);
+			if (abort == AbortState.deferred)
+				abort = AbortState.none;
+		}
+		manualCompaction = null;
+		closeWhenIdle();
+		output.whenIdle(&sendNext);
+		notifyIdleChanged(false);
+	}
+
+	private void publishCompaction(JSONFragment payload, string raw, ManualCompaction operation)
 	{
 		auto result = jsonParse!CompactionResult(payload.json);
 		if (result.extras.length)
@@ -870,7 +989,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 				auto entry = matches[0];
 				compactionsThrough = entry.id;
 				output.publish(translateCompaction(entry, raw));
-			}).except((Exception error) => unknown(error.msg, raw));
+			}).except((Exception error) {
+				if (operation !is null)
+					operation.boundaryFailure = error;
+				unknown(error.msg, raw);
+			});
 	}
 
 	private void updateReportedQueue(string[] steering, string[] followUp)
@@ -1030,7 +1153,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		// can interrupt the redriven run once it starts.
 		if (phase != Phase.running || abort != AbortState.none || clearing != QueueClear.none)
 			return;
-		if (inFlight !is null)
+		// Pi installs the compaction abort controller before compaction_start.
+		if (inFlight !is null || (manualCompaction !is null && !manualCompaction.started))
 			abort = AbortState.deferred;
 		else
 			sendAbort();
@@ -1039,7 +1163,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private void sendAbort()
 	{
 		assert(inFlight is null && abort != AbortState.sent);
+		const wasIdle = idle;
 		abort = AbortState.sent;
+		notifyIdleChanged(wasIdle);
 		writeRpc(Abort(), (record, failure) {
 			abort = AbortState.none;
 			if (failure)
@@ -1094,7 +1220,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private bool canFinish()
 	{
 		return phase == Phase.running && ending.begun && ending.cause == EndingCause.requested && !inputClosed()
-			&& !runActive && !switchingModel && pending.length == 0
+			&& !runActive && manualCompaction is null && !switchingModel && pending.length == 0
 			&& (!finishingTurn() || (clearing == QueueClear.none
 				&& !echoes.any!(s => s.accepted && s.steering) && !queued.any!(s => s.redelivery)));
 	}
@@ -1102,8 +1228,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	Promise!void setModel(ModelChange change)
 	{
 		assert(!switchingModel, "A Pi model switch is already pending");
-		if (phase != Phase.running || ending.begun || !canWrite() || runActive || inFlight !is null
-			|| abort != AbortState.none || clearing != QueueClear.none || queued.length || echoes.any!(s => s.accepted && s.steering))
+		if (!idle)
 			return reject!void(new Exception(betweenTurnsRejection));
 
 		auto model = change.model.get("");
@@ -1117,11 +1242,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			return resolve();
 
 		switchingModel = true;
+		notifyIdleChanged(true);
 		void finish()
 		{
 			switchingModel = false;
 			closeWhenIdle();
 			output.whenIdle(&sendNext);
+			notifyIdleChanged(false);
 		}
 		string defaultEffort;
 		Promise!void prepareSelection()
@@ -1262,14 +1389,14 @@ version (unittest)
 		Input command() { return jsonParse!Input(writes[$ - 1]); }
 		Input[] commands() { return writes.map!(line => jsonParse!Input(line)).array; }
 
-		void reply(string expectedCommand, string data = "null", string error = null)
+		void reply(string expectedCommand, string data = null, string error = null)
 		{
 			auto cmd = command();
 			assert(cmd.type == expectedCommand);
 			replyTo(cmd, data, error);
 		}
 
-		void replyTo(Input cmd, string data = "null", string error = null)
+		void replyTo(Input cmd, string data = null, string error = null)
 		{
 			session.receive(replyLine(cmd, data, error));
 			drainNextTicks();
@@ -1277,8 +1404,20 @@ version (unittest)
 
 		static string replyLine(Input cmd, string data, string error = null)
 		{
-			return toJson(Record(RecordType.response, cmd.id, cmd.type, error is null,
-				JSONFragment(data), error));
+			static struct Reply
+			{
+				string id;
+				string type = "response";
+				string command;
+				bool success;
+				@JSONOptional JSONFragment data;
+				@JSONOptional string error;
+			}
+			assert(error is null || (error.length && data is null));
+			auto reply = Reply(id: cmd.id, command: cmd.type, success: error is null, error: error);
+			if (data !is null)
+				reply.data = JSONFragment(data);
+			return toJson(reply);
 		}
 
 		void receiveBatch(string[] lines, scope void delegate(size_t) afterLine)
@@ -1407,7 +1546,7 @@ version (unittest)
 					auto reply = classify(line).record;
 					auto cmd = commands[reply.id];
 					assert(cmd.type == reply.command);
-					replyTo(cmd, reply.data ? reply.data.json : "null", reply.success ? null : reply.error);
+					replyTo(cmd, reply.data ? reply.data.json : null, reply.success ? null : reply.error);
 					commands.remove(reply.id);
 					break;
 				default:
@@ -1869,7 +2008,7 @@ version (unittest)
 			if (disposition != "queued")
 				test.event(`{"type":"queue_update","steering":["A"],"followUp":[]}`);
 			auto error = disposition == "error"
-				? collectException(test.reply("prompt", "null", "rejected"))
+				? collectException(test.reply("prompt", error: "rejected"))
 				: collectException(test.reply("prompt", `{"disposition":` ~ toJson(disposition) ~ "}"));
 			assert(error !is null && error.msg == expected, error is null ? "Pi accepted the reply" : error.msg);
 		}
@@ -2172,6 +2311,192 @@ version (unittest)
 		assert(test.countEvents("session/compacted") == 1);
 	}
 
+	@("Pi sends manual compaction instructions only when supplied")
+	unittest
+	{
+		import std.json : parseJSON;
+
+		foreach (instructions; ["", "Preserve the deployment decisions"])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.session.compact(instructions).ignoreResult();
+			auto command = parseJSON(test.writes[$ - 1]);
+			assert(command["type"].str == "compact");
+			auto focus = "customInstructions" in command;
+			if (instructions.length)
+				assert(focus !is null && focus.str == instructions);
+			else
+				assert(focus is null);
+			test.exit(137);
+		}
+	}
+
+	@("Pi holds new prompts until the manual compaction reply and journal boundary")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		// Pi 1.8.0 uses the same successful result and journal shapes for
+		// threshold and manual compaction. Manual has no agent turn events.
+		string result, entries;
+		foreach (line; jsonlRows(import("pi/rpc-auto-compaction.ndjson")))
+		{
+			auto record = classify(line).record;
+			if (record.type == RecordType.compaction_end)
+				result = record.result.json;
+			if (record.type == RecordType.response && record.command == "get_entries")
+				entries = record.data.json;
+		}
+		assert(result.length && entries.length);
+
+		auto test = new FakePi;
+		test.finishStartup();
+		assert(test.session.idle);
+		bool accepted, sent;
+		test.session.compact("").then(() { accepted = true; }).ignoreResult();
+		auto compact = test.command;
+		auto writes = test.writes.length;
+		test.send("after compact").then((AgentSubmissionReceipt receipt) {
+			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+			sent = true;
+		}).ignoreResult();
+		assert(!accepted && !test.session.idle && test.writes.length == writes);
+
+		test.event(`{"type":"compaction_start","reason":"manual"}`);
+		assert(accepted && test.writes.length == writes);
+		test.event(`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}");
+		assert(test.command.type == "get_entries");
+		test.replyTo(compact, result);
+		assert(test.command.type == "get_entries" && !sent && !test.session.idle);
+		assert(test.countEvents("session/compacted") == 0 && test.countEvents("turn/result") == 0);
+
+		test.reply("get_entries", entries);
+		assert(test.countEvents("session/compacted") == 1 && test.countEvents("turn/result") == 1);
+		assert(translatedEventHead(test.events[$ - 2].translated).type == "session/compacted");
+		assert(translatedEventHead(test.events[$ - 1].translated).type == "turn/result");
+		assert(test.command.type == "prompt" && test.command.message == "after compact");
+		test.reply("prompt", started);
+		test.event(agentStart);
+		test.echo("after compact");
+		assert(sent && test.countUserEchoes() == 1);
+	}
+
+	@("Pi reports a journal lookup failure after a successful compact reply")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		string result;
+		foreach (line; jsonlRows(import("pi/rpc-auto-compaction.ndjson")))
+		{
+			auto record = classify(line).record;
+			if (record.type == RecordType.compaction_end)
+				result = record.result.json;
+		}
+		assert(result.length);
+
+		auto test = new FakePi;
+		test.finishStartup();
+		bool accepted;
+		test.session.compact("").then(() { accepted = true; }).ignoreResult();
+		auto compact = test.command;
+		test.event(`{"type":"compaction_start","reason":"manual"}`);
+		test.event(`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}");
+		assert(test.command.type == "get_entries");
+		test.replyTo(compact, result);
+		assert(accepted && !test.session.idle && test.countEvents("turn/result") == 0);
+
+		test.reply("get_entries", error: "Journal lookup failed");
+		assert(test.countEvents("turn/result") == 1 && test.countEvents("session/compacted") == 0);
+		auto terminal = jsonParse!TurnResultEvent(test.events[$ - 1].translated);
+		assert(terminal.is_error && terminal.errors == ["Journal lookup failed"]);
+		assert(test.session.idle);
+	}
+
+	@("Pi releases held prompts when the compact RPC is rejected before start")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		string failure;
+		test.session.compact("").except((Exception error) { failure = error.msg; }).ignoreResult();
+		test.send("after refusal").ignoreResult();
+		test.reply("compact", error: "Compaction refused");
+		assert(failure == "Compaction refused");
+		assert(test.countEvents("turn/result") == 0 && test.countEvents("session/compacted") == 0);
+		assert(test.command.type == "prompt" && test.command.message == "after refusal");
+	}
+
+	@("Pi defers an early interrupt until manual compaction is abortable")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.session.compact("").ignoreResult();
+		auto compact = test.command;
+		test.session.interrupt();
+		assert(test.command.id == compact.id);
+
+		test.event(`{"type":"compaction_start","reason":"manual"}`);
+		auto abort = test.command;
+		assert(abort.type == "abort");
+		test.event(`{"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}`);
+		test.replyTo(compact, error: "Compaction cancelled");
+		auto result = jsonParse!TurnResultEvent(test.events[$ - 1].translated);
+		assert(result.end_reason == TurnEndReason.interrupted && !result.is_error && !result.errors.length);
+		assert(result.stop_reason == "aborted");
+		assert(!test.session.idle && test.countEvents("session/compacted") == 0);
+
+		test.replyTo(abort);
+		assert(test.session.idle);
+	}
+
+	@("Pi settles a cancelled compaction reply during termination without a compaction end event")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.session.compact("").ignoreResult();
+		auto compact = test.command;
+		test.event(`{"type":"compaction_start","reason":"manual"}`);
+		test.session.end(EndMode.terminate);
+		assert(test.terminations == 1 && test.closed);
+		assert(test.countEvents("turn/result") == 0);
+
+		test.replyTo(compact, error: "Compaction cancelled");
+		assert(test.countEvents("turn/result") == 1 && test.countEvents("session/compacted") == 0);
+		assert(test.countEvents("agent/unrecognized") == 0);
+		assert(test.session.manualCompaction is null);
+		auto result = jsonParse!TurnResultEvent(test.events[$ - 1].translated);
+		assert(result.is_error && result.errors == ["Compaction cancelled"]);
+
+		test.exit(0);
+		assert(test.countEvents("turn/result") == 1);
+	}
+
+	@("Pi settles pending manual compaction and held input when the process exits")
+	unittest
+	{
+		foreach (startedCompaction; [false, true])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			bool accepted, compactFailed, promptFailed;
+			test.session.compact("").then(() { accepted = true; },
+				(Exception error) { compactFailed = true; }).ignoreResult();
+			test.send("unsent").except((Exception error) { promptFailed = true; }).ignoreResult();
+			if (startedCompaction)
+				test.event(`{"type":"compaction_start","reason":"manual"}`);
+			auto writes = test.writes.length;
+			test.exit(137);
+			assert(accepted == startedCompaction && compactFailed == !startedCompaction);
+			assert(promptFailed && test.writes.length == writes);
+			assert(test.countEvents("turn/result") == (startedCompaction ? 1 : 0));
+			assert(test.countEvents("session/compacted") == 0);
+		}
+	}
+
 	@("Pi emits settlement once and waits for abort before closing stdin")
 	unittest
 	{
@@ -2202,7 +2527,7 @@ version (unittest)
 		test.session.sendMessage([ContentBlock("text", "fail")])
 			.except((Exception error) { failure = error.msg; }).ignoreResult();
 		drainNextTicks();
-		test.reply("prompt", "null", "rejected by Pi");
+		test.reply("prompt", error: "rejected by Pi");
 		assert(failure == "rejected by Pi");
 
 		bool corrected;
@@ -2323,7 +2648,7 @@ version (unittest)
 		test.event(queueCleared);
 		test.reply("clear_queue", clearedSteers);
 		assert(test.command.type == "prompt" && test.command.message == "A");
-		test.reply("prompt", "null", "rejected on retry");
+		test.reply("prompt", error: "rejected on retry");
 		assert(test.command.type == "prompt" && test.command.message == "B");
 		test.reply("prompt", started);
 		test.echo("B");
@@ -2368,7 +2693,7 @@ version (unittest)
 		auto written = test.writes.length;
 		test.send("good").ignoreResult();
 		assert(test.writes.length == written);
-		test.replyTo(first, "null", "rejected");
+		test.replyTo(first, error: "rejected");
 		assert(test.writes.length == written + 1 && test.command.message == "good");
 		assert(failure == "rejected" && test.session.echoes.length == 1);
 		test.reply("prompt", started);
@@ -2484,7 +2809,7 @@ version (unittest)
 			assert(test.writes.length == written);
 			if (failure is null)
 				test.event(`{"type":"queue_update","steering":["b"],"followUp":[]}`);
-			test.reply("prompt", failure is null ? steered : "null", failure);
+			test.reply("prompt", failure is null ? steered : null, failure);
 			assert(test.writes.length == written + 1 && test.command.type == "abort");
 			auto abort = test.command;
 			test.send("c").ignoreResult();
@@ -2532,7 +2857,7 @@ version (unittest)
 			assert(test.writes.length == written + 1);
 			auto result = test.events.filter!(e => translatedEventHead(e.translated).type == "turn/result").array;
 			assert(result.length == 1 && jsonParse!TurnResultEvent(result[0].translated).end_reason == TurnEndReason.completed);
-			test.replyTo(abort, "null", failure);
+			test.replyTo(abort, error: failure);
 			assert(test.writes.length == written + 2 && test.command.message == "b");
 			auto notices = test.events.filter!(e => translatedEventHead(e.translated).type == "agent/notice").array;
 			assert(notices.length == (failure is null ? 0 : 1));
@@ -2616,7 +2941,7 @@ version (unittest)
 			drainNextTicks();
 			assert(test.writes.length == written && !test.closed);
 			assert(rejected == "Pi session closed before sending the prompt");
-			test.reply("prompt", failure is null ? started : "null", failure);
+			test.reply("prompt", failure is null ? started : null, failure);
 			assert(test.writes.length == written + 1 && test.command.type == "abort" && !test.closed);
 			auto abort = test.command;
 			if (failure is null)
@@ -2677,7 +3002,7 @@ version (unittest)
 					test.event(`{"type":"queue_update","steering":["b"],"followUp":[]}`);
 				assert(test.writes.length == written);
 
-				auto response = FakePi.replyLine(prompt, disposition == "rejected" ? "null" :
+				auto response = FakePi.replyLine(prompt, disposition == "rejected" ? null :
 					`{"disposition":` ~ toJson(disposition) ~ "}", disposition == "rejected" ? "prompt rejected" : null);
 				test.receiveBatch([response] ~ nextRecords, (index) {
 					if (index == 0)
