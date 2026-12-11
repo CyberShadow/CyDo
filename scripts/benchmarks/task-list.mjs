@@ -434,6 +434,7 @@ function validateServerPackets(runLog, buckets) {
 }
 
 function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
+  const historyEnds = [];
   const types = Object.create(null);
   const buckets = [];
   const fields = Object.create(null);
@@ -459,6 +460,13 @@ function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
     if (estimatedDeflateWireBytes !== undefined)
       aggregate.estimatedDeflateWireBytes =
         (aggregate.estimatedDeflateWireBytes ?? 0) + estimatedDeflateWireBytes;
+    if (type === "task_history_end")
+      historyEnds.push({
+        tid: message.tid,
+        firstMs: first - origin,
+        lastMs: last - origin,
+        catalogPacketsBefore: buckets.length,
+      });
     if (type !== "tasks_list") continue;
     assert(
       typeof message.complete === "boolean" &&
@@ -555,6 +563,7 @@ function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
     ...(attentionSnapshot ? { attentionSnapshot } : {}),
     types,
     buckets,
+    historyEnds,
     entries,
     compactEntryBytes,
     fields,
@@ -790,6 +799,35 @@ async function main() {
         logStart,
       );
       const runLog = logBytes.toString("utf8", 0, bytesRead);
+      const serverHistory = process.env.BENCH_HISTORY_LOG
+        ? Array.from(
+            runLog.matchAll(
+              /Replayed history for task (\d+) \(start (\d+)\/(\d+), (\d+) context, (\d+) frames, (\d+) bytes, (\d+) ms selection(?:, (\d+) μs outline)?\)/g,
+            ),
+            ([
+              ,
+              tid,
+              start,
+              length,
+              context,
+              frames,
+              bytes,
+              selectionMs,
+              outlineUs,
+            ]) => ({
+              tid: Number(tid),
+              start: Number(start),
+              length: Number(length),
+              context: Number(context),
+              frames: Number(frames),
+              bytes: Number(bytes),
+              selectionMs: Number(selectionMs),
+              ...(outlineUs === undefined
+                ? {}
+                : { outlineUs: Number(outlineUs) }),
+            }),
+          )
+        : undefined;
       const serverPackets = validateServerPackets(
         runLog,
         wireByConnection.main.buckets,
@@ -834,6 +872,7 @@ async function main() {
       lines.push(
         JSON.stringify({
           serverPackets,
+          serverHistory,
           run,
           browser: browser.version(),
           ...browserMetrics,

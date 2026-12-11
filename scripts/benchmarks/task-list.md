@@ -79,6 +79,26 @@ nix develop -ic env BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server
   http://127.0.0.1:13940 /task/64166 5 > tmp/bench/real/throttled.jsonl
 ```
 
+For the transcript case, add `--transcript-focus --fixture-home tmp/bench/real/home`
+when creating the real fixture, and use the corresponding private home for the
+large fixture. The script prints `transcript_focus_tid`; it writes 2,000 Claude
+JSONL events by default. Pass a count after `--transcript-focus` to change it,
+or pass `--transcript-focus huge` for a transcript of about 20 MB.
+
+```sh
+selector="body:has(.sidebar-item.active[data-tid=\"$TID\"]) .message.user-message"
+nix develop -ic env BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server_log" \
+  BENCH_HISTORY_LOG=1 node scripts/benchmarks/task-list.mjs \
+  http://127.0.0.1:13940 "/task/$TID" 5
+```
+
+Set `TID` to the printed transcript focus. Prime that task once before the warm
+runs. For cold runs, start a fresh fixture server before each navigation so
+CyDo reads the transcript anew. `BENCH_HISTORY_LOG=1` includes the server's
+`Replayed history for task` entries as `serverHistory`, with frames, bytes and
+selection time. Each connection's `historyEnds` records replay completion times
+relative to navigation and the number of catalog packets that preceded each end.
+
 Stop the server and repeat with the `large` fixture and fresh output files.
 Run only one benchmark client against the isolated server at a time so the
 runner can match the new `task-list-bootstrap` log entries to that navigation.
