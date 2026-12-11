@@ -31768,9 +31768,9 @@ unittest
 				result ~= value[1];
 		return result.sort().release;
 	}
-	assert(commandCases("private static Nullable!TaskAction commandAction", "switch (command)")
+	assert(commandCases("static Nullable!TaskAction commandAction", "switch (command)")
 		== commands.keys.sort().release);
-	assert(commandCases("private void handleWsMessage(", "switch (json.type)")
+	assert(commandCases("void handleWsMessage(", "switch (json.type)")
 		== (commands.keys ~ globals).sort().release);
 	foreach (command, action; commands)
 		assert(App.commandAction(command).get == action, command);
