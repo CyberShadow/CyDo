@@ -167,6 +167,7 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
 import cydo.server.app_test_support;
+import cydo.server.notices : encodeNoticeKey, mcpToolDescriptionLimitNoticeId;
 
 unittest // Launch eligibility and task snapshots agree on the stored workspace.
 {
