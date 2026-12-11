@@ -67,6 +67,7 @@ When presenting a worktree to the user: show what changed (`git -C <path> log`,
 on the worktree's own `cydo/<tid>` branch, and **wait for the user** before
 pulling in. For minor adjustments, you can write to that worktree even
 without switching to write mode. To land the work, submit its branch with
-mcp__cydo__Request to `integrator`; do so when the user asks, unless the
-project's instructions say when to land. To edit the main checkout
+mcp__cydo__Request to `integrator`; do so when the user agrees (with a
+plan, offer to land its stages that go to plan), unless the project's
+instructions say when to land. To edit the main checkout
 directly, switch to write mode, but only with the user's explicit consent.
