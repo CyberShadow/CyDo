@@ -1,3 +1,4 @@
+import { taskListEntry } from "../testFixtures/controlMessages";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
@@ -491,7 +492,7 @@ it("returns the replay state even when a live message arrives before the next po
   } as const;
   socket.receive({
     type: "task_updated",
-    task: {
+    task: taskListEntry({
       tid: 1,
       alive: false,
       resumable: true,
@@ -499,7 +500,7 @@ it("returns the replay state even when a live message arrives before the next po
       isProcessing: false,
       child_count: 0,
       browse_only: false,
-    },
+    }),
   });
   const replayed = client.reloadHistory(1);
   socket.receive({
@@ -824,7 +825,7 @@ it("does not request history when an observed root task reloads", () => {
   socket.receive({
     type: "tasks_list",
     tasks: [
-      {
+      taskListEntry({
         tid: 1,
         parent_tid: 0,
         alive: true,
@@ -833,14 +834,14 @@ it("does not request history when an observed root task reloads", () => {
         isProcessing: false,
         child_count: 0,
         browse_only: false,
-      },
+      }),
     ],
     complete: true,
   });
   expect(observer.tasks.has(1)).toBe(true);
   socket.receive({
     type: "task_updated",
-    task: {
+    task: taskListEntry({
       tid: 1,
       parent_tid: 0,
       alive: false,
@@ -849,7 +850,7 @@ it("does not request history when an observed root task reloads", () => {
       isProcessing: false,
       child_count: 0,
       browse_only: false,
-    },
+    }),
   });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
 
@@ -862,7 +863,7 @@ it("resets known inactive tasks without requesting history", () => {
   const socket = completeHandshake(sockets[0]!);
   socket.receive({
     type: "task_updated",
-    task: {
+    task: taskListEntry({
       tid: 1,
       alive: true,
       resumable: false,
@@ -870,7 +871,7 @@ it("resets known inactive tasks without requesting history", () => {
       isProcessing: true,
       child_count: 0,
       browse_only: false,
-    },
+    }),
   });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toEqual([]);

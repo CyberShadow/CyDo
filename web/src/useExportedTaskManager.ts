@@ -3,9 +3,13 @@
 import { TaskStore } from "./taskStore";
 import { useState, useEffect, useRef, useCallback } from "preact/hooks";
 import type { TaskManager, TypeInfo } from "./useSessionManager";
-import type { SequencedUserReceipt, TaskEventSeqEnvelope } from "./protocol";
+import type {
+  SequencedUserReceipt,
+  TaskEventSeqEnvelope,
+  TaskListEntry,
+} from "./protocol";
 import { makeTaskState } from "./types";
-import type { TaskState, TaskStatus } from "./types";
+import type { TaskState } from "./types";
 import { dispatchServerFrame } from "./frameDispatch";
 import {
   reduceTaskEventIn,
@@ -14,31 +18,34 @@ import {
 import { WriteBatch } from "./writeBatch";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
-interface ExportTaskEntry {
-  tid: number;
-  alive?: boolean;
-  resumable?: boolean;
-  title?: string;
-  workspace?: string;
-  project_path?: string;
-  parent_tid?: number;
-  relation_type?: string;
-  status?: TaskStatus;
-  ending?: boolean;
-  canKill?: boolean;
-  browse_only?: boolean;
-  import_workspaces?: string[] | null;
-  import_unavailable_reason?: TaskState["importUnavailableReason"];
-  killScope?: string | null;
-  task_type?: string;
-  archived?: boolean;
-  archiving?: boolean;
-  created_at?: number;
-  last_active?: number;
-  agent_name?: string;
-  driver?: string;
-  entry_point?: string;
-}
+type ExportTaskEntry = Pick<TaskListEntry, "tid"> &
+  Partial<
+    Pick<
+      TaskListEntry,
+      | "alive"
+      | "resumable"
+      | "title"
+      | "workspace"
+      | "project_path"
+      | "parent_tid"
+      | "relation_type"
+      | "status"
+      | "ending"
+      | "canKill"
+      | "browse_only"
+      | "import_workspaces"
+      | "import_unavailable_reason"
+      | "killScope"
+      | "task_type"
+      | "archived"
+      | "archiving"
+      | "created_at"
+      | "last_active"
+      | "agent_name"
+      | "driver"
+      | "entry_point"
+    >
+  >;
 
 type ExportEventEnvelope = TaskEventSeqEnvelope | SequencedUserReceipt;
 
@@ -99,7 +106,7 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
       entry.archiving ?? false,
       entry.canKill ?? entry.alive ?? false,
       entry.killScope ?? undefined,
-      entry.driver,
+      entry.driver ?? undefined,
     );
     state.importWorkspaces = entry.import_workspaces ?? undefined;
     state.importUnavailableReason = entry.import_unavailable_reason;

@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage, TaskReloadMessage } from "../../web/src/protocol";
 import { test, expect, enterSession, sendMessage, responseTimeout } from "./fixtures";
 
 // Codex only: exercises the Codex developer-prompt fallback on resumed
@@ -7,8 +8,8 @@ test("triage -> decompose keep_context uses strengthened resumed handoff", { tag
   agentType,
 }) => {
 
-  const taskCreatedEvents: Array<{ tid: number; parent_tid: number; relation_type?: string }> = [];
-  const taskReloadEvents: Array<{ tid: number; reason?: string }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "parent_tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
+  const taskReloadEvents: Array<Pick<TaskReloadMessage, "tid"> & Partial<Pick<TaskReloadMessage, "reason">>> = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {

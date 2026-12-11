@@ -1,3 +1,4 @@
+import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { canTaskActivateSuggestion } from "../taskProjections";
 // @vitest-environment jsdom
 
@@ -35,7 +36,7 @@ import {
   settleAgent,
   settleTaskType,
 } from "../existingTaskSettings";
-import type { AgentInfo } from "../protocol";
+import type { AgentInfoEntry } from "../protocol";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { replayInitialState, replayStream } from "../testing/replayStreams";
 
@@ -589,21 +590,21 @@ it("disables approving a retry in a live browse-only task", () => {
 
 it("shows the pool assignment label until the task has a concrete agent", () => {
   const root = roots.create();
-  const member = {
+  const member = agentInfoEntry({
     name: "member",
     driver: "claude",
     availability: "available" as const,
     display_name: "Work",
-  };
-  const pool: AgentInfo = {
+  });
+  const pool: AgentInfoEntry = agentInfoEntry({
     name: "rotation",
     driver: "claude",
     availability: "available" as const,
     display_name: "Rotation",
     pool_members: ["member", "personal"],
     pool_strategy: "round_robin",
-  };
-  const display = (agent: AgentInfo, task: Partial<TaskState> = {}) => {
+  });
+  const display = (agent: AgentInfoEntry, task: Partial<TaskState> = {}) => {
     roots.render(
       session(
         { agentName: agent.name, configuredDriver: agent.driver, ...task },
@@ -732,7 +733,14 @@ it("ignores an acknowledged recovery when AskUser releases the composer", async 
   display({
     pendingAskUser: {
       toolUseId: "ask",
-      questions: [{ question: "Choose", header: "Choice", options: [] }],
+      questions: [
+        {
+          multiSelect: false,
+          question: "Choose",
+          header: "Choice",
+          options: [],
+        },
+      ],
       draft: [{ selectedOptions: [], other: false, customText: "" }],
     },
   });
@@ -1331,7 +1339,14 @@ it.each([
     prompt: {
       pendingAskUser: {
         toolUseId: "ask",
-        questions: [{ question: "Choose", header: "Choice", options: [] }],
+        questions: [
+          {
+            multiSelect: false,
+            question: "Choose",
+            header: "Choice",
+            options: [],
+          },
+        ],
         draft: [{ selectedOptions: [], other: false, customText: "" }],
       },
     },
@@ -1729,12 +1744,12 @@ describe("existing task details", () => {
     },
   );
 
-  const settingsAgent = {
+  const settingsAgent = agentInfoEntry({
     availability: "available" as const,
     name: "claude",
     driver: "claude",
     supports_effort: true,
-  } as const;
+  });
   const defaults = {
     model_class: "large",
     model: "inherited-model",
@@ -1765,17 +1780,17 @@ describe("existing task details", () => {
   it("shows allowed same-driver options and disables the picker with one choice", async () => {
     const root = roots.create();
     const onExistingAgentChange = vi.fn();
-    const otherDriver = {
+    const otherDriver = agentInfoEntry({
       name: "codex",
       driver: "codex",
       availability: "available" as const,
-    };
-    const peer = {
+    });
+    const peer = agentInfoEntry({
       name: "work",
       driver: "claude",
       display_name: "Claude Code",
       availability: "not_installed" as const,
-    };
+    });
     const render = (
       alive: boolean,
       settingsAllowedAgents?: string[],
@@ -1885,18 +1900,18 @@ describe("existing task details", () => {
     "preserves a bound agent name reused for a pool (cached: $cached, allowed: $allowed, retained: $retained)",
     async ({ cached, allowed, retained, suffix }) => {
       const root = roots.create();
-      const pool = {
+      const pool = agentInfoEntry({
         name: "review",
         driver: "claude",
         availability: "available" as const,
         display_name: "Review team",
         pool_members: ["claude", "work"],
-      };
-      const replacement = {
+      });
+      const replacement = agentInfoEntry({
         name: "work",
         driver: "claude",
         availability: "available" as const,
-      };
+      });
       const onExistingAgentChange = vi.fn();
       roots.render(
         session(
@@ -1972,11 +1987,11 @@ describe("existing task details", () => {
     async (firstSubmissionAccepted) => {
       const root = roots.create();
       const removedPool = "removed-pool";
-      const replacement = {
+      const replacement = agentInfoEntry({
         name: "replacement",
         driver: "codex",
         availability: "available" as const,
-      };
+      });
       const writeId = "agent-write";
       const requestTaskSettings = vi.fn();
       let edit = existingTaskSettings({}, removedPool, "");

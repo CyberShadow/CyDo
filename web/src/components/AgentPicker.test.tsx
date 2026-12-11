@@ -1,30 +1,38 @@
+import { agentInfoEntry } from "../testFixtures/controlMessages";
 // @vitest-environment jsdom
 
 import { expect, it } from "vitest";
-import type { AgentInfo } from "../protocol";
+import type { AgentInfoEntry } from "../protocol";
 import { ownedRoots } from "../test-support/preactAct";
 import { AgentPicker, taskAgentChoices } from "./AgentPicker";
 
 const roots = ownedRoots();
-const agents: AgentInfo[] = [
-  {
+const agents: AgentInfoEntry[] = [
+  agentInfoEntry({
     name: "work",
     driver: "claude",
     availability: "available",
     display_name: "Work",
     pool_members: [],
-    pool_strategy: "",
-  },
-  { name: "personal", driver: "claude", availability: "available" as const },
-  {
+  }),
+  agentInfoEntry({
+    name: "personal",
+    driver: "claude",
+    availability: "available" as const,
+  }),
+  agentInfoEntry({
     name: "rotation",
     driver: "claude",
     availability: "available",
     display_name: "Rotation",
     pool_members: ["work", "personal"],
     pool_strategy: "round_robin",
-  },
-  { name: "codex", driver: "codex", availability: "available" as const },
+  }),
+  agentInfoEntry({
+    name: "codex",
+    driver: "codex",
+    availability: "available" as const,
+  }),
 ];
 
 it.each([
@@ -75,14 +83,18 @@ it.each([
     roots.render(
       <AgentPicker
         agents={[
-          { name: "personal", driver: "claude", availability: "available" },
-          {
+          agentInfoEntry({
+            name: "personal",
+            driver: "claude",
+            availability: "available",
+          }),
+          agentInfoEntry({
             name: "work",
             driver: "claude",
             display_name: "Work",
             availability,
             unavailable_reason: reason,
-          },
+          }),
         ]}
         selected="personal"
         onChange={() => {}}

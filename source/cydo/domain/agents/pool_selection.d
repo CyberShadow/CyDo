@@ -1,5 +1,7 @@
 module cydo.domain.agents.pool_selection;
 
+import cydo.protocol : PoolStrategy;
+
 import core.time : hours, days;
 
 import djinja.ast.node : TemplateNode;
@@ -16,7 +18,7 @@ import std.typecons : Nullable;
 import cydo.domain.usage.plan_usage : PlanUsageRow, PlanUsageStatus;
 import cydo.domain.usage.tracker : EffectiveUsageRow;
 import cydo.foundation.text.template_functions : TemplateHelpers, loadTemplate, parseTemplateOverride, renderStrictTemplate;
-import cydo.runtime.config : AgentDriver, AgentsConfig, PoolStrategy;
+import cydo.runtime.config : AgentDriver, AgentsConfig;
 
 struct MemberFacts
 {

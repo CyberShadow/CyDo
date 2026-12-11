@@ -1,0 +1,84 @@
+import type {
+  AgentInfoEntry,
+  TaskCreatedMessage,
+  TaskListEntry,
+} from "../protocol";
+import { testTaskCapabilities } from "./taskCapabilities";
+
+export function agentInfoEntry(
+  entry: Pick<AgentInfoEntry, "name" | "driver" | "availability"> &
+    Partial<AgentInfoEntry>,
+): AgentInfoEntry {
+  return {
+    display_name: "",
+    supports_effort: false,
+    supports_live_model_change: false,
+    models: [],
+    pool_members: [],
+    ...entry,
+  };
+}
+
+export function taskListEntry(
+  entry: Pick<TaskListEntry, "tid"> & Partial<TaskListEntry>,
+): TaskListEntry {
+  return {
+    alive: false,
+    resumable: false,
+    browse_only: false,
+    agent_bound: false,
+    isProcessing: false,
+    ending: false,
+    end_requested: false,
+    canKill: entry.alive ?? false,
+    killScope: null,
+    paused: false,
+    pause_unavailable: null,
+    needsAttention: false,
+    hasPendingQuestion: false,
+    notificationBody: "",
+    title: "",
+    workspace: "",
+    project_path: "",
+    parent_tid: 0,
+    child_count: 0,
+    relation_type: "",
+    creator_tid: 0,
+    status: entry.alive ? "active" : entry.resumable ? "completed" : "pending",
+    task_type: "",
+    entry_point: "",
+    agent_name: "",
+    driver: null,
+    runtime_driver: null,
+    usage_agent: "",
+    archived: false,
+    archiving: false,
+    draft: "",
+    draft_images: { images: [], seq: 0 },
+    error: "",
+    created_at: 0,
+    last_active: 0,
+    overrides: {},
+    capabilities: testTaskCapabilities,
+    resource_id: "",
+    resource_missing: false,
+    tool_use_id: "",
+    ...entry,
+  };
+}
+
+export function taskCreatedMessage(
+  entry: Pick<TaskCreatedMessage, "tid"> &
+    Partial<Omit<TaskCreatedMessage, "type">>,
+): TaskCreatedMessage {
+  return {
+    type: "task_created",
+    workspace: "",
+    project_path: "",
+    parent_tid: 0,
+    relation_type: "",
+    correlation_id: "",
+    capabilities: testTaskCapabilities,
+    ...entry,
+  };
+}

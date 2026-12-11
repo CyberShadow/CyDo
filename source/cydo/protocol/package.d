@@ -332,7 +332,7 @@ struct AgentUsageMessage
 
 enum TaskResourceKind : string
 {
-	whole_session = "",
+	whole_session = "whole_session",
 	claude_subagent = "claude_subagent",
 	claude_pre_undo = "claude_pre_undo",
 	codex_thread = "codex_thread",
@@ -1532,6 +1532,403 @@ struct PermissionPromptTimeoutCancelledMessage
 	int tid;
 	string tool_use_id;
 }
+
+enum TaskStatus : string
+{
+	pending = "pending",
+	active = "active",
+	alive = "alive",
+	waiting = "waiting",
+	completed = "completed",
+	failed = "failed",
+	importable = "importable",
+}
+
+struct TaskHistoryStartMessage
+{
+	string type = "task_history_start";
+	int tid;
+	int total;
+	int window_start;
+	int history_length;
+	bool user_before_window;
+}
+
+struct TaskHistoryEndMessage
+{
+	string type = "task_history_end";
+	int tid;
+}
+
+struct TaskCreatedMessage
+{
+	string type = "task_created";
+	int tid;
+	string workspace;
+	string project_path;
+	int parent_tid;
+	string relation_type;
+	string correlation_id;
+	@JSONOptional string agent_name;
+	TaskCapabilities capabilities;
+}
+
+struct TasksListMessage
+{
+	string type = "tasks_list";
+	bool complete;
+	TaskListEntry[] tasks;
+}
+
+struct TaskUpdatedMessage
+{
+	string type = "task_updated";
+	TaskListEntry task;
+}
+
+struct FocusHintMessage
+{
+	string type = "focus_hint";
+	int from_tid;
+	int to_tid;
+}
+
+enum ImportUnavailableReason : string
+{
+	none = "none",
+	uncovered = "uncovered",
+	profile_mismatch_only = "profile_mismatch_only",
+	owned = "owned",
+	other = "other",
+}
+
+struct TaskListEntry
+{
+	int tid;
+	bool alive;
+	bool resumable;
+	bool browse_only;
+	bool agent_bound;
+	@JSONOptional bool first_submission_accepted;
+	bool isProcessing;
+	bool ending;
+	bool end_requested;
+	bool canKill;
+	Nullable!string killScope;
+	bool paused;
+	Nullable!string pause_unavailable;
+	bool needsAttention;
+	bool hasPendingQuestion;
+	string notificationBody;
+	string title;
+	string workspace;
+	string project_path;
+	@JSONOptional string effective_cwd;
+	int parent_tid;
+	@JSONName("child_count") size_t childCount;
+	string relation_type;
+	int creator_tid;
+	TaskStatus status;
+	string task_type;
+	string entry_point;
+	string agent_name;
+	Nullable!string driver;
+	Nullable!string runtime_driver;
+	Nullable!string usage_agent;
+	@JSONOptional string usage_model;
+	bool archived;
+	bool archiving;  // true while an archive/unarchive transition is in progress
+	string draft;
+	DraftImageList draft_images;
+	string error;
+	long created_at;
+	long last_active;
+	TaskOverrides overrides;
+	@JSONOptional Nullable!(string[]) import_workspaces;
+	@JSONOptional ImportUnavailableReason import_unavailable_reason;
+	TaskCapabilities capabilities;
+	@JSONOptional TaskResourceKind resource_kind;
+	Nullable!string resource_id;
+	bool resource_missing;
+	Nullable!string tool_use_id;
+}
+
+struct TaskTypesListMessage
+{
+	string type = "task_types_list";
+	string workspace;
+	string project_path;
+	EntryPointEntry[] entry_points;
+	TypeInfoEntry[] type_info;
+	string default_task_type;
+}
+
+struct ProjectTaskTypesListMessage
+{
+	string type = "project_task_types_list";
+	string workspace;
+	string project_path;
+	EntryPointEntry[] entry_points;
+	TypeInfoEntry[] type_info;
+}
+
+struct ModelChoice
+{
+	string name;
+	string model;
+	string effort;
+}
+
+enum AgentAvailability { available, not_installed, unavailable }
+
+struct AgentInfoEntry
+{
+	string name;           // user-chosen agent name (or driver name when no agents{} block)
+	string driver;         // "claude" | "codex" | "copilot"
+	string display_name;   // "Claude Code", "Codex", "Copilot"
+	AgentAvailability availability;
+	@JSONOptional string unavailable_reason;
+	bool supports_effort;
+	bool supports_live_model_change;
+	ModelChoice[] models;
+	string[] pool_members;
+	@JSONOptional Nullable!PoolStrategy pool_strategy;
+}
+
+struct AgentsListMessage
+{
+	string type = "agents_list";
+	AgentInfoEntry[] agents;
+	string default_agent;   // global default from config
+}
+
+struct ScanStatusMessage
+{
+	string type = "scan_status";
+	bool scanning;
+}
+
+enum NoticeLevel { info, warning, alert }
+
+enum NoticePartKind { text, code }
+
+struct NoticePart
+{
+	NoticePartKind kind;
+	string text;
+}
+
+struct Notice
+{
+	NoticeLevel level;
+	string description;
+	string impact;
+	@JSONOptional string action;
+	@JSONOptional string action_kind;
+	@JSONOptional NoticePart[] action_parts;
+}
+
+struct NoticesListMessage
+{
+	string type = "notices_list";
+	Notice[string] notices;
+}
+
+struct TitleUpdateMessage
+{
+	string type = "title_update";
+	int tid;
+	string title;
+}
+
+struct SuggestionsUpdateMessage
+{
+	string type = "suggestions_update";
+	int tid;
+	string[] suggestions;
+	@JSONOptional string trace_id;
+}
+
+struct HistoryOperationsMessage
+{
+	string type = "history_operations";
+	int tid;
+	HistoryOperations history_operations;
+	@JSONOptional bool undo_history_appended;
+}
+
+enum ErrorOperation : string
+{
+	none = "none",
+	undo_preview = "undo_preview",
+	undo = "undo",
+	request_history = "request_history",
+}
+
+struct ErrorMessage
+{
+	string type = "error";
+	string message;
+	int tid = -1;
+	@JSONOptional ErrorOperation operation;
+	@JSONOptional string correlation_id;
+}
+
+enum UndoCountUnit : string
+{
+	codex_turns = "codex_turns",
+	history_entries = "history_entries",
+}
+
+struct UndoPreviewMessage
+{
+	string type = "undo_preview";
+	int tid;
+	string correlation_id;
+	int messages_removed;
+	UndoCountUnit count_unit;
+	bool can_revert_files;
+	@JSONName("scope") string scope_;
+	@JSONOptional Nullable!FileRevertPreview file_changes;
+}
+
+struct UndoResultMessage
+{
+	string type = "undo_result";
+	int tid;
+	string output;
+	@JSONOptional string correlation_id;
+}
+
+struct DraftUpdatedMessage
+{
+	string type = "draft_updated";
+	int tid;
+	string old_draft;
+	string new_draft;
+}
+
+struct TaskDeletedMessage
+{
+	string type = "task_deleted";
+	int tid;
+}
+
+struct AskUserQuestionMessage
+{
+	string type = "ask_user_question";
+	int tid;
+	string tool_use_id;
+	AskQuestion[] questions;
+	AskUserQuestionDraftAnswer[] draft;
+}
+
+struct PermissionPromptMessage
+{
+	string type = "permission_prompt";
+	int tid;
+	string tool_use_id; // empty: the prompt is resolved
+	string tool_name;
+	string name;
+	@JSONOptional string tool_server;
+	@JSONOptional string tool_source;
+	@TSType("Record<string, unknown>") JSONFragment input;
+	@JSONOptional string reason;
+	/// When CyDo denies the call unanswered, in Unix milliseconds; absent
+	/// when it waits indefinitely.
+	@JSONOptional long expires_at;
+	PermissionPromptDraft draft;
+}
+
+enum HistoryOperationMechanism { none, jsonl, codex_native, claude_native }
+
+struct HistoryOperationKinds
+{
+	@JSONOptional HistoryOperationMechanism user;
+	/// A user boundary on the conversation's first user message.
+	@JSONOptional HistoryOperationMechanism first_user;
+	@JSONOptional HistoryOperationMechanism provisional_user;
+	@JSONOptional HistoryOperationMechanism agent_turn;
+}
+
+/// How the task's agent compacts its context on request.
+enum CompactionMechanism { claude_command, codex_native, pi_native }
+
+struct CompactOperation
+{
+	CompactionMechanism mechanism;
+	@JSONOptional bool instructions;
+	@JSONOptional bool ready;
+}
+
+struct HistoryOperations
+{
+	HistoryOperationKinds fork;
+	HistoryOperationKinds undo;
+	@JSONOptional bool edit_message;
+	@JSONOptional bool edit_raw_event;
+	/// The mapped Codex session's open-turn snapshot for Undo invalidation.
+	@JSONOptional string codex_undo_state;
+	@JSONOptional CompactOperation compact;
+}
+
+/// What a file rewind would change, as the agent reports it.
+struct FileRevertPreview
+{
+	@JSONOptional Nullable!(string[]) files_changed; /// Absent when the agent reports counts only.
+	uint insertions;
+	uint deletions;
+
+	/// Whether the rewind would change anything.
+	bool changesFiles() const
+	{
+		return files_changed.isNull ? insertions + deletions > 0 : files_changed.get.length > 0;
+	}
+}
+
+/// A single option for an AskUserQuestion question.
+struct AskOption
+{
+	@Description("Short label for this option")
+	string label;
+	@Description("Longer description of what this option means")
+	string description;
+}
+
+/// A single question in an AskUserQuestion request.
+struct AskQuestion
+{
+	@Description("Short header/label for the question (max 12 chars)")
+	string header;
+	@Description("The question text")
+	string question;
+	@Description("Available options to choose from (user can always type a custom answer)")
+	AskOption[] options;
+	@Description("Allow selecting multiple options (default: false)")
+	bool multiSelect;
+}
+
+struct AskUserQuestionAnswer
+{
+	string question;
+	string[] selectedOptions;
+	@JSONOptional string customText;
+}
+
+struct AskUserQuestionAnswers
+{
+	string type = "ask_user_question_answers";
+	AskUserQuestionAnswer[] answers;
+	@JSONOptional string note;
+}
+
+/// Attach a description to a tool (method) or parameter.
+struct Description
+{
+	string text;
+}
+
+enum PoolStrategy { round_robin, least_recently_used, score }
 
 /// Envelope wrapping a translated event with its task ID.
 struct TaskEventEnvelope

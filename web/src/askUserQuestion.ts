@@ -6,7 +6,7 @@ import {
   oneOf,
   string,
 } from "./lib/inputFields";
-import type { AskUserQuestionResultAnswer } from "./protocol";
+import type { AskUserQuestionAnswer, AskUserQuestionAnswers } from "./protocol";
 import {
   cydoAskQuestionKey,
   nativeAskQuestionKey,
@@ -45,10 +45,7 @@ export function decodeAskQuestions(value: unknown, streaming: boolean) {
   }
   return questions;
 }
-export type AskAnswer =
-  | { joined: string }
-  | AskUserQuestionResultAnswer
-  | undefined;
+export type AskAnswer = { joined: string } | AskUserQuestionAnswer | undefined;
 
 function nativeAskAnswers(
   questions: AskQuestions,
@@ -117,7 +114,7 @@ function legacyAskAnswers(questions: string[], body: string) {
   return answers;
 }
 
-const decodeAskAnswer = object((fields) => {
+const decodeAskAnswer = object<AskUserQuestionAnswer>((fields) => {
   const question = fields.take("question", string);
   const selectedOptions = fields.take("selectedOptions", arrayOf(string));
   const customText = fields.take("customText", string);
@@ -125,16 +122,19 @@ const decodeAskAnswer = object((fields) => {
   return { question, selectedOptions, customText };
 });
 
-const decodeAskResult = object((fields) => {
-  if (fields.take("type", oneOf("ask_user_question_answers")) === undefined)
-    return undefined;
+const decodeAskResult = object<AskUserQuestionAnswers>((fields) => {
+  const type = fields.take(
+    "type",
+    oneOf<AskUserQuestionAnswers["type"]>("ask_user_question_answers"),
+  );
+  if (type === undefined) return undefined;
   const answers = fields.take("answers", arrayOf(decodeAskAnswer));
   if (
     answers === undefined ||
     answers.some(({ rest }) => Object.hasOwn(rest, "customText"))
   )
     return undefined;
-  return { answers };
+  return { type, answers };
 });
 
 function cydoAskAnswers(

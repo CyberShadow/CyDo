@@ -1,3 +1,7 @@
+import {
+  taskListEntry,
+  taskCreatedMessage,
+} from "./testFixtures/controlMessages";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
@@ -46,7 +50,7 @@ it.each(["", " \t\n", "\r\n"])("rejects a blank recovered draft %j", (text) => {
 });
 
 const tid = 1;
-const entry: TaskListEntry = {
+const entry: TaskListEntry = taskListEntry({
   tid,
   alive: true,
   resumable: true,
@@ -66,7 +70,7 @@ const entry: TaskListEntry = {
   hasPendingQuestion: true,
   canKill: false,
   draft: "Server draft",
-};
+});
 
 const userEvent: ItemStartedEvent = {
   type: "item/started",
@@ -255,15 +259,15 @@ it("keeps a completed empty replay loaded when the task is already resumable", (
 
 it("initializes a created task with its workspace and parent relation", () => {
   expect(
-    taskStateFromCreated({
-      type: "task_created",
-      tid,
-      workspace: "/workspace",
-      project_path: "/workspace/project",
-      parent_tid: 2,
-      relation_type: "subtask",
-      capabilities: testTaskCapabilities,
-    }),
+    taskStateFromCreated(
+      taskCreatedMessage({
+        tid,
+        workspace: "/workspace",
+        project_path: "/workspace/project",
+        parent_tid: 2,
+        relation_type: "subtask",
+      }),
+    ),
   ).toMatchObject({
     tid,
     workspace: "/workspace",
@@ -576,6 +580,7 @@ it.each<{
         {
           header: "Scope",
           question: "Which files?",
+          multiSelect: false,
           options: [{ label: "All", description: "Review every file" }],
         },
       ],
@@ -586,6 +591,7 @@ it.each<{
       draft: [{ selectedOptions: [], other: false, customText: "" }],
       questions: [
         {
+          multiSelect: false,
           header: "Scope",
           question: "Which files?",
           options: [{ label: "All", description: "Review every file" }],

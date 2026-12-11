@@ -1,7 +1,4 @@
-import type {
-  AskUserQuestionDraftAnswer,
-  AskUserQuestionItem,
-} from "./protocol";
+import type { AskUserQuestionDraftAnswer, AskQuestion } from "./protocol";
 
 export function askUserDraftEquals(
   a: AskUserQuestionDraftAnswer[],
@@ -24,7 +21,7 @@ export function askUserDraftEquals(
 }
 
 export function normalizeAskUserAnswer(
-  question: AskUserQuestionItem,
+  question: AskQuestion,
   answer: AskUserQuestionDraftAnswer,
 ): AskUserQuestionDraftAnswer {
   return {

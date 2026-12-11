@@ -4,12 +4,6 @@
 /// Compile-time introspection generates MCP metadata and dispatch logic.
 module cydo.mcp;
 
-/// Attach a description to a tool (method) or parameter.
-struct Description
-{
-	string text;
-}
-
 /// Override the MCP tool name (default is the D method name).
 struct McpName
 {

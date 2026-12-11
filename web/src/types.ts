@@ -1,3 +1,4 @@
+import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
@@ -10,7 +11,7 @@ import type {
   DraftImageList,
   AskUserQuestionDraftAnswer,
   PermissionPromptDraft,
-  AskUserQuestionItem,
+  AskQuestion,
   ModelUsageInfo,
   ItemDenier,
   ItemStartedEvent,
@@ -314,14 +315,7 @@ export interface SessionInfo {
   agent_name?: string;
 }
 
-export type TaskStatus =
-  | "pending"
-  | "active"
-  | "alive"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "importable";
+export type { TaskStatus } from "./protocol";
 
 export interface UndoFileChanges {
   files?: string[];
@@ -493,7 +487,7 @@ export interface TaskState {
   /** Pending AskUserQuestion from the agent, waiting for user response. */
   pendingAskUser?: {
     toolUseId: string;
-    questions: AskUserQuestionItem[];
+    questions: AskQuestion[];
     draft: AskUserQuestionDraftAnswer[];
   } | null;
   /** Pending PermissionPrompt from the agent, waiting for Allow/Deny. */

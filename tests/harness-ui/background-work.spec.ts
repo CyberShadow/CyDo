@@ -1,3 +1,4 @@
+import type { TaskListEntry, TaskUpdatedMessage } from "../../web/src/protocol";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import {
   test,
@@ -27,15 +28,8 @@ function captureTaskSnapshots(page: Page): Snapshot[] {
   const snapshots: Snapshot[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
-      let data: {
-        type?: string;
-        task?: {
-          tid: number;
-          parent_tid: number;
-          status: string;
-          isProcessing: boolean;
-          needsAttention: boolean;
-        };
+      let data: Partial<Pick<TaskUpdatedMessage, "type">> & {
+        task?: Pick<TaskListEntry, "tid" | "parent_tid" | "status" | "isProcessing" | "needsAttention">;
       };
       try {
         data = JSON.parse(frame.payload.toString());

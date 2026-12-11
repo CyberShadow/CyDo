@@ -1,23 +1,24 @@
 module cydo.workflow.history.operations;
 
+import std.typecons : Nullable;
+
 import ae.utils.json : JSONOptional, JSONPartial;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
-import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperation, HistoryOperationKinds,
-	HistoryOperationMechanism, HistoryOperations, NativeSessionState;
-import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
+import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, CompactOperation, CompactionMechanism, HistoryOperationKinds, HistoryOperationMechanism, HistoryOperations;
 import cydo.runtime.config : AgentDriver;
 import cydo.agent.contract : HistoryAccess;
 
-CompactionMechanism compactionMechanism(AgentDriver driver)
+Nullable!CompactionMechanism compactionMechanism(AgentDriver driver)
 {
 	final switch (driver)
 	{
-	case AgentDriver.claude: return CompactionMechanism.claude_command;
-	case AgentDriver.codex: return CompactionMechanism.codex_native;
-	case AgentDriver.pi: return CompactionMechanism.pi_native;
+	case AgentDriver.claude: return Nullable!CompactionMechanism(CompactionMechanism.claude_command);
+	case AgentDriver.codex: return Nullable!CompactionMechanism(CompactionMechanism.codex_native);
+	case AgentDriver.pi: return Nullable!CompactionMechanism(CompactionMechanism.pi_native);
 	case AgentDriver.copilot:
-	case AgentDriver.agy: return CompactionMechanism.none;
+	case AgentDriver.agy: return Nullable!CompactionMechanism.init;
 	}
 }
 
@@ -340,13 +341,13 @@ unittest
 	import ae.utils.json : toJson;
 	import std.json : parseJSON;
 
-	assert(compactionMechanism(AgentDriver.claude) == CompactionMechanism.claude_command);
-	assert(compactionMechanism(AgentDriver.codex) == CompactionMechanism.codex_native);
-	assert(compactionMechanism(AgentDriver.copilot) == CompactionMechanism.none);
-	assert(compactionMechanism(AgentDriver.pi) == CompactionMechanism.pi_native);
+	assert(compactionMechanism(AgentDriver.claude).get == CompactionMechanism.claude_command);
+	assert(compactionMechanism(AgentDriver.codex).get == CompactionMechanism.codex_native);
+	assert(compactionMechanism(AgentDriver.copilot).isNull);
+	assert(compactionMechanism(AgentDriver.pi).get == CompactionMechanism.pi_native);
 	HistoryOperations operations;
 	assert("compact" !in parseJSON(toJson(operations)).object);
-	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude), true, true);
+	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude).get, true, true);
 	assert(parseJSON(toJson(operations))["compact"] ==
 		parseJSON(`{"mechanism":"claude_command","instructions":true,"ready":true}`));
 }

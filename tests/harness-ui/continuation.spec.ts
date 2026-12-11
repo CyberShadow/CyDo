@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage, TaskListEntry, TaskReloadMessage } from "../../web/src/protocol";
 import {
   assertPiContinuationHistory,
   defaultBackendDbPath,
@@ -49,9 +50,7 @@ function responsesCapture() {
 }
 
 type ContinuationTool = "SwitchMode" | "Handoff";
-type ContinuationReload = {
-  tid: number;
-};
+type ContinuationReload = Pick<TaskReloadMessage, "tid">;
 
 const rejectedContinuationHistoryFragments = [
   "The user doesn't want to proceed with this tool use",
@@ -274,13 +273,9 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
   agentType,
 }) => {
   const captured = agentType === "codex" ? responsesCapture() : null;
-  const taskCreatedEvents: Array<{
-    tid: number;
-    parent_tid: number;
-    relation_type?: string;
-  }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "parent_tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
   const continuationReloads: ContinuationReload[] = [];
-  const taskStatusUpdates: Array<{ tid: number; status: string }> = [];
+  const taskStatusUpdates: Array<Pick<TaskListEntry, "tid" | "status">> = [];
   const focusHints: Array<{ fromTid: number; toTid: number }> = [];
   const routeTids: Array<number | null> = [];
   page.on("framenavigated", (frame) => {
@@ -315,7 +310,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
         ) {
           taskStatusUpdates.push({
             tid: frame.task.tid,
-            status: frame.task.status,
+            status: frame.task.status as TaskListEntry["status"],
           });
         } else if (
           frame.type === "focus_hint" &&
@@ -454,7 +449,7 @@ test("handoff replay rebuilds known system message metadata", async ({
   page,
   agentType,
 }) => {
-  const taskCreatedEvents: Array<{ tid: number; relation_type?: string }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
   const returnFocusSources = new Set<number>();
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
@@ -534,17 +529,8 @@ test(
     // Keep Codex skipped for now: in this mocked stall path, Codex/mock behavior
     // is not yet deterministic enough to keep the child stalled until kill assertion.
 
-    const taskCreatedEvents: Array<{
-      tid: number;
-      parent_tid: number;
-      relation_type: string;
-    }> = [];
-    const taskUpdatedEvents: Array<{
-      tid: number;
-      alive: boolean;
-      status: string;
-      resumable: boolean;
-    }> = [];
+    const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "parent_tid" | "relation_type">> = [];
+    const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive" | "status" | "resumable">> = [];
     const returnFocusSources = new Set<number>();
     const messageTargets: number[] = [];
     page.on("websocket", (ws) => {

@@ -33,19 +33,19 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistor
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageOriginEvent, HistoryBoundary,
-	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs;
+	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, ErrorOperation;
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, TaskStatus, TaskHistoryEndMessage, TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
+import cydo.domain.tasks.model : PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
 import cydo.agent.contract : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
-import cydo.domain.tasks.history_operations : HistoryOperations;
+
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledSubmissionRecovery, unjournaledSubmissionRecovery;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
@@ -1503,7 +1503,7 @@ class HistoryEventPipeline
 
 	private static void sendHistoryRequestError(WebSocketAdapter ws, int tid, string message)
 	{
-		ws.send(Data(toJson(ErrorMessage("error", message, tid, "request_history")).representation));
+		ws.send(Data(toJson(ErrorMessage("error", message, tid, ErrorOperation.request_history)).representation));
 	}
 
 	private Data indexedHistoryFrame(int tid, size_t seq, ref const Data stored, bool replay, Base base)
@@ -2543,7 +2543,8 @@ unittest
 	}
 	assert(sawToolResult, "tool_result event missing from loaded history");
 
-	import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationMechanism, NativeSessionState;
+	import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
+	import cydo.protocol : HistoryOperationMechanism;
 	import cydo.workflow.history.operations : operationMechanism, selectHistoryOperations;
 
 	write(jsonlPath,

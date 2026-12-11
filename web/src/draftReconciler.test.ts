@@ -1,3 +1,4 @@
+import { agentInfoEntry } from "./testFixtures/controlMessages";
 import { describe, expect, it } from "vitest";
 import {
   selectionView,
@@ -1941,7 +1942,11 @@ describe("project metadata and ownership handoff", () => {
     const first = {
       type: "agents-list",
       agents: [
-        { name: "agent", driver: "claude", availability: "available" as const },
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available" as const,
+        }),
       ],
     } as const;
     expect(trace.dispatch(first)).toEqual([]);
@@ -1962,11 +1967,11 @@ describe("project metadata and ownership handoff", () => {
         ...first,
         agents: [
           ...first.agents,
-          {
+          agentInfoEntry({
             name: "other",
             driver: "codex",
             availability: "available" as const,
-          },
+          }),
         ],
       }),
     ).toEqual([]);
@@ -2612,11 +2617,11 @@ describe("per-task settings", () => {
       trace.dispatch({
         type: "agents-list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
       }),
     ).toContainEqual(
@@ -2626,24 +2631,24 @@ describe("per-task settings", () => {
   });
 
   const roster = [
-    {
+    agentInfoEntry({
       name: "agent",
       driver: "claude",
       availability: "available" as const,
       supports_effort: true,
-    },
-    {
+    }),
+    agentInfoEntry({
       name: "copilot",
       driver: "copilot",
       availability: "available" as const,
       supports_effort: false,
-    },
-    {
+    }),
+    agentInfoEntry({
       name: "alternate",
       driver: "codex",
       availability: "available" as const,
       supports_effort: true,
-    },
+    }),
   ];
   const effort = { effort: "high" };
   function catalog(
@@ -3357,24 +3362,28 @@ describe("per-task settings", () => {
     draft.dispatch({
       type: "agents-list",
       agents: [
-        { name: "agent", driver: "claude", availability: "available" as const },
-        {
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available" as const,
+        }),
+        agentInfoEntry({
           name: "good-member",
           driver: "claude",
           availability: "available" as const,
-        },
-        {
+        }),
+        agentInfoEntry({
           name: "broken-member",
           driver: "claude",
           availability: "available" as const,
-        },
-        {
+        }),
+        agentInfoEntry({
           name: "pool",
           driver: "claude",
           availability: "available",
           pool_members: ["good-member", "broken-member"],
           pool_strategy: "round_robin",
-        },
+        }),
       ],
     });
     const [pick] = writes(selectAgent(draft, id, "pool"));
@@ -3449,19 +3458,23 @@ describe("per-task settings", () => {
     const refreshed = draft.dispatch({
       type: "agents-list",
       agents: [
-        { name: "agent", driver: "claude", availability: "available" as const },
-        {
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available" as const,
+        }),
+        agentInfoEntry({
           name: "broken-member",
           driver: "claude",
           availability: "available" as const,
-        },
-        {
+        }),
+        agentInfoEntry({
           name: "pool",
           driver: "claude",
           availability: "available",
           pool_members: ["broken-member"],
           pool_strategy: "round_robin",
-        },
+        }),
       ],
     });
     const receipt = draft.result(writeId);

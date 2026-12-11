@@ -1,3 +1,4 @@
+import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemStartedEvent, ItemDeltaEvent } from "../../web/src/protocol";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
@@ -33,15 +34,9 @@ test(
       page.on("websocket", (ws) => {
         ws.on("framereceived", (frame) => {
           try {
-            const data = JSON.parse(frame.payload.toString()) as {
-              type?: string;
-              task?: { tid?: number; status?: string; isProcessing?: boolean };
-              tid?: number;
-              event?: {
-                type?: string;
-                item_type?: string;
-                delta_type?: string;
-              };
+            const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
+              task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
+              event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemStartedEvent, "item_type"> & Pick<ItemDeltaEvent, "delta_type">>;
             };
             if (
               data.type === "task_updated" &&

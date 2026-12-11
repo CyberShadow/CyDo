@@ -2,7 +2,7 @@ import { createRef, type RefObject } from "preact";
 import { useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import type {
   AskUserQuestionDraftAnswer,
-  AskUserQuestionItem,
+  AskQuestion,
   AskUserQuestionSubmittedAnswer,
 } from "../protocol";
 import { normalizeAskUserAnswer } from "../promptDrafts";
@@ -11,7 +11,7 @@ import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 
 interface Props {
-  questions: AskUserQuestionItem[];
+  questions: AskQuestion[];
   draft: AskUserQuestionDraftAnswer[];
   onDraftEdit: (draft: AskUserQuestionDraftAnswer[]) => void;
   onDraftSave: (draft: AskUserQuestionDraftAnswer[]) => void;
@@ -86,7 +86,7 @@ export function AskUserForm({
       editAnswer(qi, {
         ...answer,
         selectedOptions: [...selected],
-        other: Boolean(multiSelect && answer.other),
+        other: multiSelect && answer.other,
       }),
     );
   };

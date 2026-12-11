@@ -335,7 +335,7 @@ describe("Sidebar selected row scrolling", () => {
       onSelectTask: vi.fn(),
       getTaskHref: (id: string) => `/task/${id}`,
 
-      ui: { sidebar: { order: "oldest_first" } } as const,
+      ui: { sidebar: { order: "oldest_first", sort: "creation" } } as const,
     };
     roots.render(sidebar(props), root);
     const row = root.querySelector<HTMLElement>('[data-tid="2"]')!;
@@ -376,7 +376,7 @@ describe("Sidebar newest-first rendering", () => {
         onNewTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
 
-        ui: { sidebar: { order: "newest_first" } },
+        ui: { sidebar: { order: "newest_first", sort: "creation" } },
       }),
       root,
     );

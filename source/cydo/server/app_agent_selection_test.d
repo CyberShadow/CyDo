@@ -61,7 +61,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -158,11 +158,11 @@ version (unittest)
 	import cydo.runtime.launch.types : ProcessLaunch;
 }
 version (unittest)
+	version (unittest)
 	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent;
 version (unittest)
 	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
-version (unittest) import cydo.runtime.config : PoolStrategy;
 version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
@@ -215,7 +215,7 @@ unittest
 	assert(fixture.base.socket.sent.length == 1);
 	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
 	assert(update.type == "task_updated" && update.task.tid == fixture.tid
-		&& update.task.usage_agent == "target");
+		&& update.task.usage_agent.get == "target");
 }
 
 @("A started task refuses agent changes that cannot keep its native history")
@@ -1041,7 +1041,7 @@ unittest
 
 unittest // A native session cannot switch to a pool. A draft can, without selecting a member.
 {
-	import cydo.runtime.config : PoolStrategy;
+	import cydo.protocol : PoolStrategy;
 	import std.exception : assertThrown;
 
 	auto scratch = TestDir("a");
@@ -1073,7 +1073,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	assert(fixture.base.socket.sent.length == 2);
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
-	assert(snapshot.agent_name == "pool" && snapshot.driver == "claude" && snapshot.usage_agent is null);
+	assert(snapshot.agent_name == "pool" && snapshot.driver.get == "claude" && snapshot.usage_agent.isNull);
 	assert(fixture.app.driverForTask(fixture.tid) == "claude");
 	assert(fixture.app.persistence.loadTasks()[0].agentName == "pool");
 	import core.exception : AssertError;
@@ -1295,7 +1295,8 @@ EOS");
 
 unittest // Pool model defaults and browser creation validate every member without advancing rotation.
 {
-	import cydo.runtime.config : ModelSpecFields, PoolStrategy;
+	import cydo.runtime.config : ModelSpecFields;
+	import cydo.protocol : PoolStrategy;
 
 	auto scratch = TestDir("a");
 	auto fixture = new AgentChangeFixture(scratch.path);
@@ -1379,13 +1380,13 @@ EOS");
 	auto poolCatalog = catalog.find!(agent => agent.name == "pool");
 	assert(poolCatalog.length && poolCatalog[0].driver == "claude");
 	assert(poolCatalog[0].pool_members == ["claude", "target"]);
-	assert(poolCatalog[0].pool_strategy == "round_robin");
+	assert(poolCatalog[0].pool_strategy.get == PoolStrategy.round_robin);
 	foreach (member; poolCatalog[0].pool_members)
 	{
 		auto runnable = catalog.find!(agent => agent.name == member);
 		assert(runnable.length);
 		assert(runnable[0].pool_members.length == 0);
-		assert(runnable[0].pool_strategy.length == 0);
+		assert(runnable[0].pool_strategy.isNull);
 	}
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: "request_task_settings", tid: tid));
@@ -2126,7 +2127,7 @@ unittest
 	assert(socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.type == "error" && error.tid == tid && error.message == reason);
-	assert(error.operation.length == 0 && error.correlation_id.length == 0);
+	assert(error.operation == ErrorOperation.none && error.correlation_id.length == 0);
 	assert(f.connection.sentMessages.length == 0);
 }
 
@@ -2536,7 +2537,8 @@ unittest
 unittest
 {
 	import core.time : seconds;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import cydo.workflow.tools.backend : PermissionQueueTest;
 
 	foreach (pool; [false, true])
@@ -2658,7 +2660,8 @@ unittest
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.domain.tasks.history_operations : NativeSessionState;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import cydo.workflow.history.jsonl_store : HistorySnapshot;
 
 	enum Mapping { unmapped, idle, busy, ending }

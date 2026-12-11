@@ -143,15 +143,15 @@ export function taskStateFromEntry(
   const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
   const usageAgent = entry.usage_agent || undefined;
   const usageModel = entry.usage_model || undefined;
-  const paused = entry.paused ?? false;
+  const paused = entry.paused;
   const pauseUnavailable = entry.pause_unavailable ?? undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
-    (entry.status || existing?.status) === "importable"
+    entry.status === "importable"
       ? !importWorkspaces?.length
       : entry.browse_only;
   const resource = {
-    resourceKind: entry.resource_kind || undefined,
+    resourceKind: entry.resource_kind,
     resourceId: entry.resource_id || undefined,
     resourceToolUseId: entry.tool_use_id || undefined,
     resourceMissing: entry.resource_missing || false,
@@ -167,7 +167,7 @@ export function taskStateFromEntry(
       projectPath,
       entry.parent_tid || undefined,
       entry.relation_type || undefined,
-      entry.status || "pending",
+      entry.status,
       entry.isProcessing || false,
       entry.ending || false,
       entry.needsAttention || false,
@@ -179,12 +179,15 @@ export function taskStateFromEntry(
       entry.agent_name || undefined,
       entry.entry_point || undefined,
       entry.archiving || false,
-      entry.canKill ?? entry.alive,
+      entry.canKill,
+
       entry.killScope ?? undefined,
     );
     return {
       ...base,
+
       driver: entry.runtime_driver ?? undefined,
+
       configuredDriver: entry.driver ?? undefined,
       paused,
       pauseUnavailable,
@@ -193,7 +196,7 @@ export function taskStateFromEntry(
       importUnavailableReason: entry.import_unavailable_reason,
       agentBound: entry.agent_bound,
       firstSubmissionAccepted: entry.first_submission_accepted ?? false,
-      endRequested: entry.end_requested ?? false,
+      endRequested: entry.end_requested,
       capabilities: entry.capabilities,
       ...resource,
       usageAgent,
@@ -203,7 +206,7 @@ export function taskStateFromEntry(
       overrides: entry.overrides,
       childCount: entry.child_count,
       creatorTid: entry.creator_tid || undefined,
-      serverDraftImages: entry.draft_images ?? base.serverDraftImages,
+      serverDraftImages: entry.draft_images,
       serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
       error: entry.error || undefined,
     };
@@ -231,8 +234,9 @@ export function taskStateFromEntry(
     firstSubmissionAccepted: entry.first_submission_accepted ?? false,
     isProcessing: entry.isProcessing || false,
     ending: entry.ending || false,
-    endRequested: entry.end_requested ?? false,
-    canKill: entry.canKill ?? entry.alive,
+    endRequested: entry.end_requested,
+    canKill: entry.canKill,
+
     killScope: entry.killScope ?? undefined,
     needsAttention: entry.needsAttention || false,
     hasPendingQuestion: entry.hasPendingQuestion || false,
@@ -246,14 +250,13 @@ export function taskStateFromEntry(
     childCount: entry.child_count,
     relationType: entry.relation_type || existing.relationType,
     creatorTid: entry.creator_tid || existing.creatorTid,
-    status: entry.status || existing.status,
+    status: entry.status,
     taskType: entry.task_type || existing.taskType,
     entryPoint: entry.entry_point || existing.entryPoint,
     agentName: entry.agent_name || existing.agentName,
-    driver:
-      entry.runtime_driver === undefined
-        ? existing.driver
-        : (entry.runtime_driver ?? undefined),
+
+    driver: entry.runtime_driver ?? undefined,
+
     configuredDriver: entry.driver ?? undefined,
     usageAgent,
     usageModel,
@@ -266,7 +269,7 @@ export function taskStateFromEntry(
     error: entry.error || undefined,
     createdAt: entry.created_at || existing.createdAt,
     lastActive: entry.last_active || existing.lastActive,
-    serverDraftImages: entry.draft_images ?? existing.serverDraftImages,
+    serverDraftImages: entry.draft_images,
     serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
   };
 }
@@ -405,11 +408,13 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         messagesRemoved: msg.messages_removed,
         canRevertFiles: msg.can_revert_files,
         retainsPrompt: task.undoPending.retainsPrompt,
-        fileChanges: msg.file_changes && {
-          files: msg.file_changes.files_changed,
-          insertions: msg.file_changes.insertions,
-          deletions: msg.file_changes.deletions,
-        },
+        fileChanges: msg.file_changes
+          ? {
+              files: msg.file_changes.files_changed ?? undefined,
+              insertions: msg.file_changes.insertions,
+              deletions: msg.file_changes.deletions,
+            }
+          : undefined,
       };
       return { ...task, undoPending };
     }

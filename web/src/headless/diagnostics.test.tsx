@@ -1,3 +1,7 @@
+import {
+  taskListEntry,
+  taskCreatedMessage,
+} from "../testFixtures/controlMessages";
 import { createRef } from "preact";
 import { applyFixtureEvent } from "../testing/isolatedEventFixtures";
 // @vitest-environment jsdom
@@ -137,17 +141,17 @@ describe("unknownAgentData", () => {
 
   it("reports an unrecognized event outside a turn", () => {
     const model = new TaskModel();
-    model.applyControl({
-      type: "task_created",
-      tid: 1,
-      capabilities: testTaskCapabilities,
-    });
-    model.applyControl({
-      type: "task_created",
-      tid: 2,
-      parent_tid: 1,
-      capabilities: testTaskCapabilities,
-    });
+    model.applyControl(
+      taskCreatedMessage({
+        tid: 1,
+      }),
+    );
+    model.applyControl(
+      taskCreatedMessage({
+        tid: 2,
+        parent_tid: 1,
+      }),
+    );
     applyFixtureEvent(model, 2, unrecognized);
 
     expect(model.unknownAgentData()).toEqual([
@@ -285,7 +289,7 @@ describe("unknownAgentData", () => {
     const model = new TaskModel();
     model.applyControl({
       type: "task_updated",
-      task: {
+      task: taskListEntry({
         tid: 2,
         child_count: 0,
         browse_only: false,
@@ -296,7 +300,7 @@ describe("unknownAgentData", () => {
         capabilities: testTaskCapabilities,
         driver: "claude",
         runtime_driver: "claude",
-      },
+      }),
     });
     applyFixtureEvent(model, 2, toolStart, 0);
     applyFixtureEvent(model, 2, toolComplete, 1, undefined, { base: 0 });

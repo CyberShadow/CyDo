@@ -1,10 +1,11 @@
+import type { DraftUpdatedMessage } from "../../web/src/protocol";
 import { expect, type Page } from "../harness-ui/fixtures";
 
 export * from "../harness-ui/fixtures";
 
 export function observeDraftUpdates(page: Page) {
   let connected = false;
-  const drafts: Array<{ tid: number; new_draft: string }> = [];
+  const drafts: Array<Pick<DraftUpdatedMessage, "tid" | "new_draft">> = [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/_/ws") return;
     socket.on("framereceived", ({ payload }) => {

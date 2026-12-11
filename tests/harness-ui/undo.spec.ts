@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage } from "../../web/src/protocol";
 import { readFileSync } from "node:fs";
 import type { TaskUpdatedMessage } from "../../web/src/protocol";
 import {
@@ -74,11 +75,7 @@ test(
   "undo moves user message text to input box",
   { tag: ["@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
-    const taskCreatedEvents: Array<{
-      tid: number;
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     const taskUpdates: TaskUpdatedMessage[] = [];
     if (agentType === "codex" || agentType === "claude") {
       page.on("websocket", (ws) => {

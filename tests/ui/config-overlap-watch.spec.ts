@@ -1,3 +1,4 @@
+import type { ErrorMessage, TaskCreatedMessage, TaskListEntry, TasksListMessage, TaskUpdatedMessage, WorkspacesListMessage } from "../../web/src/protocol";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
@@ -198,10 +199,7 @@ async function requestInvalidProjectTaskTypes(
     });
 
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-        type?: string;
-        message?: string;
-      };
+      const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<ErrorMessage, "type" | "message">>;
       if (msg.type === "error") {
         settled = true;
         clearTimeout(timeout);
@@ -255,10 +253,7 @@ async function requestInvalidTaskCreation(projectPath: string): Promise<void> {
     });
 
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-        type?: string;
-        message?: string;
-      };
+      const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<ErrorMessage, "type" | "message">>;
       if (msg.type === "error") {
         settled = true;
         clearTimeout(timeout);
@@ -306,9 +301,8 @@ async function rewriteConfigAndWaitForReload(
     });
 
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-        type?: string;
-        workspaces?: { name: string }[];
+      const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<WorkspacesListMessage, "type">> & {
+        workspaces?: Pick<WorkspacesListMessage["workspaces"][number], "name">[];
       };
       if (
         msg.type === "workspaces_list" &&
@@ -554,16 +548,15 @@ test(
               );
             });
             ws.addEventListener("message", (ev) => {
-              const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-                type?: string;
-                tid?: number;
-                task?: { tid?: number; project_path?: string };
+              const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<TaskCreatedMessage, "type" | "tid">> | {
+                type: TaskUpdatedMessage["type"];
+                task?: Pick<TaskListEntry, "tid" | "project_path">;
               };
               if (msg.type === "task_created" && msg.tid !== undefined) {
                 createdTid = msg.tid;
                 return;
               }
-              if (msg.type === "task_updated" && msg.task?.tid === createdTid) {
+              if (msg.type === "task_updated" && msg.task && msg.task.tid === createdTid) {
                 clearTimeout(timeout);
                 ws.close();
                 expect(msg.task.project_path).toBe(realRepoPath);
@@ -586,10 +579,8 @@ test(
               reject(new Error("Timed out waiting for persisted tasks_list"));
             }, hangTimeout);
             ws.addEventListener("message", (ev) => {
-              const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-                type?: string;
-                complete?: boolean;
-                tasks?: { tid: number; project_path: string }[];
+              const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<TasksListMessage, "type" | "complete">> & {
+                tasks?: Pick<TaskListEntry, "tid" | "project_path">[];
               };
               const task = msg.tasks?.find((entry) => entry.tid === tid);
               if (msg.type === "tasks_list" && task) {

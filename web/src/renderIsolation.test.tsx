@@ -1,3 +1,8 @@
+import {
+  taskListEntry,
+  agentInfoEntry,
+  taskCreatedMessage,
+} from "./testFixtures/controlMessages";
 import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
 
@@ -211,7 +216,7 @@ function taskEntry(
   id: number,
   overrides: Partial<TaskListEntry> = {},
 ): TaskListEntry {
-  return {
+  return taskListEntry({
     capabilities: testTaskCapabilities,
     tid: id,
     title: `Task ${id}`,
@@ -226,7 +231,7 @@ function taskEntry(
     isProcessing: false,
     status: "active",
     ...overrides,
-  };
+  });
 }
 
 const referenceStreams = new Map<
@@ -347,11 +352,11 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
       connection.onControlMessage({
         type: "agents_list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
         default_agent: "agent",
       });
@@ -379,15 +384,15 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
     const correlationId = connection.createTask.mock.lastCall?.[5];
     assert(correlationId);
     await flushPublication(() => {
-      connection.onControlMessage({
-        capabilities: testTaskCapabilities,
-        type: "task_created",
-        tid,
-        workspace: "source",
-        project_path: projectPath,
-        correlation_id: correlationId,
-        agent_name: "agent",
-      });
+      connection.onControlMessage(
+        taskCreatedMessage({
+          tid,
+          workspace: "source",
+          project_path: projectPath,
+          correlation_id: correlationId,
+          agent_name: "agent",
+        }),
+      );
     });
     expect(location.pathname).toBe(`/source/project/task/${tid}`);
     const writeId = connection.saveDraft.mock.lastCall?.[3];
@@ -526,6 +531,7 @@ async function mountTranscript(
       draft: [{ selectedOptions: [], other: false, customText: "" }],
       questions: [
         {
+          multiSelect: false,
           header: "Scope",
           question: "Which files?",
           options: [{ label: "All", description: "Review every file" }],
@@ -1097,7 +1103,7 @@ it.each([
         const isDestination = id === 44;
         connection.onControlMessage({
           type: "task_updated",
-          task: {
+          task: taskListEntry({
             capabilities: testTaskCapabilities,
             tid: id,
             title: `Task ${id}`,
@@ -1111,7 +1117,7 @@ it.each([
             agent_bound: false,
             isProcessing: false,
             status: isDestination ? "completed" : "importable",
-          },
+          }),
         });
       }
     });
@@ -1913,6 +1919,7 @@ it("keeps chips draggable across an AskUserQuestion and refocuses the restored c
       draft: [{ selectedOptions: [], other: false, customText: "" }],
       questions: [
         {
+          multiSelect: false,
           header: "Scope",
           question: "Which files?",
           options: [{ label: "All", description: "Review every file" }],

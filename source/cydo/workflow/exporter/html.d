@@ -12,10 +12,10 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHi
 import cydo.agent.resolver : checkedAgentExecutable, tryCreateConfiguredAgent, resolveTaskAgentName;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
-import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt;
+import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt, TypeInfoEntry;
 import cydo.protocol.references : ReferenceIndex;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
+import cydo.domain.tasks.model : TaskData, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;

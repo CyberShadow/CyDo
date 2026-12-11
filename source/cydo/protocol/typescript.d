@@ -6,7 +6,7 @@ import std.conv : to;
 import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.typecons : Nullable;
-import std.traits : Fields, FieldNameTuple, isArray, ForeachType, Unqual;
+import std.traits : Fields, FieldNameTuple, isArray, ForeachType, OriginalType, Unqual;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
 
@@ -146,7 +146,13 @@ private template _buildProtocolEnumList(names...)
 alias allProtocolEnums = _buildProtocolEnumList!(__traits(allMembers, cydo.protocol));
 
 // Filter to event structs only.
-alias EventStructs = Filter!(isEventStruct, allProtocolStructs);
+private template isAgnosticEventStruct(T)
+{
+	enum isAgnosticEventStruct = isEventStruct!T
+		&& !is(T == BrowserSubmissionDuplicateEvent) && !is(T == BrowserSubmissionRejectedEvent);
+}
+
+alias EventStructs = Filter!(isAgnosticEventStruct, allProtocolStructs);
 
 // ---------------------------------------------------------------------------
 // Dependency collection
@@ -185,7 +191,7 @@ template collectDependencies(Structs...)
 {
 	template needsStruct(T)
 	{
-		enum needsStruct = staticIndexOf!(T, Structs) < 0
+		enum needsStruct = !is(T == TaskPromptPreview) && staticIndexOf!(T, Structs) < 0
 			&& dependencyFilter!Structs.matches!T;
 	}
 
@@ -198,7 +204,24 @@ template collectDependencies(Structs...)
 
 alias TaskEnvelopes = AliasSeq!(TaskEventEnvelope, TaskEventSeqEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, UnconfirmedUserEventEnvelope, SequencedUserReceipt);
-alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes, RequestHistory);
+alias ServerControlMessages = AliasSeq!(
+	TaskCreatedMessage, TasksListMessage, TaskUpdatedMessage, TaskPromptsMessage,
+	TaskSettingsMessage, TaskReloadMessage, FocusHintMessage, TitleUpdateMessage,
+	TaskHistoryStartMessage, TaskHistoryEndMessage, WorkspacesListMessage,
+	TaskTypesListMessage, ProjectTaskTypesListMessage, AgentsListMessage,
+	HistoryOperationsMessage, BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent,
+	ErrorMessage, UndoPreviewMessage, UndoResultMessage, SuggestionsUpdateMessage,
+	AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
+	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
+	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage,
+	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage);
+alias BrowserRequests = AliasSeq!(RequestHistory, SetDraftRequest, RemoveDraftImagesRequest,
+	SetAskUserDraftRequest, SetPermissionDraftRequest);
+alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
+	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse);
+
+alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes,
+	ServerControlMessages, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, TaskPromptPreview.Variants);
 alias EmittedStructs = collectDependencies!RootStructs;
 
 private template isDependencyStruct(T)
@@ -280,6 +303,9 @@ string generateEnum(E)() pure
 	string out_ = "export type " ~ E.stringof ~ " = ";
 	static foreach (i, member; __traits(allMembers, E))
 	{
+		static if (is(OriginalType!E == string))
+			static assert(cast(string) __traits(getMember, E, member) == member,
+				E.stringof ~ "." ~ member ~ " must have its member name as its wire value");
 		static if (i > 0)
 			out_ ~= " | ";
 		out_ ~= `"` ~ member ~ `"`;
@@ -298,55 +324,22 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	static foreach (E; AliasSeq!(TaskResourceKind, PlanUsageStatus, PlanUsageMeasureKind, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
-		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason, WorkspaceDiscoveryState))
-		out_ ~= generateEnum!E() ~ "\n";
-	static foreach (S; AliasSeq!(TaskCapabilities, AgentUsageMeasureMessage, AgentUsageRowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
-		ServerRenderedTasksUi, ServerPerformanceUi, ServerUi,
-		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
-		DirectoryEntry, DirectoryListing,
-		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileTexts, GitFileDiff,
-		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage,
-		CallOutcome, CarrierResult, FailedQuestionResult))
+	static foreach (S; RootStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	out_ ~= generateStruct!RequestHistory() ~ "\n";
-	out_ ~= generateStruct!SetDraftRequest() ~ "\n";
-	out_ ~= generateStruct!DraftImage() ~ "\n";
-	out_ ~= generateStruct!DraftImageList() ~ "\n";
-	out_ ~= generateStruct!DraftImageUploadResponse() ~ "\n";
-	out_ ~= generateStruct!RemoveDraftImagesRequest() ~ "\n";
-	out_ ~= generateStruct!DraftImagesUpdatedMessage() ~ "\n";
-	out_ ~= generateStruct!AskUserQuestionDraftAnswer() ~ "\n";
-	out_ ~= generateStruct!SetAskUserDraftRequest() ~ "\n";
-	out_ ~= generateStruct!AskUserDraftUpdatedMessage() ~ "\n";
-	out_ ~= generateStruct!PermissionPromptDraft() ~ "\n";
-	out_ ~= generateStruct!SetPermissionDraftRequest() ~ "\n";
-	out_ ~= generateStruct!PermissionDraftUpdatedMessage() ~ "\n";
-	out_ ~= generateStruct!PermissionPromptTimeoutCancelledMessage() ~ "\n";
-	out_ ~= generateStruct!TaskOverrides() ~ "\n";
-	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
-	out_ ~= generateStruct!TaskTypeChangeChoice() ~ "\n";
-	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";
-	out_ ~= generateStruct!EntryPointEntry() ~ "\n";
-	out_ ~= generateStruct!TypeInfoEntry() ~ "\n";
-	out_ ~= generateStruct!TaskWriteResultMessage() ~ "\n";
-	static foreach (Variant; TaskPromptPreview.Variants)
-		out_ ~= generateStruct!Variant() ~ "\n";
 	out_ ~= "export type TaskPromptPreview = ";
 	static foreach (i, Variant; TaskPromptPreview.Variants)
 		out_ ~= (i ? " | " : "") ~ Variant.stringof;
 	out_ ~= ";\n\n";
-	out_ ~= generateStruct!TaskPromptsMessage() ~ "\n";
-
-	// Event structs
-	static foreach (S; AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes))
-		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= "export type AgnosticEvent = StopHookSummary";
 	static foreach (S; EventStructs)
-		static if (!is(S == BrowserSubmissionDuplicateEvent) && !is(S == BrowserSubmissionRejectedEvent))
-			out_ ~= " | " ~ S.stringof;
+		out_ ~= " | " ~ S.stringof;
+	out_ ~= ";\n\n";
+
+	out_ ~= "export type ControlMessage = ";
+	static foreach (i, S; ServerControlMessages)
+		out_ ~= (i ? " | " : "") ~ S.stringof;
 	out_ ~= ";\n\n";
 
 	return out_;
@@ -365,7 +358,9 @@ private struct OptionalEnumDefault
 static assert(generateStruct!OptionalEnumDefault().indexOf(
 	`value?: Exclude<OptionalEnumValues, "deleted">;`) >= 0);
 
-private enum CodegenTestEnum : string { added = "A", deleted = "D" }
+private enum CodegenTestEnum : string { added = "added", deleted = "deleted" }
+private enum MismatchedWireEnum : string { kill = "stop" }
+static assert(!__traits(compiles, generateEnum!MismatchedWireEnum()));
 static assert(generateEnum!CodegenTestEnum() == "export type CodegenTestEnum = \"added\" | \"deleted\";\n");
 
 string fnv1a64Hex(string input) pure

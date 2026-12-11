@@ -61,7 +61,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -157,11 +157,12 @@ version (unittest)
 	import cydo.runtime.launch.types : ProcessLaunch;
 }
 version (unittest)
+	version (unittest)
 	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent;
 version (unittest)
 	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
-version (unittest) import cydo.runtime.config : PoolStrategy;
+version (unittest) import cydo.protocol : PoolStrategy;
 
 import cydo.server.app;
 
@@ -3773,7 +3774,8 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	import std.algorithm : any, count, filter;
 	import std.array : array, join;
 	import std.exception : collectException;
-	import cydo.domain.tasks.model : UndoPreviewMessage;
+	import cydo.protocol : UndoPreviewMessage;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_store : HistoryForkDestination;
@@ -3881,7 +3883,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 				continue;
 			auto task = jsonParse!TaskUpdatedMessage(payload).task;
 			if (task.tid == tid)
-				return task.pause_unavailable;
+				return task.pause_unavailable.get(null);
 		}
 		assert(false, "Expected a new task snapshot for Claude Undo");
 	}
@@ -5507,7 +5509,8 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 
 version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 {
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);

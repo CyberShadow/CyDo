@@ -1,3 +1,4 @@
+import type { TaskListEntry } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -36,10 +37,7 @@ test("changing agent type after draft creation updates backend", async ({
 }) => {
 
   // Capture task_updated broadcasts to verify backend agent type
-  const taskUpdatedEvents: Array<{
-    tid: number;
-    agent_name: string;
-  }> = [];
+  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "agent_name">> = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {

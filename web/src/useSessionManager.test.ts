@@ -1,3 +1,5 @@
+import type { TaskListEntry } from "./protocol";
+import { taskListEntry } from "./testFixtures/controlMessages";
 import { taskStateFromEntry } from "./taskFrames";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it, vi } from "vitest";
@@ -14,17 +16,18 @@ import {
 } from "./useSessionManager";
 
 describe("taskStateFromEntry draft merge", () => {
-  const entry = (draft?: string) => ({
-    capabilities: testTaskCapabilities,
-    tid: 11,
-    child_count: 0,
-    browse_only: false,
-    alive: false,
-    resumable: false,
-    agent_bound: false,
-    isProcessing: false,
-    ...(draft === undefined ? {} : { draft }),
-  });
+  const entry = (draft?: string) =>
+    taskListEntry({
+      capabilities: testTaskCapabilities,
+      tid: 11,
+      child_count: 0,
+      browse_only: false,
+      alive: false,
+      resumable: false,
+      agent_bound: false,
+      isProcessing: false,
+      ...(draft === undefined ? {} : { draft }),
+    });
 
   it("applies an explicitly present newer draft, including a clear", () => {
     const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
@@ -41,14 +44,20 @@ describe("taskStateFromEntry draft merge", () => {
   it("preserves a prior draft when a snapshot omits the field", () => {
     const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
 
+    const { draft: _draft, ...snapshot } = entry();
     expect(
-      taskStateFromEntry(entry(), existing, existing.uuid).serverDraft,
+      taskStateFromEntry(
+        // A legacy snapshot can omit its draft.
+        snapshot satisfies Partial<TaskListEntry> as TaskListEntry,
+        existing,
+        existing.uuid,
+      ).serverDraft,
     ).toBe("old draft");
   });
 });
 
 describe("taskStateFromEntry usage agent", () => {
-  const entry = {
+  const entry = taskListEntry({
     capabilities: testTaskCapabilities,
     tid: 11,
     child_count: 0,
@@ -57,7 +66,7 @@ describe("taskStateFromEntry usage agent", () => {
     resumable: false,
     agent_bound: false,
     isProcessing: false,
-  };
+  });
 
   it("maps the usage agent when seeding a new task from a snapshot", () => {
     expect(
@@ -90,27 +99,33 @@ describe("taskStateFromEntry usage agent", () => {
         usageAgent: "work",
       };
 
+      const { usage_agent: _profile, ...rest } = entry;
+      const snapshot =
+        usage_agent === undefined ? rest : { ...rest, usage_agent };
       expect(
-        taskStateFromEntry({ ...entry, usage_agent }, existing, existing.uuid)
-          .usageAgent,
+        taskStateFromEntry(
+          // Legacy snapshots can omit the usage agent.
+          snapshot satisfies Partial<TaskListEntry> as TaskListEntry,
+          existing,
+          existing.uuid,
+        ).usageAgent,
       ).toBeUndefined();
     },
   );
 });
 
 describe("task observation adapter", () => {
-  const entry = (fields: Record<string, unknown> = {}) =>
-    ({
-      capabilities: testTaskCapabilities,
-      tid: 11,
-      child_count: 0,
-      browse_only: false,
-      alive: false,
-      resumable: false,
-      agent_bound: false,
-      isProcessing: false,
-      ...fields,
-    }) as TaskSnapshotEntry;
+  const entry = (fields: Record<string, unknown> = {}) => ({
+    capabilities: testTaskCapabilities,
+    tid: 11,
+    child_count: 0,
+    browse_only: false,
+    alive: false,
+    resumable: false,
+    agent_bound: false,
+    isProcessing: false,
+    ...fields,
+  });
 
   const idleFacts = {
     tid: 11,
@@ -164,12 +179,8 @@ describe("task observation activity facts", () => {
     expect(
       taskObservationFromEntry(
         {
-          capabilities: testTaskCapabilities,
           tid: 11,
-          child_count: 0,
-          browse_only: false,
           alive: true,
-          resumable: false,
           agent_bound: true,
           isProcessing: false,
           status: "failed",
@@ -252,7 +263,7 @@ describe("draft projection validation", () => {
 });
 
 describe("taskStateFromEntry creator", () => {
-  const entry: TaskSnapshotEntry = {
+  const entry: TaskSnapshotEntry = taskListEntry({
     capabilities: testTaskCapabilities,
     tid: 11,
     alive: false,
@@ -261,7 +272,7 @@ describe("taskStateFromEntry creator", () => {
     isProcessing: false,
     child_count: 0,
     browse_only: false,
-  };
+  });
 
   it("maps the creator on new snapshots and later updates", () => {
     const uncreated = taskStateFromEntry(entry, undefined, undefined);

@@ -1,3 +1,4 @@
+import { taskListEntry } from "./testFixtures/controlMessages";
 // @vitest-environment jsdom
 
 import { TaskStoreContext } from "./useTaskStore";
@@ -152,7 +153,7 @@ function publishTaskList() {
       type: "tasks_list",
       complete: true,
       tasks: [
-        {
+        taskListEntry({
           capabilities: testTaskCapabilities,
           tid,
           driver: "claude",
@@ -164,7 +165,7 @@ function publishTaskList() {
           agent_bound: false,
           isProcessing: true,
           status: "active",
-        },
+        }),
       ],
     });
   });
@@ -278,7 +279,7 @@ describe("task event batches", () => {
       flush(() => {
         connection.onControlMessage({
           type: "task_updated",
-          task: {
+          task: taskListEntry({
             capabilities: testTaskCapabilities,
             tid,
             child_count: 0,
@@ -291,7 +292,7 @@ describe("task event batches", () => {
             workspace: "source",
             project_path: path,
             last_active,
-          },
+          }),
         });
       });
 
@@ -700,7 +701,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_updated",
-        task: {
+        task: taskListEntry({
           capabilities: testTaskCapabilities,
           tid: survivorTid,
           child_count: 0,
@@ -710,7 +711,7 @@ describe("task event batches", () => {
           agent_bound: false,
           isProcessing: false,
           status: "active",
-        },
+        }),
       });
       startHistory(1);
     });
@@ -1425,7 +1426,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_updated",
-        task: {
+        task: taskListEntry({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -1436,7 +1437,7 @@ describe("task event batches", () => {
           isProcessing: false,
           status: "active",
           draft: "server fallback",
-        },
+        }),
       });
     });
     expect(currentTask().messages).toBe(messages);
@@ -1445,7 +1446,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_updated",
-        task: {
+        task: taskListEntry({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -1456,7 +1457,7 @@ describe("task event batches", () => {
           isProcessing: false,
           status: "pending",
           draft: "server fallback",
-        },
+        }),
       });
     });
     expect(currentTask().messages).toBe(messages);
@@ -1688,7 +1689,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_updated",
-        task: {
+        task: taskListEntry({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -1699,7 +1700,7 @@ describe("task event batches", () => {
           agent_bound: true,
           status: "importable",
           import_workspaces: ["local"],
-        },
+        }),
       });
     });
     await route("other");
@@ -1781,7 +1782,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_updated",
-        task: {
+        task: taskListEntry({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -1792,7 +1793,7 @@ describe("task event batches", () => {
           agent_bound: true,
           status: "importable",
           import_workspaces: ["local"],
-        },
+        }),
       });
     });
     await route("local");
@@ -2393,7 +2394,14 @@ describe("task event batches", () => {
       type: "ask_user_question" as const,
       tid,
       tool_use_id: "ask",
-      questions: [{ header: "Choice", question: "Choose", options: [] }],
+      questions: [
+        {
+          multiSelect: false,
+          header: "Choice",
+          question: "Choose",
+          options: [],
+        },
+      ],
       draft,
     };
     const update = {

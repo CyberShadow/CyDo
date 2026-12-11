@@ -4,12 +4,14 @@
 /// definitions with UDAs, analogous to ae.net.jsonrpc.binding.
 module cydo.mcp.binding;
 
+import cydo.protocol : Description;
+
 import std.traits : FunctionTypeOf, isCallable, Parameters, ParameterDefaults, ParameterIdentifierTuple, ReturnType;
 
 import ae.utils.json : JSONFragment, JSONOptional, jsonParse, toJson;
 import ae.utils.meta : hasAttribute, getAttribute;
 
-import cydo.mcp : Description, McpName, McpResult;
+import cydo.mcp : McpName, McpResult;
 
 // ---- JSON Schema structs ----
 

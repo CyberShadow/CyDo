@@ -11,8 +11,8 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.json : toJson;
 
-import cydo.domain.tasks.model : HistoryOperationsMessage, HistoryReplayDelivery;
-import cydo.domain.tasks.history_operations : HistoryOperations;
+import cydo.domain.tasks.model : HistoryReplayDelivery;
+import cydo.protocol : HistoryOperations, HistoryOperationsMessage;
 
 class ClientHub
 {

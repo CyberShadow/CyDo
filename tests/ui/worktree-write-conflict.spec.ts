@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -10,11 +11,7 @@ test("Task tool rejects batch with multiple non-read-only siblings on shared wor
   page,
 }) => {
 
-  const taskCreatedEvents: Array<{
-    tid: number;
-    parent_tid?: number;
-    relation_type?: string;
-  }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {

@@ -1,14 +1,14 @@
-import type { AgentInfo } from "../useSessionManager";
+import type { AgentInfoEntry } from "../useSessionManager";
 
 export function canReplaceUnavailableAgent(
-  agent: AgentInfo | undefined,
+  agent: AgentInfoEntry | undefined,
   agentBound: boolean,
 ) {
   return agent === undefined && !agentBound;
 }
 
 export function taskAgentChoices(
-  agents: readonly AgentInfo[],
+  agents: readonly AgentInfoEntry[],
   driver: string | undefined,
   agentBound: boolean,
   allowAnyDriver = false,
@@ -16,24 +16,24 @@ export function taskAgentChoices(
   return agents.filter(
     (agent) =>
       (allowAnyDriver || agent.driver === driver) &&
-      !(agentBound && agent.pool_members?.length),
+      !(agentBound && agent.pool_members.length),
   );
 }
 
 export interface SavedAgentSelection {
   name: string;
-  agent?: AgentInfo;
+  agent?: AgentInfoEntry;
   notAllowed?: boolean;
 }
 
-function agentOptionLabel(agent: AgentInfo, showConfiguredName: boolean) {
+function agentOptionLabel(agent: AgentInfoEntry, showConfiguredName: boolean) {
   const name =
     showConfiguredName &&
     agent.display_name &&
     agent.display_name !== agent.name
       ? `${agent.display_name} (${agent.name})`
       : agent.display_name || agent.name;
-  const poolSize = agent.pool_members?.length;
+  const poolSize = agent.pool_members.length;
   const availabilitySuffix = {
     available: "",
     not_installed: " (not installed)",
@@ -43,7 +43,7 @@ function agentOptionLabel(agent: AgentInfo, showConfiguredName: boolean) {
 }
 
 interface Props {
-  agents: readonly AgentInfo[];
+  agents: readonly AgentInfoEntry[];
   selected: string;
   onChange: (agentName: string) => void;
   disabled?: boolean;
@@ -92,7 +92,7 @@ export function AgentPicker({
       ? selected
       : (savedSelection?.name ?? selected);
   const selectedAgent = agents.find((agent) => agent.name === value);
-  const selectedPool = selectedAgent?.pool_members?.length
+  const selectedPool = selectedAgent?.pool_members.length
     ? selectedAgent
     : undefined;
   return (
@@ -130,7 +130,7 @@ export function AgentPicker({
               disabled={agent.availability !== "available"}
               title={
                 agent.unavailable_reason ??
-                (agent.pool_members?.length ? label : undefined)
+                (agent.pool_members.length ? label : undefined)
               }
             >
               {label}
@@ -145,8 +145,7 @@ export function AgentPicker({
       )}
       {selectedPool && (
         <span class="task-settings-note agent-picker-pool-status">
-          Pool of {selectedPool.pool_members?.length} · assigned at first
-          message
+          Pool of {selectedPool.pool_members.length} · assigned at first message
         </span>
       )}
     </>

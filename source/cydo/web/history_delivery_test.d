@@ -18,10 +18,10 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
-import cydo.domain.tasks.history_operations : HistoryOperations;
-import cydo.domain.tasks.model : ErrorMessage, HistoryOperationsMessage, TaskData, TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
+
+import cydo.domain.tasks.model : TaskData, Watermark, parseRawTaskEnvelope;
 import cydo.foundation.testing : TestDir, drainNextTicks;
-import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame;
+import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBroadcastPlan,

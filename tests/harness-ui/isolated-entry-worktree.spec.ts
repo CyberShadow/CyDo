@@ -1,3 +1,4 @@
+import type { TaskListEntry } from "../../web/src/protocol";
 import { existsSync, rmSync } from "fs";
 import {
   test,
@@ -19,11 +20,7 @@ test("isolated Copilot Bash runs inside its task worktree", { tag: "@copilot-onl
   const markerName = `cydo-isolated-entry-marker-${Date.now()}.txt`;
   const mainCheckoutMarker = `${backend.wsDir}/${markerName}`;
   const backendCwdMarker = `/tmp/cydo-backend/${markerName}`;
-  const taskUpdatedEvents: Array<{
-    tid: number;
-    task_type?: string;
-    entry_point?: string;
-  }> = [];
+  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid"> & Partial<Pick<TaskListEntry, "task_type" | "entry_point">>> = [];
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {

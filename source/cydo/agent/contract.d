@@ -10,7 +10,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
-import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent;
+import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent, FileRevertPreview;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
 
@@ -43,20 +43,6 @@ struct RewindResult
 {
 	bool success;
 	string output; /// stdout from --rewind-files; contains file list on success, error on failure
-}
-
-/// What a file rewind would change, as the agent reports it.
-struct FileRevertPreview
-{
-	@JSONOptional Nullable!(string[]) files_changed; /// Absent when the agent reports counts only.
-	uint insertions;
-	uint deletions;
-
-	/// Whether the rewind would change anything.
-	bool changesFiles() const
-	{
-		return files_changed.isNull ? insertions + deletions > 0 : files_changed.get.length > 0;
-	}
 }
 
 unittest

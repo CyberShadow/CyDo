@@ -4,8 +4,8 @@ version (unittest) import cydo.foundation.testing : TestDir;
 
 import cydo.domain.task_types.definition : TaskTypeDef, TaskOverrideCarry, TaskTemplateDefaults,
 	carryOverridesToType, resolvePromptSource, resolveSystemPromptSource, taskTemplateAmendments;
-import cydo.protocol : TaskOverrides;
-import cydo.domain.tasks.model : TaskData, TaskStatus;
+import cydo.protocol : TaskOverrides, TaskStatus;
+import cydo.domain.tasks.model : TaskData;
 
 struct TaskTypeChange
 {

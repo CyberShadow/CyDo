@@ -5,7 +5,7 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import configy.attributes : ConfigParser, Key, Optional, SetInfo;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
-import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring, WorkspaceRouteSegment;
+import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring, WorkspaceRouteSegment, PoolStrategy;
 
 import dyaml.node : NodeID;
 
@@ -202,8 +202,6 @@ struct AgentConfig
 		return usage_polling_period.set ? usage_polling_period.value : defaultUsagePollingPeriod(driver).get;
 	}
 }
-
-enum PoolStrategy { round_robin, least_recently_used, score }
 
 struct PoolSpec
 {

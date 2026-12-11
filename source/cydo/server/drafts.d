@@ -12,7 +12,8 @@ import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.storage.persistence : draftHash, logDraftWrite;
-import cydo.domain.tasks.model : DraftUpdatedMessage, TaskData, TaskStatus, WsMessage;
+import cydo.domain.tasks.model : TaskData, WsMessage;
+import cydo.protocol : DraftUpdatedMessage, TaskStatus;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):

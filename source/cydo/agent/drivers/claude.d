@@ -26,9 +26,7 @@ import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistor
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.agent.contract : HistoryAccess;
-import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
-	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
-	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
+import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;

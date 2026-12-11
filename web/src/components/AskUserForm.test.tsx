@@ -3,10 +3,7 @@ import { createRef } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { afterEach, expect, it, vi } from "vitest";
-import type {
-  AskUserQuestionDraftAnswer,
-  AskUserQuestionItem,
-} from "../protocol";
+import type { AskUserQuestionDraftAnswer, AskQuestion } from "../protocol";
 import { ownedRoots } from "../test-support/preactAct";
 import { AskUserForm } from "./AskUserForm";
 import { LocalFileContext } from "./LocalFileContext";
@@ -49,6 +46,7 @@ it("selects an option when its inert local file label is clicked", async () => {
         <ControlledAskUserForm
           questions={[
             {
+              multiSelect: false,
               question: "Pick a report",
               header: "Report",
               options: [
@@ -198,7 +196,7 @@ it("falls back to the remaining Other answer when the focused one closes", async
   expect(second!.value).toBe("> Fallback\n\n");
 });
 
-function renderSubmissionForm(questions: AskUserQuestionItem[]) {
+function renderSubmissionForm(questions: AskQuestion[]) {
   const onDraftSave = vi.fn();
   const root = roots.create();
   const onSubmit = vi.fn();
@@ -235,6 +233,7 @@ function renderSubmissionForm(questions: AskUserQuestionItem[]) {
 }
 
 const regions = {
+  multiSelect: false,
   header: "Regions",
   question: "Which regions?",
   options: ["West", "East, Central", 'Quote "this". Done'].map((label) => ({
@@ -311,6 +310,7 @@ it("keeps the position of an unanswered question", async () => {
   const { click, onSubmit } = renderSubmissionForm([
     regions,
     {
+      multiSelect: false,
       header: "Timing",
       question: "When?",
       options: [{ label: "Tomorrow", description: "" }],

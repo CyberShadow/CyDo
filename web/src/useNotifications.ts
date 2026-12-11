@@ -1,3 +1,8 @@
+import type {
+  TaskListEntry,
+  TasksListMessage,
+  TaskUpdatedMessage,
+} from "./protocol";
 import { serverEndpoints } from "./serverEndpoints";
 // Browser notification support and sidebar attention tracking.
 //
@@ -25,6 +30,15 @@ export function makeWorkerCode(origin: string) {
   const wsUrl = new URL(serverEndpoints.ws, origin);
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
   const iconUrl = new URL("/icon-192.png", origin).href;
+  const tid = "tid" satisfies keyof TaskListEntry;
+  const needsAttention = "needsAttention" satisfies keyof TaskListEntry;
+  const title = "title" satisfies keyof TaskListEntry;
+  const notificationBody = "notificationBody" satisfies keyof TaskListEntry;
+  const tasks = "tasks" satisfies keyof TasksListMessage;
+  const complete = "complete" satisfies keyof TasksListMessage;
+  const task = "task" satisfies keyof TaskUpdatedMessage;
+  const tasksList = "tasks_list" satisfies TasksListMessage["type"];
+  const taskUpdated = "task_updated" satisfies TaskUpdatedMessage["type"];
   return `
 var WS_URL = ${JSON.stringify(wsUrl.href)};
 var ICON_URL = ${JSON.stringify(iconUrl)};
@@ -69,8 +83,8 @@ function connect() {
     try {
       var text = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
       var raw = JSON.parse(text);
-      if (raw.type === "tasks_list") handleTasksList(raw.tasks || [], raw.complete === true);
-      else if (raw.type === "task_updated" && raw.task) handleTasksList([raw.task], false);
+      if (raw.type === "${tasksList}") handleTasksList(raw.${tasks} || [], raw.${complete} === true);
+      else if (raw.type === "${taskUpdated}" && raw.${task}) handleTasksList([raw.${task}], false);
     } catch(e) {}
   };
 }
@@ -78,24 +92,24 @@ function connect() {
 function handleTasksList(entries, complete) {
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i];
-    var prev = state.get(e.tid);
+    var prev = state.get(e.${tid});
     var wasAttention = prev ? prev.needsAttention : false;
-    state.set(e.tid, { needsAttention: !!e.needsAttention });
+    state.set(e.${tid}, { needsAttention: !!e.${needsAttention} });
 
     if (!initialized) continue;
 
-    if (!wasAttention && e.needsAttention) {
+    if (!wasAttention && e.${needsAttention}) {
       if (!anyTabFocused() && typeof Notification !== "undefined") {
-        var title = e.title || ("Task " + e.tid);
-        var body = e.notificationBody || "Awaiting input";
-        var n = new Notification(title, { body: body, tag: "cydo-" + e.tid, icon: ICON_URL });
-        notifications.set(e.tid, n);
+        var title = e.${title} || ("Task " + e.${tid});
+        var body = e.${notificationBody} || "Awaiting input";
+        var n = new Notification(title, { body: body, tag: "cydo-" + e.${tid}, icon: ICON_URL });
+        notifications.set(e.${tid}, n);
       }
-    } else if (wasAttention && !e.needsAttention) {
-      var existing = notifications.get(e.tid);
+    } else if (wasAttention && !e.${needsAttention}) {
+      var existing = notifications.get(e.${tid});
       if (existing) {
         try { existing.close(); } catch(ex) {}
-        notifications.delete(e.tid);
+        notifications.delete(e.${tid});
       }
     }
   }

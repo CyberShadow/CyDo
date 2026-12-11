@@ -1,3 +1,4 @@
+import type { AgentsListMessage, TaskCreatedMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
@@ -156,11 +157,7 @@ test(
   "codex fork from older turn truncates later history and isolates branches",
   { tag: "@codex-only" },
   async ({ page, agentType }) => {
-    const taskCreatedEvents: Array<{
-      tid: number;
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     const frameWaiters: Array<{
       predicate: (frame: any) => boolean;
       resolve: (frame: any) => void;
@@ -409,11 +406,7 @@ test(
     const earlierPrompt = `Reply exactly with ${earlierReply}`;
     const laterReply = "FORK_LATER_REPLY";
     const laterPrompt = `Reply exactly with ${laterReply}`;
-    const taskCreatedEvents: Array<{
-      tid: number;
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", ({ payload }) => {
         const event = JSON.parse(payload.toString());
@@ -510,10 +503,7 @@ test(
   async ({ page, agentType }) => {
     await installCydoE2eBridge(page);
     const marker = "FORK_FORGED_PARENT";
-    const taskCreatedEvents: Array<{
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", (event) => {
         try {
@@ -570,10 +560,7 @@ test(
     await installCydoE2eBridge(page);
     const retained = "FORK_STALE_RETAINED";
     const rolledBack = "FORK_STALE_ROLLED_BACK";
-    const taskCreatedEvents: Array<{
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
 
     page.on("websocket", (ws) => {
       ws.on("framereceived", (event) => {
@@ -907,10 +894,7 @@ codexProfileTest(
     page.on("websocket", (socket) => {
       if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framereceived", ({ payload }) => {
-        const { type, agents } = JSON.parse(payload.toString()) as {
-          type: string;
-          agents?: Array<{ name: string; display_name: string }>;
-        };
+        const { type, agents } = JSON.parse(payload.toString()) as Pick<AgentsListMessage, "type"> & Partial<Pick<AgentsListMessage, "agents">>;
         if (type !== "agents_list") return;
         const profile = agents!.find((agent) => agent.name === "work-codex");
         if (profile) profileNames.push(profile.display_name);

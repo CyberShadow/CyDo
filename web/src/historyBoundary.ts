@@ -1,7 +1,10 @@
 import type { AgnosticEvent, HistoryBoundary } from "./protocol";
 import type { DisplayMessage } from "./types";
 
-type MessageHistoryBoundary = Pick<HistoryBoundary, "anchor" | "kind" | "checkpoint_uuid">;
+type MessageHistoryBoundary = Pick<
+  HistoryBoundary,
+  "anchor" | "kind" | "checkpoint_uuid"
+>;
 
 /** The history boundary a message carries, when exactly one of its events
  *  has one. */

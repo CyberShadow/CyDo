@@ -1,3 +1,8 @@
+import {
+  agentInfoEntry,
+  taskListEntry,
+  taskCreatedMessage,
+} from "./testFixtures/controlMessages";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import {
@@ -41,7 +46,13 @@ import {
 } from "./controlledImageStore";
 import { actStep } from "./test-support/preactAct";
 import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
-import type { AgnosticEvent, ContentBlock, ControlMessage } from "./protocol";
+import type {
+  AgnosticEvent,
+  ContentBlock,
+  ControlMessage,
+  ErrorMessage,
+  TaskListEntry,
+} from "./protocol";
 import { parseRoute } from "./routing";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
@@ -582,7 +593,11 @@ async function bootstrapProject(): Promise<void> {
     testState.connection!.onControlMessage?.({
       type: "agents_list",
       agents: [
-        { name: "agent", driver: "claude", availability: "available" as const },
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available" as const,
+        }),
       ],
       default_agent: "agent",
     } satisfies ControlMessage);
@@ -664,7 +679,11 @@ function agents(agent: string): ControlMessage {
   return {
     type: "agents_list",
     agents: [
-      { name: agent, driver: "claude", availability: "available" as const },
+      agentInfoEntry({
+        name: agent,
+        driver: "claude",
+        availability: "available" as const,
+      }),
     ],
     default_agent: agent,
   };
@@ -735,15 +754,15 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
     );
   });
   await act(() => {
-    testState.connection!.onControlMessage?.({
-      type: "task_created",
-      agent_name: "agent",
-      capabilities: testTaskCapabilities,
-      tid: 71,
-      workspace: "source",
-      project_path: "/source-project",
-      correlation_id: "submission-uuid",
-    } satisfies ControlMessage);
+    testState.connection!.onControlMessage?.(
+      taskCreatedMessage({
+        agent_name: "agent",
+        tid: 71,
+        workspace: "source",
+        project_path: "/source-project",
+        correlation_id: "submission-uuid",
+      }) satisfies ControlMessage,
+    );
     testState.connection!.onControlMessage?.({
       type: "task_updated",
       task: persistedSnapshot(71, ""),
@@ -789,7 +808,7 @@ async function prepareCreatingDraft(): Promise<string> {
 }
 
 function activeSnapshot(tid: number): TaskSnapshotEntry {
-  return {
+  return taskListEntry({
     capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
@@ -801,14 +820,14 @@ function activeSnapshot(tid: number): TaskSnapshotEntry {
     status: "active",
     workspace: "source",
     project_path: "/source-project",
-  };
+  });
 }
 
 function persistedSnapshot(
   tid: number,
   draft = "persisted draft B",
 ): TaskSnapshotEntry {
-  return {
+  return taskListEntry({
     capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
@@ -824,7 +843,7 @@ function persistedSnapshot(
     task_type: "blank",
     entry_point: "entry",
     agent_name: "agent",
-  };
+  });
 }
 
 function tasksList(
@@ -884,15 +903,15 @@ async function seedPreCatalogPersistedDraft(
 }
 
 function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
-  testState.connection!.onControlMessage?.({
-    type: "task_created",
-    agent_name: "agent",
-    capabilities: testTaskCapabilities,
-    tid,
-    workspace: "source",
-    project_path: "/source-project",
-    correlation_id: correlationId,
-  } satisfies ControlMessage);
+  testState.connection!.onControlMessage?.(
+    taskCreatedMessage({
+      agent_name: "agent",
+      tid,
+      workspace: "source",
+      project_path: "/source-project",
+      correlation_id: correlationId,
+    }) satisfies ControlMessage,
+  );
   testState.connection!.onControlMessage?.({
     type: "task_updated",
     task: persistedSnapshot(tid, ""),
@@ -1242,15 +1261,15 @@ describe("submission acknowledgement routing", () => {
       expect(testState.connection!.createTask).toHaveBeenCalled();
     });
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 10000,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 10000,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }) satisfies ControlMessage,
+      );
     });
 
     expect(projectFind).toHaveBeenCalled();
@@ -2488,15 +2507,15 @@ describe("submission acknowledgement routing", () => {
 
       // This acknowledgement promotes the editor synchronously, before the route
       // attachment effect for the other project has had a chance to run.
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 64,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 64,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }) satisfies ControlMessage,
+      );
 
       expect(testState.navigate).not.toHaveBeenCalled();
     });
@@ -2512,15 +2531,15 @@ describe("submission acknowledgement routing", () => {
     const composerResetToken = rootDraft.composerResetToken;
 
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 65,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 65,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }) satisfies ControlMessage,
+      );
     });
     expect(testState.navigate).toHaveBeenCalledWith(
       "/source/project/task/65",
@@ -2749,13 +2768,13 @@ describe("submission acknowledgement routing", () => {
   it("does not project a nonempty ordinary save as a server draft", async () => {
     await renderManager();
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        capabilities: testTaskCapabilities,
-        tid: 73,
-        workspace: "source",
-        project_path: "/source-project",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          tid: 73,
+          workspace: "source",
+          project_path: "/source-project",
+        }) satisfies ControlMessage,
+      );
       manager!.saveDraft(73, "ordinary local draft", "edit");
     });
 
@@ -2816,15 +2835,15 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     testState.navigate.mockClear();
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: tidA,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: tidA,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }) satisfies ControlMessage,
+      );
     });
 
     expect(connection.deleteTask).toHaveBeenCalledWith(tidA);
@@ -3566,15 +3585,15 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       const connection = testState.connection!;
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 95,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      });
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 95,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }),
+      );
       connection.onControlMessage?.({
         type: "focus_hint",
         from_tid: 0,
@@ -4314,7 +4333,11 @@ describe("submission acknowledgement routing", () => {
     const previous = (await renderManager()).agents;
     const roster = [
       ...previous,
-      { name: "second", driver: "codex", availability: "available" as const },
+      agentInfoEntry({
+        name: "second",
+        driver: "codex",
+        availability: "available" as const,
+      }),
     ];
     await act(() => {
       connection.onControlMessage?.({
@@ -4573,11 +4596,11 @@ describe("submission acknowledgement routing", () => {
       testState.connection!.onControlMessage?.({
         type: "agents_list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
         default_agent: "agent",
       } satisfies ControlMessage);
@@ -5006,11 +5029,11 @@ describe("submission acknowledgement routing", () => {
       testState.connection!.onControlMessage?.({
         type: "agents_list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
         default_agent: "agent",
       } satisfies ControlMessage);
@@ -5130,16 +5153,16 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "agents_list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
-          {
+          }),
+          agentInfoEntry({
             name: "alternate",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
         default_agent: "agent",
       });
@@ -5978,7 +6001,12 @@ describe("submission acknowledgement routing", () => {
       const reason = validation
         ? "Invalid draft configuration"
         : "Native undo in progress";
-      const error = { type: "error", tid, message: reason } as const;
+      // Legacy global errors can omit tid.
+      const error = {
+        type: "error",
+        ...(tid === undefined ? {} : { tid }),
+        message: reason,
+      } satisfies Partial<ErrorMessage> as ErrorMessage;
       const receipt = {
         type: "cydo/submission_rejected",
         correlation_id: correlation,
@@ -6240,7 +6268,7 @@ describe("submission acknowledgement routing", () => {
             type: "task_updated",
             task: {
               ...persistedSnapshot(61, ""),
-              status: undefined,
+              status: "failed",
               alive: true,
             },
           });
@@ -6545,13 +6573,13 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       initial.onTextChange("");
       testState.uuid = "persisted-b-uuid";
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        capabilities: testTaskCapabilities,
-        tid: 82,
-        workspace: "source",
-        project_path: "/source-project",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          tid: 82,
+          workspace: "source",
+          project_path: "/source-project",
+        }) satisfies ControlMessage,
+      );
       testState.connection!.onControlMessage?.({
         type: "tasks_list",
         complete: true,
@@ -6708,10 +6736,11 @@ describe("submission acknowledgement routing", () => {
       const { connection } = await startUpload();
       const store = manager!.store;
       const unrelatedTid = tid + 1;
+      const unrelated = activeSnapshot(unrelatedTid);
       await act(() => {
         connection.onControlMessage?.({
           type: "task_updated",
-          task: activeSnapshot(unrelatedTid),
+          task: unrelated,
         });
       });
       expect(store.getByTid(unrelatedTid)).toBeDefined();
@@ -6724,7 +6753,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onControlMessage?.({
           type: "task_updated",
-          task: { ...activeSnapshot(unrelatedTid), title: "Renamed task" },
+          task: { ...unrelated, title: "Renamed task" },
         });
       });
       expect(store.getByTid(unrelatedTid)?.title).toBe("Renamed task");
@@ -8662,8 +8691,8 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
-          agent_name: snapshot.agent_name!,
-          task_type: input === "task type" ? "other" : snapshot.task_type!,
+          agent_name: snapshot.agent_name,
+          task_type: input === "task type" ? "other" : snapshot.task_type,
           task_types: { options: [] },
           defaults: freshDefaults,
           overrides: {},
@@ -8681,11 +8710,11 @@ describe("submission acknowledgement routing", () => {
           mode: "existing",
           alive: true,
           defaults: opened.taskSettings.get(tid)!.defaults!.values,
-          agent: {
+          agent: agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
           prompts: opened.taskPrompts[tid],
           overrides: opened.taskSettings.get(tid)!.edit.desiredOverrides,
           errors: [],
@@ -8751,7 +8780,7 @@ describe("submission acknowledgement routing", () => {
             ? {
                 type: "project_task_types_list",
                 workspace: "source",
-                project_path: snapshot.project_path!,
+                project_path: snapshot.project_path,
                 entry_points: [],
                 type_info: [],
               }
@@ -9086,16 +9115,16 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "agents_list",
         agents: [
-          {
+          agentInfoEntry({
             name: "agent",
             driver: "claude",
             availability: "available" as const,
-          },
-          {
+          }),
+          agentInfoEntry({
             name: "alternate",
             driver: "claude",
             availability: "available" as const,
-          },
+          }),
         ],
         default_agent: "agent",
       });
@@ -9285,13 +9314,13 @@ describe("submission acknowledgement routing", () => {
   it("removes outbox entries when deleting an ordinary task", async () => {
     await renderManager();
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_created",
-        capabilities: testTaskCapabilities,
-        tid: 901,
-        workspace: "source",
-        project_path: "/source-project",
-      } satisfies ControlMessage);
+      testState.connection!.onControlMessage?.(
+        taskCreatedMessage({
+          tid: 901,
+          workspace: "source",
+          project_path: "/source-project",
+        }) satisfies ControlMessage,
+      );
       manager!.send(manager!.getByTid(901)!.uuid, "must not survive deletion");
     });
     expect(testState.outbox.byTid(901)).toHaveLength(1);
@@ -9344,13 +9373,13 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "task_created",
-        capabilities: testTaskCapabilities,
-        tid: 903,
-        workspace: "source",
-        project_path: "/source-project",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          tid: 903,
+          workspace: "source",
+          project_path: "/source-project",
+        }) satisfies ControlMessage,
+      );
     });
 
     const task = manager!.getByTid(903);
@@ -9402,13 +9431,13 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "task_created",
-        capabilities: testTaskCapabilities,
-        tid: 904,
-        workspace: "source",
-        project_path: "/source-project",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          tid: 904,
+          workspace: "source",
+          project_path: "/source-project",
+        }) satisfies ControlMessage,
+      );
     });
 
     const task = manager!.getByTid(904);
@@ -10477,15 +10506,15 @@ describe("submission acknowledgement routing", () => {
 
     const tid = 951;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: sourceDraft.editorId.slice("composition:".length),
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: sourceDraft.editorId.slice("composition:".length),
+        }) satisfies ControlMessage,
+      );
     });
 
     expect(testState.navigate).not.toHaveBeenCalled();
@@ -10552,15 +10581,15 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     const tid = 952;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "submission-uuid",
+        }) satisfies ControlMessage,
+      );
     });
 
     testState.navigateBrowser("/source/project");
@@ -10602,15 +10631,15 @@ describe("submission acknowledgement routing", () => {
     const tid = 953;
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "unknown-correlation",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "unknown-correlation",
+        }) satisfies ControlMessage,
+      );
     });
 
     const snapshot = await renderManager();
@@ -10728,15 +10757,15 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.store.getTask(task.uuid)).toBeDefined();
     await act(() => {
       testState.uuid = "replacement-uuid";
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 42,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "unowned-replacement",
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 42,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: "unowned-replacement",
+        }) satisfies ControlMessage,
+      );
       const replacement = manager!.getByTid(42);
       if (!replacement) throw new Error("Expected replacement task");
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
@@ -10988,15 +11017,15 @@ describe("submission acknowledgement routing", () => {
     received.length = 0;
 
     testState.hidden = false;
-    connection.onControlMessage?.({
-      type: "task_created",
-      agent_name: "agent",
-      capabilities: testTaskCapabilities,
-      tid: 71,
-      workspace: "source",
-      project_path: "/source-project",
-      correlation_id: "submission-uuid",
-    } satisfies ControlMessage);
+    connection.onControlMessage?.(
+      taskCreatedMessage({
+        agent_name: "agent",
+        tid: 71,
+        workspace: "source",
+        project_path: "/source-project",
+        correlation_id: "submission-uuid",
+      }) satisfies ControlMessage,
+    );
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 71,
@@ -11550,11 +11579,19 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(95)?.title).toBe("unsaved sidebar projection");
     expect(manager!.getByTid(95)?.serverDraft).toBe("server baseline");
     await act(() => {
-      connection.onControlMessage?.({ type: "task_updated", task: active });
+      connection.onControlMessage?.({
+        type: "task_updated",
+        // Legacy snapshots can omit their draft.
+        task: active satisfies Partial<TaskListEntry> as TaskListEntry,
+      });
     });
     expect((await renderManager()).draftView).toBeNull();
     await act(() => {
-      connection.onControlMessage?.({ type: "task_updated", task: pending });
+      connection.onControlMessage?.({
+        type: "task_updated",
+        // Legacy snapshots can omit their draft.
+        task: pending satisfies Partial<TaskListEntry> as TaskListEntry,
+      });
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
     expect((await renderManager()).draftView).toMatchObject({
@@ -11780,15 +11817,13 @@ describe("submission acknowledgement routing", () => {
 
     connection.saveDraft.mockClear();
     testState.navigate.mockClear();
-    const ack = {
-      type: "task_created",
+    const ack = taskCreatedMessage({
       agent_name: "agent",
-      capabilities: testTaskCapabilities,
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
       correlation_id: correlationId,
-    } satisfies ControlMessage;
+    }) satisfies ControlMessage;
     await act(() => {
       connection.onControlMessage?.(ack);
       connection.onControlMessage?.(ack);
@@ -11993,7 +12028,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_updated",
-        task: activeSnapshot(91),
+        task: { ...activeSnapshot(91), draft: "same" },
       });
       connection.onControlMessage?.(receipt);
     });
@@ -12050,15 +12085,15 @@ describe("submission acknowledgement routing", () => {
 
     testState.hidden = false;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_created",
-        agent_name: "agent",
-        capabilities: testTaskCapabilities,
-        tid: 93,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: correlationId,
-      });
+      connection.onControlMessage?.(
+        taskCreatedMessage({
+          agent_name: "agent",
+          tid: 93,
+          workspace: "source",
+          project_path: "/source-project",
+          correlation_id: correlationId,
+        }),
+      );
       connection.onStatusChange?.("disconnected");
     });
     await flushAnimationFrames();

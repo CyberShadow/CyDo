@@ -1,10 +1,10 @@
 /// CyDo MCP tool definitions and implementations.
 module cydo.mcp.tools;
 
-import cydo.protocol : CydoItemEnrichedEvent;
+import cydo.protocol : CydoItemEnrichedEvent, AskQuestion, AskUserQuestionAnswers, Description;
 
-import ae.utils.json : JSONFragment, JSONOptional;
-import cydo.mcp : Description, McpName, McpResult, ToolCallCancellation;
+import ae.utils.json : JSONFragment;
+import cydo.mcp : McpName, McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : TaskResult;
 
 private enum string mailboxDescription =
@@ -98,42 +98,6 @@ struct TaskSpec
 	string task_type;
 	@Description("The child task prompt; see the session's Create Sub-Tasks guidance for context requirements")
 	string prompt;
-}
-
-/// A single option for an AskUserQuestion question.
-struct AskOption
-{
-	@Description("Short label for this option")
-	string label;
-	@Description("Longer description of what this option means")
-	string description;
-}
-
-/// A single question in an AskUserQuestion request.
-struct AskQuestion
-{
-	@Description("Short header/label for the question (max 12 chars)")
-	string header;
-	@Description("The question text")
-	string question;
-	@Description("Available options to choose from (user can always type a custom answer)")
-	AskOption[] options;
-	@Description("Allow selecting multiple options (default: false)")
-	bool multiSelect;
-}
-
-struct AskUserQuestionAnswer
-{
-	string question;
-	string[] selectedOptions;
-	@JSONOptional string customText;
-}
-
-struct AskUserQuestionAnswers
-{
-	string type = "ask_user_question_answers";
-	AskUserQuestionAnswer[] answers;
-	@JSONOptional string note;
 }
 
 /// Tool interface — each method is an MCP tool.

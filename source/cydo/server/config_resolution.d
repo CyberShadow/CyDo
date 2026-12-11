@@ -1,5 +1,7 @@
 module cydo.server.config_resolution;
 
+import cydo.protocol : PoolStrategy;
+
 version (unittest)
 {
 	import core.time : Duration, msecs;
@@ -24,7 +26,7 @@ import std.exception : enforce;
 import cydo.agent.resolver : effectiveDefaultAgentName, isSelectableAgentName;
 import cydo.agent.drivers.registry : agentRegistry;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PoolStrategy, configPath, effectiveDriver, loadConfig;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, configPath, effectiveDriver, loadConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 
 void resolveConfig(ref CydoConfig config)

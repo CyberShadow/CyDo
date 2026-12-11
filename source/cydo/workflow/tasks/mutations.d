@@ -25,21 +25,20 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
-import cydo.agent.contract : Agent, FileRevertPreview,
-	SessionConfig;
+import cydo.agent.contract : Agent, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
-import cydo.domain.tasks.model : HistoryStore, NativeUndoState, ErrorMessage, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, UndoPreviewMessage, UndoResultMessage, Watermark, WsMessage, ownerTid, watermarkFromPath;
+import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, WsMessage, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : TaskReloadReason;
+import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
-import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationMechanism, NativeSessionState;
+import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, allowsFileRevert, allowsOperation, operationMechanism,
 	selectHistoryOperations;
 import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt,
@@ -61,14 +60,15 @@ alias MutationReply = void delegate(Data);
 package(cydo) struct MutationReplySocket
 {
 	MutationReply reply;
-	string operation;
+	ErrorOperation operation;
 	string correlationId;
 	void delegate() onReply;
 
 	static MutationReplySocket forUndo(MutationReply reply, WsMessage request)
 	{
 		return MutationReplySocket(reply,
-			request.dry_run ? "undo_preview" : request.correlation_id is null ? null : "undo",
+			request.dry_run ? ErrorOperation.undo_preview
+				: request.correlation_id is null ? ErrorOperation.none : ErrorOperation.undo,
 			request.correlation_id);
 	}
 
@@ -573,7 +573,7 @@ public:
 			if (json.dry_run)
 			{
 				auto message = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					count, "history_entries", canRevertFiles, undoScope);
+					count, UndoCountUnit.history_entries, canRevertFiles, undoScope);
 				auto claudeSession = cast(ClaudeCodeSession) host_.sessionForTask(tid);
 				if (canRevertFiles && claudeSession !is null && claudeSession.alive)
 				{
@@ -1376,7 +1376,7 @@ private:
 			if (json.dry_run)
 			{
 				ws.send(Data(toJson(UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					count, "codex_turns", false, bound ? undoScope : "")).representation));
+					count, UndoCountUnit.codex_turns, false, bound ? undoScope : "")).representation));
 				return;
 			}
 			if (!json.revert_conversation)
@@ -3475,7 +3475,8 @@ unittest
 	host.taskCreationRefusal = (const TaskData*) => null;
 
 	import cydo.agent.resolver : resolveTaskAgentName;
-	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	CydoConfig forkConfig;
 	forkConfig.agents[task.agentName] = AgentConfig.init;
 	host.historySourceAgent = (const TaskData* source) {

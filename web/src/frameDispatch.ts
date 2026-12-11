@@ -8,6 +8,43 @@ import type {
   TaskHistoryBoundaryReplacedEnvelope,
 } from "./protocol";
 
+const controlMessageTypes = {
+  task_created: true,
+  task_updated: true,
+  task_prompts: true,
+  task_settings: true,
+  task_write_result: true,
+  task_reload: true,
+  title_update: true,
+  task_history_start: true,
+  task_history_end: true,
+  workspaces_list: true,
+  task_types_list: true,
+  project_task_types_list: true,
+  agents_list: true,
+  "cydo/submission_duplicate": true,
+  "cydo/submission_rejected": true,
+  error: true,
+  undo_preview: true,
+  undo_result: true,
+  suggestions_update: true,
+  ask_user_question: true,
+  ask_user_draft_updated: true,
+  permission_prompt: true,
+  permission_draft_updated: true,
+  permission_prompt_timeout_cancelled: true,
+  draft_updated: true,
+  draft_images_updated: true,
+  server_status: true,
+  task_deleted: true,
+  notices_list: true,
+  agent_usage: true,
+  focus_hint: true,
+  scan_status: true,
+  tasks_list: true,
+  history_operations: true,
+} satisfies Record<ControlMessage["type"], true>;
+
 function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
   if (
     typeof raw.tid !== "number" ||
@@ -272,38 +309,8 @@ export function dispatchServerFrame(
       throw new Error("Invalid history operations message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (
-    raw.type === "task_created" ||
-    raw.type === "task_updated" ||
-    raw.type === "task_prompts" ||
-    raw.type === "task_settings" ||
-    raw.type === "task_write_result" ||
-    raw.type === "task_reload" ||
-    raw.type === "title_update" ||
-    raw.type === "task_history_start" ||
-    raw.type === "task_history_end" ||
-    raw.type === "workspaces_list" ||
-    raw.type === "task_types_list" ||
-    raw.type === "project_task_types_list" ||
-    raw.type === "agents_list" ||
-    raw.type === "cydo/submission_duplicate" ||
-    raw.type === "cydo/submission_rejected" ||
-    raw.type === "error" ||
-    raw.type === "undo_preview" ||
-    raw.type === "undo_result" ||
-    raw.type === "suggestions_update" ||
-    raw.type === "ask_user_question" ||
-    raw.type === "ask_user_draft_updated" ||
-    raw.type === "permission_prompt" ||
-    raw.type === "permission_draft_updated" ||
-    raw.type === "permission_prompt_timeout_cancelled" ||
-    raw.type === "draft_updated" ||
-    raw.type === "draft_images_updated" ||
-    raw.type === "server_status" ||
-    raw.type === "task_deleted" ||
-    raw.type === "notices_list" ||
-    raw.type === "agent_usage" ||
-    raw.type === "focus_hint" ||
-    raw.type === "scan_status"
+    typeof raw.type === "string" &&
+    Object.hasOwn(controlMessageTypes, raw.type)
   ) {
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (taskEnvelope) {

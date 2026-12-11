@@ -41,7 +41,7 @@ import type { ToastEntry } from "../useToast";
 import type { Theme } from "../useTheme";
 import type {
   EntryPointInfo,
-  AgentInfo,
+  AgentInfoEntry,
   DraftView,
   TaskPanelSettings,
 } from "../useSessionManager";
@@ -167,8 +167,8 @@ interface SessionViewProps {
   onToggleSidebar: () => void;
 
   titleSavePending?: boolean;
-  settingsAgent?: AgentInfo;
-  settingsAgents?: readonly AgentInfo[];
+  settingsAgent?: AgentInfoEntry;
+  settingsAgents?: readonly AgentInfoEntry[];
   onExistingTaskTypeChange?: (tid: number, taskType: string) => void;
   settingsAllowedAgents?: readonly string[];
   settingsRetainedAgents?: readonly string[];
@@ -515,7 +515,7 @@ function SessionViewInner({
   );
 
   const agentBound = task.agentBound;
-  const agentIsPool = Boolean(settingsAgent?.pool_members?.length);
+  const agentIsPool = Boolean(settingsAgent?.pool_members.length);
   const boundPoolName = agentIsPool && agentBound;
   const recoverAgent = canReplaceUnavailableAgent(settingsAgent, agentBound);
   const agentPolicyReady = agentPickerReady(
@@ -1381,7 +1381,7 @@ const ComposerArea = memo(function ComposerArea({
               ? "This conversation is already open in another task."
               : task.importUnavailableReason === "uncovered"
                 ? BROWSE_ONLY_REASON
-                : task.importUnavailableReason === "profile-mismatch-only"
+                : task.importUnavailableReason === "profile_mismatch_only"
                   ? "No configured workspace can import this session: the workspaces covering this project use a different agent history profile."
                   : "No configured workspace can import this session."}
           </span>
@@ -1681,7 +1681,7 @@ interface DraftSessionViewProps {
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   entryPoints: EntryPointInfo[];
-  agents: readonly AgentInfo[];
+  agents: readonly AgentInfoEntry[];
   notices?: Record<string, Notice>;
   theme: Theme;
   onToggleTheme: () => void;
@@ -1820,7 +1820,7 @@ export function DraftSessionView({
   const agentName = draftView.agent;
   const agent = agents.find((entry) => entry.name === agentName);
   const savedAgent = agents.find(({ name }) => name === savedAgentName);
-  const agentIsPool = Boolean(agent?.pool_members?.length);
+  const agentIsPool = Boolean(agent?.pool_members.length);
   const boundPoolName = agentIsPool && agentBound;
   const entryPoint = entryPoints.find(
     ({ name }) => name === draftView.entryPoint,

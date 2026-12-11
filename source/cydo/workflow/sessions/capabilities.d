@@ -1,8 +1,8 @@
 module cydo.workflow.sessions.capabilities;
 
 import cydo.agent.contract : Agent, ResourceLiveState;
-import cydo.domain.tasks.model : TaskData, TaskStatus;
-import cydo.protocol : TaskCapabilities;
+import cydo.domain.tasks.model : TaskData;
+import cydo.protocol : TaskCapabilities, TaskStatus;
 
 TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive = false,
 	bool routeAttached = false) pure

@@ -131,7 +131,7 @@ import {
   selectionView,
   usesDraftSelection,
   hasDraftTitle,
-  type AgentInfo,
+  type AgentInfoEntry,
   getEditor,
   isActiveObservation,
   reduceDraft,
@@ -211,7 +211,7 @@ function assertNeverDraftEffect(effect: never): never {
 
 export type { ProjectInfo, WorkspaceInfo } from "./generated/protocol";
 
-export type { AgentInfo, EntryPointInfo } from "./draftReconciler";
+export type { AgentInfoEntry, EntryPointInfo } from "./draftReconciler";
 
 export type TypeInfo = import("./generated/protocol").TypeInfoEntry;
 
@@ -443,7 +443,7 @@ export interface TaskManager {
   taskTypeInfo: (
     task: Pick<TaskState, "workspace" | "projectPath" | "taskType">,
   ) => TypeInfo | undefined;
-  agents: readonly AgentInfo[];
+  agents: readonly AgentInfoEntry[];
   defaultTaskType: string;
   activeWorkspace: string | null;
   activeProject: string | null;
@@ -610,7 +610,16 @@ function makeDraftViewSnapshot(
 export type TaskSnapshotEntry = TaskListEntry;
 
 export function taskObservationFromEntry(
-  entry: TaskSnapshotEntry,
+  entry: Pick<
+    TaskSnapshotEntry,
+    "tid" | "alive" | "agent_bound" | "isProcessing"
+  > &
+    Partial<
+      Pick<
+        TaskSnapshotEntry,
+        "draft" | "entry_point" | "agent_name" | "status" | "overrides"
+      >
+    >,
   hasKnownMessages: boolean,
 ): TaskObservation {
   const observation: TaskObservation = { tid: entry.tid };
@@ -661,7 +670,7 @@ function projectedTitle(text: string): string | undefined {
   return text.trim().split("\n")[0]?.slice(0, 100) || undefined;
 }
 
-const emptyAgents: readonly AgentInfo[] = Object.freeze([]);
+const emptyAgents: readonly AgentInfoEntry[] = Object.freeze([]);
 
 // Mutable mirror of task states, keyed by uuid. Updated synchronously outside
 // Preact's render cycle so reducers and notification checks run immediately
@@ -2520,7 +2529,7 @@ export function useTaskManager(
             executeDraftEffects(
               applyDraftEvent({
                 type: "global-draft-defaults",
-                entryPoint: msg.default_task_type ?? "",
+                entryPoint: msg.default_task_type || "",
               }).effects,
             );
           }
@@ -2642,7 +2651,7 @@ export function useTaskManager(
           for (const rawEntry of msg.tasks as unknown[]) {
             if (typeof rawEntry !== "object" || rawEntry === null)
               throw new Error("Invalid tasks list entry");
-            const entry = rawEntry as Record<string, unknown>;
+            const entry = rawEntry as Partial<TaskListEntry>;
             const tid = entry.tid;
             const childCount = entry.child_count;
             if (
@@ -3073,14 +3082,14 @@ export function useTaskManager(
         case "error": {
           const { message, tid, operation, correlation_id } = msg;
           if (operation === "undo_preview") {
-            const task = tid === undefined ? undefined : findByTid(tid);
+            const task = findByTid(tid);
             if (
               task?.undoPending?.kind !== "requesting" ||
               task.undoPending.requestId !== correlation_id
             )
               break;
             commitTask(task.uuid, { ...task, undoPending: null }, "if-present");
-          } else if (operation === "undo" && tid !== undefined) {
+          } else if (operation === "undo") {
             const task = findByTid(tid);
             if (
               task?.undoPending?.kind === "applying" &&
@@ -3091,7 +3100,7 @@ export function useTaskManager(
                 { ...task, undoPending: null },
                 "if-present",
               );
-          } else if (operation === "request_history" && tid !== undefined) {
+          } else if (operation === "request_history") {
             const task = findByTid(tid);
             if (task)
               commitTask(
@@ -3511,7 +3520,7 @@ export function useTaskManager(
         msg.type === "task_reload" ||
         (msg.type === "error" && msg.operation === "request_history")
       ) {
-        const uuid = msg.tid === undefined ? undefined : tidToUuid.get(msg.tid);
+        const uuid = tidToUuid.get(msg.tid);
         if (uuid !== undefined) requestedHistoryRef.current.delete(uuid);
       }
       if (msg.type === "cydo/submission_duplicate") {

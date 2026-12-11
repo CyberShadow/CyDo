@@ -1,3 +1,4 @@
+import { agentInfoEntry } from "../testFixtures/controlMessages";
 /** @vitest-environment jsdom */
 import { act } from "preact/test-utils";
 import { expect, it, vi } from "vitest";
@@ -33,12 +34,12 @@ function mount(props: Partial<ComponentProps<typeof TaskSettingsForm>> = {}) {
       <TaskSettingsForm
         defaults={defaults}
         overrides={{}}
-        agent={{
+        agent={agentInfoEntry({
           name: "claude",
           driver: "claude",
           availability: "available" as const,
           supports_effort: true,
-        }}
+        })}
         title=""
         mode="draft"
         errors={[]}
@@ -188,24 +189,24 @@ it("keeps the first-message template out of existing-task settings", () => {
 
 it("hides effort for Copilot", () => {
   const { label } = mount({
-    agent: {
+    agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
       availability: "available" as const,
       supports_effort: false,
-    },
+    }),
   });
   expect(label("Effort")).toBeUndefined();
 });
 
 it("shows stored effort with a reset when the agent does not support it", async () => {
   const { input, button, onOverridesChange } = mount({
-    agent: {
+    agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
       availability: "available" as const,
       supports_effort: false,
-    },
+    }),
     overrides: { effort: "high", model_class: "custom" },
   });
   expect(input("Effort").value).toBe("high");
@@ -661,12 +662,12 @@ it("displays a system template diagnostic only on the system tab", async () => {
 
 it("keeps unsupported effort described by its own reason during the lock", () => {
   const { input, button } = mount({
-    agent: {
+    agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
       availability: "available" as const,
       supports_effort: false,
-    },
+    }),
     overrides: { effort: "high" },
     overridesLocked: true,
   });
@@ -1532,12 +1533,12 @@ it("discards a template buffer when locking removes its textarea", async () => {
 it("keeps the same custom model editor when a rejected Enter restores a known class", async () => {
   const props = {
     mode: "existing",
-    agent: {
+    agent: agentInfoEntry({
       name: "claude",
       driver: "claude",
       availability: "available",
       models: [{ name: "large", model: "inherited-model", effort: "" }],
-    },
+    }),
     overrides: { model_class: "Previous custom" },
   } as const;
   const { root, render, onOverridesChange } = mount({
@@ -1622,12 +1623,12 @@ it.each([
     label: "Effort",
     enabled: { overrides: { effort: "high" } },
     restored: {
-      agent: {
+      agent: agentInfoEntry({
         name: "claude",
         driver: "claude",
         availability: "available" as const,
         supports_effort: false,
-      },
+      }),
       overrides: {},
     },
   },
@@ -1658,14 +1659,14 @@ it.each([
   },
 );
 
-const liveModelAgent = {
+const liveModelAgent = agentInfoEntry({
   availability: "available" as const,
   name: "claude",
   driver: "claude",
   display_name: "Claude Code",
   supports_effort: true,
   supports_live_model_change: true,
-};
+});
 
 it("labels existing-task agent options with display and configured names", () => {
   const { select } = mount({
@@ -1673,13 +1674,17 @@ it("labels existing-task agent options with display and configured names", () =>
     agentPicker: {
       agents: [
         liveModelAgent,
-        { name: "work", driver: "claude", availability: "available" as const },
-        {
+        agentInfoEntry({
+          name: "work",
+          driver: "claude",
+          availability: "available" as const,
+        }),
+        agentInfoEntry({
           name: "same",
           driver: "claude",
           availability: "available" as const,
           display_name: "same",
-        },
+        }),
         { ...liveModelAgent, name: "missing", availability: "not_installed" },
       ],
       selected: "claude",
@@ -1702,13 +1707,17 @@ it("shows the reason when the selected task agent is unavailable", () => {
     mode: "existing",
     agentPicker: {
       agents: [
-        { name: "personal", driver: "claude", availability: "available" },
-        {
+        agentInfoEntry({
+          name: "personal",
+          driver: "claude",
+          availability: "available",
+        }),
+        agentInfoEntry({
           name: "work",
           driver: "claude",
           availability: "unavailable",
           unavailable_reason: reason,
-        },
+        }),
       ],
       selected: "work",
       onChange: vi.fn(),
@@ -1828,13 +1837,13 @@ it("explains why Copilot cannot change the model on an alive task", () => {
   const { select } = mount({
     mode: "existing",
     alive: true,
-    agent: {
+    agent: agentInfoEntry({
       name: "work-copilot",
       driver: "copilot",
       availability: "available" as const,
       display_name: "Copilot",
       supports_live_model_change: false,
-    },
+    }),
   });
   const control = select("Model");
   expect(control.disabled).toBe(true);

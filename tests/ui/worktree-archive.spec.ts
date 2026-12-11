@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage, TaskListEntry } from "../../web/src/protocol";
 import { existsSync } from "fs";
 import {
   test,
@@ -12,12 +13,8 @@ test("cannot archive parent with alive descendant", async ({
   page,
 }) => {
 
-  const taskCreatedEvents: Array<{ tid: number; relation_type: string }> = [];
-  const taskUpdatedEvents: Array<{
-    tid: number;
-    alive: boolean;
-    archived: boolean;
-  }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
+  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive" | "archived">> = [];
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
@@ -107,8 +104,8 @@ test("archiving parent task archives spike's worktree", async ({
   backend,
 }) => {
 
-  const taskCreatedEvents: Array<{ tid: number; relation_type: string }> = [];
-  const taskUpdatedEvents: Array<{ tid: number; alive: boolean }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
+  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive">> = [];
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {

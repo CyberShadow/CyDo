@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test, expect, type AgentType } from "../playwright-fixtures";
@@ -109,11 +110,7 @@ test(
 
     const { repoDir, projectDir } = setupMonorepo(workerHome, wsRoot, agentType);
 
-    const taskCreatedEvents: Array<{
-      tid: number;
-      parent_tid?: number;
-      relation_type?: string;
-    }> = [];
+    const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
 
     try {
       await withBackendProcess(

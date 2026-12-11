@@ -675,7 +675,8 @@ unittest
 {
 	import std.algorithm : canFind;
 	import std.exception : assertThrown, collectException;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 
 	CydoConfig config;
 	config.agents["member"] = AgentConfig.init;
@@ -702,7 +703,8 @@ unittest
 
 unittest // A pool and its members are distinct choices in a task type's allowlist.
 {
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import std.exception : assertThrown;
 
 	CydoConfig config;

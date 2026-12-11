@@ -1,3 +1,4 @@
+import { taskListEntry, agentInfoEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
@@ -853,7 +854,7 @@ describe("server command errors", () => {
         type: "tasks_list",
         complete: true,
         tasks: [
-          {
+          taskListEntry({
             capabilities: testTaskCapabilities,
             tid,
             alive: false,
@@ -862,7 +863,7 @@ describe("server command errors", () => {
             isProcessing: false,
             child_count: 0,
             browse_only: false,
-          },
+          }),
         ],
       });
     });
@@ -1607,7 +1608,11 @@ describe("server command errors", () => {
         },
       ];
       state.agents = [
-        { name: "agent", driver: "claude", availability: "available" },
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available",
+        }),
       ];
       state.draftView = projectDraft;
       const container = roots.create();
@@ -1800,7 +1805,11 @@ describe("server command errors", () => {
         },
       ];
       state.agents = [
-        { name: "agent A", driver: "claude", availability: "available" },
+        agentInfoEntry({
+          name: "agent A",
+          driver: "claude",
+          availability: "available",
+        }),
       ];
       state.draftView = cachedDraft;
       const container = roots.create();
@@ -1998,7 +2007,11 @@ describe("server command errors", () => {
         },
       ];
       state.agents = [
-        { name: "agent", driver: "claude", availability: "available" },
+        agentInfoEntry({
+          name: "agent",
+          driver: "claude",
+          availability: "available",
+        }),
       ];
       state.draftView = draftA;
       await renderApp();
@@ -2306,8 +2319,16 @@ describe("server command errors", () => {
         },
       ];
       state.agents = [
-        { name: "agent A", driver: "claude", availability: "available" },
-        { name: "agent B", driver: "codex", availability: "available" },
+        agentInfoEntry({
+          name: "agent A",
+          driver: "claude",
+          availability: "available",
+        }),
+        agentInfoEntry({
+          name: "agent B",
+          driver: "codex",
+          availability: "available",
+        }),
       ];
       state.draftView = draftA;
       const container = roots.create();
@@ -2399,7 +2420,7 @@ describe("project routes", () => {
     return root;
   }
 
-  const stoppedTask: TaskListEntry = {
+  const stoppedTask: TaskListEntry = taskListEntry({
     capabilities: testTaskCapabilities,
     tid: 7,
     alive: false,
@@ -2409,7 +2430,7 @@ describe("project routes", () => {
     child_count: 0,
     status: "completed",
     browse_only: true,
-  };
+  });
 
   it("updates the composer and Resume in place on an unscoped task route", async () => {
     const root = mountRoute("/task/7");
@@ -2593,7 +2614,7 @@ describe("project routes", () => {
 
     it.each([
       [
-        "profile-mismatch-only",
+        "profile_mismatch_only",
         "No configured workspace can import this session: the workspaces covering this project use a different agent history profile.",
       ],
       ["owned", "This conversation is already open in another task."],
@@ -3510,7 +3531,7 @@ describe("sidebar keyboard navigation", () => {
   ] as const)(
     "jumps from New Task to attention in %s order with %s",
     async (order, key, next) => {
-      state.ui = { sidebar: { order } };
+      state.ui = { sidebar: { order, sort: "creation" } };
       state.activeTaskId = null;
       state.attention = new Set(order === "oldest_first" ? [1, 5] : [5, 2]);
       roots.render(h(App, {}), roots.create());
@@ -4103,7 +4124,11 @@ describe("completion-aware task loading", () => {
       state.activeWorkspace = "workspace";
       state.activeProject = "project";
       state.agents = [
-        { name: "claude", driver: "claude", availability: "available" },
+        agentInfoEntry({
+          name: "claude",
+          driver: "claude",
+          availability: "available",
+        }),
       ];
     });
 

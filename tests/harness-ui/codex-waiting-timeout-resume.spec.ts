@@ -1,5 +1,5 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
-import type { AgnosticEvent } from "../../web/src/protocol";
+import type { AgnosticEvent, TaskEventEnvelope, TaskListEntry, TaskUpdatedMessage } from "../../web/src/protocol";
 
 type Event =
   | { kind: "status"; status: string; isProcessing: boolean }
@@ -35,11 +35,8 @@ test(
     const events: Event[] = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
-        const data = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          task?: { tid?: number; status?: string; isProcessing?: boolean };
-          tid?: number;
-          event?: AgnosticEvent;
+        const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & TaskEventEnvelope> & {
+          task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
         };
         if (
           data.type === "task_updated" &&

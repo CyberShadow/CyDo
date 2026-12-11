@@ -1,3 +1,4 @@
+import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
 import {
@@ -432,15 +433,9 @@ test(
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         try {
-          const data = JSON.parse(frame.payload.toString()) as {
-            type?: string;
-            tid?: number;
-            event?: { type?: string; is_error?: boolean; content?: unknown };
-            task?: {
-              tid?: number;
-              status?: string;
-              isProcessing?: boolean;
-            };
+          const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
+            event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemResultEvent, "is_error" | "content">>;
+            task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
           };
           if (
             data.tid === 1 &&

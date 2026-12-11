@@ -1,3 +1,4 @@
+import { taskListEntry } from "./testFixtures/controlMessages";
 import { taskStateFromEntry } from "./taskFrames";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 // Driver identity for tasks whose transcript comes from a history replay.
@@ -27,7 +28,7 @@ function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
   return event as Parameters<typeof reduceMessage>[1];
 }
 
-const BASE_ENTRY: TaskSnapshotEntry = {
+const BASE_ENTRY: TaskSnapshotEntry = taskListEntry({
   capabilities: testTaskCapabilities,
   tid: 42,
   child_count: 0,
@@ -52,7 +53,7 @@ const BASE_ENTRY: TaskSnapshotEntry = {
   archiving: false,
   created_at: 1000,
   last_active: 2000,
-};
+});
 
 /** Build the TaskState the way useSessionManager's `tasks_list` /
  *  `task_updated` handlers do when this client has not watched the task
@@ -211,8 +212,14 @@ describe.each([
 describe("task_updated merge path", () => {
   it("adopts the driver from a later snapshot entry (task_created, then task_updated)", () => {
     // task_created never sets a driver; it only arrives on a later task_updated.
+    const {
+      driver: _driver,
+      runtime_driver: _runtime,
+      ...legacyEntry
+    } = BASE_ENTRY;
     const created = taskStateFromEntry(
-      { ...BASE_ENTRY, driver: undefined, runtime_driver: undefined },
+      // A legacy snapshot can omit both driver fields.
+      legacyEntry satisfies Partial<TaskSnapshotEntry> as TaskSnapshotEntry,
       undefined,
       undefined,
     );

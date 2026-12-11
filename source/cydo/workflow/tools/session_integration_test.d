@@ -22,13 +22,13 @@ import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSubmissionReceipt, AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
-import cydo.protocol : ContentBlock, TranslatedEvent;
+import cydo.protocol : ContentBlock, TranslatedEvent, TaskStatus;
 import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, ProcessLaunch;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.agent.contract : TaskHistoryResolution;
-import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData, TaskStatus;
+import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, shouldRetryYieldGate;
@@ -51,7 +51,8 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 {
 	import ae.net.asockets : socketManager;
 	import std.process : environment;
-	import cydo.domain.tasks.model : PendingPermission, PermissionPromptMessage, WsMessage;
+	import cydo.domain.tasks.model : PendingPermission, WsMessage;
+	import cydo.protocol : PermissionPromptMessage;
 	import cydo.mcp : McpResult, ToolCallCancellation;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 
@@ -2945,9 +2946,9 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 	import cydo.agent.contract : HistoryAccess;
 	import cydo.agent.session : EndingCause;
 	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
-	import cydo.domain.tasks.model : ErrorMessage, UndoPreviewMessage, Watermark, WsMessage;
+	import cydo.domain.tasks.model : Watermark, WsMessage;
 	import cydo.domain.tasks.history_operations : NativeSessionState;
-	import cydo.protocol : CarrierWait, CydoTaskWaitingEvent, TaskReloadReason, WaitingBatch;
+	import cydo.protocol : CarrierWait, CydoTaskWaitingEvent, ErrorMessage, TaskReloadReason, UndoPreviewMessage, WaitingBatch;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.workflow.sessions.task_runner : HistoryOwner;
 	import cydo.workflow.tasks.mutations : TaskMutationServiceHost, makeTestTaskMutationService;

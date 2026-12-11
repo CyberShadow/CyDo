@@ -147,7 +147,7 @@ function getTaskHref(id: string) {
 function taskMarkup(
   client: RenderClient,
   tid: number,
-  catalog?: readonly import("../protocol").AgentInfo[],
+  catalog?: readonly import("../protocol").AgentInfoEntry[],
   openSettings = false,
   typeInfo?: import("../useSessionManager").TypeInfo,
 ) {
@@ -216,7 +216,7 @@ function HeadlessSession({
   connected: RenderClient["connected"];
   draftStore: RenderClient["draftStore"];
   task: TaskState;
-  catalog?: readonly import("../protocol").AgentInfo[];
+  catalog?: readonly import("../protocol").AgentInfoEntry[];
   openSettings: boolean;
   typeInfo?: import("../useSessionManager").TypeInfo;
 }) {

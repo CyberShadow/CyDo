@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
@@ -104,10 +105,7 @@ test("request_history replays before later live task updates on the same socket"
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          tid?: number;
-        };
+        const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskCreatedMessage, "type" | "tid">>;
         if (data.type === "task_created" && typeof data.tid === "number") {
           tid = data.tid;
         }

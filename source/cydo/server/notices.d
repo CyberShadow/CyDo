@@ -6,7 +6,7 @@ import std.format : format;
 import std.logger : infof, warningf;
 import std.typecons : Nullable;
 
-import cydo.domain.tasks.model : Notice, NoticeLevel;
+import cydo.protocol : Notice, NoticeLevel;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation, mcpToolDescriptionMaxChars;
 import cydo.web.snapshots : buildNoticesList;
 import cydo.workflow.discovery.service : DiscoveryService, ImportFailure;

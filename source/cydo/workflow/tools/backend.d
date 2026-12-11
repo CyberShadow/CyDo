@@ -45,9 +45,8 @@ import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
-import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
-	ToolCallEnricher, ValidatedTask;
-import cydo.protocol : TaskReloadReason;
+import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
+import cydo.protocol : TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus;
 import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
@@ -178,7 +177,7 @@ struct WorkflowToolsHost
 
 	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
-	void delegate(int tid, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft)
+	void delegate(int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft)
 		sendAskUserQuestionPrompt;
 	void delegate(int tid) clearAskUserQuestionPrompt;
 	void delegate(int tid, const PendingPermission pending) sendPermissionPrompt;
@@ -310,7 +309,7 @@ unittest
 		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {}, broadcastFocusHint: (int fromTid, int toTid) {},
-		sendAskUserQuestionPrompt: (int tid, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
+		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
@@ -906,7 +905,7 @@ public:
 		foreach (ref answer; draft)
 			answer.customText = "";
 		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId, draft);
-		host_.sendAskUserQuestionPrompt(tid, JSONFragment(toJson(questions)), toolUseId, draft);
+		host_.sendAskUserQuestionPrompt(tid, questions, toolUseId, draft);
 
 		td.needsAttention = true;
 		host_.persistNeedsAttention(tid, true);
@@ -1898,13 +1897,13 @@ public:
 		if (auto pending = tid in pendingAskUserQuestions_)
 		{
 			send(toJson(AskUserQuestionMessage("ask_user_question", tid,
-				pending.toolUseId, JSONFragment(toJson(pending.questions)), pending.draft)));
+				pending.toolUseId, pending.questions, pending.draft)));
 		}
 
 		if (auto queue = tid in permissionPromptQueues_)
 		{
 			auto head = (*queue)[0];
-			send(toJson(PermissionPromptMessage.of(tid,
+			send(toJson(permissionPromptMessage(tid,
 				PendingPermission(head.prompt, head.deadline, head.draft))));
 		}
 	}
@@ -3410,7 +3409,7 @@ import std.typecons : Nullable;
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {},
 		broadcastFocusHint: (int fromTid, int toTid) {},
-		sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
+		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
 			string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
@@ -3849,7 +3848,7 @@ version (unittest)
 						return receiveForTest(&tasks[tid], claim, outcome, ownsTarget, commit);
 					});
 				},
-				sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
+				sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
 					string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 				clearAskUserQuestionPrompt: (int tid) {},
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {},
@@ -7907,7 +7906,7 @@ private final class AskUserResponseTest
 			assert(projectPath == project && vars is null);
 			return note;
 		};
-		host.sendAskUserQuestionPrompt = (int id, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
+		host.sendAskUserQuestionPrompt = (int id, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
 			assert(id == tid);
 			shown = toolUseId;
 			shownDraft = draft;
@@ -7926,7 +7925,7 @@ private final class AskUserResponseTest
 
 	void open()
 	{
-		import cydo.mcp.tools : AskOption;
+		import cydo.protocol : AskOption;
 
 		answered = false;
 		backend.handleAskUserQuestion("1", [

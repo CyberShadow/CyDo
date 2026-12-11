@@ -25,7 +25,7 @@ import ae.utils.promise.concurrency : threadAsync;
 mixin SSLUseLib;
 
 import cydo.mcp : McpResult;
-import cydo.mcp.tools : AskQuestion, LaunchedTask, ToolsBackend, ValidatedTask;
+import cydo.mcp.tools : LaunchedTask, ToolsBackend, ValidatedTask;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.web.client_hub : ClientHub;
@@ -61,7 +61,7 @@ import cydo.agent.resolver : checkedAgentExecutable, createConfiguredAgent, agen
 import cydo.agent.contract : Agent;
 import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
-	UnconfirmedUserEventEnvelope, extractContentText;
+	UnconfirmedUserEventEnvelope, extractContentText, AskQuestion, TypeInfoEntry;
 import cydo.agent.session : AgentSession;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, WorkspaceConfig;
@@ -198,7 +198,8 @@ unittest
 unittest
 {
 	import configy.attributes : SetInfo;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 
 	CydoConfig config;
 	AgentConfig claude;

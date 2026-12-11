@@ -1,3 +1,4 @@
+import { taskListEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it } from "vitest";
 import type { TaskListEntry } from "./protocol";
@@ -25,7 +26,7 @@ function task(
   title = `Task ${tid}`,
   notificationBody = `Body ${tid}`,
 ): TaskListEntry {
-  return {
+  return taskListEntry({
     capabilities: testTaskCapabilities,
     tid,
     alive: false,
@@ -37,7 +38,7 @@ function task(
     needsAttention,
     title,
     notificationBody,
-  };
+  });
 }
 
 function startWorker() {

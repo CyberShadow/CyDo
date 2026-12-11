@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.derived_text;
 
+import cydo.protocol : TaskStatus;
+
 import cydo.agent.resolver : TaskAgentUnavailable;
 version (unittest) import cydo.foundation.testing : TestDir;
 
@@ -21,7 +23,7 @@ import ae.sys.data : Data;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.tasks.model : GeneratedSuggestions, TaskData, TaskStatus;
+import cydo.domain.tasks.model : GeneratedSuggestions, TaskData;
 import cydo.domain.task_types.definition : substituteVars;
 import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, parseSuggestionOutput,
 	suggestionModelClass, suggestionTemplatePath;

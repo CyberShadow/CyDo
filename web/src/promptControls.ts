@@ -1,7 +1,7 @@
 import type {
   AskUserDraftUpdatedMessage,
-  AskUserQuestionControlMessage,
-  PermissionPromptControlMessage,
+  AskUserQuestionMessage,
+  PermissionPromptMessage,
   PermissionDraftUpdatedMessage,
   PermissionPromptTimeoutCancelledMessage,
 } from "./protocol";
@@ -11,8 +11,8 @@ import type { TaskState } from "./types";
 export function applyPromptControl(
   task: TaskState,
   message:
-    | AskUserQuestionControlMessage
-    | PermissionPromptControlMessage
+    | AskUserQuestionMessage
+    | PermissionPromptMessage
     | PermissionPromptTimeoutCancelledMessage,
 ): TaskState {
   const { tool_use_id } = message;

@@ -1,3 +1,4 @@
+import type { SessionInitEvent, TaskEventEnvelope, TaskListEntry, WsMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
@@ -73,10 +74,10 @@ workspaces:
     "custom Claude agent keeps configured name across draft, init, and reload",
     { tag: "@claude-only" },
     async ({ page, agentType }) => {
-      const taskUpdatedEvents: Array<{ tid: number; agent_name: string }> = [];
-      const initEvents: Array<{ tid: number; agent_name?: string; agent?: string }> =
+      const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "agent_name">> = [];
+      const initEvents: Array<Pick<TaskEventEnvelope, "tid"> & Pick<SessionInitEvent, "agent_name" | "agent">> =
         [];
-      const selectionFrames: Array<{ tid: number; agent_name: string }> = [];
+      const selectionFrames: Array<Pick<WsMessage, "tid" | "agent_name">> = [];
       page.on("websocket", (ws) => {
         ws.on("framesent", (event) => {
           try {

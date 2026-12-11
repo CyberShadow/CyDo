@@ -179,7 +179,7 @@ export class TaskModel {
       case "task_write_result":
         break;
       case "error":
-        if (msg.operation === "request_history" && msg.tid !== undefined) {
+        if (msg.operation === "request_history") {
           this.update(msg.tid, settleHistoryRequestError);
           break;
         }

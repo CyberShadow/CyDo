@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.subtask_delivery;
 
+import cydo.protocol : TaskStatus;
+
 version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
 
 import std.array : join;
@@ -15,7 +17,7 @@ import std.string : splitLines, strip;
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome;
-import cydo.domain.tasks.model : TaskData, TaskStatus, TurnClaim, TurnPurpose;
+import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.foundation.text.template_functions : PromptConfigException;

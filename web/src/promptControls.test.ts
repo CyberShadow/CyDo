@@ -2,13 +2,13 @@ import { expect, it } from "vitest";
 import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
 import type {
   AskUserDraftUpdatedMessage,
-  AskUserQuestionControlMessage,
+  AskUserQuestionMessage,
   PermissionDraftUpdatedMessage,
-  PermissionPromptControlMessage,
+  PermissionPromptMessage,
 } from "./protocol";
 import { makeTaskState } from "./types";
 
-const prompt: AskUserQuestionControlMessage = {
+const prompt: AskUserQuestionMessage = {
   type: "ask_user_question",
   tid: 1,
   tool_use_id: "ask-current",
@@ -65,7 +65,7 @@ it("replaces a locally edited Ask draft with the same-id prompt snapshot", () =>
   ).toEqual(prompt.draft);
 });
 
-const permissionPrompt: PermissionPromptControlMessage = {
+const permissionPrompt: PermissionPromptMessage = {
   type: "permission_prompt",
   tid: prompt.tid,
   tool_use_id: "permission-current",

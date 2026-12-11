@@ -36,7 +36,7 @@ import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
 import { getCydoTaskResultItems } from "../toolResultFields";
-import type { AskUserQuestionResultAnswer } from "../protocol";
+import type { AskUserQuestionAnswer } from "../protocol";
 import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
 import {
   actPoll,
@@ -1939,6 +1939,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
     ].map((label) => ({ label, description: "" })),
   };
   const timing = {
+    multiSelect: false,
     header: "Timing",
     question: "When?",
     options: [{ label: "Now", description: "" }],
@@ -1949,7 +1950,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
   };
   const timingAnswer = { question: timing.question, selectedOptions: ["Now"] };
 
-  function answerPayload(answers: AskUserQuestionResultAnswer[]) {
+  function answerPayload(answers: AskUserQuestionAnswer[]) {
     return {
       type: "ask_user_question_answers",
       answers,
@@ -1958,7 +1959,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
   }
 
   function renderAnswers(
-    answers: AskUserQuestionResultAnswer[],
+    answers: AskUserQuestionAnswer[],
     questions: Array<Record<string, unknown>> = [regions],
   ) {
     const container = document.createElement("div");
@@ -2092,6 +2093,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const html = renderCydoAskUserQuestionResult(
       [
         {
+          multiSelect: false,
           header: "Shared",
           question: q1,
           options: [
@@ -2106,6 +2108,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
           ],
         },
         {
+          multiSelect: false,
           header: "Plan",
           question: q2,
           options: [
@@ -2120,6 +2123,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
           ],
         },
         {
+          multiSelect: false,
           header: "Cleanup",
           question: q3,
           options: [

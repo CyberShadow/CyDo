@@ -8,9 +8,9 @@ import std.string : representation;
 import std.typecons : Nullable;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.tasks.model : TaskData, TaskStatus, TaskListEntry, TaskUpdatedMessage,
-	TaskCreatedMessage, TaskDeletedMessage;
-import cydo.protocol : TaskCapabilities;
+import cydo.domain.tasks.model : TaskData;
+import cydo.protocol : ImportUnavailableReason, TaskCapabilities, TaskCreatedMessage, TaskDeletedMessage,
+	TaskListEntry, TaskStatus, TaskUpdatedMessage;
 import cydo.web.snapshots : buildTaskEntry, buildTasksListPackets;
 import cydo.workflow.discovery.service : NativeSessionOwners;
 
@@ -61,7 +61,7 @@ struct TaskLaunchAvailability
 {
 	bool nonOfferBrowseOnly;
 	Nullable!(string[]) importDestinations;
-	string importUnavailableReason;
+	ImportUnavailableReason importUnavailableReason;
 }
 
 struct TaskListHost

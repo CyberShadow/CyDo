@@ -63,7 +63,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
@@ -94,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : ErrorOperation, TaskHistoryEndMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskDeletedMessage, TaskStatus, TaskUpdatedMessage, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -160,11 +160,12 @@ version (unittest)
 	import cydo.runtime.launch.types : ProcessLaunch;
 }
 version (unittest)
+	version (unittest)
 	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent;
 version (unittest)
 	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
-version (unittest) import cydo.runtime.config : PoolStrategy;
+version (unittest) import cydo.protocol : PoolStrategy;
 version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
@@ -593,8 +594,8 @@ unittest
 // subscribers busy. Replay establishes the starting policy for each socket.
 unittest
 {
-	import cydo.domain.tasks.model : HistoryOperationsMessage;
-	import cydo.domain.tasks.history_operations : HistoryOperationMechanism;
+	import cydo.protocol : HistoryOperationsMessage;
+	import cydo.protocol : HistoryOperationMechanism;
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
@@ -807,7 +808,7 @@ unittest
 			assert(error.operation == "undo_preview"
 				&& error.correlation_id == "capability-preview", command);
 		else
-			assert(error.operation.length == 0 && error.correlation_id.length == 0, command);
+			assert(error.operation == ErrorOperation.none && error.correlation_id.length == 0, command);
 	}
 
 	void assertDenied(string capability)(string[] commands)
@@ -1004,7 +1005,7 @@ unittest
 		{
 			auto released = jsonParse!TaskUpdatedMessage(socket.sent[0]).task;
 			assert(released.tid == fixture.tid && released.import_workspaces.get == ["local"]);
-			assert(released.import_unavailable_reason.length == 0);
+			assert(released.import_unavailable_reason == ImportUnavailableReason.none);
 		}
 	}
 }
@@ -1316,7 +1317,7 @@ unittest
 @("Queued history validation errors flush buffered frames only to recipients")
 unittest
 {
-	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage;
+	import cydo.protocol : TaskHistoryEndMessage, TaskHistoryStartMessage;
 	import std.json : parseJSON;
 
 
@@ -1455,7 +1456,7 @@ unittest
 @("Deleting an importable offer settles its blocked history requests")
 unittest
 {
-	import cydo.domain.tasks.model : TaskHistoryEndMessage;
+	import cydo.protocol : TaskHistoryEndMessage;
 
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
@@ -1585,8 +1586,8 @@ unittest
 
 unittest
 {
-	import cydo.domain.tasks.model : HistoryOperationsMessage;
-	import cydo.domain.tasks.history_operations : HistoryOperationMechanism;
+	import cydo.protocol : HistoryOperationsMessage;
+	import cydo.protocol : HistoryOperationMechanism;
 
 	auto rootScratch = TestDir("a");
 	auto root = rootScratch.path;
@@ -1762,7 +1763,7 @@ unittest
 		app.config.workspaces = [other];
 		auto availability = app.taskLaunchAvailability(*task);
 		assert(availability.importDestinations.get.length == 0);
-		assert(availability.importUnavailableReason == "profile-mismatch-only");
+		assert(availability.importUnavailableReason == "profile_mismatch_only");
 
 		auto undiscovered = workspaces[1];
 		undiscovered.name = "undiscovered";

@@ -10,7 +10,7 @@ version (unittest)
 	import ae.utils.json : jsonParse;
 
 	import cydo.agent.contract : Agent;
-	import cydo.domain.tasks.history_operations : HistoryOperations;
+	import cydo.protocol : HistoryOperations;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskEventSeqEnvelope;
 	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture,

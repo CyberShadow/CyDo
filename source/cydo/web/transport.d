@@ -28,7 +28,7 @@ import ae.utils.promise : Promise;
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
-import cydo.protocol : GitCommitSubjectsRequest;
+import cydo.protocol : TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : DraftImage, DraftImageUploadResponse;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
@@ -1683,7 +1683,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 
 version (unittest) private void assertTaskListOverWebSocket(PerMessageDeflate mode, string expectedExtension)
 {
-	import cydo.domain.tasks.model : TaskListEntry;
+	import cydo.protocol : TaskListEntry;
 	import cydo.web.snapshots : buildTasksList;
 
 	auto tasks = new TaskListEntry[256];
@@ -1691,7 +1691,7 @@ version (unittest) private void assertTaskListOverWebSocket(PerMessageDeflate mo
 	{
 		task.tid = cast(int) i + 1;
 		task.title = "Completed task";
-		task.status = "completed";
+		task.status = TaskStatus.completed;
 	}
 	auto payload = buildTasksList(tasks, true);
 	assert(payload.length > 64 * 1024);

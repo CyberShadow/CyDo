@@ -1,3 +1,4 @@
+import type { TaskReloadMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -28,10 +29,7 @@ test(
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         try {
-          const event = JSON.parse(frame.payload.toString()) as {
-            type?: string;
-            reason?: string;
-          };
+          const event = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskReloadMessage, "type" | "reason">>;
           if (event.type === "task_reload") {
             reloadReasons.push(event.reason ?? "");
           }

@@ -8,7 +8,7 @@ import type {
   TargetedKeyboardEvent,
 } from "preact";
 import type {
-  AgentInfo,
+  AgentInfoEntry,
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsDefaults,
@@ -24,7 +24,7 @@ interface TaskSettingsFields {
     onChange: (name: string) => void;
   };
   agentPicker?: {
-    agents: readonly AgentInfo[];
+    agents: readonly AgentInfoEntry[];
     selected: string;
     disabled?: boolean;
     savedSelection?: SavedAgentSelection;
@@ -56,12 +56,12 @@ type TaskSettingsFormProps = TaskSettingsFields &
     | {
         mode: "draft";
         defaults: TaskSettingsDefaults | undefined;
-        agent: AgentInfo | undefined;
+        agent: AgentInfoEntry | undefined;
       }
     | {
         mode: "existing";
         defaults: TaskSettingsDefaults | undefined;
-        agent: AgentInfo;
+        agent: AgentInfoEntry;
       }
   );
 

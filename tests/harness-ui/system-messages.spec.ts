@@ -1,3 +1,4 @@
+import type { TaskCreatedMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -110,10 +111,7 @@ test("task prompt system message keeps task type label after reload", { tag: "@n
   page,
   agentType,
 }) => {
-  const taskCreatedEvents: Array<{
-    tid: number;
-    relation_type?: string;
-  }> = [];
+  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
 
   const returnFocusSources = new Set<number>();
 

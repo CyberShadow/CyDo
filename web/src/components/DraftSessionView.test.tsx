@@ -1,10 +1,11 @@
+import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { OverlayProvider } from "../overlay";
 /**
  * @vitest-environment jsdom
  * @vitest-environment-options { "pretendToBeVisual": true }
  */
 import type { ConnectionStatus } from "../connection";
-import type { AgentInfo } from "../protocol";
+import type { AgentInfoEntry } from "../protocol";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actStep, ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
@@ -74,13 +75,21 @@ const entryPoints = [
 ];
 
 const agents = [
-  { name: "codex", driver: "codex", availability: "available" as const },
-  {
+  agentInfoEntry({
+    name: "codex",
+    driver: "codex",
+    availability: "available" as const,
+  }),
+  agentInfoEntry({
     name: "codex-alternate",
     driver: "codex",
     availability: "available" as const,
-  },
-  { name: "claude", driver: "claude", availability: "available" as const },
+  }),
+  agentInfoEntry({
+    name: "claude",
+    driver: "claude",
+    availability: "available" as const,
+  }),
 ];
 
 function pasteImage(textarea: HTMLTextAreaElement) {
@@ -162,7 +171,7 @@ describe("DraftSessionView draft availability", () => {
     retained?: string,
     firstSubmissionAccepted = false,
     savedAgentName = retained,
-    catalog: readonly AgentInfo[] = agents,
+    catalog: readonly AgentInfoEntry[] = agents,
   ) => {
     roots.render(
       withTaskLinks(
@@ -724,14 +733,14 @@ describe("DraftSessionView draft availability", () => {
       poolName,
       [
         ...agents,
-        {
+        agentInfoEntry({
           name: poolName,
           driver: "codex",
           availability: "available" as const,
           display_name: "Shared Codex",
           pool_members: ["codex", "codex-alternate"],
           pool_strategy: "round_robin",
-        },
+        }),
       ],
     );
 

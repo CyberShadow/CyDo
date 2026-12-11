@@ -8,11 +8,11 @@ import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.session : AgentSession, SubmissionOutcome;
 import cydo.domain.storage.persistence : QuestionRecord, QuestionState;
-import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, TurnClaim, TurnPurpose;
+import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.mcp : McpResult;
-import cydo.protocol : ContentBlock, TaskCapabilities;
+import cydo.protocol : ContentBlock, TaskCapabilities, TaskStatus;
 import cydo.workflow.batch.registry : BatchHandle;
 import cydo.workflow.mailbox : MailboxEvent;
 import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;
@@ -149,7 +149,8 @@ unittest
 @("A held End remains in the snapshot through the outstanding result's delivery")
 unittest
 {
-	import cydo.domain.tasks.model : TaskData, TaskStatus;
+	import cydo.domain.tasks.model : TaskData;
+	import cydo.protocol : TaskStatus;
 	import cydo.web.snapshots : buildTaskEntry;
 	import cydo.workflow.tools.backend : testHeldEndWhileWaiting;
 
@@ -177,7 +178,7 @@ unittest
 	import std.algorithm.sorting : sort;
 	import std.array : array, join;
 	import std.typecons : tuple;
-	import cydo.domain.tasks.model : TaskListEntry;
+	import cydo.protocol : TaskListEntry;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.web.snapshots : partitionTaskListEntries;
 
@@ -232,9 +233,9 @@ unittest
 		{
 			auto entry = TaskListEntry(tid: id, parent_tid: task.parentTid, archived: task.archived);
 			if (id == preUndo)
-				entry.resource_kind = cast(string) TaskResourceKind.claude_pre_undo;
+				entry.resource_kind = TaskResourceKind.claude_pre_undo;
 			if (id == codexChild)
-				entry.resource_kind = cast(string) TaskResourceKind.codex_thread;
+				entry.resource_kind = TaskResourceKind.codex_thread;
 			entries ~= entry;
 		}
 		foreach (bucket, listed; partitionTaskListEntries(entries))

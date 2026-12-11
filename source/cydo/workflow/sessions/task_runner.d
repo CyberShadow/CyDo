@@ -22,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
-import cydo.protocol : TaskCapabilities, TaskResourceKind;
+import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
@@ -50,7 +50,7 @@ import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatch
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, TaskStatus, ownerTid, resourceIdentity;
+import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, resourceIdentity;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.session : NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -4733,7 +4733,8 @@ unittest
 @("A pre-session operation resolves its model with the first pool member")
 unittest
 {
-	import cydo.runtime.config : AgentPoolConfig, ModelSpecFields, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, ModelSpecFields, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-pool-operation",
@@ -8847,7 +8848,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 {
 	import cydo.domain.agents.pool_selection : PoolScoreError;
 	import cydo.domain.storage.persistence : Durability, Persistence;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import std.algorithm : canFind;
 
 	foreach (scenario; ["first launch", "already allocated", "startup recovery", "score failure", "native history", "removed recovery"])
@@ -8962,7 +8964,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 unittest
 {
 	import cydo.agent.resolver : resolvePermissionSettings;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 
 	auto gitEnv = testGitEnvironment();
 	withSandboxedCommandTestRunner(gitEnv, "pool-draft",
@@ -8984,7 +8987,8 @@ unittest
 @("A pre-session sandbox read rejects a bound pool with the native-history diagnostic")
 unittest
 {
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import std.algorithm : canFind;
 	import std.exception : collectException;
 
@@ -9023,7 +9027,8 @@ unittest
 @("A draft whose session constructor failed can resolve a pool after reload")
 unittest
 {
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
 	import std.exception : assertThrown;
 
 	auto gitEnv = testGitEnvironment();

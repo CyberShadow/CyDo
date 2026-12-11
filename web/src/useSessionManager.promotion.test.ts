@@ -1,3 +1,4 @@
+import { taskListEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import type { Connection } from "./connection";
 import { h, render } from "preact";
@@ -163,7 +164,7 @@ describe("agent usage", () => {
 });
 
 describe("task promotion", () => {
-  const offer = {
+  const offer = taskListEntry({
     capabilities: testTaskCapabilities,
     tid: 42,
     child_count: 0,
@@ -174,7 +175,7 @@ describe("task promotion", () => {
     isProcessing: false,
     status: "importable",
     import_workspaces: ["destination"],
-  } satisfies TaskListEntry;
+  }) satisfies TaskListEntry;
 
   it("uses the current workspace without optimistically promoting the task", async () => {
     const connection = await seedImportableTask();

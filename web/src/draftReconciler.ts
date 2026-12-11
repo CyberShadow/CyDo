@@ -9,14 +9,14 @@ import {
   type FieldSync,
 } from "./fieldSync";
 import type {
-  AgentInfo,
+  AgentInfoEntry,
   DraftImage,
   EntryPointInfo,
   TaskOverrides,
 } from "./protocol";
 import type { TaskStatus } from "./types";
 
-export type { AgentInfo, EntryPointInfo, ModelChoice } from "./protocol";
+export type { AgentInfoEntry, EntryPointInfo, ModelChoice } from "./protocol";
 
 export type ProjectKey = string;
 export type DraftId = string;
@@ -152,7 +152,7 @@ export interface ProjectDraftDefaults {
 }
 
 interface DraftMetadata {
-  agents: readonly AgentInfo[] | null;
+  agents: readonly AgentInfoEntry[] | null;
   catalogs: ReadonlyMap<string, readonly EntryPointInfo[]>;
   projects: ReadonlyMap<ProjectKey, ProjectDraftDefaults>;
   entryPoint: string | null;
@@ -284,7 +284,7 @@ export type DraftEvent =
       projects: readonly ProjectDraftDefaults[];
     }
   | { type: "global-draft-defaults"; entryPoint?: string }
-  | { type: "agents-list"; agents: readonly AgentInfo[] }
+  | { type: "agents-list"; agents: readonly AgentInfoEntry[] }
   | {
       type: "edit-text";
       editorId: EditorId;
@@ -582,7 +582,7 @@ function catalogEntry(
 
 export function agentPickerReady(
   catalogReady: boolean,
-  agents: readonly AgentInfo[] | null,
+  agents: readonly AgentInfoEntry[] | null,
 ): boolean {
   return catalogReady && agents !== null;
 }
@@ -1718,7 +1718,7 @@ function startSelectionWrite(
           field === "agent" &&
           Boolean(
             state.metadata.agents?.find(({ name }) => name === change.agent)
-              ?.pool_members?.length,
+              ?.pool_members.length,
           ),
       },
       overrideEdit:

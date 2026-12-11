@@ -1,40 +1,44 @@
+import type {
+  AgnosticEvent,
+  CydoItemEnrichedEvent,
+  ItemResultEvent,
+  ItemStartedEvent,
+  TaskCreatedMessage,
+  TaskEventSeqEnvelope,
+  TaskReloadMessage,
+} from "../../web/src/protocol";
 import { expect, sendMessage } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
-import type { CarrierWait } from "../../web/src/generated/protocol";
-
 export type TaskResultItem = Record<string, unknown>;
-export type TaskCreatedEventLike = {
-  tid: number;
-  parent_tid?: number;
-  relation_type?: string;
-};
-export type TaskReloadEventLike = {
-  tid: number;
-  reason?: string;
-};
-export type ItemResultEventLike = {
-  type?: string;
-  tool_result?: unknown;
-  content?: unknown;
-};
-export type TaskEventLike = ItemResultEventLike & {
-  item_id?: string;
-  item_type?: string;
-  name?: string;
-  tool_server?: string;
-  is_replay?: boolean;
-  is_synthetic?: boolean;
-  is_meta?: boolean;
-  correlation_id?: string;
-  waiting?: CarrierWait | null;
-};
-export type ObservedTaskEvent = {
+export type TaskCreatedEventLike = Pick<TaskCreatedMessage, "tid"> &
+  Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>;
+export type TaskReloadEventLike = Pick<TaskReloadMessage, "tid"> &
+  Partial<Pick<TaskReloadMessage, "reason">>;
+export type ItemResultEventLike = Partial<
+  Pick<ItemResultEvent, "tool_result" | "content">
+> &
+  Partial<Pick<AgnosticEvent, "type">>;
+export type TaskEventLike = ItemResultEventLike &
+  Partial<
+    Pick<
+      ItemStartedEvent,
+      | "item_id"
+      | "item_type"
+      | "name"
+      | "tool_server"
+      | "is_replay"
+      | "is_synthetic"
+      | "is_meta"
+      | "correlation_id"
+    >
+  > &
+  Pick<CydoItemEnrichedEvent, "waiting">;
+type ObservedEnvelope = Pick<TaskEventSeqEnvelope, "tid"> &
+  Partial<Pick<TaskEventSeqEnvelope, "seq" | "ts">>;
+export type ObservedTaskEvent = ObservedEnvelope & {
   index: number;
-  tid: number;
-  seq?: number;
-  ts?: number;
   event: TaskEventLike;
 };
 
@@ -90,12 +94,9 @@ export function observeTaskEvents(page: Page): ObservedTaskEvent[] {
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          tid?: number;
-          seq?: number;
-          ts?: number;
-          event?: TaskEventLike;
-        };
+        const data = JSON.parse(frame.payload.toString()) as Partial<
+          Omit<ObservedTaskEvent, "index">
+        >;
         if (typeof data.tid === "number" && data.event?.type) {
           taskEvents.push({
             index: taskEvents.length,
@@ -154,10 +155,9 @@ export function observeTaskResultEvents(
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          tid?: number;
-          event?: ItemResultEventLike;
-        };
+        const data = JSON.parse(
+          frame.payload.toString(),
+        ) as Partial<ObservedEnvelope> & { event?: ItemResultEventLike };
         if (data.tid === tid && data.event?.type === "item/result") {
           taskEvents.push(data.event);
         }
@@ -174,12 +174,9 @@ export function observeTaskCreatedEvents(page: Page): TaskCreatedEventLike[] {
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          tid?: number;
-          parent_tid?: number;
-          relation_type?: string;
-        };
+        const data = JSON.parse(
+          frame.payload.toString(),
+        ) as Partial<TaskCreatedMessage>;
         if (data.type === "task_created" && typeof data.tid === "number") {
           createdEvents.push({
             tid: data.tid,
@@ -200,11 +197,9 @@ export function observeTaskReloadEvents(page: Page): TaskReloadEventLike[] {
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          type?: string;
-          tid?: number;
-          reason?: string;
-        };
+        const data = JSON.parse(
+          frame.payload.toString(),
+        ) as Partial<TaskReloadMessage>;
         if (data.type === "task_reload" && typeof data.tid === "number") {
           reloadEvents.push({ tid: data.tid, reason: data.reason });
         }
@@ -224,10 +219,9 @@ export function observeTaskResultItems(
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       try {
-        const data = JSON.parse(frame.payload.toString()) as {
-          tid?: number;
-          event?: ItemResultEventLike;
-        };
+        const data = JSON.parse(
+          frame.payload.toString(),
+        ) as Partial<ObservedEnvelope> & { event?: ItemResultEventLike };
         if (data.tid === tid && data.event?.type === "item/result") {
           const items = parseTaskResultItems(data.event);
           if (items) taskResults.push(items);

@@ -1,6 +1,5 @@
 module cydo.domain.tasks.model;
 
-public import cydo.protocol : EntryPointEntry, TypeInfoEntry;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
 
@@ -20,10 +19,10 @@ import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonPa
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
-import cydo.agent.contract : FileRevertPreview, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
+import cydo.agent.contract : HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
@@ -40,17 +39,6 @@ import std.path : buildPath, expandTilde, isAbsolute;
 import std.typecons : Nullable;
 
 enum defaultTaskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
-
-enum TaskStatus : string
-{
-	pending = "pending",
-	active = "active",
-	alive = "alive",
-	waiting = "waiting",
-	completed = "completed",
-	failed = "failed",
-	importable = "importable",
-}
 
 TaskStatus parseTaskStatus(string value)
 {
@@ -2880,7 +2868,7 @@ unittest
 	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup((int) {}));
 	assertThrown!AssertError(task.markNativeUndoUnverified((int) {}));
 
-	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, "history_entries", true, "3 anchor");
+	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, UndoCountUnit.history_entries, true, "3 anchor");
 	assert(toJson(undoPreview)
 		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,"scope":"3 anchor"}`);
 	undoPreview.file_changes = FileRevertPreview(Nullable!(string[])(["/work/file.txt"]), 1, 2);
@@ -2972,22 +2960,6 @@ unittest
 	assert(resolution.isGitCheckout);
 }
 
-struct TaskHistoryStartMessage
-{
-	string type = "task_history_start";
-	int tid;
-	int total;
-	int window_start;
-	int history_length;
-	bool user_before_window;
-}
-
-struct TaskHistoryEndMessage
-{
-	string type = "task_history_end";
-	int tid;
-}
-
 /// Build a synthetic item/started (type=user_message) struct with optional flags.
 /// Callers should set additional fields (e.g. uuid) and call toJson() to serialize.
 ItemStartedEvent buildSyntheticUserEvent(string text,
@@ -3035,204 +3007,6 @@ struct WsMessage
 	@JSONOptional string instructions;
 }
 
-struct TaskCreatedMessage
-{
-	string type;
-	int tid;
-	string workspace;
-	string project_path;
-	int parent_tid;
-	string relation_type;
-	string correlation_id;
-	@JSONOptional string agent_name;
-	TaskCapabilities capabilities;
-}
-
-struct TasksListMessage
-{
-	string type;
-	bool complete;
-	TaskListEntry[] tasks;
-}
-
-struct TaskUpdatedMessage
-{
-	string type;
-	TaskListEntry task;
-}
-
-struct FocusHintMessage
-{
-	string type;
-	int from_tid;
-	int to_tid;
-}
-
-struct TaskListEntry
-{
-	int tid;
-	bool alive;
-	bool resumable;
-	bool browse_only;
-	bool agent_bound;
-	@JSONOptional bool first_submission_accepted;
-	bool isProcessing;
-	bool ending;
-	bool end_requested;
-	bool canKill;
-	string killScope;
-	bool paused;
-	string pause_unavailable;
-	bool needsAttention;
-	bool hasPendingQuestion;
-	string notificationBody;
-	string title;
-	string workspace;
-	string project_path;
-	@JSONOptional string effective_cwd;
-	int parent_tid;
-	@JSONName("child_count") size_t childCount;
-	string relation_type;
-	int creator_tid;
-	string status;
-	string task_type;
-	string entry_point;
-	string agent_name;
-	string driver;
-	string runtime_driver;
-	string usage_agent;
-	@JSONOptional string usage_model;
-	bool archived;
-	bool archiving;  // true while an archive/unarchive transition is in progress
-	string draft;
-	DraftImageList draft_images;
-	string error;
-	long created_at;
-	long last_active;
-	TaskOverrides overrides;
-	@JSONOptional Nullable!(string[]) import_workspaces;
-	@JSONOptional string import_unavailable_reason;
-	TaskCapabilities capabilities;
-	string resource_kind;
-	string resource_id;
-	bool resource_missing;
-	string tool_use_id;
-}
-
-struct EntryPointEntry
-{
-	string name;         // entry point name (used as display name in UI)
-	string task_type;    // resolved type name
-	string description;  // from entry point
-	string model_class;  // rendered for the effective default agent
-	string[string] model_classes; // rendered per configured agent
-	bool read_only;      // from task type
-	string icon;         // from task type
-	TaskSettingsDefaults[string] settings_defaults;
-}
-
-struct TypeInfoEntry
-{
-	string name;
-	string icon;
-}
-
-struct TaskTypesListMessage
-{
-	string type = "task_types_list";
-	string workspace;
-	string project_path;
-	EntryPointEntry[] entry_points;
-	TypeInfoEntry[] type_info;
-	string default_task_type;
-}
-
-struct ProjectTaskTypesListMessage
-{
-	string type = "project_task_types_list";
-	string workspace;
-	string project_path;
-	EntryPointEntry[] entry_points;
-	TypeInfoEntry[] type_info;
-}
-
-struct ModelChoice
-{
-	string name;
-	string model;
-	string effort;
-}
-
-enum AgentAvailability { available, not_installed, unavailable }
-
-struct AgentInfoEntry
-{
-	string name;           // user-chosen agent name (or driver name when no agents{} block)
-	string driver;         // "claude" | "codex" | "copilot"
-	string display_name;   // "Claude Code", "Codex", "Copilot"
-	AgentAvailability availability;
-	@JSONOptional string unavailable_reason;
-	bool supports_effort;
-	bool supports_live_model_change;
-	ModelChoice[] models;
-	string[] pool_members;
-	string pool_strategy = "";
-}
-
-struct AgentsListMessage
-{
-	string type = "agents_list";
-	AgentInfoEntry[] agents;
-	string default_agent;   // global default from config
-}
-
-struct ScanStatusMessage
-{
-	string type = "scan_status";
-	bool scanning;
-}
-
-enum NoticeLevel { info, warning, alert }
-
-enum NoticePartKind { text, code }
-
-struct NoticePart
-{
-	NoticePartKind kind;
-	string text;
-}
-
-struct Notice
-{
-	NoticeLevel level;
-	string description;
-	string impact;
-	@JSONOptional string action;
-	string action_kind;
-	@JSONOptional NoticePart[] action_parts;
-}
-
-struct NoticesListMessage
-{
-	string type = "notices_list";
-	Notice[string] notices;
-}
-
-struct TitleUpdateMessage
-{
-	string type = "title_update";
-	int tid;
-	string title;
-}
-
-struct SuggestionsUpdateMessage
-{
-	string type = "suggestions_update";
-	int tid;
-	string[] suggestions;
-	@JSONOptional string trace_id;
-}
-
 unittest
 {
 	import ae.utils.json : toJson;
@@ -3244,67 +3018,6 @@ unittest
 	assert(parseJSON(toJson(message))["trace_id"].str == message.trace_id);
 }
 
-struct HistoryOperationsMessage
-{
-	string type = "history_operations";
-	int tid;
-	import cydo.domain.tasks.history_operations : HistoryOperations;
-	HistoryOperations history_operations;
-	@JSONOptional bool undo_history_appended;
-}
-
-struct ErrorMessage
-{
-	string type = "error";
-	string message;
-	int tid = -1;
-	@JSONOptional string operation;
-	@JSONOptional string correlation_id;
-}
-
-struct UndoPreviewMessage
-{
-	string type = "undo_preview";
-	int tid;
-	string correlation_id;
-	int messages_removed;
-	string count_unit;
-	bool can_revert_files;
-	@JSONName("scope") string scope_;
-	@JSONOptional Nullable!FileRevertPreview file_changes;
-}
-
-struct UndoResultMessage
-{
-	string type = "undo_result";
-	int tid;
-	string output;
-	@JSONOptional string correlation_id;
-}
-
-struct DraftUpdatedMessage
-{
-	string type = "draft_updated";
-	int tid;
-	string old_draft;
-	string new_draft;
-}
-
-struct TaskDeletedMessage
-{
-	string type = "task_deleted";
-	int tid;
-}
-
-struct AskUserQuestionMessage
-{
-	string type = "ask_user_question";
-	int tid;
-	string tool_use_id;
-	JSONFragment questions;  // serialized AskQuestion[]
-	AskUserQuestionDraftAnswer[] draft;
-}
-
 /// A tool call put to a person, waiting on their decision.
 struct PendingPermission
 {
@@ -3314,23 +3027,7 @@ struct PendingPermission
 	PermissionPromptDraft draft;
 }
 
-struct PermissionPromptMessage
-{
-	string type = "permission_prompt";
-	int tid;
-	string tool_use_id; // empty: the prompt is resolved
-	string tool_name;
-	string name;
-	@JSONOptional string tool_server;
-	@JSONOptional string tool_source;
-	JSONFragment input;
-	@JSONOptional string reason;
-	/// When CyDo denies the call unanswered, in Unix milliseconds; absent
-	/// when it waits indefinitely.
-	@JSONOptional long expires_at;
-	PermissionPromptDraft draft;
-
-	static PermissionPromptMessage of(int tid, const PendingPermission pending)
+PermissionPromptMessage permissionPromptMessage(int tid, const PendingPermission pending)
 	{
 		import std.datetime.systime : unixTimeToStdTime;
 
@@ -3346,7 +3043,6 @@ struct PermissionPromptMessage
 				: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
 			pending.draft);
 	}
-}
 
 unittest
 {
@@ -3355,9 +3051,9 @@ unittest
 	import std.datetime.timezone : UTC;
 
 	auto prompt = PermissionPrompt("toolu_1", "Bash", JSONFragment("{}"), "");
-	assert(PermissionPromptMessage.of(1, PendingPermission(prompt)).expires_at == 0);
+	assert(permissionPromptMessage(1, PendingPermission(prompt)).expires_at == 0);
 	auto deadline = SysTime(unixTimeToStdTime(1_700_000_000), UTC()) + 250.msecs;
-	assert(PermissionPromptMessage.of(1, PendingPermission(prompt, deadline)).expires_at
+	assert(permissionPromptMessage(1, PendingPermission(prompt, deadline)).expires_at
 		== 1_700_000_000_250);
 }
 

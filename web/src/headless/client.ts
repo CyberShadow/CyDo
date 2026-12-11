@@ -178,11 +178,7 @@ export class HarnessClient {
       expected.receive(msg);
       return;
     }
-    if (
-      msg.type === "error" &&
-      msg.operation === "request_history" &&
-      msg.tid !== undefined
-    ) {
+    if (msg.type === "error" && msg.operation === "request_history") {
       if (!this.historyRequests.isDeleted(msg.tid))
         this.model.applyControl(msg);
       this.historyRequests.reject(msg.tid, msg.message);

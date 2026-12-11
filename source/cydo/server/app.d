@@ -65,7 +65,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
@@ -94,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, AgentInfoEntry, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -784,7 +784,7 @@ class App
 			persistDeleteQuestion: &persistence.deleteQuestion,
 			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
-			sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
+			sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
 				string toolUseId, AskUserQuestionDraftAnswer[] draft) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
@@ -793,11 +793,11 @@ class App
 			clearAskUserQuestionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
-						"", JSONFragment("[]"), [])).representation));
+						"", [], [])).representation));
 			},
 			sendPermissionPrompt: (int tid, const PendingPermission pending) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
-					PermissionPromptMessage.of(tid, pending)).representation));
+					permissionPromptMessage(tid, pending)).representation));
 			},
 			notifyPermissionPromptTimeoutCancelled: (int tid, string toolUseId) {
 				clientHub.sendToSubscribed(tid, Data(toJson(PermissionPromptTimeoutCancelledMessage(
@@ -2941,7 +2941,7 @@ class App
 		if (td.status != TaskStatus.importable)
 			return TaskLaunchAvailability(taskLaunchRefusal(td) !is null);
 		if (importOfferOwner(td, owners))
-			return TaskLaunchAvailability(false, Nullable!(string[])(null), "owned");
+			return TaskLaunchAvailability(false, Nullable!(string[])(null), ImportUnavailableReason.owned);
 		string[] destinations;
 		bool covered;
 		bool onlyProfileMismatches = true;
@@ -2961,9 +2961,10 @@ class App
 			else
 				destinations ~= workspace.name;
 		}
-		string reason;
+		ImportUnavailableReason reason;
 		if (destinations.length == 0)
-			reason = !covered ? "uncovered" : onlyProfileMismatches ? "profile-mismatch-only" : "other";
+			reason = !covered ? ImportUnavailableReason.uncovered
+				: onlyProfileMismatches ? ImportUnavailableReason.profile_mismatch_only : ImportUnavailableReason.other;
 		return TaskLaunchAvailability(false, Nullable!(string[])(destinations), reason);
 	}
 
@@ -4165,7 +4166,7 @@ class App
 		if (!operation.ready)
 		{
 			if (resolution.kind == TaskHistoryResolutionKind.access
-				&& operation.mechanism == CompactionMechanism.none)
+				&& operation == CompactOperation.init)
 				return refuse("This agent can't compact its context");
 			return refuse("Context can only be compacted while the agent is running and idle");
 		}
@@ -5702,7 +5703,7 @@ class App
 	{
 		if (auto owner = importOfferOwner(task))
 		{
-			taskList.publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), "owned"));
+			taskList.publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), ImportUnavailableReason.owned));
 			throw new Exception(format!"This conversation is already open in task %d"(owner));
 		}
 	}
@@ -5882,7 +5883,7 @@ class App
 		import std.algorithm : filter;
 		import std.array : array;
 		import cydo.domain.usage.model_keys : appliesTo, usageModelKey;
-		import cydo.runtime.config : PoolStrategy;
+		import cydo.protocol : PoolStrategy;
 
 		auto td = &tasks[tid];
 		const nowUnix = Clock.currTime.toUnixTime;
@@ -7289,8 +7290,9 @@ class App
 			if (configured !is null)
 			{
 				auto mechanism = compactionMechanism(configured.driver);
-				operations.compact = CompactOperation(mechanism,
-					mechanism == CompactionMechanism.claude_command || mechanism == CompactionMechanism.pi_native, false);
+				if (!mechanism.isNull)
+					operations.compact = CompactOperation(mechanism.get,
+						mechanism.get == CompactionMechanism.claude_command || mechanism.get == CompactionMechanism.pi_native, false);
 			}
 		}
 		if (auto codex = cast(CodexSession) session)
@@ -7581,7 +7583,7 @@ class App
 				agent.supportsLiveModelChange,
 				models,
 				members,
-				pool.pool.strategy.to!string,
+				Nullable!PoolStrategy(pool.pool.strategy),
 			);
 		}
 

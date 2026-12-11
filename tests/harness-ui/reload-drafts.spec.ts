@@ -1,3 +1,4 @@
+import type { AgnosticEvent, ItemStartedEvent, WsMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -14,14 +15,8 @@ test(
   async ({ page, agentType }) => {
     const prompt = "run command sleep 15";
     const timeout = responseTimeout(agentType);
-    const frames: Array<{
-      type?: string;
-      event?: {
-        type: string;
-        item_type?: string;
-        content?: Array<{ type: string; text?: string }>;
-        pending?: boolean;
-      };
+    const frames: Array<Partial<Pick<WsMessage, "type">> & {
+      event?: Pick<AgnosticEvent, "type"> & Partial<Pick<ItemStartedEvent, "item_type" | "content" | "pending">>;
     }> = [];
     page.on("websocket", (socket) => {
       socket.on("framereceived", ({ payload }) => {
