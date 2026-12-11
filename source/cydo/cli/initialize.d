@@ -521,7 +521,7 @@ unittest
 version (unittest)
 {
 	import cydo.domain.task_types.definition : TaskTypeConfig, buildTaskGuidancePromptVars,
-		loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
+		isUserFacingTask, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
 		renderPrompt, resolveAgent, resolveModelClass, substituteVars;
 	private string renderStrictExample(string source, string[string] variables)
 	{
@@ -547,7 +547,7 @@ version (unittest)
 	}
 
 	private void checkTaskExampleRendering(TaskTypeConfig catalog, string[] roles,
-		string[] entries, string[] dirs, string workspaceName, string parentDirectory)
+		string[] entries, string[] dirs, string workspaceName, string parentDirectory, bool suggestions)
 	{
 		import std.path : dirName;
 
@@ -605,14 +605,17 @@ version (unittest)
 				checkPrompt(*role, role.prompt_template);
 			if (role.system_prompt_template.length > 0)
 			{
-				auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons);
+				bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
+				auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
+					userFacing, suggestions);
 				vars["output_file"] = outputFile;
 				vars["output_dir"] = outputDir;
 				if (role.knowledge_base.length > 0)
 					vars["knowledge_base"] = role.knowledge_base;
 				vars["role_prompt"] = renderStrictExample(
 					promptTemplateSource(dirs, role.system_prompt_template), vars);
-				assert(loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs, outputFile,
+				assert(loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs,
+					userFacing, suggestions, outputFile,
 					null, catalog.singletons)
 					== renderStrictExample(promptTemplateSource(dirs, "system_prompts/master.md"), vars));
 			}
@@ -753,7 +756,8 @@ unittest // The complete examples and documented edits load through the runtime.
 	auto entries = exampleNames(exampleRoot, "user_entry_points")
 		~ exampleNames(exampleRoot, "singletons") ~ ["integrator"];
 	auto parentDirectory = buildPath(root, "parent-task");
-	checkTaskExampleRendering(catalog, roles, entries, promptDirs, workspaceName, parentDirectory);
+	checkTaskExampleRendering(catalog, roles, entries, promptDirs,
+		workspaceName, parentDirectory, config.suggestions);
 	foreach (snippet; taskExamples.snippets)
 	{
 		import std.algorithm : filter, uniq;
@@ -774,7 +778,7 @@ unittest // The complete examples and documented edits load through the runtime.
 		foreach (name; disabledEntries)
 			assert(edited.entryPoints.byName(name) is null, name);
 		checkTaskExampleRendering(edited, editedRoles, editedEntries, promptDirs,
-			workspaceName, parentDirectory);
+			workspaceName, parentDirectory, config.suggestions);
 	}
 
 	assert(catalog.entryPoints.byName("research_console").resolvedType == "research_console");

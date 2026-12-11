@@ -353,6 +353,34 @@ unittest // Shipped destinations follow YAML order and the task's worktree avail
 		assert(taskTypeChangeDestinations(config.types, config.entryPoints, source, true).length == 0);
 }
 
+unittest // Public entry points and their keep-context destinations can talk to the user.
+{
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	foreach (name; ["write_mode", "isolated", "conversation", "plan_mode", "bug_mode"])
+		assert(isUserFacingTask(config.types, config.entryPoints, name, 0), name);
+}
+
+unittest // Singletons, handoff destinations and children are excluded.
+{
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	foreach (name; ["integrator", "plan"])
+		assert(!isUserFacingTask(config.types, config.entryPoints, name, 0), name);
+	assert(!isUserFacingTask(config.types, config.entryPoints, "conversation", 42));
+}
+
+unittest // A system entry point does not make its keep-context destinations user-facing.
+{
+	auto types = [
+		TaskTypeDef(name: "internal", continuations: [
+			"continue": ContinuationDef(task_type: "destination", keep_context: true),
+		]),
+		TaskTypeDef(name: "destination"),
+	];
+	auto entries = [UserEntryPointDef(name: "internal", system: true)];
+	assert(!isUserFacingTask(types, entries, "internal", 0));
+	assert(!isUserFacingTask(types, entries, "destination", 0));
+}
+
 unittest // Entry point worktree requirements and keep-context reachability determine destinations.
 {
 	auto types = [
@@ -380,6 +408,14 @@ unittest // Entry point worktree requirements and keep-context reachability dete
 	assert(taskTypeChangeDestinations(types, entries, "internal", true).length == 0);
 	assert(taskTypeChangeDestinationRefusal(types, entries, taskTypeChangeInteractiveSet(types, entries),
 		"internal", true) == "Task type 'internal' is not interactive");
+}
+
+/// A top-level task in the public interactive cluster speaks to the user.
+bool isUserFacingTask(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+	string typeName, int parentTid)
+{
+	return parentTid == 0
+		&& (typeName in taskTypeChangeInteractiveSet(types, entryPoints)) !is null;
 }
 
 /// Returns true if the given type name is in the interactive cluster.
@@ -2449,10 +2485,11 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 
 	if (source.text is null && source.overrideField.length == 0)
 		return null;
-	if ("generated_guidance" !in extraVars)
-		throw new Exception(format(
-			"Task type '%s' requires generated_guidance when loading a system prompt.",
-			def.name));
+	foreach (key; ["generated_guidance", "interactive", "suggestions"])
+		if (key !in extraVars)
+			throw new Exception(format(
+				"Task type '%s' requires %s when loading a system prompt.",
+				def.name, key));
 	string[string] vars;
 	if (def.knowledge_base.length > 0)
 		vars["knowledge_base"] = def.knowledge_base;
@@ -2998,19 +3035,23 @@ unittest
 
 /// Build the generated vars required by loadSystemPrompt() for task guidance.
 string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeName,
-	SingletonDef[] singletons)
+	SingletonDef[] singletons, bool userFacing, bool suggestions)
 {
-	return ["generated_guidance": formatGeneratedTaskGuidance(allTypes, typeName, singletons)];
+	return [
+		"generated_guidance": formatGeneratedTaskGuidance(allTypes, typeName, singletons),
+		"interactive": userFacing ? "true" : "",
+		"suggestions": suggestions ? "true" : "",
+	];
 }
 
 /// Load a task type system prompt with generated task/mode/handoff guidance.
 string loadTaskTypeSystemPrompt(ref TaskTypeDef def, TaskTypeDef[] allTypes,
-	string typeName, string[] typesDirs, string outputFile = "",
+	string typeName, string[] typesDirs, bool userFacing, bool suggestions, string outputFile = "",
 	string[string] extraVars = null, SingletonDef[] singletons = null,
 	Nullable!string sourceOverride = Nullable!string.init,
 	TaskTemplateSource* sourceUsed = null)
 {
-	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons);
+	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, userFacing, suggestions);
 	foreach (k, v; extraVars)
 		vars[k] = v;
 	auto source = resolveSystemPromptSource(def, typesDirs, sourceOverride);
@@ -3207,13 +3248,72 @@ unittest
 			"Implement the requested change."),
 	];
 
-	auto rendered = loadTaskTypeSystemPrompt(def, [parent, def], "parent", [tmp],
+	auto rendered = loadTaskTypeSystemPrompt(def, [parent, def], "parent", [tmp], false, false,
 		buildPath(tmp, "out", "result.md"), ["custom": "value"]);
 	assert(rendered.canFind("MASTER"), rendered);
 	assert(rendered.canFind("Role prompt value kb/path"), rendered);
 	assert(rendered.canFind("### Task `execute`"), rendered);
 	assert(rendered.canFind("Target task type: `implement`"), rendered);
 	assert(rendered.canFind(buildPath(tmp, "out")), rendered);
+}
+
+unittest // System prompt flags reach the master template independently.
+{
+	import std.file : mkdirRecurse, write;
+
+	auto scratch = TestDir("tt");
+	auto prompts = buildPath(scratch.path, "system_prompts");
+	mkdirRecurse(prompts);
+	write(buildPath(prompts, "role.md"), "Role prompt");
+	write(buildPath(prompts, "master.md"), "interactive=[{{interactive}}] suggestions=[{{suggestions}}]");
+
+	auto def = TaskTypeDef(name: "test", system_prompt_template: "system_prompts/role.md");
+	foreach (userFacing; [false, true])
+		foreach (suggestions; [false, true])
+		{
+			auto expected = "interactive=[" ~ (userFacing ? "true" : "")
+				~ "] suggestions=[" ~ (suggestions ? "true" : "") ~ "]";
+			auto rendered = loadTaskTypeSystemPrompt(def, [def], def.name, [scratch.path], userFacing, suggestions);
+			assert(rendered == expected, rendered);
+		}
+}
+
+unittest // Adding the flag variables preserves the shipped master output byte for byte.
+{
+	import std.file : readText;
+	import std.path : dirName;
+
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto defsDir = dirName(packagedTaskTypesPath());
+	auto def = *config.types.byName("conversation");
+	auto master = readText(buildPath(defsDir, "system_prompts", "master.md"));
+	auto role = readText(buildPath(defsDir, def.system_prompt_template));
+	auto output = "/tmp/result.md";
+	auto guidance = formatGeneratedTaskGuidance(config.types, def.name);
+	auto expected = substituteVars(master, [
+		"role_prompt": substituteVars(role, ["output_dir": dirName(output)]),
+		"generated_guidance": guidance,
+	]);
+
+	foreach (userFacing; [false, true])
+		foreach (suggestions; [false, true])
+			assert(loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], userFacing, suggestions, output)
+				== expected);
+}
+
+unittest // Each required system prompt variable must be supplied, even if its value is empty.
+{
+	import std.exception : collectException;
+
+	auto def = TaskTypeDef(name: "test");
+	auto source = TaskTemplateSource(text: "Role prompt");
+	foreach (missing; ["generated_guidance", "interactive", "suggestions"])
+	{
+		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": ""];
+		vars.remove(missing);
+		auto error = collectException(renderSystemPromptSource(def, null, source, "", vars));
+		assert(error !is null && error.msg.canFind(missing), missing);
+	}
 }
 
 unittest
@@ -3235,7 +3335,9 @@ unittest
 	bool threw;
 	try
 	{
-		loadSystemPrompt(def, [tmp], "", ["generated_guidance": "Detailed guidance"]);
+		loadSystemPrompt(def, [tmp], "", [
+			"generated_guidance": "Detailed guidance", "interactive": "", "suggestions": "",
+		]);
 	}
 	catch (Exception e)
 	{
@@ -3504,7 +3606,7 @@ unittest // Override variables are checked even along branches the render skips.
 	auto role = resolveSystemPromptSource(type, null, Nullable!string(
 		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
 	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
-		type, null, role, "", ["generated_guidance": ""]));
+		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": ""]));
 	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
 		&& unknownRole.msg.canFind("System prompt template"));
 

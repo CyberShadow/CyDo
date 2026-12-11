@@ -66,7 +66,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
+	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
@@ -2268,7 +2268,8 @@ public:
 		if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
 			sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
 				td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
-				host_.outputPath(td), singletons: singletons,
+				isUserFacingTask(taskTypes, entryPoints, td.taskType, td.parentTid),
+				host_.currentConfig().suggestions, host_.outputPath(td), singletons: singletons,
 				sourceOverride: td.overrides.system_prompt_template);
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
 

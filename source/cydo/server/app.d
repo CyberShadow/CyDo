@@ -117,7 +117,7 @@ import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBa
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
-	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
+	isInteractive, isUserFacingTask, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
@@ -2439,7 +2439,9 @@ class App
 				{
 					auto singletons = singletonsOfferedTo(types, entryPoints,
 						taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
-					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs, output,
+					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
+						isUserFacingTask(types, entryPoints, td.taskType, td.parentTid),
+						config.suggestions, output,
 						singletons: singletons, sourceOverride: replacement.system_prompt_template);
 				}
 			}, errorField);
@@ -4713,11 +4715,13 @@ class App
 				live.allowPrivilegedTaskOverrides);
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-		auto singletons = singletonsOfferedTo(taskTypes,
-			taskTypeCatalog.getEntryPointsForProject(td.projectPath),
+		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
 			taskTypeCatalog.singletonsForProject(td.projectPath), def.name);
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
-			taskTypeCatalog.promptSearchPath(td.projectPath), taskPathResolver.outputPath(*td),
+			taskTypeCatalog.promptSearchPath(td.projectPath),
+			isUserFacingTask(taskTypes, entryPoints, def.name, td.parentTid),
+			config.suggestions, taskPathResolver.outputPath(*td),
 			singletons: singletons, sourceOverride: sourceOverride,
 			sourceUsed: sourceUsed);
 	}
