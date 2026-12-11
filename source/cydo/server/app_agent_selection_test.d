@@ -2657,6 +2657,7 @@ unittest
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.domain.tasks.history_operations : NativeSessionState;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
 	import cydo.workflow.history.jsonl_store : HistorySnapshot;
 
@@ -2771,7 +2772,10 @@ unittest
 		void delegate(int) confirmedExit;
 		scope (exit)
 			if (confirmedExit !is null)
+			{
 				confirmedExit(0);
+				drainNextTicksAndDueTimers();
+			}
 		if (mapped && driver == AgentDriver.codex)
 		{
 			auto codex = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
