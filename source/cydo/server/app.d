@@ -154,7 +154,7 @@ private string[] changedTaskOverrides(const TaskOverrides current, const TaskOve
 	return changed;
 }
 
-private string validateLiveOverrideChange(string[] changed, bool supportsLive, bool submissionInFlight,
+package(cydo.server) string validateLiveOverrideChange(string[] changed, bool supportsLive, bool submissionInFlight,
 	string driverDisplayName, string* errorField)
 {
 	import std.algorithm : filter, map;
@@ -175,7 +175,7 @@ private string validateLiveOverrideChange(string[] changed, bool supportsLive, b
 	return null;
 }
 
-private string validateTaskOverrides(ref CydoConfig config, const TaskData* td, TaskAgentName selected,
+package(cydo.server) string validateTaskOverrides(ref CydoConfig config, const TaskData* td, TaskAgentName selected,
 	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
 	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
 {
@@ -254,7 +254,7 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td, 
 
 private enum maxToolDescriptionNoticeViolations = 3;
 
-private struct TaskListScope
+package(cydo.server) struct TaskListScope
 {
 	int tid;
 	int parentTid;
@@ -270,7 +270,7 @@ private bool countsAsTaskListChild(TaskListScope parent, TaskListScope child)
 		&& child.projectPath == parent.projectPath;
 }
 
-private size_t[int] countTaskListChildren(TaskListScope[] scopes)
+package(cydo.server) size_t[int] countTaskListChildren(TaskListScope[] scopes)
 {
 	size_t[int] indexByTid;
 	size_t[int] childCounts;
@@ -295,7 +295,7 @@ private size_t[int] countTaskListChildren(TaskListScope[] scopes)
 	return childCounts;
 }
 
-private string encodeNoticeProjectPath(string projectPath)
+package(cydo.server) string encodeNoticeProjectPath(string projectPath)
 {
 	auto encodedPath = appender!string();
 	foreach (immutable ubyte b; cast(const(ubyte)[]) projectPath)
@@ -303,7 +303,7 @@ private string encodeNoticeProjectPath(string projectPath)
 	return encodedPath.data;
 }
 
-private string mcpToolDescriptionLimitNoticeId(string projectPath, string taskType)
+package(cydo.server) string mcpToolDescriptionLimitNoticeId(string projectPath, string taskType)
 {
 	return "mcp-tool-description-limit:" ~ encodeNoticeProjectPath(projectPath) ~ ":" ~ taskType;
 }
@@ -343,8 +343,8 @@ private Notice buildMcpToolDescriptionLimitNotice(
 
 class App
 {
-	private string configDir;
-	private LiveToolCalls liveToolCalls;
+	package(cydo.server) string configDir;
+	package(cydo.server) LiveToolCalls liveToolCalls;
 
 	private void abandonToolCalls(int tid)
 	{
@@ -352,24 +352,24 @@ class App
 			liveToolCalls.abandonToolCalls(tid);
 	}
 
-	private void closeToolCalls(int tid)
+	package(cydo.server) void closeToolCalls(int tid)
 	{
 		if (!shuttingDown)
 			liveToolCalls.closeTask(tid);
 	}
 
-	private void openToolCalls(int tid)
+	package(cydo.server) void openToolCalls(int tid)
 	{
 		liveToolCalls.openTask(tid);
 	}
 
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 
-	private TransportAdapter transport;
-	private ControlServer controlServer;
-	private RuntimeDirBase runtimeBase;
-	private string sharedTmpBase;
-	private ClientHub clientHub;
+	package(cydo.server) TransportAdapter transport;
+	package(cydo.server) ControlServer controlServer;
+	package(cydo.server) RuntimeDirBase runtimeBase;
+	package(cydo.server) string sharedTmpBase;
+	package(cydo.server) ClientHub clientHub;
 	private struct DraftConnection
 	{
 		ulong id;
@@ -380,48 +380,48 @@ class App
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private ubyte[32][int] acceptanceClearedDrafts;
 	private bool[int] pendingHistoryOperations;
-	private bool[int] liveModelWrites;
-	private TaskData[int] tasks;
-	private int[TaskResource][int] resourceTasks;
-	private Persistence persistence;
-	private TaskLifecycle taskLifecycle;
-	private CydoConfig config;
-	private PreparedNativeHistoryEnv nativeHistoryEnv;
-	private Nullable!AgentScopeHost agentScopeHost_;
-	private string taskDirTemplate;
-	private DiscoveryService discoveryService;
-	private ImportableScanRecord[int] importableScanRecords_;
-	private TaskLaunchAvailability[int] publishedImportAvailability_;
+	package(cydo.server) bool[int] liveModelWrites;
+	package(cydo.server) TaskData[int] tasks;
+	package(cydo.server) int[TaskResource][int] resourceTasks;
+	package(cydo.server) Persistence persistence;
+	package(cydo.server) TaskLifecycle taskLifecycle;
+	package(cydo.server) CydoConfig config;
+	package(cydo.server) PreparedNativeHistoryEnv nativeHistoryEnv;
+	package(cydo.server) Nullable!AgentScopeHost agentScopeHost_;
+	package(cydo.server) string taskDirTemplate;
+	package(cydo.server) DiscoveryService discoveryService;
+	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
+	package(cydo.server) TaskLaunchAvailability[int] publishedImportAvailability_;
 	private bool[int]* configReloadSnapshots_;
-	private ulong importableScanGeneration_;
-	private ConfigWatcher configWatcher;
-	private Agent[string] agentsByName;
-	private TaskTypeCatalog taskTypeCatalog;
+	package(cydo.server) ulong importableScanGeneration_;
+	package(cydo.server) ConfigWatcher configWatcher;
+	package(cydo.server) Agent[string] agentsByName;
+	package(cydo.server) TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
-	private HeicConverter heicConverter;
+	package(cydo.server) HeicConverter heicConverter;
 	private DraftImageService draftImages;
 	// JSONL file tracking state
-	private JsonlTracker jsonlTracker;
+	package(cydo.server) JsonlTracker jsonlTracker;
 	// HTTP authentication mode
 	private bool authEnabled;
 	// Active notices keyed by notice ID
-	private Notice[string] activeNotices;
+	package(cydo.server) Notice[string] activeNotices;
 	private PlanUsageService planUsageService;
-	private PoolAllocator poolAllocator;
-	private ArchiveManager archiveManager;
+	package(cydo.server) PoolAllocator poolAllocator;
+	package(cydo.server) ArchiveManager archiveManager;
 	private TreeTurns treeTurns;
-	private TaskPathResolver taskPathResolver;
-	private WorktreeAllocator worktreeAllocator;
-	private HistoryEventPipeline historyPipeline;
-	private TaskSessionRunner taskSessionRunner;
-	private DerivedTextJobs derivedTextJobs;
-	private TaskMutationService taskMutationService;
-	private SystemMessageNormalizer systemMessageNormalizer;
-	private WorkflowToolsBackend workflowTools;
+	package(cydo.server) TaskPathResolver taskPathResolver;
+	package(cydo.server) WorktreeAllocator worktreeAllocator;
+	package(cydo.server) HistoryEventPipeline historyPipeline;
+	package(cydo.server) TaskSessionRunner taskSessionRunner;
+	package(cydo.server) DerivedTextJobs derivedTextJobs;
+	package(cydo.server) TaskMutationService taskMutationService;
+	package(cydo.server) SystemMessageNormalizer systemMessageNormalizer;
+	package(cydo.server) WorkflowToolsBackend workflowTools;
 	// Set during SIGTERM shutdown — suppress onExit status updates so tasks
 	// stay "alive" in the DB and can be resumed after restart.
-	private bool shuttingDown;
-	private TimerTask shutdownLogTimer;
+	package(cydo.server) bool shuttingDown;
+	package(cydo.server) TimerTask shutdownLogTimer;
 	this(string configDir)
 	{
 		this.configDir = configDir;
@@ -1267,7 +1267,7 @@ class App
 		shutdownLogTimer.daemon = true;
 	}
 
-	private void logWaitingForAgents()
+	package(cydo.server) void logWaitingForAgents()
 	{
 		auto live = liveAgentProcesses();
 		infof("waiting for %s agent processes: %s; send SIGTERM/SIGINT again to kill them",
@@ -1315,7 +1315,7 @@ class App
 		infof("shutdown() complete");
 	}
 
-	private void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
+	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
 	{
 		auto connection = DraftConnection(++nextDraftConnectionId,
 			frontendBuildId.length ? frontendBuildId : "-");
@@ -1343,7 +1343,7 @@ class App
 			ws.send(Data(payload.representation));
 	}
 
-	private void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
+	package(cydo.server) void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
 	{
 		if (auto connection = ws in draftConnections)
 		{
@@ -1370,7 +1370,7 @@ class App
 		}
 	}
 
-	private void loadPersistedTasks()
+	package(cydo.server) void loadPersistedTasks()
 	{
 		// Load persisted tasks (metadata only — history loaded on demand)
 		auto imageMetadata = persistence.loadDraftImageMetadata();
@@ -1441,7 +1441,7 @@ class App
 		initializeLoadedResources();
 	}
 
-	private void recoverLastActive()
+	package(cydo.server) void recoverLastActive()
 	{
 		import std.datetime.stopwatch : StopWatch;
 		import ae.utils.time.types : AbsTime;
@@ -1538,7 +1538,7 @@ class App
 		}, &unavailable).ignoreResult();
 	}
 
-	private void lookupLiveFile(int tid, string path, SandboxReadReady ready)
+	package(cydo.server) void lookupLiveFile(int tid, string path, SandboxReadReady ready)
 	{
 		import cydo.workflow.show : readShownFile, ShownFile;
 
@@ -1546,21 +1546,21 @@ class App
 			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes)), ready);
 	}
 
-	private void lookupGitCommit(int tid, GitCommitQuery query, SandboxReadReady ready)
+	package(cydo.server) void lookupGitCommit(int tid, GitCommitQuery query, SandboxReadReady ready)
 	{
 		readInSandbox(tid, () => readGitCommit(&taskSessionRunner.runInTaskSandbox, tid, query)
 			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
 			ready);
 	}
 
-	private void lookupGitCommitFile(int tid, GitCommitFileQuery query, SandboxReadReady ready)
+	package(cydo.server) void lookupGitCommitFile(int tid, GitCommitFileQuery query, SandboxReadReady ready)
 	{
 		readInSandbox(tid, () => readGitCommitFile(&taskSessionRunner.runInTaskSandbox, tid, query)
 			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
 			ready);
 	}
 
-	private void lookupGitCommitSubjects(int tid, GitCommitSubjectsRequest request, SandboxReadReady ready)
+	package(cydo.server) void lookupGitCommitSubjects(int tid, GitCommitSubjectsRequest request, SandboxReadReady ready)
 	{
 		readInSandbox(tid, () => readGitCommitSubjects(&taskSessionRunner.runInTaskSandbox, tid, request)
 			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
@@ -1594,7 +1594,7 @@ class App
 		read.then(ready, &unavailable).ignoreResult();
 	}
 
-	private void lookupRawSource(int tid, size_t seq, RawSourceReady ready)
+	package(cydo.server) void lookupRawSource(int tid, size_t seq, RawSourceReady ready)
 	{
 		auto task = tid in tasks;
 		if (task !is null && task.status == TaskStatus.importable)
@@ -1641,7 +1641,7 @@ class App
 	/// Dispatch an MCP tool call. Returns a promise that resolves when the
 	/// tool completes — immediately for sync tools, later for async tools
 	/// (e.g. Task, which awaits the child task's completion in a fiber).
-	private Promise!McpResult dispatchTool(string tool, string tid, string itemId, JSONFragment args,
+	package(cydo.server) Promise!McpResult dispatchTool(string tool, string tid, string itemId, JSONFragment args,
 		ToolCallCancellation cancellation)
 	{
 		import ae.utils.promise.await : async;
@@ -1772,7 +1772,7 @@ class App
 		return a.projectPath.length > 0 && a.projectPath == b.projectPath;
 	}
 
-	private static Nullable!TaskAction commandAction(string command)
+	package(cydo.server) static Nullable!TaskAction commandAction(string command)
 	{
 		switch (command)
 		{
@@ -1815,7 +1815,7 @@ class App
 		}
 	}
 
-	private TaskActionDecision admitTaskAction(int tid, TaskAction action)
+	package(cydo.server) TaskActionDecision admitTaskAction(int tid, TaskAction action)
 	{
 		return taskSessionRunner.admitTask(tasks[tid]).decide(action);
 	}
@@ -1827,7 +1827,7 @@ class App
 			? "This task does not support " ~ command : refusal.reason;
 	}
 
-	private void reportTaskRefusal(MutationReplySocket reply, int tid,
+	package(cydo.server) void reportTaskRefusal(MutationReplySocket reply, int tid,
 		const ref TaskActionDecision decision, string command)
 	{
 		auto reason = taskRefusalReason(decision, command);
@@ -1856,9 +1856,9 @@ class App
 		broadcastTaskUpdate(tid);
 	}
 
-	version (unittest) private bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
+	version (unittest) package(cydo.server) bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
 
-	private void handleWsMessage(WebSocketAdapter ws, string text)
+	package(cydo.server) void handleWsMessage(WebSocketAdapter ws, string text)
 	{
 		WsMessage json;
 		RequestHistory historyRequest;
@@ -2159,7 +2159,7 @@ class App
 		return agentNotice.length ? agentNotice ~ ". " ~ reset : reset;
 	}
 
-	private void commitTaskSelection(TaskData* task, string taskType, string entryPoint,
+	package(cydo.server) void commitTaskSelection(TaskData* task, string taskType, string entryPoint,
 		string agentName, TaskOverrides overrides)
 	{
 		auto agentChanged = task.agentName != agentName;
@@ -2509,7 +2509,7 @@ class App
 		return null;
 	}
 
-	private TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
+	package(cydo.server) TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
 	{
 		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
@@ -2518,7 +2518,7 @@ class App
 		};
 	}
 
-	private TaskSettingsDefaults resolveTaskSettingsDefaults(TaskTypeDef def, string edgeTemplate,
+	package(cydo.server) TaskSettingsDefaults resolveTaskSettingsDefaults(TaskTypeDef def, string edgeTemplate,
 		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs)
 	{
 		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
@@ -2703,7 +2703,7 @@ class App
 		finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 	}
 
-	private void handleSetAgentNameMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleSetAgentNameMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = tid in tasks;
@@ -2822,7 +2822,7 @@ class App
 				BrowserSubmissionRejectionKind.validation, reason, errorField: errorField);
 	}
 
-	private void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		string projectPath;
 		if (json.project_path.length > 0)
@@ -2890,10 +2890,10 @@ class App
 		return null;
 	}
 
-	private enum outsideWorkspaceReason =
+	package(cydo.server) enum outsideWorkspaceReason =
 		"Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.";
 
-	private string taskCreationRefusal(string workspace, string projectPath)
+	package(cydo.server) string taskCreationRefusal(string workspace, string projectPath)
 	{
 		foreach (ref configured; config.workspaces)
 			if (configured.name == workspace && workspace.length > 0)
@@ -2911,7 +2911,7 @@ class App
 	}
 
 	/// Import offers gain a workspace on promotion; other tasks keep their stored workspace.
-	private string taskLaunchRefusal(ref const TaskData td)
+	package(cydo.server) string taskLaunchRefusal(ref const TaskData td)
 	{
 		if (td.status == TaskStatus.importable)
 			return taskLaunchAvailability(td).importDestinations.get.length == 0 ? outsideWorkspaceReason : null;
@@ -2925,7 +2925,7 @@ class App
 		string importUnavailableReason;
 	}
 
-	private TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false,
+	package(cydo.server) TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false,
 		scope const(NativeSessionOwners)* owners = null)
 	{
 		if (td.status != TaskStatus.importable)
@@ -3044,7 +3044,7 @@ class App
 
 	/// Create a top-level task at an entry point. It has no session until it
 	/// is sent its first message.
-	private int createEntryPointTask(string workspace, string projectPath, string agentName,
+	package(cydo.server) int createEntryPointTask(string workspace, string projectPath, string agentName,
 		const UserEntryPointDef* ep)
 	{
 		auto tid = createTask(workspace, projectPath, agentName, ep.name);
@@ -3057,7 +3057,7 @@ class App
 		return tid;
 	}
 
-	private int createUserTask(UserTaskSpec spec)
+	package(cydo.server) int createUserTask(UserTaskSpec spec)
 	{
 		auto ep = taskTypeCatalog.getEntryPointsForProject(spec.projectPath).byName(spec.entryPoint);
 		assert(ep !is null && !ep.system, "CreateTask target must be a user entry point");
@@ -3081,13 +3081,13 @@ class App
 		return tid;
 	}
 
-	private Promise!SubmissionOutcome startUserTask(int tid, string prompt)
+	package(cydo.server) Promise!SubmissionOutcome startUserTask(int tid, string prompt)
 	{
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
 	}
 
 	/// Find the newest available singleton in the caller's project and workspace.
-	private int findExistingSingleton(int callerTid, string name)
+	package(cydo.server) int findExistingSingleton(int callerTid, string name)
 	{
 		auto caller = &tasks[callerTid];
 		int found;
@@ -3099,7 +3099,7 @@ class App
 		return found;
 	}
 
-	private Promise!int singletonForTask(int callerTid, string name)
+	package(cydo.server) Promise!int singletonForTask(int callerTid, string name)
 	{
 		if (auto found = findExistingSingleton(callerTid, name))
 			return resolve(found);
@@ -3147,7 +3147,7 @@ class App
 	/// Start a new top-level task's session with its first message: `blocks`,
 	/// wrapped in the prompt of the task's entry point. Record any failure
 	/// on the task before propagating it to the caller.
-	private Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
+	package(cydo.server) Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
 		string browserNonce = null, void delegate(Exception) onRejected = null,
 		WebSocketAdapter submitter = null)
 	{
@@ -3246,7 +3246,7 @@ class App
 		});
 	}
 
-	private void validateNewTaskPoolModel(string workspace, string agentName, const TaskTypeDef destination)
+	package(cydo.server) void validateNewTaskPoolModel(string workspace, string agentName, const TaskTypeDef destination)
 	{
 		if (isPoolName(config, agentName))
 		{
@@ -3256,7 +3256,7 @@ class App
 		}
 	}
 
-	private void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
+	package(cydo.server) void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
 		const TaskOverrides overrides)
 	{
 		if (overrides != TaskOverrides.init)
@@ -3275,7 +3275,7 @@ class App
 		}
 	}
 
-	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
+	package(cydo.server) void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
 	{
 		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, taskAgent(td).name.require());
 	}
@@ -3310,7 +3310,7 @@ class App
 		return renderPromptSource(def, textContent, source, taskPathResolver.outputPath(td));
 	}
 
-	private void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
+	package(cydo.server) void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
 		string textContent, string epTemplate, out ContentBlock[] messageToSend,
 		out string msgMeta)
 	{
@@ -3346,7 +3346,7 @@ class App
 			["task_description": textContent], "task_description");
 	}
 
-	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
+	package(cydo.server) void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
 	{
 		if (json.max_events < 0 || json.start_before < 0)
 		{
@@ -3365,7 +3365,7 @@ class App
 		});
 	}
 
-	private void sendHistoryReplaySupplementalState(WebSocketAdapter ws, int tid)
+	package(cydo.server) void sendHistoryReplaySupplementalState(WebSocketAdapter ws, int tid)
 	{
 		import ae.utils.json : toJson;
 
@@ -3394,7 +3394,7 @@ class App
 		});
 	}
 
-	private void onHistorySubscribed(int tid)
+	package(cydo.server) void onHistorySubscribed(int tid)
 	{
 		if (tasks[tid].resource.isVirtual)
 			return;
@@ -3404,7 +3404,7 @@ class App
 			warningf("Error generating suggestions on subscribe: %s", e.msg);
 	}
 
-	@JSONPartial private static struct HistoryBroadcastProbe
+	@JSONPartial package(cydo.server) static struct HistoryBroadcastProbe
 	{
 		string type;
 		@JSONOptional string item_type;
@@ -3417,7 +3417,7 @@ class App
 		@JSONOptional string body;
 	}
 
-	private HistoryBroadcastPlan planHistoryBroadcast(int tid, TranslatedEvent ev)
+	package(cydo.server) HistoryBroadcastPlan planHistoryBroadcast(int tid, TranslatedEvent ev)
 	{
 		HistoryBroadcastPlan plan;
 		plan.currentEvent = ev;
@@ -3514,7 +3514,7 @@ class App
 	/// A person overrules the auto mode classifier's denial of a tool call:
 	/// tell the agent it may retry exactly that call. `content` holds the
 	/// call (`{"tool_name":…,"input":…}`).
-	private void handleApproveRetryMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleApproveRetryMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
@@ -3642,7 +3642,7 @@ class App
 		return false;
 	}
 
-	private void handleUserMessage(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleUserMessage(WebSocketAdapter ws, WsMessage json)
 	{
 		if (!historyPipeline.deferSubmission(json.tid, ws, () { admitUserMessage(ws, json); }))
 			admitUserMessage(ws, json);
@@ -3782,7 +3782,7 @@ class App
 				taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType);
 	}
 
-	private void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
+	package(cydo.server) void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
 		ulong submissionLineage, ContentBlock[] blocks,
 		string draftAtSubmission, const string[] draftImagesAtSubmission)
 	{
@@ -3969,7 +3969,7 @@ class App
 		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);
 	}
 
-	private void handleResumeMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleResumeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
@@ -4058,7 +4058,7 @@ class App
 	/// Withdraw a user message the agent has queued but not yet consumed.
 	/// On success every client drops the message (a "cancelled" queue
 	/// confirmation); the requesting client returns its text to the composer.
-	private void handleUnsendMessage(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleUnsendMessage(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = tid in tasks;
@@ -4121,7 +4121,7 @@ class App
 		}).ignoreResult();
 	}
 
-	private void handleCompactTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleCompactTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		void refuse(string reason)
@@ -4174,7 +4174,7 @@ class App
 		}
 	}
 
-	private void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
+	package(cydo.server) void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
 		void delegate(string) refuse)
 	{
 		codex.compactThread().then(() {
@@ -4190,7 +4190,7 @@ class App
 		}).except(&failFast).ignoreResult();
 	}
 
-	private void handleCloseStdinMsg(WsMessage json)
+	package(cydo.server) void handleCloseStdinMsg(WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
@@ -4198,7 +4198,7 @@ class App
 		taskSessionRunner.requestTaskEnd(tid);
 	}
 
-	private void handleKillMsg(WsMessage json)
+	package(cydo.server) void handleKillMsg(WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
@@ -4230,7 +4230,7 @@ class App
 		archiveManager.handleSetArchived(ws, json.tid, archived);
 	}
 
-	private static string validateUserTitle(string title, bool isDraft, out string trimmed) pure
+	package(cydo.server) static string validateUserTitle(string title, bool isDraft, out string trimmed) pure
 	{
 		import std.algorithm : any;
 		import std.range : walkLength;
@@ -4274,7 +4274,7 @@ class App
 			assert(validateUserTitle("é".replicate(length), false, trimmed) == "Title must be under 200 characters");
 	}
 
-	private void handleSetTaskTitleMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleSetTaskTitleMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = tid in tasks;
@@ -4323,7 +4323,7 @@ class App
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
-	private void initializeDraftImageService()
+	package(cydo.server) void initializeDraftImageService()
 	{
 		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
 			(ref TaskData task) => currentTaskCapabilities(task).draft, &clientHub.broadcast);
@@ -4335,7 +4335,7 @@ class App
 		return draftImages.sequence;
 	}
 
-	private void uploadDraftImage(int tid, string id, string name, string mediaType,
+	package(cydo.server) void uploadDraftImage(int tid, string id, string name, string mediaType,
 		immutable(ubyte)[] bytes, DraftImageUploadReady ready)
 	{
 		draftImages.upload(tid, id, name, mediaType, bytes, heicConverter, ready);
@@ -4358,7 +4358,7 @@ class App
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
-	private void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
+	package(cydo.server) void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
@@ -4440,7 +4440,7 @@ class App
 		return jsonParse!T(draft.json);
 	}
 
-	private void handleSetAskUserDraftMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleSetAskUserDraftMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!(AskUserQuestionDraftAnswer[])(json.draft);
 		auto oldDraft = workflowTools.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
@@ -4449,7 +4449,7 @@ class App
 				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
 	}
 
-	private void handleSetPermissionDraftMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleSetPermissionDraftMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
 		auto oldDraft = workflowTools.replacePermissionDraft(json.tid, json.tool_use_id, draft);
@@ -4458,7 +4458,7 @@ class App
 				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
 	}
 
-	private void handleDeleteTaskMsg(WsMessage json)
+	package(cydo.server) void handleDeleteTaskMsg(WsMessage json)
 	{
 		import ae.utils.json : toJson;
 		auto tid = json.tid;
@@ -4471,7 +4471,7 @@ class App
 		publishTaskDeletion(tid);
 	}
 
-	private void deleteWorkflowTask(int tid)
+	package(cydo.server) void deleteWorkflowTask(int tid)
 	{
 		enforce(tid !in resourceTasks, "Task has virtual children");
 		clientHub.unsubscribeAll(tid);
@@ -4509,17 +4509,17 @@ class App
 		taskMutationService.handleForkTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
-	private void handleUndoTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleUndoTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		taskMutationService.handleUndoTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
-	private void handleEditMessage(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleEditMessage(WebSocketAdapter ws, WsMessage json)
 	{
 		taskMutationService.handleEditMessage(ws, json);
 	}
 
-	private void handleEditRawEvent(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleEditRawEvent(WebSocketAdapter ws, WsMessage json)
 	{
 		taskMutationService.handleEditRawEvent(ws, json);
 	}
@@ -4538,7 +4538,7 @@ class App
 	/// `broadcastContent` — if non-null, broadcast this to the UI instead of
 	/// `content`.  Use this when the agent receives a rendered prompt template
 	/// but the UI should display the user's original text.
-	private Promise!SubmissionOutcome sendTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+	package(cydo.server) Promise!SubmissionOutcome sendTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
@@ -4571,7 +4571,7 @@ class App
 	///
 	/// System messages are ordinary prepared messages with a stable wrapper format
 	/// and CyDo metadata for collapsed rendering.
-	private Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+	package(cydo.server) Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null,
 		bool isContextBootstrap = false,
@@ -4739,7 +4739,7 @@ class App
 			taskSessionRunner.reportLaunchFailure(tid, failure);
 	}
 
-	private string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
+	package(cydo.server) string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
 		Nullable!string sourceOverride)
 	{
 		if (typeDef is null && sourceOverride.isNull)
@@ -4753,7 +4753,7 @@ class App
 		return embedsRole ? role : null;
 	}
 
-	private string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
+	package(cydo.server) string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
 		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null,
 		const(LiveHistoryBinding)* live = null)
 	{
@@ -4802,7 +4802,7 @@ class App
 
 	/// Inject agent_name into session/init events whose translation pipeline
 	/// didn't have per-task agent name (history replay paths).
-	private string injectAgentNameIntoSessionInit(string translated, string agentName)
+	package(cydo.server) string injectAgentNameIntoSessionInit(string translated, string agentName)
 	{
 		if (agentName.length == 0)
 			return translated;
@@ -4814,7 +4814,7 @@ class App
 	}
 
 
-	private string buildPostCompactionReminder(string taskType, string systemPrompt)
+	package(cydo.server) string buildPostCompactionReminder(string taskType, string systemPrompt)
 	{
 		auto body = "[CYDO TASK MODE REMINDER]\n\n"
 			~ "This is CyDo task metadata, not project or user content.\n\n"
@@ -4826,7 +4826,7 @@ class App
 			KnownSystemMessageKind.postCompactionTaskModeReminder, body);
 	}
 
-	private static bool isCompactionReminderTriggerEvent(const ref HistoryBroadcastProbe probe)
+	package(cydo.server) static bool isCompactionReminderTriggerEvent(const ref HistoryBroadcastProbe probe)
 	{
 		import std.algorithm : canFind;
 
@@ -4834,7 +4834,7 @@ class App
 			|| (probe.type == "session/status" && probe.status.canFind("Compacting context"));
 	}
 
-	private static bool isCompactionReminderTriggerRaw(string raw)
+	package(cydo.server) static bool isCompactionReminderTriggerRaw(string raw)
 	{
 		@JSONPartial static struct Item { string type; }
 		@JSONPartial static struct Params { Item item; }
@@ -4880,7 +4880,7 @@ class App
 
 	/// Send post-compaction reminder as an in-flight steering message when possible.
 	/// Returns true if reminder was queued to the agent.
-	private bool maybeSendCompactionReminderSteering(int tid)
+	package(cydo.server) bool maybeSendCompactionReminderSteering(int tid)
 	{
 		if (tid !in tasks)
 			return false;
@@ -4957,7 +4957,7 @@ class App
 		return true;
 	}
 
-	private bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)
+	package(cydo.server) bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)
 	{
 		auto td = tid in tasks;
 		if (td is null)
@@ -4967,7 +4967,7 @@ class App
 		return true;
 	}
 
-	private ArchiveTaskSnapshot[int] snapshotArchiveTasks()
+	package(cydo.server) ArchiveTaskSnapshot[int] snapshotArchiveTasks()
 	{
 		ArchiveTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
@@ -4976,7 +4976,7 @@ class App
 		return snapshot;
 	}
 
-	private void markArchiveQueued(int tid, bool archived)
+	package(cydo.server) void markArchiveQueued(int tid, bool archived)
 	{
 		auto td = tid in tasks;
 		assert(td !is null);
@@ -4984,7 +4984,7 @@ class App
 		td.archivingTo = archived;
 	}
 
-	private bool updateArchiveTaskState(int tid, bool archived, bool archiving)
+	package(cydo.server) bool updateArchiveTaskState(int tid, bool archived, bool archiving)
 	{
 		auto td = tid in tasks;
 		if (td is null)
@@ -5002,7 +5002,7 @@ class App
 		return true;
 	}
 
-	private void sendArchiveError(WebSocketAdapter ws, int tid, string message)
+	package(cydo.server) void sendArchiveError(WebSocketAdapter ws, int tid, string message)
 	{
 		ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 	}
@@ -5020,7 +5020,7 @@ class App
 			session.profile.root, session.sessionId));
 	}
 
-	private DiscoveryTaskSnapshot[int] snapshotDiscoveryTasks()
+	package(cydo.server) DiscoveryTaskSnapshot[int] snapshotDiscoveryTasks()
 	{
 		DiscoveryTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
@@ -5052,7 +5052,7 @@ class App
 		return snapshotNativeSessionOwners(candidates);
 	}
 
-	private NativeSessionOwners snapshotNativeSessionOwners(const ref NativeSessionCandidates candidates)
+	package(cydo.server) NativeSessionOwners snapshotNativeSessionOwners(const ref NativeSessionCandidates candidates)
 	{
 		NativeSessionOwners owners;
 		if (candidates.sessions.length == 0 && candidates.drivers.length == 0)
@@ -5095,7 +5095,7 @@ class App
 		return contexts;
 	}
 
-	private void withTaskMutationTransaction(scope void delegate() work)
+	package(cydo.server) void withTaskMutationTransaction(scope void delegate() work)
 	{
 		persistence.db.db.exec("BEGIN TRANSACTION;");
 		scope (failure) persistence.db.db.exec("ROLLBACK TRANSACTION;");
@@ -5104,7 +5104,7 @@ class App
 	}
 
 
-	private ImportableReconciliationCommit reconcileImportableTasks(
+	package(cydo.server) ImportableReconciliationCommit reconcileImportableTasks(
 		ulong scanGeneration, ImportableTaskSpec[] desired)
 	{
 		import std.conv : to;
@@ -5267,7 +5267,7 @@ class App
 		};
 	}
 
-	private void broadcastDiscoveryWorkspaces(WorkspaceInfo[] workspaces)
+	package(cydo.server) void broadcastDiscoveryWorkspaces(WorkspaceInfo[] workspaces)
 	{
 		clientHub.broadcast(buildWorkspacesList(workspaces));
 		// Diagnose eligibility on discovery publications, without repeating the
@@ -5278,12 +5278,12 @@ class App
 				publishAvailabilityChange(task, taskLaunchAvailability(task, true, &owners));
 	}
 
-	private void broadcastDiscoveryScanStatus(bool active)
+	package(cydo.server) void broadcastDiscoveryScanStatus(bool active)
 	{
 		clientHub.broadcast(toJson(ScanStatusMessage("scan_status", active)));
 	}
 
-	private int createTask(string workspace = "", string projectPath = "", string agentName = "",
+	package(cydo.server) int createTask(string workspace = "", string projectPath = "", string agentName = "",
 		string entryPoint = "")
 	{
 		assert(taskCreationRefusal(workspace, projectPath) is null,
@@ -5293,12 +5293,12 @@ class App
 		return tid;
 	}
 
-	private int reserveTask(string workspace, string projectPath, string agentName, string entryPoint = "")
+	package(cydo.server) int reserveTask(string workspace, string projectPath, string agentName, string entryPoint = "")
 	{
 		return persistence.createTask(workspace, projectPath, agentName, entryPoint);
 	}
 
-	private void registerReservedTask(int tid, string workspace, string projectPath, string agentName,
+	package(cydo.server) void registerReservedTask(int tid, string workspace, string projectPath, string agentName,
 		string entryPoint = "")
 	{
 		auto td = TaskData(tid, workspace, projectPath);
@@ -5317,12 +5317,12 @@ class App
 		);
 	}
 
-	private TaskData* lookupTask(int tid)
+	package(cydo.server) TaskData* lookupTask(int tid)
 	{
 		return tid in tasks;
 	}
 
-	private void initializeLoadedResources()
+	package(cydo.server) void initializeLoadedResources()
 	{
 		indexLoadedResources();
 		foreach (resources; resourceTasks)
@@ -5331,7 +5331,7 @@ class App
 					historyPipeline.resolveResource(tid);
 	}
 
-	private void indexLoadedResources()
+	package(cydo.server) void indexLoadedResources()
 	{
 		foreach (tid, ref task; tasks)
 		{
@@ -5352,7 +5352,7 @@ class App
 		}
 	}
 
-	private void discoverFileResources(int owner, ResourceDiscovery[] discoveries)
+	package(cydo.server) void discoverFileResources(int owner, ResourceDiscovery[] discoveries)
 	{
 		auto accepted = discoverResourceTasks(owner, discoveries);
 		auto resources = owner in resourceTasks;
@@ -5370,7 +5370,7 @@ class App
 			}
 	}
 
-	private bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
+	package(cydo.server) bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
 	{
 		auto accepted = discoverResourceTasks(owner, [discovery], scanAncestors: true);
 		auto resolved = discovery.resource in accepted;
@@ -5380,7 +5380,7 @@ class App
 		return true;
 	}
 
-	private ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries, bool scanAncestors = false)
+	package(cydo.server) ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries, bool scanAncestors = false)
 	{
 		import std.algorithm : canFind;
 		import std.traits : EnumMembers;
@@ -5518,7 +5518,7 @@ class App
 			historyPipeline.retainResourceDiagnostic(*tid, scopeToken, event);
 	}
 
-	private int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
+	package(cydo.server) int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
 	{
 		import std.datetime : Clock;
 		import std.traits : EnumMembers;
@@ -5688,7 +5688,7 @@ class App
 		return tids;
 	}
 
-	private int[] codexRunResources(int owner)
+	package(cydo.server) int[] codexRunResources(int owner)
 	{
 		int[] tids;
 		if (auto resources = owner in resourceTasks)
@@ -5698,7 +5698,7 @@ class App
 		return tids;
 	}
 
-	private void applyNativeRun(int tid, NativeRunView view)
+	package(cydo.server) void applyNativeRun(int tid, NativeRunView view)
 	{
 		auto task = &tasks[tid];
 		assert(task.resource.kind == TaskResourceKind.codex_thread);
@@ -5717,7 +5717,7 @@ class App
 		broadcastTaskUpdate(tid);
 	}
 
-	private void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
+	package(cydo.server) void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
 	{
 		if (!rows.length)
 			return;
@@ -5734,7 +5734,7 @@ class App
 		reportResourceDiagnostic(owner, resource, TranslatedEvent(message, rows[0]));
 	}
 
-	private void deliverResourceRuns(int owner)
+	package(cydo.server) void deliverResourceRuns(int owner)
 	{
 		if (auto resources = owner in resourceTasks)
 			foreach (resource, tid; *resources)
@@ -5742,7 +5742,7 @@ class App
 					historyPipeline.deliverResourceRun(tid);
 	}
 
-	private void releaseResourceRuns(int owner)
+	package(cydo.server) void releaseResourceRuns(int owner)
 	{
 		if (auto resources = owner in resourceTasks)
 			foreach (resource, tid; *resources)
@@ -5750,7 +5750,7 @@ class App
 					historyPipeline.releaseResourceRun(tid);
 	}
 
-	private void refreshOwnerResourceHistory(int owner)
+	package(cydo.server) void refreshOwnerResourceHistory(int owner)
 	{
 		if (auto resources = owner in resourceTasks)
 		{
@@ -5761,14 +5761,14 @@ class App
 		}
 	}
 
-	private void recordResourceFeedActivity(int tid)
+	package(cydo.server) void recordResourceFeedActivity(int tid)
 	{
 		assert(tasks[tid].resource.isVirtual);
 		touchAndPersistLastActive(tid);
 		broadcastTaskUpdate(tid);
 	}
 
-	private TaskHistoryResolution resolveTaskHistory(int tid)
+	package(cydo.server) TaskHistoryResolution resolveTaskHistory(int tid)
 	{
 		auto td = tid in tasks;
 		assert(td !is null, format!"History requested for missing task %d"(tid));
@@ -5795,13 +5795,13 @@ class App
 		}
 	}
 
-	private void publishResourceHistoryReset(int tid)
+	package(cydo.server) void publishResourceHistoryReset(int tid)
 	{
 		emitTaskReload(tid, TaskReloadReason.history_lineage);
 		broadcastTaskUpdate(tid);
 	}
 
-	private HistoryAccess resolveImportPreview(ref TaskData task, string workspace)
+	package(cydo.server) HistoryAccess resolveImportPreview(ref TaskData task, string workspace)
 	{
 		import std.algorithm : canFind;
 
@@ -5886,7 +5886,7 @@ class App
 			failure, NativeHistoryRule.init, NativeHistoryProfile.init));
 	}
 
-	private void bindJsonlTrackerToTasks()
+	package(cydo.server) void bindJsonlTrackerToTasks()
 	{
 		jsonlTracker.getTask = (int tid) => tid in tasks ? &tasks[tid] : null;
 		jsonlTracker.resolveTaskHistory = &resolveTaskHistory;
@@ -5904,7 +5904,7 @@ class App
 		return taskSessionRunner.resolveLiveHistoryWatch(tid);
 	}
 
-	private void reportUnavailableHistory(int tid,
+	package(cydo.server) void reportUnavailableHistory(int tid,
 		const ref TaskHistoryResolution resolution)
 	{
 		reportUnavailableHistory(tid, resolution, false);
@@ -5934,7 +5934,7 @@ class App
 		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 	}
 
-	private HistoryForkDestination prepareHistoryForkDestination(int tid, const ref HistoryAccess access,
+	package(cydo.server) HistoryForkDestination prepareHistoryForkDestination(int tid, const ref HistoryAccess access,
 		const ref HistoryOperationLaunchContext destination)
 	{
 		import std.uuid : randomUUID;
@@ -5946,23 +5946,23 @@ class App
 	}
 
 
-	private TaskAgent taskAgent(const TaskData* task)
+	package(cydo.server) TaskAgent taskAgent(const TaskData* task)
 	{
 		return taskAgent(task, task.agentBound);
 	}
 
-	private TaskAgent taskAgent(const TaskData* task, bool bound)
+	package(cydo.server) TaskAgent taskAgent(const TaskData* task, bool bound)
 	{
 		auto name = resolveTaskAgentName(config, task.tid, task.agentName, bound);
 		return TaskAgent(name, name.configured is null ? null : tryAgentByName(name.configured));
 	}
 
-	private TaskAgent taskAgent(int tid)
+	package(cydo.server) TaskAgent taskAgent(int tid)
 	{
 		return taskAgent(&tasks[tid]);
 	}
 
-	private void allocatePoolMember(int tid)
+	package(cydo.server) void allocatePoolMember(int tid)
 	{
 		import std.algorithm : canFind;
 		import std.conv : to;
@@ -6013,7 +6013,7 @@ class App
 		broadcastTaskUpdate(tid);
 	}
 
-	private Agent tryAgentByName(string name)
+	package(cydo.server) Agent tryAgentByName(string name)
 	{
 		if (auto p = name in agentsByName)
 			return *p;
@@ -6024,7 +6024,7 @@ class App
 		return a;
 	}
 
-	private Agent agentForTask(int tid)
+	package(cydo.server) Agent agentForTask(int tid)
 	{
 		auto selected = taskAgent(tid);
 		assert(selected.name.state != TaskAgentState.unallocatedPool);
@@ -6051,7 +6051,7 @@ class App
 		return a;
 	}
 
-	private Agent createConfiguredAppAgent(ref CydoConfig config, string agentName)
+	package(cydo.server) Agent createConfiguredAppAgent(ref CydoConfig config, string agentName)
 	{
 		auto ac = agentName in config.agents;
 		assert(ac !is null);
@@ -6060,7 +6060,7 @@ class App
 
 	/// Create an Agent by user-chosen agent name (config.agents key).
 	/// Returns null if the name isn't in config.agents.
-	private Agent tryCreateConfiguredAppAgent(string agentName)
+	package(cydo.server) Agent tryCreateConfiguredAppAgent(string agentName)
 	{
 		auto ac = agentName in config.agents;
 		if (!ac)
@@ -6092,7 +6092,7 @@ class App
 	/// Returns a stateFunc delegate bound to a specific tid.
 	/// Using a helper function (rather than an inline lambda in a foreach) avoids
 	/// the D closure-capture bug where all loop iterations share the same `rowTid`.
-	private Promise!void correctAbortedToolCall(int tid, AgentSession target, string correction)
+	package(cydo.server) Promise!void correctAbortedToolCall(int tid, AgentSession target, string correction)
 	{
 		if (!taskSessionRunner.canWrite(tid, target))
 			return reject!(void, Exception)(new SessionSubmissionCancelled("agent input is closed"));
@@ -6106,7 +6106,7 @@ class App
 		});
 	}
 
-	private Promise!void wakeWorkflowTask(int tid, TaskWakeWrite write)
+	package(cydo.server) Promise!void wakeWorkflowTask(int tid, TaskWakeWrite write)
 	{
 		assert((tid in tasks) !is null,
 			format!"Process queue requested for missing task %d"(tid));
@@ -6116,12 +6116,12 @@ class App
 		return taskSessionRunner.wakeSession(tid, write);
 	}
 
-	private Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
+	package(cydo.server) Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return taskSessionRunner.makeProcessQueueSF(tid);
 	}
 
-	private void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
+	package(cydo.server) void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
 		Data payload, bool publishLive)
 	{
 		if (submitter !is null && clientHub.isSubscribed(submitter, tid))
@@ -6131,7 +6131,7 @@ class App
 	}
 
 	/// Publish context already translated by the feed.
-	private void onClaudeTranscriptRow(int tid, string, TranslatedEvent[] events)
+	package(cydo.server) void onClaudeTranscriptRow(int tid, string, TranslatedEvent[] events)
 	{
 		if (tid !in tasks)
 			return;
@@ -6148,7 +6148,7 @@ class App
 	/// This runs synchronously within td.history.generation. The generation
 	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
 	/// An invalid row rejects boundary publication for that generation.
-	private bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
+	package(cydo.server) bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
 	{
 		auto td = tid in tasks;
 		if (td is null)
@@ -6283,7 +6283,7 @@ class App
 		return true;
 	}
 
-	private void appendClaudeMirrorEvent(int tid, string translated)
+	package(cydo.server) void appendClaudeMirrorEvent(int tid, string translated)
 	{
 		import std.datetime : Clock;
 		import ae.utils.time.types : AbsTime;
@@ -6292,7 +6292,7 @@ class App
 			TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
 	}
 
-	private void touchAndPersistLastActive(int tid)
+	package(cydo.server) void touchAndPersistLastActive(int tid)
 	{
 		if (tid !in tasks)
 			return;
@@ -6306,7 +6306,7 @@ class App
 			&& taskTypeCatalog.singletonsForProject(td.projectPath).byName(td.entryPoint) !is null;
 	}
 
-	private void onTaskTurnCompletedAlive(int tid)
+	package(cydo.server) void onTaskTurnCompletedAlive(int tid)
 	{
 		if (tid !in tasks)
 			return;
@@ -6350,7 +6350,7 @@ class App
 
 	/// Ask an agent that ended its turn with background work running whether
 	/// it is waiting for that work or forgot about it.
-	private void sendBackgroundWorkReminder(int tid, AgentSession target, const(BackgroundWork)[] running)
+	package(cydo.server) void sendBackgroundWorkReminder(int tid, AgentSession target, const(BackgroundWork)[] running)
 	{
 		import std.algorithm : map;
 		import std.array : join;
@@ -6372,7 +6372,7 @@ class App
 			}).except(&failFast).ignoreResult();
 	}
 
-	private Promise!SubmissionOutcome sendMemoryKillResume(int tid, AgentSession target,
+	package(cydo.server) Promise!SubmissionOutcome sendMemoryKillResume(int tid, AgentSession target,
 		TurnClaim claim, MemoryKillNotice notice)
 	{
 		import std.conv : to;
@@ -6398,24 +6398,24 @@ class App
 		derivedTextJobs.discardInFlightSuggestions(tid);
 	}
 
-	private static Watermark historyWatermark(HistoryAccess access)
+	package(cydo.server) static Watermark historyWatermark(HistoryAccess access)
 	{
 		return access.isDriverServed ? Watermark.driverServed() : watermarkFromPath(access.path);
 	}
 
 	/// Returns true when the reset already emitted a task reload (unavailable
 	/// history), so the caller must not emit a redundant one.
-	private bool resetHistoryWatermarkAfterExit(int tid)
+	package(cydo.server) bool resetHistoryWatermarkAfterExit(int tid)
 	{
 		return resetHistoryWatermark(tid, true);
 	}
 
-	private bool resetHistoryWatermarkOnly(int tid)
+	package(cydo.server) bool resetHistoryWatermarkOnly(int tid)
 	{
 		return resetHistoryWatermark(tid, false);
 	}
 
-	private void handleHistoryLineageInvalidated(int tid)
+	package(cydo.server) void handleHistoryLineageInvalidated(int tid)
 	{
 		auto td = tid in tasks;
 		assert(td !is null, "history lineage invalidated for missing task");
@@ -6434,7 +6434,7 @@ class App
 		jsonlTracker.startJsonlWatch(tid);
 	}
 
-	private void resetSubmissionLineage(int tid, Watermark wm)
+	package(cydo.server) void resetSubmissionLineage(int tid, Watermark wm)
 	{
 		if (auto session = sessionForTask(tid))
 			session.invalidatePendingSubmittedMessages();
@@ -6481,7 +6481,7 @@ class App
 		return reloadEmitted;
 	}
 
-	private void markYieldGateNagged(int tid, YieldGate gate)
+	package(cydo.server) void markYieldGateNagged(int tid, YieldGate gate)
 	{
 		auto nagged = tasks[tid].naggedYieldGates;
 		nagged.mark(gate);
@@ -6489,7 +6489,7 @@ class App
 		tasks[tid].naggedYieldGates = nagged;
 	}
 
-	private void requestYieldGateRetry(int tid, YieldGateFinding finding)
+	package(cydo.server) void requestYieldGateRetry(int tid, YieldGateFinding finding)
 	{
 		if (tid !in tasks)
 			return;
@@ -6558,7 +6558,7 @@ class App
 		}).except(&failFast).ignoreResult();
 	}
 
-	private Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
+	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
 		string body, MessageSource source = MessageSource.harness)
 	{
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
@@ -6578,7 +6578,7 @@ class App
 		return true;
 	}
 
-	private Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
+	package(cydo.server) Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
 		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
 		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null)
 	{
@@ -6597,7 +6597,7 @@ class App
 		return tids;
 	}
 
-	private string defaultAgentName(string workspaceName)
+	package(cydo.server) string defaultAgentName(string workspaceName)
 	{
 		return effectiveDefaultAgentName(config, workspaceName);
 	}
@@ -6610,7 +6610,7 @@ class App
 		return config.default_task_type;
 	}
 
-	private PermissionSettings permissionSettings(const TaskData* task)
+	package(cydo.server) PermissionSettings permissionSettings(const TaskData* task)
 	{
 		auto name = taskAgent(task).name.require();
 		if (auto binding = taskSessionRunner.sessionBinding(task.tid))
@@ -6657,7 +6657,7 @@ class App
 		return result.output.strip;
 	}
 
-	private DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
+	package(cydo.server) DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
 	{
 		import std.algorithm : any;
 
@@ -6682,7 +6682,7 @@ class App
 		return YieldGateFinding(YieldGate.outputs, checkDeclaredOutputs(tid));
 	}
 
-	private YieldGateFinding checkWorktreeBranchGate(int tid)
+	package(cydo.server) YieldGateFinding checkWorktreeBranchGate(int tid)
 	{
 		auto td = &tasks[tid];
 		if (!td.hasWorktree)
@@ -6785,7 +6785,7 @@ class App
 		return "Missing declared outputs: " ~ missing.join(", ");
 	}
 
-	private void resumeInFlightTasks()
+	package(cydo.server) void resumeInFlightTasks()
 	{
 		workflowTools.rebuildWaits();
 		taskSessionRunner.resumeInFlightTasks();
@@ -6797,7 +6797,7 @@ class App
 		return taskSessionRunner.resumeTask(tid);
 	}
 
-	private int findRootTid(int tid)
+	package(cydo.server) int findRootTid(int tid)
 	{
 		return archiveManager.findRootTid(tid);
 	}
@@ -6822,17 +6822,17 @@ class App
 	/// task_reload is a hard history-lineage boundary on the wire: clients are
 	/// unsubscribed before it is sent, must discard pre-reload live assumptions,
 	/// and must call request_history to subscribe to the new replayed lineage.
-	private void emitTaskReload(int tid)
+	package(cydo.server) void emitTaskReload(int tid)
 	{
 		emitTaskReload(tid, TaskReloadReason.exit);
 	}
 
-	private void emitTaskReload(int tid, TaskReloadReason reason)
+	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason)
 	{
 		emitTaskReload(tid, reason, null);
 	}
 
-	private void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor)
+	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor)
 	{
 		import ae.utils.json : toJson;
 
@@ -6850,7 +6850,7 @@ class App
 					historyPipeline.resolveResource(child, invalidate: true);
 	}
 
-	private string makeTaskDiagnosticEventJson(string subject, string body)
+	package(cydo.server) string makeTaskDiagnosticEventJson(string subject, string body)
 	{
 		TaskDiagnosticEvent event;
 		event.severity = TaskDiagnosticSeverity.error;
@@ -6961,7 +6961,7 @@ class App
 		return null;
 	}
 
-	private void handlePromoteTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handlePromoteTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto rejectPromotion = (string message) {
@@ -7016,7 +7016,7 @@ class App
 			previous.retire();
 	}
 
-	private PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
+	package(cydo.server) PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
 	{
 		import std.datetime : Clock;
 
@@ -7028,7 +7028,7 @@ class App
 			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 	}
 
-	private bool tryApplyRuntimeConfig()
+	package(cydo.server) bool tryApplyRuntimeConfig()
 	{
 		CydoConfig candidate;
 		Nullable!AgentScopeHost candidateHost;
@@ -7153,7 +7153,7 @@ class App
 		}
 	}
 
-	private void onConfigChanged()
+	package(cydo.server) void onConfigChanged()
 	{
 		infof("Config file changed, reloading...");
 		auto before = capturePublishedTaskConfig();
@@ -7188,7 +7188,7 @@ class App
 		}
 	}
 
-	private void broadcastServerStatus()
+	package(cydo.server) void broadcastServerStatus()
 	{
 		clientHub.broadcast(buildServerStatus(
 			authEnabled,
@@ -7199,7 +7199,7 @@ class App
 		));
 	}
 
-	private void onProjectConfigChanged(string projectPath)
+	package(cydo.server) void onProjectConfigChanged(string projectPath)
 	{
 		infof("Project config changed for %s, reloading task types...", projectPath);
 		auto before = capturePublishedTaskConfig();
@@ -7209,7 +7209,7 @@ class App
 		broadcastTaskTypesForPath(projectPath);
 	}
 
-	private void onUserTaskTypesChanged()
+	package(cydo.server) void onUserTaskTypesChanged()
 	{
 		infof("User task types file changed, reloading task types...");
 		auto before = capturePublishedTaskConfig();
@@ -7236,7 +7236,7 @@ class App
 		return true;
 	}
 
-	private string taskTypesSnapshot(string workspace, string projectPath)
+	package(cydo.server) string taskTypesSnapshot(string workspace, string projectPath)
 	{
 		auto types = taskTypeCatalog.getTaskTypesForProject(projectPath);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(projectPath);
@@ -7274,7 +7274,7 @@ class App
 		}
 	}
 
-	private void broadcastTaskTypeLists()
+	package(cydo.server) void broadcastTaskTypeLists()
 	{
 		foreach (projectPath; taskTypeSubscribers.keys)
 			broadcastTaskTypesForPath(projectPath);
@@ -7292,7 +7292,7 @@ class App
 	}
 
 	/// Read a prompt template file from the prompt search path and substitute variables.
-	private string readPromptFile(string relativePath, string projectPath, string[string] vars)
+	package(cydo.server) string readPromptFile(string relativePath, string projectPath, string[string] vars)
 	{
 		auto source = loadTemplateText(relativePath, projectPath);
 		enforce(source !is null, "Prompt file not found: " ~ relativePath);
@@ -7312,12 +7312,12 @@ class App
 		tasks[tid].lastActive = Clock.currStdTime;
 	}
 
-	private AgentSession sessionForTask(int tid)
+	package(cydo.server) AgentSession sessionForTask(int tid)
 	{
 		return taskSessionRunner.sessionForTask(tid);
 	}
 
-	private NativeSessionState nativeSessionState(int tid)
+	package(cydo.server) NativeSessionState nativeSessionState(int tid)
 	{
 		auto task = &tasks[tid];
 		if (task.resource.kind == TaskResourceKind.codex_thread)
@@ -7353,7 +7353,7 @@ class App
 		return CompactOperation.init;
 	}
 
-	private TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
+	package(cydo.server) TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
 	{
 		auto admission = taskSessionRunner.admitTask(task);
 		if (resolved !is null)
@@ -7363,7 +7363,7 @@ class App
 		return admission.capabilities;
 	}
 
-	private HistoryOperations historyOperationsForTask(int tid)
+	package(cydo.server) HistoryOperations historyOperationsForTask(int tid)
 	{
 		if (tasks[tid].status == TaskStatus.importable)
 			return HistoryOperations.init;
@@ -7413,12 +7413,12 @@ class App
 
 	/// Drivers, the runner and history loads can all signal in one transition.
 	/// Read the matrix once those synchronous changes have finished.
-	private void scheduleHistoryOperations(int tid)
+	package(cydo.server) void scheduleHistoryOperations(int tid)
 	{
 		scheduleHistoryOperationsUpdate(tid, false);
 	}
 
-	private void scheduleHistoryOperationsUpdate(int tid, bool undoHistoryAppended)
+	package(cydo.server) void scheduleHistoryOperationsUpdate(int tid, bool undoHistoryAppended)
 	{
 		if (shuttingDown || !clientHub.hasSubscribers(tid))
 			return;
@@ -7451,13 +7451,13 @@ class App
 
 	/// What the driver said of the history it served for the task: 0 when
 	/// it has served none.
-	private ubyte servedHistoryMode(int tid)
+	package(cydo.server) ubyte servedHistoryMode(int tid)
 	{
 		auto history = &tasks[tid].history;
 		return history.isLoaded && history.isDriverServed ? history.historyMode : 0;
 	}
 
-	private bool taskAlive(int tid)
+	package(cydo.server) bool taskAlive(int tid)
 	{
 		return taskSessionRunner.taskAlive(tid);
 	}
@@ -7471,7 +7471,7 @@ class App
 	}
 
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
-	private string driverForTask(int tid)
+	package(cydo.server) string driverForTask(int tid)
 	{
 		import std.conv : to;
 
@@ -7486,7 +7486,7 @@ class App
 
 	/// The count `countTaskListChildren` yields for one task, without
 	/// indexing every task.
-	private size_t countTaskListChildrenOf(int parentTid)
+	package(cydo.server) size_t countTaskListChildrenOf(int parentTid)
 	{
 		auto parentData = parentTid in tasks;
 		assert(parentData !is null, "Child count requested for missing task");
@@ -7502,7 +7502,7 @@ class App
 		return count;
 	}
 
-	private TaskListScope[] captureTaskListScopes()
+	package(cydo.server) TaskListScope[] captureTaskListScopes()
 	{
 		TaskListScope[] scopes;
 		foreach (tid, ref td; tasks)
@@ -7510,7 +7510,7 @@ class App
 		return scopes;
 	}
 
-	private string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
+	package(cydo.server) string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
 	{
 		auto scopes = captureTaskListScopes();
 		auto childCounts = countTaskListChildren(scopes);
@@ -7555,7 +7555,7 @@ class App
 		clientHub.broadcast(encodeTaskCreated(message));
 	}
 
-	private void broadcastTaskUpdate(int tid)
+	package(cydo.server) void broadcastTaskUpdate(int tid)
 	{
 		if (configReloadSnapshots_ !is null)
 		{
@@ -7567,7 +7567,7 @@ class App
 		sendTaskUpdate(*td, taskLaunchAvailability(*td));
 	}
 
-	private void publishImportOwnershipChange(string sessionId)
+	package(cydo.server) void publishImportOwnershipChange(string sessionId)
 	{
 		if (shuttingDown)
 			return;
@@ -7638,7 +7638,7 @@ class App
 				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(tid)))).representation));
 	}
 
-	private void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
+	package(cydo.server) void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification = TaskNotificationChange.preserve)
 	{
 		taskLifecycle.transitionTask(tid, expectedFrom, to, notification);
@@ -7662,7 +7662,7 @@ class App
 		clientHub.sendTo(ws, Data(toJson(FocusHintMessage("focus_hint", fromTid, toTid)).representation));
 	}
 
-	private void handleRequestTaskTypesMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleRequestTaskTypesMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		string projectPath;
 		if (json.project_path.length)
@@ -7679,7 +7679,7 @@ class App
 		serveTaskTypes(ws, json.workspace, projectPath);
 	}
 
-	private AgentInfoEntry[] snapshotAgentEntries()
+	package(cydo.server) AgentInfoEntry[] snapshotAgentEntries()
 	{
 		import std.conv : to;
 		import std.algorithm : find;
@@ -7828,7 +7828,7 @@ class App
 		}
 	}
 
-	private void reportDiscoveryFailures(string[string] errorsByWorkspace)
+	package(cydo.server) void reportDiscoveryFailures(string[string] errorsByWorkspace)
 	{
 		import std.algorithm : startsWith;
 
@@ -7843,7 +7843,7 @@ class App
 				"Projects in this workspace are not listed.", error)));
 	}
 
-	private void reportProjectTaskTypeLoad(string projectPath, string error, bool keptPrevious)
+	package(cydo.server) void reportProjectTaskTypeLoad(string projectPath, string error, bool keptPrevious)
 	{
 		auto id = "task-types:" ~ encodeNoticeProjectPath(projectPath);
 		if (error is null)
@@ -7862,7 +7862,7 @@ class App
 			logNotice: false);
 	}
 
-	private void reportMcpToolDescriptionLimit(string projectPath, string taskType,
+	package(cydo.server) void reportMcpToolDescriptionLimit(string projectPath, string taskType,
 		ToolDescriptionViolation[] violations)
 	{
 		auto id = mcpToolDescriptionLimitNoticeId(projectPath, taskType);
@@ -7878,7 +7878,7 @@ class App
 
 	/// Extract the last assistant text from a task's history, truncated.
 	/// Used for notification body when a task needs attention.
-	private string extractLastAssistantText(int tid)
+	package(cydo.server) string extractLastAssistantText(int tid)
 	{
 		auto selected = taskAgent(tid);
 		if (selected.agent is null)
@@ -8171,7 +8171,7 @@ package(cydo) void applyConfiguredLogLevel(string level)
 
 version (unittest) import ae.net.http.server : HttpServer;
 
-version (unittest) private final class ShutdownTestMcpServer : HttpServer
+version (unittest) package(cydo.server) final class ShutdownTestMcpServer : HttpServer
 {
 	int closes;
 	void delegate() onClose;
@@ -8184,7 +8184,7 @@ version (unittest) private final class ShutdownTestMcpServer : HttpServer
 	}
 }
 
-version (unittest) private void withShutdownTestApp(void delegate(App) test)
+version (unittest) package(cydo.server) void withShutdownTestApp(void delegate(App) test)
 {
 	import std.uuid : randomUUID;
 	import cydo.agent.process : withAgentProcessRegistryForTest;
@@ -8614,7 +8614,7 @@ version (unittest)
 	import cydo.runtime.launch.types : ProcessLaunch;
 }
 
-version (unittest) private final class TestClaudePromptAgent : ClaudeCodeAgent
+version (unittest) package(cydo.server) final class TestClaudePromptAgent : ClaudeCodeAgent
 {
 	override string executableName(string[string] env)
 	{
@@ -8622,7 +8622,7 @@ version (unittest) private final class TestClaudePromptAgent : ClaudeCodeAgent
 	}
 }
 
-version (unittest) private final class TestCopilotPromptAgent : CopilotAgent
+version (unittest) package(cydo.server) final class TestCopilotPromptAgent : CopilotAgent
 {
 	override string executableName(string[string] env)
 	{
@@ -8630,7 +8630,7 @@ version (unittest) private final class TestCopilotPromptAgent : CopilotAgent
 	}
 }
 
-version (unittest) private final class TestCodexPromptAgent : CodexAgent
+version (unittest) package(cydo.server) final class TestCodexPromptAgent : CodexAgent
 {
 	override string executableName(string[string] env)
 	{
@@ -8639,7 +8639,7 @@ version (unittest) private final class TestCodexPromptAgent : CodexAgent
 }
 
 
-version (unittest) private class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
+version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
@@ -8655,7 +8655,7 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	private void delegate(int) exitHandler_;
 	private string nativeSessionId_;
 	private bool alive_ = true;
-	private bool closed_;
+	package(cydo.server) bool closed_;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId = null, bool isContextBootstrap = false,
@@ -8799,7 +8799,7 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	@property bool alive() { return alive_; }
 }
 
-version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
+version (unittest) package(cydo.server) final class GatedSubmissionRunner : TaskSessionRunner
 {
 	SessionBinding binding;
 	private bool deferSessionUntilAlive_;
@@ -8957,7 +8957,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	}
 }
 
-version (unittest) private final class SubmissionCaptureWebSocket : WebSocketAdapter
+version (unittest) package(cydo.server) final class SubmissionCaptureWebSocket : WebSocketAdapter
 {
 	string[] sent;
 	private void delegate(string) onSend_;
@@ -9343,7 +9343,7 @@ unittest
 version (unittest)
 	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
 
-version (unittest) private final class GatedSubmissionFixture
+version (unittest) package(cydo.server) final class GatedSubmissionFixture
 {
 	import cydo.protocol : DraftImage;
 
@@ -10537,7 +10537,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
 }
 
-version (unittest) private WsMessage testBrowserSubmission(int tid, string text,
+version (unittest) package(cydo.server) WsMessage testBrowserSubmission(int tid, string text,
 	string nonce)
 {
 	WsMessage message;
@@ -10550,21 +10550,21 @@ version (unittest) private WsMessage testBrowserSubmission(int tid, string text,
 
 version (unittest)
 {
-	private enum persistedBrowserNonce = "00000000-0000-4000-8000-000000000001";
-	private enum freshBrowserNonce = "00000000-0000-4000-8000-000000000099";
+	package(cydo.server) enum persistedBrowserNonce = "00000000-0000-4000-8000-000000000001";
+	package(cydo.server) enum freshBrowserNonce = "00000000-0000-4000-8000-000000000099";
 
 	// Standalone prompt from the Claude 2.1.330 burst captured in claude_queue.d.
-	private enum canonicalBrowserTranscript = q"JSONL
+	package(cydo.server) enum canonicalBrowserTranscript = q"JSONL
 {"parentUuid":null,"isSidechain":false,"promptId":"5715c8e6-89b0-4f7f-b1fb-a0538039204c","type":"user","message":{"role":"user","content":"reply with text 1"},"uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-11-25T14:19:39.312Z","permissionMode":"bypassPermissions","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":1},"turnAttributionKey":"00000000-0000-4000-8000-000000000001","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-burst-3-False/cwd","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","version":"2.1.330","gitBranch":"HEAD"}
 JSONL";
 
-	private enum steeringBrowserTranscript = q"JSONL
+	package(cydo.server) enum steeringBrowserTranscript = q"JSONL
 {"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T20:26:45.233Z","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","content":"reply with text 1"}
 {"type":"queue-operation","operation":"remove","timestamp":"2026-11-29T20:26:46.867Z","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","content":"reply with text 1","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-000000000001","deliveryId":"3fcdfb32-1125-41f9-93ad-574fbcfe8011"}
 {"parentUuid":"baf7611e-e057-40b6-bbe3-bef2474a8215","isSidechain":false,"attachment":{"type":"queued_command","prompt":"reply with text 1","source_uuid":"00000000-0000-4000-8000-000000000001","delivery_id":"3fcdfb32-1125-41f9-93ad-574fbcfe8011","commandMode":"prompt","origin":{"kind":"human"},"timestamp":"2026-11-29T20:26:45.233Z","humanTurn":true},"type":"attachment","uuid":"c46fa9d8-c8ea-4643-8be9-f6e3377d84e8","timestamp":"2026-11-29T20:26:45.233Z","rendered":[{"content":"<system-reminder>\nThe user sent a new message while you were working:\nreply with text 1\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>"}],"renderedRole":"system","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/56906/merged-runs/330-steer-1-False-human/cwd","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","version":"2.1.330","gitBranch":"HEAD"}
 JSONL";
 
-	private void withDeferredBrowserTranscript(string transcript, string agentName,
+	package(cydo.server) void withDeferredBrowserTranscript(string transcript, string agentName,
 		void delegate(GatedSubmissionFixture) verify)
 	{
 		import std.uuid : randomUUID;
@@ -10596,14 +10596,14 @@ JSONL";
 		verify(fixture);
 	}
 
-	private void submitBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
+	package(cydo.server) void submitBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
 	{
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(fixture.tid, "browser submission", nonce));
 		drainNextTicks();
 	}
 
-	private void assertBrowserDuplicate(GatedSubmissionFixture fixture, string nonce)
+	package(cydo.server) void assertBrowserDuplicate(GatedSubmissionFixture fixture, string nonce)
 	{
 		assert(fixture.socket.sent.length == 1);
 		auto receipt = jsonParse!BrowserSubmissionDuplicateEvent(fixture.socket.sent[0]);
@@ -10611,7 +10611,7 @@ JSONL";
 			&& receipt.tid == fixture.tid && receipt.browser_nonce == nonce);
 	}
 
-	private void verifyPersistedBrowserDuplicate(string transcript, string nonce)
+	package(cydo.server) void verifyPersistedBrowserDuplicate(string transcript, string nonce)
 	{
 		withDeferredBrowserTranscript(transcript, "claude", (fixture) {
 			auto observer = new SubmissionCaptureWebSocket();
@@ -10627,7 +10627,7 @@ JSONL";
 		});
 	}
 
-	private void acceptClaudeBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
+	package(cydo.server) void acceptClaudeBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
 	{
 		assert(fixture.session.sendCalls == 1);
 		fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -10953,14 +10953,14 @@ unittest
 	});
 }
 
-version (unittest) private string testUserCorrelation(TranslatedEvent event)
+version (unittest) package(cydo.server) string testUserCorrelation(TranslatedEvent event)
 {
 	return jsonParse!ItemStartedEvent(event.translated).correlation_id;
 }
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
 
-version (unittest) private auto assertBrowserRejection(
+version (unittest) package(cydo.server) auto assertBrowserRejection(
 	SubmissionCaptureWebSocket socket, string nonce, int tid, BrowserSubmissionRejectionKind kind)
 {
 	import std.algorithm : find;
@@ -11036,9 +11036,9 @@ unittest
 	assert(app.tasks[tid].history.length == 1);
 }
 
-version (unittest) private enum HistorySubmissionCase { ordered, invalidWindow, disconnected }
+version (unittest) package(cydo.server) enum HistorySubmissionCase { ordered, invalidWindow, disconnected }
 
-version (unittest) private void testDeferredBrowserSubmission(HistorySubmissionCase scenario)
+version (unittest) package(cydo.server) void testDeferredBrowserSubmission(HistorySubmissionCase scenario)
 {
 	import std.algorithm : countUntil;
 	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
@@ -11405,7 +11405,7 @@ unittest
 	assert(app.persistence.loadQuestions().length == 0);
 }
 
-version (unittest) private final class PendingBatchDeletionFixture
+version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 {
 	App app;
 	int parent, deleted, survivor;
@@ -11894,7 +11894,7 @@ unittest
 	}
 }
 
-version (unittest) private GatedSubmissionFixture deferredClaudeHistoryFixture()
+version (unittest) package(cydo.server) GatedSubmissionFixture deferredClaudeHistoryFixture()
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -12119,7 +12119,7 @@ version (unittest)
 {
 	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
-	private final class DraftTestLogger : Logger
+	package(cydo.server) final class DraftTestLogger : Logger
 	{
 		string[] writes;
 		string[] warnings;
@@ -12240,7 +12240,7 @@ unittest
 	], logger.connections.to!string);
 }
 
-version (unittest) private void assertTaskWriteResult(string frame, const WsMessage request, string error = null)
+version (unittest) package(cydo.server) void assertTaskWriteResult(string frame, const WsMessage request, string error = null)
 {
 	auto result = jsonParse!TaskWriteResultMessage(frame);
 	assert(result.type == "task_write_result" && result.tid == request.tid
@@ -12546,21 +12546,21 @@ unittest
 		&& ("00000000-0000-4000-8000-000000000005" in td.inFlightUiNonceLineage) is null);
 }
 
-version (unittest) @JSONPartial private struct TestDiagnosticProbe
+version (unittest) @JSONPartial package(cydo.server) struct TestDiagnosticProbe
 {
 	string type;
 	string subject;
 	string body;
 }
 
-version (unittest) @JSONPartial private struct TestPublicationProbe
+version (unittest) @JSONPartial package(cydo.server) struct TestPublicationProbe
 {
 	@JSONOptional string type;
 	@JSONOptional JSONFragment unconfirmedUserEvent;
 	@JSONOptional JSONFragment event;
 }
 
-version (unittest) @JSONPartial private struct SubmissionRejectionProbe
+version (unittest) @JSONPartial package(cydo.server) struct SubmissionRejectionProbe
 {
 	@JSONOptional string type;
 	@JSONOptional string correlation_id;
@@ -12569,7 +12569,7 @@ version (unittest) @JSONPartial private struct SubmissionRejectionProbe
 	@JSONOptional string reason;
 }
 
-version (unittest) private size_t submissionRejectionCount(string[] frames)
+version (unittest) package(cydo.server) size_t submissionRejectionCount(string[] frames)
 {
 	return frames.count!(frame => jsonParse!SubmissionRejectionProbe(frame).type == "cydo/submission_rejected");
 }
@@ -14908,7 +14908,7 @@ unittest { testSubmissionThroughExit("held End with pending continuation"); }
 @("held End overtaken by exit")
 unittest { testSubmissionThroughExit("held End overtaken by exit"); }
 
-version (unittest) private enum ObsoleteEndScanOutcome { pass, retry, fail }
+version (unittest) package(cydo.server) enum ObsoleteEndScanOutcome { pass, retry, fail }
 
 @("A completed browser turn starts a fresh held-End disk scan")
 unittest
@@ -14953,7 +14953,7 @@ unittest
 @("MCP admission with a pending rejected browser claim holds End without opening a turn")
 unittest { testSubmissionThroughExit("held End MCP first with pending browser claim"); }
 
-version (unittest) private void testSubmissionThroughExit(string scenario, bool withdrawFirst = true,
+version (unittest) package(cydo.server) void testSubmissionThroughExit(string scenario, bool withdrawFirst = true,
 	ObsoleteEndScanOutcome scanOutcome = ObsoleteEndScanOutcome.pass)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
@@ -17618,7 +17618,7 @@ unittest
 	assert(td.nativeSubmissionCount == 0);
 }
 
-version (unittest) private string[] collectClaudeContext(GatedSubmissionFixture fixture)
+version (unittest) package(cydo.server) string[] collectClaudeContext(GatedSubmissionFixture fixture)
 {
 	import std.algorithm : sort;
 	import std.array : array;
@@ -17698,7 +17698,7 @@ unittest
 	verifyClaudeAttachmentDiagnostics(false);
 }
 
-version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
+version (unittest) package(cydo.server) void verifyClaudeAttachmentDiagnostics(bool mirror)
 {
 	import cydo.agent.drivers.claude_context : ClaudeContextChains, contextDiagnosticPrefix;
 	import std.algorithm : startsWith;
@@ -17829,7 +17829,7 @@ unittest
 	}
 }
 
-version (unittest) private void publishClaudeFixtureOwners(GatedSubmissionFixture fixture, string[] rows)
+version (unittest) package(cydo.server) void publishClaudeFixtureOwners(GatedSubmissionFixture fixture, string[] rows)
 {
 	import cydo.protocol.context_order : ContextOrder;
 	import cydo.protocol : TurnStopEvent;
@@ -17930,12 +17930,12 @@ unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.markerMissingOnDisk
 @("Claude native undo returns to idle when Claude refuses the rewind")
 unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.refusal); }
 
-version (unittest) private enum ClaudeUndoMirrorCase
+version (unittest) package(cydo.server) enum ClaudeUndoMirrorCase
 {
 	separateFrames, sameFrame, reservedBeforeUndo, exitBeforeMarker, markerMissingOnDisk, refusal,
 }
 
-version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase scenario)
+version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase scenario)
 {
 	import std.algorithm : any, count, filter;
 	import std.array : array, join;
@@ -18255,7 +18255,7 @@ unittest
 	verifyClaudeRewindCatchUp(true);
 }
 
-version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
+version (unittest) package(cydo.server) void verifyClaudeRewindCatchUp(bool withPrefix)
 {
 	import std.array : array, join;
 	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
@@ -18793,12 +18793,12 @@ unittest
 	assert(td.history.length == 0 && fixture.socket.sent.length == frames);
 }
 
-version (unittest) private const(string)[] isKnownPromptParityAgent(string name)
+version (unittest) package(cydo.server) const(string)[] isKnownPromptParityAgent(string name)
 {
 	return ["claude", "codex", "copilot", "pi"].canFind(name) ? [name] : null;
 }
 
-version (unittest) private void writePromptParityFixture(string root)
+version (unittest) package(cydo.server) void writePromptParityFixture(string root)
 {
 	auto defsDir = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defsDir, "prompts"));
@@ -19406,7 +19406,7 @@ unittest // Config reload publishes agent changes only after validation.
 		"Reload should disconnect the expired session's WebSocket");
 }
 
-version (unittest) private App setupProjectConfigReloadTest(string configDir, string root, string definitions)
+version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string configDir, string root, string definitions)
 {
 	import cydo.runtime.image.converter : UnavailableHeicConverter;
 
@@ -19549,7 +19549,7 @@ unittest
 	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
 }
 
-version (unittest) private struct KeepContextConfigReloadFixture
+version (unittest) package(cydo.server) struct KeepContextConfigReloadFixture
 {
 	enum matchingPools = q"YAML
 workspaces: {}
@@ -19761,7 +19761,7 @@ YAML";
 	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
 }
 
-version (unittest) private struct TaskTypeLoadNoticeFixture
+version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 {
 	enum invalidYaml = "task_types: [\n";
 
@@ -20112,7 +20112,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	assert(rows[0].draft == "Start work");
 }
 
-version (unittest) private final class FailingLaunchAgent : CodexAgent
+version (unittest) package(cydo.server) final class FailingLaunchAgent : CodexAgent
 {
 	enum failure = "Injected session creation failure";
 
@@ -20506,7 +20506,7 @@ unittest
 	assert(copilotLaunch.sessionConfig.appendSystemPrompt == codexPrompt);
 }
 
-version (unittest) private void writeToolDescriptionLimitFixture(string root,
+version (unittest) package(cydo.server) void writeToolDescriptionLimitFixture(string root,
 	string yaml)
 {
 	auto defsDir = buildPath(root, "defs");
@@ -20870,7 +20870,7 @@ unittest
 	checkAlreadyLoaded((App app, int tid) => app.resetHistoryWatermarkOnly(tid), "only");
 }
 
-version (unittest) private final class ArchivePendingExitProbeRunner : TaskSessionRunner
+version (unittest) package(cydo.server) final class ArchivePendingExitProbeRunner : TaskSessionRunner
 {
 	bool pending = true;
 	int deliveries;
@@ -21022,7 +21022,7 @@ unittest
 	}
 }
 
-version (unittest) private void withLegacyLastActiveTask(
+version (unittest) package(cydo.server) void withLegacyLastActiveTask(
 	void delegate(GatedSubmissionFixture, GatedSubmissionRunner, string path) verify)
 {
 	import ae.sys.database : Database, selectValue;
@@ -21211,7 +21211,7 @@ unittest
 
 }
 
-version (unittest) private final class DriverHistoryTurnFixture
+version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 {
 	GatedSubmissionFixture base;
 	Promise!DriverHistory[] reads;
@@ -21636,7 +21636,7 @@ unittest
 	assert(task.title == "original title" && task.draft == "original draft");
 }
 
-version (unittest) private final class CodexOfferFixture
+version (unittest) package(cydo.server) final class CodexOfferFixture
 {
 	enum sessionId = "01a1feae-9e4c-7d83-a43c-dbd595e0221d";
 	enum retainedEvent = `{"type":"item/started","item_id":"retained","item_type":"text","text":"retained turn"}`;
@@ -23327,7 +23327,7 @@ unittest
 	verifyClaudeMergePublication(false, true);
 }
 
-version (unittest) private void verifyClaudeMergePublication(bool stdoutFirst, bool reset)
+version (unittest) package(cydo.server) void verifyClaudeMergePublication(bool stdoutFirst, bool reset)
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -24241,9 +24241,9 @@ unittest
 		}
 }
 
-version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal }
+version (unittest) package(cydo.server) enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal }
 
-version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
+version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
 {
 	import std.algorithm : find;
 	import std.exception : collectException;
@@ -24561,7 +24561,7 @@ unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.endDuringLaunch); 
 @("Plain End holds through a yielded child's gate retry turn")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.holdDuringLaunch); }
 
-version (unittest) private void assertLateBrowserReceiptRejected(bool exits, AgentSubmissionReceipt receipt)
+version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bool exits, AgentSubmissionReceipt receipt)
 {
 	import std.algorithm : find;
 
@@ -24916,7 +24916,7 @@ unittest
 	checkSender("claude", Sender.message, "Valid role", "unknown workspace 'local'", null, true);
 }
 
-version (unittest) private void testUnexpectedFirstPromptFailure(bool savedDraft)
+version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure(bool savedDraft)
 {
 	import std.algorithm : filter, find;
 
@@ -25020,14 +25020,14 @@ unittest { testUnexpectedFirstPromptFailure(false); }
 unittest { testUnexpectedFirstPromptFailure(true); }
 
 
-version (unittest) private ResourceDiscovery claudeResourceDiscovery(string id,
+version (unittest) package(cydo.server) ResourceDiscovery claudeResourceDiscovery(string id,
 	string parent = null, string title = null, ResourceRunState runState = ResourceRunState.unknown)
 {
 	return ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
 		parent, title, runState, toolUseId: "tool-" ~ id);
 }
 
-version (unittest) private App makeResourceTestApp(string configDir)
+version (unittest) package(cydo.server) App makeResourceTestApp(string configDir)
 {
 	auto app = new App(configDir);
 	app.config.workspaces = [WorkspaceConfig("local", "/repo")];
@@ -25067,7 +25067,7 @@ version (unittest) private App makeResourceTestApp(string configDir)
 	return app;
 }
 
-version (unittest) private int createResourceTestOwner(App app, string workspace = "local", string project = "")
+version (unittest) package(cydo.server) int createResourceTestOwner(App app, string workspace = "local", string project = "")
 {
 	auto tid = app.createTask(workspace, project, "claude");
 	enum sessionId = "test-owner-session";
@@ -25256,7 +25256,7 @@ unittest
 	assert(app.persistence.loadTasks().length == 3);
 }
 
-version (unittest) private TaskData loadedResource(int tid, int parent, string id)
+version (unittest) package(cydo.server) TaskData loadedResource(int tid, int parent, string id)
 {
 	auto task = TaskData(tid, "local", "/repo");
 	task.parentTid = parent;
@@ -25623,7 +25623,7 @@ unittest
 }
 
 // Phase 2.3: missing resource resolution is published in task snapshots.
-version (unittest) private class ResourceSnapshotPathTestAgent : ClaudeCodeAgent
+version (unittest) package(cydo.server) class ResourceSnapshotPathTestAgent : ClaudeCodeAgent
 {
 	bool omitResourceHistory;
 
@@ -25636,7 +25636,7 @@ version (unittest) private class ResourceSnapshotPathTestAgent : ClaudeCodeAgent
 	}
 }
 
-version (unittest) private class ResourceSnapshotAgentChangeTestAgent : ResourceSnapshotPathTestAgent
+version (unittest) package(cydo.server) class ResourceSnapshotAgentChangeTestAgent : ResourceSnapshotPathTestAgent
 {
 	override string historyPath(string sessionId, const ref NativeHistoryProfile profile,
 		HistoryTarget target = HistoryTarget.init)
@@ -26598,7 +26598,7 @@ unittest
 	}
 }
 
-version (unittest) private GatedSubmissionFixture rewindCaptureFixture(string root)
+version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixture(string root)
 {
 	import std.path : dirName;
 
@@ -26644,7 +26644,7 @@ version (unittest) private GatedSubmissionFixture rewindCaptureFixture(string ro
 	return fixture;
 }
 
-version (unittest) private size_t rewindSourceHost(const ref HistoryStore history, string marker)
+version (unittest) package(cydo.server) size_t rewindSourceHost(const ref HistoryStore history, string marker)
 {
 	import std.algorithm : canFind;
 
@@ -27130,7 +27130,7 @@ unittest
 	assert(backupViewAccess.path == backupPath && backupViewAccess.byteLimit.get == marker.offset);
 }
 
-version (unittest) private final class ColdCodexDiscoveryTestAgent : CodexAgent
+version (unittest) package(cydo.server) final class ColdCodexDiscoveryTestAgent : CodexAgent
 {
 	int scans;
 
@@ -28417,7 +28417,7 @@ unittest
 	assert(field == "effort");
 }
 
-version (unittest) private final class GatedModelChangeSession : GatedSubmissionSession
+version (unittest) package(cydo.server) final class GatedModelChangeSession : GatedSubmissionSession
 {
 	ModelChange[] requests;
 	Promise!void gate;
@@ -28980,7 +28980,7 @@ unittest
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 }
 
-version (unittest) private final class AgentChangeFixture
+version (unittest) package(cydo.server) final class AgentChangeFixture
 {
 	enum sessionId = "01a1feae-9e4c-7d83-a43c-dbd595e0221d";
 	GatedSubmissionFixture base;
@@ -29906,7 +29906,7 @@ unittest
 
 
 version (unittest) import cydo.runtime.config : PoolStrategy;
-version (unittest) private void configureTestPool(AgentChangeFixture fixture,
+version (unittest) package(cydo.server) void configureTestPool(AgentChangeFixture fixture,
 	PoolStrategy strategy)
 {
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
@@ -30318,10 +30318,10 @@ unittest // Pool LRU uses the newest task touch per member, including directly s
 	}
 }
 
-version (unittest) private enum removedTestAgentReason = "Unknown configured agent: removed";
-version (unittest) private enum boundTestPoolReason = "Restore the original agent under this name";
+version (unittest) package(cydo.server) enum removedTestAgentReason = "Unknown configured agent: removed";
+version (unittest) package(cydo.server) enum boundTestPoolReason = "Restore the original agent under this name";
 
-version (unittest) private void assertUnavailableTaskAgent(AgentChangeFixture fixture,
+version (unittest) package(cydo.server) void assertUnavailableTaskAgent(AgentChangeFixture fixture,
 	TaskAgentState state, string reason)
 {
 	auto selected = fixture.app.taskAgent(fixture.task);
@@ -30416,7 +30416,7 @@ unittest
 	assertUnavailableTaskAgent(fixture, TaskAgentState.unconfigured, removedTestAgentReason);
 }
 
-version (unittest) private void configureUnavailableAgentTaskType(GatedSubmissionFixture fixture, string root)
+version (unittest) package(cydo.server) void configureUnavailableAgentTaskType(GatedSubmissionFixture fixture, string root)
 {
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  test:\n    model_class: large\n");
@@ -30427,7 +30427,7 @@ version (unittest) private void configureUnavailableAgentTaskType(GatedSubmissio
 	fixture.configureInitialSubmission(root);
 }
 
-version (unittest) private void testRemovedAgentFirstMessage(bool browser, bool stoppedBound = false)
+version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool browser, bool stoppedBound = false)
 {
 	import std.algorithm : find, map;
 
@@ -30492,7 +30492,7 @@ unittest { testRemovedAgentFirstMessage(true); }
 @("A browser send to a stopped bound task records a failed launch when the agent was removed")
 unittest { testRemovedAgentFirstMessage(true, true); }
 
-version (unittest) private void assertUnavailableAgentReminder(GatedSubmissionFixture fixture, string reason)
+version (unittest) package(cydo.server) void assertUnavailableAgentReminder(GatedSubmissionFixture fixture, string reason)
 {
 	import cydo.protocol : SessionCompactedEvent;
 
@@ -30532,7 +30532,7 @@ unittest
 	assertUnavailableAgentReminder(fixture, removedTestAgentReason);
 }
 
-version (unittest) private void assertUnavailableLiveBrowserSend(GatedSubmissionFixture fixture, string reason)
+version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(GatedSubmissionFixture fixture, string reason)
 {
 	import std.algorithm : find, map;
 
@@ -30669,7 +30669,7 @@ unittest { testPoolTypeChange(true); }
 @("A stopped task keeps its unallocated pool when changing type")
 unittest { testPoolTypeChange(false); }
 
-version (unittest) private void testPoolTypeChange(bool allocated)
+version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 {
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
 
@@ -31088,7 +31088,7 @@ unittest
 	assert(task.archived && !task.archiving && refusals.length == 1);
 }
 
-version (unittest) private final class CodexResourceOwnerForTest : CodexSession
+version (unittest) package(cydo.server) final class CodexResourceOwnerForTest : CodexSession
 {
 	import cydo.agent.drivers.codex : AppServerProcess;
 
