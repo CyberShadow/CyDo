@@ -3998,9 +3998,11 @@ class App
 			}
 			if (preparation.rejection !is null)
 				return PreparedBrowserSubmission(preparation: preparation);
+			try
+				materializePendingTask(tid);
+			catch (WorktreePreparationFailure e)
+				return PreparedBrowserSubmission(preparation: SubmissionOutcome(e));
 		}
-		if (firstSubmission)
-			materializePendingTask(tid);
 		void commitAcceptedBrowserSubmission(TaskData* accepted)
 		{
 			recordAcceptedDescription(accepted, textContent);

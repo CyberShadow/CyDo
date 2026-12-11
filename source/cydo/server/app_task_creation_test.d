@@ -199,6 +199,74 @@ unittest
 	assert(response.status == HttpStatusCode.SwitchingProtocols && completed);
 }
 
+@("First browser message receives one correlated rejection when a required worktree cannot be created")
+unittest
+{
+	import cydo.protocol : RequestHistory;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto project = buildPath(root, "unborn");
+	mkdirRecurse(project);
+	initTestRepo(gitEnv, project);
+
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions,
+		"user_entry_points:\n"
+		~ "  isolated:\n"
+		~ "    task_type: direct_test\n"
+		~ "    description: Isolated\n"
+		~ "    prompt_template: prompts/blank.md\n"
+		~ "    worktree: require\n"
+		~ "task_types:\n"
+		~ "  direct_test: {}\n");
+
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	app.config.system_keyword = "SYSTEM";
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+		definitions, (string name) => [name]);
+	app.taskTypeCatalog.reloadGlobal();
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true);
+	app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
+		getTask: (int tid) => tid in app.tasks,
+		persistWorktreeTid: &app.persistence.setWorktreeTid,
+		findRootTid: (int tid) {
+			assert(app.tasks[tid].parentTid == 0);
+			return tid;
+		},
+		taskDirFor: &app.taskPathResolver.resolveTaskDirForTask,
+		worktreePath: &app.taskPathResolver.worktreePath,
+	), new TreeTurns);
+
+	auto create = WsMessage(type: "create_task", workspace: "local", project_path: project,
+		entry_point: "isolated", agent_name: "claude", correlation_id: "unborn-worktree-draft");
+	app.handleWsMessage(fixture.socket, toJson(create));
+	assert(fixture.socket.sent.length > 0);
+	auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
+	assert(created.type == "task_created" && created.correlation_id == create.correlation_id);
+	app.handleWsMessage(fixture.socket, toJson(RequestHistory(tid: created.tid)));
+	drainNextTicks();
+	fixture.socket.sent = null;
+
+	assert(!app.taskAlive(created.tid));
+	enum nonce = "00000000-0000-4000-8000-00000000005f";
+	auto message = testBrowserSubmission(created.tid, "First message in an unborn repository", nonce);
+	app.handleWsMessage(fixture.socket, toJson(message));
+	drainNextTicks();
+
+	auto rejection = assertBrowserRejection(fixture.socket, nonce, created.tid,
+		BrowserSubmissionRejectionKind.delivery_failed);
+	assert(rejection["reason"].str.canFind("Failed to create required worktree"), rejection["reason"].str);
+	auto task = &app.tasks[created.tid];
+	assert(task.status == TaskStatus.pending && task.worktreeTid == 0);
+	assert(nonce !in task.inFlightUiNonceLineage && fixture.session.sendCalls == 0);
+	assert(fixture.socket.state == ConnectionState.connected);
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();
@@ -2023,25 +2091,6 @@ unittest
 	auto unbornProject = buildPath(root, "unborn");
 	mkdirRecurse(unbornProject);
 	initTestRepo(gitEnv, unbornProject);
-
-	{
-		import std.exception : collectException;
-
-		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(unbornProject).byName("isolated");
-		auto tid = fixture.app.createEntryPointTask("create", unbornProject, "claude", ep);
-		auto task = &fixture.app.tasks[tid];
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
-		fixture.socket.sent = null;
-		auto sends = fixture.session.sendCalls;
-		auto launches = launchCount;
-		auto text = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-00000000005e");
-		auto synchronous = collectException(fixture.app.handleUserMessage(fixture.socket, text));
-		assert(synchronous !is null && synchronous.msg.canFind("Failed to create required worktree"));
-		assert(text.correlation_id !in task.inFlightUiNonceLineage);
-		assert(fixture.socket.sent.length == 0 && task.history.length == 0);
-		assert(task.worktreeTid == 0 && task.status == TaskStatus.pending
-			&& launchCount == launches && fixture.session.sendCalls == sends);
-	}
 
 	auto caller = &fixture.app.tasks[fixture.tid];
 	caller.workspace = "create";
