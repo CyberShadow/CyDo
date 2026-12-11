@@ -3900,28 +3900,9 @@ dialog.modal::backdrop {
   --toolbar-reserved-right: calc(var(--toolbar-edge) + var(--toolbar-slot));
 }
 
-.source-tree-blocks
-  > .source-tree-rich-block
-  > .markdown-diff-wrap
-  .markdown-wrap,
-.source-tree-blocks
-  > .source-tree-rich-block
-  > .markdown-diff-wrap
-  .markdown-diff-wrap {
-  --toolbar-reserved-right: calc(
-    var(--toolbar-edge) + var(--toolbar-slot) + var(--toolbar-slot)
-  );
-}
-
 /* Source/rendered toggle wrapper — layout only, no container styling */
 .markdown-diff-wrap {
   margin-top: 6px;
-}
-
-/* Reserve one toolbar slot for wrappers nested inside another toggle. */
-.markdown-diff-wrap .markdown-diff-wrap,
-.markdown-diff-wrap .markdown-wrap {
-  --toolbar-reserved-right: var(--toolbar-slot);
 }
 
 .markdown-diff {
@@ -5900,19 +5881,6 @@ a.task-link:hover,
   > .semantic-shell-structured-piece
   > .markdown-diff-wrap {
   --toolbar-reserved-right: calc(var(--toolbar-edge) + var(--toolbar-slot));
-}
-
-.semantic-shell-output
-  > .semantic-shell-structured-piece
-  > .markdown-diff-wrap
-  .markdown-wrap,
-.semantic-shell-output
-  > .semantic-shell-structured-piece
-  > .markdown-diff-wrap
-  .markdown-diff-wrap {
-  --toolbar-reserved-right: calc(
-    var(--toolbar-edge) + var(--toolbar-slot) + var(--toolbar-slot)
-  );
 }
 
 .output-plan-structured-piece
