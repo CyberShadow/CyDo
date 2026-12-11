@@ -132,10 +132,10 @@ describe("agent usage", () => {
   it("retains independent usage messages for two profiles", async () => {
     await renderManager();
     const connection = testState.connection!;
-    const usage = (profile: string, updatedAt: number, utilization: number) =>
+    const usage = (agent: string, updatedAt: number, utilization: number) =>
       ({
         type: "agent_usage",
-        profile,
+        agent,
         updated_at: updatedAt,
         rows: [
           {
@@ -147,8 +147,8 @@ describe("agent usage", () => {
           },
         ],
       }) satisfies ControlMessage;
-    const work = usage("/profiles/work", 1, 42);
-    const personal = usage("/profiles/personal", 2, 71);
+    const work = usage("work", 1, 42);
+    const personal = usage("personal", 2, 71);
 
     await act(() => {
       connection.onControlMessage?.(work);
@@ -156,8 +156,8 @@ describe("agent usage", () => {
     });
 
     expect((await renderManager()).agentUsage).toEqual({
-      [work.profile]: work,
-      [personal.profile]: personal,
+      [work.agent]: work,
+      [personal.agent]: personal,
     });
   });
 });

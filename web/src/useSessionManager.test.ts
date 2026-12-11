@@ -47,7 +47,7 @@ describe("taskStateFromEntry draft merge", () => {
   });
 });
 
-describe("taskStateFromEntry usage profile", () => {
+describe("taskStateFromEntry usage agent", () => {
   const entry = {
     capabilities: testTaskCapabilities,
     tid: 11,
@@ -59,40 +59,40 @@ describe("taskStateFromEntry usage profile", () => {
     isProcessing: false,
   };
 
-  it("maps the usage profile when seeding a new task from a snapshot", () => {
+  it("maps the usage agent when seeding a new task from a snapshot", () => {
     expect(
       taskStateFromEntry(
-        { ...entry, usage_profile: "/profiles/work" },
+        { ...entry, usage_agent: "work" },
         undefined,
         undefined,
-      ).usageProfile,
-    ).toBe("/profiles/work");
+      ).usageAgent,
+    ).toBe("work");
   });
 
-  it("maps the snapshot's usage profile to the task", () => {
+  it("maps the snapshot's usage agent to the task", () => {
     const existing = makeTaskState(11, false);
-    const profile = "/profiles/work";
+    const agent = "work";
 
     expect(
       taskStateFromEntry(
-        { ...entry, usage_profile: profile },
+        { ...entry, usage_agent: agent },
         existing,
         existing.uuid,
-      ).usageProfile,
-    ).toBe(profile);
+      ).usageAgent,
+    ).toBe(agent);
   });
 
   it.each([null, undefined, ""])(
-    "clears a previous usage profile when the snapshot profile is %j",
-    (usage_profile) => {
+    "clears a previous usage agent when the snapshot agent is %j",
+    (usage_agent) => {
       const existing = {
         ...makeTaskState(11, false),
-        usageProfile: "/profiles/work",
+        usageAgent: "work",
       };
 
       expect(
-        taskStateFromEntry({ ...entry, usage_profile }, existing, existing.uuid)
-          .usageProfile,
+        taskStateFromEntry({ ...entry, usage_agent }, existing, existing.uuid)
+          .usageAgent,
       ).toBeUndefined();
     },
   );

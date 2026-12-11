@@ -318,7 +318,7 @@ struct AgentUsageRowMessage
 struct AgentUsageMessage
 {
 	string type = "agent_usage";
-	string profile;
+	string agent;
 	long updated_at;
 	AgentUsageRowMessage[] rows;
 	@JSONOptional string error;

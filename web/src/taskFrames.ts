@@ -48,7 +48,7 @@ export function applyAgentUsage(
   usage: Record<string, AgentUsageMessage>,
   message: AgentUsageMessage,
 ): Record<string, AgentUsageMessage> {
-  return { ...usage, [message.profile]: message };
+  return { ...usage, [message.agent]: message };
 }
 
 export const controlDisposition = {
@@ -140,7 +140,7 @@ export function taskStateFromEntry(
   const workspace = entry.workspace || "";
   const projectPath = entry.project_path || "";
   const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
-  const usageProfile = entry.usage_profile || undefined;
+  const usageAgent = entry.usage_agent || undefined;
   const usageModel = entry.usage_model || undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
@@ -191,7 +191,7 @@ export function taskStateFromEntry(
       endRequested: entry.end_requested ?? false,
       capabilities: entry.capabilities,
       ...resource,
-      usageProfile,
+      usageAgent,
       effectiveCwd: entry.effective_cwd || undefined,
       usageModel,
       uuid: existingUuid ?? base.uuid,
@@ -248,7 +248,7 @@ export function taskStateFromEntry(
         ? existing.driver
         : (entry.runtime_driver ?? undefined),
     configuredDriver: entry.driver ?? undefined,
-    usageProfile,
+    usageAgent,
     usageModel,
     suggestions:
       entry.isProcessing && !existing.isProcessing

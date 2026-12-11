@@ -26,7 +26,7 @@ import {
   attentionTids,
   sidebarRow,
   taskUsageModel,
-  taskUsageProfile,
+  taskUsageAgent,
   type AttentionKey,
 } from "../taskProjections";
 import { ensureIconStyles } from "./TaskTypeIcon";
@@ -407,9 +407,9 @@ function SidebarAccountUsage({
   ui,
 }: Pick<Props, "activeTaskId" | "ui">) {
   const agentUsage = useContext(AgentUsageContext);
-  const usageProfile = useTidProjection(
+  const usageAgent = useTidProjection(
     parseTaskId(activeTaskId),
-    taskUsageProfile,
+    taskUsageAgent,
   );
   const usageModel = useTidProjection(
     parseTaskId(activeTaskId),
@@ -417,7 +417,7 @@ function SidebarAccountUsage({
   );
   return (
     <AccountUsage
-      accountUsage={usageProfile ? agentUsage[usageProfile] : undefined}
+      accountUsage={usageAgent ? agentUsage[usageAgent] : undefined}
       usageModel={usageModel ?? ""}
       ui={ui}
     />

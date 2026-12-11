@@ -192,6 +192,29 @@ unittest
 	drainNextTicks();
 }
 
+@("Publishing task configuration updates an open connection when the usage agent changes")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.taskSessionRunner.host_.usageAgentForSession = (int) => string.init;
+	app.taskSessionRunner.host_.agentForTask = &app.agentForTask;
+
+	app.agentsByName["target"] = app.agentsByName["claude"];
+	auto before = app.capturePublishedTaskConfig();
+	assert(before[fixture.tid].usageAgent == "claude");
+	fixture.task.agentName = "target";
+	assert(app.taskSessionRunner.usageModelForTask(fixture.tid) == before[fixture.tid].usageModel);
+	app.publishTaskConfigChanges(before);
+
+	assert(fixture.base.socket.sent.length == 1);
+	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
+	assert(update.type == "task_updated" && update.task.tid == fixture.tid
+		&& update.task.usage_agent == "target");
+}
+
 @("A started task refuses agent changes that cannot keep its native history")
 unittest
 {
@@ -1047,7 +1070,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	assert(fixture.base.socket.sent.length == 2);
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
-	assert(snapshot.agent_name == "pool" && snapshot.driver == "claude" && snapshot.usage_profile is null);
+	assert(snapshot.agent_name == "pool" && snapshot.driver == "claude" && snapshot.usage_agent is null);
 	assert(fixture.app.driverForTask(fixture.tid) == "claude");
 	assert(fixture.app.persistence.loadTasks()[0].agentName == "pool");
 	import core.exception : AssertError;
@@ -1442,11 +1465,25 @@ unittest
 		taskAgent: &app.taskAgent,
 		currentConfig: () => &app.config,
 		currentAgentScopeHost: () => app.agentScopeHost_,
-		usageProfileForSession: (int tid) => string.init,
+		usageAgentForSession: (int tid) => string.init,
 	));
-	assert(usageRunner.usageProfileForTask(fixture.tid) is null);
+	assert(usageRunner.usageAgentForTask(fixture.tid) is null);
 	fixture.task.agentName = "claude";
-	assert(usageRunner.usageProfileForTask(fixture.tid) == fixture.profileRoot);
+	assert(usageRunner.usageAgentForTask(fixture.tid) == "claude");
+	fixture.task.agentName = "missing";
+	assert(usageRunner.usageAgentForTask(fixture.tid) is null);
+
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.drivers.pi : PiAgent;
+	app.config.agents["copilot"] = app.config.agents["claude"];
+	app.config.agents["pi"] = app.config.agents["claude"];
+	app.agentsByName["copilot"] = new CopilotAgent;
+	app.agentsByName["pi"] = new PiAgent;
+	foreach (name; ["copilot", "pi"])
+	{
+		fixture.task.agentName = name;
+		assert(usageRunner.usageAgentForTask(fixture.tid) is null);
+	}
 	fixture.task.agentName = "pool";
 	assertThrown!AssertError(fixture.app.agentForTask(fixture.tid));
 }

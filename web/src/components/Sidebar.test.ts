@@ -1101,12 +1101,12 @@ describe("Sidebar account strip", () => {
     roots.render(
       sidebar({
         ...props,
-        tasks: [task(1, { usageProfile: "claude" })],
+        tasks: [task(1, { usageAgent: "claude" })],
         activeTaskId: "1",
         agentUsage: {
           claude: {
             type: "agent_usage",
-            profile: "claude",
+            agent: "claude",
             updated_at: 1_700_000_000,
             credential_expires_at: "2020-01-01T00:00:00Z",
             rows: [

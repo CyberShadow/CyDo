@@ -110,7 +110,7 @@ export function taskSummary(task: TaskState) {
     createdAt: task.createdAt,
     serverDraft: task.serverDraft,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
-    usageProfile: task.usageProfile,
+    usageAgent: task.usageAgent,
     creatorTid: task.creatorTid,
     hasMessages: task.messages.length > 0,
   };
@@ -218,7 +218,7 @@ export function draftBannerMetadata(task: TaskState) {
 }
 
 export const taskUsageModel = (task: TaskState) => task.usageModel;
-export const taskUsageProfile = (task: TaskState) => task.usageProfile;
+export const taskUsageAgent = (task: TaskState) => task.usageAgent;
 export const taskNeedsAttention = (task: TaskState) =>
   task.needsAttention && !!task.capabilities?.manage;
 export const taskTitle = (task: TaskState) => task.title;

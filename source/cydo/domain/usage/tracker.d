@@ -79,7 +79,7 @@ private struct UsageError
 	PlanUsageObservation origin;
 }
 
-private struct ProfileUsage
+private struct AgentUsage
 {
 	long updatedAt;
 	RowState[string] rows;
@@ -91,27 +91,27 @@ private struct ProfileUsage
 
 class AgentUsageTracker
 {
-	private ProfileUsage[string] usageByProfile;
+	private AgentUsage[string] usageByAgent;
 
 	string[] snapshotMessages(long nowUnix)
 	{
 		string[] payloads;
-		foreach (profile, ref state; usageByProfile)
+		foreach (agent, ref state; usageByAgent)
 			if (state.updatedAt != 0)
-				payloads ~= toJson(buildAgentUsageMessage(profile, state, nowUnix));
+				payloads ~= toJson(buildAgentUsageMessage(agent, state, nowUnix));
 		return payloads;
 	}
 
-	EffectiveUsageRow[] rowsFor(string profile, long nowUnix)
+	EffectiveUsageRow[] rowsFor(string agent, long nowUnix)
 	{
-		auto state = profile in usageByProfile;
+		auto state = agent in usageByAgent;
 		return state is null ? null : effectiveRows(*state, nowUnix);
 	}
 
 	Nullable!long nextRollover(long nowUnix)
 	{
 		Nullable!long next;
-		foreach (ref state; usageByProfile)
+		foreach (ref state; usageByAgent)
 			foreach (ref entry; state.rows)
 			{
 				auto reset = entry.row.resetsAt;
@@ -127,29 +127,29 @@ class AgentUsageTracker
 		import std.algorithm : any;
 
 		string[] payloads;
-		foreach (profile, ref state; usageByProfile)
+		foreach (agent, ref state; usageByAgent)
 			if (state.rows.byValue.any!(entry =>
 				rolledOver(entry.row.resetsAt, nowUnix) && entry.row.resetsAt.get >= deadline))
-				payloads ~= toJson(buildAgentUsageMessage(profile, state, nowUnix));
+				payloads ~= toJson(buildAgentUsageMessage(agent, state, nowUnix));
 		return payloads;
 	}
 
-	string recordError(string profile, string message, PlanUsageObservation origin, long nowUnix)
+	string recordError(string agent, string message, PlanUsageObservation origin, long nowUnix)
 	{
-		auto state = &usageByProfile.require(profile);
+		auto state = &usageByAgent.require(agent);
 		auto error = UsageError(message, origin);
 		if (!state.error.isNull && state.error.get == error)
 			return null;
 		state.error = error;
 		state.updatedAt = nowUnix;
-		return toJson(buildAgentUsageMessage(profile, *state, nowUnix));
+		return toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 	}
 
-	bool applyReport(string profile, PlanUsageReport report, MonoTime observedAt, long nowUnix,
+	bool applyReport(string agent, PlanUsageReport report, MonoTime observedAt, long nowUnix,
 		out string payload, PlanUsageObservation observation = PlanUsageObservation.poll)
 	{
 		validate(report);
-		auto state = profile in usageByProfile;
+		auto state = agent in usageByAgent;
 		bool changed = state !is null && !state.error.isNull
 			&& (observation == PlanUsageObservation.poll || state.error.get.origin == PlanUsageObservation.push);
 		if (changed)
@@ -158,7 +158,7 @@ class AgentUsageTracker
 			return false;
 
 		if (state is null)
-			state = &usageByProfile.require(profile);
+			state = &usageByAgent.require(agent);
 		if (observedAt >= state.completeReportAt)
 		{
 			const stamp = Stamp(observedAt, nowUnix);
@@ -226,7 +226,7 @@ class AgentUsageTracker
 		if (changed)
 		{
 			state.updatedAt = nowUnix;
-			payload = toJson(buildAgentUsageMessage(profile, *state, nowUnix));
+			payload = toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 		}
 		return changed;
 	}
@@ -237,7 +237,7 @@ private bool rolledOver(Nullable!long resetsAt, long nowUnix)
 	return !resetsAt.isNull && resetsAt.get <= nowUnix;
 }
 
-private EffectiveUsageRow[] effectiveRows(ref ProfileUsage state, long nowUnix)
+private EffectiveUsageRow[] effectiveRows(ref AgentUsage state, long nowUnix)
 {
 	EffectiveUsageRow[] rows;
 	foreach (id; state.rowOrder)
@@ -254,10 +254,10 @@ private EffectiveUsageRow[] effectiveRows(ref ProfileUsage state, long nowUnix)
 	return rows;
 }
 
-private AgentUsageMessage buildAgentUsageMessage(string profile, ref ProfileUsage state, long nowUnix)
+private AgentUsageMessage buildAgentUsageMessage(string agent, ref AgentUsage state, long nowUnix)
 {
 	AgentUsageMessage msg;
-	msg.profile = profile;
+	msg.agent = agent;
 	msg.updated_at = state.updatedAt;
 	msg.credential_expires_at = state.credentialExpiresAt;
 	if (!state.error.isNull)
@@ -563,27 +563,27 @@ unittest
 		`{"rateLimitType":"five_hour","utilization":20,"status":"allowed"}`)),
 		receivedAt, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
-	assert(msg.profile == "personal");
+	assert(msg.agent == "personal");
 	assert(byId(msg, "five_hour").measure.utilization.get == 20);
 
 	assert(tracker.applyReport("work", toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":80}`)), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
-	assert(msg.profile == "work");
+	assert(msg.agent == "work");
 	assert(byId(msg, "five_hour").measure.utilization.get == 80);
 	assert(byId(msg, "five_hour").status.isNull);
 
 	auto snapshots = tracker.snapshotMessages(nowUnix);
 	assert(snapshots.length == 2);
-	AgentUsageMessage[string] byProfile;
+	AgentUsageMessage[string] byAgent;
 	foreach (snapshot; snapshots)
 	{
 		msg = jsonParse!AgentUsageMessage(snapshot);
-		byProfile[msg.profile] = msg;
+		byAgent[msg.agent] = msg;
 	}
-	assert(byId(byProfile["personal"], "five_hour").measure.utilization.get == 20);
-	assert(byId(byProfile["personal"], "five_hour").status.get == PlanUsageStatus.allowed);
-	assert(byId(byProfile["work"], "five_hour").measure.utilization.get == 80);
+	assert(byId(byAgent["personal"], "five_hour").measure.utilization.get == 20);
+	assert(byId(byAgent["personal"], "five_hour").status.get == PlanUsageStatus.allowed);
+	assert(byId(byAgent["work"], "five_hour").measure.utilization.get == 80);
 }
 
 unittest
@@ -627,28 +627,28 @@ unittest
 	assert(tracker.snapshotMessages(nowUnix).length == 0);
 	assert(tracker.applyReport("personal", PlanUsageReport(null, false, expiry), MonoTime.init, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
-	assert(msg.profile == "personal");
+	assert(msg.agent == "personal");
 	assert(msg.rows.length == 0);
 	assert(msg.credential_expires_at == expiry);
 	assert(!tracker.applyReport("personal", PlanUsageReport(null, false, expiry), MonoTime.init, nowUnix, payload));
 
 	assert(tracker.applyReport("work", PlanUsageReport(null, false, expiry), MonoTime.init, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
-	assert(msg.profile == "work");
+	assert(msg.agent == "work");
 	assert(msg.credential_expires_at == expiry);
 	assert(tracker.applyReport("personal", PlanUsageReport(null, false, updatedExpiry), MonoTime.init, nowUnix, payload));
 	assert(!tracker.applyReport("personal", PlanUsageReport(null, false, ""), MonoTime.init, nowUnix, payload));
 
 	auto snapshots = tracker.snapshotMessages(nowUnix);
 	assert(snapshots.length == 2);
-	string[string] expiryByProfile;
+	string[string] expiryByAgent;
 	foreach (snapshot; snapshots)
 	{
 		msg = jsonParse!AgentUsageMessage(snapshot);
-		expiryByProfile[msg.profile] = msg.credential_expires_at;
+		expiryByAgent[msg.agent] = msg.credential_expires_at;
 	}
-	assert(expiryByProfile["personal"] == updatedExpiry);
-	assert(expiryByProfile["work"] == expiry);
+	assert(expiryByAgent["personal"] == updatedExpiry);
+	assert(expiryByAgent["work"] == expiry);
 }
 
 unittest // An older partial fills fields the newer push did not carry.

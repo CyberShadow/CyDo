@@ -329,6 +329,8 @@ Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
 Claude and Codex report plan usage in the sidebar. Codex requires a ChatGPT
 sign-in in the agent's `CODEX_HOME`. API-key sessions show no plan usage.
+Usage is tracked per agent definition. Agents that share a profile but use
+different accounts each show their own usage.
 
 Both drivers poll at session start. While the session is live, Claude
 defaults to `{turns: 1, timespan: {minutes: 20}}` and Codex defaults to

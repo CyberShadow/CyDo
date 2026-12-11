@@ -68,14 +68,14 @@ async function sendTurn(client: HarnessClient, tid: number, prompt: string) {
   await waitForTurn(client, tid, since);
 }
 
-async function usageProfile(client: HarnessClient, tid: number) {
+async function usageAgent(client: HarnessClient, tid: number) {
   return client.waitFor(
-    "Codex usage profile",
-    () => client.tasks.get(tid)?.usageProfile,
+    "Codex usage agent",
+    () => client.tasks.get(tid)?.usageAgent,
   );
 }
 
-async function usageUpdate(client: HarnessClient, profile: string, since = 0) {
+async function usageUpdate(client: HarnessClient, agent: string, since = 0) {
   const frame = await client.waitFor("Codex usage update", () =>
     client.frames
       .slice(since)
@@ -83,7 +83,7 @@ async function usageUpdate(client: HarnessClient, profile: string, since = 0) {
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === profile,
+          frame.agent === agent,
       ),
   );
   assert.ok("type" in frame && frame.type === "agent_usage");
@@ -113,8 +113,8 @@ harnessTest(
     await setCodexUsage(usageBody(twoWindows));
 
     const tid = await client.createTask(agentType, "hello");
-    const profile = await usageProfile(client, tid);
-    assert.deepEqual(rowValues(await usageUpdate(client, profile)), [
+    const agent = await usageAgent(client, tid);
+    assert.deepEqual(rowValues(await usageUpdate(client, agent)), [
       ["codex:primary", "5h", 18_000, 42, pollReset],
       ["codex:secondary", "Week", 604_800, 7, pollReset],
     ]);
@@ -140,7 +140,7 @@ harnessTest(
       "usage headers fixture codex-week",
     );
     assert.deepEqual(
-      rowValues(await usageUpdate(client, await usageProfile(client, tid))),
+      rowValues(await usageUpdate(client, await usageAgent(client, tid))),
       [["codex:primary", "Week", 604_800, 70, pushReset]],
     );
     await waitForTurn(client, tid);
@@ -166,8 +166,8 @@ harnessTest(
       ),
     );
     const tid = await client.createTask(agentType, "hello");
-    const profile = await usageProfile(client, tid);
-    const initial = await usageUpdate(client, profile);
+    const agent = await usageAgent(client, tid);
+    const initial = await usageUpdate(client, agent);
     assert.deepEqual(rowValues(initial), [
       ["codex:primary", "4h", 14_400, 41, pollReset],
       ["codex:secondary", "Week", 604_800, 7, pollReset],
@@ -176,7 +176,7 @@ harnessTest(
 
     const since = client.frames.length;
     await sendTurn(client, tid, "usage headers fixture 5h");
-    assert.deepEqual(rowValues(await usageUpdate(client, profile, since)), [
+    assert.deepEqual(rowValues(await usageUpdate(client, agent, since)), [
       ["codex:primary", "4h", 14_400, 42, pushReset],
       ["codex:secondary", "Week", 604_800, 7, pollReset],
     ]);
@@ -206,8 +206,8 @@ harnessTest(
     );
 
     const tid = await client.createTask(agentType, "hello");
-    const profile = await usageProfile(client, tid);
-    const initial = await usageUpdate(client, profile);
+    const agent = await usageAgent(client, tid);
+    const initial = await usageUpdate(client, agent);
     const row = initial.rows.find(({ id }) => id === "codex_spark:primary");
     assert.equal(row?.label, "Spark 5h");
     assert.deepEqual(row.models, [spark]);
@@ -234,7 +234,7 @@ harnessTest(
     );
     const since = client.frames.length;
     await sendTurn(client, tid, "hello");
-    assert.deepEqual(rowValues(await usageUpdate(client, profile, since)), [
+    assert.deepEqual(rowValues(await usageUpdate(client, agent, since)), [
       ["codex:primary", "5h", 18_000, 43, pollReset],
       ["codex:secondary", "Week", 604_800, 7, pollReset],
     ]);
@@ -251,7 +251,7 @@ harnessTest(
   },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "hello");
-    const profile = await usageProfile(client, tid);
+    const agent = await usageAgent(client, tid);
     await waitForTurn(client, tid);
     await sendTurn(client, tid, "hello");
 
@@ -264,7 +264,7 @@ harnessTest(
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === profile,
+          frame.agent === agent,
       ),
     );
     await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(
@@ -288,8 +288,8 @@ harnessTest(
     await waitForTurn(client, tid);
 
     await sendTurn(client, tid, "usage headers fixture codex-week");
-    const profile = await usageProfile(client, tid);
-    assert.deepEqual(rowValues(await usageUpdate(client, profile)), [
+    const agent = await usageAgent(client, tid);
+    assert.deepEqual(rowValues(await usageUpdate(client, agent)), [
       ["codex:primary", "Week", 604_800, 70, pushReset],
     ]);
 
@@ -318,7 +318,7 @@ harnessTest(
       return false;
     });
     const usage = client.frames.slice(since).flatMap((frame) =>
-      "type" in frame && frame.type === "agent_usage" && frame.profile === profile
+      "type" in frame && frame.type === "agent_usage" && frame.agent === agent
         ? rowValues(frame)
         : [],
     );

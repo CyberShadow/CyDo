@@ -219,7 +219,7 @@ harnessTest(
     assert.equal(snapshot.task.agent_name, "rr");
     assert.equal(snapshot.task.agent_bound, false);
     assert.equal(snapshot.task.driver, agentType);
-    assert.equal(snapshot.task.usage_profile, null);
+    assert.equal(snapshot.task.usage_agent, null);
     await restart(client, backend);
     assert.equal(client.tasks.get(tid)?.agentName, "rr");
     assert.equal(client.tasks.get(tid)?.agentBound, false);
@@ -286,7 +286,7 @@ for (const strategy of ["rr", "lru"] as const) {
       for (const [index, tid] of children.entries()) {
         const name = names[index]!;
         if (agentType === "claude") {
-          assert.equal(client.tasks.get(tid)?.usageProfile, profile(name));
+          assert.equal(client.tasks.get(tid)?.usageAgent, name);
         } else {
           await client.waitFor(
             `child ${tid} command sees ${name}'s environment`,
@@ -652,7 +652,7 @@ function waitForUsage(
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === profile(member) &&
+          frame.agent === member &&
           frame.rows.some(
             (entry) =>
               entry.id === window && entry.measure.utilization === utilization,
@@ -706,6 +706,45 @@ harnessTest(
     await sendTurn(client, b);
     await waitForUsage(client, "a", primaryId, 100);
     await waitForUsage(client, "b", primaryId, 100);
+    await runPooled(client, "scored", "b");
+  },
+);
+
+// Exercises Claude usage pushes from separate accounts sharing one profile.
+harnessTest(
+  "a shared-profile score pool picks the Claude token with more headroom",
+  {
+    only: ["claude"],
+    because: "Requires Claude usage pushes with an environment OAuth token",
+    cydoConfig: `default_agent: scored
+workspaces:
+  local: {root: ${workspace}}
+agents:
+  a:
+    driver: claude
+    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: pool-token-a}}
+  b:
+    driver: claude
+    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: pool-token-b}}
+  scored:
+    pool:
+      strategy: score
+      members: [a, b]
+      score_formula: |-${scoreFormula}
+`,
+    backendEnv: {
+      ANTHROPIC_API_KEY: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "",
+      HTTPS_PROXY: "http://127.0.0.1:9000",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+    },
+  },
+  async ({ client }) => {
+    await runPooled(client, "b", "b", "usage headers fixture 5h 10%");
+    await waitForUsage(client, "b", "five_hour", 10);
+    await runPooled(client, "a", "a", "usage headers fixture 5h 80%");
+    await waitForUsage(client, "a", "five_hour", 80);
     await runPooled(client, "scored", "b");
   },
 );

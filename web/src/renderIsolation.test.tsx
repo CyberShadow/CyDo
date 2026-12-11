@@ -1662,16 +1662,16 @@ it("isolates transcript rows when opening the conversation overview and streamin
   });
 });
 
-it("skips Sidebar renders for usage updates to an unselected profile", async () => {
+it("skips Sidebar renders for usage updates to an unselected agent", async () => {
   const { root, flushPublication, takeCounts } = await mountTranscript(
     "Answer",
     undefined,
     false,
     {
       tasks: [
-        taskEntry(tid, { usage_profile: "/profiles/work" }),
+        taskEntry(tid, { usage_agent: "work" }),
         taskEntry(backgroundTid, {
-          usage_profile: "/profiles/personal",
+          usage_agent: "personal",
           isProcessing: true,
         }),
       ],
@@ -1679,10 +1679,10 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
   );
   expect(takeCounts().Sidebar).toBeGreaterThan(0);
 
-  const publishUsage = (profile: string, utilization: number) => {
+  const publishUsage = (agent: string, utilization: number) => {
     connection.onControlMessage({
       type: "agent_usage",
-      profile,
+      agent,
       updated_at: 1,
       rows: [
         {
@@ -1698,13 +1698,13 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
   const usage = () =>
     root.querySelector(".sidebar .account-usage-value")?.textContent;
   await flushPublication(() => {
-    publishUsage("/profiles/work", 42);
+    publishUsage("work", 42);
   });
   expect(usage()).toBe("42%");
   takeCounts();
 
   await flushPublication(() => {
-    publishUsage("/profiles/personal", 71);
+    publishUsage("personal", 71);
   });
   expect(usage()).toBe("42%");
   expect(takeCounts().Sidebar).toBe(0);

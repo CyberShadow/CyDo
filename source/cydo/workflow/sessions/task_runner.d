@@ -486,9 +486,9 @@ struct TaskSessionRunnerHost
 {
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
-	void delegate(int, PlanUsageSource, string, string, AgentDriver) usageSessionStarted;
+	void delegate(int, PlanUsageSource, string, AgentDriver) usageSessionStarted;
 	void delegate(int) usageSessionEnded;
-	string delegate(int) usageProfileForSession;
+	string delegate(int) usageAgentForSession;
 	void delegate(int, string) observeUsageEvent;
 	void delegate(int, PlanUsageReport) observeUsageReport;
 	void delegate(int, string) observeUsageRejection;
@@ -745,7 +745,6 @@ class TaskSessionRunner
 
 	private AgentSession[int][int] resourceSessions_;
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
-	private string[ConfiguredNativeHistoryContext] usageProfiles_;
 	private ulong nextIncarnation_;
 	private LiveHistoryBinding[int] liveHistoryBindings_;
 	package(cydo) CodexForkSourceOperation[int] forkSourceOperations_;
@@ -1358,28 +1357,20 @@ class TaskSessionRunner
 		return binding !is null && binding.owner is owner ? binding : null;
 	}
 
-	void invalidateUsageProfiles()
+	string usageAgentForTask(int tid)
 	{
-		usageProfiles_.clear();
-	}
-
-	string usageProfileForTask(int tid)
-	{
-		if (host_.usageProfileForSession is null)
+		if (host_.usageAgentForSession is null)
 			return null;
-		auto task = host_.getTask(tid);
-		if (task.resource.isVirtual)
-			return usageProfileForTask(ownerTid(*task, host_.getTask));
-		if (tid in sessions_)
-			return host_.usageProfileForSession(tid);
-
 		auto td = host_.getTask(tid);
+		if (td !is null && td.resource.isVirtual)
+			return usageAgentForTask(ownerTid(*td, host_.getTask));
+		if (tid in sessions_)
+			return host_.usageAgentForSession(tid);
 		auto selected = host_.taskAgent(td);
 		auto agent = selected.agent;
 		if (selected.name.state != TaskAgentState.configured || !driverSupportsPlanUsage(agent.driver))
 			return null;
-		return usageProfileFor(ConfiguredNativeHistoryContext(selected.name.configured, td.workspace,
-			td.repoPath, taskReadOnly(td), TaskIsolationOverrides(td.overrides)), agent);
+		return selected.name.configured;
 	}
 
 	string usageModelForTask(int tid)
@@ -1387,11 +1378,11 @@ class TaskSessionRunner
 		auto td = host_.getTask(tid);
 		if (td !is null && td.resource.isVirtual)
 			return usageModelForTask(ownerTid(*td, host_.getTask));
-		if (usageProfileForTask(tid).length == 0)
+		if (usageAgentForTask(tid).length == 0)
 			return null;
 		if (auto live = tid in liveUsageBindings_)
 			return usageModelKey(live.driver, live.model).get(null);
-		assert(tid !in sessions_, "Live usage profile has no launch binding");
+		assert(tid !in sessions_, "Live usage agent has no launch binding");
 		try
 		{
 			return usageModelKey(host_.taskAgent(td).agent.driver, launchModelSpec(td).model).get(null);
@@ -1401,21 +1392,6 @@ class TaskSessionRunner
 			// A model resolution error belongs to the task's launch, not its snapshot.
 			return null;
 		}
-	}
-
-	string usageProfileFor(ConfiguredNativeHistoryContext context, Agent agent)
-	{
-		if (auto cached = context in usageProfiles_)
-			return *cached;
-
-		string profile;
-		try
-			profile = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase, host_.currentNativeHistoryEnv()).profile.root;
-		catch (Exception)
-		{
-			// A historical task can outlive the configuration needed to resolve its profile.
-		}
-		return usageProfiles_[context] = profile;
 	}
 
 	private void removeSession(int tid, bool resourcesReleased = false)
@@ -2895,8 +2871,7 @@ public:
 						host_.observeUsageRejection(tid, reason);
 				};
 			if (host_.usageSessionStarted !is null)
-				host_.usageSessionStarted(tid, source, launch.processLaunch.nativeHistoryProfile.root,
-					td.agentName, taskAgent.driver);
+				host_.usageSessionStarted(tid, source, td.agentName, taskAgent.driver);
 		}
 		if (auto perm = cast(PermissionPromptSession) session)
 		{
@@ -7934,7 +7909,7 @@ unittest // Before the driver reports a model, usage follows the resolved model 
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
-		runner.host_.usageProfileForSession = (int) => string.init;
+		runner.host_.usageAgentForSession = (int) => string.init;
 		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 
 		assert(runner.usageModelForTask(1) == "opus");
@@ -7955,7 +7930,7 @@ unittest // Launch and draft usage agree when no model is passed.
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
-		runner.host_.usageProfileForSession = (int) => string.init;
+		runner.host_.usageAgentForSession = (int) => string.init;
 
 		auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
 		assert(TaskSessionRunner.launchModelSpec("local", "claude", agent, types.byName("worker"),
@@ -8004,7 +7979,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 		unrestrictedLaunchTestSandbox(), "", scratch.path);
 	configureControllableSessionHost(runner.host_, agent);
 	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
-	runner.host_.usageProfileForSession = (int) => scratch.path;
+	runner.host_.usageAgentForSession = (int) => "claude";
 	string[] publishedModels;
 	runner.host_.publishTaskSnapshot = (int id) {
 		assert(id == tid);
@@ -8024,38 +7999,6 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	session.outputCallback(TranslatedEvent(toJson(SessionMetadataEvent(model: "claude-opus-4-8")), null));
 	assert(runner.usageModelForTask(tid) == "opus");
 	assert(publishedModels == [null, "sonnet", "opus"]);
-}
-
-unittest // A historical task's usage profile is cached even if its workspace disappears.
-{
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "cydo-usage-profile-cache", (GitMetadataLaunchFixture fixture) {
-		auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}");
-		TaskData[int] tasks;
-		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
-		tasks[1].agentName = "claude";
-		tasks[1].taskType = "worker";
-		auto agent = new LinkedWorktreeSandboxTestAgent;
-		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout);
-		auto config = runner.host_.currentConfig();
-		runner.host_.usageProfileForSession = (int tid) => string.init;
-		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
-		size_t lookups;
-		runner.host_.currentConfig = () {
-			lookups++;
-			return config;
-		};
-		auto profile = runner.usageProfileForTask(1);
-		assert(profile == buildPath(fixture.root, "claude-profile") && lookups == 1);
-
-		config.workspaces = [];
-		assert(runner.usageProfileForTask(1) == profile && lookups == 1);
-
-		runner.invalidateUsageProfiles();
-		assert(runner.usageProfileForTask(1) is null && lookups == 2);
-		assert(runner.usageProfileForTask(1) is null && lookups == 2);
-	});
 }
 
 version (unittest) package(cydo) void withShutdownTestSession(

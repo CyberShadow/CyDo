@@ -325,7 +325,7 @@ export interface TaskListEntry {
   agent_name?: string;
   driver?: string | null;
   runtime_driver?: string | null;
-  usage_profile?: string | null;
+  usage_agent?: string | null;
   usage_model?: string;
   archived?: boolean;
   archiving?: boolean;

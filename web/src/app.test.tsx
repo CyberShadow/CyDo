@@ -3,7 +3,7 @@ import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 
 import { useContext } from "preact/hooks";
 import { useTaskProjection, useTidProjection } from "./useTaskStore";
-import { paneIdentity, taskUsageProfile } from "./taskProjections";
+import { paneIdentity, taskUsageAgent } from "./taskProjections";
 
 import { TaskStore } from "./taskStore";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
@@ -346,14 +346,14 @@ vi.mock("./components/Sidebar", async (importOriginal) => {
       props: Parameters<typeof import("./components/Sidebar").Sidebar>[0],
     ) => {
       const agentUsage = useContext(actual.AgentUsageContext);
-      const profile = useTidProjection(
+      const agent = useTidProjection(
         props.activeTaskId === null ? null : Number(props.activeTaskId),
-        taskUsageProfile,
+        taskUsageAgent,
       );
       componentProps.sidebar.push({
         tasksLoading: props.tasksLoading,
         propNames: Object.keys(props),
-        accountUsage: profile ? agentUsage[profile] : undefined,
+        accountUsage: agent ? agentUsage[agent] : undefined,
       });
       return state.realSidebar ? h(actual.Sidebar, props) : null;
     },
@@ -495,10 +495,10 @@ function latest<T>(calls: T[]): T {
   return call;
 }
 
-function makeAgentUsage(profile: string, utilization: number, updatedAt = 1) {
+function makeAgentUsage(agent: string, utilization: number, updatedAt = 1) {
   return {
     type: "agent_usage" as const,
-    profile,
+    agent,
     updated_at: updatedAt,
     rows: [
       {
@@ -3477,22 +3477,22 @@ describe("missing numeric tasks", () => {
   });
 });
 
-it.each(["/profiles/work", undefined])(
-  "passes only the selected task's profile usage to the sidebar (%s)",
-  (usageProfile) => {
-    const workUsage = makeAgentUsage("/profiles/work", 42);
+it.each(["work", undefined])(
+  "passes only the selected task's usage to the sidebar (%s)",
+  (usageAgent) => {
+    const workUsage = makeAgentUsage("work", 42);
     state.agentUsage = {
       claude: makeAgentUsage("claude", 71),
-      "/profiles/work": workUsage,
+      work: workUsage,
     };
-    const active = { ...makeTaskState(41), usageProfile };
+    const active = { ...makeTaskState(41), usageAgent };
     state.activeTaskId = "41";
     state.tasks = new Map([[active.uuid, active]]);
 
     renderToString(h(App, {}));
 
     expect(latest(componentProps.sidebar).accountUsage).toEqual(
-      usageProfile ? workUsage : undefined,
+      usageAgent ? workUsage : undefined,
     );
   },
 );

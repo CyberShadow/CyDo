@@ -97,7 +97,7 @@ agents: {${agentType}: {usage_polling_period: {timespan: {hours: 1}}}}
           (frame) =>
             "type" in frame &&
             frame.type === "agent_usage" &&
-            frame.profile === initial.profile &&
+            frame.agent === initial.agent &&
             frame.updated_at === initial.updated_at &&
             frame.rows.some(
               (window) =>
@@ -246,13 +246,13 @@ agents:
       const current = client.tasks.get(tid);
       return current?.usageModel === initialModel ? current : undefined;
     });
-    assert.ok(task.usageProfile);
+    assert.ok(task.usageAgent);
     await client.waitFor(`shared and ${scopedLabel} limits`, () =>
       client.frames.some(
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === task.usageProfile &&
+          frame.agent === task.usageAgent &&
           frame.rows.some((row) => row.id === sharedRowId) &&
           frame.rows.some(
             (row) =>
@@ -406,8 +406,8 @@ harnessTest(
     );
     const running = client.tasks.get(tid);
     assert.ok(running);
-    const { sessionInfo, usageModel, usageProfile } = running;
-    assert.ok(usageProfile);
+    const { sessionInfo, usageModel, usageAgent } = running;
+    assert.ok(usageAgent);
     const model = sessionInfo?.model;
     const expectedModel =
       agentType === "claude"
@@ -439,13 +439,13 @@ harnessTest(
       assert.equal(snapshot?.agent_name, agentName);
       assert.equal(snapshot.alive, true);
       assert.equal(snapshot.usage_model, usageModel);
-      assert.equal(snapshot.usage_profile, usageProfile);
+      assert.equal(snapshot.usage_agent, usageAgent);
       assert.equal(fresh.connected, true);
 
       const existing = client.tasks.get(tid);
       assert.equal(existing?.alive, true);
       assert.equal(existing.usageModel, usageModel);
-      assert.equal(existing.usageProfile, usageProfile);
+      assert.equal(existing.usageAgent, usageAgent);
       assert.equal(client.connected, true);
     } finally {
       fresh.close();
@@ -831,5 +831,65 @@ harnessTest(
     assert.ok(init && "event" in init && init.event.type === "session/init");
     assert.equal(init.event.model, "claude-fable-5-2");
     assert.equal(client.tasks.get(tid)?.usageModel, "opus");
+  },
+);
+
+// Two agents sharing one profile keep separate usage.
+harnessTest(
+  "agents sharing a profile keep separate usage",
+  {
+    only: ["claude", "codex"],
+    because: "Requires plan usage from Claude or Codex",
+    backendEnv: { ...backendEnv, OPENAI_API_KEY: "" },
+    cydoConfig: (agentType) => `default_agent: x
+workspaces:
+  local: {root: /tmp/cydo-test-workspace}
+agents:
+  y: {driver: ${agentType}}
+  x:
+    driver: ${agentType}
+    usage_polling_period: never
+${agentType === "claude" ? "    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: shared-usage-x}}" : ""}
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    // Both agents inherit the same profile from the harness config.
+    if (agentType === "claude") {
+      await configureUsage(backend.env.CLAUDE_CONFIG_DIR!, 17, 18_000);
+    } else {
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+      await setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(codexUsageWindow(17, 300)),
+        credits: null,
+        additional_rate_limits: null,
+      });
+    }
+
+    const usage = (agent: string, utilization: number) =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agent_usage" &&
+          frame.agent === agent &&
+          frame.rows.some((row) => row.measure.utilization === utilization),
+      );
+
+    const y = await client.createTask("y", "hello");
+    await waitForSuccessfulTurn(client, y);
+    await client.waitFor("y's 17% usage", () => usage("y", 17));
+
+    const x = await client.createTask("x", "usage headers fixture 5h");
+    await waitForSuccessfulTurn(client, x);
+    await client.waitFor("x's 42% usage", () => usage("x", 42));
+
+    assert.equal(client.tasks.get(x)?.usageAgent, "x");
+    assert.equal(client.tasks.get(y)?.usageAgent, "y");
+    assert.equal(usage("y", 42), false, "x's report must not reach y");
+    const rows = taskView(client, y).locator(
+      ".sidebar-account .account-usage-row",
+    );
+    await expect(rows).toHaveCount(1);
+    await expect(rows.locator(".account-usage-value")).toHaveText("17%");
   },
 );

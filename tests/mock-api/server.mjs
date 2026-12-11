@@ -1643,11 +1643,13 @@ function findOriginalUserText(messages) {
 
 function usageTestHeadersForText(userText) {
   if (typeof userText !== "string") return {};
-  if (/usage headers fixture 5h/i.test(userText)) {
+  const fiveHour = /usage headers fixture 5h(?: (\d{1,2}|100)%)?/i.exec(userText);
+  if (fiveHour) {
     return {
       "anthropic-ratelimit-unified-status": "allowed_warning",
       "anthropic-ratelimit-unified-representative-claim": "five_hour",
-      "anthropic-ratelimit-unified-5h-utilization": "0.42",
+      "anthropic-ratelimit-unified-5h-utilization": fiveHour[1] === undefined
+        ? "0.42" : String(Number(fiveHour[1]) / 100),
       "anthropic-ratelimit-unified-5h-reset": "2000000000",
       "anthropic-ratelimit-unified-5h-surpassed-threshold": "0.25",
     };

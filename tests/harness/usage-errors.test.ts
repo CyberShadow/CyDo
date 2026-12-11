@@ -40,11 +40,11 @@ async function waitForSuccessfulTurn(
   await client.waitForTurnIdle(
     tid,
     undefined,
-    (task) => task.alive && Boolean(task.usageProfile),
+    (task) => task.alive && Boolean(task.usageAgent),
   );
-  const profile = client.tasks.get(tid)?.usageProfile;
-  assert.ok(profile);
-  return profile;
+  const agent = client.tasks.get(tid)?.usageAgent;
+  assert.ok(agent);
+  return agent;
 }
 
 // Claude needs a malformed OAuth window and Codex propagates a ChatGPT HTTP error.
@@ -81,13 +81,13 @@ harnessTest(
     }
 
     const tid = await client.createTask(agentType, "hello");
-    const profile = await waitForSuccessfulTurn(client, tid);
-    await client.waitFor("usage refresh failure for the active profile", () =>
+    const agent = await waitForSuccessfulTurn(client, tid);
+    await client.waitFor("usage refresh failure for the active agent", () =>
       client.frames.some(
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === profile &&
+          frame.agent === agent &&
           frame.error?.includes(failure),
       ),
     );
@@ -115,7 +115,7 @@ harnessTest(
           (frame) =>
             "type" in frame &&
             frame.type === "agent_usage" &&
-            frame.profile === profile &&
+            frame.agent === agent &&
             frame.error === undefined &&
             frame.rows.some(
               (row) => row.id === rowId && row.measure.utilization === 5,
@@ -150,7 +150,7 @@ agents:
     );
     writeFileSync(backendLog, "");
     const tid = await client.createTask(agentType, "hello");
-    const profile = await waitForSuccessfulTurn(client, tid);
+    const agent = await waitForSuccessfulTurn(client, tid);
     const secondTurn = client.frames.length;
     client.sendMessage(tid, "hello again");
     await waitForSuccessfulTurn(client, tid, secondTurn);
@@ -172,7 +172,7 @@ agents:
     await client.reloadHistory(tid);
     assert.ok(
       !readFileSync(backendLog, "utf8").includes(
-        `Plan usage refresh for ${profile}:`,
+        `Plan usage refresh for ${agent}:`,
       ),
     );
     assert.ok(
@@ -180,7 +180,7 @@ agents:
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
-          frame.profile === profile,
+          frame.agent === agent,
       ),
     );
     await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(

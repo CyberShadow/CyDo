@@ -2948,7 +2948,7 @@ struct TaskListEntry
 	string agent_name;
 	string driver;
 	string runtime_driver;
-	string usage_profile;
+	string usage_agent;
 	@JSONOptional string usage_model;
 	bool archived;
 	bool archiving;  // true while an archive/unarchive transition is in progress

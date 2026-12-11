@@ -626,7 +626,7 @@ describe("Connection client behavior", () => {
     conn.onControlMessage = controls;
     const usage: AgentUsageMessage = {
       type: "agent_usage",
-      profile: "/tmp/claude",
+      agent: "claude",
       updated_at: 1715702400,
       rows: [
         {

@@ -12,6 +12,8 @@ Cases listed under "Must be handled" are real and in scope.
 
 ## Agent processes (all agents)
 
+- **An agent definition is one account.** Use separate agent definitions for
+  separate accounts.
 - **CyDo owns the session.** While CyDo runs an agent process for a session,
   only that process writes the agent's session files. CyDo itself rewrites
   them only when no process owns them. Another writer (e.g. a user running the
