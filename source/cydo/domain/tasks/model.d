@@ -419,8 +419,11 @@ struct HistoryStore
 	import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
 	private ulong generation_;
 	package(cydo) ContextOrder contextOrder;
+	/// A generation identifies a replay. After it changes, replay from scratch.
+	/// The replayed content may differ even within the same conversation lineage.
 	@property ulong generation() const { return generation_; }
 	private ulong lineage_;
+	/// The identity of the conversation, independent of any particular replay.
 	@property ulong lineage() const { return lineage_; }
 	@property Watermark watermark() const { return watermark_; }
 private:
@@ -784,6 +787,10 @@ public:
 		reload(wm);
 	}
 
+	/// Start a new replay generation within the current lineage. For replay
+	/// guarantees, releasing idle history is equivalent to restarting the
+	/// backend for this task. Anything a restart could change or drop may
+	/// change or disappear on the next replay.
 	void reload(Watermark wm)
 	{
 		RetainedEvent[] retained;

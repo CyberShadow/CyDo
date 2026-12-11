@@ -82,6 +82,7 @@ struct HistoryEventPipelineHost
 	string[] delegate() configuredAgentNames;
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 	bool delegate(int tid) latchClaudeHistoryRejection;
+	void delegate(int tid) onHistoryQueueDrained;
 	void delegate(int tid, Data data) sendToSubscribed;
 	void delegate(WebSocketAdapter origin, int tid, Data data, bool publishLive) sendBrowserSubmissionReceipt;
 	bool delegate(WebSocketAdapter ws, int tid) isSubscribed;
@@ -370,6 +371,11 @@ class HistoryEventPipeline
 		resourceLoads_.remove(tid);
 	}
 
+	bool hasPendingHistory(int tid)
+	{
+		return tid in historyQueues_ || tid in resourceLoads_;
+	}
+
 	private void drainHistoryQueue(int tid, HistoryQueue queue, Exception loadFailure = null)
 	{
 		if (queue.draining || queue.completingDriverLoad || queue.pending.length == 0)
@@ -383,6 +389,8 @@ class HistoryEventPipeline
 				if (auto td = host_.getTask(tid))
 					td.history.onReset = null;
 				historyQueues_.remove(tid);
+				if (host_.onHistoryQueueDrained !is null)
+					host_.onHistoryQueueDrained(tid);
 			}
 		}
 
