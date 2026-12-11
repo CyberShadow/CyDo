@@ -61,6 +61,7 @@ interface PlanUsageSource
 	@property void onPlanUsageRejected(void delegate(string reason) callback);
 	Promise!PlanUsageReport requestPlanUsage();
 	@property bool planUsageAvailable();
+	@property string planUsageUnsupportedReason();
 }
 
 class PlanUsageSourceClosed : Exception

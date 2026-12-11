@@ -41,6 +41,7 @@ class PlanUsageService
 		PlanUsageSource source;
 		string agentName;
 		MonoTime registeredAt;
+		bool pollable;
 	}
 
 	private Registration[int] sessions_;
@@ -70,10 +71,17 @@ class PlanUsageService
 		if (previous.length > 0 && previous != agentName)
 			sessionEnded(tid);
 
-		sessions_[tid] = Registration(source, agentName, now_());
+		auto reason = source.planUsageUnsupportedReason;
+		sessions_[tid] = Registration(source, agentName, now_(), reason is null);
 		if (agentName !in schedules_)
 			schedules_[agentName] = new RefreshSchedule(agentName, driver);
 		auto schedule = schedules_[agentName];
+		if (reason !is null)
+		{
+			auto nowUnix = nowUnix_();
+			publishObservation(tracker_.recordUnavailable(agentName, reason, nowUnix), nowUnix);
+			return;
+		}
 		auto period = periodForAgent(schedule.agentName, schedule.driver);
 		if (source.planUsageAvailable && !period.disabled && !schedule.inFlight)
 			send(agentName, schedule, source, period);
@@ -109,7 +117,7 @@ class PlanUsageService
 	void observeEvent(int tid, string translated)
 	{
 		auto registration = tid in sessions_;
-		if (registration is null)
+		if (registration is null || !registration.pollable)
 			return;
 
 		auto event = translatedEventHead(translated);
@@ -185,7 +193,7 @@ class PlanUsageService
 	{
 		Registration* latest;
 		foreach (ref session; sessions_)
-			if (session.agentName == agentName && session.source.planUsageAvailable
+			if (session.agentName == agentName && session.pollable && session.source.planUsageAvailable
 				&& (latest is null || session.registeredAt >= latest.registeredAt))
 				latest = &session;
 		return latest is null ? null : latest.source;
@@ -347,6 +355,8 @@ version (unittest)
 		Promise!PlanUsageReport pending;
 
 		@property bool planUsageAvailable() { return running; }
+		string unsupportedReason;
+		@property string planUsageUnsupportedReason() { return unsupportedReason; }
 		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
 		@property void onPlanUsageRejected(void delegate(string) callback) {}
 
@@ -1111,4 +1121,53 @@ unittest // Codex's default refreshes at startup and on the timer.
 	source.pending.fulfill(PlanUsageReport.init);
 	drainNextTicks();
 	assert(fixture.delay == 20.minutes);
+}
+
+unittest // An unsupported registration replaces old usage until a supported source reports again.
+{
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{agy: {usage_polling_period: {turns: 1, timespan: {seconds: 2}}}}");
+	enum reason = "agy can only report quota for its default profile";
+
+	auto supported = new TestUsageSource;
+	fixture.service.sessionStarted(1, supported, "agy", AgentDriver.agy);
+	supported.settle();
+	assert(fixture.service.rowsFor("agy", fixture.nowUnix).length == 1);
+	fixture.service.sessionEnded(1);
+	assert(fixture.timer is null);
+	auto priorArms = fixture.arms;
+
+	auto first = new TestUsageSource;
+	first.unsupportedReason = reason;
+	fixture.service.sessionStarted(2, first, "agy", AgentDriver.agy);
+	assert(fixture.broadcasts.length == 2);
+	auto message = parseJSON(fixture.broadcasts[$ - 1]);
+	assert(message["agent"].str == "agy" && message["rows"].array.length == 0);
+	assert(message["error"].str == reason);
+	assert(fixture.service.snapshotMessages() == fixture.broadcasts[$ - 1 .. $]);
+	assert(fixture.service.rowsFor("agy", fixture.nowUnix).length == 0);
+
+	auto second = new TestUsageSource;
+	second.unsupportedReason = reason;
+	fixture.now += 3.seconds;
+	fixture.nowUnix += 3;
+	fixture.service.sessionStarted(3, second, "agy", AgentDriver.agy);
+	fixture.service.observeEvent(2, `{"type":"turn/result"}`);
+	fixture.service.observeEvent(3, `{"type":"turn/result"}`);
+	assert(fixture.broadcasts.length == 2);
+	assert(fixture.arms == priorArms && first.requests == 0 && second.requests == 0);
+
+	fixture.service.sessionEnded(2);
+	fixture.service.sessionEnded(3);
+	auto recovered = new TestUsageSource;
+	fixture.service.sessionStarted(4, recovered, "agy", AgentDriver.agy);
+	recovered.settle("seven_day");
+	assert(fixture.broadcasts.length == 3);
+	auto fresh = parseJSON(fixture.broadcasts[$ - 1]);
+	assert("error" !in fresh && fresh["rows"].array.length == 1);
+	assert(fixture.service.snapshotMessages() == fixture.broadcasts[$ - 1 .. $]);
+	auto freshRows = fixture.service.rowsFor("agy", fixture.nowUnix);
+	assert(freshRows.length == 1 && freshRows[0].row.id == "seven_day");
 }

@@ -1230,6 +1230,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	@property void onPlanUsageRejected(void delegate(string)) {}
 	@property bool planUsageAvailable() { return !inputClosed; }
 
+	@property string planUsageUnsupportedReason()
+	{
+		auto home = effectiveChildEnvValue(launch_.sandbox, "HOME");
+		return launch_.nativeHistoryProfile.root == buildPath(home.value, launch_.nativeHistoryRule.homeRelativeDefault)
+			? null : "agy can only report quota for its default profile";
+	}
+
 	Promise!PlanUsageReport requestPlanUsage()
 	{
 		if (!planUsageAvailable)
@@ -2555,6 +2562,34 @@ version (unittest) private final class AgyLifecycleFixture
 		const(bool[string]) turnIds() { return null; }
 		return agent.loadHistory("R", launch.nativeHistoryProfile, owner, &turnIds,
 			() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init));
+	}
+}
+
+@("Antigravity reports quota only for its effective HOME profile")
+unittest
+{
+	import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
+
+	auto scratch = TestDir("agy-usage-profile");
+	auto defaultRoot = buildPath(scratch.path, ".gemini/antigravity-cli");
+	auto customRoot = buildPath(scratch.path, "custom");
+	foreach (root; [null, customRoot, defaultRoot])
+	{
+		auto f = new AgyLifecycleFixture(scratch.path);
+		f.launch.sandbox.env["HOME"] = scratch.path;
+		f.launch.sandbox.isolate_environment = true;
+		f.launch.nativeHistoryRule = f.agent.nativeHistoryRule;
+		if (root !is null)
+			f.launch.sandbox.env[f.launch.nativeHistoryRule.profileEnvName] = root;
+		f.launch.nativeHistoryProfile = resolveNativeHistoryProfile(f.launch.sandbox, f.launch.nativeHistoryRule);
+
+		f.start();
+		auto usage = cast(PlanUsageSource) f.session;
+		assert(usage.planUsageUnsupportedReason == (root == customRoot
+			? "agy can only report quota for its default profile" : null));
+		f.session.end(EndMode.terminate);
+		socketManager.loop();
+		assert(f.spawns.length == 0);
 	}
 }
 

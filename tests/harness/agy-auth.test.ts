@@ -3,7 +3,7 @@ import { appendFileSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
-import { messageListView } from "../../web/src/headless/render";
+import { messageListView, taskView } from "../../web/src/headless/render";
 import { readGeminiRequests } from "../lib/gemini-capture";
 import { harnessTest } from "../lib/harness";
 
@@ -165,6 +165,48 @@ workspaces:
     assert.deepEqual(
       [...new Set(requests.map(({ route }) => route))],
       ["cloud-code"],
+    );
+  },
+);
+
+const usageLog = "/tmp/cydo-agy-usage.log";
+
+// agy usage reads only the default profile.
+harnessTest(
+  "agy reports usage as unavailable for a non-default profile",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's default-profile-only usage report",
+    backendLogPath: usageLog,
+  },
+  async ({ client, agentType, backend }) => {
+    const reply = "Antigravity Usage Marker";
+    const tid = await client.createTask(
+      agentType,
+      `Please reply with "${reply}"`,
+    );
+    await waitForReply(client, tid, reply);
+    await client.waitFor("Antigravity usage is unavailable", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agent_usage" &&
+          frame.agent === agentType &&
+          frame.rows.length === 0 &&
+          /default profile/.test(frame.error ?? ""),
+      ),
+    );
+    await expect(
+      taskView(client, tid).locator(".sidebar-account .account-usage-error"),
+    ).toHaveText(
+      "usage unavailable: agy can only report quota for its default profile",
+    );
+
+    client.disconnect();
+    await backend.stop();
+    assert.doesNotMatch(
+      readFileSync(usageLog, "utf8"),
+      /agent process spawned: agy-usage/,
     );
   },
 );

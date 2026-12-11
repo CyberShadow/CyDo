@@ -7963,6 +7963,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 		@property void onPlanUsageRejected(void delegate(string) callback) {}
 		Promise!PlanUsageReport requestPlanUsage() { assert(0, "Unexpected usage poll"); }
 		@property bool planUsageAvailable() { return false; }
+		@property string planUsageUnsupportedReason() { return null; }
 	}
 
 	enum tid = 1;

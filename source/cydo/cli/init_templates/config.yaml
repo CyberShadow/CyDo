@@ -776,7 +776,8 @@ workspaces: {}
 
 ## usage_polling_period
 ## Purpose: Refresh account usage through running sessions with plan usage
-##   support (Claude, and Codex signed in with ChatGPT). The first poll runs
+##   support (Claude, Codex signed in with ChatGPT, and Antigravity on its
+##   default profile). The first poll runs
 ##   at session start. Usage is tracked per agent definition, so agents that
 ##   share a profile but use different accounts each show their own usage.
 ## Type: Mapping with turns (positive completed-turn count) and/or timespan

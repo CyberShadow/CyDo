@@ -1857,6 +1857,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		planUsageRejectedHandler_ = callback;
 	}
 
+	@property string planUsageUnsupportedReason() { return null; }
+
 	@property bool planUsageAvailable()
 	{
 		return !inputClosed;

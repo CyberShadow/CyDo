@@ -2473,6 +2473,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		planUsageHandler_ = callback;
 	}
 
+	@property string planUsageUnsupportedReason() { return null; }
+
 	@property bool planUsageAvailable()
 	{
 		return alive && !inputClosed;

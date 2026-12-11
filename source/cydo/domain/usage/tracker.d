@@ -145,6 +145,18 @@ class AgentUsageTracker
 		return toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 	}
 
+	string recordUnavailable(string agent, string reason, long nowUnix)
+	{
+		auto state = &usageByAgent.require(agent);
+		auto error = UsageError(reason, PlanUsageObservation.poll);
+		if (state.rows.length == 0 && state.credentialExpiresAt.length == 0
+			&& !state.error.isNull && state.error.get == error)
+			return null;
+
+		*state = AgentUsage(updatedAt: nowUnix, error: Nullable!UsageError(error));
+		return toJson(buildAgentUsageMessage(agent, *state, nowUnix));
+	}
+
 	bool applyReport(string agent, PlanUsageReport report, MonoTime observedAt, long nowUnix,
 		out string payload, PlanUsageObservation observation = PlanUsageObservation.poll)
 	{
