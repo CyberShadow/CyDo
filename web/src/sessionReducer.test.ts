@@ -349,7 +349,7 @@ describe("task diagnostic reducer", () => {
 
     expect(next.messages).toHaveLength(2);
     expect(next.messages[1]).toMatchObject({
-      id: "task-diagnostic-2",
+      id: "task-diagnostic-0-17",
       type: "diagnostic",
       diagnostic: {
         severity: "error",
@@ -388,12 +388,12 @@ describe("task diagnostic reducer", () => {
 
     const next = reduceMessage(started, diagnostic, 18, 123457);
     const assistant = next.messages[0]!;
-    const block = next.blocks.get("diagnostic-2");
+    const block = next.blocks.get("diagnostic-0-18");
 
     expect(assistant).toMatchObject({
       type: "assistant",
       streaming: true,
-      blockIds: ["streaming-1:text-1", "diagnostic-2"],
+      blockIds: ["streaming-local-1:text-1", "diagnostic-0-18"],
       nextCreationOrder: 2,
       rawSource: [
         expect.objectContaining({ type: "item/started" }),
@@ -402,7 +402,7 @@ describe("task diagnostic reducer", () => {
       seq: 18,
     });
     expect(block).toMatchObject({
-      itemId: "diagnostic-2",
+      itemId: "diagnostic-0-18",
       type: "diagnostic",
       text: diagnostic.body,
       severity: diagnostic.severity,
@@ -1014,7 +1014,7 @@ describe("live user echo reconciliation", () => {
     expect(echoed.messages).toHaveLength(2);
     expect(echoed.messages[0]).toBe(state.messages[0]);
     expect(echoed.messages[1]).toMatchObject({
-      id: "user-echo-2",
+      id: "user-echo-0-47",
       pending: true,
       uuid: nativeUuid,
       seq: replaySeq,
@@ -1035,7 +1035,7 @@ describe("live user echo reconciliation", () => {
     );
     expect(echoed.messages).toHaveLength(2);
     expect(echoed.messages[0]).toBe(placeholder);
-    expect(echoed.messages[1]?.id).toBe("user-echo-2");
+    expect(echoed.messages[1]?.id).toBe("user-echo-0-47");
   });
 
   it.each([true, false])(
@@ -1669,7 +1669,7 @@ describe("tracked file edits", () => {
     expect(impexp?.edits).toEqual([
       {
         toolUseId: "bash-edit-diff-1",
-        messageId: "streaming-1",
+        messageId: "streaming-0-0",
         filePath: "/workspace/source/btdu/impexp.d",
         type: "edit",
         op: "update",
@@ -1683,7 +1683,7 @@ describe("tracked file edits", () => {
     expect(paths?.edits).toEqual([
       {
         toolUseId: "bash-edit-diff-1",
-        messageId: "streaming-1",
+        messageId: "streaming-0-0",
         filePath: "/workspace/source/btdu/paths.d",
         type: "edit",
         op: "update",
@@ -2198,20 +2198,24 @@ describe("task diagnostic streaming sequence", () => {
     expect(assistant).toMatchObject({
       type: "assistant",
       streaming: false,
-      blockIds: ["streaming-1:text-1", "diagnostic-2", "streaming-1:text-2"],
+      blockIds: [
+        "streaming-0-0:text-1",
+        "diagnostic-0-2",
+        "streaming-0-0:text-2",
+      ],
       nextCreationOrder: 3,
     });
-    expect(next.blocks.get("streaming-1:text-1")).toMatchObject({
+    expect(next.blocks.get("streaming-0-0:text-1")).toMatchObject({
       text: "First output",
       completed: true,
       creationOrder: 0,
     });
-    expect(next.blocks.get("diagnostic-2")).toMatchObject({
+    expect(next.blocks.get("diagnostic-0-2")).toMatchObject({
       type: "diagnostic",
       completed: true,
       creationOrder: 1,
     });
-    expect(next.blocks.get("streaming-1:text-2")).toMatchObject({
+    expect(next.blocks.get("streaming-0-0:text-2")).toMatchObject({
       text: "Second output",
       completed: true,
       creationOrder: 2,
@@ -3740,12 +3744,14 @@ describe("agent context ownership", () => {
     events: readonly AgnosticEvent[],
     start = 0,
     assistantOrigin?: number,
+    omitContext = false,
   ) {
     return events.slice(start).reduce(
       (state, event, index) => {
         const seq = start + index;
         if (event.type !== "agent/context")
           return reduceMessage(state, event, seq);
+        if (omitContext) return state;
         const origin = (id: string, kind: "tool" | "message") => {
           for (let base = seq - 1; base >= 0; base--) {
             const prior = events[base]!;
@@ -4136,9 +4142,7 @@ describe("agent context ownership", () => {
       contextRecords: [toolRecord],
     });
     expect(shape(withContext)).toEqual(
-      shape(
-        replay(capturedLog.filter((event) => event.type !== "agent/context")),
-      ),
+      shape(replay(capturedLog, 0, undefined, true)),
     );
   });
 

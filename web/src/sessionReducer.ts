@@ -3,6 +3,7 @@
 // Mutate only values owned by the current write batch, acquiring the parent
 // before replacing a child. Acquire ownership at the point of writing.
 
+import { mintMessageId } from "./messageId";
 import {
   validateHistoryReferences,
   type HistoryReferences,
@@ -259,7 +260,7 @@ function reduceParseError(
   seq?: number,
 ): SessionState {
   const t = b.object(s);
-  const id = `parse-error-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "parse-error", seq);
   t.messages = b.array(t.messages);
   t.messages.push(
     b.adopt<DisplayMessage>({
@@ -324,7 +325,7 @@ function reduceSessionMetadata(
   }
   const t = b.object(s);
   const metadataMsg = b.adopt<DisplayMessage>({
-    id: `metadata-${++t.msgIdCounter}`,
+    id: mintMessageId(t, "metadata", seq),
     type: "system" as const,
     subtype: "metadata" as const,
     content: [],
@@ -346,7 +347,7 @@ function reduceSystemInit(
 ): SessionState {
   const t = reduceSessionInitBootstrap(b, s, msg);
   const initMsg = b.adopt<DisplayMessage>({
-    id: `init-${++t.msgIdCounter}`,
+    id: mintMessageId(t, "init", seq),
     type: "system" as const,
     subtype: "init" as const,
     content: [],
@@ -415,7 +416,7 @@ function reduceStopHookSummary(
   const text = `${prefix}: ${summary}`;
 
   const t = b.object(s);
-  const id = `stop-hook-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "stop-hook", seq);
   t.messages = b.array(t.messages);
   t.messages.push(
     b.adopt<DisplayMessage>({
@@ -437,7 +438,7 @@ function reduceCompactBoundary(
   seq?: number,
 ): SessionState {
   const t = b.object(s);
-  const id = `compact-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "compact", seq);
   const cm = msg.compact_metadata;
   t.messages = b.array(t.messages);
   t.messages.push(
@@ -801,7 +802,7 @@ function reduceTaskLifecycle(
     return updateStandaloneTask(b, s, standalone!, msg, undefined, seq);
 
   const t = b.object(s);
-  const id = `task-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "task", seq);
   let text: string;
   if (msg.type === "task/started") {
     const desc = msg.description || msg.task_id;
@@ -906,7 +907,7 @@ function reduceSummary(
   seq?: number,
 ): SessionState {
   const t = b.object(s);
-  const id = `summary-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "summary", seq);
   t.messages = b.array(t.messages);
   t.messages.push(
     b.adopt<DisplayMessage>({
@@ -925,7 +926,7 @@ export function reduceRateLimit(
   msg: RateLimitEventMessage,
   seq?: number,
 ): SessionState {
-  const id = `ratelimit-${++s.msgIdCounter}`;
+  const id = mintMessageId(s, "ratelimit", seq);
   return {
     ...s,
     messages: [
@@ -1272,7 +1273,7 @@ function reduceResultMessage(
     t.streamingMessageCount--;
   }
 
-  const id = `result-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "result", seq);
   const resultExtraFields = getExtras(msg);
   t.sessionStatus = null;
   t.compactOutputChars = null;
@@ -1357,7 +1358,7 @@ function getOrCreateStreamingMessage(
   const i = findStreamingMessage(s, parentToolUseId);
   if (i >= 0) return i;
   const placeholder = b.adopt<DisplayMessage>({
-    id: `streaming-${++s.msgIdCounter}`,
+    id: mintMessageId(s, "streaming", seq),
     type: "assistant",
     originSeq: seq,
     content: [],
@@ -1530,7 +1531,7 @@ function reduceItemStartedUserMessage(
 
   // The echo inherits the render identity of the single row it reconciles.
   state = b.object(state);
-  const id = reconciled?.id ?? `user-echo-${++state.msgIdCounter}`;
+  const id = reconciled?.id ?? mintMessageId(state, "user-echo", seq);
   if (event.pending) {
     const echoMsg = b.adopt<DisplayMessage>({
       id,
@@ -2204,7 +2205,7 @@ function reduceStderr(
   }
 
   const t = b.object(s);
-  const id = `stderr-${++t.msgIdCounter}`;
+  const id = mintMessageId(t, "stderr", seq);
   t.lastStderrRowId = id;
   t.messages = b.array(t.messages);
   t.messages.push(
@@ -2293,7 +2294,7 @@ function reduceTaskDiagnostic(
     }
     const creationOrder = updated.nextCreationOrder ?? 0;
     updated.nextCreationOrder = creationOrder + 1;
-    const itemId = `diagnostic-${++t.msgIdCounter}`;
+    const itemId = mintMessageId(t, "diagnostic", seq);
     t.blocks = b.map(t.blocks);
     t.blocks.set(
       itemId,
@@ -2318,7 +2319,7 @@ function reduceTaskDiagnostic(
   t.messages = b.array(t.messages);
   t.messages.push(
     b.adopt<DisplayMessage>({
-      id: `task-diagnostic-${++t.msgIdCounter}`,
+      id: mintMessageId(t, "task-diagnostic", seq),
       type: "diagnostic",
       content: [{ type: "text", text: msg.body }],
       diagnostic: {
@@ -2381,7 +2382,7 @@ function reduceEvent(
       return reduceTaskDiagnostic(b, s, msg, seq, ts);
     case "agent/command_output": {
       const t = b.object(s);
-      const id = `command-output-${++t.msgIdCounter}`;
+      const id = mintMessageId(t, "command-output", seq);
       t.blocks = b.map(t.blocks);
       t.blocks.set(
         id,
@@ -2495,7 +2496,7 @@ function reduceEvent(
 
     case "control/response": {
       const t = b.object(s);
-      const id = `control-response-${++t.msgIdCounter}`;
+      const id = mintMessageId(t, "control-response", seq);
       t.messages = b.array(t.messages);
       t.messages.push(
         b.adopt<DisplayMessage>({
@@ -2533,7 +2534,7 @@ function reduceEvent(
         const creationOrder = updated.nextCreationOrder ?? 0;
         updated.nextCreationOrder = creationOrder + 1;
 
-        const itemId = `unrecognized-${++t.msgIdCounter}`;
+        const itemId = mintMessageId(t, "unrecognized", seq);
         const block: Block = {
           itemId,
           type: "unrecognized",

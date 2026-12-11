@@ -1,4 +1,5 @@
 import { serverEndpoints } from "./serverEndpoints";
+import { browserSubmissionMessageId } from "./messageId";
 import { ordinaryDraftIndicatorPresent } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
@@ -1678,16 +1679,14 @@ export function useTaskManager(
         return false;
       }
       const current = liveStates.get(uuid)!;
-      const msgIdCounter = current.msgIdCounter + 1;
       const updated = insertOptimisticUserInput(
         {
           ...current,
-          msgIdCounter,
           isProcessing: true,
           suggestions: undefined,
         },
         {
-          id: `opt-${msgIdCounter}`,
+          id: browserSubmissionMessageId(nonce),
           nonce,
           content: displayContent,
           outboxWriteFailed: !sent.stored,

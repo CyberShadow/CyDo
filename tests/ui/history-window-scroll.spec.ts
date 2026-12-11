@@ -97,6 +97,28 @@ test("keeps the visible reply stationary while loading earlier history", async (
   const anchoring = () =>
     list.evaluate((element) => getComputedStyle(element).overflowAnchor);
 
+  const visibleReply = async () => {
+    let text: string | null | undefined;
+    await expect
+      .poll(async () => {
+        text = await replies.evaluateAll(
+          (elements) =>
+            elements.find((element) => {
+              const viewport = element
+                .closest(".message-list")!
+                .getBoundingClientRect();
+              const reply = element.getBoundingClientRect();
+              return (
+                reply.top >= viewport.top && reply.bottom <= viewport.bottom
+              );
+            })?.textContent,
+        );
+        return text;
+      })
+      .toBeTruthy();
+    return assistantText(page, text!);
+  };
+
   for (const action of ["more", "all"] as const) {
     const button = row.getByTestId(`history-load-${action}`);
     await expect(button).toBeEnabled();
@@ -109,18 +131,7 @@ test("keeps the visible reply stationary while loading earlier history", async (
       ),
     ).toBeGreaterThan(0);
     await expect.poll(anchoring).toBe("auto");
-    const anchorText = await replies.evaluateAll(
-      (elements) =>
-        elements.find((element) => {
-          const viewport = element
-            .closest(".message-list")!
-            .getBoundingClientRect();
-          const reply = element.getBoundingClientRect();
-          return reply.top >= viewport.top && reply.bottom <= viewport.bottom;
-        })?.textContent,
-    );
-    expect(anchorText).toBeTruthy();
-    const anchor = assistantText(page, anchorText!);
+    const anchor = await visibleReply();
     const beforeCount = await replies.count();
 
     async function sample(stage: string) {
@@ -183,6 +194,65 @@ test("keeps the visible reply stationary while loading earlier history", async (
       await expect(assistantText(page, markers[0])).toHaveCount(0);
     }
   }
+  await page.reload();
+  await expect(row.getByTestId("history-load-more")).toBeEnabled();
+  const overview = page.getByRole("complementary", {
+    name: "Conversation overview",
+  });
+  await page
+    .getByRole("button", { name: "Conversation overview", exact: true })
+    .click();
+  await expect(overview).toBeVisible();
+
+  const loadMore = row.getByTestId("history-load-more");
+  const loadAll = row.getByTestId("history-load-all");
+  const beforeMoreCount = await replies.count();
+  historyRequests.hold();
+  await loadMore.click();
+  await expect(row.locator(".session-loading-progress")).toBeVisible();
+  await historyRequests.release();
+  await expect.poll(() => replies.count()).toBeGreaterThan(beforeMoreCount);
+  await expect(loadAll).toBeEnabled();
+  await expect(assistantText(page, markers[0])).toHaveCount(0);
+
+  const scrollTop = () => list.evaluate((element) => element.scrollTop);
+  await list.evaluate((element) => {
+    element.scrollTop = -element.scrollHeight;
+  });
+  historyRequests.hold();
+  await loadAll.click();
+  await expect(row.locator(".session-loading-progress")).toBeVisible();
+
+  const beforeWheel = await scrollTop();
+  await list.hover({ position: { x: 30, y: 80 } });
+  await page.mouse.wheel(0, 60);
+  await expect.poll(scrollTop).toBeGreaterThan(beforeWheel);
+  const reference = await visibleReply();
+  await reference.evaluate((element) => {
+    Reflect.set(element, "historyScrollReference", true);
+  });
+  const measureReference = () =>
+    reference.evaluate(async (element) => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      return {
+        y: element.getBoundingClientRect().y,
+        sameNode: Reflect.get(element, "historyScrollReference") === true,
+      };
+    });
+  await expect(reference).toBeInViewport({ ratio: 1 });
+  const held = await measureReference();
+  expect(held.sameNode).toBe(true);
+  await historyRequests.release();
+  await expect(row).toHaveCount(0);
+  await expect(assistantText(page, markers[0])).toBeVisible();
+  const expanded = await measureReference();
+  expect
+    .soft(expanded.y - held.y, "Load all moved the reply after wheeling")
+    .toBe(0);
+  expect(expanded.sameNode, "Load all remounted the reply").toBe(true);
+
   await list.evaluate((element) => {
     element.scrollTop = 0;
   });

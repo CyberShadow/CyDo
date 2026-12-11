@@ -1,3 +1,8 @@
+import {
+  compareWindowIds,
+  expectUniqueMessageIds,
+  userReferenceIdentityDifferences,
+} from "./compareWindowIds";
 import { expect, it } from "vitest";
 import {
   append,
@@ -28,6 +33,12 @@ const fixtures: {
   origins: number[];
   allCuts?: boolean;
 }[] = streams;
+
+it("runs each pinned identity exception against its stream", () => {
+  expect(fixtures.map(({ name }) => name)).toEqual(
+    expect.arrayContaining(Object.keys(userReferenceIdentityDifferences)),
+  );
+});
 
 it.each(fixtures)(
   "$name has the expected bases and surviving rows",
@@ -80,11 +91,22 @@ it.each(fixtures)(
     const cuts = stream.allCuts
       ? operations.map(({ seq }) => seq)
       : [0, ...reducerStarts(initial, operations)];
+    compareWindowIds(
+      stream.name,
+      initial,
+      operations,
+      cuts,
+      userReferenceIdentityDifferences[stream.name],
+    );
     for (const cut of cuts) {
       const expected = stream.origins.filter((origin) => origin >= cut);
       const cutIndex = operations.findIndex((op) => op.seq >= cut);
       for (let split = cutIndex + 1; split <= operations.length; split++) {
         const prefix = replay(initial, operations.slice(0, split), cut);
+        expectUniqueMessageIds(
+          prefix,
+          `${stream.name}, cut ${cut}, split ${split}`,
+        );
         const state = append(prefix, operations.slice(split));
         expect(
           state.messages

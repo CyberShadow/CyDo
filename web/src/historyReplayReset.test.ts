@@ -1,3 +1,4 @@
+import { replay, type HistoryOperation } from "./historyWindowTestHelpers";
 import {
   reduceFixtureMessage as reduceMessage,
   reduceFixtureTaskEvent as reduceTaskEvent,
@@ -18,6 +19,28 @@ import {
   snapshotUserDrafts,
 } from "./historyReplayReset";
 import { makeTaskState, type DisplayMessage, type TaskState } from "./types";
+
+it("gives a replacement message a new ID when reload reuses its sequence", () => {
+  function history(text: string): HistoryOperation[] {
+    return [
+      {
+        kind: "event",
+        seq: 1,
+        ts: 1,
+        event: { type: "item/started", item_type: "text", item_id: text, text },
+      },
+    ];
+  }
+
+  const before = replay(makeTaskState(1), history("Original reply"), 0);
+  const reloading = resetTaskForReload(before, undefined);
+  const after = replay(reloading, history("Replacement reply"), 0);
+
+  expect(reloading.messageIdEpoch).toBe(before.messageIdEpoch + 1);
+  expect(after.messages).toHaveLength(1);
+  expect(after.messages[0]!.seq).toEqual(before.messages[0]!.seq);
+  expect(after.messages[0]!.id).not.toBe(before.messages[0]!.id);
+});
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
   return event as Parameters<typeof reduceMessage>[1];

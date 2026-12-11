@@ -2,6 +2,13 @@ import {
   fixtureEventStream,
   reduceFixtureMessage as reduceMessage,
 } from "../testing/isolatedEventFixtures";
+import {
+  append,
+  replay,
+  type HistoryOperation,
+} from "../historyWindowTestHelpers";
+import { replayStream } from "../testing/replayStreams";
+import recordedWindows from "../testing/window-reference-streams.json";
 import type { HistoryReferences } from "../frameDispatch";
 /** @vitest-environment jsdom */
 
@@ -471,7 +478,7 @@ it.each([true, false])(
 
       expect(outbox.byTid(tid)).toHaveLength(1);
       expect(root.querySelectorAll(".user-message")).toHaveLength(1);
-      expect(root.querySelector("#msg-outbox-send-nonce")).toBeNull();
+      expect(root.querySelector("#msg-user-nonce-send-nonce")).toBeNull();
     } finally {
       outbox.remove(nonce);
     }
@@ -508,7 +515,7 @@ it.each(["hi", ""])(
         root,
       );
 
-      const placeholder = root.querySelector("#msg-outbox-pending-photo");
+      const placeholder = root.querySelector("#msg-user-nonce-pending-photo");
       expect(placeholder).not.toBeNull();
       if (text) expect(placeholder?.textContent).toContain(text);
       expect(root.querySelector(".unknown-block")).toBeNull();
@@ -2179,7 +2186,7 @@ it("bounds child comparisons when an outbox row is added beside owners sharing a
         createdAt: 1,
       });
     });
-    expect(root.querySelector(`#msg-outbox-${nonce}`)).not.toBeNull();
+    expect(root.querySelector(`#msg-user-nonce-${nonce}`)).not.toBeNull();
     expect(nested()).toEqual(expected);
   } finally {
     scan.mockRestore();
@@ -2673,6 +2680,232 @@ describe("native task status in tool headers", () => {
 });
 
 describe("MessageList history window", () => {
+  function renderWindow(root: HTMLDivElement, state: TaskState) {
+    roots.render(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={state.messages}
+        blocks={state.blocks}
+        replacementEvents={state.replacementEvents}
+        isProcessing={false}
+        bandStatus=""
+        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        onEditMessage={vi.fn()}
+        historyWindow={{
+          start: state.historyWindowStart,
+          expanding: false,
+          loadMore: vi.fn(),
+          loadAll: vi.fn(),
+        }}
+      />,
+      root,
+    );
+  }
+
+  it("keeps an optimistic row mounted through its receipt, echo and replay", () => {
+    stubResizeObserver();
+    const root = roots.create();
+    const nonce = "send";
+    const id = "user-nonce-send";
+    const content = [{ type: "text" as const, text: "Prompt" }];
+    const initial = { ...makeTaskState(1), driver: "claude" as const };
+    const pending = insertOptimisticUserInput(initial, { id, nonce, content });
+    const receipt: HistoryOperation = {
+      kind: "unconfirmed",
+      seq: 1,
+      base: null,
+      browserNonce: nonce,
+      event: {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "receipt",
+        content,
+      },
+    };
+    const echo: HistoryOperation = {
+      kind: "event",
+      seq: 2,
+      ts: 2,
+      refs: { base: 1 },
+      event: {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "echo",
+        uuid: "echo",
+        browser_nonce: nonce,
+        content,
+      },
+    };
+
+    const wrapper = () => root.querySelector("#msg-user-nonce-send");
+    renderWindow(root, pending);
+    const original = wrapper();
+    expect(original).not.toBeNull();
+
+    const received = append(pending, [receipt]);
+    renderWindow(root, received);
+    expect(wrapper()).toBe(original);
+
+    const echoed = append(received, [echo]);
+    renderWindow(root, echoed);
+    expect(wrapper()).toBe(original);
+
+    renderWindow(root, replay(echoed, [receipt, echo], 0));
+    expect(wrapper()).toBe(original);
+  });
+
+  it("retains the right DOM node when two protocol rows share a browser nonce", async () => {
+    stubResizeObserver();
+    const root = roots.create();
+    const initial = { ...makeTaskState(1), driver: "claude" as const };
+    const operations: HistoryOperation[] = [
+      {
+        kind: "unconfirmed",
+        seq: 0,
+        browserNonce: "00000000-0000-4000-8000-000000000001",
+        base: null,
+        event: {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "receipt",
+          content: [{ type: "text", text: "Submitted copy" }],
+        },
+      },
+      {
+        kind: "event",
+        seq: 1,
+        ts: 1,
+        event: {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "pending",
+          uuid: "pending",
+          browser_nonce: "00000000-0000-4000-8000-000000000001",
+          pending: true,
+          is_replay: true,
+          content: [{ type: "text", text: "Agent replay copy" }],
+        },
+      },
+      {
+        kind: "event",
+        seq: 2,
+        ts: 2,
+        refs: { base: 0 },
+        event: {
+          type: "user_message/consumed",
+          uuid: "",
+          correlation_id: "00000000-0000-4000-8000-000000000001",
+          consumed_as: "cancelled",
+        },
+      },
+    ];
+    const prefix = replay(initial, operations.slice(0, 2), 0);
+    renderWindow(root, prefix);
+    const rows = [...root.querySelectorAll(".message-wrapper")];
+    expect(rows.map((node) => node.textContent)).toEqual([
+      expect.stringContaining("Submitted copy"),
+      expect.stringContaining("Agent replay copy"),
+    ]);
+    await act(() => {
+      rows[1]!.querySelector<HTMLButtonElement>(".view-source-btn")!.click();
+    });
+    expect(rows[1]!.classList.contains("show-source")).toBe(true);
+    const result = reduceMessage(prefix, operations[2]!.event, 2, 2, {
+      base: 0,
+    });
+    renderWindow(root, result);
+    const survivor = root.querySelector(".message-wrapper")!;
+    expect(survivor.getAttribute("data-native-id")).toBe("pending");
+    expect(new Set(rows.map((node) => node.id)).size).toBe(2);
+    expect(survivor.classList.contains("show-source")).toBe(true);
+    expect(survivor).toBe(rows[1]);
+  });
+
+  it("keeps the edited row mounted when replay inserts earlier rows", async () => {
+    stubResizeObserver();
+    const root = roots.create();
+    const { driver, frames } = recordedWindows[0]!;
+    const operations = frames.map(
+      (frame): HistoryOperation => ({
+        kind: "event",
+        event: frame.event as AgnosticEvent,
+        seq: frame.seq,
+        ts: frame.seq,
+        refs: { base: frame.base },
+      }),
+    );
+    const narrow = replay({ ...makeTaskState(1), driver }, operations, 3);
+    renderWindow(root, narrow);
+    expect(root.querySelector(".assistant-message")).toBeNull();
+    await act(() => {
+      root.querySelector<HTMLButtonElement>('[title="Edit message"]')!.click();
+    });
+    const message = root.querySelector(".user-message")!;
+    const editor =
+      root.querySelector<HTMLTextAreaElement>(".editing textarea")!;
+    expect(editor.value).toBe("Prompt");
+
+    renderWindow(root, replay(narrow, operations, 0));
+    const earlier = root.querySelector(".assistant-message")!;
+    expect(earlier.compareDocumentPosition(message)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(message.isConnected).toBe(true);
+    expect(root.querySelector(".user-message")).toBe(message);
+    expect(root.querySelector(".editing textarea")).toBe(editor);
+  });
+
+  it("keeps a tool call expanded when replay widens the window", async () => {
+    stubResizeObserver();
+    const root = roots.create();
+    const operations: HistoryOperation[] = [];
+    let start = 0;
+    for (const op of replayStream("claude", 42, { windowed: true })) {
+      if (op.kind !== "event") continue;
+      if (
+        op.event.type === "item/started" &&
+        op.event.item_id === "turn-1-user"
+      )
+        start = op.seq;
+      if (
+        op.event.type === "item/started" &&
+        op.event.item_id === "turn-2-user"
+      )
+        break;
+      operations.push(op);
+    }
+    expect(start).toBeGreaterThan(0);
+    const narrow = replay(
+      { ...makeTaskState(1), driver: "claude" },
+      operations,
+      start,
+    );
+    renderWindow(root, narrow);
+
+    const header = () =>
+      root.querySelector<HTMLElement>("#tool-turn-1-read .tool-header");
+    expect(header()?.getAttribute("aria-expanded")).toBe("false");
+    await act(() => {
+      header()!.click();
+    });
+    expect(header()?.getAttribute("aria-expanded")).toBe("true");
+
+    const toolRow = header()!.closest(".message-wrapper")!;
+    const before = new Set(root.querySelectorAll(".message-wrapper"));
+    renderWindow(root, replay(narrow, operations, 0));
+    const inserted = [...root.querySelectorAll(".message-wrapper")].filter(
+      (row) => !before.has(row),
+    );
+    expect(
+      inserted.some(
+        (row) =>
+          row.compareDocumentPosition(toolRow) ===
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+    expect(header()?.getAttribute("aria-expanded")).toBe("true");
+  });
+
   it("shows expansion controls only when there is earlier history", async () => {
     const root = document.createElement("div");
     const loadMore = vi.fn();

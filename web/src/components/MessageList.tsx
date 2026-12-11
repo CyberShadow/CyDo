@@ -17,6 +17,7 @@ import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
 import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
+import { browserSubmissionMessageId } from "../messageId";
 import { usePendingOutbox } from "../usePendingOutbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
@@ -1036,7 +1037,7 @@ function outboxPlaceholder(entry: OutboxEntry): DisplayMessage {
     ? displayedSendContent(entry.content as DisplayMessage["content"])
     : [{ type: "text" as const, text: String(entry.content) }];
   const placeholder: DisplayMessage = {
-    id: `outbox-${entry.nonce}`,
+    id: browserSubmissionMessageId(entry.nonce),
     type: "user",
     content,
     ackState: 4,

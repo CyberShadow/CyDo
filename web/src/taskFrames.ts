@@ -1,4 +1,5 @@
 import { matchesHistoryReceipt } from "./historyReferenceTargets";
+import { browserSubmissionMessageId, mintMessageId } from "./messageId";
 import type { HistoryReferences } from "./frameDispatch";
 import type { AgentUsageMessage } from "./protocol";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
@@ -704,7 +705,10 @@ export function reduceUnconfirmedUserMessageIn(
 
   next = batch.object(next);
   const receipt: DisplayMessage = {
-    id: `pending-${++next.msgIdCounter}`,
+    id:
+      browserNonce === undefined
+        ? mintMessageId(next, "pending", seq)
+        : browserSubmissionMessageId(browserNonce),
     type: "user",
     content,
     seq,

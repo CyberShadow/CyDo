@@ -417,6 +417,7 @@ export interface TaskState {
   agentBound: boolean;
   firstSubmissionAccepted: boolean;
   msgIdCounter: number;
+  messageIdEpoch: number;
   title?: string;
   /** Whether the task's JSONL history has been loaded from the backend. */
   historyLoaded: boolean;
@@ -569,6 +570,7 @@ export function makeTaskState(
     agentBound: false,
     firstSubmissionAccepted: false,
     msgIdCounter: 0,
+    messageIdEpoch: 0,
     historyWindowStart: 0,
     historyLength: 0,
     historyUserBeforeWindow: false,

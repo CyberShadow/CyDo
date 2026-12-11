@@ -1,6 +1,12 @@
+import { replayStream } from "./replayStreams";
+import {
+  compareWindowIds,
+  generatedIdentityDifferences,
+} from "./compareWindowIds";
 import { describe, expect, it } from "vitest";
 import {
   replay,
+  reducerStarts,
   transcript,
   type HistoryOperation,
 } from "../historyWindowTestHelpers";
@@ -30,7 +36,10 @@ const streams = fixture.map(({ name, driver, frames, cuts }) => ({
   ),
 }));
 
-describe.each(streams)("$name", ({ initial, operations, cuts }) => {
+describe.each(streams)("$name", ({ name, initial, operations, cuts }) => {
+  it("preserves row identities", () => {
+    compareWindowIds(name, initial, operations, cuts);
+  });
   it.each(cuts)("matches the full transcript at cut %i", (cut) => {
     const full = replay(initial, operations, 0);
     const window = replay(initial, operations, cut);
@@ -93,3 +102,28 @@ it("S4 attaches context to the notice that shares a UUID with the rebuilt nested
     matching.find((row) => row.parentToolUseId === "T")?.contextRecords,
   ).toBeUndefined();
 });
+
+it.each(["claude", "codex", "pi"] as const)(
+  "preserves generated %s row identities",
+  (driver) => {
+    const initial = { ...makeTaskState(1), driver };
+    const operations: HistoryOperation[] = [];
+    for (const op of replayStream(driver, 42, { windowed: true })) {
+      if (op.kind === "reject") continue;
+      if (
+        op.kind === "event" &&
+        op.event.type === "item/started" &&
+        op.event.item_id === "turn-3-user"
+      )
+        break;
+      operations.push(op);
+    }
+    compareWindowIds(
+      driver,
+      initial,
+      operations,
+      reducerStarts(initial, operations),
+      generatedIdentityDifferences,
+    );
+  },
+);

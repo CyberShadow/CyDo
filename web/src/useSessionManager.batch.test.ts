@@ -1266,8 +1266,11 @@ describe("task event batches", () => {
             expect(currentTask().messages.map((row) => row.originSeq)).toEqual([
               9, 10,
             ]);
-            if (initiator)
-              expect(currentTask().messages[1]?.id).not.toBe(held.id);
+            if (initiator) {
+              const expectedId =
+                settlement === "confirmation only" ? "user-echo-1-10" : held.id;
+              expect(currentTask().messages[1]?.id).toBe(expectedId);
+            }
             return {
               snapshots,
               rows: currentTask().messages.map(({ id: _id, ...row }) => row),
@@ -3138,6 +3141,7 @@ describe("task event batches", () => {
         manager.send(currentTask().uuid, text);
       });
       const nonce = connection.sendMessage.mock.lastCall![2];
+      const expectedId = `user-nonce-${nonce}`;
       const nativeUuid = "native-echo";
       const serverContent = [{ type: "text" as const, text: "Framed prompt" }];
       const meta = {
@@ -3164,7 +3168,7 @@ describe("task event batches", () => {
         uuid: nativeUuid,
       } satisfies ReplayEvent["event"];
       const userRows = () =>
-        currentTask().messages.filter((row) => row.type === "user");
+        getLiveTaskForTest!(tid)!.messages.filter((row) => row.type === "user");
 
       async function receive() {
         const snapshots = [];
@@ -3182,6 +3186,7 @@ describe("task event batches", () => {
         });
         expect(userRows()).toEqual([
           expect.objectContaining({
+            id: expectedId,
             content: serverContent,
             cydoMeta: meta,
             seq: 10,
@@ -3189,18 +3194,19 @@ describe("task event batches", () => {
             ackState: acked ? 2 : 3,
           }),
         ]);
-        snapshots.push(userRows().map(({ id: _id, ...row }) => row));
+        snapshots.push(userRows().map((row) => ({ ...row })));
         await flush(() => {
           connection.onTaskMessage(tid, echo, 12, 12, { base: 10 });
         });
         expect(userRows()).toEqual([
           expect.objectContaining({
+            id: expectedId,
             originSeq: 12,
             echoPending: true,
             cydoMeta: meta,
           }),
         ]);
-        snapshots.push(userRows().map(({ id: _id, ...row }) => row));
+        snapshots.push(userRows().map((row) => ({ ...row })));
         await flush(() => {
           connection.onTaskMessage(
             tid,
@@ -3218,19 +3224,19 @@ describe("task event batches", () => {
         });
         expect(userRows()).toEqual([
           expect.objectContaining({
+            id: expectedId,
             originSeq: 12,
             isSteering: true,
             pending: undefined,
           }),
         ]);
-        snapshots.push(userRows().map(({ id: _id, ...row }) => row));
+        snapshots.push(userRows().map((row) => ({ ...row })));
         return snapshots;
       }
 
       expect(userRows()).toHaveLength(1);
-      const optimisticId = userRows()[0]!.id;
+      expect(userRows()[0]!.id).toBe(expectedId);
       const initiating = await receive();
-      expect(userRows()[0]?.id).not.toBe(optimisticId);
 
       await act(() => {
         render(null, root);
@@ -3240,7 +3246,22 @@ describe("task event batches", () => {
       });
       await publishTaskList();
       expect(userRows()).toEqual([]);
+      await requestInitialHistory(3);
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_history_start",
+          tid,
+          total: 3,
+          window_start: 10,
+          history_length: 14,
+          user_before_window: true,
+        });
+      });
       expect(await receive()).toEqual(initiating);
+      await flush(endHistory);
+      expect(
+        currentTask().messages.filter((row) => row.type === "user"),
+      ).toEqual(initiating.at(-1));
     },
   );
 

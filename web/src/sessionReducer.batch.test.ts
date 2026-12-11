@@ -631,13 +631,13 @@ it.each([
 it("allocates a message ID without mutating the wrapper input", () => {
   const input = deepFreeze(makeTaskState(1));
   const counter = input.msgIdCounter;
-  const output = reduceMessage(input, readA, 1);
+  const output = reduceMessage(input, readA);
   expect(output.msgIdCounter).toBe(counter + 1);
   expect(output.messages).toHaveLength(1);
   expect(input.msgIdCounter).toBe(counter);
 });
 
-it("keeps the counter current across top-level diagnostic messages", () => {
+it("keys stored diagnostics by sequence without using the local counter", () => {
   const input = deepFreeze(makeTaskState(1));
   const notice = {
     type: "agent/notice",
@@ -649,14 +649,10 @@ it("keeps the counter current across top-level diagnostic messages", () => {
   const second = reduceMessage(deepFreeze(first), notice, 2);
 
   expect(second.messages.map((message) => message.id)).toEqual([
-    `task-diagnostic-${input.msgIdCounter + 1}`,
-    `task-diagnostic-${input.msgIdCounter + 2}`,
+    "task-diagnostic-0-1",
+    "task-diagnostic-0-2",
   ]);
-  for (const message of second.messages) {
-    expect(second.msgIdCounter).toBeGreaterThanOrEqual(
-      Number(message.id.slice(message.id.lastIndexOf("-") + 1)),
-    );
-  }
+  expect(second.msgIdCounter).toBe(input.msgIdCounter);
 });
 
 it("parses the streamed tool input before replacing the completed text", () => {

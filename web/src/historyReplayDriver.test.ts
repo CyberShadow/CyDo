@@ -155,14 +155,7 @@ describe.each([
       SESSION_INIT,
     );
     const replay = reduceMessage(
-      reduceMessage(
-        {
-          ...makeReloadedTask(agentName, "claude"),
-          msgIdCounter: initialized.msgIdCounter,
-        },
-        BASH_STARTED,
-        0,
-      ),
+      reduceMessage(makeReloadedTask(agentName, "claude"), BASH_STARTED, 0),
       BASH_EDIT_DIFF_RESULT,
       1,
       undefined,
@@ -186,7 +179,7 @@ describe.each([
       [
         {
           toolUseId: "bash-1",
-          messageId: "streaming-2",
+          messageId: "streaming-0-0",
           filePath: bashEditDiff.files[0]!.filePath,
           type: "edit",
           op: "update",
@@ -200,7 +193,7 @@ describe.each([
       [
         {
           toolUseId: "bash-1",
-          messageId: "streaming-2",
+          messageId: "streaming-0-0",
           filePath: bashEditDiff.files[1]!.filePath,
           type: "edit",
           op: "update",
