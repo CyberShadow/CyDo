@@ -7726,7 +7726,7 @@ unittest
 				persistedTasks ~= tid;
 			},
 			broadcastTaskUpdate: (int tid) {},
-			sendError: (WebSocketAdapter ws, int tid, string message) {
+			sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
 				assert(tid == requestedTid);
 				errors ~= message;
 			},
@@ -10951,7 +10951,7 @@ unittest
 		},
 		persistArchived: (int tid, bool archived) { assert(tid == 1 && !archived); },
 		broadcastTaskUpdate: (int tid) {},
-		sendError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
 		markArchiveQueued: (int tid, bool goal) { snapshots[tid].archiving = true; },
 		pendingBatchParent: (int tid) => 0,
 	), f.turns, (ArchiveExecutionPlan plan) {
@@ -11249,7 +11249,7 @@ private final class ArchiveFirstWorktreeFixture
 			},
 			persistArchived: &f.batch.persistence.setArchived,
 			broadcastTaskUpdate: (int tid) {},
-			sendError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+			sendAsyncError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
 			markArchiveQueued: (int tid, bool goal) {
 				f.batch.tasks[tid].archiving = true;
 				f.batch.tasks[tid].archivingTo = goal;

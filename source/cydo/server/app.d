@@ -562,7 +562,10 @@ class App
 				persistence.setArchived(tid, archived);
 			},
 			broadcastTaskUpdate: &broadcastTaskUpdate,
-			sendError: &sendArchiveError,
+			sendError: (WebSocketAdapter ws, int tid, string message) {
+				ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			},
+			sendAsyncError: &sendAsyncArchiveError,
 			markArchiveQueued: &markArchiveQueued,
 			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
 		), treeTurns);
@@ -4123,15 +4126,17 @@ class App
 			return;
 		void refuse(string message)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 		}
 		auto claude = cast(ClaudeCodeSession) taskSessionRunner.writableSession(tid);
 		if (claude is null)
-			return refuse("Only messages queued in a running Claude session can be un-sent");
+			return ws.send(Data(toJson(ErrorMessage("error",
+				"Only messages queued in a running Claude session can be un-sent", tid)).representation));
 		auto nonce = json.correlation_id;
 		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
 		if (uuid.length == 0)
-			return refuse("The message was already delivered");
+			return ws.send(Data(toJson(ErrorMessage("error",
+				"The message was already delivered", tid)).representation));
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
 			import std.datetime : Clock;
@@ -4165,11 +4170,12 @@ class App
 			return;
 		void refuse(string message)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 		}
 		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
 		if (claude is null)
-			return refuse("Only tool calls in a running Claude session can be moved to the background");
+			return ws.send(Data(toJson(ErrorMessage("error",
+				"Only tool calls in a running Claude session can be moved to the background", tid)).representation));
 		claude.backgroundToolCall(json.tool_use_id).then((bool backgrounded) {
 			if (!backgrounded)
 				refuse("The tool call is no longer running in the foreground");
@@ -5038,9 +5044,9 @@ class App
 		return true;
 	}
 
-	package(cydo.server) void sendArchiveError(WebSocketAdapter ws, int tid, string message)
+	package(cydo.server) void sendAsyncArchiveError(WebSocketAdapter ws, int tid, string message)
 	{
-		ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+		clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 	}
 
 	private Nullable!NativeSessionKey ownedNativeSessionKey(ref const TaskData td,

@@ -44,6 +44,7 @@ struct ArchiveManagerHost
 	void delegate(int tid, bool archived) persistArchived;
 	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(WebSocketAdapter ws, int tid, string message) sendError;
+	void delegate(WebSocketAdapter ws, int tid, string message) sendAsyncError;
 	void delegate(int tid, bool archived) markArchiveQueued;
 	int delegate(int childTid) pendingBatchParent;
 }
@@ -179,7 +180,7 @@ class ArchiveManager
 		{
 			if (task.archiving && host_.updateTaskState(tid, task.archived, false))
 				host_.broadcastTaskUpdate(tid);
-			host_.sendError(ws, tid, message);
+			host_.sendAsyncError(ws, tid, message);
 			return resolve();
 		}
 
@@ -230,7 +231,7 @@ class ArchiveManager
 					tid, !archived ? "true" : "false");
 				host_.broadcastTaskUpdate(tid);
 			}
-			host_.sendError(ws, tid, format!"Archive operation failed: %s"(e.msg));
+			host_.sendAsyncError(ws, tid, format!"Archive operation failed: %s"(e.msg));
 		});
 	}
 
@@ -443,7 +444,7 @@ unittest
 		},
 		persistArchived: (int tid, bool archived) {},
 		broadcastTaskUpdate: (int tid) {},
-		sendError: (WebSocketAdapter ws, int tid, string message) {},
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) {},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
@@ -533,7 +534,7 @@ unittest
 		broadcastTaskUpdate: (int tid) {
 			broadcasts ~= tid;
 		},
-		sendError: (WebSocketAdapter ws, int tid, string message) {
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
@@ -592,7 +593,7 @@ unittest
 		broadcastTaskUpdate: (int tid) {
 			broadcastCalls++;
 		},
-		sendError: (WebSocketAdapter ws, int tid, string message) {
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
@@ -674,7 +675,7 @@ unittest
 		broadcastTaskUpdate: (int tid) {
 			broadcasts ~= tid;
 		},
-		sendError: (WebSocketAdapter ws, int tid, string message) {
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
@@ -751,7 +752,7 @@ unittest
 		updateTaskState: (int tid, bool archived, bool archiving) => (tid in tasks) !is null,
 		persistArchived: (int tid, bool archived) {},
 		broadcastTaskUpdate: (int tid) {},
-		sendError: (WebSocketAdapter ws, int tid, string message) {
+		sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
 			assert(false, message);
 		},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
@@ -827,6 +828,11 @@ package(cydo) class ArchiveQueueFixture
 			},
 			broadcastTaskUpdate: (int tid) { assert(tid in tasks); },
 			sendError: (WebSocketAdapter ws, int tid, string message) {
+				assert(message == "Archive operation already in progress");
+				errors ~= tuple(tid, message);
+			},
+			sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
+				assert(message != "Archive operation already in progress");
 				errors ~= tuple(tid, message);
 			},
 			markArchiveQueued: (int tid, bool goal) {

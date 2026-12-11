@@ -1475,16 +1475,29 @@ unittest
 	assertDeferredRawSourceReplyOwnsItsRequest();
 }
 
-version (unittest) private HttpResponse requestOverUnixSocket(
+version (unittest) package(cydo) struct WebSocketTestObserver
+{
+	void delegate(WebSocketAdapter ws, string frontendBuildId) onAccepted;
+	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
+}
+
+version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
 	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null,
 	bool webSocketUpgrade = false, string webSocketPayload = null,
-	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate)
+	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
+	WebSocketTestObserver observer = WebSocketTestObserver.init)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
+
+	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null;
+	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null),
+		"A WebSocket observer requires an upgrade request");
+	assert(webSocketPayload is null || logoutAllCookie is null,
+		"WebSocket payload and logout use different disconnect paths");
 
 	TestDir fixture;
 	if (fixtureParent is null)
@@ -1509,16 +1522,26 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	string websocketDisconnectReason;
 	bool logoutCompleted;
 	void delegate() finishLogout;
+	void delegate() finishDisconnect;
 	WebSocketCallbacks callbacks;
 	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId) {
 		accepted++;
+		if (observer.onAccepted !is null)
+			observer.onAccepted(ws, frontendBuildId);
 		if (acceptedBuildId !is null)
 			*acceptedBuildId = frontendBuildId;
 		if (webSocketPayload !is null)
 			ws.send(Data(webSocketPayload.representation));
 	};
+	callbacks.onMessage = (WebSocketAdapter ws, string text) {
+		assert(false, "Unexpected client message in the WebSocket request fixture");
+	};
 	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
+		if (observer.onDisconnected !is null)
+			observer.onDisconnected(ws, reason, type);
+		if (finishDisconnect !is null)
+			onNextTick(socketManager, finishDisconnect);
 		if (logoutCompleted)
 			finishLogout();
 	};
@@ -1586,27 +1609,30 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	HttpResponse logoutResponse;
 	string logoutDisconnectReason;
 	string receivedPayload;
-	if (webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null)
+	if (upgrade)
 	{
 		auto wsClient = new WebSocketClient(Duration.zero, connector);
 		wsClient.handleResponse = finish;
 		wsClient.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
 			connection = ws;
+			void disconnectClient()
+			{
+				if (observer.onDisconnected !is null)
+					finishDisconnect = () { finish(response, null); };
+				ws.disconnect();
+				if (observer.onDisconnected is null)
+					finish(response, null);
+			}
 			if (webSocketPayload !is null)
 			{
 				ws.handleReadData = (Data data) {
 					receivedPayload = cast(string) data.toGC();
-					ws.disconnect();
-					finish(response, null);
+					disconnectClient();
 				};
 				return;
 			}
 			if (logoutAllCookie is null)
-			{
-				ws.disconnect();
-				finish(response, null);
-				return;
-			}
+				return disconnectClient();
 			auto logout = new HttpRequest();
 			logout.resource = "/_/auth/logout-all";
 			logout.method = "POST";
@@ -2433,9 +2459,14 @@ unittest // Log out everywhere disconnects a WebSocket authenticated with a diff
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
 	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
 	auto logoutCookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	size_t disconnects;
 	auto response = requestOverUnixSocket(true, "/_/ws", auth.host, auth.origin, "GET",
-		auth.gate, cookie, null, logoutCookie);
-	assert(response.status == HttpStatusCode.SwitchingProtocols);
+		auth.gate, cookie, null, logoutCookie,
+		observer: WebSocketTestObserver(onDisconnected: (WebSocketAdapter ws, string reason, DisconnectType type) {
+			assert(reason == "session ended", reason);
+			disconnects++;
+		}));
+	assert(response.status == HttpStatusCode.SwitchingProtocols && disconnects == 1);
 }
 
 unittest // Only a persistent cookie is refreshed when an ordinary HTTP request touches a session.

@@ -1329,7 +1329,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
 		broadcastTaskUpdate: &app.broadcastTaskUpdate,
-		sendError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {
@@ -1456,7 +1456,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
 		broadcastTaskUpdate: &app.broadcastTaskUpdate,
-		sendError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {

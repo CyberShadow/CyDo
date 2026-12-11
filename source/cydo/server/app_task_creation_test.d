@@ -168,6 +168,37 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 import cydo.server.app;
 import cydo.server.app_test_support;
 
+@("Archive errors can complete after the requesting WebSocket disconnects")
+unittest
+{
+	import ae.net.http.common : HttpStatusCode;
+	import cydo.web.endpoints : webSocketResource;
+	import cydo.web.transport : WebSocketTestObserver, requestOverUnixSocket;
+
+	auto scratch = TestDir("a");
+	auto app = new App(scratch.path);
+	enum tid = 1;
+
+	bool completed;
+	auto response = requestOverUnixSocket(false, webSocketResource,
+		"localhost:3940", "http://localhost:3940", webSocketPayload: "ready",
+		observer: WebSocketTestObserver(
+			onAccepted: (WebSocketAdapter ws, string frontendBuildId) {
+				app.clientHub.add(ws);
+			},
+			onDisconnected: (WebSocketAdapter ws, string reason, DisconnectType type) {
+				assert(app.clientHub.snapshotClients().canFind(ws));
+				app.clientHub.remove(ws);
+				onNextTick(socketManager, {
+					assert(ws.state != ConnectionState.connected);
+					assert(!app.clientHub.snapshotClients().canFind(ws));
+					app.sendAsyncArchiveError(ws, tid, "Archive failed");
+					completed = true;
+				});
+			}));
+	assert(response.status == HttpStatusCode.SwitchingProtocols && completed);
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();
