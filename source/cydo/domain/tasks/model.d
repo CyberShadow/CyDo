@@ -266,6 +266,7 @@ struct HistoryReplayDelivery
 }
 
 version (unittest) package(cydo) size_t historyStoreFullTraversals;
+version (unittest) package(cydo) size_t historyStoreRawReads;
 
 class ResourceHistoryReplay
 {
@@ -628,6 +629,7 @@ public:
     string rawAt(size_t i) const
     {
         assert(isLoaded, "HistoryStore.rawAt requires loaded state");
+        version (unittest) ++historyStoreRawReads;
         if (i >= rawSource_.length)
             return null;
         return rawSource_[i];
