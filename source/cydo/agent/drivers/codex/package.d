@@ -52,7 +52,7 @@ public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
-	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent;
+	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -1716,7 +1716,6 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private struct TurnOutput
 	{
 		bool hasUserOpener;
-		bool hadItemsSinceLastStop;
 		string resultText;
 	}
 
@@ -1729,6 +1728,13 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		TurnOutput output;
 	}
 	private ObservedTurn observedTurn_;
+	/// The native turn whose items fill the open root assistant row, null when
+	/// the last published turn/stop or turn/result closed it. A row holds one
+	/// turn's items: an item of another turn closes it first.
+	private string openRowTurn_;
+	/// The turn of the last row stop since the preceding result. History
+	/// attaches a result's boundary to that stop.
+	private string lastStoppedRowTurn_;
 	private int tid;
 	private string threadId;
 	private string nativeSessionId_;
@@ -1774,7 +1780,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private bool alive_;
 	private bool turnInProgress;
 
-	// Active item tracking for item/delta routing.
+	// Track an item from item/started to item/completed across turns for this route.
 	private struct ActiveItem
 	{
 		string turnId;
@@ -2334,7 +2340,17 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			if (observedTurn_.id != turnId)
 			{
 				if (observedTurn_.id.length)
+				{
+					import std.algorithm : any;
+					import cydo.protocol : SessionStatusEvent;
+					assert(startSource.length);
+					if (activeItems_.byValue.any!(item =>
+						item.turnId == observedTurn_.id && item.type == "contextCompaction"))
+						output_.publish(TranslatedEvent(toJson(SessionStatusEvent()), startSource));
+					if (openRowTurn_ == observedTurn_.id)
+						publishRowStop(startSource, UsageInfo(0, 0));
 					finishTurnEchoes(observedTurn_.id, EchoLifetime.superseded);
+				}
 				observedTurn_ = ObservedTurn(turnId);
 			}
 		});
@@ -2676,7 +2692,6 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		submission.operation = SubmissionOperation.starting;
 		startInFlight_ = true;
 		assert(!observedTurn_.id.length, "Codex submitted a start while observing a turn");
-		activeItems_ = null;
 		trackSubmission(submission);
 		try
 		{
@@ -3241,7 +3256,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		}
 	}
 
-	// Late items still reach the output stream, but have no running turn to update.
+	// Late items reach the output stream in their own row, without updating the running turn.
 	private TurnOutput* turnOutputFor(string turnId)
 	{
 		return turnId.length && observedTurn_.id == turnId ? &observedTurn_.output : null;
@@ -3282,6 +3297,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			{
 				if (auto turnOutput = turnOutputFor(params.turnId))
 					attachUserBoundary(ev, params.turnId, false, turnOutput.hasUserOpener);
+				closeForeignRow(params.turnId, rawNotification);
 				output_.publish(TranslatedEvent(toJson(ev), rawNotification));
 				foreach (event; unrecognized)
 					output_.publish(TranslatedEvent(event, rawNotification));
@@ -3322,6 +3338,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			TranslatedEvent[] diagnostics;
 			foreach (event; unrecognized)
 				diagnostics ~= TranslatedEvent(event, rawNotification);
+			closeForeignRow(params.turnId, rawNotification);
 			output_.publishEcho(submission.echoBarrier, translated, diagnostics);
 			return;
 		}
@@ -3335,10 +3352,13 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			// The compaction itself is reported when the item completes;
 			// until then, show that it is running.
 			activeItems_[item.id] = ActiveItem(params.turnId, "contextCompaction");
-			import cydo.protocol : SessionStatusEvent;
-			SessionStatusEvent statusEv;
-			statusEv.status = "Compacting context...";
-			output_.publish(TranslatedEvent(toJson(statusEv), rawNotification));
+			if (turnOutput)
+			{
+				import cydo.protocol : SessionStatusEvent;
+				SessionStatusEvent statusEv;
+				statusEv.status = "Compacting context...";
+				output_.publish(TranslatedEvent(toJson(statusEv), rawNotification));
+			}
 			return;
 		}
 
@@ -3346,14 +3366,13 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		auto translated = TranslatedEvent(toJson(ev), rawNotification);
 		translated.turnActivity = itemStartActivity(item, turnOutput !is null);
 		activeItems_[item.id] = ActiveItem(params.turnId, ev.item_type);
-		if (turnOutput && translated.turnActivity != TranslatedEvent.TurnActivity.notification)
-		{
-			// Result text can arrive here or in subsequent deltas.
-			if (item.type == "agentMessage")
-				turnOutput.resultText = item.text;
-			turnOutput.hadItemsSinceLastStop = true;
-		}
+		// Result text can arrive here or in subsequent deltas.
+		if (turnOutput && translated.turnActivity != TranslatedEvent.TurnActivity.notification
+			&& item.type == "agentMessage")
+			turnOutput.resultText = item.text;
 
+		closeForeignRow(params.turnId, rawNotification);
+		openRowTurn_ = params.turnId;
 		output_.publish(translated);
 	}
 
@@ -3417,7 +3436,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		{
 			// Clear the transient status before the durable compact boundary.
 			import cydo.protocol : SessionStatusEvent;
-			output_.publish(TranslatedEvent(toJson(SessionStatusEvent()), rawNotification));
+			if (turnOutputFor(activeItem.turnId))
+				output_.publish(TranslatedEvent(toJson(SessionStatusEvent()), rawNotification));
 			foreach (event; compactionEvents(item))
 				output_.publish(TranslatedEvent(event, rawNotification));
 		}
@@ -3462,45 +3482,53 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		drainPendingMessages();
 	}
 
+	private void closeForeignRow(string turnId, string source)
+	{
+		assert(turnId.length);
+		if (openRowTurn_.length && openRowTurn_ != turnId)
+			publishRowStop(source, UsageInfo(0, 0));
+	}
+
+	private void publishRowStop(string source, UsageInfo usage)
+	{
+		import cydo.protocol : TurnStopEvent;
+		assert(openRowTurn_.length);
+		TurnStopEvent stop;
+		stop.model = currentModel;
+		stop.usage = usage;
+		output_.publish(TranslatedEvent(toJson(stop), source));
+		lastStoppedRowTurn_ = openRowTurn_;
+		openRowTurn_ = null;
+	}
+
 	private void publishTurnEnd(Turn turn, string resultSource, const ref TurnOutput turnOutput)
 	{
-		// 1. turn/stop — only if items were emitted since the last intermediate stop
-		if (turnOutput.hadItemsSinceLastStop)
-		{
-			import cydo.protocol : TurnStopEvent, UsageInfo;
-			TurnStopEvent tsev;
-			tsev.model = currentModel;
-			tsev.usage = UsageInfo(0, 0);
-			output_.publish(TranslatedEvent(toJson(tsev), resultSource));
-		}
+		if (openRowTurn_.length && openRowTurn_ == turn.id)
+			publishRowStop(resultSource, UsageInfo(0, 0));
 
-		// 2. turn/result — always emitted
 		auto result = TranslatedEvent(
 			toJson(turnResultEvent(turn, turnOutput.resultText)), resultSource);
-		result.turnBoundary = HistoryBoundary("through:" ~ turn.id,
-			HistoryBoundaryKind.agent_turn);
+		if (lastStoppedRowTurn_.length && lastStoppedRowTurn_ == turn.id)
+			result.turnBoundary = HistoryBoundary("through:" ~ turn.id,
+				HistoryBoundaryKind.agent_turn);
 		output_.publish(result);
+		openRowTurn_ = null;
+		lastStoppedRowTurn_ = null;
 	}
 
 	package void handleTokenUsageUpdated(TokenUsageUpdatedParams params, string rawNotification)
 	{
 		if (!admitsTurnEvent(params.turnId, TurnScope.usage))
 			return;
-		auto turnOutput = turnOutputFor(params.turnId);
-		if (!turnOutput || !turnOutput.hadItemsSinceLastStop)
+		if (!openRowTurn_.length || openRowTurn_ != params.turnId)
 			return;
-		turnOutput.hadItemsSinceLastStop = false;
 
-		import cydo.protocol : TurnStopEvent, UsageInfo;
-		TurnStopEvent tsev;
-		tsev.model = currentModel;
+		auto usage = UsageInfo(0, 0);
 		if (params.tokenUsage != TokenUsagePayload.init
 			&& params.tokenUsage.last != TokenUsageBreakdown.init)
-			tsev.usage = UsageInfo(params.tokenUsage.last.inputTokens,
+			usage = UsageInfo(params.tokenUsage.last.inputTokens,
 				params.tokenUsage.last.outputTokens);
-		else
-			tsev.usage = UsageInfo(0, 0);
-		output_.publish(TranslatedEvent(toJson(tsev), rawNotification));
+		publishRowStop(rawNotification, usage);
 	}
 }
 
@@ -4051,6 +4079,10 @@ unittest
 	echo("turn-1", "steer");
 	assert(jsonParse!ItemStartedEvent(emitted[2].translated).history_boundary
 		== HistoryBoundary.init);
+
+	auto assistant = jsonParse!StartedNotification(
+		`{"params":{"turnId":"turn-1","item":{"id":"reply","type":"agentMessage","text":"Reply"}}}`);
+	session.handleItemStarted(assistant.params, "reply");
 
 	// The end of the turn is reported with its result, for the pipeline to
 	// place on the turn's last turn/stop.
@@ -9500,12 +9532,15 @@ unittest
 	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	session.onLiveTurn = (string id) {};
 	string[] turnEvents;
+	TranslatedEvent[] events;
 	session.onOutput((TranslatedEvent event) {
+		events ~= event;
 		auto payload = parseJSON(event.translated);
 		switch (payload["type"].str)
 		{
 			case "turn/stop":
-				turnEvents ~= "stop " ~ parseJSON(event.raw)["params"]["turnId"].str;
+				auto source = parseJSON(event.raw);
+				turnEvents ~= "stop " ~ source["method"].str ~ " " ~ source["params"]["turnId"].str;
 				break;
 			case "turn/result":
 				assert(!payload["is_error"].boolean);
@@ -9520,6 +9555,8 @@ unittest
 						assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
 					turnEvents ~= payload["type"].str ~ " " ~ item["kind"].str;
 				}
+				else if (payload["type"].str == "item/started")
+					turnEvents ~= "reply " ~ item["id"].str;
 				break;
 			default:
 				break;
@@ -9568,10 +9605,15 @@ unittest
 	enum firstTurn = "01a22d90-2e7f-7cf0-94ae-342972025f2a";
 	enum nextTurn = "01a22d90-2f51-7070-87c7-62203a487821";
 	assert(turnEvents == [
-		"stop " ~ firstTurn, "through:" ~ firstTurn ~ " SPIKE_PARENT reply",
+		"reply msg_mock_00001",
+		"stop thread/tokenUsage/updated " ~ firstTurn, "through:" ~ firstTurn ~ " SPIKE_PARENT reply",
 		"item/started completed", "item/completed completed",
-		"stop " ~ nextTurn, "through:" ~ nextTurn ~ " SPIKE_FOLLOW released",
+		"stop item/started " ~ nextTurn, "reply msg_mock_00003",
+		"stop thread/tokenUsage/updated " ~ nextTurn, "through:" ~ nextTurn ~ " SPIKE_FOLLOW released",
 	], to!string(turnEvents));
+	assert(assistantRows(events) == [
+		["msg_mock_00001"], ["subagent-completed-01a22d90-2ed7-7bc1-8d32-59c677fd2858"], ["msg_mock_00003"],
+	]);
 }
 
 version (unittest) package(cydo) final class CodexChildRouteFixture
@@ -10047,7 +10089,6 @@ unittest
 unittest
 {
 	import cydo.protocol : ItemStartedEvent;
-	@JSONPartial static struct EventType { string type; }
 
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
@@ -10068,6 +10109,7 @@ unittest
 	auto user = jsonParse!ItemStartedEvent(f.output["child"][$ - 1].translated);
 	assert(user.item_id == "current-user" && user.history_boundary.anchor == "before:t");
 
+	auto before = f.output["child"].length;
 	f.router.itemStarted(jsonParse!ItemStartedParams(
 		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn"}}`))
 		.ignoreResult();
@@ -10082,12 +10124,20 @@ unittest
 	f.router.itemCompleted(jsonParse!ItemCompletedParams(
 		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn current delta"}}`))
 		.ignoreResult();
-	auto before = f.output["child"].length;
 	f.router.turnCompleted(TurnCompletedParams("child", Turn("t", "completed"))).ignoreResult();
 	string[] emitted;
-	foreach (event; f.output["child"][before .. $])
-		emitted ~= jsonParse!EventType(event.translated).type;
-	assert(emitted == ["turn/stop", "turn/result"]);
+	auto events = f.output["child"][before .. $];
+	foreach (event; events)
+	{
+		auto head = translatedEventHead(event.translated);
+		emitted ~= head.item_id.length ? head.type ~ " " ~ head.item_id : head.type;
+	}
+	assert(emitted == ["item/started current", "turn/stop", "item/started late",
+		"item/delta late", "item/delta current", "item/completed late", "item/completed current",
+		"turn/result"], to!string(emitted));
+	assert(events[1].raw == events[2].raw);
+	assert(events[$ - 1].turnBoundary.anchor == "through:t");
+	assert(assistantRows(events) == [["current"], ["late"]]);
 	assert(f.results("child") == ["", "current turn current delta"]);
 	assert(finalItemTexts(f.output["child"])["late"] == "previous turn late delta");
 }
@@ -10319,7 +10369,7 @@ version (unittest) private void checkEndDuringCodexTurnStart(bool runningChild)
 	bool exited;
 	f.owner.onExit = (int) {
 		auto result = f.output["owner"][$ - 1];
-		assert(result.turnBoundary.anchor == "through:root");
+		assert(result.turnBoundary.anchor.length == 0);
 		assert(jsonParse!TurnResultEvent(result.translated).end_reason == "interrupted");
 		if (child !is null)
 			child.end(EndMode.finishTurn);
@@ -10535,6 +10585,41 @@ unittest
 
 // Round 10 Codex notification replays.
 
+version (unittest) private string[][] transcriptRows(const TranslatedEvent[] events)
+{
+	import std.array : insertInPlace;
+
+	string[][] rows;
+	bool open;
+	foreach (ref event; events)
+	{
+		auto head = translatedEventHead(event.translated);
+		if (head.type == "turn/stop" || head.type == "turn/result")
+			open = false;
+		if (head.type != "item/started")
+			continue;
+		if (head.item_type == "user_message")
+			rows.insertInPlace(rows.length - cast(size_t) open, ["user:" ~ head.item_id]);
+		else
+		{
+			if (!open)
+				rows ~= [head.item_id];
+			else
+				rows[$ - 1] ~= head.item_id;
+			open = true;
+		}
+	}
+	return rows;
+}
+
+version (unittest) private string[][] assistantRows(const TranslatedEvent[] events)
+{
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
+
+	return transcriptRows(events).filter!(row => !row[0].startsWith("user:")).array;
+}
+
 version (unittest) private void replayCodexStart(CodexChildRouteFixture f,
 	string thread, string turn, string rootTurn)
 {
@@ -10602,7 +10687,7 @@ unittest
 		}
 		assert(outcome.acceptedCount == 1 && outcome.rejectedCount == 0);
 		assert(!f.owner.alive && !f.hasThreadRoute("owner"));
-		assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:A");
+		assert(f.output["owner"][$ - 1].turnBoundary.anchor.length == 0);
 		f.connection.takeRequest("thread/unsubscribe");
 		assert(f.connection.sentMessages.length == 0);
 	}
@@ -10635,7 +10720,7 @@ unittest
 	replayCodexCompletion(f, "owner", "B");
 	drainNextTicks();
 	assert(!f.owner.alive && !f.hasThreadRoute("owner"));
-	assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:B");
+	assert(f.output["owner"][$ - 1].turnBoundary.anchor.length == 0);
 	f.connection.takeRequest("thread/unsubscribe");
 	assert(f.connection.sentMessages.length == 0);
 }
@@ -10716,7 +10801,15 @@ unittest
 		`{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}`))
 		.ignoreResult();
 
+	auto beforeSuccessor = f.output["owner"].length;
+	assert(translatedEventHead(f.output["owner"][$ - 1].translated).item_id == "first-reply");
 	replayCodexStart(f, "owner", "B", "B");
+	auto successor = f.output["owner"][beforeSuccessor .. $];
+	assert(successor.length == 2);
+	assert(translatedEventHead(successor[0].translated).type == "turn/stop");
+	assert(translatedEventHead(successor[1].translated).type == "turn/working");
+	assert(successor[0].raw == successor[1].raw);
+	assert(jsonParse!TurnStartedParams(jsonParse!SO(successor[0].raw)["params"].toJson()).turn.id == "B");
 	f.router.itemStarted(jsonParse!ItemStartedParams(
 		`{"threadId":"owner","turnId":"A","item":{"id":"late-reply","type":"agentMessage","text":"Stale text"}}`))
 		.ignoreResult();
@@ -10732,10 +10825,15 @@ unittest
 	f.router.itemStarted(jsonParse!ItemStartedParams(
 		`{"threadId":"owner","turnId":"B","item":{"id":"next-reply","type":"agentMessage","text":"Next"}}`))
 		.ignoreResult();
+	auto beforeLateDelta = f.output["owner"].length;
 	f.router.itemAgentMessageDelta(DeltaParams("owner", "late-reply", "A", " stale delta"))
 		.ignoreResult();
+	assert(f.output["owner"].length == beforeLateDelta + 1);
+	auto delta = translatedEventHead(f.output["owner"][$ - 1].translated);
+	assert(delta.type == "item/delta" && delta.item_id == "late-reply");
 	f.router.itemAgentMessageDelta(DeltaParams("owner", null, "A", " stale fallback"))
 		.ignoreResult();
+	assert(f.output["owner"].length == beforeLateDelta + 1);
 	f.router.itemAgentMessageDelta(DeltaParams("owner", null, "B", " reply")).ignoreResult();
 	replayCodexCompletion(f, "owner", "A");
 	f.status("owner", "idle");
@@ -10743,6 +10841,321 @@ unittest
 	drainNextTicks();
 	assert(f.results("owner") == ["Next reply"]);
 	assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:B");
+	assert(assistantRows(f.output["owner"]) == [["first-reply"], ["late-reply"], ["next-reply"]]);
+}
+
+version (unittest) private void replayCodexItem(CodexChildRouteFixture f,
+	string thread, string turn, string kind, string item)
+{
+	f.connection.receiveNotification(`{"method":"item/` ~ kind ~ `","params":{"threadId":"`
+		~ thread ~ `","turnId":"` ~ turn ~ `","item":` ~ item ~ `}}`);
+}
+
+version (unittest) private JsonRpcRequest submitCodexSuccessor(CodexChildRouteFixture f)
+{
+	f.owner.sendMessage([ContentBlock("text", "next prompt")], "next-nonce").ignoreResult();
+	return f.connection.takeRequest("turn/start");
+}
+
+version (unittest) private void checkCodexEchoAfterLateRow(string thread, bool echoFirst = false)
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto rootTurn = thread == "child" ? "root" : null;
+	if (thread == "child")
+	{
+		f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+		f.status("owner", "active");
+		replayCodexStart(f, "owner", rootTurn, rootTurn);
+	}
+	replayCodexStart(f, thread, "A", rootTurn is null ? "A" : rootTurn);
+	replayCodexItem(f, thread, "A", "started", `{"id":"a1","type":"agentMessage","text":"First"}`);
+	f.status(thread, "idle");
+	replayCodexCompletion(f, thread, "A", "completed");
+	enum late = `{"id":"late","type":"agentMessage","text":"Late"}`;
+	replayCodexItem(f, thread, "A", "started", late);
+	replayCodexItem(f, thread, "A", "completed", late);
+
+	JsonRpcRequest request;
+	if (thread == "owner")
+		request = submitCodexSuccessor(f);
+
+	void echo()
+	{
+		if (thread == "owner")
+			replayCodexEcho(f, "B", "b-user", "next-nonce", "next prompt");
+		else
+			replayCodexItem(f, thread, "B", "started",
+				`{"id":"b-user","type":"userMessage","content":[{"type":"text","text":"next prompt"}]}`);
+	}
+	if (echoFirst)
+		echo();
+	replayCodexStart(f, thread, "B", rootTurn is null ? "B" : rootTurn);
+	if (!echoFirst)
+		echo();
+	replayCodexItem(f, thread, "B", "started", `{"id":"b1","type":"agentMessage","text":"Next"}`);
+	if (thread == "owner")
+		f.connection.respond(request, TestCodexEchoOrder.success("B"));
+	drainNextTicks();
+	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams(thread, "B")).ignoreResult();
+	f.status(thread, "idle");
+	replayCodexCompletion(f, thread, "B", "completed");
+	drainNextTicks();
+
+	auto events = f.output[thread];
+	auto rows = transcriptRows(events);
+	assert(rows == [["a1"], ["late"], ["user:b-user"], ["b1"]],
+		"Codex successor echo moved ahead of the late row: " ~ to!string(rows));
+	foreach (i, ref event; events)
+		if (translatedEventHead(event.translated).item_id == "b-user")
+		{
+			assert(i > 0 && translatedEventHead(events[i - 1].translated).type == "turn/stop");
+			assert(events[i - 1].raw == event.raw);
+		}
+	assert(translatedEventHead(events[$ - 2].translated).type == "turn/stop");
+	assert(jsonParse!SO(events[$ - 2].raw)["method"].toJson() == `"thread/tokenUsage/updated"`);
+	assert(events[$ - 1].turnBoundary.anchor == "through:B");
+}
+
+@("Codex root echo follows the earlier turn's late row")
+unittest
+{
+	checkCodexEchoAfterLateRow("owner");
+}
+
+@("Codex root echo before turn start follows the earlier turn's late row")
+unittest
+{
+	checkCodexEchoAfterLateRow("owner", true);
+}
+
+@("Codex child echo follows the earlier turn's late row")
+unittest
+{
+	checkCodexEchoAfterLateRow("child");
+}
+
+@("Codex same-turn steer echo leaves its assistant row open")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	f.status("owner", "active");
+	replayCodexStart(f, "owner", "B", "B");
+	replayCodexItem(f, "owner", "B", "started", `{"id":"b1","type":"agentMessage","text":"First"}`);
+	auto beforeEcho = f.output["owner"].length;
+	f.owner.sendMessage([ContentBlock("text", "steer prompt")], "steer-nonce").ignoreResult();
+	f.connection.respond(f.connection.takeRequest("turn/steer"), oneShotPoolResult(`{"turnId":"B"}`));
+	replayCodexEcho(f, "B", "steer-user", "steer-nonce", "steer prompt");
+	drainNextTicks();
+	assert(f.output["owner"].length == beforeEcho + 1);
+	assert(translatedEventHead(f.output["owner"][$ - 1].translated).item_id == "steer-user");
+	replayCodexItem(f, "owner", "B", "started", `{"id":"b2","type":"agentMessage","text":"Next"}`);
+	assert(transcriptRows(f.output["owner"]) == [["user:steer-user"], ["b1", "b2"]]);
+}
+
+version (unittest) private TranslatedEvent[] replayCodexLateCompletion(string item, string completedItem)
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	replayCodexStart(f, "owner", "A", "A");
+	replayCodexItem(f, "owner", "A", "started", item);
+	f.status("owner", "idle");
+	replayCodexCompletion(f, "owner", "A");
+	auto request = submitCodexSuccessor(f);
+	replayCodexStart(f, "owner", "B", "B");
+	replayCodexEcho(f, "B", "b-user", "next-nonce", "next prompt");
+	f.connection.respond(request, TestCodexEchoOrder.success("B"));
+	drainNextTicks();
+	f.status("owner", "idle");
+	replayCodexCompletion(f, "owner", "B", "completed");
+	drainNextTicks();
+	auto beforeCompletion = f.output["owner"].length;
+	replayCodexItem(f, "owner", "A", "completed", completedItem);
+	return f.output["owner"][beforeCompletion .. $];
+}
+
+@("Codex late root command completion survives the next submission")
+unittest
+{
+	auto events = replayCodexLateCompletion(
+		`{"id":"cmd","type":"commandExecution","command":"printf late","status":"inProgress"}`,
+		`{"id":"cmd","type":"commandExecution","command":"printf late","status":"completed","exitCode":0,"aggregatedOutput":"late"}`);
+	assert(events.length == 2, "Expected late command completion and tool result");
+	assert(translatedEventHead(events[0].translated).type == "item/completed");
+	assert(translatedEventHead(events[1].translated).type == "item/result");
+	foreach (ref event; events)
+		assert(translatedEventHead(event.translated).item_id == "cmd");
+}
+
+@("Codex late root compaction survives the next submission")
+unittest
+{
+	enum item = `{"id":"compact","type":"contextCompaction"}`;
+	auto events = replayCodexLateCompletion(item, item);
+	assert(events.length == 1, "Expected a late compaction marker without a status clear");
+	assert(translatedEventHead(events[0].translated).type == "session/compacted");
+}
+
+version (unittest) private void checkLateCodexStartSplitsSuccessor(string thread)
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto rootTurn = thread == "child" ? "root" : null;
+	if (thread == "child")
+	{
+		f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+		f.status("owner", "active");
+		replayCodexStart(f, "owner", rootTurn, rootTurn);
+	}
+	void item(string turn, string id, string content)
+	{
+		f.router.itemStarted(jsonParse!ItemStartedParams(
+			`{"threadId":"` ~ thread ~ `","turnId":"` ~ turn ~ `","item":{"id":"` ~ id
+			~ `","type":"agentMessage","text":"` ~ content ~ `"}}`)).ignoreResult();
+	}
+
+	f.status(thread, "active");
+	replayCodexStart(f, thread, "A", rootTurn is null ? "A" : rootTurn);
+	item("A", "a1", "First");
+	replayCodexStart(f, thread, "B", rootTurn is null ? "B" : rootTurn);
+	item("B", "b1", "Successor");
+	item("A", "a2", "Late");
+	f.router.itemAgentMessageDelta(DeltaParams(thread, "a2", "A", " update")).ignoreResult();
+	item("B", "b2", "B text");
+	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams(thread, "B")).ignoreResult();
+	f.status(thread, "idle");
+	replayCodexCompletion(f, thread, "B", "completed");
+	drainNextTicks();
+
+	auto events = f.output[thread];
+	string[] order;
+	foreach (event; events)
+	{
+		auto head = translatedEventHead(event.translated);
+		order ~= head.item_id.length ? head.type ~ " " ~ head.item_id : head.type;
+	}
+	auto working = thread == "owner" ? ["turn/working"] : null;
+	assert(order == working ~ ["item/started a1", "turn/stop"] ~ working ~ [
+		"item/started b1", "turn/stop", "item/started a2", "item/delta a2",
+		"turn/stop", "item/started b2", "turn/stop", "turn/result",
+	], to!string(order));
+	assert(events[$ - 7].raw == events[$ - 6].raw);
+	assert(jsonParse!SO(events[$ - 2].raw)["method"].toJson() == `"thread/tokenUsage/updated"`);
+	// The history pipeline attaches the result's boundary to the preceding stop.
+	assert(events[$ - 1].turnBoundary.anchor == "through:B");
+	assert(assistantRows(events) == [["a1"], ["b1"], ["a2"], ["b2"]]);
+	assert(f.results(thread) == ["B text"]);
+}
+
+@("A superseded Codex root turn's late start splits the successor's row")
+unittest
+{
+	checkLateCodexStartSplitsSuccessor("owner");
+}
+
+@("A superseded Codex child turn's late start splits the successor's row")
+unittest
+{
+	checkLateCodexStartSplitsSuccessor("child");
+}
+
+@("A Codex result does not anchor another turn's row stop")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (lateStop; [false, true])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		void item(string turn, string id)
+		{
+			f.router.itemStarted(jsonParse!ItemStartedParams(
+				`{"threadId":"owner","turnId":"` ~ turn ~ `","item":{"id":"` ~ id
+				~ `","type":"agentMessage","text":"Reply"}}`)).ignoreResult();
+		}
+		f.status("owner", "active");
+		replayCodexStart(f, "owner", "A", "A");
+		item("A", "a1");
+		replayCodexStart(f, "owner", "B", "B");
+		if (lateStop)
+		{
+			item("B", "b1");
+			item("A", "a2");
+			f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("owner", "A")).ignoreResult();
+		}
+		f.status("owner", "idle");
+		replayCodexCompletion(f, "owner", "B", "completed");
+		drainNextTicks();
+
+		auto events = f.output["owner"];
+		string[] order;
+		foreach (event; events)
+		{
+			auto head = translatedEventHead(event.translated);
+			order ~= head.item_id.length ? head.type ~ " " ~ head.item_id : head.type;
+			assert(event.turnBoundary.anchor.length == 0);
+		}
+		auto duringSuccessor = lateStop
+			? ["item/started b1", "turn/stop", "item/started a2", "turn/stop"] : null;
+		assert(order == ["turn/working", "item/started a1", "turn/stop", "turn/working"]
+			~ duringSuccessor ~ ["turn/result"], to!string(order));
+		assert(assistantRows(events) == (lateStop ? [["a1"], ["b1"], ["a2"]] : [["a1"]]));
+	}
+}
+
+@("Compaction status belongs to the observed Codex turn")
+unittest
+{
+	import cydo.protocol : SessionStatusEvent;
+
+	foreach (thread; ["owner", "child"])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		if (thread == "child")
+		{
+			f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+			f.status("owner", "active");
+			replayCodexStart(f, "owner", "root", "root");
+		}
+		void compact(string method, string turn, string id)
+		{
+			f.connection.receiveNotification(`{"method":"item/` ~ method ~ `","params":{"threadId":"`
+				~ thread ~ `","turnId":"` ~ turn ~ `","item":{"id":"` ~ id ~ `","type":"contextCompaction"}}}`);
+		}
+
+		f.status(thread, "active");
+		replayCodexStart(f, thread, "A", thread == "owner" ? "A" : "root");
+		compact("started", "A", "a");
+		replayCodexStart(f, thread, "B", thread == "owner" ? "B" : "root");
+		compact("started", "B", "b");
+		compact("completed", "A", "a");
+		compact("started", "A", "late-a");
+		compact("completed", "A", "late-a");
+		compact("completed", "B", "b");
+
+		auto events = f.output[thread];
+		string[] order;
+		foreach (event; events)
+		{
+			auto type = translatedEventHead(event.translated).type;
+			order ~= type == "session/status"
+				? type ~ " " ~ jsonParse!SessionStatusEvent(event.translated).status : type;
+		}
+		auto working = thread == "owner" ? ["turn/working"] : null;
+		assert(order == working ~ ["session/status Compacting context...", "session/status "] ~ working ~ [
+			"session/status Compacting context...", "session/compacted", "session/compacted",
+			"session/status ", "session/compacted",
+		], to!string(order));
+		auto clear = events[working.length + 1];
+		assert(jsonParse!SO(clear.raw)["method"].toJson() == `"turn/started"`);
+		assert(jsonParse!TurnStartedParams(jsonParse!SO(clear.raw)["params"].toJson()).turn.id == "B");
+		assert(assistantRows(events).length == 0);
+	}
 }
 
 @("End drains a superseded Codex steer with or without an echo in the successor")
@@ -10769,6 +11182,11 @@ unittest
 		drainNextTicks();
 		assert(outcome.acceptedCount == (scenario.replyAfterCompletion ? 0 : 1));
 
+		if (scenario.echoInSuccessor)
+			f.router.itemStarted(jsonParse!ItemStartedParams(
+				`{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}`))
+				.ignoreResult();
+		auto beforeSuccessor = f.output.get("owner", null).length;
 		replayCodexStart(f, "owner", "B", "B");
 		f.owner.end(EndMode.finishTurn);
 		acceptReplayInterrupt(f, "owner");
@@ -10776,7 +11194,11 @@ unittest
 		{
 			replayCodexEcho(f, "B", "queued-user", "steer-nonce", "queued steer");
 			drainNextTicks();
-			auto echo = jsonParse!ItemStartedEvent(f.output["owner"][$ - 1].translated);
+			auto successor = f.output["owner"][beforeSuccessor .. $];
+			assert(successor.length == 3);
+			assert(translatedEventHead(successor[0].translated).type == "turn/stop");
+			assert(translatedEventHead(successor[1].translated).type == "turn/working");
+			auto echo = jsonParse!ItemStartedEvent(successor[2].translated);
 			assert(echo.item_id == "queued-user" && echo.correlation_id == "steer-nonce");
 			assert(echo.history_boundary.anchor == "before:B");
 		}
