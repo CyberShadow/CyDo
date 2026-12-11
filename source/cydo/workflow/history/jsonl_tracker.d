@@ -10,6 +10,7 @@ module cydo.workflow.history.jsonl_tracker;
 version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : TestDir;
+import cydo.foundation.owned_string_set : OwnedStringSet, ownedString;
 
 version (unittest) import std.path : buildPath;
 
@@ -66,7 +67,7 @@ struct JsonlTracker
 
 		this(const ref ClaudeCodeAgent.ClassifiedRow input)
 		{
-			uuid = input.probe.uuid;
+			uuid = ownedString(input.probe.uuid);
 			line = uuid.length ? 0 : input.line;
 			if (uuid.length && input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt)
 				promptRow = input.digest;
@@ -87,10 +88,10 @@ struct JsonlTracker
 		size_t lineCount;
 		LiveBoundaryCandidate[][PersistedHistoryBoundaryKind] liveByKind;
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
-		bool[string] liveClaudeUserUuids;
-		bool[string] queueCanonicalIdentities;
+		OwnedStringSet liveClaudeUserUuids;
+		OwnedStringSet queueCanonicalIdentities;
 		bool[JsonlRowDigest] queueCanonicalRows;
-		bool[string] nonCanonicalLocalIdentities;
+		OwnedStringSet nonCanonicalLocalIdentities;
 		string liveMessageAnchor;
 		ubyte[] partialLine;
 	}
@@ -295,7 +296,7 @@ struct JsonlTracker
 							rejectAmbiguousClaudeEcho(tid, uuid);
 							return;
 						}
-				boundaryState[tid].liveClaudeUserUuids[uuid] = true;
+				boundaryState[tid].liveClaudeUserUuids.insert(uuid);
 			}
 
 			if (kind == PersistedHistoryBoundaryKind.agent_turn
@@ -310,7 +311,7 @@ struct JsonlTracker
 				&& identity in boundaryState[tid].nonCanonicalLocalIdentities)
 				return;
 			boundaryState[tid].liveByKind[kind] ~= LiveBoundaryCandidate(seq, kind,
-				identity, historyGeneration(tid), registeredLocal, p.api_block_count);
+				ownedString(identity), historyGeneration(tid), registeredLocal, p.api_block_count);
 			drainLiveBoundaries(tid, kind);
 		}
 		catch (ClaudeHistoryError error)
@@ -338,7 +339,7 @@ struct JsonlTracker
 		auto state = &boundaryState[tid];
 		assert(uuid !in state.queueCanonicalIdentities,
 			"Claude user cannot be both canonical and non-canonical");
-		state.nonCanonicalLocalIdentities[uuid] = true;
+		state.nonCanonicalLocalIdentities.insert(uuid);
 		if (auto lives = PersistedHistoryBoundaryKind.user in state.liveByKind)
 		{
 			LiveBoundaryCandidate[] remaining;
@@ -364,7 +365,7 @@ struct JsonlTracker
 		// Only the first canonical row claims the registered send's echo.
 		if (canonicalIdentity !in state.queueCanonicalIdentities)
 		{
-			state.queueCanonicalIdentities[canonicalIdentity] = true;
+			state.queueCanonicalIdentities.insert(canonicalIdentity);
 			state.queueCanonicalRows[jsonlRowDigest(row)] = true;
 		}
 	}

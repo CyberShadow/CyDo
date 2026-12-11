@@ -8,6 +8,7 @@ import std.sumtype : SumType, match;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
+import cydo.foundation.owned_string_set : OwnedStringSet;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeHistoryProjection, historyContextOwner;
 import cydo.protocol : AgentContextEvent, ContextOwner, ContextOwnerKind, ContextRecordKind,
 	TranslatedEvent, makeUnrecognizedEvent, parseIso8601Timestamp, translatedEventAs;
@@ -74,7 +75,7 @@ private alias ContextClassification = SumType!(ValidContextRow, TranslatedEvent)
 /// Deduplicates context parse diagnostics independently of held records.
 package(cydo) struct ClaudeContextDiagnosticLedger
 {
-	private bool[string] diagnostics;
+	private OwnedStringSet diagnostics;
 
 	TranslatedEvent[] take(TranslatedEvent[] events, string rowUuid, bool deliverUuidless)
 	{
@@ -88,7 +89,7 @@ package(cydo) struct ClaudeContextDiagnosticLedger
 				{
 					if (rowUuid in diagnostics)
 						continue;
-					diagnostics[rowUuid] = true;
+					diagnostics.insert(rowUuid);
 				}
 				else if (!deliverUuidless)
 					continue;
@@ -350,4 +351,19 @@ struct ClaudeContextChains
 			deferredUuids ~= uuid;
 	}
 
+}
+
+@("Claude context diagnostic ledger owns diagnostic UUIDs")
+unittest
+{
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+	auto buffer = "xx00000000-0000-4000-8000-000000000001yy".idup;
+	auto uuid = buffer[2 .. $ - 2];
+	auto diagnostic = TranslatedEvent(makeUnrecognizedEvent("Claude context parse error"),
+		null, AbsTime.init, 1);
+	ClaudeContextDiagnosticLedger ledger;
+	assert(ledger.take([diagnostic], uuid, false).length == 1);
+	assert(ledger.take([diagnostic], uuid, false).length == 0);
+	assertDetachedSlices(ledger, cast(const(void)[]) buffer);
 }

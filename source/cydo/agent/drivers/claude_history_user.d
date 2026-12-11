@@ -4,6 +4,7 @@ module cydo.agent.drivers.claude_history_user;
 import std.typecons : Nullable;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.owned_string_set : ownedString;
 import cydo.protocol : ContentBlock, LocalCommandRecovery, LocalCommandRecoveryRole;
 
 package(cydo) enum ClaudeScalarUserKind { prompt, localCommandRecord, commandOutput, commandInvocation }
@@ -489,14 +490,15 @@ package(cydo) bool isClaudeRootUser(JSONFragment parent, JSONFragment sidechain)
 /// Persisted identity ownership within a Claude transcript lineage.
 package(cydo) struct ClaudeIdentityReservations
 {
-	private bool[string] used;
+	private enum Use : size_t { plain, merge }
+	private Use[string] used;
 
 	void check(string uuid, string[] members, int line, string field = "uuid") const
 	{
 		import std.format : format;
 
 		if (auto priorMerge = uuid in used)
-			if (*priorMerge || members.length)
+			if (*priorMerge == Use.merge || members.length)
 				throw new ClaudeHistoryError("Claude send UUID was already used: " ~ uuid, line, field);
 		foreach (index, member; members)
 			if (member in used)
@@ -506,10 +508,18 @@ package(cydo) struct ClaudeIdentityReservations
 
 	void record(string uuid, string[] members)
 	{
+		void reserve(string key, Use use)
+		{
+			if (auto previous = key in used)
+				*previous = use;
+			else
+				used[ownedString(key)] = use;
+		}
+
 		if (uuid.length)
-			used[uuid] = members.length > 0;
+			reserve(uuid, members.length ? Use.merge : Use.plain);
 		foreach (member; members)
-			used[member] = true;
+			reserve(member, Use.merge);
 	}
 }
 
@@ -658,4 +668,23 @@ unittest
 	assert(legacyCommandInvocation(" \n" ~ invocation ~ "<command-args> keep X\nkeep Y </command-args>\n")
 		== "/compact keep X\nkeep Y");
 	assert(legacyCommandInvocation(invocation ~ "<command-args></command-args> trailing text") is null);
+}
+
+@("Claude identity reservations own send UUIDs and merge members")
+unittest
+{
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+	import std.exception : assertThrown;
+
+	enum sendUuid = "00000000-0000-4000-8000-000000000001";
+	enum memberUuid = "00000000-0000-4000-8000-000000000002";
+	auto buffer = ("xx" ~ sendUuid ~ memberUuid ~ "yy").idup;
+	auto uuid = buffer[2 .. 2 + sendUuid.length];
+	auto member = buffer[2 + sendUuid.length .. $ - 2];
+	ClaudeIdentityReservations reservations;
+	reservations.record(uuid, [member]);
+	assertThrown!ClaudeHistoryError(reservations.check(uuid, null, 2));
+	assertThrown!ClaudeHistoryError(reservations.check(member, null, 2));
+	assertDetachedSlices(reservations, cast(const(void)[]) buffer);
 }

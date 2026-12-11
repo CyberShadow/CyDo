@@ -3,6 +3,7 @@ module cydo.agent.drivers.claude;
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
+import cydo.foundation.owned_string_set : OwnedStringSet;
 
 import core.time : seconds;
 
@@ -1160,7 +1161,7 @@ class ClaudeCodeAgent : Agent
 	package(cydo) static struct HistoryMessageSequence
 	{
 		private string openId;
-		private bool[string] seen;
+		private OwnedStringSet seen;
 
 		bool continues(string id) const
 		{
@@ -1174,8 +1175,7 @@ class ClaudeCodeAgent : Agent
 			if (id in seen)
 				throw new ClaudeHistoryError("Claude API message records must be contiguous among boundaries",
 					line, "message.id");
-			seen[id] = true;
-			openId = id;
+			openId = seen.insertNew(id);
 			return false;
 		}
 
@@ -1442,11 +1442,11 @@ class ClaudeCodeAgent : Agent
 				if (row.messageId.length == 0)
 					throw new ClaudeHistoryError("Claude assistant record without message.id", lineNum, "message.id");
 				return Nullable!PersistedHistoryBoundary(PersistedHistoryBoundary(
-					row.messageId, PersistedHistoryBoundaryKind.agent_turn, null, lineNum));
+					row.messageId.idup, PersistedHistoryBoundaryKind.agent_turn, null, lineNum));
 			case HistoryRowKind.prompt:
 				if (lineNum == 0 && row.uuid.length == 0)
 					throw new ClaudeHistoryError("Claude mirrored prompt without uuid", lineNum, "uuid");
-				auto anchor = row.uuid.length > 0 ? row.uuid : format!"line:%d"(lineNum);
+				auto anchor = row.uuid.length > 0 ? row.uuid.idup : format!"line:%d"(lineNum);
 				return Nullable!PersistedHistoryBoundary(PersistedHistoryBoundary(
 					anchor, PersistedHistoryBoundaryKind.user, null, lineNum));
 			case HistoryRowKind.enqueue:
@@ -13705,4 +13705,19 @@ unittest
 	assert(readyReason is null, readyReason);
 	assert(availableBefore && !availableFrozen && availableAfter);
 	assert(readyPublished && atClose == "0");
+}
+
+@("Claude history message sequence owns observed message IDs")
+unittest
+{
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+	auto buffer = "xxmessage-1yy".idup;
+	auto id = buffer[2 .. $ - 2];
+	ClaudeCodeAgent.HistoryMessageSequence messages;
+	assert(!messages.observe(id, 1));
+	assert(messages.continues(id));
+	assertDetachedSlices(messages, cast(const(void)[]) buffer);
+	messages.close();
+	assertDetachedSlices(messages, cast(const(void)[]) buffer);
 }
