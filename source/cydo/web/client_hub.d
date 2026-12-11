@@ -1,6 +1,7 @@
 module cydo.web.client_hub;
 
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+version (unittest) import ae.net.asockets : DisconnectType;
 
 import std.algorithm : remove;
 import std.string : representation;
@@ -33,6 +34,7 @@ class ClientHub
 		bool active;
 	}
 	private Subscription[int][WebSocketAdapter] clientSubscriptions;
+	void delegate(int tid) onSubscriptionsEnded;
 
 	void add(WebSocketAdapter ws)
 	{
@@ -42,6 +44,9 @@ class ClientHub
 	void remove(WebSocketAdapter ws)
 	{
 		clients = clients.remove!(c => c is ws);
+		if (auto subs = ws in clientSubscriptions)
+			foreach (tid, ref entry; *subs)
+				deactivate(tid, entry);
 		clientSubscriptions.remove(ws);
 	}
 
@@ -111,13 +116,23 @@ class ClientHub
 	{
 		foreach (ref subs; clientSubscriptions)
 			if (auto entry = tid in subs)
-				entry.active = false;
+				deactivate(tid, *entry);
 	}
 
 	void forgetTask(int tid)
 	{
+		unsubscribeAll(tid);
 		foreach (ref subs; clientSubscriptions)
 			subs.remove(tid);
+	}
+
+	private void deactivate(int tid, ref Subscription entry)
+	{
+		if (!entry.active)
+			return;
+		entry.active = false;
+		if (onSubscriptionsEnded !is null && !hasSubscribers(tid))
+			onSubscriptionsEnded(tid);
 	}
 
 	void sendToSubscribed(int tid, Data payload)
@@ -193,8 +208,6 @@ version (unittest) package(cydo) void addTestClient(ClientHub hub, TestWebSocket
 
 unittest
 {
-	import ae.net.asockets : DisconnectType;
-
 	auto hub = new ClientHub();
 	auto excluded = new TestWebSocket();
 	scope (exit) excluded.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -215,4 +228,75 @@ unittest
 	assert(included.sent[0] == "payload");
 	assert(unsubscribed.sent.length == 1);
 	assert(unsubscribed.sent[0] == "payload");
+}
+
+@("Removing sockets reports only the last active subscription for each task")
+unittest
+{
+	import std.algorithm : sort;
+
+	auto hub = new ClientHub;
+	auto first = new TestWebSocket;
+	auto last = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	int[] ended;
+	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
+	hub.add(first);
+	hub.add(last);
+	hub.subscribe(first, 7);
+	hub.subscribe(last, 7);
+	hub.subscribe(last, 8);
+
+	hub.remove(first);
+	assert(ended.length == 0);
+	hub.remove(last);
+	ended.sort();
+	assert(ended == [7, 8]);
+}
+
+@("Unsubscribing all reports one transition per active subscription cycle")
+unittest
+{
+	auto hub = new ClientHub;
+	auto first = new TestWebSocket;
+	auto last = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	int[] ended;
+	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
+	hub.add(first);
+	hub.add(last);
+	hub.subscribe(first, 7);
+	hub.subscribe(last, 7);
+
+	hub.unsubscribeAll(7);
+	assert(ended == [7]);
+	hub.unsubscribeAll(7);
+	assert(ended == [7]);
+
+	hub.subscribe(last, 7);
+	hub.remove(last);
+	assert(ended == [7, 7]);
+}
+
+@("Forgetting a task reports the end of its active subscriptions once")
+unittest
+{
+	auto hub = new ClientHub;
+	auto first = new TestWebSocket;
+	auto last = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	int[] ended;
+	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
+	hub.add(first);
+	hub.add(last);
+	hub.subscribe(first, 7);
+	hub.subscribe(last, 7);
+
+	hub.forgetTask(7);
+	assert(ended == [7]);
+	hub.forgetTask(7);
+	assert(ended == [7]);
 }
