@@ -33,8 +33,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
-	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations,
-	mcpToolDescriptionMaxChars;
+	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
@@ -167,7 +166,7 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
 import cydo.server.app_test_support;
-import cydo.server.notices : encodeNoticeKey, mcpToolDescriptionLimitNoticeId;
+import cydo.server.notices : encodeNoticeKey;
 
 unittest // Launch eligibility and task snapshots agree on the stored workspace.
 {
@@ -351,7 +350,7 @@ unittest // Config reload publishes agent changes only after validation.
 		foreach (name, originalAgent; acceptedAgents)
 			assert(app.agentsByName.get(name, null) is originalAgent, name);
 		assert(app.agentsByName[app.defaultAgentName("")] is acceptedDefault, candidate);
-		auto notice = "config" in app.activeNotices;
+		auto notice = "config" in app.notices;
 		assert(notice !is null, "A rejected config reload should raise a notice");
 		assert(notice.level == NoticeLevel.alert);
 		assert(notice.description == "config.yaml was not reloaded");
@@ -367,7 +366,7 @@ unittest // Config reload publishes agent changes only after validation.
 		assert(!app.tryApplyRuntimeConfig());
 		assert(app.config == acceptedConfig);
 		assert(app.agentScopeHost_.isNull);
-		auto notice = "config" in app.activeNotices;
+		auto notice = "config" in app.notices;
 		assert(notice !is null);
 		assert(notice.description == "config.yaml was not reloaded");
 		assert(notice.action.canFind("systemd user service"), notice.action);
@@ -398,7 +397,7 @@ unittest // Config reload publishes agent changes only after validation.
 	}
 	else
 		assert(app.tryApplyRuntimeConfig());
-	assert("config" !in app.activeNotices, "An accepted config reload should clear the notice");
+	assert("config" !in app.notices, "An accepted config reload should clear the notice");
 	assert(app.agentsByName["work-claude"] is acceptedDefault);
 	assert(acceptedDefault.resolveModelSpec("large").model == "after-reload");
 	assert(app.agentsByName["other"] !is acceptedAgents["other"]);
@@ -534,10 +533,10 @@ unittest
 	drainNextTicks();
 	assert("retired" !in app.config.agents && "retired" !in app.agentsByName,
 		"The global config reload should remove retired");
-	assert("config" !in app.activeNotices);
+	assert("config" !in app.notices);
 	auto error = catalog.loadError(project);
 	assert(error.canFind(overridePath) && error.canFind("worker.allowed_agents: 'retired'"), error);
-	auto notice = ("task-types:" ~ encodeNoticeKey(project)) in app.activeNotices;
+	auto notice = ("task-types:" ~ encodeNoticeKey(project)) in app.notices;
 	assert(notice !is null && notice.impact == "Keeping the previously loaded version.");
 	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
 }
@@ -562,7 +561,7 @@ unittest
 	fixture.reload(Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
 		"p: {pool: {members: [b]"));
 
-	auto notice = "config" in app.activeNotices;
+	auto notice = "config" in app.notices;
 	assert(notice !is null && notice.level == NoticeLevel.alert);
 	assert(notice.description == "config.yaml was not reloaded");
 	assert(notice.action.canFind(fixture.project) && notice.action.canFind("keep_context cluster"), notice.action);
@@ -600,7 +599,7 @@ YAML";
 		fixture.reload(candidate);
 		assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b"],
 			"The global config reload should apply both pool definitions");
-		assert("config" !in app.activeNotices);
+		assert("config" !in app.notices);
 		auto error = catalog.loadError(fixture.project);
 		assert(error is null, error);
 		auto reloadedTypes = catalog.getTaskTypesForProject(fixture.project);
@@ -634,7 +633,7 @@ YAML";
 	fixture.reload(Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
 		"p: {pool: {members: [b]"));
 
-	assert("config" !in app.activeNotices);
+	assert("config" !in app.notices);
 	assert(agentMembers(app.config, "retired") is null);
 	assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b", "c"]);
 	auto error = catalog.loadError(fixture.project);
@@ -678,7 +677,7 @@ YAML";
 	assert(isPoolName(app.config, "review-q"));
 
 	fixture.reload(candidate);
-	assert("config" !in app.activeNotices, "The global config reload should accept review-q as a runnable agent");
+	assert("config" !in app.notices, "The global config reload should accept review-q as a runnable agent");
 	assert(app.config.agents["review-q"].driver.value == AgentDriver.claude);
 	assert(!isPoolName(app.config, "review-q"));
 	assert("review-q" in app.agentsByName);
@@ -687,14 +686,14 @@ YAML";
 	error = catalog.loadError(fixture.project);
 	assert(error.canFind(fixture.overridePath) && error.canFind("keep_context cluster")
 		&& error.canFind("review-p") && error.canFind("review-q"), error);
-	auto notice = ("task-types:" ~ encodeNoticeKey(fixture.project)) in app.activeNotices;
+	auto notice = ("task-types:" ~ encodeNoticeKey(fixture.project)) in app.notices;
 	assert(notice !is null && notice.level == NoticeLevel.alert);
 	assert(notice.action == error);
 	assert(notice.impact == "Keeping the previously loaded version.");
 	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
 
 	fixture.reload(candidate.replace("default_agent: review-p", "default_agent: review-q"));
-	assert("config" !in app.activeNotices, "An existing project conflict should allow another global reload");
+	assert("config" !in app.notices, "An existing project conflict should allow another global reload");
 	assert(app.config.default_agent == "review-q");
 	assert(catalog.loadError(fixture.project) == error);
 	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
@@ -834,7 +833,7 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 
 	write(path, "task_types: {}\n");
 	fixture.app.onUserTaskTypesChanged();
-	assert("task-types" !in fixture.app.activeNotices);
+	assert("task-types" !in fixture.app.notices);
 }
 
 unittest // A create-first load rejects until the watcher observes a repair.
@@ -862,7 +861,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
 	assert(app.persistence.loadTasks().length == 0);
-	assert(fixture.projectNoticeId in app.activeNotices);
+	assert(fixture.projectNoticeId in app.notices);
 
 	fixture.repairThroughWatcher();
 	auto socket = new TestWebSocket;
@@ -1471,44 +1470,6 @@ unittest
 	assert(reportedViolations[1].length == 0);
 }
 
-unittest
-{
-	auto configScratch = TestDir("a");
-	App app = new App(configScratch.path);
-
-	auto projectPath = "/tmp/project";
-	auto taskType = "review";
-	auto noticeId = mcpToolDescriptionLimitNoticeId(projectPath, taskType);
-	auto expectedId = "mcp-tool-description-limit:2f746d702f70726f6a656374:review";
-	assert(noticeId == expectedId);
-
-	auto violations = [
-		ToolDescriptionViolation("review", "Task", 2205, mcpToolDescriptionMaxChars),
-		ToolDescriptionViolation("review", "SwitchMode", 2104,
-			mcpToolDescriptionMaxChars),
-		ToolDescriptionViolation("review", "Handoff", 2055,
-			mcpToolDescriptionMaxChars),
-		ToolDescriptionViolation("review", "AskUserQuestion", 2001,
-			mcpToolDescriptionMaxChars),
-	];
-
-	app.reportMcpToolDescriptionLimit(projectPath, taskType, violations);
-	auto stored = noticeId in app.activeNotices;
-	assert(stored !is null);
-	assert(stored.level == NoticeLevel.warning);
-	assert(stored.description.canFind("oversized MCP tool descriptions"));
-	assert(stored.description.canFind("2000-character limit"));
-	assert(stored.impact
-		== "Largest violations: review/Task 2205 > 2000; review/SwitchMode 2104 > 2000; review/Handoff 2055 > 2000");
-	assert(!stored.impact.canFind("AskUserQuestion"));
-	assert(stored.action
-		== "Shorten user/project task-type guidance or move verbose guidance into system prompts.");
-	assert(stored.action_kind == "");
-
-	app.reportMcpToolDescriptionLimit(projectPath, taskType, []);
-	assert((noticeId in app.activeNotices) is null);
-}
-
 // Regression for review 34528 Issue A: when the resolution is `unavailable`
 // under both the live binding (B, from taskSessionRunner.resolveTaskHistory)
 // and current config (C, re-resolved by resetHistoryWatermark) — the
@@ -1675,20 +1636,21 @@ unittest
 	auto app = fixture.app;
 
 	enum unrelated = "discovery:local";
-	app.reportDiscoveryFailures(["local": "Discovery warning"]);
+	app.notices.reportDiscoveryFailures(["local": "Discovery warning"]);
 	auto first = ImportFailure(AgentDriver.agy, "/first", "First reason");
 	auto second = ImportFailure(AgentDriver.claude, "/second", "Second reason");
 	auto firstId = "import:" ~ encodeNoticeKey(DiscoveryService.groupKey(first.driver, first.profileRoot));
 	auto secondId = "import:" ~ encodeNoticeKey(DiscoveryService.groupKey(second.driver, second.profileRoot));
-	app.reportImportFailures([first]);
-	assert(app.activeNotices[firstId].action == first.reason);
+	app.notices.reportImportFailures([first]);
+	auto firstNotice = firstId in app.notices;
+	assert(firstNotice !is null && firstNotice.action == first.reason);
 
-	app.reportImportFailures([second]);
-	assert(firstId !in app.activeNotices && unrelated in app.activeNotices);
-	auto notice = app.activeNotices[secondId];
-	assert(notice.level == NoticeLevel.warning && notice.action == second.reason);
+	app.notices.reportImportFailures([second]);
+	assert(firstId !in app.notices && unrelated in app.notices);
+	auto notice = secondId in app.notices;
+	assert(notice !is null && notice.level == NoticeLevel.warning && notice.action == second.reason);
 	assert(notice.description == "Importable claude sessions in /second cannot be listed");
 
-	app.reportImportFailures([]);
-	assert(secondId !in app.activeNotices && unrelated in app.activeNotices);
+	app.notices.reportImportFailures([]);
+	assert(secondId !in app.notices && unrelated in app.notices);
 }

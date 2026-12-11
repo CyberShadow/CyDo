@@ -748,7 +748,7 @@ YAML");
 	auto snapshot = parseJSON(app.taskTypesSnapshot("local", project));
 	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeKey("local")
 		~ ":" ~ encodeNoticeKey(project);
-	auto notice = noticeId in app.activeNotices;
+	auto notice = noticeId in app.notices;
 	assert(notice !is null);
 	auto expected = [
 		"empty_intersection": "task type allows [test], workspace allows [claude]",

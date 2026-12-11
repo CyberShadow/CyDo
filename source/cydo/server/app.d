@@ -8,7 +8,7 @@ import core.lifetime : move;
 import core.time : MonoTime, seconds;
 
 import std.algorithm : sort, uniq;
-import std.array : appender, join;
+import std.array : join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
@@ -35,10 +35,7 @@ mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
-import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
-	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations;
-import cydo.server.notices : buildMcpToolDescriptionLimitNotice,
-	encodeNoticeKey, mcpToolDescriptionLimitNoticeId;
+import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
@@ -51,12 +48,12 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, ImportFailure, NativeSessionKey,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
-import cydo.web.snapshots : buildAgentsList, buildNoticesList,
+import cydo.web.snapshots : buildAgentsList,
 	buildServerStatus, buildTaskEntry, buildTasksListPackets, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
@@ -351,7 +348,7 @@ class App
 	// HTTP authentication mode
 	private bool authEnabled;
 	// Active notices keyed by notice ID
-	package(cydo.server) Notice[string] activeNotices;
+	package(cydo.server) NoticeBoard notices;
 	private PlanUsageService planUsageService;
 	package(cydo.server) PoolAllocator poolAllocator;
 	package(cydo.server) ArchiveManager archiveManager;
@@ -372,6 +369,7 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
+		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
 				historyPipeline.appendAndBroadcastTaskEvent(tid, ev);
@@ -435,7 +433,7 @@ class App
 				warningf("No password is set. Run cydo passwd on the server, or open CyDo with cydo open.");
 		}
 		else
-			setNotice("auth_disabled", Nullable!Notice(Notice(
+			notices.set("auth_disabled", Nullable!Notice(Notice(
 				level: NoticeLevel.warning,
 				description: "Authentication is disabled.",
 				impact: "Any local user or process that can reach the server can view and control all sessions.",
@@ -475,7 +473,7 @@ class App
 			auto taskTypesPath = buildPath(baseDir, "defs/task-types.yaml");
 			webDistDir = buildPath(baseDir, "web/dist/");
 			taskTypeCatalog = new TaskTypeCatalog(configDir, taskTypesDir, taskTypesPath,
-				(string name) => agentMembers(config, name), &reportProjectTaskTypeLoad,
+				(string name) => agentMembers(config, name), &notices.reportProjectTaskTypeLoad,
 				projectPath => configWatcher.ensureProjectWatch(projectPath));
 		}
 		taskTypeCatalog.reloadGlobal();
@@ -585,8 +583,8 @@ class App
 				persistence.upsertSessionMetaCache(driverName, profileRoot, sessionId,
 					mtime, projectPath, title, hasMessages, ownerSessionId);
 			},
-			reportDiscoveryFailures: &reportDiscoveryFailures,
-			reportImportFailures: &reportImportFailures,
+			reportDiscoveryFailures: &notices.reportDiscoveryFailures,
+			reportImportFailures: &notices.reportImportFailures,
 		));
 		configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
 			onConfigChanged: &onConfigChanged,
@@ -903,7 +901,7 @@ class App
 			currentAgentScopeHost: () => agentScopeHost_,
 			permissionSettings: &permissionSettings,
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
-			reportMcpToolDescriptionLimit: &reportMcpToolDescriptionLimit,
+			reportMcpToolDescriptionLimit: &notices.reportMcpToolDescriptionLimit,
 			resolveSharedTmpPath: &resolveSharedTmpPath,
 			mcpSocketPath: () => transport.mcpSocketPath,
 			agentForTask: &agentForTask,
@@ -1289,7 +1287,7 @@ class App
 		auto taskListPackets = buildCurrentTasksListPackets(ws);
 		foreach (packet; taskListPackets)
 			ws.send(Data(packet.representation));
-		ws.send(Data(buildNoticesList(activeNotices).representation));
+		ws.send(Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
 			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
 		foreach (payload; usageSnapshots)
@@ -1315,7 +1313,7 @@ class App
 				if (subscribers.length == 0)
 				{
 					(*workspaces).remove(workspace);
-					reportEntryAgentErrors(workspace, projectPath, null);
+					notices.reportEntryAgentErrors(workspace, projectPath, null);
 				}
 			}
 			if (workspaces.length == 0)
@@ -6936,7 +6934,7 @@ class App
 		catch (ConfigFileException e)
 		{
 			warningf("Config reload rejected; keeping the current config: %s", e.msg);
-			reportLoadFailure("config", "config.yaml was not reloaded", e.msg, true);
+			notices.reportLoadFailure("config", "config.yaml was not reloaded", e.msg, true);
 			return false;
 		}
 
@@ -6966,7 +6964,7 @@ class App
 		agentsByName = planned;
 		foreach (ref task; tasks)
 			configureHistoryDriver(task);
-		setNotice("config", Nullable!Notice.init);
+		notices.set("config", Nullable!Notice.init);
 		return true;
 	}
 
@@ -7092,10 +7090,10 @@ class App
 		catch (ConfigFileException e)
 		{
 			warningf("Global task types rejected; keeping the previous version: %s", e.msg);
-			reportLoadFailure("task-types", "Global task types were not reloaded", e.msg, true);
+			notices.reportLoadFailure("task-types", "Global task types were not reloaded", e.msg, true);
 			return false;
 		}
-		setNotice("task-types", Nullable!Notice.init);
+		notices.set("task-types", Nullable!Notice.init);
 		return true;
 	}
 
@@ -7108,7 +7106,7 @@ class App
 		auto snapshot = projectPath.length
 			? buildTaskTypesListForProject(projectPath, types, entryPoints, workspace, config, errors, settings)
 			: buildTaskTypesList(types, entryPoints, config.default_task_type, workspace, config, errors, settings);
-		reportEntryAgentErrors(workspace, projectPath, errors);
+		notices.reportEntryAgentErrors(workspace, projectPath, errors);
 		return snapshot;
 	}
 
@@ -7116,15 +7114,6 @@ class App
 	{
 		taskTypeSubscribers[projectPath][workspace][ws] = true;
 		clientHub.sendTo(ws, Data(taskTypesSnapshot(workspace, projectPath).representation));
-	}
-
-	private void reportEntryAgentErrors(string workspace, string projectPath, string[] errors)
-	{
-		auto id = "task-types:entry-agents:" ~ encodeNoticeKey(workspace)
-			~ ":" ~ encodeNoticeKey(projectPath);
-		setNotice(id, errors.length ? Nullable!Notice(Notice(NoticeLevel.warning,
-			"Entry point agents could not be resolved",
-			"These entry points lack a usable default agent.", errors.join("\n"))) : Nullable!Notice.init);
 	}
 
 	private void broadcastTaskTypesForPath(string projectPath)
@@ -7653,112 +7642,6 @@ class App
 		}
 
 		return entries;
-	}
-
-	private void setNotice(string id, Nullable!Notice n, bool logNotice = true)
-	{
-		if (!n.isNull)
-		{
-			auto newNotice = n.get();
-			auto existing = id in activeNotices;
-			if (existing !is null && *existing == newNotice)
-				return;
-			activeNotices[id] = newNotice;
-			if (logNotice)
-			{
-				if (newNotice.level == NoticeLevel.alert || newNotice.level == NoticeLevel.warning)
-				{
-					import std.algorithm : map;
-					import std.array : join;
-
-					auto action = newNotice.action_parts.length
-						? newNotice.action_parts.map!(part => part.text).join("")
-						: newNotice.action;
-					warningf("NOTICE [%s]: %s — %s — %s", id, newNotice.description, newNotice.impact, action);
-				}
-				else
-					infof("NOTICE [%s]: %s", id, newNotice.description);
-			}
-			clientHub.broadcast(buildNoticesList(activeNotices));
-		}
-		else
-		{
-			if (id !in activeNotices)
-				return;
-			activeNotices.remove(id);
-			clientHub.broadcast(buildNoticesList(activeNotices));
-		}
-	}
-
-	package(cydo.server) void reportDiscoveryFailures(string[string] errorsByWorkspace)
-	{
-		import std.algorithm : startsWith;
-
-		enum prefix = "discovery:";
-		foreach (id; activeNotices.keys)
-			if (id.startsWith(prefix) && id[prefix.length .. $] !in errorsByWorkspace)
-				setNotice(id, Nullable!Notice.init);
-
-		foreach (workspace, error; errorsByWorkspace)
-			setNotice(prefix ~ workspace, Nullable!Notice(Notice(NoticeLevel.warning,
-				"Project discovery for workspace '" ~ workspace ~ "' is unavailable",
-				"Projects in this workspace are not listed.", error)));
-	}
-
-	package(cydo.server) void reportImportFailures(ImportFailure[] failures)
-	{
-		import std.algorithm : startsWith;
-		import std.conv : to;
-
-		enum prefix = "import:";
-		Notice[string] current;
-		foreach (ref failure; failures)
-		{
-			auto id = prefix ~ encodeNoticeKey(DiscoveryService.groupKey(failure.driver, failure.profileRoot));
-			current[id] = Notice(NoticeLevel.warning,
-				"Importable " ~ to!string(failure.driver) ~ " sessions in " ~ failure.profileRoot ~ " cannot be listed",
-				"Sessions from this profile may be missing from import.", failure.reason);
-		}
-
-		foreach (id; activeNotices.keys)
-			if (id.startsWith(prefix) && id !in current)
-				setNotice(id, Nullable!Notice.init);
-
-		foreach (id, ref notice; current)
-			setNotice(id, Nullable!Notice(notice));
-	}
-
-	package(cydo.server) void reportProjectTaskTypeLoad(string projectPath, string error, bool keptPrevious)
-	{
-		auto id = "task-types:" ~ encodeNoticeKey(projectPath);
-		if (error is null)
-			setNotice(id, Nullable!Notice.init);
-		else
-			reportLoadFailure(id, "Task types for " ~ projectPath ~ " failed to load", error,
-				keptPrevious);
-	}
-
-	private void reportLoadFailure(string id, string description, string error, bool keptPrevious)
-	{
-		auto impact = keptPrevious
-			? "Keeping the previously loaded version."
-			: "Tasks in this project cannot be started until this is fixed.";
-		setNotice(id, Nullable!Notice(Notice(NoticeLevel.alert, description, impact, error)),
-			logNotice: false);
-	}
-
-	package(cydo.server) void reportMcpToolDescriptionLimit(string projectPath, string taskType,
-		ToolDescriptionViolation[] violations)
-	{
-		auto id = mcpToolDescriptionLimitNoticeId(projectPath, taskType);
-		if (violations.length == 0)
-		{
-			setNotice(id, Nullable!Notice.init);
-			return;
-		}
-
-		setNotice(id, Nullable!Notice(buildMcpToolDescriptionLimitNotice(
-			violations)));
 	}
 
 	/// Extract the last assistant text from a task's history, truncated.

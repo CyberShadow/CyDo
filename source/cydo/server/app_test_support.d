@@ -4081,7 +4081,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
-		name => agentMembers(app.config, name), &app.reportProjectTaskTypeLoad,
+		name => agentMembers(app.config, name), &app.notices.reportProjectTaskTypeLoad,
 		&app.configWatcher.ensureProjectWatch);
 	foreach (name; app.config.agents.keys)
 		app.agentsByName[name] = app.createConfiguredAppAgent(app.config, name);
@@ -4092,8 +4092,8 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
 		workspacesDiscovered: &app.broadcastTaskTypeLists,
-		reportDiscoveryFailures: &app.reportDiscoveryFailures,
-		reportImportFailures: &app.reportImportFailures,
+		reportDiscoveryFailures: &app.notices.reportDiscoveryFailures,
+		reportImportFailures: &app.notices.reportImportFailures,
 	));
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	return app;
@@ -4194,12 +4194,12 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 		app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost(
 			onProjectConfigChanged: (string path) {
 				fixture.app.onProjectConfigChanged(path);
-				if (fixture.onNoticeCleared && fixture.projectNoticeId !in fixture.app.activeNotices)
+				if (fixture.onNoticeCleared && fixture.projectNoticeId !in fixture.app.notices)
 					fixture.onNoticeCleared();
 			},
 		));
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => (name == "claude") ? [name] : null,
-			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
+			&app.notices.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
 		app.taskTypeCatalog.reloadGlobal();
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -4235,13 +4235,13 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 		write(overridePath, "task_types: {}\n");
 		socketManager.loop();
 		guard.assertNotFired();
-		assert(projectNoticeId !in app.activeNotices, "Repair should clear the notice via the watcher");
+		assert(projectNoticeId !in app.notices, "Repair should clear the notice via the watcher");
 	}
 
 
 	void assertLoadNotice(string id, string description, string impact, string path)
 	{
-		auto notice = id in app.activeNotices;
+		auto notice = id in app.notices;
 		assert(notice !is null, "Expected load failure notice " ~ id);
 		assert(notice.level == NoticeLevel.alert);
 		assert(notice.description == description);
