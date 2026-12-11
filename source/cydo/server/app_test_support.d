@@ -1206,35 +1206,6 @@ version (unittest) package(cydo.server) GatedSubmissionFixture deferredClaudeHis
 	return fixture;
 }
 
-version (unittest)
-{
-	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
-
-	package(cydo.server) final class DraftTestLogger : Logger
-	{
-		string[] writes;
-		string[] warnings;
-		string[] connections;
-
-		this()
-		{
-			super(LogLevel.all);
-		}
-
-		override protected void writeLogMsg(ref LogEntry entry) @safe
-		{
-			import std.algorithm : startsWith;
-
-			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-write "))
-				writes ~= entry.msg.idup;
-			if (entry.logLevel == LogLevel.warning && entry.msg.startsWith("draft-writeback "))
-				warnings ~= entry.msg.idup;
-			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-connection "))
-				connections ~= entry.msg.idup;
-		}
-	}
-}
-
 version (unittest) package(cydo.server) void assertTaskWriteResult(string frame, const WsMessage request, string error = null)
 {
 	auto result = jsonParse!TaskWriteResultMessage(frame);

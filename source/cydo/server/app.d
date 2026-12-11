@@ -36,6 +36,7 @@ mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.server.drafts : parsePromptDraft;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -4427,49 +4428,6 @@ class App
 		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
 		clientHub.broadcastExcept(senderWs, data);
 		finishTaskWrite(senderWs, json);
-	}
-
-	// The pinned decoder supplies defaults for omitted struct fields.
-	private static T parsePromptDraft(T)(JSONFragment draft)
-	{
-		import ae.utils.serialization.serialization : getSerializedName;
-		import std.json : JSONOptions, JSONType, JSONValue, parseJSON;
-		import std.traits : FieldNameTuple;
-
-		static void enforceShape(Shape)(ref const JSONValue value)
-		{
-			static if (is(Shape == string))
-				enforce(value.type == JSONType.string, "Expected a string in prompt draft");
-			else static if (is(Shape == bool))
-				enforce(value.type == JSONType.true_ || value.type == JSONType.false_,
-					"Expected a boolean in prompt draft");
-			else static if (is(Shape == Element[], Element))
-			{
-				enforce(value.type == JSONType.array, "Expected an array in prompt draft");
-				foreach (ref const element; value.array)
-					enforceShape!Element(element);
-			}
-			else static if (is(Shape == struct))
-			{
-				enforce(value.type == JSONType.object, "Expected an object in prompt draft");
-				auto fields = value.objectNoRef;
-				foreach (field; FieldNameTuple!Shape)
-				{
-					enum name = getSerializedName!(Shape, field);
-					auto member = name in fields;
-					enforce(member !is null, "Missing prompt draft member: " ~ name);
-					enforceShape!(typeof(__traits(getMember, Shape.init, field)))(*member);
-				}
-				enforce(value.orderedObject.length == FieldNameTuple!Shape.length,
-					"Unexpected or duplicate member in prompt draft");
-			}
-			else
-				static assert(false, "Unsupported prompt draft type: " ~ Shape.stringof);
-		}
-
-		auto value = parseJSON(draft.json, JSONOptions.strictParsing | JSONOptions.preserveObjectOrder);
-		enforceShape!T(value);
-		return jsonParse!T(draft.json);
 	}
 
 	package(cydo.server) void handleSetAskUserDraftMsg(WebSocketAdapter ws, WsMessage json)

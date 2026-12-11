@@ -4,6 +4,8 @@ version (unittest):
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
+import cydo.server.drafts : DraftTestLogger;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
