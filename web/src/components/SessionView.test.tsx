@@ -786,11 +786,13 @@ it("shows the pool assignment label until the task has a concrete agent", () => 
   const member = agentInfoEntry({
     name: "member",
     driver: "claude",
+    supports_steering: true,
     availability: "available" as const,
     display_name: "Work",
   });
   const pool: AgentInfoEntry = agentInfoEntry({
     name: "rotation",
+    supports_steering: true,
     driver: "claude",
     availability: "available" as const,
     display_name: "Rotation",
@@ -1939,6 +1941,7 @@ describe("existing task details", () => {
   const settingsAgent = agentInfoEntry({
     availability: "available" as const,
     name: "claude",
+    supports_steering: true,
     driver: "claude",
     supports_effort: true,
   });
@@ -1975,10 +1978,12 @@ describe("existing task details", () => {
     const otherDriver = agentInfoEntry({
       name: "codex",
       driver: "codex",
+      supports_steering: true,
       availability: "available" as const,
     });
     const peer = agentInfoEntry({
       name: "work",
+      supports_steering: true,
       driver: "claude",
       display_name: "Claude Code",
       availability: "not_installed" as const,
@@ -2094,6 +2099,7 @@ describe("existing task details", () => {
       const root = roots.create();
       const pool = agentInfoEntry({
         name: "review",
+        supports_steering: true,
         driver: "claude",
         availability: "available" as const,
         display_name: "Review team",
@@ -2102,6 +2108,7 @@ describe("existing task details", () => {
       const replacement = agentInfoEntry({
         name: "work",
         driver: "claude",
+        supports_steering: true,
         availability: "available" as const,
       });
       const onExistingAgentChange = vi.fn();
@@ -2182,6 +2189,7 @@ describe("existing task details", () => {
       const replacement = agentInfoEntry({
         name: "replacement",
         driver: "codex",
+        supports_steering: true,
         availability: "available" as const,
       });
       const writeId = "agent-write";

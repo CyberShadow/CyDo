@@ -55,6 +55,7 @@ export type {
   TaskHistoryStartMessage,
   TaskHistoryResumeMessage,
   ResumePoint,
+  TaskInputState,
   TaskListEntry,
   TasksListMessage,
   TaskStatus,

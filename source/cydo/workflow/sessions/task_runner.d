@@ -26,7 +26,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -1118,7 +1118,7 @@ class TaskSessionRunner
 		if (session is null)
 			return false;
 		auto task = requireTask(tid, "Mapped task must exist");
-		return task.ending || task.processQueue.deadPending;
+		return task.sessionEndPending;
 	}
 
 	Promise!void wakeSession(int tid, TaskWakeWrite write,
@@ -1212,26 +1212,29 @@ class TaskSessionRunner
 		auto session = sessionForTask(tid);
 		if (session !is null)
 			task.exitRequested |= intentional;
-		auto wasEnding = sessionEnding(tid);
-		// A requested Dead ends the writable session that owns the idle wait.
-		task.turns.setIdleWaitingOnCydo(false);
-		auto pending = observeProcessQueue(task).requestDead(granted, true,
-			TaskProcessQueue.DeadIntent(mode, userEnd), task.sessionIncarnation);
-		if (!wasEnding)
-			publishMappedSessionHistoryOperations(tid, session);
-		return pending;
+		return queueDead(task, session, granted, true, TaskProcessQueue.DeadIntent(mode, userEnd));
 	}
 
 	Promise!void waitForTaskExit(int tid, void delegate() granted)
 	{
 		auto task = requireTask(tid, "Task must exist when waiting for exit");
-		auto session = sessionForTask(tid);
-		auto wasEnding = sessionEnding(tid);
+		return queueDead(task, sessionForTask(tid), granted, false, TaskProcessQueue.DeadIntent.init);
+	}
+
+	private Promise!void queueDead(TaskData* task, AgentSession session, void delegate() granted,
+		bool supersedes, TaskProcessQueue.DeadIntent intent)
+	{
+		const wasEnding = sessionEnding(task.tid);
+		// A requested Dead ends the writable session that owns the idle wait.
 		task.turns.setIdleWaitingOnCydo(false);
-		auto pending = observeProcessQueue(task).requestDead(granted, false,
-			TaskProcessQueue.DeadIntent.init, task.sessionIncarnation);
+		auto pending = observeProcessQueue(task).requestDead(granted, supersedes, intent, task.sessionIncarnation);
 		if (!wasEnding)
-			publishMappedSessionHistoryOperations(tid, session);
+		{
+			// A pending Dead barrier masks readiness before the exit grant.
+			if (session !is null && !task.sessionKilled)
+				host_.publishTaskSnapshot(task.tid);
+			publishMappedSessionHistoryOperations(task.tid, session);
+		}
 		return pending;
 	}
 
@@ -1560,8 +1563,7 @@ class TaskSessionRunner
 		if (host_.resourceOwnerBindingChanged !is null)
 			host_.resourceOwnerBindingChanged(tid);
 		bool changed = previous != admitTask(*task).capabilities;
-		if (changed)
-			host_.publishTaskSnapshot(tid);
+		host_.publishTaskSnapshot(tid);
 		if (changed || cast(NativeHistoryMutationSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
@@ -3242,6 +3244,11 @@ public:
 		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
+		session.onInputStateChanged = () {
+			auto task = host_.getTask(tid);
+			if (task !is null && sessionForTask(tid) is session && !task.sessionEndPending)
+				host_.publishTaskSnapshot(tid);
+		};
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		if (!td.treeKilled)
@@ -7454,6 +7461,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool alive() { return true; }
 	@property bool inputClosed() { return stdinClosed; }
+	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
+	@property void onInputStateChanged(void delegate() callback) {}
 	@property const(BackgroundWork)[] backgroundWork() { return runningBackgroundWork; }
 
 	void result(bool failed = false, string text = "done",

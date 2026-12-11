@@ -357,6 +357,7 @@ final class RuntimeState
 				reason,
 				driverSupportsEffort(driver),
 				a.supportsLiveModelChange,
+				a.supportsSteering,
 				models,
 			);
 		}
@@ -392,6 +393,7 @@ final class RuntimeState
 				reason,
 				driverSupportsEffort(agent.driver),
 				agent.supportsLiveModelChange,
+				agent.supportsSteering,
 				models,
 				members,
 				Nullable!PoolStrategy(pool.pool.strategy),

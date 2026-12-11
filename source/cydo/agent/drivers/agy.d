@@ -31,7 +31,7 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
@@ -648,6 +648,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private SessionEnding ending_;
 
 	private AgyWorkerLifecycle lifecycle_;
+	private InputStateObserver inputStateObserver_;
 	private void delegate()[] opening_;
 	private JSONFragment[] openingSource_;
 	private TranslatedEvent[] resumedHistoryEvents_;
@@ -900,6 +901,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				auto config = changes[0];
 				changes = changes[1 .. $];
 				lifecycle_.begin(AgyOp.liveConfig);
+				notifyInputState();
 				server_.request("session/set_config_option", toJson(config), (AcpReply reply) {
 					lifecycle_.settle(AgyOp.liveConfig);
 					if (auto error = reply.failure())
@@ -959,12 +961,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 		auto receipt = new Promise!AgentSubmissionReceipt;
 		pendingPrompts_ ~= QueuedPrompt(content.dup, correlationId, receipt);
+		notifyInputState();
 		onNextTick(socketManager, { advance(); });
 		return receipt;
 	}
 
 	private AgyStep advance()
 	{
+		scope (exit) notifyInputState();
 		auto step = lifecycle_.next(server_ !is null && server_.boundSessionId.length > 0,
 			server_ !is null && !server_.inputClosed, pendingPrompts_.length > 0);
 		final switch (step)
@@ -1148,6 +1152,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		auto queued = pendingPrompts_;
 		pendingPrompts_ = null;
+		notifyInputState();
 		foreach (ref p; queued)
 			p.receipt.reject(e);
 	}
@@ -1341,6 +1346,25 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 	@property bool alive() { return lifecycle_.phase < AgyPhase.draining; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
+	@property InputState inputState()
+	{
+		if (persistedSessionId_.length == 0)
+			return InputState.starting;
+		return !inputClosed && !pendingPrompts_.length
+			&& lifecycle_.next(true, true, true) == AgyStep.dispatchPrompt
+			? InputState.ready : InputState.busy;
+	}
+
+	@property void onInputStateChanged(void delegate() callback)
+	{
+		inputStateObserver_.bind(inputState, callback);
+	}
+
+	void notifyInputState()
+	{
+		inputStateObserver_.update(inputState);
+	}
+
 	@property bool inputClosed()
 	{
 		return lifecycle_.endRequested || lifecycle_.phase >= AgyPhase.draining ||
@@ -1620,6 +1644,7 @@ private abstract class AgyPassiveSessionHandler : AcpWorkerHandler
 	void handleServerExit(int, Exception) {}
 	void beginEnding(EndingCause, string) {}
 	void notifyReaped() {}
+	void notifyInputState() {}
 }
 
 private final class AgySessionListHandler : AgyPassiveSessionHandler
@@ -1865,6 +1890,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property bool needsBash() { return false; }
 	@property bool supportsFileRevert() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
+	@property bool supportsSteering() { return false; }
 	@property const(string)[] effortLevels() { return null; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
@@ -2472,6 +2498,76 @@ void attachAgyUsageScopeFixture(AgySession session, string root, string path, vo
 	attachMemoryScopeFixture(__traits(getMember, session.server_, "process"), root, path, onAttached);
 }
 
+version (linux)
+@("Antigravity publishes busy on held reap before exit")
+unittest
+{
+	import cydo.agent.process : FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("agy-held-reap");
+	enum scopePath = "/run-agy.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+
+	ProcessLaunch launch;
+	launch.workDir = scratch.path;
+	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
+	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto fixture = new FixtureProcessCleanup;
+	auto agent = new AgyAgent;
+	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
+		AcpStartOptions options;
+		options.initializeParams.protocolVersion = 1;
+		auto server = new AcpProcess(SandboxInitLaunch([], ["sh", "-ec", q"SH
+			reply() {
+				id=${request#*'"id":'}
+				id=${id%%[!0-9]*}
+				test -n "$id"
+				printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"
+			}
+			IFS= read -r request
+			case "$request" in *'"method":"initialize"'*) reply '{"protocolVersion":1}' ;; *) exit 10 ;; esac
+			IFS= read -r request
+			case "$request" in *'"method":"session/new"'*) reply '{"sessionId":"fixture-session"}' ;; *) exit 11 ;; esac
+			while IFS= read -r line; do :; done
+SH", "agy-peer"]), null, launch.workDir, "agy-peer", handler, options);
+		fixture.capture(__traits(getMember, server, "process"), false);
+		return server;
+	};
+	auto session = cast(AgySession) agent.createSession(1, null, launch);
+	auto guard = HangGuard("Antigravity held reap", &fixture.kill);
+	scope (exit) guard.cancel();
+	session.onWorkerSpawned = { attachAgyUsageScopeFixture(session, scratch.path, scopePath, {}); };
+
+	InputState[] changes;
+	int[] exits;
+	bool heldReaped;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onNativeSessionPersisted = (string) {
+		onNextTick(socketManager, {
+			assert(session.inputState == InputState.ready);
+			session.setFrozen(true);
+			fixture.kill();
+		});
+	};
+	session.onHeldReaped = {
+		assert(session.frozen && session.alive && exits.length == 0);
+		assert(session.inputState == InputState.busy);
+		assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
+		heldReaped = true;
+		session.setFrozen(false);
+	};
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(heldReaped && exits == [-9]);
+}
+
 version (unittest) private final class AgyLifecycleFixture
 {
 	import core.sys.posix.fcntl : O_RDWR, open;
@@ -2687,6 +2783,50 @@ unittest
 	f.reply(`{"sessionId":"X"}`);
 	assert(f.session.pauseUnavailable == "Agent scope unavailable");
 	assert(availability == ["Agent scope unavailable"]);
+
+	f.session.end(EndMode.terminate);
+	f.finish();
+}
+
+@("Antigravity reports readiness only when it can dispatch a new prompt")
+unittest
+{
+	auto dir = TestDir("agy-input-state");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start(null, "overlay");
+	assert(!f.agent.supportsSteering);
+
+	InputState[] transitions;
+	f.session.onInputStateChanged = { transitions ~= f.session.inputState; };
+	assert(f.session.inputState == InputState.starting);
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.session.inputState == InputState.starting);
+	assert(transitions.length == 0);
+
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.session.inputState == InputState.ready);
+	assert(transitions == [InputState.ready]);
+
+	f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
+	assert(f.session.inputState == InputState.busy);
+	assert(transitions == [InputState.ready, InputState.busy]);
+	socketManager.loop();
+	assert(f.session.inputState == InputState.busy);
+	assert(f.methods == ["session/new", "session/load", "session/prompt"]);
+
+	f.session.sendMessage([ContentBlock("text", "second")]).ignoreResult();
+	socketManager.loop();
+	assert(f.methods == ["session/new", "session/load", "session/prompt"]);
+	f.reply(`{"stopReason":"end_turn"}`);
+	assert(f.methods == ["session/new", "session/load", "session/prompt", "session/prompt"]);
+	assert(f.session.inputState == InputState.busy);
+	assert(transitions == [InputState.ready, InputState.busy]);
+
+	f.reply(`{"code":-32000,"message":"prompt refused"}`, error: true);
+	assert(f.session.inputState == InputState.ready);
+	assert(transitions == [InputState.ready, InputState.busy, InputState.ready]);
 
 	f.session.end(EndMode.terminate);
 	f.finish();

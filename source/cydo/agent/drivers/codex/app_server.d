@@ -35,6 +35,7 @@ package struct CodexSessionRouteTarget
 	void delegate(string) startupWait;
 	void delegate() sharedKill;
 	void delegate() onReaped;
+	void delegate() onInputClosed;
 	void delegate(PlanUsageReport) planUsage;
 	void delegate(string) planUsageRejected;
 	bool delegate(string) admitsDiagnostic;

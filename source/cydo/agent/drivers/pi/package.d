@@ -102,6 +102,7 @@ final class PiAgent : Agent
 		);
 	}
 	@property bool supportsLiveModelChange() { return true; }
+	@property bool supportsSteering() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
 	@property bool supportsJsonlMessageEditing() const { return false; }
 	@property const(string)[] effortLevels()

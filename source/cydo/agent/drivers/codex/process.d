@@ -356,6 +356,11 @@ class AppServerProcess : NativeRunHost
 		};
 
 		process.onExit = &confirmedExit;
+		process.onInputClosed = {
+			foreach (route; allSessions())
+				if (route.onInputClosed)
+					route.onInputClosed();
+		};
 		process.onHeldReaped = { if (heldReapedHandler_) heldReapedHandler_(); };
 		process.onReaped = {
 			foreach (route; allSessions())

@@ -591,6 +591,8 @@ class AgentProcess
 	void delegate(int status) onExit;
 	void delegate(ProcessEnding cause, string reason) onEnding;
 	package(cydo.agent) bool delegate() onForcedShutdown;
+	/// Stdin stopped accepting writes, independently of ending and exit.
+	void delegate() onInputClosed;
 	void delegate() onReaped;
 	void delegate() onHeldReaped;
 
@@ -901,6 +903,7 @@ class AgentProcess
 
 	private void onChildReaped(int status)
 	{
+		const wasInputClosed = inputClosed;
 		version (linux)
 		if (scopeHolder !is null)
 		{
@@ -929,6 +932,8 @@ class AgentProcess
 		}
 		reaped = true;
 		exitStatus = status;
+		if (!wasInputClosed && onInputClosed)
+			onInputClosed();
 		final switch (reads)
 		{
 		case Reads.held:
@@ -1135,6 +1140,9 @@ class AgentProcess
 
 	private void onStdinDisconnect(string reason, DisconnectType type)
 	{
+		scope (exit)
+			if (!reaped && onInputClosed)
+				onInputClosed();
 		if (type == DisconnectType.requested)
 			return;
 		if (reads == Reads.held)
@@ -1657,6 +1665,34 @@ SH", "test", marker, release]);
 	assert(output == ["ready", "stdin-eof"]);
 	assert(statuses == [0]);
 	assert(exists(marker ~ ".done") && !exists(marker ~ ".term"));
+}
+
+@("AgentProcess closeInput notifies synchronously without ending the process")
+unittest
+{
+	auto child = new AgentProcess(["sh", "-c", "while IFS= read -r line; do :; done"]);
+	auto cleanup = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("requested stdin close and child exit", &cleanup.kill);
+	scope (exit) guard.cancel();
+	scope (failure) cleanup.kill();
+
+	int inputClosures;
+	int endings;
+	int[] statuses;
+	child.onInputClosed = {
+		assert(child.inputClosed && !child.reaped && endings == 0);
+		++inputClosures;
+	};
+	child.onEnding = (ProcessEnding, string) { ++endings; };
+	child.onExit = (int status) { statuses ~= status; guard.cancel(); };
+
+	child.closeInput();
+	assert(inputClosures == 1 && endings == 0 && !child.reaped);
+	child.closeInput();
+	assert(inputClosures == 1 && endings == 0);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(child.reaped && inputClosures == 1 && endings == 1 && statuses == [0]);
 }
 
 version (unittest) package(cydo.agent) final class SignalLogger : Logger
@@ -3561,7 +3597,14 @@ unittest
 		checkHeldStdinLoss(releaseBeforeReap);
 }
 
-version (linux) version (unittest) private void checkHeldStdinLoss(bool releaseBeforeReap)
+version (linux)
+@("AgentProcess publishes held stdin closure once before the worker reaps")
+unittest
+{
+	checkHeldStdinLoss(false, true);
+}
+
+version (linux) version (unittest) private void checkHeldStdinLoss(bool releaseBeforeReap, bool waitForInputClosure = false)
 {
 	import core.time : msecs;
 	import std.exception : assertThrown;
@@ -3582,8 +3625,15 @@ SH", "test", closed, exitGate]);
 	auto cleanup = new FixtureProcessCleanup(child, descendants: true);
 	auto guard = HangGuard("held stdin transport loss", &cleanup.kill);
 	scope (exit) guard.cancel();
+	scope (failure) cleanup.kill();
 
+	int inputClosures;
 	string[] callbacks;
+	if (waitForInputClosure)
+		child.onInputClosed = {
+			assert(child.inputClosed && child.frozen && !child.reaped && callbacks.length == 0);
+			++inputClosures;
+		};
 	child.onStdoutLine = (string line) { callbacks ~= line; };
 	child.onEnding = (ProcessEnding cause, string reason) {
 		assert(cause == (releaseBeforeReap ? ProcessEnding.transportLost : ProcessEnding.reaped));
@@ -3621,6 +3671,13 @@ SH", "test", closed, exitGate]);
 			return;
 		}
 		assert(child.heldStdinLoss.length && !child.reaped && callbacks.length == 0);
+		if (waitForInputClosure)
+		{
+			assert(inputClosures == 1);
+			write(exitGate, "");
+			releaseAfterReap();
+			return;
+		}
 		child.releaseReads();
 		assert(callbacks.length == 0);
 	}
@@ -3641,7 +3698,7 @@ SH", "test", closed, exitGate]);
 		if (!child.inputClosed)
 			child.sendMessage("after stdin closure");
 		assert(callbacks.length == 0);
-		if (releaseBeforeReap)
+		if (releaseBeforeReap || waitForInputClosure)
 			releaseAfterStdinLoss();
 		else
 		{
@@ -3654,6 +3711,8 @@ SH", "test", closed, exitGate]);
 	writeAfterStdinCloses();
 	socketManager.loop();
 	guard.assertNotFired();
+	if (waitForInputClosure)
+		assert(inputClosures == 1);
 	assert(callbacks == ["buffered", "ending", "exit"]);
 }
 

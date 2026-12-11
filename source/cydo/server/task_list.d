@@ -6,6 +6,7 @@ import cydo.foundation.json : toJson;
 import std.exception : enforce;
 import std.string : representation;
 import std.typecons : Nullable;
+import cydo.agent.session : AgentSession, InputState;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
@@ -68,7 +69,7 @@ struct TaskListHost
 {
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
-	bool delegate(int tid) taskAlive;
+	AgentSession delegate(int tid) sessionForTask;
 	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
 	string delegate(const TaskData* td) pauseUnavailable;
 	void delegate(int tid) onTaskUpdatePublished;
@@ -133,7 +134,8 @@ final class TaskList
 		{
 			auto td = host.getTask(taskScope.tid);
 			assert(td !is null, "Captured task disappeared while building task list");
-			auto alive = host.taskAlive(taskScope.tid);
+			auto session = host.sessionForTask(taskScope.tid);
+			auto alive = session !is null && session.alive;
 			string killScope;
 			Agent agent;
 			Agent runtimeAgent;
@@ -153,7 +155,9 @@ final class TaskList
 				host.tryEffectiveCwd(td), agent,
 				host.usageAgent(taskScope.tid), availability.nonOfferBrowseOnly,
 				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(taskScope.tid),
-				host.pauseUnavailable(td));
+				host.pauseUnavailable(td),
+				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
+				session !is null && td.sessionEndPending);
 		}
 		return buildTasksListPackets(entries);
 	}
@@ -220,12 +224,15 @@ final class TaskList
 		string killScope;
 		auto canKill = host.taskCanKill(tid, killScope, caps.stop);
 		auto pauseReason = host.pauseUnavailable(&td);
+		auto session = host.sessionForTask(tid);
 		if (excluded is null)
 			host.onTaskUpdatePublished(tid);
 		host.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), host.taskAlive(tid), canKill,
+			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), session !is null && session.alive, canKill,
 				effectiveCwd, agent, host.usageAgent(tid), availability.nonOfferBrowseOnly,
-				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason))).representation));
+				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason,
+				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
+				session !is null && td.sessionEndPending))).representation));
 	}
 
 	void sendTaskUpdates(TaskLaunchAvailability[int] updates)
@@ -306,7 +313,7 @@ version (unittest) private final class TaskListFixture
 				foreach (ref task; tasks)
 					visit(task);
 			},
-			taskAlive: (int) => false,
+			sessionForTask: (int) => null,
 			taskCanKill: (int, out string, bool) => false,
 			pauseUnavailable: (const TaskData*) => cast(string) null,
 			onTaskUpdatePublished: (int) {},

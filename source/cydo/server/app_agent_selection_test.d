@@ -104,7 +104,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
@@ -446,6 +446,77 @@ unittest
 	assert(launches == 0 && !task.processQueue.alivePending && task.turns.quiescent);
 	auto row = app.persistence.loadTasks()[0];
 	assert(row.status == "completed" && row.needsAttention);
+}
+
+@("a connected client sees readiness change on the mapped Pi session")
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	auto scratch = TestDir("pi-input-snapshot");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "pi";
+	auto agent = new PiAgent;
+	auto host = TaskSessionRunnerHost(getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog);
+	configureControllableSessionHost(host, agent);
+	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	auto peer = new FakePi(SessionConfig.init, buildPath(scratch.path, "fresh.jsonl"));
+	runner.installControllableSession(tid, peer.session, agent,
+		NativeHistoryProfile(AgentDriver.pi, scratch.path), null);
+	peer.finishStartup();
+	peer.session.interrupt();
+	peer.reply("abort");
+
+	string[] observed;
+	foreach (frame; fixture.socket.sent)
+		observed ~= jsonParse!TaskUpdatedMessage(frame).task.input_state;
+	assert(observed == ["starting", "ready", "busy", "ready"], toJson(observed));
+}
+
+@("a connected client sees busy as soon as the runner queues Dead")
+unittest
+{
+	foreach (waitOnly; [false, true])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		auto runner = new GatedSubmissionRunner(app, fixture.session, false,
+			TaskSessionRunnerHost(publishTaskSnapshot: &app.taskList.broadcastTaskUpdate));
+		app.taskSessionRunner = runner;
+		auto stopped = new Promise!ProcessState;
+		task.processQueue = new TaskProcessQueue((ProcessState) => stopped, ProcessState.Alive);
+
+		app.taskList.broadcastTaskUpdate(tid);
+		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.input_state == "ready");
+		bool granted;
+		void onGrant() { granted = true; }
+		auto request = waitOnly ? runner.waitForTaskExit(tid, &onGrant) : runner.requestDead(tid, &onGrant);
+		request.ignoreResult();
+		assert(task.processQueue.deadPending && !task.ending && !granted);
+		assert(fixture.session.inputState == InputState.ready);
+		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.input_state == "busy");
+
+		app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+		stopped.fulfill(ProcessState.Dead);
+		drainNextTicks();
+		assert(granted && !task.processQueue.deadPending);
+	}
 }
 
 @("a connected client sees a browser claim before the live session accepts it")

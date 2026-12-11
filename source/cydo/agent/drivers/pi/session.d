@@ -168,6 +168,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			if (stderrHandler)
 				stderrHandler(line);
 		};
+		process.onInputClosed = &notifyInputState;
 		process.onLineHandlerError = (source, error) => onLineHandlerError(error);
 		process.onEnding = (cause, reason) {
 			if (phase == Phase.running)
@@ -231,6 +232,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		this.connection = connection;
 		connection.onReaped(&notifyReaped);
 		output = new SessionOutput;
+		output.onQueueSettled = &notifyInputState;
 		historyCheck = resolve();
 	}
 
@@ -311,6 +313,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 					auto model = modelKey(state.model);
 					phase = Phase.running;
 					notifyIdleChanged(false);
+					notifyInputState();
 					emit(SessionInitEvent(session_id: state.sessionId, model: model,
 						cwd: config.workDir, tools: tools, agent_version: actual, agent: "pi",
 						agent_name: config.agentName));
@@ -568,6 +571,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		const wasIdle = idle;
 		queued ~= submission;
 		notifyIdleChanged(wasIdle);
+		notifyInputState();
 		ready.then(() => output.whenIdle(&sendNext), (Exception error) {}).ignoreResult();
 		return submission.receipt;
 	}
@@ -587,6 +591,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		const before = reported;
 		clearing = QueueClear.requested;
 		writeRpc(ClearQueue(), (record, failure) {
+			scope (exit) notifyInputState();
 			auto clearState = clearing;
 			clearing = QueueClear.none;
 			if (failure)
@@ -614,11 +619,17 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		});
 	}
 
+	private bool promptDispatchBlocked()
+	{
+		return !canWrite() || manualCompaction !is null || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
+			|| (ending.begun && !finishingTurn());
+	}
+
 	private void sendNext()
 	{
+		scope (exit) notifyInputState();
 		// Keep prompts and queue clears out of transitions that can change how a prompt runs.
-		if (!canWrite() || manualCompaction !is null || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
-			|| (ending.begun && !finishingTurn()))
+		if (promptDispatchBlocked)
 			return;
 		// Redrive retained steers before dispatching another user submission.
 		if (!runActive)
@@ -636,6 +647,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		// Pi reports text pushes and removals separately from echo delivery.
 		echoes ~= submission;
 		writeRpc(submission.prompt, (record, failure) {
+			scope (exit) notifyInputState();
 			if (rewriteFailure)
 			{
 				inFlight = null;
@@ -751,6 +763,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		const wasIdle = idle;
 		scope (exit) notifyIdleChanged(wasIdle);
+		scope (exit) notifyInputState();
 		if (rewriteFailure)
 		{
 			// Finish outstanding commands as failed without processing reply
@@ -976,6 +989,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		operation.barrier = new SessionOutput.Barrier;
 		output.hold(operation.barrier);
 		notifyIdleChanged(true);
+		notifyInputState();
 		writeRpc(Compact(customInstructions: instructions.length ? instructions : null), (record, failure) {
 			if (!operation.started)
 			{
@@ -1007,6 +1021,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void finishCompaction(Exception failure)
 	{
+		scope (exit) notifyInputState();
 		auto operation = manualCompaction;
 		assert(operation !is null);
 		if (operation.started)
@@ -1214,6 +1229,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	}
 	private void beginEnding(EndingCause cause, string reason)
 	{
+		scope (exit) notifyInputState();
 		if (!ending.begin(cause))
 			return;
 		stopDefaultsProbe();
@@ -1254,11 +1270,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void sendAbort()
 	{
+		scope (exit) notifyInputState();
 		assert(inFlight is null && abort != AbortState.sent);
 		const wasIdle = idle;
 		abort = AbortState.sent;
 		notifyIdleChanged(wasIdle);
 		writeRpc(Abort(), (record, failure) {
+			scope (exit) notifyInputState();
 			abort = AbortState.none;
 			if (failure)
 				warn("Pi could not abort", failure.msg);
@@ -1335,9 +1353,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 		switchingModel = true;
 		notifyIdleChanged(true);
+		notifyInputState();
 		void finish()
 		{
 			switchingModel = false;
+			scope (exit) notifyInputState();
 			closeWhenIdle();
 			output.whenIdle(&sendNext);
 			notifyIdleChanged(false);
@@ -1412,6 +1432,28 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
 	@property string killScope() const { return "SIGKILL the Pi session processes"; }
 	@property bool alive() { return !connection.exited() || defaultsProbe !is null; }
+	private InputStateObserver inputStateObserver_;
+	@property InputState inputState()
+	{
+		if (ending.begun)
+			return InputState.busy;
+		if (phase == Phase.starting)
+			return InputState.starting;
+		return promptDispatchBlocked || queued.length || output.hasHeldOutput
+			|| (!runActive && echoes.any!(s => s.accepted && s.steering))
+			? InputState.busy : InputState.ready;
+	}
+
+	@property void onInputStateChanged(void delegate() callback)
+	{
+		inputStateObserver_.bind(inputState, callback);
+	}
+
+	private void notifyInputState()
+	{
+		inputStateObserver_.update(inputState);
+	}
+
 	@property bool inputClosed() { return connection.inputClosed(); }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
@@ -1747,6 +1789,89 @@ version (unittest)
 		import std.exception : collectException;
 		auto failure = collectException(test.event(raw));
 		assert(failure !is null && failure.msg == message, failure is null ? "Pi accepted the record" : failure.msg);
+	}
+
+	@("Pi writes a ready prompt within pending ticks and reports readiness through the reply")
+	unittest
+	{
+		auto test = new FakePi;
+		InputState[] changes;
+		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+
+		assert(test.session.inputState == InputState.starting);
+		test.finishStartup();
+		assert(test.session.inputState == InputState.ready);
+		const before = test.writes.length;
+		test.session.sendMessage([ContentBlock("text", "ready prompt")]).ignoreResult();
+		assert(test.session.inputState == InputState.busy && changes == [InputState.ready, InputState.busy],
+			"Enqueue must publish busy before the write tick");
+		drainNextTicks();
+		assert(test.writes.length == before + 1);
+		assert(test.command.type == "prompt" && test.command.message == "ready prompt");
+		assert(test.session.inputState == InputState.busy, "An unanswered prompt blocks readiness");
+
+		test.reply("prompt", started);
+		assert(test.session.inputState == InputState.ready, "The active run can take steering");
+		test.event(agentStart);
+		test.echo("ready prompt");
+		assert(changes == [InputState.ready, InputState.busy, InputState.ready]);
+		test.session.end(EndMode.finishTurn);
+		assert(!test.closed && test.session.inputState == InputState.busy);
+		assert(changes == [InputState.ready, InputState.busy, InputState.ready, InputState.busy]);
+	}
+
+	@("Pi publishes busy while output is held on an otherwise ready session")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		InputState[] changes;
+		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+
+		auto barrier = new SessionOutput.Barrier;
+		test.session.output.hold(barrier);
+		assert(test.session.inputState == InputState.busy);
+		test.session.output.commit(barrier);
+		drainNextTicks();
+		assert(test.session.inputState == InputState.ready);
+		assert(changes == [InputState.busy, InputState.ready]);
+	}
+
+	@("Pi stays busy from a settled run with a retained steer through clear and redelivery")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.start("run");
+		test.send("retained").ignoreResult();
+		test.event(`{"type":"queue_update","steering":["retained"],"followUp":[]}`);
+		test.reply("prompt", steered);
+		assert(test.session.inputState == InputState.ready);
+
+		bool settled;
+		test.session.onOutput = (TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "turn/result")
+			{
+				// Pi has settled and the retained steer still needs to be cleared.
+				assert(test.session.inputState == InputState.busy);
+				settled = true;
+			}
+		};
+		InputState[] changes;
+		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		test.settle(false);
+		assert(settled && test.session.inputState == InputState.busy);
+		auto clear = test.commands.find!(cmd => cmd.type == "clear_queue");
+		assert(clear.length != 0);
+		test.verifyHistory();
+		test.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
+		test.replyTo(clear[0], `{"steering":["retained"],"followUp":[]}`);
+		assert(test.command.type == "prompt" && test.command.message == "retained");
+		assert(test.session.inputState == InputState.busy);
+		test.reply("prompt", started);
+		test.echo("retained");
+		assert(test.session.inputState == InputState.ready);
+		assert(changes == [InputState.busy, InputState.ready]);
 	}
 
 	@("Pi accepts prompt replies and resolves the matching user echoes in FIFO order")
@@ -3223,7 +3348,9 @@ version (unittest)
 			auto test = new FakePi;
 			test.finishStartup();
 			test.start("a");
+			assert(test.session.inputState == InputState.ready);
 			test.session.interrupt();
+			assert(test.session.inputState == InputState.busy);
 			auto abort = test.command;
 			auto written = test.writes.length;
 			test.send("b").ignoreResult();
@@ -3241,6 +3368,7 @@ version (unittest)
 				assert(jsonParse!AgentNoticeEvent(notices[0].translated).subject == "Pi could not abort");
 			test.reply("prompt", started);
 			test.echo("b");
+			assert(test.session.inputState == InputState.ready);
 			assert(test.countEvents("turn/result") == 1);
 		}
 	}
@@ -3428,6 +3556,66 @@ version (unittest)
 			}
 			assert(test.writes.length == written);
 		}
+	}
+
+	@("Pi publishes busy when a kill begins while input is open")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		InputState[] changes;
+		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		assert(test.session.kill());
+		assert(!test.closed && test.session.inputState == InputState.busy);
+		assert(changes == [InputState.busy]);
+	}
+
+	@("Pi transport loss preserves starting until ending begins")
+	unittest
+	{
+		import ae.net.asockets : socketManager;
+		import ae.sys.timing : setTimeout;
+		import core.time : Duration;
+		import cydo.foundation.testing : HangGuard, TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("pi-startup-input");
+		auto release = buildPath(scratch.path, "release");
+		auto child = new AgentProcess(["sh", "-ec",
+			`IFS= read -r command; exec 0<&-; echo closed >&2; while ! test -f "$1"; do sleep 0.01; done`,
+			"pi-peer", release]);
+		auto guard = HangGuard("Pi exit after startup input loss", { child.kill(); });
+		scope (exit) guard.cancel();
+		auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
+			["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {});
+		InputState[] changes;
+		bool ending, exited;
+		session.onEnding = (EndingCause, string) { ending = true; };
+		session.onExit = (int) { exited = true; guard.cancel(); };
+		session.onInputStateChanged = () { changes ~= session.inputState; };
+		void releaseAfterInputCloses()
+		{
+			if (guard.fired())
+				return;
+			if (!session.inputClosed)
+			{
+				setTimeout(&releaseAfterInputCloses, Duration.zero);
+				return;
+			}
+			assert(child.canKill && !ending && !exited);
+			assert(session.inputState == InputState.starting && !changes.length);
+			write(release, "");
+		}
+		session.onStderr = (line) {
+			assert(line == "closed");
+			child.sendMessage("{}");
+			setTimeout(&releaseAfterInputCloses, Duration.zero);
+		};
+		assert(session.inputState == InputState.starting);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(exited && session.inputState == InputState.busy && changes == [InputState.busy]);
 	}
 
 	@("Pi closes stdin on a malformed process record and drops its deferred abort")
@@ -3632,9 +3820,12 @@ PEER", "pi-peer", gate, state]);
 		test.settle(false);
 		test.verifyHistory();
 
+		InputState[] changes;
+		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
 		bool switched;
 		test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
 			.then(() { switched = true; }).ignoreResult();
+		assert(test.session.inputState == InputState.busy && changes == [InputState.busy]);
 		drainNextTicks();
 		test.reply("get_available_models",
 			`{"models":[{"provider":"other","id":"replacement"},{"provider":"anthropic","id":"replacement"}]}`);
@@ -3647,6 +3838,7 @@ PEER", "pi-peer", gate, state]);
 		test.reply("set_thinking_level");
 		assert(!switched && test.countEvents("session/metadata") == 0);
 		test.state("low", "replacement");
+		assert(test.session.inputState == InputState.ready && changes == [InputState.busy, InputState.ready]);
 		assert(switched && test.countEvents("session/metadata") == 1);
 		assert(jsonParse!SessionMetadataEvent(test.events[$ - 1].translated).model == "anthropic/replacement");
 	}
@@ -3960,4 +4152,62 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 
 	@("Pi shutdown sends TERM to the owner and closes the defaults probe through EOF")
 	unittest { checkDefaultsProbeExit(ProbeExitScenario.shutdown); }
+}
+
+version (linux)
+@("Pi publishes busy on held reap before exit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard, TestDir;
+	import cydo.protocol : translatedEventHead;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("pi-reap");
+	enum scopePath = "/pi-test.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+	enum state = `{"sessionFile":"/sessions/session.jsonl","sessionId":"session","model":{"provider":"anthropic","id":"fixture"},`
+		~ `"thinkingLevel":"off","steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`;
+	auto child = new AgentProcess(["sh", "-ec", q"PEER
+IFS= read -r command
+printf '{"type":"response","id":"1","command":"get_state","success":true,"data":%s}\n' "$1"
+IFS= read -r command
+printf '%s\n' '{"type":"response","id":"2","command":"get_entries","success":true,"data":{"entries":[],"leafId":null}}'
+IFS= read -r command
+printf '{"type":"response","id":"3","command":"get_state","success":true,"data":%s}\n' "$1"
+while IFS= read -r command; do :; done
+PEER", "pi-peer", state]);
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("Pi held reap", &fixture.kill);
+	scope (exit) guard.cancel();
+	auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
+		["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {});
+	attachMemoryScopeFixture(child, scratch.path, scopePath, () {});
+	InputState[] changes;
+	int[] exits;
+	bool heldReaped;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onOutput = (event) {
+		if (translatedEventHead(event.translated).type != "session/init")
+			return;
+		assert(session.inputState == InputState.ready && changes == [InputState.ready]);
+		session.setFrozen(true);
+		fixture.kill();
+	};
+	session.onHeldReaped = {
+		assert(session.frozen && session.alive && session.inputClosed && exits.length == 0);
+		assert(session.inputState == InputState.busy);
+		assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
+		heldReaped = true;
+		session.setFrozen(false);
+	};
+	session.onExit = (status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(heldReaped && exits == [-9]);
 }

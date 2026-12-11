@@ -1470,14 +1470,16 @@ unittest
 		assert(copilot.length > 0 && copilot[0].availability == AgentAvailability.not_installed);
 	}
 
+	config.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
 	auto agentEntries = fixture.app.runtimeState.snapshotAgentEntries();
-	foreach (name, driver; ["claude": "claude", "copilot": "copilot", "test": "codex"])
+	foreach (name, driver; ["agy": "agy", "claude": "claude", "copilot": "copilot", "test": "codex"])
 	{
 		auto configured = agentEntries.find!(agent => agent.name == name);
 		assert(configured.length > 0 && configured[0].driver == driver);
 		auto agent = configured[0];
 		assert(agent.supports_effort == (driver != "copilot"));
 		assert(agent.supports_live_model_change == (driver != "copilot"));
+		assert(agent.supports_steering == (driver != "copilot" && driver != "agy"));
 		if (name == "claude")
 		{
 			assert(agent.models.length == 4);

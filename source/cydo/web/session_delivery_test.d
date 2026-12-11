@@ -1280,7 +1280,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 			publications ~= "snapshot:" ~ cast(string) task.status
 				~ ":" ~ task.error ~ ":" ~ task.resultText
-				~ (entry.agent_bound ? ":bound" : ":unbound");
+				~ (entry.agent_bound ? ":bound" : ":unbound")
+				~ (runner.sessionForTask(tid) is null ? ":stopped" : ":mapped");
 		},
 	);
 	TaskStatus[] terminalOutcomes;
@@ -1469,14 +1470,15 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	if (!failDuringCreate && !missingCredential)
 	{
 		auto startedStatus = initialStatus == TaskStatus.pending ? TaskStatus.active : initialStatus;
-		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound";
+		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:mapped";
+		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:stopped";
 		if (resumeId.length == 0)
-			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound";
+			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound:stopped";
 	}
 	expectedPublications ~= initialStatus == TaskStatus.failed
 		? "result:" ~ failure : "status:failed:" ~ failure;
 	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure
-		~ (resumeId.length > 0 ? ":bound" : ":unbound");
+		~ (resumeId.length > 0 ? ":bound" : ":unbound") ~ ":stopped";
 	assert(publications == expectedPublications,
 		format!"Expected publications %s, got %s"(expectedPublications, publications));
 	assert(terminalOutcomes == [TaskStatus.failed]);

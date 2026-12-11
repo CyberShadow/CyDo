@@ -310,6 +310,7 @@ describe("unknownAgentData", () => {
         browse_only: false,
         alive: true,
         resumable: true,
+        input_state: "ready" as const,
         agent_bound: true,
         isProcessing: true,
         capabilities: testTaskCapabilities,

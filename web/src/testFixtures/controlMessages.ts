@@ -13,6 +13,7 @@ export function agentInfoEntry(
     display_name: "",
     supports_effort: false,
     supports_live_model_change: false,
+    supports_steering: false,
     models: [],
     pool_members: [],
     ...entry,
@@ -24,6 +25,7 @@ export function taskListEntry(
 ): TaskListEntry {
   return {
     alive: false,
+    input_state: entry.alive ? "ready" : "stopped",
     resumable: false,
     browse_only: false,
     agent_bound: false,

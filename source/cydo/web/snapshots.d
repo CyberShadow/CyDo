@@ -17,8 +17,9 @@ import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskStatus;
+import cydo.protocol : TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
 import cydo.runtime.config : CydoConfig, UiConfig;
+import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
@@ -26,13 +27,16 @@ import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, S
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canKill, string effectiveCwd, Agent agent, string usageAgent, bool nonOfferBrowseOnly, long draftImagesSeq, TaskCapabilities capabilities,
 	string killScope = null, Nullable!(string[]) importWorkspaces = Nullable!(string[]).init,
-	ImportUnavailableReason importUnavailableReason = ImportUnavailableReason.none, Agent runtimeAgent = null, string usageModel = null, string pauseUnavailable = null)
+	ImportUnavailableReason importUnavailableReason = ImportUnavailableReason.none, Agent runtimeAgent = null, string usageModel = null, string pauseUnavailable = null,
+	Nullable!InputState sessionInput = Nullable!InputState.init, bool sessionEnding = false)
 {
 	assert(importWorkspaces.isNull == (td.status != "importable"));
 	const browseOnly = importWorkspaces.isNull ? nonOfferBrowseOnly : importWorkspaces.get.length == 0;
 	auto driver = agent is null ? null : to!string(agent.driver);
 	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
-	return TaskListEntry(td.tid, alive,
+	const inputState = sessionInput.isNull ? TaskInputState.stopped
+		: sessionEnding ? TaskInputState.busy : sessionInput.get.to!string.to!TaskInputState;
+	return TaskListEntry(td.tid, alive, inputState,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
 		browseOnly, td.agentBound, td.firstSubmissionAccepted,
 		td.processing || runningResource, td.ending, td.turns.endRequested, canKill, Nullable!string(killScope), td.paused, Nullable!string(pauseUnavailable), td.needsAttention, td.hasPendingQuestion, td.notificationBody,
@@ -66,18 +70,30 @@ unittest
 	auto task = TaskData(1, "local", "/workspace/project");
 	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(!draft.agent_bound && !draft.first_submission_accepted);
+	assert(draft.input_state == "stopped");
 
 	task.launch.nativeHistoryProfile.root = "/task-profile";
-	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
+	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, sessionInput: Nullable!InputState(InputState.starting));
 	assert(launching.agent_bound && !launching.resumable);
+	assert(launching.input_state == "starting");
+	auto failedLaunch = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init,
+		sessionInput: Nullable!InputState(InputState.starting), sessionEnding: true);
+	assert(failedLaunch.input_state == "busy");
 	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
 	task.launch.nativeHistoryProfile.root = null;
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
-	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
+	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, sessionInput: Nullable!InputState(InputState.ready));
 	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
+	assert(running.input_state == "ready");
+	auto busy = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init,
+		sessionInput: Nullable!InputState(InputState.busy));
+	assert(busy.input_state == "busy");
+	auto ending = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init,
+		sessionInput: Nullable!InputState(InputState.ready), sessionEnding: true);
+	assert(ending.input_state == "busy");
 	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(stopped.agent_bound && stopped.resumable);
 }
@@ -526,6 +542,7 @@ unittest
 		result.tid = tid;
 		result.parent_tid = parentTid;
 		result.alive = alive;
+		result.input_state = alive ? TaskInputState.ready : TaskInputState.stopped;
 		result.archived = archived;
 		result.status = status;
 		result.childCount = childCount;
@@ -541,7 +558,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"input_state":"stopped","resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

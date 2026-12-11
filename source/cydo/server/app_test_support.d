@@ -103,7 +103,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
@@ -401,6 +401,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	bool surviveStdinClose;
 	@property bool toolCallsSurviveStdinClose() { return surviveStdinClose; }
 	@property bool inputClosed() { return closed_ || !alive_; }
+	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
+	@property void onInputStateChanged(void delegate() callback) {}
 	@property bool alive() { return alive_; }
 }
 
@@ -2414,6 +2416,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto heldSnapshotsBeforeEnding = snapshots[0 .. $ - endingSnapshots.length];
 				assert(heldSnapshotsBeforeEnding.length
 					&& heldSnapshotsBeforeEnding.all!(snapshot => snapshot.end_requested && !snapshot.ending));
+				assert(heldSnapshotsBeforeEnding[$ - 1].input_state == "busy",
+					"An idle End must publish busy before the exit grant");
 				assert(endingSnapshots.length && endingSnapshots.all!(snapshot => snapshot.ending));
 				break;
 			case "held End during turn", "held End during turn with question":
@@ -3386,6 +3390,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			return;
 		}
 
+		const undoBeforeExit = scenario.startsWith("undo before exit");
+		const undoWithSavedId = scenario == "undo before exit with saved native ID";
 		bool mailboxRetry = scenario.startsWith("mailbox rejected");
 		if (scenario == "terminal mailbox wake" || mailboxRetry)
 		{
@@ -3433,7 +3439,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.handleKillMsg(fixture.socket, request);
 		}
 		else if (scenario != "crash supersedes send" && scenario != "shutdown wake"
-			&& scenario != "undo before exit")
+			&& !undoBeforeExit)
 			fixture.app.taskSessionRunner.endTask(createdTid);
 
 		if (scenario == "manual resume loses workspace")
@@ -3458,13 +3464,15 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			resume();
 		if (scenario == "stale tab")
 			drainNextTicks();
-		if (scenario == "undo before exit")
+		bool undoSettled;
+		if (undoBeforeExit)
 		{
 			// The mutation owns the new lineage and settles it at the Dead grant.
 			task.setUndoStopInProgress(true, (int) {});
 			runner.requestDead(createdTid, {
 				task.history.reset(Watermark.none());
 				fixture.app.emitTaskReload(createdTid, TaskReloadReason.undo);
+				undoSettled = true;
 			}, EndMode.cancelTurn).ignoreResult();
 		}
 		if (!sendBeforeEnd && scenario != "restart nudge" && !mailboxRetry)
@@ -3477,7 +3485,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			runner.resumeActiveTask(createdTid, true);
 		if (scenario == "kill after send")
 			fixture.app.handleKillMsg(fixture.socket, request);
-		bool reset = scenario.canFind("reset") || scenario == "undo before exit";
+		bool reset = scenario.canFind("reset") || undoBeforeExit;
 		if (scenario.canFind("reset"))
 			task.history.reset(Watermark.none());
 		if (scenario == "mailbox rejected before exit")
@@ -3538,13 +3546,27 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		else if (!transportClosure && scenario != "crash supersedes send"
 			&& scenario != "manual resume first"
 			&& scenario != "manual resume second" && scenario != "pre-exit wake after reset"
-			&& scenario != "undo before exit")
+			&& !undoBeforeExit)
 			assert(old.closes == 1);
 		if (scenario != "crash supersedes send")
 			assert(task.processQueue.deadPending);
 		auto status = scenario == "crash supersedes send" ? 1
 			: scenario.canFind("kill") ? 143 : 0;
+		if (undoWithSavedId)
+			task.agentSessionId = "undo-session";
+		auto exitFramesStart = fixture.socket.sent.length;
 		old.deliverServerExit(status);
+		if (undoWithSavedId)
+		{
+			import std.algorithm : any;
+
+			assert(task.processQueue.deadPending && !undoSettled);
+			assert(runner.sessionForTask(createdTid) is null && task.agentSessionId.length > 0);
+			assert(fixture.socket.sent[exitFramesStart .. $].any!(frame =>
+				jsonParse!TestPublicationProbe(frame).type == "task_updated"
+				&& jsonParse!TaskUpdatedMessage(frame).task.input_state == "stopped"),
+				"Session removal must publish stopped while Codex undo settlement is pending");
+		}
 		if (scenario == "transport exits between grants")
 			assert(task.status == TaskStatus.failed && task.error == "Process exited unexpectedly");
 		if (scenario == "healthy send")
@@ -3583,7 +3605,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			|| scenario == "crash supersedes send";
 		bool oldOnly = cancelled || scenario == "healthy send";
 		assert((latestSession is old) == oldOnly);
-		if (scenario != "undo before exit")
+		if (!undoBeforeExit)
 			assert(historyReset);
 		if (scenario.startsWith("manual resume"))
 			assert(task.status == TaskStatus.alive, scenario ~ ": " ~ cast(string) task.status);

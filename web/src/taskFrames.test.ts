@@ -58,6 +58,7 @@ const tid = 1;
 const entry: TaskListEntry = taskListEntry({
   tid,
   alive: true,
+  input_state: "ready",
   resumable: true,
   agent_bound: true,
   isProcessing: false,
@@ -219,6 +220,28 @@ it("reconciles a Codex native user echo by correlation ID after reclassification
   expect(userRows[0]?.pending).toBeFalsy();
   expect(sessionChrome(echoed).driver).toBe("claude");
 });
+
+it.each(["stopped", "starting", "ready", "busy"] as const)(
+  "maps input_state %s on initial and updated task snapshots",
+  (input_state) => {
+    const snapshot = {
+      ...entry,
+      input_state,
+      alive: input_state !== "stopped",
+    };
+    const previous = {
+      ...makeTaskState(tid),
+      inputState:
+        input_state === "ready" ? ("busy" as const) : ("ready" as const),
+    };
+    expect(taskStateFromEntry(snapshot, undefined, undefined).inputState).toBe(
+      input_state,
+    );
+    expect(
+      taskStateFromEntry(snapshot, previous, previous.uuid).inputState,
+    ).toBe(input_state);
+  },
+);
 
 it("maps browse-only status on the first snapshot and on later updates", () => {
   const initial = taskStateFromEntry(

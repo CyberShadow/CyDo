@@ -1265,7 +1265,7 @@ unittest // Draft model overrides persist in order without a live session.
 			foreach (ref td; tasks)
 				visit(td);
 		},
-		taskAlive: (int) => false,
+		sessionForTask: (int) => null,
 		taskCanKill: (int, out string, bool) => false,
 		pauseUnavailable: (const TaskData*) => string.init,
 		onTaskUpdatePublished: (int) {},

@@ -445,6 +445,7 @@ package(cydo.agent) interface AcpWorkerHandler
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
 	void notifyReaped();
+	void notifyInputState();
 }
 
 struct AcpReply
@@ -602,6 +603,7 @@ class AcpProcess
 		process.onStdoutLine = &receiveLine;
 		writeLine_ = &process.sendMessage;
 
+		process.onInputClosed = &handler_.notifyInputState;
 		process.onStderrLine = &handleStderrLine;
 		process.onExit = (int status) { finishProcessExit(status, cleanup); };
 		process.onReaped = {
@@ -1246,6 +1248,7 @@ version (unittest)
 
 	package(cydo.agent) final class TestAcpSessionHandler : AcpWorkerHandler
 	{
+		void notifyInputState() {}
 		const(AcpSessionUpdate)[] updates;
 		void delegate(const ref AcpSessionUpdate) onUpdate;
 		string[] unrouted;

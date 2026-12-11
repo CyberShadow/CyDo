@@ -1286,7 +1286,7 @@ unittest
 	registerTestWebSocket(app, ws, "", true);
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 3,
-			"Each snapshot task samples the binding for capabilities, taskAlive and taskCanKill");
+			"Each snapshot task samples the binding for capabilities, session input and taskCanKill");
 	app.taskList.broadcastTaskUpdate(1);
 	app.taskList.broadcastTaskUpdate(4);
 	app.taskList.broadcastTaskUpdate(3);

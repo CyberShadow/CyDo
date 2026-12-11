@@ -227,6 +227,7 @@ function taskEntry(
     alive: true,
     resumable: false,
     browse_only: false,
+    input_state: "ready" as const,
     agent_bound: false,
     isProcessing: false,
     status: "active",
@@ -355,6 +356,7 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -1129,6 +1131,7 @@ it.each([
             alive: false,
             resumable: false,
             browse_only: false,
+            input_state: "stopped" as const,
             agent_bound: false,
             isProcessing: false,
             status: isDestination ? "completed" : "importable",

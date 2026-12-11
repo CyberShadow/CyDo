@@ -864,6 +864,7 @@ describe("server command errors", () => {
             tid,
             alive: false,
             resumable: false,
+            input_state: "stopped" as const,
             agent_bound: false,
             isProcessing: false,
             child_count: 0,
@@ -1616,6 +1617,7 @@ describe("server command errors", () => {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available",
         }),
       ];
@@ -1813,6 +1815,7 @@ describe("server command errors", () => {
         agentInfoEntry({
           name: "agent A",
           driver: "claude",
+          supports_steering: true,
           availability: "available",
         }),
       ];
@@ -2015,6 +2018,7 @@ describe("server command errors", () => {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available",
         }),
       ];
@@ -2327,11 +2331,13 @@ describe("server command errors", () => {
         agentInfoEntry({
           name: "agent A",
           driver: "claude",
+          supports_steering: true,
           availability: "available",
         }),
         agentInfoEntry({
           name: "agent B",
           driver: "codex",
+          supports_steering: true,
           availability: "available",
         }),
       ];
@@ -2430,6 +2436,7 @@ describe("project routes", () => {
     tid: 7,
     alive: false,
     resumable: true,
+    input_state: "stopped" as const,
     agent_bound: true,
     isProcessing: false,
     child_count: 0,
@@ -4135,6 +4142,7 @@ describe("completion-aware task loading", () => {
         agentInfoEntry({
           name: "claude",
           driver: "claude",
+          supports_steering: true,
           availability: "available",
         }),
       ];

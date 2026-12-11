@@ -280,6 +280,7 @@ interface Agent
 	@property bool needsBash();
 
 	@property bool supportsLiveModelChange();
+	@property bool supportsSteering();
 
 	/// Accepted effort values for a driver with a closed vocabulary.
 	/// Null means values are model-defined for drivers that support effort.

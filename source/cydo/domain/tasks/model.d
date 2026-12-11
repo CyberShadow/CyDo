@@ -2792,6 +2792,7 @@ struct TaskData
 	ulong sessionIncarnation;
 	bool exitRequested;
 	bool ending;
+	@property bool sessionEndPending() { return ending || processQueue.deadPending; }
 	package(cydo) ulong mailboxTerminalGeneration;
 	bool needsAttention = false;
 	bool hasPendingQuestion = false;

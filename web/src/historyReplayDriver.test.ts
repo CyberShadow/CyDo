@@ -36,6 +36,7 @@ const BASE_ENTRY: TaskSnapshotEntry = taskListEntry({
   browse_only: false,
   alive: false,
   resumable: true,
+  input_state: "stopped" as const,
   agent_bound: true,
   isProcessing: false,
   canKill: false,

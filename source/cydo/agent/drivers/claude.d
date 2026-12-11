@@ -34,7 +34,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
-	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection;
+	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1512,6 +1512,7 @@ class ClaudeCodeAgent : Agent
 
 	@property bool needsBash() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
+	@property bool supportsSteering() { return true; }
 
 	// Effort levels declared by the pinned Claude Code 2.1.330 parser.
 	@property const(string)[] effortLevels() { return ["low", "medium", "high", "xhigh", "max", "med", "ultracode"]; }
@@ -2425,6 +2426,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
 		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args, bwrapIndex, memoryScopeSlice), logName: "claude");
 
+		process.onInputClosed = &notifyInputState;
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
 			{
@@ -2735,6 +2737,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		startupEnding_.discard();
 		if (ending_.begin(cause))
 		{
+			scope (exit) notifyInputState();
 			withdrawPendingPermissionRequests();
 			ending_.notify(reason);
 		}
@@ -2857,6 +2860,22 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 
 	@property bool toolCallsSurviveStdinClose() { return true; }
+	private InputStateObserver inputStateObserver_;
+	@property InputState inputState()
+	{
+		return ending_.begun || inputClosed || modelSwitch_ !is null ? InputState.busy : InputState.ready;
+	}
+
+	@property void onInputStateChanged(void delegate() callback)
+	{
+		inputStateObserver_.bind(inputState, callback);
+	}
+
+	private void notifyInputState()
+	{
+		inputStateObserver_.update(inputState);
+	}
+
 	@property bool inputClosed() { return process.inputClosed; }
 
 	@property bool alive()
@@ -3153,6 +3172,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	private void updateTurnState(scope void delegate() change)
 	{
+		scope (exit) notifyInputState();
 		auto wasIdle = idle;
 		auto couldRewind = canRewindConversation;
 		change();
@@ -9062,9 +9082,15 @@ unittest
 	string[] reasons, nativeSessions, output;
 	int[] exits;
 	bool reaped;
+	InputState[] inputChanges;
+	session.onInputStateChanged = () {
+		assert(!reaped && !session.inputClosed);
+		inputChanges ~= session.inputState;
+	};
 	session.onReaped = { reaped = true; };
 	session.onEnding = (EndingCause cause, string reason) {
 		assert(!reaped || guard.fired());
+		assert(!session.inputClosed && session.inputState == InputState.busy);
 		endings ~= cause;
 		reasons ~= reason;
 		write(release, "");
@@ -9076,7 +9102,38 @@ unittest
 
 	guard.assertNotFired();
 	assert(endings == [EndingCause.startupFailed] && reasons == [session.startupFailure]);
+	assert(inputChanges == [InputState.busy]);
 	assert(exits == [1] && nativeSessions.length == 0 && !output.canFind("turn/result"));
+}
+
+@("Claude publishes input closure before the child exits after End")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		`cat >/dev/null; while ! test -f "$1"; do sleep 0.01; done`, "end-input", release]);
+	auto guard = HangGuard("Claude exit after input readiness changed", { session.process.kill(); });
+	scope (exit) guard.cancel();
+	InputState[] changes;
+	bool exited;
+	session.onInputStateChanged = () {
+		assert(session.alive && !exited);
+		changes ~= session.inputState;
+	};
+	session.onExit = (int status) { exited = true; guard.cancel(); };
+	assert(session.inputState == InputState.ready);
+	session.end(EndMode.finishTurn);
+	assert(changes == [InputState.busy] && session.alive && !exited);
+	write(release, "");
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(exited && changes == [InputState.busy]);
 }
 
 @("Claude holds stdin loss until a pending refusal is parsed")
@@ -9149,8 +9206,14 @@ unittest
 		"established", init, release, handshake.ackPath]);
 	EndingCause[] endings;
 	int[] exits;
+	InputState[] inputChanges;
+	session.onInputStateChanged = () {
+		assert(session.alive && exits.length == 0);
+		inputChanges ~= session.inputState;
+	};
 	session.onNativeSessionStarted = (string nativeId) {
 		assert(nativeId == id);
+		assert(session.inputState == InputState.ready);
 		session.sendMessage([ContentBlock("text", "allow fixture to exit")]).ignoreResult();
 	};
 	string[] stderr;
@@ -9165,6 +9228,7 @@ unittest
 
 	handshake.assertComplete();
 	assert(endings == [EndingCause.exited] && exits == [23]);
+	assert(inputChanges == [InputState.busy]);
 	assert(stderr == ["drained"]);
 }
 
@@ -13419,6 +13483,9 @@ unittest
 			assert(jsonParse!CommandOutputEvent(outputs[0].translated).text == "Set model to " ~ requested);
 			outputs = null;
 		}
+		assert(session.inputState == InputState.ready);
+		InputState[] inputChanges;
+		session.onInputStateChanged = () { inputChanges ~= session.inputState; };
 		bool fulfilled;
 		string error;
 		session.setModel(case_.change)
@@ -13448,6 +13515,7 @@ unittest
 		if (sendsModel)
 		{
 			assert(!fulfilled && outputs.length == 0, label);
+			assert(session.inputState == InputState.busy, label);
 			auto id = pendingUsageTestRequestId(session);
 			auto model = label == "default-model" ? "default" : case_.change.model.get;
 			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
@@ -13458,7 +13526,7 @@ unittest
 		}
 		if (sendsEffort)
 		{
-			assert(!fulfilled, label);
+			assert(!fulfilled && session.inputState == InputState.busy, label);
 			if (holdPrompt)
 				assert(!received && session.heldMessages_.length == 1
 					&& session.queuedCommands_.length == 0);
@@ -13468,6 +13536,8 @@ unittest
 				~ ",\"request\":{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":" ~ effort ~ "}}}";
 			answerUsageTestRequest(session, "\"subtype\":\"success\"");
 		}
+		assert(session.inputState == InputState.ready, label);
+		assert(inputChanges == (label == "clear" ? [] : [InputState.busy, InputState.ready]), label);
 		assert(fulfilled == (label != "clear" && label != "error"), label);
 		if (label == "clear")
 		{
@@ -13496,6 +13566,8 @@ unittest
 		}
 		session.end(EndMode.finishTurn);
 		socketManager.loop();
+		assert(session.inputState == InputState.busy, label);
+		assert(inputChanges[$ - 1] == InputState.busy, label);
 		auto sent = readText(transcript).splitLines();
 		assert(sent.length == expected.length + 1, label);
 		foreach (i, line; expected)
@@ -13878,6 +13950,67 @@ unittest
 	assert(readyReason is null, readyReason);
 	assert(availableBefore && !availableFrozen && availableAfter);
 	assert(readyPublished && atClose == "0");
+}
+
+version (linux)
+@("Claude publishes busy on held reap before exit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.conv : octal;
+	import std.file : mkdir, setAttributes, write;
+
+	auto scratch = TestDir("claude-held-reap");
+	enum scopePath = "/run-claude.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+
+	auto executable = scratch.path ~ "/claude";
+	// Execute the peer through sandbox-init so the launch-status pipe closes.
+	write(executable, "#!/bin/sh\nset -e\n" ~ q"SH
+		IFS= read -r request
+		id=${request#*'"request_id":"'}
+		id=${id%%'"'*}
+		test -n "$id"
+		printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$id"
+		printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture-session","cwd":"/tmp","model":"fixture","claude_code_version":"fixture"}'
+		while ! test -f "$0.release"; do sleep 0.01; done
+		exit 23
+SH");
+	setAttributes(executable, octal!700);
+	auto session = new ClaudeCodeSession(executable);
+	auto fixture = new FixtureProcessCleanup(session.process);
+	auto guard = HangGuard("Claude held reap", &fixture.kill);
+	scope (exit) guard.cancel();
+
+	InputState[] changes;
+	int[] exits;
+	bool heldReaped;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onPauseAvailabilityChanged = {
+		attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
+			assert(session.pauseUnavailable is null);
+			assert(session.inputState == InputState.ready && changes.length == 0);
+			session.setFrozen(true);
+			write(executable ~ ".release", "");
+		});
+	};
+	session.onHeldReaped = {
+		assert(session.frozen && session.alive && session.inputClosed && exits.length == 0);
+		assert(session.inputState == InputState.busy);
+		assert(changes == [InputState.busy], "Expected busy notification while reads are held");
+		heldReaped = true;
+		session.setFrozen(false);
+	};
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(heldReaped && exits == [23]);
 }
 
 @("Claude history message sequence owns observed message IDs")

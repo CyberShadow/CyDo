@@ -78,16 +78,19 @@ const agents = [
   agentInfoEntry({
     name: "codex",
     driver: "codex",
+    supports_steering: true,
     availability: "available" as const,
   }),
   agentInfoEntry({
     name: "codex-alternate",
     driver: "codex",
+    supports_steering: true,
     availability: "available" as const,
   }),
   agentInfoEntry({
     name: "claude",
     driver: "claude",
+    supports_steering: true,
     availability: "available" as const,
   }),
 ];
@@ -747,6 +750,7 @@ describe("DraftSessionView draft availability", () => {
         ...agents,
         agentInfoEntry({
           name: poolName,
+          supports_steering: true,
           driver: "codex",
           availability: "available" as const,
           display_name: "Shared Codex",

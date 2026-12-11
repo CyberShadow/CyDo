@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -829,6 +829,7 @@ unittest
 				persistedIds ~= nativeId;
 			});
 		configureControllableSessionHost(host, agent);
+		host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
 		host.broadcastTask = (int id, TranslatedEvent event) {
 			if (translatedEventHead(event.translated).type == "session/init")
 				++initialized;
@@ -857,11 +858,19 @@ unittest
 			runner.endTask(tid);
 			drainNextTicks();
 			first.finishStartup();
-			assert(initialized == 1);
 		}
 		assert(first.closed && !exists(prospective) && initialized == (rejectModel ? 0 : 1));
 		first.exit(0);
 		assert(runner.sessionForTask(tid) is null && task.agentSessionId.length == 0 && persistedIds.length == 0);
+		{
+			import std.algorithm : filter, map, uniq;
+			import std.array : array;
+
+			auto observed = fixture.socket.sent
+				.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
+				.map!(frame => jsonParse!TaskUpdatedMessage(frame).task.input_state).uniq.array;
+			assert(observed == [TaskInputState.starting, TaskInputState.busy, TaskInputState.stopped], toJson(observed));
+		}
 
 		auto journal = buildPath(scratch.path, "second.jsonl");
 		auto second = launch(journal);

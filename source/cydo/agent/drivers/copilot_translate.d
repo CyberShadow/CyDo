@@ -620,7 +620,17 @@ struct CopilotSendLedger
 
 	bool mayDispatch(bool alive, bool ready, bool closing, bool runOpen) const
 	{
-		return alive && ready && !closing && !runOpen && !unresolvedDispatch && !correction_ && queued_.length;
+		return canDispatch(alive, ready, closing, runOpen) && queued_.length;
+	}
+
+	bool mayDispatchNew(bool alive, bool ready, bool closing, bool runOpen) const
+	{
+		return canDispatch(alive, ready, closing, runOpen) && !queued_.length;
+	}
+
+	private bool canDispatch(bool alive, bool ready, bool closing, bool runOpen) const
+	{
+		return alive && ready && !closing && !runOpen && !unresolvedDispatch && !correction_;
 	}
 
 	bool mayImport(bool alive, bool ready, bool closing, bool runOpen) const

@@ -17,7 +17,7 @@ import cydo.agent.contract : SessionConfig;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision;
 import cydo.workflow.sessions.task_runner : HistoryOperationLaunchContext;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.session : AgentSession, ResourceSessionCallbacks, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
+import cydo.agent.session : InputState, AgentSession, ResourceSessionCallbacks, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskData, TaskProcessQueue, TaskWakeWrite, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -108,6 +108,8 @@ unittest
 		@property void onToolCallsAbandoned(void delegate() callback) {}
 		@property bool toolCallsSurviveStdinClose() { return false; }
 		@property bool inputClosed() { return closes != 0; }
+		@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
+		@property void onInputStateChanged(void delegate() callback) {}
 		@property bool alive() { return true; }
 		@property const(BackgroundWork)[] backgroundWork() { return null; }
 	}

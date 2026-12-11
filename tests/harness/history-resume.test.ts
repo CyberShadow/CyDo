@@ -279,6 +279,35 @@ async function seed(
 }
 
 harnessTest(
+  "reconnect takes readiness from the current task snapshot",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await seed(client, agentType);
+    await client.waitFor(
+      "ready before reconnect",
+      () => client.tasks.get(tid)?.inputState === "ready",
+    );
+    const peer = new HarnessClient();
+    try {
+      await peer.waitForTaskList();
+      client.disconnect();
+      peer.closeStdin(tid);
+      await peer.waitFor(
+        "session stopped while disconnected",
+        () => peer.tasks.get(tid)?.inputState === "stopped",
+      );
+
+      await client.reconnect();
+      assert.equal(client.tasks.get(tid)?.inputState, "stopped");
+      await client.waitForHistory();
+      assert.equal(client.tasks.get(tid)?.inputState, "stopped");
+    } finally {
+      peer.close();
+    }
+  },
+);
+
+harnessTest(
   "resume preserves catalog processing during the next turn",
   {},
   async ({ client, agentType }) => {

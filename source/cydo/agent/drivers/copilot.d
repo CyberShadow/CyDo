@@ -38,7 +38,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
 import cydo.agent.session : AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SubmissionHistoryCancelled;
+	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -881,6 +881,7 @@ class CopilotAgent : DriverServedHistoryAgent
 
 	@property bool needsBash() { return true; }
 	@property bool supportsLiveModelChange() { return false; }
+	@property bool supportsSteering() { return false; }
 
 	@property const(string)[] effortLevels() { return null; }
 
@@ -1270,7 +1271,10 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		scope (exit)
 		{
 			if (--nativeStateDepth == 0)
+			{
 				reconcile(beforeBound, beforeIdle);
+				notifyInputState();
+			}
 		}
 		change();
 	}
@@ -1439,6 +1443,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		this.cmdPrefix_ = cmdPrefix;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
+		output_.onQueueSettled = &notifyInputState;
 		this.agentName_ = agentName;
 		this.systemKeyword_ = systemKeyword;
 		core.systemKeyword = systemKeyword;
@@ -1785,6 +1790,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	void beginEnding(EndingCause cause, string reason)
 	{
+		scope (exit) notifyInputState();
 		if (ending_.begin(cause))
 			ending_.notify(reason);
 	}
@@ -1942,6 +1948,28 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
+	private InputStateObserver inputStateObserver_;
+	@property InputState inputState() { return inputStateObserver_.published; }
+
+	private InputState sampleInputState()
+	{
+		if (!sessionReady_)
+			return InputState.starting;
+		return ledger.mayDispatchNew(alive_, sessionReady_, inputClosed, core.runOpen)
+			&& !ending_.begun && !output_.hasHeldOutput ? InputState.ready : InputState.busy;
+	}
+
+	@property void onInputStateChanged(void delegate() callback)
+	{
+		inputStateObserver_.bind(callback);
+	}
+
+	void notifyInputState()
+	{
+		if (nativeStateDepth == 0)
+			inputStateObserver_.update(sampleInputState());
+	}
+
 	@property bool inputClosed()
 	{
 		return !alive_ || closing_ || (server !is null && server.inputClosed);
@@ -2328,6 +2356,7 @@ private final class OneShotCopilotSession : SdkSessionHandler
 {
 	void beginEnding(EndingCause cause, string reason) {}
 	void notifyReaped() {}
+	void notifyInputState() {}
 	private string text_;
 	private bool settled_;
 	private bool sendStarted_;
@@ -3861,6 +3890,116 @@ unittest // Closing on the held result beats the session.idle drain.
 	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
 }
 
+@("Copilot transport loss preserves starting until exit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (started; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, !started, false);
+		auto session = new CopilotSession(server, "input-state", "model", "/work");
+		server.registerSession("input-state", session);
+		if (started)
+			session.onSessionStarted("model", "/work");
+		InputState[] changes;
+		bool ending, exited;
+		session.onEnding = (EndingCause, string) { ending = true; };
+		session.onExit = (int) { exited = true; };
+		session.onInputStateChanged = () { changes ~= session.inputState; };
+
+		assert(session.inputState == (started ? InputState.ready : InputState.starting));
+		connection.disconnect("transport EOF", DisconnectType.graceful);
+		assert(session.alive && !exited && ending == started);
+		assert(session.inputState == (started ? InputState.busy : InputState.starting));
+		assert(changes == (started ? [InputState.busy] : []));
+		server.confirmedExit(1);
+		drainNextTicksAndDueTimers();
+		assert(exited && changes == (started ? [InputState.busy] : []));
+		assert(session.inputState == (started ? InputState.busy : InputState.starting));
+	}
+}
+
+@("Copilot publishes startup, turn and idle input readiness")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	auto session = new CopilotSession(server, "input-state", "model", "/work");
+	server.registerSession("input-state", session);
+	InputState[] changes;
+	bool resultPublished;
+	session.onOutput = (TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "turn/result")
+			resultPublished = true;
+	};
+	session.onToolCallsAbandoned = () {};
+	session.onInputStateChanged = () {
+		if (session.inputState == InputState.ready && changes.length)
+			assert(resultPublished, "Copilot published ready before its turn result");
+		changes ~= session.inputState;
+	};
+
+	assert(session.inputState == InputState.starting);
+	session.onSessionStarted("model", "/work");
+	assert(session.inputState == InputState.ready);
+	session.sendMessage([ContentBlock("text", "ready prompt")]).ignoreResult();
+	drainNextTicks();
+	auto request = connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(request.params.toJson()).prompt == "ready prompt");
+	assert(session.inputState == InputState.busy);
+
+	connection.respond(request, TestCopilotEchoOrder.success());
+	drainNextTicks();
+	assert(session.inputState == InputState.busy);
+	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"input-state","event":`
+		~ toJson(historyTestEvent("user.message", "echo", `{"content":"ready prompt"}`)) ~ "}}");
+	session.handleEvent(historyTestEvent("assistant.turn_start", "native-turn"));
+	drainNextTicks();
+	assert(session.core.runOpen && !session.ledger.unresolvedDispatch && !session.output_.hasHeldOutput);
+	assert(session.inputState == InputState.busy);
+	assert(changes == [InputState.ready, InputState.busy]);
+	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, "native-turn"));
+	drainNextTicks();
+	assert(session.inputState == InputState.ready);
+	assert(changes == [InputState.ready, InputState.busy, InputState.ready]);
+}
+
+@("Copilot reports ready again after a rejected send")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	assert(test.session.inputState == InputState.busy);
+	InputState[] changes;
+	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	test.reject();
+	drainNextTicks();
+	assert(test.rejections == ["submission rejected"]);
+	assert(test.session.inputState == InputState.ready && changes == [InputState.ready]);
+}
+
+@("Copilot stays busy after idle while the user echo holds output")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	InputState[] changes;
+	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	test.echo();
+	test.idle();
+	assert(test.session.inputState == InputState.busy && changes.length == 0);
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.session.inputState == InputState.ready && changes == [InputState.ready]);
+}
+
 unittest // With no held output, idle send and idle notification send synchronously.
 {
 	import cydo.foundation.testing : drainNextTicks;
@@ -3870,8 +4009,10 @@ unittest // With no held output, idle send and idle notification send synchronou
 	drainNextTicks();
 	test.echo();
 	test.submit("B");
+	assert(test.session.inputState == InputState.busy);
 	assert(test.connection.sentMessages.length == 0);
 	test.idle();
+	assert(test.session.inputState == InputState.busy);
 	auto second = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(second.params.toJson()).prompt == "B");
 }
@@ -3882,6 +4023,7 @@ unittest // Submissions after a held result follow the already queued submission
 
 	auto test = new TestCopilotEchoOrder;
 	test.observeTurn(() {
+		assert(test.session.inputState == InputState.busy, "A queued submission still needs to drain");
 		assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
 	});
 	test.submit("B");
@@ -5427,6 +5569,75 @@ SCRIPT", "reap-first", releasePipe, handshake.ackPath, ready]), null, null, null
 	handshake.assertComplete();
 	assert(endingsAtExit == [EndingCause.exited]);
 	assert(exits.length == 1 && !session.alive);
+}
+
+version (linux)
+@("Copilot publishes busy on held reap before exit")
+unittest
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("copilot-held-reap");
+	enum scopePath = "/run-sdk.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+
+	auto server = new SdkProcess(SandboxInitLaunch([], ["bash", "-ec", q"SH
+		read_frame() {
+			IFS= read -r header && IFS= read -r separator || return
+			length="${header#Content-Length: }"
+			IFS= read -r -N "${length%$'\r'}" request
+		}
+		send_frame() {
+			printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
+		}
+		read_frame
+		case "$request" in *'"method":"ping"'*) ;; *) exit 10 ;; esac
+		send_frame '{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
+		read_frame
+		case "$request" in *'"method":"auth.getStatus"'*) ;; *) exit 11 ;; esac
+		send_frame '{"jsonrpc":"2.0","id":2,"result":{"isAuthenticated":true,"login":"test"}}'
+		read_frame
+		case "$request" in *'"method":"session.resume"'*) ;; *) exit 12 ;; esac
+		send_frame '{"jsonrpc":"2.0","id":3,"result":{}}'
+		while IFS= read -r line; do :; done
+SH", "copilot-peer"]), null, null, "copilot");
+	auto session = attachSession(server, 1, "persisted-session", "persisted-session",
+		"model", scratch.path, null, SessionConfig.init);
+	auto child = __traits(getMember, server, "process");
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("Copilot held reap", &fixture.kill);
+	scope (exit) guard.cancel();
+
+	InputState[] changes;
+	int[] exits;
+	bool heldReaped;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onNativeSessionPersisted = (string) {
+		onNextTick(socketManager, {
+			attachMemoryScopeFixture(child, scratch.path, scopePath, {
+				assert(session.inputState == InputState.ready);
+				session.setFrozen(true);
+				fixture.kill();
+			});
+		});
+	};
+	session.onHeldReaped = {
+		assert(session.frozen && session.alive && session.inputClosed && exits.length == 0);
+		assert(session.inputState == InputState.busy);
+		assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
+		heldReaped = true;
+		session.setFrozen(false);
+	};
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(heldReaped && exits == [-9]);
 }
 
 version (linux)
@@ -7324,6 +7535,11 @@ enum pathCap = 45_000;
 		server.registerSession(sessionId, session);
 		session.onSessionStarted("model", "/work");
 
+		InputState[] readinessChanges;
+		assert(session.inputState == InputState.ready);
+		session.onInputStateChanged = () { readinessChanges ~= session.inputState; };
+		auto lastExpectedReadiness = InputState.ready;
+
 		Effects observed;
 		bool[3] refuseReceipt, throwOnReceipt;
 		auto receiptFailure = new Exception("App receipt handler failed");
@@ -7515,6 +7731,20 @@ enum pathCap = 45_000;
 				importData = imported["data"].json.idup;
 				assert(jsonParse!(string[string])(importData) == ["content": framed], where());
 			}
+			auto expectedReadiness = model.exited || model.transportClosed || model.run
+				|| model.outstanding || model.correcting || model.sends[].canFind(State.waiting)
+				? InputState.busy : InputState.ready;
+			assert(session.inputState == expectedReadiness,
+				where() ~ ": readiness " ~ session.inputState.to!string
+					~ ", expected " ~ expectedReadiness.to!string);
+			auto expectedChanges = expectedReadiness == lastExpectedReadiness
+				? null : [expectedReadiness];
+			assert(readinessChanges == expectedChanges,
+				where() ~ ": published readiness " ~ readinessChanges.to!string
+					~ ", expected " ~ expectedChanges.to!string);
+			lastExpectedReadiness = expectedReadiness;
+			readinessChanges = null;
+
 			assert(observed == model.effects,
 				where() ~ ": expected " ~ to!string(model.effects) ~ ", got " ~ to!string(observed));
 			assert(session.alive == !model.exited && session.core.runOpen == model.run, where());

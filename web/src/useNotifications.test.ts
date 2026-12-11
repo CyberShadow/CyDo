@@ -31,6 +31,7 @@ function task(
     tid,
     alive: false,
     resumable: true,
+    input_state: "stopped" as const,
     agent_bound: true,
     isProcessing: false,
     child_count,

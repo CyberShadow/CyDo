@@ -168,6 +168,7 @@ describe("task promotion", () => {
     tid: 42,
     child_count: 0,
     browse_only: false,
+    input_state: "stopped" as const,
     agent_bound: true,
     alive: false,
     resumable: true,

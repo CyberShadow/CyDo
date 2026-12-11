@@ -1978,10 +1978,23 @@ enum ImportUnavailableReason : string
 	other = "other",
 }
 
+enum TaskInputState : string
+{
+	@WireSemantics("The task has no mapped session.")
+	stopped = "stopped",
+	@WireSemantics("A mapped session is starting.")
+	starting = "starting",
+	@WireSemantics("The mapped session's dispatch path can accept input now.")
+	ready = "ready",
+	@WireSemantics("The mapped session cannot currently accept input, including while ending or when Dead is queued.")
+	busy = "busy",
+}
+
 struct TaskListEntry
 {
 	int tid;
 	bool alive;
+	TaskInputState input_state;
 	bool resumable;
 	bool browse_only;
 	bool agent_bound;
@@ -2075,6 +2088,8 @@ struct AgentInfoEntry
 	@JSONOptional string unavailable_reason;
 	bool supports_effort;
 	bool supports_live_model_change;
+	@WireSemantics("Whether this agent or pool supports steering an active turn.")
+	bool supports_steering;
 	ModelChoice[] models;
 	string[] pool_members;
 	@JSONOptional Nullable!PoolStrategy pool_strategy;

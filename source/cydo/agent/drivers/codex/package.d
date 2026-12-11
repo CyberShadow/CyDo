@@ -55,7 +55,7 @@ public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1061,6 +1061,7 @@ class CodexAgent : DriverServedHistoryAgent
 
 	@property bool needsBash() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
+	@property bool supportsSteering() { return true; }
 
 	@property const(string)[] effortLevels() { return null; }
 
@@ -1957,6 +1958,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		this.tid = tid;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
+		output_.onQueueSettled = &notifyInputState;
 		this.agentName_ = config.agentName;
 		this.launchedWithoutModel = config.model is null;
 		this.currentEffort = config.effort;
@@ -2058,6 +2060,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			&emitStartupWait,
 			() { if (onSharedKill) onSharedKill(); },
 			() { if (reapedHandler_) reapedHandler_(); },
+			&notifyInputState,
 			(PlanUsageReport report) {
 				if (planUsageHandler_)
 					planUsageHandler_(report);
@@ -2201,16 +2204,21 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		output_.whenIdle(&drainReady);
 	}
 
+	private bool canDrainMessages()
+	{
+		// A message sent during a revert starts its turn on what remains.
+		return threadId.length != 0 && !startInFlight_ && threadRequest_ is null
+			&& compaction_.isNull && !compactionReminderTurn_
+			&& (!turnInProgress || observedTurn_.id.length != 0);
+	}
+
 	private void drainReady()
 	{
 		if (inputClosed)
 			return;
 		while (pendingMessages_.length > 0)
 		{
-			// A message sent during a revert starts its turn on what remains.
-			if (threadId.length == 0 || startInFlight_ || threadRequest_ !is null
-				|| !compaction_.isNull || compactionReminderTurn_
-				|| (turnInProgress && observedTurn_.id.length == 0))
+			if (!canDrainMessages)
 				return;
 			auto submission = pendingMessages_[0];
 			submitMessage(submission);
@@ -2984,6 +2992,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private void updateThreadIdle(scope void delegate() change)
 	{
+		scope (exit) notifyInputState();
 		auto wasAvailable = threadIdle;
 		string previousTurn;
 		auto wasBound = openNativeTurn(previousTurn);
@@ -3304,6 +3313,29 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	private @property bool acceptsWork() const { return alive_ && (server is null || !server.dead); }
 	@property bool alive() { return alive_; }
+	private InputStateObserver inputStateObserver_;
+	@property InputState inputState()
+	{
+		if (ownerKind_ == RouteOwnerKind.child)
+			return InputState.busy;
+		if (threadId.length == 0)
+			return InputState.starting;
+		if (inputClosed)
+			return InputState.busy;
+		return canDrainMessages && !pendingMessages_.length && !output_.hasHeldOutput
+			? InputState.ready : InputState.busy;
+	}
+
+	@property void onInputStateChanged(void delegate() callback)
+	{
+		inputStateObserver_.bind(inputState, callback);
+	}
+
+	private void notifyInputState()
+	{
+		inputStateObserver_.update(inputState);
+	}
+
 	@property bool inputClosed()
 	{
 		return !alive_ || ending_.begun || (server !is null && server.inputClosed);
@@ -5067,6 +5099,71 @@ unittest // Closing on the held result beats the turn/start continuation drain.
 	checkCodexCloseOnHeldResult(false);
 }
 
+@("Codex becomes ready at route attachment and can send or steer without agent input")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto session = makeCodexSessionForTest(makeTestAppServerProcess(connection), 1,
+		SessionConfig.init, "SYSTEM");
+	InputState[] changes;
+	session.onInputStateChanged = () { changes ~= session.inputState; };
+
+	assert(session.inputState == InputState.starting);
+	readyCodexSessionForTest(session);
+	assert(session.inputState == InputState.ready);
+	session.sendMessage([ContentBlock("text", "start")]).ignoreResult();
+	drainNextTicks();
+	auto request = connection.takeRequest!TurnStartParams("turn/start", "start");
+	assert(session.inputState == InputState.busy);
+
+	// Learning the turn ID independently does not settle the start request.
+	session.observeTurn("turn");
+	assert(session.observedTurn_.id == "turn" && session.inputState == InputState.busy);
+	connection.respond(request, TestCodexEchoOrder.success());
+	drainNextTicks();
+	assert(session.inputState == InputState.ready);
+	assert(changes == [InputState.ready, InputState.busy, InputState.ready]);
+	session.sendMessage([ContentBlock("text", "steer")]).ignoreResult();
+	drainNextTicks();
+	connection.takeRequest!TurnSteerParams("turn/steer", "steer");
+	assert(session.inputState == InputState.ready);
+}
+
+@("Codex stays busy while unaccepted output holds a steer echo")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	assert(test.session.inputState == InputState.ready);
+	InputState[] changes;
+	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	test.echo();
+	assert(test.session.inputState == InputState.busy);
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.session.inputState == InputState.ready);
+	assert(changes == [InputState.busy, InputState.ready]);
+}
+
+@("Codex readiness catches up when an afterHeld action drains nested output")
+unittest
+{
+	auto test = new TestCodexEchoOrder("turn/steer");
+	assert(test.session.inputState == InputState.ready);
+	InputState[] changes;
+	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	test.session.output_.afterHeld(() {
+		test.session.output_.afterHeld(() {});
+		test.session.observeTurn("turn");
+		assert(changes == [InputState.busy]);
+	});
+	assert(changes == [InputState.busy, InputState.ready]);
+}
+
 unittest // An idle send with no held output reaches the wire synchronously.
 {
 	import cydo.foundation.testing : drainNextTicks;
@@ -5103,6 +5200,7 @@ unittest // Submissions after a held result follow the already queued submission
 
 	auto test = new TestCodexEchoOrder;
 	test.observeTurn(() {
+		assert(test.session.inputState == InputState.busy, "A queued submission still needs to drain");
 		assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
 	});
 	test.submit("B");
@@ -6335,11 +6433,13 @@ unittest
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
 	assert(!session.threadIdle, "one thread request at a time");
+	assert(session.inputState == InputState.busy);
 	auto revert = connection.takeRequest("thread/revert");
 	assert(jsonParse!ThreadRevertParams(toJson(revert.params))
 		== ThreadRevertParams("thread", "turn-2"));
 	session.sendMessage([ContentBlock("text", "next")], "nonce").ignoreResult();
 	assert(connection.sentMessages.length == 0, "the message waits for the revert");
+	assert(session.inputState == InputState.busy);
 	connection.respond(revert, result(
 		`{"thread":{"id":"thread","path":"/profile/sessions/new.jsonl"},"turns":[]}`));
 	drainNextTicks();
@@ -8895,7 +8995,7 @@ SH", "test-codex", release]));
 }
 
 version (linux) version (unittest)
-private void testSharedCodexMemoryExit(bool oneShotFirst)
+private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = false)
 {
 	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
 	import cydo.foundation.testing : HangGuard;
@@ -8972,6 +9072,21 @@ SH");
 	assert(agent.serverPool.length == 1 && agent.serverPool.values[0] is owner);
 	assert(__traits(getMember, child, "memoryScopeSlice") == memoryScope.host.slice);
 
+	InputState[] changes;
+	int[] exits;
+	bool heldReaped;
+	if (holdOnReap)
+	{
+		task.onInputStateChanged = { changes ~= task.inputState; };
+		task.onHeldReaped = {
+			assert(task.frozen && task.alive && task.inputClosed && exits.length == 0);
+			assert(task.inputState == InputState.busy);
+			assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
+			heldReaped = true;
+			task.setFrozen(false);
+		};
+	}
+
 	string nativeId;
 	task.onNativeSessionStarted = (string id) { nativeId = id; };
 	bool turnInFlight;
@@ -8986,16 +9101,21 @@ SH");
 				assert(!task.inputClosed && !task.planUsageAvailable);
 				task.setFrozen(false);
 				assert(task.planUsageAvailable);
+				if (holdOnReap)
+				{
+					assert(task.inputState == InputState.ready && changes == [InputState.ready]);
+					task.setFrozen(true);
+				}
 				write(events, "oom 1\noom_kill 1\n");
 				child.sendMessage("release");
 			});
 		}).ignoreResult();
 	};
-	int[] exits;
 	task.onExit = (int status) { exits ~= status; guard.cancel(); };
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(turnInFlight && exits == [137]);
+	assert(heldReaped == holdOnReap);
 	assert(errors.length == 1 && errors[0].startsWith("codex app-server exited with status 137"));
 	assert(task.startupFailure.length == 0 && task.execFailure.isNull);
 	assert(task.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
@@ -9016,6 +9136,45 @@ version (linux)
 unittest
 {
 	testSharedCodexMemoryExit(true);
+}
+
+version (linux)
+@("Both Codex shared-owner creation orders publish busy on held reap")
+unittest
+{
+	foreach (oneShotFirst; [false, true])
+		testSharedCodexMemoryExit(oneShotFirst, true);
+}
+
+@("Codex transport loss preserves starting until exit")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (started; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection, !started);
+		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		if (started)
+			readyCodexSessionForTest(session);
+		InputState[] changes;
+		bool ending, exited;
+		session.onEnding = (EndingCause, string) { ending = true; };
+		session.onExit = (int) { exited = true; };
+		session.onInputStateChanged = () { changes ~= session.inputState; };
+
+		assert(session.inputState == (started ? InputState.ready : InputState.starting));
+		connection.disconnect("transport EOF", DisconnectType.graceful);
+		assert(session.alive && !exited && ending == started);
+		assert(session.inputState == (started ? InputState.busy : InputState.starting));
+		assert(changes == (started ? [InputState.busy] : []));
+		server.confirmedExit(1);
+		drainNextTicksAndDueTimers();
+		assert(exited && changes == (started ? [InputState.busy] : []));
+		assert(session.inputState == (started ? InputState.busy : InputState.starting));
+	}
 }
 
 @("Codex classifies an initialize refusal around process loss")
@@ -9145,8 +9304,10 @@ unittest
 	enum thread = "01a24512-0568-7041-bcb5-dfae97e00f7d";
 	enum turn = "01a24512-06b2-7453-a457-14cf5b60f71d";
 
-	foreach (queueDuring; [false, true])
+	enum FollowUp { none, queued, reminder }
+	foreach (followUp; [FollowUp.none, FollowUp.queued, FollowUp.reminder])
 	{
+		const queueDuring = followUp == FollowUp.queued;
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
@@ -9169,15 +9330,18 @@ unittest
 		order = null;
 		string openTurn;
 		assert(session.openNativeTurn(openTurn) && openTurn is null);
-		assert(session.threadIdle && session.betweenTurns);
+		assert(session.threadIdle && session.betweenTurns && session.inputState == InputState.ready);
 		session.compactThread().then(() { order ~= "ack"; }).ignoreResult();
 		assert(!session.threadIdle && !session.betweenTurns && availability == [false]);
 		assert(!session.openNativeTurn(openTurn));
+		assert(session.inputState == InputState.busy);
 		assertThrown(session.compactThread());
 		auto request = connection.takeRequest("thread/compact/start");
 		assert(jsonParse!ThreadCompactStartParams(toJson(request.params)).threadId == thread);
 		if (queueDuring)
 			session.sendMessage([ContentBlock("text", "queued before acknowledgment")]).ignoreResult();
+		if (followUp == FollowUp.reminder)
+			session.sendCompactionReminder([ContentBlock("text", "role reminder")]).ignoreResult();
 		assert(connection.sentMessages.length == 0);
 
 		connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
@@ -9193,8 +9357,9 @@ unittest
 		drainNextTicks();
 		assert(order == ["ack", "turn/working", "session/status"]);
 		assert(!session.threadIdle && session.turnInProgress && availability == [false]);
-		assert(session.openNativeTurn(openTurn) == !queueDuring);
-		if (!queueDuring)
+		assert(session.inputState == InputState.busy);
+		assert(session.openNativeTurn(openTurn) == (followUp == FollowUp.none));
+		if (followUp == FollowUp.none)
 			assert(openTurn == turn);
 		assert(jsonParse!SessionStatusEvent(events[1]).status == "Compacting context...");
 		if (queueDuring)
@@ -9218,8 +9383,19 @@ unittest
 			connection.takeRequest!TurnStartParams("turn/start", "queued before acknowledgment");
 			assert(availability == [false]);
 		}
+		else if (followUp == FollowUp.reminder)
+		{
+			auto reminder = connection.takeRequest!TurnStartParams("turn/start", "role reminder");
+			connection.respond(reminder, TestCodexEchoOrder.success("reminder"));
+			drainNextTicks();
+			assert(session.inputState == InputState.busy);
+			enum reminderDone = `{"threadId":"` ~ thread ~ `","turn":{"id":"reminder","status":"completed"}}`;
+			session.handleTurnCompleted(jsonParse!TurnCompletedParams(reminderDone), reminderDone);
+			assert(session.inputState == InputState.ready);
+		}
 		else
 		{
+			assert(session.inputState == InputState.ready);
 			assert(session.threadIdle && availability == [false, true]);
 			assert(session.openNativeTurn(openTurn) && openTurn is null);
 		}
@@ -10025,6 +10201,21 @@ unittest
 		"cydo/task_diagnostic");
 	expect(`{"method":"turn/completed","params":{"threadId":"owner","turn":{"id":"a","items":[],"itemsView":"summary","status":"completed"}},"emittedAtMs":15}`,
 		"turn/stop", "turn/result");
+}
+
+@("Codex read-only child routes report busy and reject prompts")
+unittest
+{
+	import core.exception : AssertError;
+	import cydo.agent.contract : TaskResource;
+	import std.exception : assertThrown;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto route = f.attach(ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+	assert(route.inputState == InputState.busy);
+	assertThrown!AssertError(route.sendMessage([ContentBlock("text", "unexpected")], "nonce"));
+	assert(f.connection.sentMessages.length == 0);
 }
 
 @("The V2 child route receives its own turns, including interruption")

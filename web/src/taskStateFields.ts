@@ -44,6 +44,7 @@ export const taskStateFieldClasses = {
   totalCost: "history",
   alive: "catalog",
   resumable: "catalog",
+  inputState: "catalog",
   browseOnly: "catalog",
   importWorkspaces: "catalog",
   importUnavailableReason: "catalog",

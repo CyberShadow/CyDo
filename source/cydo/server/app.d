@@ -231,7 +231,7 @@ class App
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
 			forEachTask: &forEachTask,
-			taskAlive: &taskAlive,
+			sessionForTask: &sessionForTask,
 			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
 			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),

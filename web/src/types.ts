@@ -26,6 +26,7 @@ import type {
   TaskResourceKind,
   SystemTaskStartedMessage,
   SystemTaskNotificationMessage,
+  TaskInputState,
   UndoCountUnit,
   ImportUnavailableReason,
   TaskHistoryStartMessage,
@@ -403,6 +404,7 @@ export interface TaskState {
   capabilities?: TaskCapabilities;
   usageAgent?: string;
   usageModel?: string;
+  inputState: TaskInputState;
   uuid: string;
   tid: number | null;
   status: TaskStatus;
@@ -573,6 +575,7 @@ export function makeTaskState(
 ): TaskState {
   return {
     uuid: crypto.randomUUID(),
+    inputState: "stopped",
     serverDraftImages: { images: [], seq: 0 },
     recoveredDrafts: [],
     recoveredDraftSeq: 0,

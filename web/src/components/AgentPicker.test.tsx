@@ -10,6 +10,7 @@ const roots = ownedRoots();
 const agents: AgentInfoEntry[] = [
   agentInfoEntry({
     name: "work",
+    supports_steering: true,
     driver: "claude",
     availability: "available",
     display_name: "Work",
@@ -18,10 +19,12 @@ const agents: AgentInfoEntry[] = [
   agentInfoEntry({
     name: "personal",
     driver: "claude",
+    supports_steering: true,
     availability: "available" as const,
   }),
   agentInfoEntry({
     name: "rotation",
+    supports_steering: true,
     driver: "claude",
     availability: "available",
     display_name: "Rotation",
@@ -31,6 +34,7 @@ const agents: AgentInfoEntry[] = [
   agentInfoEntry({
     name: "codex",
     driver: "codex",
+    supports_steering: true,
     availability: "available" as const,
   }),
 ];

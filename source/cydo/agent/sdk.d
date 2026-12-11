@@ -116,6 +116,7 @@ package(cydo.agent) interface SdkSessionHandler
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
 	void notifyReaped();
+	void notifyInputState();
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +218,10 @@ class SdkProcess
 		serverDispatcher = jsonRpcDispatcher!ISdkServer(router);
 		codec.handleRequest = &serverDispatcher.dispatch;
 
+		process.onInputClosed = {
+			foreach (session; sessions.values)
+				session.notifyInputState();
+		};
 		process.onStderrLine = (string line) {
 			bool routed = false;
 			foreach (session; sessions)
@@ -604,6 +609,7 @@ version (unittest) package(cydo.agent) SdkProcess makeTestSdkProcess(
 
 version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 {
+	void notifyInputState() {}
 	string[] startupErrors;
 	string[] order;
 	int[] exits;

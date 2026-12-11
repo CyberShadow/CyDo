@@ -34,6 +34,9 @@ package(cydo.agent) final class SessionOutput
 	private bool flushing_;
 	private void delegate() idleAction_;
 	void delegate() onHoldChanged;
+	/// Resample readiness after the outer flush, even if a driver sampled
+	/// the queue while it was draining and its final held status is unchanged.
+	void delegate() onQueueSettled;
 
 	@property bool hasHeldOutput() const
 	{
@@ -66,6 +69,8 @@ package(cydo.agent) final class SessionOutput
 		auto wasHeld = hasHeldOutput;
 		held ~= Entry(TranslatedEvent.init, barrier, () {});
 		notifyHoldChange(wasHeld);
+		if (!flushing_ && onQueueSettled)
+			onQueueSettled();
 	}
 
 	void afterHeld(void delegate() action)
@@ -107,6 +112,9 @@ package(cydo.agent) final class SessionOutput
 	{
 		if (flushing_)
 			return;
+		scope (exit)
+			if (onQueueSettled)
+				onQueueSettled();
 		{
 			flushing_ = true;
 			scope (exit) flushing_ = false;

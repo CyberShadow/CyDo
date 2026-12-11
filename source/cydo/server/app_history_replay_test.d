@@ -186,6 +186,7 @@ unittest
 		"manual resume first", "manual resume loses workspace", "manual resume second", "manual resume after drain",
 		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
 		"kill before send", "send before end", "healthy send", "live subtask steering", "undo before exit",
+		"undo before exit with saved native ID",
 		"reopen finished subtask by message", "reopen finished subtask interactive", "reopen finished subtask via Resume",
 		"reopen failed subtask by message",
 		"transport closed", "transport closes after wake", "transport closes after wake with reset",

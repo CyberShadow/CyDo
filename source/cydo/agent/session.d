@@ -246,8 +246,45 @@ interface NativeHistoryMutationSession : AgentSession
 	@property void onNativeUndoScopeChanged(void delegate() callback);
 }
 
+enum InputState { starting, ready, busy }
+
+package(cydo.agent) struct InputStateObserver
+{
+	private InputState last;
+	private void delegate() handler;
+
+	@property InputState published() const { return last; }
+
+	void bind(void delegate() callback)
+	{
+		handler = callback;
+	}
+
+	void bind(InputState state, void delegate() callback)
+	{
+		last = state;
+		bind(callback);
+	}
+
+	void update(InputState state)
+	{
+		if (state != last)
+		{
+			last = state;
+			if (handler)
+				handler();
+		}
+	}
+}
+
 interface AgentSession
 {
+	/// When ready, sendMessage writes to the transport within pending event-loop
+	/// ticks without waiting for any further agent input.
+	@property InputState inputState();
+	/// Reports inputState changes before returning to the event loop.
+	@property void onInputStateChanged(void delegate() callback);
+
 	/// Called only when the agent's supportsLiveModelChange is true.
 	/// A previous setModel must have settled before calling again.
 	/// Each present dimension is the value the user wants the session to run

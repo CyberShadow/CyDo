@@ -1945,6 +1945,7 @@ describe("project metadata and ownership handoff", () => {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
       ],
@@ -1970,6 +1971,7 @@ describe("project metadata and ownership handoff", () => {
           agentInfoEntry({
             name: "other",
             driver: "codex",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -2620,6 +2622,7 @@ describe("per-task settings", () => {
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -2634,18 +2637,21 @@ describe("per-task settings", () => {
     agentInfoEntry({
       name: "agent",
       driver: "claude",
+      supports_steering: true,
       availability: "available" as const,
       supports_effort: true,
     }),
     agentInfoEntry({
       name: "copilot",
       driver: "copilot",
+      supports_steering: false,
       availability: "available" as const,
       supports_effort: false,
     }),
     agentInfoEntry({
       name: "alternate",
       driver: "codex",
+      supports_steering: true,
       availability: "available" as const,
       supports_effort: true,
     }),
@@ -3365,20 +3371,24 @@ describe("per-task settings", () => {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "good-member",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "broken-member",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "pool",
+          supports_steering: true,
           driver: "claude",
           availability: "available",
           pool_members: ["good-member", "broken-member"],
@@ -3461,15 +3471,18 @@ describe("per-task settings", () => {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "broken-member",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "pool",
+          supports_steering: true,
           driver: "claude",
           availability: "available",
           pool_members: ["broken-member"],

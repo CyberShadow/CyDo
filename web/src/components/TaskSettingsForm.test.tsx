@@ -37,6 +37,7 @@ function mount(props: Partial<ComponentProps<typeof TaskSettingsForm>> = {}) {
         agent={agentInfoEntry({
           name: "claude",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
           supports_effort: true,
         })}
@@ -193,6 +194,7 @@ it("hides effort for Copilot", () => {
     agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
+      supports_steering: false,
       availability: "available" as const,
       supports_effort: false,
     }),
@@ -205,6 +207,7 @@ it("shows stored effort with a reset when the agent does not support it", async 
     agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
+      supports_steering: false,
       availability: "available" as const,
       supports_effort: false,
     }),
@@ -667,6 +670,7 @@ it("keeps unsupported effort described by its own reason during the lock", () =>
     agent: agentInfoEntry({
       name: "copilot",
       driver: "copilot",
+      supports_steering: false,
       availability: "available" as const,
       supports_effort: false,
     }),
@@ -1538,6 +1542,7 @@ it("keeps the same custom model editor when a rejected Enter restores a known cl
     mode: "existing",
     agent: agentInfoEntry({
       name: "claude",
+      supports_steering: true,
       driver: "claude",
       availability: "available",
       models: [{ name: "large", model: "inherited-model", effort: "" }],
@@ -1629,6 +1634,7 @@ it.each([
       agent: agentInfoEntry({
         name: "claude",
         driver: "claude",
+        supports_steering: true,
         availability: "available" as const,
         supports_effort: false,
       }),
@@ -1665,6 +1671,7 @@ it.each([
 const liveModelAgent = agentInfoEntry({
   availability: "available" as const,
   name: "claude",
+  supports_steering: true,
   driver: "claude",
   display_name: "Claude Code",
   supports_effort: true,
@@ -1680,11 +1687,13 @@ it("labels existing-task agent options with display and configured names", () =>
         agentInfoEntry({
           name: "work",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
         agentInfoEntry({
           name: "same",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
           display_name: "same",
         }),
@@ -1842,6 +1851,7 @@ it("explains why Copilot cannot change the model on an alive task", () => {
     alive: true,
     agent: agentInfoEntry({
       name: "work-copilot",
+      supports_steering: false,
       driver: "copilot",
       availability: "available" as const,
       display_name: "Copilot",

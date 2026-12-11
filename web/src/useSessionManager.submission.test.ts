@@ -601,6 +601,7 @@ async function bootstrapProject(): Promise<void> {
         agentInfoEntry({
           name: "agent",
           driver: "claude",
+          supports_steering: true,
           availability: "available" as const,
         }),
       ],
@@ -687,6 +688,7 @@ function agents(agent: string): ControlMessage {
       agentInfoEntry({
         name: agent,
         driver: "claude",
+        supports_steering: true,
         availability: "available" as const,
       }),
     ],
@@ -820,6 +822,7 @@ function activeSnapshot(tid: number): TaskSnapshotEntry {
     browse_only: false,
     alive: true,
     resumable: false,
+    input_state: "ready" as const,
     agent_bound: false,
     isProcessing: true,
     status: "active",
@@ -839,6 +842,7 @@ function persistedSnapshot(
     browse_only: false,
     alive: false,
     resumable: false,
+    input_state: "stopped" as const,
     agent_bound: false,
     isProcessing: false,
     status: "pending",
@@ -1067,6 +1071,7 @@ describe("submission acknowledgement routing", () => {
             ...activeSnapshot(42),
             alive: false,
             resumable: true,
+            input_state: "stopped" as const,
             agent_bound: true,
             isProcessing: false,
             status: "importable",
@@ -4427,6 +4432,7 @@ describe("submission acknowledgement routing", () => {
       agentInfoEntry({
         name: "second",
         driver: "codex",
+        supports_steering: true,
         availability: "available" as const,
       }),
     ];
@@ -4690,6 +4696,7 @@ describe("submission acknowledgement routing", () => {
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -5123,6 +5130,7 @@ describe("submission acknowledgement routing", () => {
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -5247,11 +5255,13 @@ describe("submission acknowledgement routing", () => {
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
           agentInfoEntry({
             name: "alternate",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
@@ -8850,6 +8860,7 @@ describe("submission acknowledgement routing", () => {
           agent: agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
           prompts: opened.taskPrompts[tid],
@@ -9255,11 +9266,13 @@ describe("submission acknowledgement routing", () => {
           agentInfoEntry({
             name: "agent",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
           agentInfoEntry({
             name: "alternate",
             driver: "claude",
+            supports_steering: true,
             availability: "available" as const,
           }),
         ],
