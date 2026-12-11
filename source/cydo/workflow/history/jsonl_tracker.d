@@ -1511,7 +1511,7 @@ struct JsonlTracker
 					}
 				}
 		if (boundaryHasCheckpoint(requireLiveContext(tid).agent.driver, boundary.kind))
-			boundary.checkpointUuid = getTask(tid).checkpointUuidForAnchor(boundary.anchor);
+			boundary.checkpointUuid = getTask(tid).visibleTurnAnchors.checkpointUuidForAnchor(boundary.anchor);
 		onBoundaryResolved(tid, seq, HistoryBoundary(boundary.anchor,
 			boundary.kind == PersistedHistoryBoundaryKind.user
 				? HistoryBoundaryKind.user
@@ -1737,7 +1737,7 @@ unittest
 			tracker.ingestMirrorRows(1, [row]);
 		assert(publishedCheckpoints.length == 0);
 
-		task.registerVisibleTurnAnchor(4, true, false, uuid, uuid, false);
+		task.visibleTurnAnchors.registerVisibleTurnAnchor(4, true, false, uuid, uuid, false);
 		tracker.noteLiveBoundaryCandidate(1, 4,
 			`{"type":"item/started","item_type":"user_message","uuid":"` ~ uuid ~ `"}`);
 		if (!transcriptFirst)
@@ -4999,7 +4999,7 @@ unittest
 		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
 			delivered ~= row;
 		};
-		task.registerVisibleTurnAnchor(4, true, false, uuid, uuid, false);
+		task.visibleTurnAnchors.registerVisibleTurnAnchor(4, true, false, uuid, uuid, false);
 		tracker.noteLiveBoundaryCandidate(1, 4,
 			`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg"}`);
 		bool withdrawn;

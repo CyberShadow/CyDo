@@ -649,7 +649,7 @@ public:
 		if (targetUuid.startsWith("enqueue-"))
 		{
 			host_.ensureHistoryLoaded(tid);
-			fallbackUuid = td.checkpointUuidForAnchor(targetUuid);
+			fallbackUuid = td.visibleTurnAnchors.checkpointUuidForAnchor(targetUuid);
 		}
 		if (targetUuid.length == 0)
 		{

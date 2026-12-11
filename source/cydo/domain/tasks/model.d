@@ -1032,6 +1032,138 @@ struct VisibleTurnAnchor
 	string checkpointUuid;
 }
 
+struct VisibleTurnAnchors
+{
+	private VisibleTurnAnchor[] records;
+	private size_t[size_t] indexBySeq;
+	private size_t[string] checkpointIndexByAnchor;
+
+	@disable this(this);
+
+	size_t length() const
+	{
+		return records.length;
+	}
+
+	void reset()
+	{
+		records = null;
+		indexBySeq = null;
+		checkpointIndexByAnchor = null;
+	}
+
+	void registerVisibleTurnAnchor(size_t seq, bool isUser, bool isSteering,
+		string anchor, string checkpointUuid, bool pending)
+	{
+		auto record = VisibleTurnAnchor(seq, isUser, isSteering, pending, anchor, checkpointUuid);
+		if (auto index = seq in indexBySeq)
+		{
+			update(*index, record);
+			return;
+		}
+		auto index = records.length;
+		records ~= record;
+		indexBySeq[seq] = index;
+		indexCheckpoint(index, checkpointAnchor(record));
+	}
+
+	bool resolveVisibleTurnAnchor(size_t seq, string anchor)
+	{
+		auto index = seq in indexBySeq;
+		if (index is null)
+			return false;
+		auto record = records[*index];
+		if (record.anchor == anchor && !record.pending)
+			return false;
+		record.anchor = anchor;
+		record.pending = false;
+		update(*index, record);
+		return true;
+	}
+
+	private static string checkpointAnchor(const ref VisibleTurnAnchor record)
+	{
+		return record.pending || record.checkpointUuid.length == 0 ? null : record.anchor;
+	}
+
+	private void indexCheckpoint(size_t index, string anchor)
+	{
+		if (anchor.length == 0)
+			return;
+		auto first = anchor in checkpointIndexByAnchor;
+		if (first is null || index < *first)
+			checkpointIndexByAnchor[anchor] = index;
+	}
+
+	private void update(size_t index, VisibleTurnAnchor record)
+	{
+		auto previous = checkpointAnchor(records[index]);
+		auto current = checkpointAnchor(record);
+		records[index] = record;
+		if (previous == current)
+			return;
+		if (auto first = previous in checkpointIndexByAnchor)
+		{
+			if (*first == index)
+			{
+				checkpointIndexByAnchor.remove(previous);
+				// Only a displaced first match can expose a later duplicate.
+				foreach (next; index + 1 .. records.length)
+					if (checkpointAnchor(records[next]) == previous)
+					{
+						checkpointIndexByAnchor[previous] = next;
+						break;
+					}
+			}
+		}
+		indexCheckpoint(index, current);
+	}
+
+	size_t[] pendingVisibleTurnSeqs() const
+	{
+		size_t[] seqs;
+		foreach (rec; records)
+			if (rec.pending)
+				seqs ~= rec.seq;
+		return seqs;
+	}
+
+	string[] resolvedVisibleAnchors() const
+	{
+		string[] anchors;
+		bool[string] seen;
+		foreach (rec; records)
+		{
+			if (rec.pending || rec.anchor.length == 0)
+				continue;
+			if (rec.anchor in seen)
+				continue;
+			seen[rec.anchor] = true;
+			anchors ~= rec.anchor;
+		}
+		return anchors;
+	}
+
+	string[] resolvedEnqueueAnchors() const
+	{
+		string[] anchors;
+		foreach (rec; records)
+		{
+			if (rec.pending || rec.anchor.length <= "enqueue-".length)
+				continue;
+			if (rec.anchor[0 .. "enqueue-".length] == "enqueue-")
+				anchors ~= rec.anchor;
+		}
+		return anchors;
+	}
+
+	string checkpointUuidForAnchor(string anchor) const
+	{
+		auto index = anchor in checkpointIndexByAnchor;
+		return index is null ? null : records[*index].checkpointUuid;
+	}
+}
+
 enum ProcessState : bool { Dead = false, Alive = true }
 
 @("Reload advances the history generation without changing lineage")
@@ -2314,7 +2446,7 @@ struct TaskData
 	bool suggestPending;
 	uint suggestGeneration;  // incremented each time generateSuggestions is called
 	GeneratedSuggestions lastSuggestions; // most recent suggestions, sent on subscribe
-	VisibleTurnAnchor[] visibleTurnAnchors;
+	VisibleTurnAnchors visibleTurnAnchors;
 	bool compactionReminderInFlight;
 
 	void clearSubmissionCorrelationState()
@@ -2569,103 +2701,6 @@ struct TaskData
 	@property bool hasLastSessionStatus() const
 	{
 		return lastSessionStatus.length > 0;
-	}
-
-	private size_t visibleTurnAnchorIndex(size_t seq) const
-	{
-		foreach (i, rec; visibleTurnAnchors)
-			if (rec.seq == seq)
-				return i;
-		return cast(size_t) -1;
-	}
-
-	void registerVisibleTurnAnchor(size_t seq, bool isUser, bool isSteering,
-		string anchor, string checkpointUuid, bool pending)
-	{
-		auto idx = visibleTurnAnchorIndex(seq);
-		if (idx == cast(size_t) -1)
-		{
-			VisibleTurnAnchor rec;
-			rec.seq = seq;
-			rec.isUser = isUser;
-			rec.isSteering = isSteering;
-			rec.pending = pending;
-			rec.anchor = anchor;
-			rec.checkpointUuid = checkpointUuid;
-			visibleTurnAnchors ~= rec;
-			return;
-		}
-
-		auto rec = &visibleTurnAnchors[idx];
-		rec.isUser = isUser;
-		rec.isSteering = isSteering;
-		rec.pending = pending;
-		rec.anchor = anchor;
-		rec.checkpointUuid = checkpointUuid;
-	}
-
-	size_t[] pendingVisibleTurnSeqs() const
-	{
-		size_t[] seqs;
-		foreach (rec; visibleTurnAnchors)
-			if (rec.pending)
-				seqs ~= rec.seq;
-		return seqs;
-	}
-
-	bool resolveVisibleTurnAnchor(size_t seq, string anchor)
-	{
-		auto idx = visibleTurnAnchorIndex(seq);
-		if (idx == cast(size_t) -1)
-			return false;
-		auto rec = &visibleTurnAnchors[idx];
-		if (rec.anchor == anchor && !rec.pending)
-			return false;
-		rec.anchor = anchor;
-		rec.pending = false;
-		return true;
-	}
-
-	string[] resolvedVisibleAnchors() const
-	{
-		string[] anchors;
-		bool[string] seen;
-		foreach (rec; visibleTurnAnchors)
-		{
-			if (rec.pending || rec.anchor.length == 0)
-				continue;
-			if (rec.anchor in seen)
-				continue;
-			seen[rec.anchor] = true;
-			anchors ~= rec.anchor;
-		}
-		return anchors;
-	}
-
-	string[] resolvedEnqueueAnchors() const
-	{
-		string[] anchors;
-		foreach (rec; visibleTurnAnchors)
-		{
-			if (rec.pending || rec.anchor.length <= "enqueue-".length)
-				continue;
-			if (rec.anchor[0 .. "enqueue-".length] == "enqueue-")
-				anchors ~= rec.anchor;
-		}
-		return anchors;
-	}
-
-	string checkpointUuidForAnchor(string anchor) const
-	{
-		if (anchor.length == 0)
-			return null;
-		foreach (rec; visibleTurnAnchors)
-		{
-			if (rec.pending || rec.anchor != anchor || rec.checkpointUuid.length == 0)
-				continue;
-			return rec.checkpointUuid;
-		}
-		return null;
 	}
 
 	/// Accepted submissions in send order, retained across history resets to

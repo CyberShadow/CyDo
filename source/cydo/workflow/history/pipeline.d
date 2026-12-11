@@ -582,8 +582,8 @@ class HistoryEventPipeline
 		LoadedHistory feedHistory;
 		bool diagnostic;
 		bool missing;
-		import cydo.domain.tasks.model : VisibleTurnAnchor;
-		VisibleTurnAnchor[] anchors;
+		import cydo.domain.tasks.model : VisibleTurnAnchors;
+		VisibleTurnAnchors anchors;
 	}
 
 	private ResourceOutcome buildResourceOutcome(TaskData* task, ResourceLoad load,
@@ -691,7 +691,7 @@ class HistoryEventPipeline
 		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
 			outcome.diagnostic, outcome.feedHistory, missing: outcome.missing, recheck: recheck))
 			return false;
-		task.visibleTurnAnchors = outcome.anchors;
+		task.visibleTurnAnchors = move(outcome.anchors);
 		if (outcome.missing)
 		{
 			task.resourceMissing = true;
@@ -1290,11 +1290,11 @@ class HistoryEventPipeline
 									() => access.target.kind == TaskResourceKind.claude_pre_undo
 										? RawHistorySource.primary(staged.rawSource[i]) : staged.rawSource[i]);
 							});
-						outcome.anchors = anchors.visibleTurnAnchors;
 						finishBoundaries(&anchors, i => &staged.history[i],
 							(size_t i, long ts, JSONFragment event) {
 								staged.history[i] = Data(toJson(TaskEventEnvelope(tid, ts, event)).representation);
 							});
+						outcome.anchors = move(anchors.visibleTurnAnchors);
 					}
 					break;
 				case TaskHistoryResolutionKind.unavailable:
@@ -1340,7 +1340,7 @@ class HistoryEventPipeline
 			string checkpointUuid = candidate.checkpointUuid;
 			if (driver == AgentDriver.claude
 				&& candidate.kind == PersistedHistoryBoundaryKind.user)
-				checkpointUuid = anchorSource.checkpointUuidForAnchor(candidate.anchor);
+				checkpointUuid = anchorSource.visibleTurnAnchors.checkpointUuidForAnchor(candidate.anchor);
 			event = validatedHistoryBoundary(view.event, probe, HistoryBoundary(candidate.anchor,
 				candidate.kind == PersistedHistoryBoundaryKind.user
 					? HistoryBoundaryKind.user
@@ -2133,7 +2133,7 @@ private:
 			if (probe.is_meta || probe.pending)
 				return;
 
-			auto uuid = probe.uuid;
+			auto uuid = probe.uuid.idup;
 			auto isEnqueue = uuid.length > "enqueue-".length && uuid.startsWith("enqueue-");
 			string checkpointUuid;
 			if (!isEnqueue && uuid.length > 0)
@@ -2152,7 +2152,7 @@ private:
 					{
 						auto rawProbe = jsonParse!RawUserUuidProbe(rawLine);
 						if (rawProbe.type == "user" && rawProbe.uuid.length > 0)
-							checkpointUuid = rawProbe.uuid;
+							checkpointUuid = rawProbe.uuid.idup;
 					}
 					catch (Exception)
 					{
@@ -2164,15 +2164,15 @@ private:
 			if (!shouldPend && anchor.length == 0)
 				return;
 
-			td.registerVisibleTurnAnchor(seq, true, probe.is_steering,
-				anchor.idup, checkpointUuid.idup, shouldPend);
+			td.visibleTurnAnchors.registerVisibleTurnAnchor(seq, true, probe.is_steering,
+				anchor, checkpointUuid, shouldPend);
 			return;
 		}
 
 		if ((probe.type == "turn/stop" || probe.type == "turn/delta") && probe.uuid.length > 0)
 		{
 			auto uuid = probe.uuid.idup;
-			td.registerVisibleTurnAnchor(seq, false, false, uuid, uuid, false);
+			td.visibleTurnAnchors.registerVisibleTurnAnchor(seq, false, false, uuid, uuid, false);
 		}
 	}
 
@@ -2181,7 +2181,7 @@ private:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		td.visibleTurnAnchors = null;
+		td.visibleTurnAnchors.reset();
 		foreach (i, ref const(Data) entry; td.history)
 		{
 			entry.enter((scope const(ubyte)[] bytes) {
@@ -5928,7 +5928,7 @@ unittest
 	enum wrapper = `{"type":"user","uuid":"outer","cydo_primary":{"type":"user","uuid":"primary"}}`;
 	enum queued = `{"type":"item/started","item_type":"user_message","uuid":"enqueue-live"}`;
 	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid, TranslatedEvent(queued, wrapper));
-	assert(fixture.task.checkpointUuidForAnchor("enqueue-live") == "outer");
+	assert(fixture.task.visibleTurnAnchors.checkpointUuidForAnchor("enqueue-live") == "outer");
 
 	void appendStored(string event, string raw)
 	{
@@ -5950,13 +5950,13 @@ unittest
 	fixture.pipeline.rebuildVisibleTurnAnchors(fixture.tid);
 	assert(historyStoreRawReads - readsBefore == 2,
 		"Rebuild must read rawAt once per fallback candidate");
-	assert(fixture.task.resolvedVisibleAnchors() == ["enqueue-live", "user-1", "stop-1", "delta-1"]);
-	assert(fixture.task.checkpointUuidForAnchor("user-1") == "user-1");
-	assert(fixture.task.checkpointUuidForAnchor("enqueue-live") == "primary",
+	assert(fixture.task.visibleTurnAnchors.resolvedVisibleAnchors() == ["enqueue-live", "user-1", "stop-1", "delta-1"]);
+	assert(fixture.task.visibleTurnAnchors.checkpointUuidForAnchor("user-1") == "user-1");
+	assert(fixture.task.visibleTurnAnchors.checkpointUuidForAnchor("enqueue-live") == "primary",
 		"Rebuild must use the wrapped primary checkpoint UUID");
-	assert(fixture.task.pendingVisibleTurnSeqs() == [steeringSeq]);
-	assert(fixture.task.resolveVisibleTurnAnchor(steeringSeq, "steering-1"));
-	assert(fixture.task.checkpointUuidForAnchor("steering-1") == "primary");
+	assert(fixture.task.visibleTurnAnchors.pendingVisibleTurnSeqs() == [steeringSeq]);
+	assert(fixture.task.visibleTurnAnchors.resolveVisibleTurnAnchor(steeringSeq, "steering-1"));
+	assert(fixture.task.visibleTurnAnchors.checkpointUuidForAnchor("steering-1") == "primary");
 }
 
 @("Malformed native user rows preserve the enqueue anchor without a checkpoint UUID")
@@ -5976,8 +5976,8 @@ unittest
 		auto pipeline = new HistoryEventPipeline(host);
 
 		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(queued, line));
-		assert(td.resolvedEnqueueAnchors() == ["enqueue-1"], line);
-		assert(td.checkpointUuidForAnchor("enqueue-1") == (line == nativeUser ? "native-user" : ""), line);
+		assert(td.visibleTurnAnchors.resolvedEnqueueAnchors() == ["enqueue-1"], line);
+		assert(td.visibleTurnAnchors.checkpointUuidForAnchor("enqueue-1") == (line == nativeUser ? "native-user" : ""), line);
 	}
 }
 
@@ -5996,8 +5996,8 @@ unittest
 		~ `"item_type":"user_message","uuid":"user-1","type":"item\/started"}`;
 	pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(event, null));
 
-	assert(td.checkpointUuidForAnchor("user-1") == "user-1");
-	assert(td.checkpointUuidForAnchor("decoy").length == 0);
+	assert(td.visibleTurnAnchors.checkpointUuidForAnchor("user-1") == "user-1");
+	assert(td.visibleTurnAnchors.checkpointUuidForAnchor("decoy").length == 0);
 }
 
 @("Turn anchors use the top-level type despite nested tool input decoys")
@@ -6019,8 +6019,8 @@ unittest
 	{
 		auto uuid = ["stop-1", "delta-1"][seq];
 		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(event, null));
-		assert(td.checkpointUuidForAnchor(uuid) == uuid, event);
-		assert(td.checkpointUuidForAnchor("decoy").length == 0, event);
+		assert(td.visibleTurnAnchors.checkpointUuidForAnchor(uuid) == uuid, event);
+		assert(td.visibleTurnAnchors.checkpointUuidForAnchor("decoy").length == 0, event);
 	}
 
 	// A top-level UUID makes an incorrectly classified tool event observable.
@@ -6032,7 +6032,7 @@ unittest
 	{
 		auto tool = `{"uuid":"tool","item_type":"tool_use","input":` ~ input ~ `,"type":"item/started"}`;
 		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(tool, null));
-		assert(td.checkpointUuidForAnchor("tool").length == 0, tool);
+		assert(td.visibleTurnAnchors.checkpointUuidForAnchor("tool").length == 0, tool);
 	}
 }
 
@@ -6223,7 +6223,7 @@ unittest
 	assert(jsonParse!Delta(stored.event.json).content == "first second");
 	append(`{"type":"item/started","item_type":"user_message","uuid":"enqueue-1"}`,
 		`{"type":"user","uuid":"native"}`);
-	assert(td.checkpointUuidForAnchor("enqueue-1") == "native");
+	assert(td.visibleTurnAnchors.checkpointUuidForAnchor("enqueue-1") == "native");
 	append(`{"type":"turn/result"}`);
 	assert(td.history.length == 3);
 }
