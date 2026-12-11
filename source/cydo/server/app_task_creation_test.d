@@ -626,7 +626,7 @@ unittest
 
 	// A failed, promoted task remains a valid draft target. This is what lets
 	// browser recovery persist its retained editor text before a retry/reload.
-	fixture.app.handleSetDraftMsg(fixture.socket, WsMessage(type: "set_draft",
+	fixture.app.draftSync.setDraft(fixture.socket, WsMessage(type: "set_draft",
 		tid: rejectedTid,
 		content: JSONFragment(toJson("rejected direct first message"))));
 	assert(rejected.draft == "rejected direct first message"

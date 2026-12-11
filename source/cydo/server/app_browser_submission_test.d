@@ -1490,7 +1490,7 @@ unittest
 
 	void saveDraft(string draft)
 	{
-		fixture.app.handleSetDraftMsg(fixture.socket, WsMessage(type: "set_draft",
+		fixture.app.draftSync.setDraft(fixture.socket, WsMessage(type: "set_draft",
 			tid: fixture.tid, content: JSONFragment(toJson(draft))));
 		assert(task.draft == draft && fixture.app.persistence.loadTasks()[0].draft == draft);
 	}
@@ -2418,71 +2418,6 @@ unittest
 	], logger.connections.to!string);
 }
 
-unittest // Reject malformed answer drafts before passing them to the workflow.
-{
-	import std.exception : assertThrown;
-
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
-	foreach (draft; [
-		`null`,
-		`[{"selectedOptions":null,"other":false,"customText":""}]`,
-		`[{"selectedOptions":[null],"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"other":false,"customText":null}]`,
-		`[{"selectedOptions":[],"other":null,"customText":""}]`,
-		`[null]`,
-		`[{"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"customText":""}]`,
-		`[{"selectedOptions":[],"other":false}]`,
-		`{}`,
-		`[[]]`,
-		`[{"selectedOptions":{},"other":false,"customText":""}]`,
-		`[{"selectedOptions":[false],"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"other":0,"customText":""}]`,
-		`[{"selectedOptions":[],"other":false,"customText":true}]`,
-		`[{"selectedOptions":[],"other":false,"customText":"","extra":true}]`,
-		`[{"selectedOptions":[],"other":false,"customText":"","customText":""}]`,
-	])
-	{
-		assertThrown(app.handleSetAskUserDraftMsg(null,
-			WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(draft))));
-	}
-	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`[]`)));
-	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
-		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
-	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
-		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
-}
-
-unittest // Reject malformed permission drafts before passing them to the workflow.
-{
-	import std.exception : assertThrown;
-
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
-	foreach (draft; [
-		`null`,
-		`{"reasonOpen":true,"reason":null}`,
-		`{"reasonOpen":null,"reason":""}`,
-		`{"reasonOpen":true,"reason":[null]}`,
-		`{"reason":""}`,
-		`{"reasonOpen":true}`,
-		`[]`,
-		`{"reasonOpen":1,"reason":""}`,
-		`{"reasonOpen":true,"reason":false}`,
-		`{"reasonOpen":true,"reason":"","extra":true}`,
-		`{"reasonOpen":true,"reason":"","reason":""}`,
-	])
-	{
-		assertThrown(app.handleSetPermissionDraftMsg(null,
-			WsMessage(tid: 42, tool_use_id: "permission", draft: JSONFragment(draft))));
-	}
-	app.handleSetPermissionDraftMsg(null, WsMessage(tid: 42, tool_use_id: "permission",
-		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
-}
-
 unittest
 {
 	auto dbPathScratch = TestDir("a");
@@ -2502,7 +2437,7 @@ unittest
 	setDraft.type = "set_draft";
 	setDraft.tid = fixture.tid;
 	setDraft.content = JSONFragment(toJson("first draft"));
-	fixture.app.handleSetDraftMsg(draftSender, setDraft);
+	fixture.app.draftSync.setDraft(draftSender, setDraft);
 	assert(draftSender.sent.length == 0);
 	assert(fixture.socket.sent.length == 1);
 	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
@@ -2510,7 +2445,7 @@ unittest
 		&& firstDraft.old_draft == "" && firstDraft.new_draft == "first draft");
 	setDraft.content = JSONFragment(toJson("recovered draft"));
 	setDraft.correlation_id = "draft-write";
-	fixture.app.handleSetDraftMsg(draftSender, setDraft);
+	fixture.app.draftSync.setDraft(draftSender, setDraft);
 	assert(draftSender.sent.length == 1);
 	assertTaskWriteResult(draftSender.sent[0], setDraft);
 	assert(fixture.socket.sent.length == 2);

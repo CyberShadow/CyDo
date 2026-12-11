@@ -1,11 +1,150 @@
 module cydo.server.drafts;
 
 import std.exception : enforce;
+import std.format : format;
+import std.logger : infof, warningf;
+import std.string : representation;
+import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, jsonParse;
+import ae.net.asockets : DisconnectType;
+import ae.net.http.websocket : WebSocketAdapter;
+import ae.sys.data : Data;
+import ae.utils.json : JSONFragment, jsonParse, toJson;
+
+import cydo.domain.storage.persistence : draftHash, logDraftWrite;
+import cydo.domain.tasks.model : DraftUpdatedMessage, TaskData, TaskStatus, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
+
+package(cydo):
+
+struct DraftSyncHost
+{
+	TaskData* delegate(int tid) lookupTask;
+	void delegate(int tid, string draft) persistDraft;
+	void delegate(WebSocketAdapter except, Data payload) broadcastExcept;
+	void delegate(string payload) broadcast;
+	void delegate(int tid, WebSocketAdapter except, Data payload) sendToSubscribedExcept;
+	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
+	Nullable!(AskUserQuestionDraftAnswer[]) delegate(int tid, string toolUseId,
+		AskUserQuestionDraftAnswer[] draft) replaceAskUserDraft;
+	Nullable!PermissionPromptDraft delegate(int tid, string toolUseId,
+		PermissionPromptDraft draft) replacePermissionDraft;
+}
+
+final class DraftSync
+{
+	private DraftSyncHost host;
+	private struct Connection
+	{
+		ulong id;
+		string buildId;
+	}
+	private ulong nextConnectionId;
+	private Connection[WebSocketAdapter] connections;
+	private ubyte[32][int] acceptanceCleared;
+
+	this(DraftSyncHost host)
+	{
+		this.host = host;
+	}
+
+	void connectionOpened(WebSocketAdapter ws, string frontendBuildId)
+	{
+		auto connection = Connection(++nextConnectionId,
+			frontendBuildId.length ? frontendBuildId : "-");
+		connections[ws] = connection;
+		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
+	}
+
+	void connectionClosed(WebSocketAdapter ws, string reason, DisconnectType type)
+	{
+		if (auto connection = ws in connections)
+		{
+			infof("draft-connection event=close conn=%d build=%s type=%s reason=%s",
+				connection.id, connection.buildId, type, reason);
+			connections.remove(ws);
+		}
+	}
+
+	void setDraft(WebSocketAdapter senderWs, WsMessage json)
+	{
+		auto tid = json.tid;
+		TaskData* td;
+		if (tid < 0 || (td = host.lookupTask(tid)) is null)
+			return host.finishTaskWrite(senderWs, json, "Task does not exist");
+		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
+		auto oldDraft = td.draft;
+		td.draft = draft;
+		host.persistDraft(tid, draft);
+		auto connection = connections.get(senderWs, Connection(0, "-"));
+		// Diagnostic metadata never needs to deserialize an arbitrary JSON value.
+		auto rawTrigger = json.trigger.json;
+		string trigger;
+		switch (rawTrigger)
+		{
+			case `"mount"`: case `"registration"`: case `"edit"`: case `"blur"`: case `"pagehide"`:
+			case `"unmount"`: case `"submit-clear"`: case `"controlled-edit"`:
+			case `"controlled-task-created"`: case `"controlled-pagehide"`: case `"controlled-teardown"`:
+			case `"controlled-clear"`: case `"recovery"`: case `"recovery-replay"`:
+			case `"submission-flush"`: case `"restore-started-draft"`:
+				trigger = rawTrigger[1 .. $ - 1];
+				break;
+			default:
+				trigger = rawTrigger.length ? "unknown" : "-";
+				break;
+		}
+		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
+		logDraftWrite(tid, td.status, "browser", oldDraft, draft, browser);
+		if (auto clearedHash = tid in acceptanceCleared)
+			if (td.status != TaskStatus.pending && *clearedHash == draftHash(draft))
+				warningf("draft-writeback tid=%d status=%s%s", tid, td.status, browser);
+		// Broadcast to every other client (not the sender): draft text is task metadata,
+		// not history-subscription-only state.
+		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
+		host.broadcastExcept(senderWs, data);
+		host.finishTaskWrite(senderWs, json, null);
+	}
+
+	void setAskUserDraft(WebSocketAdapter ws, WsMessage json)
+	{
+		auto draft = parsePromptDraft!(AskUserQuestionDraftAnswer[])(json.draft);
+		auto oldDraft = host.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
+		if (!oldDraft.isNull)
+			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
+				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+	}
+
+	void setPermissionDraft(WebSocketAdapter ws, WsMessage json)
+	{
+		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
+		auto oldDraft = host.replacePermissionDraft(json.tid, json.tool_use_id, draft);
+		if (!oldDraft.isNull)
+			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(PermissionDraftUpdatedMessage(
+				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+	}
+
+	void clearOnAcceptance(ref TaskData accepted, string draftAtSubmission)
+	{
+		auto tid = accepted.tid;
+		if (draftAtSubmission.length > 0 && accepted.draft == draftAtSubmission)
+		{
+			auto oldDraft = accepted.draft;
+			accepted.draft = "";
+			host.persistDraft(tid, "");
+			acceptanceCleared[tid] = draftHash(oldDraft);
+			logDraftWrite(tid, accepted.status, "acceptance-clear", oldDraft, "");
+			host.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")));
+		}
+	}
+
+	void forgetTask(int tid)
+	{
+		acceptanceCleared.remove(tid);
+	}
+}
 
 // The pinned decoder supplies defaults for omitted struct fields.
-package(cydo.server) T parsePromptDraft(T)(JSONFragment draft)
+private T parsePromptDraft(T)(JSONFragment draft)
 {
 	import ae.utils.serialization.serialization : getSerializedName;
 	import std.json : JSONOptions, JSONType, JSONValue, parseJSON;
@@ -74,4 +213,252 @@ version (unittest)
 				connections ~= entry.msg.idup;
 		}
 	}
+}
+
+unittest // Reject malformed answer drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	AskUserQuestionDraftAnswer[][] replacements;
+	int broadcasts;
+	auto sync = new DraftSync(DraftSyncHost(
+		replaceAskUserDraft: (int tid, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
+			assert(tid == 42 && toolUseId == "ask");
+			replacements ~= [draft];
+			return Nullable!(AskUserQuestionDraftAnswer[]).init;
+		},
+		sendToSubscribedExcept: (int, WebSocketAdapter, Data) { broadcasts++; },
+	));
+	foreach (draft; [
+		`null`,
+		`[{"selectedOptions":null,"other":false,"customText":""}]`,
+		`[{"selectedOptions":[null],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":null}]`,
+		`[{"selectedOptions":[],"other":null,"customText":""}]`,
+		`[null]`,
+		`[{"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"customText":""}]`,
+		`[{"selectedOptions":[],"other":false}]`,
+		`{}`,
+		`[[]]`,
+		`[{"selectedOptions":{},"other":false,"customText":""}]`,
+		`[{"selectedOptions":[false],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":0,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","extra":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","customText":""}]`,
+	])
+	{
+		assertThrown(sync.setAskUserDraft(null,
+			WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(draft))));
+	}
+	assert(replacements.length == 0);
+	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`[]`)));
+	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
+	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
+	assert(replacements == [
+		null,
+		[AskUserQuestionDraftAnswer([], false, "")],
+		[AskUserQuestionDraftAnswer([""], false, "")],
+	]);
+	assert(broadcasts == 0);
+}
+
+unittest // Reject malformed permission drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	PermissionPromptDraft[] replacements;
+	int broadcasts;
+	auto sync = new DraftSync(DraftSyncHost(
+		replacePermissionDraft: (int tid, string toolUseId, PermissionPromptDraft draft) {
+			assert(tid == 42 && toolUseId == "permission");
+			replacements ~= [draft];
+			return Nullable!(PermissionPromptDraft).init;
+		},
+		sendToSubscribedExcept: (int, WebSocketAdapter, Data) { broadcasts++; },
+	));
+	foreach (draft; [
+		`null`,
+		`{"reasonOpen":true,"reason":null}`,
+		`{"reasonOpen":null,"reason":""}`,
+		`{"reasonOpen":true,"reason":[null]}`,
+		`{"reason":""}`,
+		`{"reasonOpen":true}`,
+		`[]`,
+		`{"reasonOpen":1,"reason":""}`,
+		`{"reasonOpen":true,"reason":false}`,
+		`{"reasonOpen":true,"reason":"","extra":true}`,
+		`{"reasonOpen":true,"reason":"","reason":""}`,
+	])
+	{
+		assertThrown(sync.setPermissionDraft(null,
+			WsMessage(tid: 42, tool_use_id: "permission", draft: JSONFragment(draft))));
+	}
+	assert(replacements.length == 0);
+	sync.setPermissionDraft(null, WsMessage(tid: 42, tool_use_id: "permission",
+		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
+	assert(replacements == [PermissionPromptDraft(true, "")]);
+	assert(broadcasts == 0);
+}
+
+@("Draft writes persist and broadcast before acknowledging the sender")
+unittest
+{
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	auto sender = new TestWebSocket;
+	scope (exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = TaskData(42, "", "");
+	task.draft = "old";
+	string[] events;
+	auto sync = new DraftSync(DraftSyncHost(
+		lookupTask: (int tid) {
+			assert(tid >= 0);
+			return tid == task.tid ? &task : null;
+		},
+		persistDraft: (int tid, string draft) {
+			assert(tid == task.tid && draft == "new" && task.draft == draft);
+			events ~= "persist";
+		},
+		broadcastExcept: (WebSocketAdapter except, Data payload) {
+			assert(except is sender);
+			assert(jsonParse!DraftUpdatedMessage(cast(string) payload.toGC())
+				== DraftUpdatedMessage("draft_updated", 42, "old", "new"));
+			events ~= "broadcast";
+		},
+		finishTaskWrite: (WebSocketAdapter ws, WsMessage request, string error) {
+			assert(ws is sender);
+			assert(request.tid != task.tid || error is null);
+			events ~= format!"receipt tid=%d correlation=%s error=%s"(
+				request.tid, request.correlation_id, error);
+		},
+	));
+
+	foreach (tid; [43, -1])
+	{
+		events = [];
+		sync.setDraft(sender, WsMessage(type: "set_draft", tid: tid,
+			correlation_id: "missing", content: JSONFragment(`"new"`)));
+		assert(events == [format!"receipt tid=%d correlation=missing error=Task does not exist"(tid)]);
+		assert(task.draft == "old");
+	}
+
+	events = [];
+	sync.setDraft(sender, WsMessage(type: "set_draft", tid: task.tid,
+		correlation_id: "saved", content: JSONFragment(`"new"`)));
+	assert(task.draft == "new");
+	assert(events == ["persist", "broadcast", "receipt tid=42 correlation=saved error="]);
+}
+
+@("Draft writeback diagnostics track browser connections and accepted drafts")
+unittest
+{
+	import std.algorithm : endsWith;
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	auto sender = new TestWebSocket;
+	scope (exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto unregistered = new TestWebSocket;
+	scope (exit) unregistered.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = TaskData(42, "", "");
+	task.status = TaskStatus.active;
+	task.draft = "seed";
+	string[] events;
+	auto sync = new DraftSync(DraftSyncHost(
+		lookupTask: (int tid) => &task,
+		persistDraft: (int tid, string draft) {
+			assert(tid == task.tid && task.draft == draft);
+			events ~= "persist " ~ draft;
+		},
+		broadcast: (string payload) {
+			assert(jsonParse!DraftUpdatedMessage(payload)
+				== DraftUpdatedMessage("draft_updated", 42, "seed", ""));
+			events ~= "broadcast clear";
+		},
+		broadcastExcept: (WebSocketAdapter, Data) { events ~= "broadcast write"; },
+		finishTaskWrite: (WebSocketAdapter, WsMessage, string error) {
+			assert(error is null);
+			events ~= "receipt";
+		},
+	));
+
+	void save(WebSocketAdapter ws, string draft, string rawTrigger = null)
+	{
+		auto writeCount = logger.writes.length;
+		events = [];
+		sync.setDraft(ws, WsMessage(type: "set_draft", tid: task.tid,
+			content: JSONFragment(toJson(draft)), trigger: JSONFragment(rawTrigger)));
+		assert(events == ["persist " ~ draft, "broadcast write", "receipt"]);
+		assert(logger.writes.length == writeCount + 1);
+	}
+
+	sync.connectionOpened(sender, "b");
+	assert(logger.connections == ["draft-connection event=open conn=1 build=b"]);
+	save(unregistered, "seed");
+	assert(logger.writes[$ - 1].endsWith(" conn=0 build=- trigger=-"));
+	assert(logger.warnings.length == 0);
+
+	events = [];
+	sync.clearOnAcceptance(task, "seed");
+	assert(task.draft == "");
+	assert(events == ["persist ", "broadcast clear"]);
+
+	save(sender, "seed", `"blur"`);
+	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=blur"));
+	auto warning = "draft-writeback tid=42 status=active conn=1 build=b trigger=blur";
+	assert(logger.warnings == [warning]);
+
+	task.status = TaskStatus.pending;
+	save(sender, "seed", `{"source":"edit"}`);
+	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=unknown"));
+	assert(logger.warnings == [warning]);
+
+	task.status = TaskStatus.active;
+	sync.forgetTask(task.tid);
+	save(sender, "seed");
+	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=-"));
+	assert(logger.warnings == [warning]);
+
+	sync.connectionClosed(sender, "test complete", DisconnectType.requested);
+	assert(logger.connections == [
+		"draft-connection event=open conn=1 build=b",
+		"draft-connection event=close conn=1 build=b type=requested reason=test complete",
+	]);
+	save(sender, "seed");
+	assert(logger.writes[$ - 1].endsWith(" conn=0 build=- trigger=-"));
+	assert(logger.warnings == [warning]);
+}
+
+@("Draft acceptance leaves empty submissions and intervening edits alone")
+unittest
+{
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	string[] events;
+	auto sync = new DraftSync(DraftSyncHost(
+		persistDraft: (int, string) { events ~= "persist"; },
+		broadcast: (string) { events ~= "broadcast"; },
+	));
+
+	auto task = TaskData(42, "", "");
+	task.status = TaskStatus.active;
+	sync.clearOnAcceptance(task, "");
+	assert(task.draft == "");
+	assert(events.length == 0 && logger.writes.length == 0);
+
+	task.draft = "edited";
+	sync.clearOnAcceptance(task, "seed");
+	assert(task.draft == "edited");
+	assert(events.length == 0 && logger.writes.length == 0);
 }

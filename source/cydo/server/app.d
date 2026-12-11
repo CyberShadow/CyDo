@@ -36,7 +36,7 @@ mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
-import cydo.server.drafts : parsePromptDraft;
+import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -93,7 +93,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -109,7 +109,7 @@ import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
-import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
+import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
@@ -316,15 +316,8 @@ class App
 	package(cydo.server) RuntimeDirBase runtimeBase;
 	package(cydo.server) string sharedTmpBase;
 	package(cydo.server) ClientHub clientHub;
-	private struct DraftConnection
-	{
-		ulong id;
-		string buildId;
-	}
-	private ulong nextDraftConnectionId;
-	private DraftConnection[WebSocketAdapter] draftConnections;
+	package(cydo.server) DraftSync draftSync;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
-	private ubyte[32][int] acceptanceClearedDrafts;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) bool[int] liveModelWrites;
 	package(cydo.server) TaskData[int] tasks;
@@ -384,6 +377,16 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
+		draftSync = new DraftSync(DraftSyncHost(
+			lookupTask: tid => tid in tasks,
+			persistDraft: (tid, draft) => persistence.setDraft(tid, draft),
+			broadcastExcept: &clientHub.broadcastExcept,
+			broadcast: &clientHub.broadcast,
+			sendToSubscribedExcept: &clientHub.sendToSubscribedExcept,
+			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
+			replaceAskUserDraft: (tid, id, draft) => workflowTools.replaceAskUserDraft(tid, id, draft),
+			replacePermissionDraft: (tid, id, draft) => workflowTools.replacePermissionDraft(tid, id, draft),
+		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
@@ -1299,17 +1302,9 @@ class App
 		infof("shutdown() complete");
 	}
 
-	private void openDraftConnection(WebSocketAdapter ws, string frontendBuildId)
-	{
-		auto connection = DraftConnection(++nextDraftConnectionId,
-			frontendBuildId.length ? frontendBuildId : "-");
-		draftConnections[ws] = connection;
-		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
-	}
-
 	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
 	{
-		openDraftConnection(ws, frontendBuildId);
+		draftSync.connectionOpened(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.add(ws);
 		ws.send(Data(buildServerStatus(
@@ -1334,12 +1329,7 @@ class App
 
 	package(cydo.server) void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
 	{
-		if (auto connection = ws in draftConnections)
-		{
-			infof("draft-connection event=close conn=%d build=%s type=%s reason=%s",
-				connection.id, connection.buildId, type, reason);
-			draftConnections.remove(ws);
-		}
+		draftSync.connectionClosed(ws, reason, type);
 		clientHub.remove(ws);
 		foreach (projectPath; taskTypeSubscribers.keys)
 		{
@@ -2009,12 +1999,12 @@ class App
 			case "set_task_overrides": handleSetTaskOverridesMsg(ws, json); break;
 			case "request_task_settings": handleRequestTaskSettingsMsg(ws, json); break;
 			case "request_task_prompts": handleRequestTaskPromptsMsg(ws, json); break;
-			case "set_draft":         handleSetDraftMsg(ws, json); break;
+			case "set_draft":         draftSync.setDraft(ws, json); break;
 			case "remove_draft_images": handleRemoveDraftImages(ws, json); break;
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
-			case "set_ask_user_draft": handleSetAskUserDraftMsg(ws, json); break;
-			case "set_permission_draft": handleSetPermissionDraftMsg(ws, json); break;
+			case "set_ask_user_draft": draftSync.setAskUserDraft(ws, json); break;
+			case "set_permission_draft": draftSync.setPermissionDraft(ws, json); break;
 			case "permission_prompt_response": workflowTools.handlePermissionPromptResponse(json); break;
 			case "permission_prompt_cancel_timeout": workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case "approve_retry":     handleApproveRetryMsg(ws, json); break;
@@ -4017,15 +4007,7 @@ class App
 				broadcastTitleUpdate(tid, accepted.title);
 				derivedTextJobs.generateTitle(tid, textContent);
 			}
-			if (draftAtSubmission.length > 0 && accepted.draft == draftAtSubmission)
-			{
-				auto oldDraft = accepted.draft;
-				accepted.draft = "";
-				persistence.setDraft(tid, "");
-				acceptanceClearedDrafts[tid] = draftHash(oldDraft);
-				logDraftWrite(tid, accepted.status, "acceptance-clear", oldDraft, "");
-				clientHub.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")));
-			}
+			draftSync.clearOnAcceptance(*accepted, draftAtSubmission);
 			if (draftImagesAtSubmission.length > 0)
 				draftImages.remove(*accepted, draftImagesAtSubmission);
 		}
@@ -4391,63 +4373,6 @@ class App
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
-	package(cydo.server) void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
-	{
-		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return finishTaskWrite(senderWs, json, "Task does not exist");
-		auto td = &tasks[tid];
-		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
-		auto oldDraft = td.draft;
-		td.draft = draft;
-		persistence.setDraft(tid, draft);
-		auto connection = draftConnections.get(senderWs, DraftConnection(0, "-"));
-		// Diagnostic metadata never needs to deserialize an arbitrary JSON value.
-		auto rawTrigger = json.trigger.json;
-		string trigger;
-		switch (rawTrigger)
-		{
-			case `"mount"`: case `"registration"`: case `"edit"`: case `"blur"`: case `"pagehide"`:
-			case `"unmount"`: case `"submit-clear"`: case `"controlled-edit"`:
-			case `"controlled-task-created"`: case `"controlled-pagehide"`: case `"controlled-teardown"`:
-			case `"controlled-clear"`: case `"recovery"`: case `"recovery-replay"`:
-			case `"submission-flush"`: case `"restore-started-draft"`:
-				trigger = rawTrigger[1 .. $ - 1];
-				break;
-			default:
-				trigger = rawTrigger.length ? "unknown" : "-";
-				break;
-		}
-		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
-		logDraftWrite(tid, td.status, "browser", oldDraft, draft, browser);
-		if (auto clearedHash = tid in acceptanceClearedDrafts)
-			if (td.status != TaskStatus.pending && *clearedHash == draftHash(draft))
-				warningf("draft-writeback tid=%d status=%s%s", tid, td.status, browser);
-		// Broadcast to every other client (not the sender): draft text is task metadata,
-		// not history-subscription-only state.
-		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
-		clientHub.broadcastExcept(senderWs, data);
-		finishTaskWrite(senderWs, json);
-	}
-
-	package(cydo.server) void handleSetAskUserDraftMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto draft = parsePromptDraft!(AskUserQuestionDraftAnswer[])(json.draft);
-		auto oldDraft = workflowTools.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
-		if (!oldDraft.isNull)
-			clientHub.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
-				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
-	}
-
-	package(cydo.server) void handleSetPermissionDraftMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
-		auto oldDraft = workflowTools.replacePermissionDraft(json.tid, json.tool_use_id, draft);
-		if (!oldDraft.isNull)
-			clientHub.sendToSubscribedExcept(json.tid, ws, Data(toJson(PermissionDraftUpdatedMessage(
-				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
-	}
-
 	package(cydo.server) void handleDeleteTaskMsg(WsMessage json)
 	{
 		import ae.utils.json : toJson;
@@ -4469,7 +4394,7 @@ class App
 		auto deleted = persistence.deleteTask(tid);
 		if (!deleted.isNull)
 			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
-		acceptanceClearedDrafts.remove(tid);
+		draftSync.forgetTask(tid);
 		taskSessionRunner.discardPendingExit(tid);
 		if (auto task = tid in tasks)
 		{
@@ -7828,7 +7753,7 @@ version (unittest) package(cydo.server) void registerTestWebSocket(App app, Test
 		app.onWebSocketAccepted(ws, frontendBuildId);
 	else
 	{
-		app.openDraftConnection(ws, frontendBuildId);
+		app.draftSync.connectionOpened(ws, frontendBuildId);
 		app.clientHub.add(ws);
 	}
 }
