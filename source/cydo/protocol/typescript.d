@@ -239,7 +239,29 @@ private template isDependencyEnum(T)
 }
 
 alias DepStructs = Filter!(isDependencyStruct, allProtocolStructs);
-alias DepEnums = Filter!(isDependencyEnum, allProtocolEnums);
+alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
+	WsRequestType, DraftSaveTrigger);
+
+alias NonWireProtocolDecls = AliasSeq!(
+	TSType, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
+	TaskPromptOutcome, WorkspaceRouteSegment,
+	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
+
+private template protocolDeclsCovered(Decls...)
+{
+	static foreach (Decl; Decls)
+		static assert(staticIndexOf!(Decl, EmittedStructs, EmittedEnums,
+			TaskPromptPreview, HistoryBoundaryKind, LocalCommandRecoveryRole,
+			NonWireProtocolDecls) >= 0,
+			Decl.stringof ~ " must be generated or listed in NonWireProtocolDecls");
+
+	enum protocolDeclsCovered = true;
+}
+
+static assert(protocolDeclsCovered!(allProtocolStructs, allProtocolEnums));
+
+private struct UnregisteredProtocolDecl {}
+static assert(!__traits(compiles, protocolDeclsCovered!UnregisteredProtocolDecl));
 
 // ---------------------------------------------------------------------------
 // Code generation
@@ -318,7 +340,7 @@ string generateAll() pure
 {
 	string out_;
 
-	static foreach (E; AliasSeq!(DepEnums, WsRequestType, DraftSaveTrigger))
+	static foreach (E; EmittedEnums)
 		out_ ~= generateEnum!E() ~ "\n";
 
 	// Dependency structs first (so they're declared before event structs reference them)
