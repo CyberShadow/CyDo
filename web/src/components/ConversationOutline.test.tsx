@@ -264,7 +264,7 @@ describe("ConversationOutline", () => {
     expect(controls()).toHaveLength(0);
 
     render(10, true);
-    expect(controls()).toHaveLength(0);
+    expect(controls().map((button) => button.disabled)).toEqual([true, true]);
     expect(
       root.querySelector(".history-window-row .session-loading-progress"),
     ).not.toBeNull();
@@ -280,6 +280,7 @@ describe("ConversationOutline", () => {
       "Load more",
       "Load all",
     ]);
+    expect(controls().map((button) => button.disabled)).toEqual([false, false]);
     await act(() => {
       controls()[0]!.click();
       controls()[1]!.click();

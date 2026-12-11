@@ -12,5 +12,6 @@ export const stylesheetHidden = {
   visibility: [
     ".task-bar-id > :first-child:not(:only-child)",
     ".task-bar-agent-pool::before",
+    ".history-window-row.expanding > :is(span, button)",
   ],
 } as const;

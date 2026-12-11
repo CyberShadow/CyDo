@@ -1178,6 +1178,9 @@ export function MessageList({
     [canEditRawEvent, onEditRawEvent, taskTid],
   );
 
+  const historyExpanding = historyWindow?.expanding === true;
+  const anchoringSuspended = useRef(false);
+
   // On session switch, scroll to bottom (scrollTop 0 = bottom in column-reverse).
   const prevTaskTid = useRef(taskTid);
   const reportScroll = useRef(onScrollStateChange);
@@ -1189,26 +1192,33 @@ export function MessageList({
       prevTaskTid.current = taskTid;
       el.scrollTop = 0;
     }
-    // Toggle overflow-anchor based on scroll position:
-    // - At bottom: disable so column-reverse naturally sticks to bottom
-    // - Scrolled up: enable so browser anchors viewport when content grows
-    el.style.overflowAnchor = isScrolledUp(el) ? "auto" : "none";
+    if (historyExpanding) {
+      anchoringSuspended.current = true;
+      el.style.overflowAnchor = "none";
+    }
   });
 
-  // Also toggle on user scroll (which happens between renders).
+  // Publishing expanded history remounts the message rows. Keep anchoring
+  // off in the publishing commit and restore the policy in this effect.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    anchoringSuspended.current = historyExpanding;
+    const updateAnchoring = (up: boolean) => {
+      el.style.overflowAnchor =
+        !anchoringSuspended.current && up ? "auto" : "none";
+    };
+    updateAnchoring(isScrolledUp(el));
     const onScroll = () => {
       const up = isScrolledUp(el);
-      el.style.overflowAnchor = up ? "auto" : "none";
+      updateAnchoring(up);
       reportScroll.current?.(up);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       el.removeEventListener("scroll", onScroll);
     };
-  }, []);
+  }, [containerRef, historyExpanding]);
 
   const rows = useMemo(() => {
     const topLevelMessages = composedMessages.filter((m) => !m.parentToolUseId);

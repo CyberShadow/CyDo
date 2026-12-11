@@ -2697,7 +2697,7 @@ describe("MessageList history window", () => {
     const button = (action: string) =>
       row()!.querySelector<HTMLButtonElement>(
         `[data-testid="history-load-${action}"]`,
-      )!;
+      );
 
     try {
       await show(0);
@@ -2706,17 +2706,20 @@ describe("MessageList history window", () => {
       await show(9, true);
       const inner = root.querySelector(".message-list-inner");
       expect(inner?.firstElementChild).toBe(row());
-      expect(row()!.querySelector("button")).toBeNull();
+      expect(button("more")?.disabled).toBe(true);
+      expect(button("all")?.disabled).toBe(true);
       expect(row()!.querySelector(".session-loading-progress")).not.toBeNull();
 
       await show(9);
+      expect(button("more")?.disabled).toBe(false);
+      expect(button("all")?.disabled).toBe(false);
       await act(() => {
-        button("more").click();
+        button("more")!.click();
       });
       expect(loadMore).toHaveBeenCalledOnce();
       expect(loadAll).not.toHaveBeenCalled();
       await act(() => {
-        button("all").click();
+        button("all")!.click();
       });
       expect(loadAll).toHaveBeenCalledOnce();
     } finally {

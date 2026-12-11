@@ -1018,6 +1018,7 @@ button.task-bar-title {
   flex-basis: 100%;
 }
 .conversation-overview ol {
+  overflow-anchor: none;
   margin: 0;
   padding: 6px;
   overflow-y: auto;
@@ -2809,6 +2810,7 @@ button.task-bar-title {
 }
 
 .history-window-row {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2829,8 +2831,15 @@ button.task-bar-title {
   font-size: inherit;
 }
 
+.history-window-row.expanding > :is(span, button) {
+  visibility: hidden;
+}
+
 .history-window-row .session-loading-progress {
-  margin-top: 0;
+  position: absolute;
+  inset: 0;
+  max-width: calc(100% - 24px);
+  margin: auto;
 }
 
 .resume-bar {

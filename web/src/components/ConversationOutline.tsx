@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 import closeIcon from "../icons/close.svg?raw";
@@ -33,6 +33,31 @@ export function ConversationOutline({
     };
   }, []);
 
+  const listRef = useRef<HTMLOListElement>(null);
+  const expansionGeometry = useRef<{ top: number; height: number }>();
+  const expanding = historyWindow?.expanding === true;
+  useLayoutEffect(() => {
+    const list = listRef.current!;
+    if (expanding) {
+      expansionGeometry.current = {
+        top: list.getBoundingClientRect().top,
+        height: list.scrollHeight,
+      };
+      return;
+    }
+    const previous = expansionGeometry.current;
+    expansionGeometry.current = undefined;
+    if (!previous) return;
+
+    const scroll = list.scrollTop;
+    const growth = list.scrollHeight - previous.height;
+    if (scroll <= 0 || growth <= 0) return;
+
+    // Load all removes the history row above the scrollport.
+    const delta = growth + (list.getBoundingClientRect().top - previous.top);
+    if (delta !== 0) list.scrollTop = scroll + delta;
+  }, [expanding]);
+
   const contents = (
     <>
       <header>
@@ -58,7 +83,7 @@ export function ConversationOutline({
       {!loading && historyWindow && historyWindow.start > 0 && (
         <HistoryWindowRow {...historyWindow} />
       )}
-      <ol>
+      <ol ref={listRef}>
         {entries.map((entry) => {
           const user = entry.kind === "user";
           const preview = entry.preview || "(no text)";
