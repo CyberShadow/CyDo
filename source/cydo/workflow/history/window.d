@@ -1,10 +1,7 @@
 module cydo.workflow.history.window;
 
-import ae.utils.array : as;
-import ae.utils.json : jsonParse;
-
-import cydo.domain.tasks.model : HistoryStore, extractEventFromEnvelope;
-import cydo.workflow.history.operations : HistoryBoundaryEvent;
+import cydo.domain.tasks.model : HistoryStore;
+import cydo.protocol.references : EventFacts, EventFlag, EventKind;
 
 package(cydo):
 
@@ -15,23 +12,12 @@ struct ReplayWindow
 	bool userBeforeWindow;
 }
 
-private HistoryBoundaryEvent probe(ref HistoryStore history, size_t seq)
-{
-	HistoryBoundaryEvent result;
-	history[seq].enter((scope const(ubyte)[] bytes) {
-		auto event = extractEventFromEnvelope(bytes.as!(char[]));
-		if (event.length)
-			result = jsonParse!HistoryBoundaryEvent(event);
-	});
-	return result;
-}
-
 // Only root starts and closes affect eligibility. The reducer keeps each
 // nested scope independent and never uses root results to close it. Claude
 // emits abandonment immediately before its stop, with no intervening start.
-private bool closesRootRow(HistoryBoundaryEvent event)
+private bool closesRootRow(EventFacts event)
 {
-	return event.type == "turn/stop" || event.type == "turn/result";
+	return event.kind == EventKind.turnStop || event.kind == EventKind.turnResult;
 }
 
 ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size_t startBefore)
@@ -48,12 +34,12 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 	bool assistantOpen;
 	foreach_reverse (seq; 0 .. pivot)
 	{
-		auto event = probe(history, seq);
-		if (event.parent_tool_use_id.length)
+		auto event = history.factsAt(seq);
+		if (event.flags & EventFlag.nested)
 			continue;
 		if (closesRootRow(event))
 			break;
-		if (event.type == "item/started" && event.item_type != "user_message")
+		if (event.kind == EventKind.assistantStart)
 		{
 			assistantOpen = true;
 			break;
@@ -63,10 +49,11 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 	ReplayWindow window;
 	foreach (seq; pivot .. limit)
 	{
-		auto event = probe(history, seq);
-		if (event.parent_tool_use_id.length)
+		auto event = history.factsAt(seq);
+		if (event.flags & EventFlag.nested)
 			continue;
-		if (event.type == "item/started" && !assistantOpen)
+		if ((event.kind == EventKind.userStart || event.kind == EventKind.assistantStart)
+			&& !assistantOpen)
 		{
 			window.start = seq;
 			break;
@@ -81,13 +68,13 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 		// starts in that turn. An earlier close confirms the candidate.
 		foreach_reverse (seq; 0 .. pivot)
 		{
-			auto event = probe(history, seq);
-			if (event.parent_tool_use_id.length)
+			auto event = history.factsAt(seq);
+			if (event.flags & EventFlag.nested)
 				continue;
 			if (closesRootRow(event) && window.start != 0)
 				break;
-			if (event.type == "item/started"
-				&& (event.item_type != "user_message" || window.start == 0))
+			if (event.kind == EventKind.assistantStart
+				|| (event.kind == EventKind.userStart && window.start == 0))
 				window.start = seq;
 		}
 	}
@@ -95,16 +82,16 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 	size_t metadata = window.start;
 	foreach_reverse (seq; 0 .. window.start)
 	{
-		auto event = probe(history, seq);
+		auto event = history.factsAt(seq);
 		if (window.context.length == 0)
 		{
-			if (event.type == "session/init")
+			if (event.kind == EventKind.sessionInit)
 			{
 				window.context = [seq];
 				if (metadata < window.start)
 					window.context ~= metadata;
 			}
-			else if (event.type == "session/metadata" && metadata == window.start)
+			else if (event.kind == EventKind.sessionMetadata && metadata == window.start)
 				metadata = seq;
 		}
 		window.userBeforeWindow = window.userBeforeWindow || event.isConversationUser;
@@ -118,7 +105,10 @@ version (unittest)
 {
 	import std.string : representation;
 	import ae.sys.data : Data;
-	import cydo.domain.tasks.model : Watermark;
+	import ae.utils.array : as;
+	import ae.utils.json : jsonParse;
+	import cydo.domain.tasks.model : Watermark, extractEventFromEnvelope;
+	import cydo.workflow.history.operations : HistoryBoundaryEvent;
 
 	private enum user = `{"type":"item/started","item_type":"user_message"}`;
 	private enum assistant = `{"type":"item/started","item_type":"text"}`;
@@ -133,7 +123,6 @@ version (unittest)
 	private void assertReplayFactsMatchEvents(ref HistoryStore history)
 	{
 		import std.format : format;
-		import cydo.protocol.references : EventFlag, EventKind;
 
 		bool hasSessionInit;
 		foreach (seq; 0 .. history.length)

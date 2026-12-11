@@ -1836,7 +1836,7 @@ class HistoryEventPipeline
 		if (event.type == "agent/context" && !td.history.contextOrder.accept(ev, td.history.isLoaded))
 			return cast(size_t) -1;
 		if (event.type == "session/init" && td.history.isDriverServed
-			&& td.history.anyEvent(envelope => envelopeHasSessionInit(envelope)))
+			&& td.history.hasSessionInit())
 			return cast(size_t) -1;
 
 		if (event.type == "turn/result" || event.type == "process/exit")
