@@ -1009,3 +1009,17 @@ unittest
 	assert(!chainEvents(batches[1]).length && !bodies(batches[2], "turn/stop").length);
 	expectRecord(batches[2], child, "message", "next", "next");
 }
+
+@("Claude deferred context preserves empty category and model text strings")
+unittest
+{
+	enum rendered = `[{"content":"before"},{"content":""},{"content":"é"}]`;
+	auto deferred = attachment("deferred", "", `{"type":""}`, rendered).idup;
+	auto immediate = attachment("immediate", "owner", `{"type":""}`, rendered).idup;
+	auto batches = replay([deferred, prompt("owner", "deferred"), immediate]);
+	assert(bodies(batches[0], "agent/context").length == 0);
+	auto held = expectRecord(batches[1], deferred, "message", "owner", "owner");
+	auto direct = expectRecord(batches[2], immediate, "message", "owner", "owner");
+	assert(held["category"] == direct["category"]);
+	assert(held["model_text"] == direct["model_text"]);
+}

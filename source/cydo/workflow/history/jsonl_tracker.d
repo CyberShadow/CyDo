@@ -640,6 +640,11 @@ struct JsonlTracker
 	{
 		string tail;
 		auto content = readCompleteJsonl(access.path, tail);
+		finalReconcileClaudeFeed(tid, access, content, content.length + tail.length);
+	}
+
+	private void finalReconcileClaudeFeed(int tid, HistoryAccess access, string content, size_t observedBytes)
+	{
 		auto rows = classifyClaudeFileRows(content, access.path);
 		bool[int] inactive;
 		try inactive = access.agent.inactiveHistoryLines(content, access.path, access.target);
@@ -654,11 +659,11 @@ struct JsonlTracker
 			auto context = liveContexts.get(tid,
 				LiveHistoryContext(access.agent, access.profile, access.sessionId, true));
 			attachClaudeFeed(tid, LiveHistoryWatchTarget(context, access.path), content, rows, inactive,
-				content.length + tail.length);
+				observedBytes);
 			return;
 		}
 
-		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length, content.length + tail.length);
+		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length, observedBytes);
 		if (claudeHistoryRejected(tid))
 			return;
 		feed.rememberContextVerdict(rows, inactive);
@@ -4346,12 +4351,13 @@ version (unittest)
 	}
 
 	private ClaudeRewindRun runClaudeRewind(const(string)[] rows, size_t split,
-		ClaudeRewindCompletion completion, bool reconcileAfterDelivery = true,
+		ClaudeRewindCompletion completion, bool expectBoundaryState, bool reconcileAfterDelivery = true,
 		bool diskAhead = false, bool splitMarkers = true, bool everyPrefix = false,
 		bool freshAttach = false, size_t initialDiskEnd = 0, string missingOwner = null)
 	{
-		import std.algorithm : canFind, count;
-		import std.array : join;
+		import core.memory : GC;
+		import std.algorithm : canFind, count, splitter;
+		import std.array : array, join;
 		import std.file : remove, tempDir, write;
 		import std.json : parseJSON;
 		import std.path : buildPath;
@@ -4359,6 +4365,7 @@ version (unittest)
 		import ae.sys.data : Data;
 		import cydo.agent.drivers.claude_queue : classifyClaudeQueueRecords, replayHistoryRowEligible;
 		import cydo.domain.storage.persistence : LoadedHistory;
+		import cydo.foundation.testing.ownership : assertDetachedSlices;
 		import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 		auto scratch = TestDir("jt");
@@ -4423,7 +4430,12 @@ version (unittest)
 		if (freshAttach)
 			foreach (row; rows[0 .. split])
 				publishOwners(row);
+		const(void)[][const(void)*] transcriptBuffers;
 		tracker.onClaudeTranscriptRow = (int tid, string row, TranslatedEvent[] events) {
+			// A delivered row exposes the backing allocation of an internal read.
+			auto block = GC.query(row.ptr);
+			if (block.base !is null && block.base !in transcriptBuffers)
+				transcriptBuffers[block.base] = (cast(const(ubyte)*) block.base)[0 .. block.size];
 			publishOwners(row);
 			foreach (event; events)
 				pipeline.appendAndBroadcastTaskEvent(tid, event);
@@ -4476,6 +4488,9 @@ version (unittest)
 					"stored and broadcast events differ in content or order");
 		}
 
+		// Mirror rows share one GC allocation, as they do in a decoded stdout frame.
+		auto frameBuffer = rows.join("\n");
+		auto mirrorRows = frameBuffer.splitter('\n').array;
 		size_t inspectedThrough = freshAttach ? (initialDiskEnd ? initialDiskEnd : split) : 0;
 		void mirrorBatch(size_t begin, size_t end)
 		{
@@ -4490,7 +4505,7 @@ version (unittest)
 				if (begin == through)
 					return;
 				auto published = run.published.length;
-				auto frame = rows[begin .. through];
+				auto frame = mirrorRows[begin .. through];
 				size_t extra;
 				if (markers)
 				{
@@ -4608,12 +4623,18 @@ version (unittest)
 				if (auto uuid = "uuid" in record.object)
 					run.inactiveUuids[uuid.str] = true;
 			}
+		auto forbidden = transcriptBuffers.values ~ [cast(const(void)[]) frameBuffer];
+		assertDetachedSlices(tracker.claudeFeeds[1], forbidden);
+		auto boundary = 1 in tracker.boundaryState;
+		assert((boundary !is null) == expectBoundaryState);
+		if (expectBoundaryState)
+			assertDetachedSlices(*boundary, forbidden);
 		return run;
 	}
 
 	private void assertRewindOrphanParity(ClaudeRewindCompletion completion)
 	{
-		auto run = runClaudeRewind(rewindOrphanRows(), 12, completion, false);
+		auto run = runClaudeRewind(rewindOrphanRows(), 12, completion, true, false);
 		assert("orphan" in run.inactiveUuids);
 		assert(run.replayed == [ClaudeContextKey("at1", "message", "m1"),
 			ClaudeContextKey("child", "message", "u3")]);
@@ -4642,7 +4663,7 @@ unittest
 @("A-T4 Claude rewind rebuilds attachment ownership and preserves earlier publication")
 unittest
 {
-	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.exit);
+	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.exit, true);
 	assert(run.replayed == [ClaudeContextKey("orphan", "message", "u3", "u3"),
 		ClaudeContextKey("child", "message", "u3", "u3")]);
 	assert(run.published == [ClaudeContextKey("orphan", "message", "u2", "u2"), run.replayed[1]],
@@ -4652,7 +4673,7 @@ unittest
 @("A-T4 Claude rebinds unpublished context on a new rewind verdict")
 unittest
 {
-	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.mirror,
+	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.mirror, true,
 		true, false, true, false, false, 0, "u2");
 	assert(run.publicationsAtSplit == 0);
 	assert(run.publicationsAtMarker == 0);
@@ -4673,7 +4694,7 @@ unittest
 version (unittest)
 private void assertRewindSetupParity(ClaudeRewindCompletion completion)
 {
-	auto run = runClaudeRewind(rewindSetupRows, 3, completion, false);
+	auto run = runClaudeRewind(rewindSetupRows, 3, completion, true, false);
 	assert("old-setup" in run.inactiveUuids);
 	assert(run.replayed == [ClaudeContextKey("new-setup", "message", "u2", "u2")]);
 	assert(run.published == [ClaudeContextKey("old-setup", "message", "u1", "u1"), run.replayed[0]],
@@ -4698,7 +4719,8 @@ unittest
 	auto rows = rewindSetupRows[0 .. 3];
 	foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.reattach])
 	{
-		auto run = runClaudeRewind(rows, rows.length, completion);
+		auto run = runClaudeRewind(rows, rows.length, completion,
+			completion == ClaudeRewindCompletion.exit);
 		assert(run.replayed == [ClaudeContextKey("old-setup", "message", "u1", "u1")]);
 		assert(run.published == run.replayed);
 	}
@@ -4710,7 +4732,7 @@ unittest
 	foreach (split; [2, 4])
 	{
 		auto run = runClaudeRewind(rewindTwoRootRows, split, ClaudeRewindCompletion.mirror,
-			false, true, false);
+			true, false, true, false);
 		assert("abandoned" in run.inactiveUuids);
 		assert(run.published == run.replayed && !run.published.length);
 	}
@@ -4732,16 +4754,29 @@ unittest
 	auto duplicateAfterAssistantRows = rewindSetupRows[1 .. 3] ~ [rewindSetupRows[1], attachment];
 	auto duplicateAttachmentRows = rewindSetupRows[1 .. 3] ~ [attachment, attachment];
 	auto malformedThenValidRows = rewindSetupRows[1 .. 3] ~ [malformed, attachment];
-	auto fixtures = [rewindOrphanRows(), rewindOwnerRows.dup, rewindSetupRows.dup,
-		claudeQueueRewindRows.dup, claudeLegacyQueueRewindRows.dup, nativeRewind.jsonlRows.array,
-		rewindTwoRootRows.dup, rewindNestedRows.dup, rewindRevivalRows.dup, duplicatePromptRows,
-		duplicateAfterAssistantRows, duplicateAttachmentRows, malformedThenValidRows];
-	foreach (fixture, rows; fixtures)
-		foreach (split; 0 .. rows.length + 1)
+	struct Fixture
+	{
+		string[] rows;
+		// Once only these trailing rows remain, reattach has no eligible suffix.
+		size_t trailingIneligible;
+	}
+	auto fixtures = [
+		Fixture(rewindOrphanRows()), Fixture(rewindOwnerRows.dup), Fixture(rewindSetupRows.dup),
+		Fixture(claudeQueueRewindRows.dup, 10), Fixture(claudeLegacyQueueRewindRows.dup, 7),
+		Fixture(nativeRewind.jsonlRows.array), Fixture(rewindTwoRootRows.dup),
+		Fixture(rewindNestedRows.dup), Fixture(rewindRevivalRows.dup), Fixture(duplicatePromptRows),
+		Fixture(duplicateAfterAssistantRows), Fixture(duplicateAttachmentRows, 1),
+		Fixture(malformedThenValidRows),
+	];
+	foreach (fixture, example; fixtures)
+		foreach (split; 0 .. example.rows.length + 1)
 			foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.reattach,
 				ClaudeRewindCompletion.mirror])
 			{
-				auto run = runClaudeRewind(rows, split, completion, true, false, true, true);
+				auto expectBoundaryState = completion != ClaudeRewindCompletion.reattach
+					|| split < example.rows.length - example.trailingIneligible;
+				auto run = runClaudeRewind(example.rows, split, completion, expectBoundaryState,
+					true, false, true, true);
 				auto scenario = format("fixture %s, split %s, %s", fixture, split, completion);
 				bool[string] expected;
 				foreach (key; run.replayed)
@@ -4765,7 +4800,7 @@ private void assertRewindRevival(ClaudeRewindCompletion completion)
 {
 	// The first mirrored marker reads through the second marker on disk.
 	// The second marker itself is delivered only when the active branch changes.
-	auto run = runClaudeRewind(rewindRevivalRows, 6, completion, false,
+	auto run = runClaudeRewind(rewindRevivalRows, 6, completion, true, false,
 		false, true, false, false, 7);
 	assert(!run.publicationsAtSplit, "the early verdict must suppress the retained attachment");
 	assert(run.replayed.length == 2 && run.replayed[0].uuid == "retained"
@@ -4801,7 +4836,7 @@ unittest
 
 	enum malformed = `{"type":"attachment","uuid":"malformed","parentUuid":"a1","timestamp":"bogus","attachment":{"type":"hook_success"}}`;
 	auto rows = rewindSetupRows[0 .. 3] ~ [malformed];
-	auto run = runClaudeRewind(rows, rows.length, ClaudeRewindCompletion.reattach,
+	auto run = runClaudeRewind(rows, rows.length, ClaudeRewindCompletion.reattach, false,
 		false, false, true, false, true);
 	assert(run.replayed == [ClaudeContextKey("old-setup", "message", "u1", "u1")]);
 	assert(run.publicationsAtSplit == 1 && run.published == run.replayed);
@@ -4811,7 +4846,7 @@ unittest
 @("Claude fresh attach publishes a baseline record revived by the suffix")
 unittest
 {
-	auto run = runClaudeRewind(rewindRevivalRows, 7, ClaudeRewindCompletion.reattach,
+	auto run = runClaudeRewind(rewindRevivalRows, 7, ClaudeRewindCompletion.reattach, false,
 		false, false, true, false, true, rewindRevivalRows.length);
 	assert(run.publicationsAtSplit == 2 && run.published == run.replayed);
 }
@@ -4819,7 +4854,7 @@ unittest
 @("Claude fresh attach retains the ledger for baseline records made inactive by the suffix")
 unittest
 {
-	auto run = runClaudeRewind(rewindRevivalRows, 5, ClaudeRewindCompletion.reattach,
+	auto run = runClaudeRewind(rewindRevivalRows, 5, ClaudeRewindCompletion.reattach, true,
 		false, false, true, false, true, 7);
 	assert(run.publicationsAtSplit == 1 && run.published == run.replayed);
 }
@@ -5253,4 +5288,72 @@ unittest
 		assert(diagnostics == [diagnostic]);
 		assert(published == (timing == Timing.paired ? [4, 8] : []));
 	}
+}
+
+@("Claude transcript feed retains no slice of its read or mirror buffers")
+unittest
+{
+	import std.json : parseJSON;
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+	enum tid = 1;
+	auto task = TaskData(tid, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {};
+	tracker.onHistoryError = (int, string message) { throw new Exception(message); };
+	auto agent = new ClaudeCodeAgent();
+	setTestLiveContext(tracker, tid, agent, true);
+	auto context = tracker.liveContexts[tid];
+	enum path = "ownership.jsonl";
+
+	enum owned = `{"type":"attachment","uuid":"owned","parentUuid":"prompt","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"owned context"}]}`;
+	enum deferred = `{"type":"attachment","uuid":"deferred","parentUuid":"unknown","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"deferred context"}]}`;
+	enum prefix =
+		`{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"
+		~ owned ~ "\n"
+		~ `{"type":"assistant","uuid":"use","message":{"id":"msg-use","content":[{"type":"tool_use","id":"tool","name":"Read","input":{"file_path":"file"}}]}}` ~ "\n"
+		~ `{"type":"user","uuid":"result","parentUuid":"use","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"ok"}]}}` ~ "\n"
+		~ `{"type":"system","subtype":"compact_boundary","uuid":"compact"}` ~ "\n"
+		~ `{"type":"system","subtype":"unknown"}` ~ "\n";
+	enum mirror1 = `{"type":"assistant","uuid":"reply","message":{"id":"msg-reply","content":[{"type":"text","text":"done"}]}}`;
+	enum mirror2 = deferred;
+	enum malformed = `{"type":"attachment","uuid":"00000000-0000-4000-8000-000000000001","parentUuid":"reply","timestamp":"bogus","attachment":{"type":"hook_success"}}`;
+	enum suffix = malformed ~ "\n"
+		~ `{"type":"attachment","uuid":"exit-deferred","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"exit context"}]}` ~ "\n";
+
+	size_t diagnostics;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
+		if (row == malformed)
+			foreach (event; events)
+				if (parseJSON(event.translated)["type"].str == "agent/unrecognized")
+					++diagnostics;
+	};
+
+	auto attach = prefix.idup;
+	auto frame = ("[" ~ mirror1 ~ "," ~ mirror2 ~ "]").idup;
+	auto exit = (prefix ~ mirror1 ~ "\n" ~ mirror2 ~ "\n" ~ suffix).idup;
+	tracker.admitClaudeQueueRow = (int, string row, int, bool, string uuid) {
+		if (uuid == "prompt")
+			tracker.noteQueueCanonicalIdentity(tid, uuid, row, task.history.generation);
+		return true;
+	};
+
+	tracker.attachClaudeFeed(tid, LiveHistoryWatchTarget(context, path), attach,
+		tracker.classifyClaudeFileRows(attach, path), agent.inactiveHistoryLines(attach), attach.length);
+	tracker.ingestMirrorRows(tid, [frame[1 .. 1 + mirror1.length], frame[2 + mirror1.length .. $ - 1]]);
+	const(void)[][] forbidden = [cast(const(void)[]) attach, cast(const(void)[]) frame, cast(const(void)[]) exit];
+	assert(tid in tracker.boundaryState);
+	assert(tracker.claudeFeeds[tid].chains.hasDeferredRecords());
+	assertDetachedSlices(tracker.claudeFeeds[tid], forbidden);
+	assertDetachedSlices(tracker.boundaryState[tid], forbidden);
+	tracker.finalReconcileClaudeFeed(tid, HistoryAccess(agent, context.profile, context.sessionId, path),
+		exit, exit.length);
+	assert(tracker.claudeFeeds[tid].attached);
+	assert(diagnostics == 1);
+	assert(tracker.claudeFeeds[tid].chains.hasDeferredRecords());
+	assertDetachedSlices(tracker.claudeFeeds[tid], forbidden);
+	assertDetachedSlices(tracker.boundaryState[tid], forbidden);
 }

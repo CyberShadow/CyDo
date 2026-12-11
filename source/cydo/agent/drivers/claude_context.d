@@ -8,7 +8,7 @@ import std.sumtype : SumType, match;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
-import cydo.foundation.owned_string_set : OwnedStringSet;
+import cydo.foundation.owned_string_set : OwnedStringSet, ownedString;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeHistoryProjection, historyContextOwner;
 import cydo.protocol : AgentContextEvent, ContextOwner, ContextOwnerKind, ContextRecordKind,
 	TranslatedEvent, makeUnrecognizedEvent, parseIso8601Timestamp, translatedEventAs;
@@ -107,6 +107,12 @@ struct ClaudeContextChains
 	private DeferredRecord[] deferredRecords;
 	private bool setupOpen = true;
 	private string setupAnchor;
+
+	version (unittest)
+	package(cydo) bool hasDeferredRecords() const
+	{
+		return deferredRecords.length > 0;
+	}
 
 	void observe(string raw, const ref HistoryRow row, int sourceLine = 0)
 	{
@@ -269,10 +275,16 @@ struct ClaudeContextChains
 		auto entry = owners.get(row.parent, OwnerEntry.init);
 		if (row.record.event.uuid.length)
 		{
-			register(row.uuid, entry);
+			auto uuid = register(row.uuid, entry);
 			if (!entry.owner.id.length)
 			{
-				deferredRecords ~= row.record;
+				auto record = row.record;
+				record.raw = record.raw.idup;
+				record.event.uuid = uuid;
+				record.event.category = ownedString(record.event.category);
+				foreach (ref text; record.event.model_text)
+					text = ownedString(text);
+				deferredRecords ~= record;
 				return null;
 			}
 			return emit ? [row.record.bind(entry)] : null;
@@ -280,6 +292,7 @@ struct ClaudeContextChains
 
 		if (row.owner.id.length)
 		{
+			row.owner.id = row.owner.id.idup;
 			if (row.setup == SetupTransition.boundary)
 			{
 				setupOpen = true;
@@ -344,11 +357,13 @@ struct ClaudeContextChains
 			!fields.content.startsWith("<local-command-stdout>", "<local-command-stderr>", "<command-name>/");
 	}
 
-	private void register(string uuid, OwnerEntry entry)
+	private string register(string uuid, OwnerEntry entry)
 	{
+		uuid = uuid.idup;
 		owners[uuid] = entry;
 		if (!entry.owner.id.length)
 			deferredUuids ~= uuid;
+		return uuid;
 	}
 
 }
