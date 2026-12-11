@@ -61,6 +61,7 @@ struct HistoryBroadcastPlan
 }
 
 enum LocalUserProvenance { ordinary, registeredLocal }
+enum HistoryEventRetention { inferred, task, generation }
 
 alias HistoryLoaded = void delegate();
 
@@ -1195,7 +1196,7 @@ class HistoryEventPipeline
 			if (historyLoadError.length > 0)
 			{
 				if (host_.latchClaudeHistoryRejection is null || host_.latchClaudeHistoryRejection(tid))
-					appendTaskDiagnostic(tid, "Failed to load session history", historyLoadError);
+					appendLoadDiagnostic(tid, "Failed to load session history", historyLoadError);
 				rebuildVisibleTurnAnchors(tid);
 				return;
 			}
@@ -1206,7 +1207,7 @@ class HistoryEventPipeline
 					claudeVerdictBytes, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
 
 			if (orphan)
-				appendTaskDiagnostic(tid, "Failed to load session history",
+				appendLoadDiagnostic(tid, "Failed to load session history",
 					buildOrphanAgentBody(td.agentName,
 						host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
 
@@ -1633,12 +1634,23 @@ class HistoryEventPipeline
 
 	void appendTaskDiagnostic(int tid, string subject, string body)
 	{
+		appendDiagnostic(tid, subject, body, HistoryEventRetention.task);
+	}
+
+	void appendLoadDiagnostic(int tid, string subject, string body)
+	{
+		appendDiagnostic(tid, subject, body, HistoryEventRetention.generation);
+	}
+
+	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention)
+	{
 		import std.datetime : Clock;
 
 		if (host_.getTask(tid) is null)
 			return;
 		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
-			host_.makeTaskDiagnosticEventJson(subject, body), null, AbsTime(Clock.currStdTime)));
+			host_.makeTaskDiagnosticEventJson(subject, body), null, AbsTime(Clock.currStdTime)),
+			retention: retention);
 	}
 
 	private static bool isSessionInit(const(char)[] event)
@@ -1819,7 +1831,8 @@ class HistoryEventPipeline
 	}
 
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
-		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary)
+		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary,
+		HistoryEventRetention retention = HistoryEventRetention.inferred)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
@@ -1858,7 +1871,8 @@ class HistoryEventPipeline
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
 			: td.history.appendLive(historyData, ev.raw, base,
-				taskDiagnostic: event.type == "cydo/task_diagnostic");
+				taskDiagnostic: retention == HistoryEventRetention.task
+					|| (retention == HistoryEventRetention.inferred && event.type == "cydo/task_diagnostic"));
 
 		if (seq != cast(size_t) -1)
 		{
@@ -4252,6 +4266,61 @@ version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
 	return fixture;
 }
 
+@("A failed driver history read reports one diagnostic per loaded generation")
+unittest
+{
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = fixture.tid;
+	@JSONPartial static struct Diagnostic { string type, subject, body; }
+	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) =>
+		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+	pipeline.host_.reportUnavailableHistory = (int taskId, const ref TaskHistoryResolution resolution) {
+		assert(resolution.requireUnavailable().kind == UnavailableHistoryKind.driverRead);
+		pipeline.appendLoadDiagnostic(taskId, "Failed to load session history",
+			resolution.requireUnavailable().detail);
+	};
+
+	void rejectRead()
+	{
+		bool completed;
+		pipeline.whenHistoryLoaded(tid, () { completed = true; });
+		fixture.reads[$ - 1].reject(new Exception("driver read failed"));
+		drainNextTicks();
+		assert(completed && fixture.task.history.isLoaded && fixture.task.history.length == 1);
+	}
+
+	rejectRead();
+	auto diagnostic = historyEvent(fixture.task.history[0]).idup;
+	assert(jsonParse!Diagnostic(diagnostic) ==
+		Diagnostic("cydo/task_diagnostic", "Failed to load session history", "driver read failed"));
+	fixture.task.history.reload(Watermark.driverServed());
+	rejectRead();
+	assert(historyEvent(fixture.task.history[0]) == diagnostic);
+}
+
+@("A runtime task diagnostic survives reloading driver history")
+unittest
+{
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = fixture.tid;
+	enum diagnostic = `{"type":"cydo/task_diagnostic","subject":"Conversation not saved","body":"save failed"}`;
+	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) => diagnostic;
+	pipeline.whenHistoryLoaded(tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+
+	pipeline.appendTaskDiagnostic(tid, "Conversation not saved", "save failed");
+	assert(fixture.task.history.length == 1);
+	assert(historyEvent(fixture.task.history[0]) == diagnostic);
+
+	fixture.task.history.reload(Watermark.driverServed());
+	pipeline.whenHistoryLoaded(tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+	assert(fixture.task.history.length == 1);
+	assert(historyEvent(fixture.task.history[0]) == diagnostic);
+}
+
 @("History replay adds the stored sequence to an unconfirmed user envelope")
 unittest
 {
@@ -6298,7 +6367,11 @@ unittest
 
 	auto agent = new ClaudeCodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, dir);
+	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	JsonlTracker tracker;
+	tracker.historyGeneration = (int) => task.history.generation;
 	HistoryEventPipelineHost host;
+	host.latchClaudeHistoryRejection = &tracker.latchClaudeHistoryRejection;
 	host.sendToSubscribed = (int, Data) {};
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
@@ -6317,6 +6390,12 @@ unittest
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body == "Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]");
+	tracker.invalidateLineage(tid);
+	task.history.reload(Watermark.atBytes(getSize(path)));
+	pipeline.whenHistoryLoaded(tid, () {});
+	assert(task.history.length == 1, "unexpected diagnostic count after reload");
+	auto reloaded = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	assert(reloaded.event.json == envelope.event.json);
 }
 
 @("Claude snapshot omits malformed indexed assistant content like replay")

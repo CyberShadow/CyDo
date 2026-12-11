@@ -1612,7 +1612,8 @@ unittest
 	write(buildPath(sidecarPath, "agent-sibling.meta.json"),
 		`{"description":"Sibling","agentType":"general-purpose","toolUseId":"sibling-launch"}`);
 	auto access = app.resolveTaskHistory(owner).requireAccess();
-	app.discoverResourceTasks(owner, access.agent.discoverResources(access, null));
+	app.discoverResourceTasks(owner, access.agent.discoverResources(access, null),
+		App.ResourceDiscoveryOrigin.historyReplay);
 	resources = app.resourceTasks[owner];
 	assert(resources.length == 3);
 	auto sibling = resources[TaskResource(TaskResourceKind.claude_subagent, "sibling")];
@@ -2991,13 +2992,13 @@ unittest
 		ResourceDiscovery(child, null, "Child"),
 	];
 	auto historyLength = app.tasks[owner].history.length;
-	assert(app.discoverResourceTasks(owner, discoveries, scanAncestors: true).length == 2);
+	assert(app.discoverResourceTasks(owner, discoveries, App.ResourceDiscoveryOrigin.live).length == 2);
 	auto childTid = app.resourceTasks[owner][child];
 	auto grandchildTid = app.resourceTasks[owner][grandchild];
 	assert(app.tasks[childTid].parentTid == owner);
 	assert(app.tasks[grandchildTid].parentTid == childTid);
 
-	assert(app.discoverResourceTasks(owner, discoveries, scanAncestors: true).length == 2);
+	assert(app.discoverResourceTasks(owner, discoveries, App.ResourceDiscoveryOrigin.live).length == 2);
 	assert(app.resourceTasks[owner].length == 2 && app.persistence.loadTasks().length == 3);
 	assert(app.resourceTasks[owner][child] == childTid && app.resourceTasks[owner][grandchild] == grandchildTid);
 	assert(agent.scans == 0);
@@ -3023,7 +3024,7 @@ unittest
 	auto discovery = ResourceDiscovery(resource, "missing-parent", "Orphan");
 	auto history = &app.tasks[owner].history;
 	auto initialLength = history.length;
-	assert(app.discoverResourceTasks(owner, [discovery], scanAncestors: true).length == 0);
+	assert(app.discoverResourceTasks(owner, [discovery], App.ResourceDiscoveryOrigin.live).length == 0);
 	assert(agent.scans == 0);
 	assert(owner !in app.resourceTasks);
 	assert(history.length == initialLength + 1);
@@ -3031,4 +3032,189 @@ unittest
 	auto diagnostic = jsonParse!DiagnosticSubject(
 		extractEventFromEnvelope(cast(string) (*history)[initialLength].toGC()));
 	assert(diagnostic.subject.startsWith("Codex"), diagnostic.subject);
+}
+
+@("Reloading a stopped Claude owner regenerates one discovery diagnostic and retains its mirror diagnostic")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.range : drop, front;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto task = &app.tasks[owner];
+	task.agentName = "claude";
+	task.agentSessionId = "owner";
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding = typeof(runner.binding).init;
+	auto agent = app.agentsByName["claude"];
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	auto path = buildPath(scratch.path, "owner.jsonl");
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	write(path, capture.jsonlRows.drop(2).front ~ "\n");
+	auto subagents = buildPath(scratch.path, "owner", "subagents");
+	mkdirRecurse(subagents);
+	write(buildPath(subagents, "agent-orphan.meta.json"),
+		`{"parentAgentId":"missing-parent","agentType":"Explore","toolUseId":"launch-orphan"}`);
+	fixture.resolveHistoryWith((int) =>
+		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		discoverResources: &app.discoverFileResources,
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+		broadcastHistoryOperations: (int) {},
+	));
+
+	size_t countDiagnostic(string subject)
+	{
+		@JSONPartial static struct DiagnosticProbe { string type, subject; }
+		size_t count;
+		foreach (ref frame; task.history)
+		{
+			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) frame.toGC()));
+			if (diagnostic.type == "cydo/task_diagnostic" && diagnostic.subject == subject)
+				count++;
+		}
+		return count;
+	}
+
+	auto watermark = watermarkFromPath(path);
+	task.history.reset(watermark);
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	assert(task.history.isLoaded && runner.sessionForTask(owner) is null);
+	assert(countDiagnostic("Claude subagent discovery failed") == 1);
+	app.routeResourceMirrorRows(owner,
+		TaskResource(TaskResourceKind.claude_subagent, "unmapped"), ["mirror row"]);
+	assert(countDiagnostic("Claude subagent mirror rows dropped") == 1);
+
+	foreach (_; 0 .. 2)
+	{
+		task.history.reload(watermark);
+		app.historyPipeline.ensureHistoryLoaded(owner);
+		assert(task.history.isLoaded);
+		assert(countDiagnostic("Claude subagent discovery failed") == 1);
+		assert(countDiagnostic("Claude subagent mirror rows dropped") == 1);
+	}
+}
+
+@("A live Claude discovery with missing sidecars retains one diagnostic and its native row across reloads")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.range : drop, front;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto task = &app.tasks[owner];
+	task.agentName = "claude";
+	task.agentSessionId = "owner";
+	auto agent = app.agentsByName["claude"];
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	auto path = buildPath(scratch.path, "owner.jsonl");
+	write(path, "");
+	fixture.resolveHistoryWith((int) =>
+		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		discoverResources: &app.discoverFileResources,
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+		broadcastHistoryOperations: (int) {},
+	));
+
+	enum capture = import("claude-virtual/nested-premetadata-capture.jsonl");
+	@JSONPartial static struct StartProbe { string task_id, parent_task_id, run_id; }
+	@JSONPartial static struct MirrorProbe { JSONFragment[] entries; }
+	auto start = jsonParse!StartProbe(capture.jsonlRows.front);
+	auto source = jsonParse!MirrorProbe(capture.jsonlRows.drop(1).front).entries[0].json;
+	auto discovery = ResourceDiscovery(
+		TaskResource(TaskResourceKind.claude_subagent, start.task_id),
+		start.parent_task_id, "Subagent", ResourceRunState.running,
+		runId: start.run_id, discoverySource: source);
+	auto watermark = watermarkFromPath(path);
+	task.history.reset(watermark);
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	assert(!app.discoverLiveResourceTask(owner, discovery));
+	assert(owner !in app.resourceTasks);
+
+	void assertDiagnostic()
+	{
+		@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
+		size_t count;
+		foreach (index, ref frame; task.history)
+		{
+			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) frame.toGC()));
+			if (diagnostic.type != "cydo/task_diagnostic" || diagnostic.subject != "Claude subagent discovery failed")
+				continue;
+			assert(diagnostic.body == start.task_id ~ ": Could not resolve launch metadata.", diagnostic.body);
+			assert(task.history.rawAt(index) == source);
+			count++;
+		}
+		assert(count == 1);
+	}
+
+	assertDiagnostic();
+	foreach (_; 0 .. 2)
+	{
+		task.history.reload(watermark);
+		app.historyPipeline.ensureHistoryLoaded(owner);
+		assert(task.history.isLoaded);
+		assertDiagnostic();
+	}
+}
+
+@("App reports one diagnostic for each rejected driver history load across reloads")
+unittest
+{
+	import std.algorithm : startsWith;
+
+	Promise!DriverHistory read;
+	size_t reads;
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path,
+		(int, HistoryAccess) {
+			reads++;
+			return read = new Promise!DriverHistory;
+		});
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	auto agent = new CodexAgent;
+	task.agentName = "test";
+	task.agentSessionId = "driver-session";
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto access = HistoryAccess.driverServed(agent, profile, task.agentSessionId);
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+	auto watermark = Watermark.driverServed();
+	task.history.reset(watermark);
+
+	foreach (attempt; 1 .. 4)
+	{
+		bool completed;
+		app.historyPipeline.whenHistoryLoaded(tid, () { completed = true; });
+		assert(reads == attempt && !completed);
+		auto detail = format!"driver read %d failed"(attempt);
+		read.reject(new Exception(detail));
+		drainNextTicks();
+		assert(completed && task.history.isLoaded && task.history.length == 1);
+		@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
+		auto diagnostic = jsonParse!DiagnosticProbe(
+			extractEventFromEnvelope(cast(string) task.history[0].toGC()));
+		assert(diagnostic.type == "cydo/task_diagnostic");
+		assert(diagnostic.subject == "Failed to load session history");
+		assert(diagnostic.body.startsWith(detail ~ "\n\n"), diagnostic.body);
+		task.history.reload(watermark);
+	}
 }

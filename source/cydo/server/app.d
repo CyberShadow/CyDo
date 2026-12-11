@@ -60,7 +60,7 @@ import cydo.web.snapshots : buildAgentsList,
 	buildServerStatus, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
-import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
+import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
 	HistoryEventPipelineHost, LocalUserProvenance;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
@@ -5251,9 +5251,11 @@ class App
 		}
 	}
 
+	package(cydo.server) enum ResourceDiscoveryOrigin { historyReplay, live }
+
 	package(cydo.server) void discoverFileResources(int owner, ResourceDiscovery[] discoveries)
 	{
-		auto accepted = discoverResourceTasks(owner, discoveries);
+		auto accepted = discoverResourceTasks(owner, discoveries, ResourceDiscoveryOrigin.historyReplay);
 		auto resources = owner in resourceTasks;
 		if (resources is null)
 			return;
@@ -5271,7 +5273,7 @@ class App
 
 	package(cydo.server) bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
 	{
-		auto accepted = discoverResourceTasks(owner, [discovery], scanAncestors: true);
+		auto accepted = discoverResourceTasks(owner, [discovery], ResourceDiscoveryOrigin.live);
 		auto resolved = discovery.resource in accepted;
 		if (resolved is null)
 			return false;
@@ -5279,7 +5281,8 @@ class App
 		return true;
 	}
 
-	package(cydo.server) ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries, bool scanAncestors = false)
+	package(cydo.server) ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries,
+		ResourceDiscoveryOrigin origin)
 	{
 		import std.algorithm : canFind;
 		import std.traits : EnumMembers;
@@ -5333,7 +5336,8 @@ class App
 			if (discovery.resource in accepted)
 				continue;
 			auto current = discovery;
-			auto scanClaudeSidecars = scanAncestors && current.resource.kind == TaskResourceKind.claude_subagent;
+			auto scanClaudeSidecars = origin == ResourceDiscoveryOrigin.live
+				&& current.resource.kind == TaskResourceKind.claude_subagent;
 			if (scanClaudeSidecars && !current.toolUseId.length)
 			{
 				if (!scanned)
@@ -5342,7 +5346,7 @@ class App
 				if (!identity.toolUseId.length)
 				{
 					reportResourceDiscoveryFailure(owner, discovery,
-						scanError is null ? "Could not resolve launch metadata." : scanError);
+						scanError is null ? "Could not resolve launch metadata." : scanError, origin);
 					continue;
 				}
 				current.title = identity.title;
@@ -5382,7 +5386,7 @@ class App
 			}
 			if (error !is null)
 			{
-				reportResourceDiscoveryFailure(owner, discovery, error);
+				reportResourceDiscoveryFailure(owner, discovery, error, origin);
 				continue;
 			}
 			foreach (entry; chain)
@@ -5396,22 +5400,26 @@ class App
 		return accepted;
 	}
 
-	private void reportResourceDiscoveryFailure(int owner, ResourceDiscovery discovery, string detail)
+	private void reportResourceDiscoveryFailure(int owner, ResourceDiscovery discovery, string detail,
+		ResourceDiscoveryOrigin origin)
 	{
 		auto subject = TaskSessionRunner.resourceKindSubject(discovery.resource.kind);
 		auto message = makeTaskDiagnosticEventJson(subject ~ " discovery failed",
 			discovery.resource.id ~ ": " ~ detail);
-		reportResourceDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource));
+		auto retention = origin == ResourceDiscoveryOrigin.live
+			? HistoryEventRetention.task : HistoryEventRetention.generation;
+		reportResourceDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource), retention);
 	}
 
-	private void reportResourceDiagnostic(int owner, TaskResource resource, TranslatedEvent event)
+	private void reportResourceDiagnostic(int owner, TaskResource resource, TranslatedEvent event,
+		HistoryEventRetention retention)
 	{
 		auto resources = owner in resourceTasks;
 		auto tid = resources is null ? null : resource in *resources;
 		if (tid is null)
 		{
 			if (taskSessionRunner.noteUnmappedResourceViolation(owner, resource))
-				historyPipeline.appendAndBroadcastTaskEvent(owner, event);
+				historyPipeline.appendAndBroadcastTaskEvent(owner, event, retention: retention);
 		}
 		else if (auto scopeToken = taskSessionRunner.resourceDiagnosticScope(owner, resource))
 			historyPipeline.retainResourceDiagnostic(*tid, scopeToken, event);
@@ -5630,7 +5638,7 @@ class App
 		}
 		auto message = makeTaskDiagnosticEventJson("Claude subagent mirror rows dropped",
 			"Subagent " ~ resource.id ~ " sent transcript rows outside a live run.");
-		reportResourceDiagnostic(owner, resource, TranslatedEvent(message, rows[0]));
+		reportResourceDiagnostic(owner, resource, TranslatedEvent(message, rows[0]), HistoryEventRetention.task);
 	}
 
 	package(cydo.server) void deliverResourceRuns(int owner)
@@ -5821,7 +5829,7 @@ class App
 		auto body = unavailableHistoryBody(unavailable);
 		if (unavailable.kind == UnavailableHistoryKind.driverRead)
 		{
-			historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
+			historyPipeline.appendLoadDiagnostic(tid, "Failed to load session history", body);
 			return;
 		}
 		if (reload)
