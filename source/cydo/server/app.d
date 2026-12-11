@@ -18755,6 +18755,8 @@ unittest
 @("stale Claude withdrawals cannot settle a reused UUID")
 unittest
 {
+	import cydo.agent.drivers.claude : killAndAwaitExit;
+
 	static class WithdrawalSession : ClaudeCodeSession
 	{
 		Promise!bool withdrawal;
@@ -18772,7 +18774,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto session = new WithdrawalSession;
-	scope(exit) session.beginEnding(EndingCause.requested, null);
+	scope(exit) killAndAwaitExit(session);
 	auto app = fixture.app;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	auto td = &app.tasks[fixture.tid];
