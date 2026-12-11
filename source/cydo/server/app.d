@@ -7831,7 +7831,7 @@ class App
 			reportUnavailableTaskAgent(tid, "Could not read the last assistant response", selected.name.unavailable);
 			return null;
 		}
-		foreach_reverse (ref d; tasks[tid].history)
+		foreach_reverse (ref const(Data) d; tasks[tid].history)
 		{
 			auto view = parseRawTaskEnvelope(cast(string) d.toGC());
 			if (view.isUnconfirmed)

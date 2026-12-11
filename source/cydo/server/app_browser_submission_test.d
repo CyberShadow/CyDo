@@ -318,7 +318,7 @@ unittest
 			assert(committed);
 
 			bool completedBoundary;
-			foreach (ref stored; task.history)
+			foreach (ref const(Data) stored; task.history)
 				stored.enter((scope const(ubyte)[] bytes) {
 					auto event = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
 					if (!event.isUnconfirmed)
@@ -2031,7 +2031,7 @@ unittest
 		assert(diagnostics.length == 1);
 		auto publication = diagnostics[0];
 		size_t storedDiagnostics;
-		foreach (seq, ref entry; app.tasks[tid].history)
+		foreach (seq, ref const(Data) entry; app.tasks[tid].history)
 		{
 			auto stored = parseRawTaskEnvelope(cast(string) entry.toGC());
 			if (stored.isUnconfirmed

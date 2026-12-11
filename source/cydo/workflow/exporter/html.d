@@ -58,7 +58,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 	{
 		auto payload = JSONFragment(event.translated);
 		auto stored = toJson(TaskEventEnvelope(t.tid, event.ts.stdTime, payload));
-		events ~= toJson(historyFrame(t.tid, i, event.ts.stdTime, payload, references.commit(i, stored)));
+		events ~= toJson(historyFrame(t.tid, i, event.ts.stdTime, payload, references.commit(i, stored).base));
 	}
 	return events;
 }
@@ -248,7 +248,7 @@ private string exportHistoryEvent(ref const Data msg, int tid, size_t seq, ref R
 	msg.enter((scope const(ubyte)[] bytes) {
 		auto stored = bytes.as!(const(char)[]);
 		auto view = parseRawTaskEnvelope(stored);
-		auto base = references.commit(seq, stored);
+		auto base = references.commit(seq, stored).base;
 		event = view.isUnconfirmed
 			? sequencedUserReceipt(stored.idup, seq, base)
 			: toJson(historyFrame(tid, seq, view.ts, JSONFragment(view.event), base));

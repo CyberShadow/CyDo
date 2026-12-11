@@ -43,7 +43,7 @@ int main(string[] args)
                 streams[frame.stream] = ReferenceIndex(frame.driver);
                 index = frame.stream in streams;
             }
-            auto actual = index.commit(frame.seq, frame.envelope.json);
+            auto actual = index.commit(frame.seq, frame.envelope.json).base;
             frames++;
             void compare(string field, JSONFragment recorded, JSONFragment expected)
             {

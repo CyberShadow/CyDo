@@ -130,6 +130,37 @@ version (unittest)
 	private enum metadata = `{"type":"session/metadata"}`;
 	private enum rawFrame = `{"type":"notice"}`;
 
+	private void assertReplayFactsMatchEvents(ref HistoryStore history)
+	{
+		import std.format : format;
+		import cydo.protocol.references : EventFlag, EventKind;
+
+		bool hasSessionInit;
+		foreach (seq; 0 .. history.length)
+		{
+			HistoryBoundaryEvent event;
+			history[seq].enter((scope const(ubyte)[] bytes) {
+				auto raw = extractEventFromEnvelope(bytes.as!(char[]));
+				if (raw.length)
+					event = jsonParse!HistoryBoundaryEvent(raw);
+			});
+			const facts = history.factsAt(seq);
+			const start = event.type == "item/started";
+			const sessionInit = event.type == "session/init";
+			const description = format("seq %s: %s (%s)", seq, event.type, event.item_type);
+			assert(((facts.flags & EventFlag.nested) != 0) == (event.parent_tool_use_id.length != 0), description);
+			assert((facts.kind == EventKind.userStart) == (start && event.item_type == "user_message"), description);
+			assert((facts.kind == EventKind.assistantStart) == (start && event.item_type != "user_message"), description);
+			assert((facts.kind == EventKind.turnStop) == (event.type == "turn/stop"), description);
+			assert((facts.kind == EventKind.turnResult) == (event.type == "turn/result"), description);
+			assert((facts.kind == EventKind.sessionInit) == sessionInit, description);
+			assert((facts.kind == EventKind.sessionMetadata) == (event.type == "session/metadata"), description);
+			assert(facts.isConversationUser == event.isConversationUser, description);
+			hasSessionInit |= sessionInit;
+		}
+		assert(history.hasSessionInit == hasSessionInit);
+	}
+
 	private HistoryStore windowTestHistory(string[] events...)
 	{
 		HistoryStore history;
@@ -139,6 +170,7 @@ version (unittest)
 			auto envelope = event == rawFrame ? event : `{"tid":1,"ts":42,"event":` ~ event ~ "}";
 			history.appendLive(Data(envelope.representation), null);
 		}
+		assertReplayFactsMatchEvents(history);
 		return history;
 	}
 }
@@ -279,6 +311,7 @@ unittest
 
 	// A one-event budget puts the cut at the user message. A spurious root
 	// stop would make that message eligible, dropping the still-open tool.
+	assertReplayFactsMatchEvents(history);
 	assert(selectReplayWindow(history, 1, 0).start == rootStart);
 }
 
@@ -306,6 +339,7 @@ unittest
 	appendLine(`{"type":"tool.execution_complete","id":"old-done","data":{"toolCallId":"old"}}`);
 	appendLine(`{"type":"tool.execution_start","id":"last-start","data":{"toolCallId":"last"}}`);
 
+	assertReplayFactsMatchEvents(history);
 	assert(selectReplayWindow(history, 1, 0).start == rootStart);
 }
 
@@ -350,6 +384,7 @@ unittest
 					stream.name, frame.seq, Base.wire(actual.anchor).json, frame.anchor_base.json));
 		}
 
+		assertReplayFactsMatchEvents(history);
 		size_t[] starts = [0];
 		foreach (budget; 1 .. history.length)
 			starts ~= selectReplayWindow(history, budget, 0).start;

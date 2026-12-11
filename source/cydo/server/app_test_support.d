@@ -3641,7 +3641,7 @@ version (unittest) package(cydo.server) string[] collectClaudeContext(GatedSubmi
 	fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
 	auto td = &fixture.app.tasks[fixture.tid];
 	string[] context;
-	foreach (ref entry; td.history)
+	foreach (ref const(Data) entry; td.history)
 	{
 		auto envelope = cast(string) entry.toGC();
 		auto event = extractEventFromEnvelope(envelope);
@@ -4947,7 +4947,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		auto rows = app.persistence.loadTasks().find!(row => row.tid == child);
 		assert(!rows.empty && rows.front.status == "failed" && rows.front.resultText == expected);
 		size_t diagnostics;
-		foreach (ref entry; task.history)
+		foreach (ref const(Data) entry; task.history)
 		{
 			auto event = parseRawTaskEnvelope(cast(string) entry.toGC());
 			if (event.isUnconfirmed

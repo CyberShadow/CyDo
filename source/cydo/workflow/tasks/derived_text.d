@@ -17,6 +17,7 @@ import std.string : strip;
 import std.typecons : Nullable;
 import std.utf : byDchar;
 
+import ae.sys.data : Data;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
@@ -303,7 +304,7 @@ public:
 		if (td is null || td.suggestGeneration != capturedGen)
 			return;
 		string[] envelopes;
-		foreach (ref d; td.history)
+		foreach (ref const(Data) d; td.history)
 			envelopes ~= cast(string) d.toGC();
 		auto built = buildSuggestionPrompt(envelopes, host_.loadPromptTemplate(tid, suggestionTemplatePath));
 		if (built.history is null)
@@ -331,7 +332,7 @@ public:
 				mkdir(debugDir);
 
 				string jsonlContent;
-				foreach (ref d; td.history)
+				foreach (ref const(Data) d; td.history)
 					jsonlContent ~= cast(string) d.toGC() ~ "\n";
 				write(debugDir ~ "/context.jsonl", jsonlContent);
 
@@ -468,7 +469,6 @@ unittest
 // in-flight suggestions while its history is being read discards it.
 unittest
 {
-	import ae.sys.data : Data;
 	import std.string : representation;
 	import cydo.domain.tasks.model : Watermark;
 
@@ -560,7 +560,6 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.sys.data : Data;
 	import ae.utils.promise : Promise;
 	import std.algorithm : canFind;
 	import std.file : dirEntries, exists, readText, rmdirRecurse, SpanMode, tempDir;
@@ -868,7 +867,6 @@ unittest
 @("Suggestion requests coalesce across history reload and publish only the latest result")
 unittest
 {
-	import ae.sys.data : Data;
 	import ae.utils.promise : Promise;
 	import std.string : representation;
 	import cydo.runtime.launch.types : ProcessLaunch;
@@ -927,7 +925,6 @@ unittest
 @("Delayed suggestion jobs discard malformed history without starting a request")
 unittest
 {
-	import ae.sys.data : Data;
 	import std.array : replicate;
 	import std.string : representation;
 	import cydo.domain.tasks.model : Watermark;
@@ -958,7 +955,6 @@ unittest
 @("Closing derived text jobs discards pending work and rejects new requests")
 unittest
 {
-	import ae.sys.data : Data;
 	import ae.utils.promise : Promise;
 	import std.string : representation;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -1023,7 +1019,6 @@ unittest
 
 version (unittest) private void testUnavailableDerivedText(bool title)
 {
-	import ae.sys.data : Data;
 	import std.string : representation;
 	import cydo.agent.resolver : TaskAgentState;
 	import cydo.domain.tasks.model : Watermark;

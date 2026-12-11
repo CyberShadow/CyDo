@@ -609,7 +609,7 @@ unittest
 		assert(td.history.isLoaded);
 		size_t prompts;
 		bool firstReply, secondReply;
-		foreach (ref entry; td.history)
+		foreach (ref const(Data) entry; td.history)
 		{
 			auto raw = cast(string) entry.toGC();
 			auto view = parseTaskEnvelope!JSONFragment(raw);

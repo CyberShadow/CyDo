@@ -1992,7 +1992,7 @@ unittest
 	));
 	pipeline.ensureHistoryLoaded(1);
 	ClaudeContextKey[] replayed;
-	foreach (ref entry; replayTask.history)
+	foreach (ref const(Data) entry; replayTask.history)
 		replayed ~= claudeContextKeys(parseJSON(cast(string) entry.toGC())["event"]);
 	assert(replayed == [ClaudeContextKey("attachment", "message", "baseline", "baseline")]);
 

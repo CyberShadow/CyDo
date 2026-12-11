@@ -772,7 +772,7 @@ class HistoryEventPipeline
 					subscribed[socket] = true;
 		foreach (seq; sequences)
 		{
-			auto stored = task.history.replayFrameAt(seq);
+			const stored = task.history.replayFrameAt(seq);
 			auto view = readHistoryEnvelope(stored);
 			auto frame = indexedHistoryFrame(tid, seq, stored, false, task.history.baseAt(seq));
 			WebSocketAdapter origin;
@@ -1392,7 +1392,7 @@ class HistoryEventPipeline
 		const int[int] firstByLastLine = null)
 	{
 		bool userBefore;
-		foreach (i, ref entry; history)
+		foreach (i, ref const(Data) entry; history)
 		{
 			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
@@ -1498,7 +1498,7 @@ class HistoryEventPipeline
 		ws.send(Data(toJson(ErrorMessage("error", message, tid, "request_history")).representation));
 	}
 
-	private Data indexedHistoryFrame(int tid, size_t seq, Data stored, bool replay, Base base)
+	private Data indexedHistoryFrame(int tid, size_t seq, ref const Data stored, bool replay, Base base)
 	{
 		auto view = readHistoryEnvelope(stored);
 		if (view.isUnconfirmed)
@@ -2194,10 +2194,10 @@ private:
 		if (td is null)
 			return;
 		td.visibleTurnAnchors = null;
-		foreach (i, ref entry; td.history)
+		foreach (i, ref const(Data) entry; td.history)
 		{
-			entry.enter((scope ubyte[] bytes) {
-				auto view = parseTaskEnvelope!AnchorProbe(bytes.as!(char[]));
+			entry.enter((scope const(ubyte)[] bytes) {
+				auto view = parseTaskEnvelope!AnchorProbe(bytes.as!(const(char)[]));
 				if (view.isUnconfirmed)
 					return;
 				auto probe = view.event;
@@ -2510,7 +2510,7 @@ unittest
 	// The tool_result must survive translation as an item/result event rather
 	// than being dropped by the (mis)parse as a steering echo.
 	bool sawToolResult = false;
-	foreach (i, ref ev; td.history)
+	foreach (i, ref const(Data) ev; td.history)
 	{
 		auto s = cast(string) ev.toGC();
 		if (s.canFind(`"item/result"`) && s.canFind("tool_result"))
@@ -2620,7 +2620,7 @@ unittest
 	pipeline.ensureHistoryLoaded(tid);
 
 	bool sawQueuedSteering = false;
-	foreach (i, ref ev; td.history)
+	foreach (i, ref const(Data) ev; td.history)
 	{
 		auto s = cast(string) ev.toGC();
 		if (!s.canFind(`"user_message"`) || !s.canFind("queued steering"))
@@ -2633,7 +2633,7 @@ unittest
 	}
 	assert(sawQueuedSteering, "queued steering replay event missing from loaded history");
 	int assistantBoundaries;
-	foreach (i, ref ev; td.history)
+	foreach (i, ref const(Data) ev; td.history)
 	{
 		auto s = cast(string) ev.toGC();
 		assert(td.history.sourceLineAt(i) <= 5, "partial row reached replay");
@@ -2678,7 +2678,7 @@ unittest
 				@JSONOptional HistoryBoundary history_boundary;
 			}
 			string[] order;
-			foreach (i, ref entry; td.history)
+			foreach (i, ref const(Data) entry; td.history)
 			{
 				auto envelope = cast(string) entry.toGC();
 				auto event = jsonParse!ReplayEvent(parseRawTaskEnvelope(envelope).event);
@@ -2741,7 +2741,7 @@ unittest
 			@JSONOptional string uuid;
 		}
 		string[] order;
-		foreach (i, ref entry; td.history)
+		foreach (i, ref const(Data) entry; td.history)
 		{
 			auto event = jsonParse!Event(parseRawTaskEnvelope(cast(string) entry.toGC()).event);
 			if (event.type == "turn/stop" && event.uuid == "msg-1")
@@ -2773,7 +2773,7 @@ unittest
 		pipeline.ensureHistoryLoaded(tid);
 
 		bool confirmed;
-		foreach (ref entry; td.history)
+		foreach (ref const(Data) entry; td.history)
 		{
 			auto event = parseRawTaskEnvelope(cast(string) entry.toGC()).event;
 			confirmed |= event.canFind(`"type":"user_message/consumed"`)
@@ -2978,7 +2978,7 @@ unittest
 	assert(td.history.isLoaded);
 
 	string[] events;
-	foreach (i, ref ev; td.history)
+	foreach (i, ref const(Data) ev; td.history)
 		events ~= cast(string) ev.toGC();
 
 	import std.algorithm : any;
@@ -3056,7 +3056,7 @@ unittest
 		td.history.reset(Watermark.atBytes(getSize(jsonlPath)));
 		pipeline.ensureHistoryLoaded(tid);
 		bool sawLegacy, sawLegacyConfirmation;
-		foreach (i, ref frame; td.history)
+		foreach (i, ref const(Data) frame; td.history)
 		{
 			auto event = parseRawTaskEnvelope(cast(string) frame.toGC()).event;
 			auto type = jsonParse!EventType(event).type;
@@ -3105,7 +3105,7 @@ unittest
 		pipeline.ensureHistoryLoaded(tid);
 		assert(td.history.isLoaded);
 		string[] frames;
-		foreach (ref frame; td.history)
+		foreach (ref const(Data) frame; td.history)
 			frames ~= cast(string) frame.toGC();
 		return frames;
 	}
@@ -3230,7 +3230,7 @@ unittest
 		}
 
 		bool sawRetainedReply, sawPendingY;
-		foreach (i, ref entry; td.history)
+		foreach (i, ref const(Data) entry; td.history)
 		{
 			auto event = jsonParse!ReplayItem(parseRawTaskEnvelope(cast(string) entry.toGC()).event);
 			if (event.type == "user_message/consumed")
@@ -4126,7 +4126,7 @@ unittest
 	string[] boundaries(ref TaskData task)
 	{
 		string[] found;
-		foreach (ref entry; task.history)
+		foreach (ref const(Data) entry; task.history)
 			found ~= (cast(string) entry.toGC()).canFind("history_boundary")
 				? (cast(string) entry.toGC()).canFind("through:t1") ? "t1" : "t2" : "-";
 		return found;
@@ -4255,7 +4255,7 @@ unittest
 	f.pipeline.ensureHistoryLoaded(f.tid);
 	assert(f.task.history.isLoaded);
 	bool found;
-	foreach (ref entry; f.task.history)
+	foreach (ref const(Data) entry; f.task.history)
 	{
 		auto event = jsonParse!HistoryBoundaryEvent(historyEvent(entry));
 		found |= event.type == "item/started" && event.item_type == "tool_use" && event.item_id == "x";
@@ -4484,7 +4484,7 @@ unittest
 	UserMessageMergedEvent[] merges;
 	size_t canonicalIndex;
 	size_t[string] queueIndices;
-	foreach (i, ref event; task.history)
+	foreach (i, ref const(Data) event; task.history)
 	{
 		auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 		auto probe = jsonParse!EventProbe(json);
@@ -4551,7 +4551,7 @@ unittest
 
 		size_t canonicalSeq = size_t.max;
 		size_t mergeSeq = size_t.max;
-		foreach (i, ref event; task.history)
+		foreach (i, ref const(Data) event; task.history)
 		{
 			auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 			auto probe = jsonParse!EventProbe(json);
@@ -4876,7 +4876,7 @@ JSONL");
 	}
 	string[] sequence;
 	size_t confirmationIndex;
-	foreach (i, ref event; task.history)
+	foreach (i, ref const(Data) event; task.history)
 	{
 		auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 		auto probe = jsonParse!EventProbe(json);
@@ -4970,7 +4970,7 @@ unittest
 		size_t diagnostics;
 		string[] observedTypes;
 		string observedUserText;
-		foreach (i, ref event; task.history)
+		foreach (i, ref const(Data) event; task.history)
 		{
 			auto envelope = jsonParse!TaskEventEnvelope(cast(string) event.toGC());
 			auto json = envelope.event.json;
@@ -5337,7 +5337,7 @@ unittest
 		assert(task.history.isLoaded);
 
 		string[] events;
-		foreach (ref entry; task.history)
+		foreach (ref const(Data) entry; task.history)
 		{
 			auto json = parseRawTaskEnvelope(cast(string) entry.toGC()).event;
 			if (jsonParse!EventProbe(json).type == "turn/stop")
@@ -5826,7 +5826,7 @@ unittest
 		SHA256 digest;
 		digest.start();
 		size_t contextIndex, displayIndex;
-		foreach (i, ref entry; task.history)
+		foreach (i, ref const(Data) entry; task.history)
 		{
 			auto raw = cast(string) entry.toGC();
 			auto envelope = parseJSON(raw);

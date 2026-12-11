@@ -1117,7 +1117,7 @@ private:
 		if (anchor.length == 0)
 			return false;
 		bool userBefore;
-		foreach (seq, ref entry; history)
+		foreach (seq, ref const(Data) entry; history)
 		{
 			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {

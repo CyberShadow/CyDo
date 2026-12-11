@@ -26,7 +26,7 @@ import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
-import cydo.protocol.references : PersistedUserIdentities, ReferenceIndex;
+import cydo.protocol.references : EventFacts, EventKind, PersistedUserIdentities, ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -430,6 +430,8 @@ private:
     ReferenceIndex references_;
     bool[string] persistedUserIdentities_;
     int[] base_;
+    EventFacts[] facts_;
+    bool hasSessionInit_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
     int[size_t] mergeBases_;
@@ -465,6 +467,18 @@ public:
             launcherBases_.get(seq, Base.absent), mergeBases_.get(seq, Base.absent));
     }
 
+    EventFacts factsAt(size_t seq) const
+    {
+        return facts_[seq];
+    }
+
+    bool hasSessionInit() const
+    {
+        if (isLoaded)
+            return hasSessionInit_;
+        return anyEvent(envelope => ReferenceIndex.classify(envelope).kind == EventKind.sessionInit);
+    }
+
 private:
     Base indexReference(ref const Data event, string raw)
     {
@@ -472,7 +486,10 @@ private:
         auto seq = history_.length;
         event.enter((scope const(ubyte)[] bytes) {
             PersistedUserIdentities identities;
-            base = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &identities);
+            auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &identities);
+            base = indexed.base;
+            facts_ ~= indexed.facts;
+            hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
             if (identities.primary.length)
                 persistedUserIdentities_[identities.primary] = true;
             foreach (uuid; identities.merged)
@@ -612,7 +629,7 @@ public:
         return history_.length;
     }
 
-    Data replayFrameAt(size_t i)
+    ref const(Data) replayFrameAt(size_t i) const
     {
         assert(isLoaded, "HistoryStore.replayFrameAt requires loaded state");
         return history_[i];
@@ -644,7 +661,7 @@ public:
         return sourceLine_[i];
     }
 
-    int opApply(scope int delegate(size_t, ref Data) dg)
+    int opApply(scope int delegate(size_t, ref const(Data)) dg) const
     {
         assert(isLoaded, "HistoryStore.opApply requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
@@ -653,7 +670,7 @@ public:
         return 0;
     }
 
-    int opApply(scope int delegate(ref Data) dg)
+    int opApply(scope int delegate(ref const(Data)) dg) const
     {
         assert(isLoaded, "HistoryStore.opApply requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
@@ -662,7 +679,7 @@ public:
         return 0;
     }
 
-    int opApplyReverse(scope int delegate(ref Data) dg)
+    int opApplyReverse(scope int delegate(ref const(Data)) dg) const
     {
         assert(isLoaded, "HistoryStore.opApplyReverse requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
@@ -730,7 +747,7 @@ public:
             return;
         }
         assert(history_.length > 0, "replaceLastEvent: no history events");
-        history_[$ - 1] = event;
+        replaceAt(history_.length - 1, event);
     }
 
     /// In-place replace inside loaded history (for backfillHistoryAnchor).
@@ -738,6 +755,10 @@ public:
     void replaceAt(size_t i, Data event)
     {
         assert(isLoaded, "HistoryStore.replaceAt requires loaded state");
+        event.enter((scope const(ubyte)[] bytes) {
+            enforce(ReferenceIndex.classify(cast(const(char)[]) bytes) == facts_[i],
+                "History replacement must preserve event facts");
+        });
         history_[i] = event;
     }
 
@@ -825,6 +846,8 @@ public:
         references_.reset();
         persistedUserIdentities_ = null;
         base_ = null;
+        facts_ = null;
+        hasSessionInit_ = false;
         anchorBases_ = null;
         launcherBases_ = null;
         mergeBases_ = null;
@@ -972,6 +995,7 @@ private:
         assert(history_.length == sourceLine_.length,
                "history/sourceLine length mismatch");
         assert(base_.length == history_.length, "history/base length mismatch");
+        assert(facts_.length == history_.length, "history/facts length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
         if (state_ == State.resourceDeferred || isLoadedResource)
@@ -3864,6 +3888,204 @@ unittest
     live.reload(Watermark.none());
     seq = live.appendLive(delta, null, base);
     assert(seq == 0 && base == Base(Base.missing));
+}
+
+@("History frame access cannot mutate stored bytes or replace a stored slot")
+unittest
+{
+    static assert(!__traits(compiles, (ref HistoryStore history) {
+        history.replayFrameAt(0).unsafeContents[0] = 0;
+    }));
+    static assert(!__traits(compiles, (ref HistoryStore history) {
+        history[0] = Data.init;
+    }));
+    static assert(!__traits(compiles, (ref HistoryStore history) {
+        foreach (seq, ref frame; history)
+            frame = Data.init;
+    }));
+    static assert(!__traits(compiles, (ref HistoryStore history) {
+        foreach (ref frame; history)
+            frame = Data.init;
+    }));
+    static assert(!__traits(compiles, (ref HistoryStore history) {
+        foreach_reverse (ref frame; history)
+            frame = Data.init;
+    }));
+}
+
+@("History facts survive streaming delta coalescing")
+unittest
+{
+    import cydo.protocol.references : EventFlag;
+
+    HistoryStore history;
+    history.reset(Watermark.none());
+    history.appendLive(Data(`{"event":{"type":"item/started","item_type":"text","item_id":"item","parent_tool_use_id":"tool"}}`), null);
+    const seq = history.appendLive(Data(`{"event":{"type":"item/delta","item_id":"item","parent_tool_use_id":"tool","content":"a"}}`), null);
+    const facts = history.factsAt(seq);
+    assert(facts.kind == EventKind.other && facts.flags == EventFlag.nested);
+
+    enum coalesced = `{"event":{"type":"item/delta","item_id":"item","parent_tool_use_id":"tool","content":"ab"}}`;
+    history.replaceLastEvent(Data(coalesced));
+    assert(cast(string) history[seq].unsafeContents == coalesced);
+    assert(history.factsAt(seq) == facts);
+}
+
+@("History facts survive boundary backfill and reject a different event kind")
+unittest
+{
+    import std.exception : assertThrown;
+
+    HistoryStore history;
+    history.reset(Watermark.none());
+    const seq = history.appendLive(Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"user"}}`), null);
+    history.appendLive(Data(`{"event":{"type":"turn/stop"}}`), null);
+    const facts = history.factsAt(seq);
+    assert(facts.isConversationUser);
+
+    enum backfilled = `{"event":{"type":"item/started","item_type":"user_message","uuid":"user","history_boundary":{"anchor":"native","kind":"user"},"native_uuid_ambiguous":true}}`;
+    history.replaceAt(seq, Data(backfilled));
+    assert(cast(string) history[seq].unsafeContents == backfilled);
+    assert(history.factsAt(seq) == facts);
+
+    assertThrown(history.replaceAt(seq, Data(`{"event":{"type":"session/init"}}`)));
+    assertThrown(history.replaceLastEvent(Data(`{"event":{"type":"turn/result"}}`)));
+    assert(cast(string) history[seq].unsafeContents == backfilled);
+    assert(history.factsAt(seq) == facts);
+    assert(history.factsAt(1).kind == EventKind.turnStop);
+    assert(!history.hasSessionInit);
+}
+
+@("History install indexes amended pending events and omits skipped events")
+unittest
+{
+    enum skipped = `{"event":{"type":"session/init"}}`;
+    auto prefix = Data(`{"event":{"type":"session/metadata"}}`);
+    auto amended = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"user"}}`);
+    HistoryStore buffered;
+    buffered.reset(Watermark.driverServed());
+    assert(!buffered.hasSessionInit);
+    buffered.appendLive(Data(skipped), null);
+    buffered.appendLive(Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"user","pending":true}}`), null);
+    assert(buffered.hasSessionInit);
+    const generation = buffered.beginDriverLoad();
+    buffered.amendPending((ref Data event) {
+        event = amended;
+        return true;
+    });
+
+    LoadedHistory loaded;
+    loaded.history ~= prefix;
+    import std.algorithm.mutation : move;
+    buffered.completeDriverLoad(generation, move(loaded), 0, envelope => envelope == skipped);
+
+    HistoryStore clean;
+    clean.reset(Watermark.none());
+    clean.appendLive(prefix, null);
+    clean.appendLive(amended, null);
+    assert(buffered.length == clean.length);
+    foreach (seq; 0 .. clean.length)
+        assert(buffered.factsAt(seq) == clean.factsAt(seq));
+    assert(buffered.factsAt(1).isConversationUser);
+    assert(!buffered.hasSessionInit && !clean.hasSessionInit);
+}
+
+@("Resource history indexes installed feeds and retained diagnostics across resets")
+unittest
+{
+    import std.exception : assertThrown;
+    import std.string : representation;
+    import cydo.agent.contract : TaskHistoryResolution;
+
+    enum metadata = `{"event":{"type":"session/metadata"}}`;
+    enum initEvent = `{"event":{"type":"session/init"}}`;
+    enum pendingUser = `{"event":{"type":"item/started","item_type":"user_message","pending":true}}`;
+    enum user = `{"event":{"type":"item/started","item_type":"user_message"}}`;
+    enum close = `{"event":{"type":"turn/stop"}}`;
+    enum diagnostic = `{"event":{"type":"cydo/task_diagnostic","subject":"resource"}}`;
+    enum liveDiagnostic = `{"event":{"type":"cydo/task_diagnostic","subject":"mirror"}}`;
+    auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
+
+    foreach (discardPending; [false, true])
+    {
+        HistoryStore history;
+        history.resetResource(resolution);
+        auto generation = history.generation;
+        assert(history.appendLive(Data(initEvent.representation), null) == size_t.max);
+        assert(history.appendLive(Data(pendingUser.representation), null) == size_t.max);
+        history.amendPending((ref Data event) {
+            event = Data(user.representation);
+            return true;
+        });
+        assert(history.hasSessionInit && history.facts_.length == 0);
+
+        size_t seq;
+        assert(history.retainResourceDiagnostic(new Object, Data(diagnostic.representation), null, seq));
+        assert(seq == size_t.max && history.facts_.length == 0);
+        LoadedHistory loaded, feeds;
+        loaded.history ~= Data(metadata.representation);
+        feeds.history ~= Data(close.representation);
+        assert(history.installResource(generation, loaded, null, 0, discardPending, feeds,
+            recheck: !discardPending));
+        assert(history.needsResourceRecheck == !discardPending);
+        assert(history.hasSessionInit == !discardPending);
+
+        assert(history.retainResourceDiagnostic(new Object, Data(liveDiagnostic.representation), null, seq));
+        assert(seq == history.length - 1);
+        auto expected = discardPending
+            ? [metadata, close, diagnostic, liveDiagnostic]
+            : [metadata, initEvent, user, close, diagnostic, liveDiagnostic];
+        assert(history.length == expected.length);
+        foreach (i, event; expected)
+            assert(history.factsAt(i) == ReferenceIndex.classify(event));
+
+        history.replaceAt(0, Data(metadata.representation));
+        history.replaceLastEvent(Data(liveDiagnostic.representation));
+        assertThrown(history.replaceAt(0, Data(initEvent.representation)));
+        assertThrown(history.replaceLastEvent(Data(close.representation)));
+        assert(history.factsAt(0).kind == EventKind.sessionMetadata);
+        assert(history.factsAt(seq).kind == EventKind.other);
+
+        history.resetResource(resolution, recheck: !discardPending);
+        assert(!history.isLoaded && !history.hasSessionInit && history.facts_.length == 0);
+        assert(!history.installResource(generation, loaded, null, 0, false, feeds));
+        assert(history.facts_.length == 0);
+        LoadedHistory empty;
+        assert(history.installResource(history.generation, empty, null, 0, false, empty));
+        assert(history.length == 2 && !history.hasSessionInit);
+        assert(history.factsAt(0) == ReferenceIndex.classify(diagnostic));
+        assert(history.factsAt(1) == ReferenceIndex.classify(liveDiagnostic));
+    }
+}
+
+@("History reload rebuilds facts for retained receipts and diagnostics")
+unittest
+{
+    auto receipt = Data(`{"unconfirmedUserEvent":{},"browser_nonce":"client"}`);
+    auto diagnostic = Data(`{"event":{"type":"cydo/task_diagnostic","subject":"diagnostic"}}`);
+    HistoryStore history;
+    history.reset(Watermark.atBytes(1));
+    history.appendLive(receipt, null, true);
+    history.appendLive(diagnostic, null, false, true);
+    history.load((ulong) {
+        LoadedHistory loaded;
+        loaded.history ~= Data(`{"event":{"type":"session/init"}}`);
+        return loaded;
+    });
+    assert(history.hasSessionInit);
+
+    history.reload(Watermark.none());
+    HistoryStore clean;
+    clean.reset(Watermark.none());
+    clean.appendLive(receipt, null);
+    clean.appendLive(diagnostic, null);
+    assert(history.length == clean.length);
+    foreach (seq; 0 .. clean.length)
+    {
+        assert(cast(string) history[seq].unsafeContents == cast(string) clean[seq].unsafeContents);
+        assert(history.factsAt(seq) == clean.factsAt(seq));
+    }
+    assert(!history.hasSessionInit);
 }
 
 @("History reset and reload restore the configured driver before replaying events")

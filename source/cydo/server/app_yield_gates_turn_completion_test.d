@@ -3063,7 +3063,7 @@ unittest
 		task.history.reset(watermarkFromPath(access.path));
 		app.historyPipeline.ensureHistoryLoaded(owner);
 		bool found;
-		foreach (i, ref event; task.history)
+		foreach (i, ref const(Data) event; task.history)
 		{
 			auto raw = task.history.rawAt(i);
 			if (!raw.length)
@@ -3201,7 +3201,7 @@ unittest
 	app.historyPipeline.ensureHistoryLoaded(view);
 	bool contains(int tid, string text)
 	{
-		foreach (ref event; app.tasks[tid].history)
+		foreach (ref const(Data) event; app.tasks[tid].history)
 			if ((cast(string) event.toGC()).canFind(text))
 				return true;
 		return false;

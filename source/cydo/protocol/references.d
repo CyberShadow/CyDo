@@ -13,6 +13,33 @@ import std.typecons : Nullable, nullable;
     string uuid, type;
 }
 
+enum EventKind : ubyte
+{
+    other, userStart, assistantStart, turnStop, turnResult, sessionInit, sessionMetadata
+}
+
+enum EventFlag : ubyte
+{
+    nested = 1 << 0,
+    meta = 1 << 1,
+    synthetic = 1 << 2,
+    sidechain = 1 << 3,
+    pending = 1 << 4,
+}
+
+struct EventFacts
+{
+    EventKind kind;
+    ubyte flags;
+
+    bool isConversationUser() const
+    {
+        return kind == EventKind.userStart && flags == 0;
+    }
+}
+
+static assert(EventFacts.sizeof == 2);
+
 @JSONPartial private struct Probe
 {
     string type, item_type, item_id, tool_use_id, task_id, run_id;
@@ -21,9 +48,9 @@ import std.typecons : Nullable, nullable;
     string consumed_as, agent, setup_anchor;
     ContextTarget owner;
     NoticeProbe notice;
-    bool pending, is_replay, is_sidechain, is_meta, native_uuid_ambiguous;
+    bool pending, is_replay, is_sidechain, is_meta, is_synthetic, native_uuid_ambiguous;
 
-    string parentScope() const
+    string parentScope() const pure
     {
         if (parent_tool_use_id.isNull) return null;
         auto parent = parent_tool_use_id.get;
@@ -37,6 +64,28 @@ import std.typecons : Nullable, nullable;
     Probe event;
     JSONFragment unconfirmedUserEvent;
     string browser_nonce, native_uuid, correlation_id;
+}
+
+private EventFacts eventFacts(ref const Probe event) pure
+{
+    EventKind kind;
+    switch (event.type)
+    {
+    case "item/started":
+        kind = event.item_type == "user_message" ? EventKind.userStart : EventKind.assistantStart;
+        break;
+    case "turn/stop": kind = EventKind.turnStop; break;
+    case "turn/result": kind = EventKind.turnResult; break;
+    case "session/init": kind = EventKind.sessionInit; break;
+    case "session/metadata": kind = EventKind.sessionMetadata; break;
+    default: break;
+    }
+    return EventFacts(kind, cast(ubyte)(
+        (event.parentScope.length ? EventFlag.nested : 0)
+        | (event.is_meta ? EventFlag.meta : 0)
+        | (event.is_synthetic ? EventFlag.synthetic : 0)
+        | (event.is_sidechain ? EventFlag.sidechain : 0)
+        | (event.pending ? EventFlag.pending : 0)));
 }
 
 package(cydo) struct PersistedUserIdentities
@@ -469,12 +518,32 @@ struct ReferenceIndex
         return Base(missing);
     }
 
-    Base commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
+    struct CommitResult
+    {
+        Base base;
+        EventFacts facts;
+    }
+
+    static EventFacts classify(scope const(char)[] raw)
+    {
+        if (raw.length == 0 || raw[0] != '{') return EventFacts.init;
+        auto envelope = jsonParse!Envelope(raw);
+        return eventFacts(envelope.event);
+    }
+
+    CommitResult commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
         scope PersistedUserIdentities* identities = null)
     {
         // HistoryStore also accepts opaque entries in its unit fixtures.
-        if (raw.length == 0 || raw[0] != '{') return Base.init;
+        if (raw.length == 0 || raw[0] != '{') return CommitResult.init;
         auto envelope = jsonParse!Envelope(raw);
+        return CommitResult(commitEnvelope(seq, envelope, indexRawUser, identities),
+            eventFacts(envelope.event));
+    }
+
+    private Base commitEnvelope(size_t seq, Envelope envelope, bool indexRawUser,
+        scope PersistedUserIdentities* identities)
+    {
         auto event = envelope.event;
         // Canonical events take precedence for identity lookup, even when a
         // receipt is also present. Display references keep their own precedence.
@@ -673,6 +742,68 @@ struct ReferenceIndex
     }
 }
 
+@("Replay facts classify event kinds independently of display references")
+unittest
+{
+    static struct Case { string raw; EventKind kind; }
+    Case[] cases = [
+        Case(`{"event":{"type":"item/started","item_type":"user_message"}}`, EventKind.userStart),
+        Case(`{"event":{"type":"item/started","item_type":"tool_use"}}`, EventKind.assistantStart),
+        Case(`{"event":{"type":"item/started"}}`, EventKind.assistantStart),
+        Case(`{"event":{"type":"turn/stop"}}`, EventKind.turnStop),
+        Case(`{"event":{"type":"turn/result"}}`, EventKind.turnResult),
+        Case(`{"event":{"type":"session/init"}}`, EventKind.sessionInit),
+        Case(`{"event":{"type":"session/metadata"}}`, EventKind.sessionMetadata),
+        Case(`{"event":{"type":"session/init"},"unconfirmedUserEvent":{}}`, EventKind.sessionInit),
+        Case(`{"unconfirmedUserEvent":{"type":"session/init","pending":true}}`, EventKind.other),
+        Case(`{"type":"session/init"}`, EventKind.other),
+        Case("opaque", EventKind.other),
+        Case(`{"event":{"type":"item/started","item_type":"text","text":"` ~ "\xFF" ~ `"}}`,
+            EventKind.assistantStart),
+    ];
+    ReferenceIndex index;
+    foreach (seq, test; cases)
+    {
+        const expected = EventFacts(test.kind, 0);
+        const facts = ReferenceIndex.classify(test.raw);
+        assert(facts == expected, test.raw);
+        assert(index.commit(seq, test.raw).facts == expected, test.raw);
+        assert(facts.isConversationUser == (test.kind == EventKind.userStart), test.raw);
+    }
+}
+
+@("Replay facts retain each conversation user exclusion flag")
+unittest
+{
+    static struct Case { string fields; ubyte flags; }
+    Case[] cases = [
+        Case(`"parent_tool_use_id":"tool"`, EventFlag.nested),
+        Case(`"is_meta":true`, EventFlag.meta),
+        Case(`"is_synthetic":true`, EventFlag.synthetic),
+        Case(`"is_sidechain":true`, EventFlag.sidechain),
+        Case(`"pending":true`, EventFlag.pending),
+        Case(`"is_meta":true,"is_synthetic":true,"pending":true`,
+            EventFlag.meta | EventFlag.synthetic | EventFlag.pending),
+        Case(`"parent_tool_use_id":"","is_meta":false,"pending":false`, 0),
+        Case(`"parent_tool_use_id":null`, 0),
+    ];
+    ReferenceIndex index;
+    foreach (seq, test; cases)
+    {
+        auto raw = `{"event":{"type":"item/started","item_type":"user_message",` ~ test.fields ~ "}}";
+        const expected = EventFacts(EventKind.userStart, test.flags);
+        const facts = ReferenceIndex.classify(raw);
+        assert(facts == expected, raw);
+        assert(index.commit(seq, raw).facts == expected, raw);
+        assert(facts.isConversationUser == (test.flags == 0), raw);
+    }
+
+    enum nested = `{"event":{"type":"item/started","item_type":"text","parent_tool_use_id":"tool"}}`;
+    const expected = EventFacts(EventKind.assistantStart, EventFlag.nested);
+    assert(ReferenceIndex.classify(nested) == expected);
+    assert(index.commit(cases.length, nested).facts == expected);
+}
+
 @("Item references resolve to the original start until abandonment or a different row")
 unittest
 {
@@ -680,7 +811,7 @@ unittest
     size_t seq;
     auto commit(string event)
     {
-        return index.commit(seq++, `{"event":` ~ event ~ "}").primary;
+        return index.commit(seq++, `{"event":` ~ event ~ "}").base.primary;
     }
     auto start = `{"type":"item/started","item_type":"tool_use","item_id":"tool"}`;
     auto mutation(string type)
@@ -716,12 +847,12 @@ unittest
     size_t seq;
     auto commit(string event)
     {
-        return index.commit(seq++, `{"event":` ~ event ~ "}").primary;
+        return index.commit(seq++, `{"event":` ~ event ~ "}").base.primary;
     }
     auto notify(string run)
     {
         return index.commit(seq++, `{"event":{"type":"task/notification","task_id":"a","run_id":"`
-            ~ run ~ `","tool_use_id":"launcher"}}`);
+            ~ run ~ `","tool_use_id":"launcher"}}`).base;
     }
     assert(notify("old") == Base(Base.missing, Base.absent, Base.missing));
     assert(commit(`{"type":"task/updated","task_id":"a","run_id":"old","status":"running"}`) == Base.missing);
@@ -744,18 +875,18 @@ unittest
 unittest
 {
     ReferenceIndex index;
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`) == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"echo","consumed_as":"cancelled"}}`) == Base(1));
-    assert(index.commit(3, `{"event":{"type":"user_message/consumed","uuid":"echo"}}`) == Base(Base.missing));
-    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true}}`) == Base.init);
-    assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"canon"}}`) == Base(4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1"}}`) == Base(Base.missing));
-    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canon"}}`) == Base(Base.missing));
-    assert(index.commit(8, `{"event":{"type":"user_message/merged","uuid":"missing","merged_uuids":["extra"]}}`) == Base(Base.missing));
-    assert(index.commit(9, `{"event":{"type":"user_message/merged","uuid":"canon","merged_uuids":["extra"]}}`) == Base(7));
-    assert(index.commit(10, `{"event":{"type":"item/started","item_type":"user_message","uuid":"extra"}}`) == Base(7, Base.absent, Base.absent, 9));
-    assert(index.commit(11, `{"event":{"type":"user_message/consumed","uuid":"extra"}}`) == Base(Base.missing));
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"echo","consumed_as":"cancelled"}}`).base == Base(1));
+    assert(index.commit(3, `{"event":{"type":"user_message/consumed","uuid":"echo"}}`).base == Base(Base.missing));
+    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true}}`).base == Base.init);
+    assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"canon"}}`).base == Base(4));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1"}}`).base == Base(Base.missing));
+    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canon"}}`).base == Base(Base.missing));
+    assert(index.commit(8, `{"event":{"type":"user_message/merged","uuid":"missing","merged_uuids":["extra"]}}`).base == Base(Base.missing));
+    assert(index.commit(9, `{"event":{"type":"user_message/merged","uuid":"canon","merged_uuids":["extra"]}}`).base == Base(7));
+    assert(index.commit(10, `{"event":{"type":"item/started","item_type":"user_message","uuid":"extra"}}`).base == Base(7, Base.absent, Base.absent, 9));
+    assert(index.commit(11, `{"event":{"type":"user_message/consumed","uuid":"extra"}}`).base == Base(Base.missing));
 }
 
 @("Pending replay starts do not replace a stored user row")
@@ -763,9 +894,9 @@ unittest
 {
     ReferenceIndex index;
     index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`);
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","browser_nonce":"client","pending":true,"is_replay":true}}`) == Base.init);
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","correlation_id":"client"}}`) == Base(0));
-    assert(index.commit(3, `{"event":{"type":"user_message/consumed","uuid":"pending"}}`) == Base(1));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","browser_nonce":"client","pending":true,"is_replay":true}}`).base == Base.init);
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","correlation_id":"client"}}`).base == Base(0));
+    assert(index.commit(3, `{"event":{"type":"user_message/consumed","uuid":"pending"}}`).base == Base(1));
 }
 
 @("Context references distinguish the owner, the setup anchor and an absent anchor")
@@ -773,11 +904,11 @@ unittest
 {
     ReferenceIndex index;
     auto context = `{"event":{"type":"agent/context","owner":{"kind":"tool","id":"tool"},"setup_anchor":"user"}}`;
-    assert(index.commit(0, context) == Base(Base.missing, Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"user"}}`) == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`) == Base.init);
-    assert(index.commit(3, context) == Base(2, 1));
-    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"user"}}}`) == Base(1));
+    assert(index.commit(0, context).base == Base(Base.missing, Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"user"}}`).base == Base(Base.missing));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`).base == Base.init);
+    assert(index.commit(3, context).base == Base(2, 1));
+    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"user"}}}`).base == Base(1));
 }
 
 @("Interleaved item starts reuse the original block in each streaming row")
@@ -787,10 +918,10 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"shared"}}`);
     index.commit(1, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"shared","parent_tool_use_id":"b"}}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"shared"}}`);
-    assert(index.commit(3, `{"event":{"type":"item/delta","item_id":"shared"}}`) == Base(0));
-    assert(index.commit(4, `{"event":{"type":"item/abandoned","item_id":"shared"}}`) == Base(0));
+    assert(index.commit(3, `{"event":{"type":"item/delta","item_id":"shared"}}`).base == Base(0));
+    assert(index.commit(4, `{"event":{"type":"item/abandoned","item_id":"shared"}}`).base == Base(0));
     index.commit(5, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"shared","parent_tool_use_id":"b"}}`);
-    assert(index.commit(6, `{"event":{"type":"item/delta","item_id":"shared"}}`) == Base(1));
+    assert(index.commit(6, `{"event":{"type":"item/delta","item_id":"shared"}}`).base == Base(1));
 }
 
 @("Consumption resolves nested users and cancellation removes context targets")
@@ -798,13 +929,13 @@ unittest
 {
     ReferenceIndex index;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"nested","parent_tool_use_id":"tool","pending":true}}`);
-    assert(index.commit(1, `{"event":{"type":"user_message/consumed","uuid":"nested","consumed_as":"cancelled"}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"nested"}}`) == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"user_message/consumed","uuid":"nested","consumed_as":"cancelled"}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"nested"}}`).base == Base(Base.missing));
 
     index = ReferenceIndex.init;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","pending":true}}`);
     index.commit(1, `{"event":{"type":"user_message/consumed","uuid":"pending","consumed_as":"cancelled"}}`);
-    assert(index.commit(2, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"pending"},"setup_anchor":"pending"}}`)
+    assert(index.commit(2, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"pending"},"setup_anchor":"pending"}}`).base
         == Base(Base.missing, Base.missing));
 }
 
@@ -815,11 +946,11 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`);
     index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"shared"}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"queued","browser_nonce":"shared","pending":true}}`);
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"shared"}}`) == Base(2));
-    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"echo"},"setup_anchor":"queued"}}`)
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"shared"}}`).base == Base(2));
+    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"echo"},"setup_anchor":"queued"}}`).base
         == Base(3, Base.missing));
-    assert(index.commit(5, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`) == Base(3));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`) == Base(1));
+    assert(index.commit(5, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`).base == Base(3));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`).base == Base(1));
 }
 
 @("Merge requires a confirmed canonical echo and removes every matching member")
@@ -831,9 +962,9 @@ unittest
     index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical","pending":true}}`);
     index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"one","browser_nonce":"member","pending":true}}`);
     index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"two","browser_nonce":"member","pending":true}}`);
-    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","canonical"]}}`) == Base(Base.missing));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"canonical","correlation_id":"canonical"}}`) == Base(Base.missing));
-    assert(index.commit(7, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"one"},"setup_anchor":"two"}}`)
+    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","canonical"]}}`).base == Base(Base.missing));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"canonical","correlation_id":"canonical"}}`).base == Base(Base.missing));
+    assert(index.commit(7, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"one"},"setup_anchor":"two"}}`).base
         == Base(Base.missing, Base.missing));
 }
 
@@ -844,14 +975,14 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"nested","parent_tool_use_id":"tool"}}`);
     index.commit(1, `{"event":{"type":"turn/result","parent_tool_use_id":"tool"}}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"nested","parent_tool_use_id":"tool"}}`);
-    assert(index.commit(3, `{"event":{"type":"item/delta","item_id":"nested"}}`) == Base(0));
+    assert(index.commit(3, `{"event":{"type":"item/delta","item_id":"nested"}}`).base == Base(0));
     index.commit(4, `{"event":{"type":"turn/stop","uuid":"orphan"}}`);
     index.commit(5, `{"event":{"type":"turn/stop","uuid":"closed","parent_tool_use_id":"tool"}}`);
-    assert(index.commit(6, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"closed"},"setup_anchor":"orphan"}}`)
+    assert(index.commit(6, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"closed"},"setup_anchor":"orphan"}}`).base
         == Base(0, Base.missing));
     import std.exception : assertThrown;
-    assertThrown(index.commit(7, `{"event":{"type":"item/abandoned","item_id":"nested"}}`));
-    assert(index.commit(8, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"closed"}}}`)
+    assertThrown(index.commit(7, `{"event":{"type":"item/abandoned","item_id":"nested"}}`).base);
+    assert(index.commit(8, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"closed"}}}`).base
         == Base(0));
 }
 
@@ -863,33 +994,33 @@ unittest
     index.commit(1, `{"event":{"type":"agent/notice","uuid":"shared"}}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"shared","pending":true}}`);
     auto context = `{"event":{"type":"agent/context","owner":{"kind":"message","id":"shared"}}}`;
-    assert(index.commit(3, context) == Base(1));
+    assert(index.commit(3, context).base == Base(1));
     index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"shared","is_meta":true,"pending":true}}`);
-    assert(index.commit(5, context) == Base(4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"shared","consumed_as":"cancelled"}}`) == Base(2));
-    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"shared","consumed_as":"cancelled"}}`) == Base(4));
-    assert(index.commit(8, context) == Base(1));
+    assert(index.commit(5, context).base == Base(4));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"shared","consumed_as":"cancelled"}}`).base == Base(2));
+    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"shared","consumed_as":"cancelled"}}`).base == Base(4));
+    assert(index.commit(8, context).base == Base(1));
     index.commit(9, `{"event":{"type":"item/abandoned","item_id":"reply"}}`);
-    assert(index.commit(10, context) == Base(1));
+    assert(index.commit(10, context).base == Base(1));
 }
 
 @("A receipt naming an existing row returns that row and creates nothing")
 unittest
 {
     auto index = ReferenceIndex("codex");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client","correlation_id":"original"}`) == Base(Base.missing));
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"client","agent_acked":true,"correlation_id":"changed"}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","correlation_id":"original"}}`) == Base(0));
-    assert(index.commit(3, `{"unconfirmedUserEvent":{}}`) == Base.init);
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client","correlation_id":"original"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"client","agent_acked":true,"correlation_id":"changed"}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","correlation_id":"original"}}`).base == Base(0));
+    assert(index.commit(3, `{"unconfirmedUserEvent":{}}`).base == Base.init);
 }
 
 @("A receipt after its echo names the echo")
 unittest
 {
     auto index = ReferenceIndex("codex");
-    assert(index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","correlation_id":"client"}}`) == Base(Base.missing));
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"client","correlation_id":"client"}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"echo","consumed_as":"steering"}}`) == Base(0));
+    assert(index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","correlation_id":"client"}}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"client","correlation_id":"client"}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"echo","consumed_as":"steering"}}`).base == Base(0));
 }
 
 @("The configured Claude and Codex drivers resolve receipts without a stored init")
@@ -900,12 +1031,12 @@ unittest
     auto codexEcho = `{"event":{"type":"item/started","item_type":"user_message","correlation_id":"correlated"}}`;
 
     auto claude = ReferenceIndex("claude");
-    assert(claude.commit(0, receipt) == Base(Base.missing));
-    assert(claude.commit(1, claudeEcho) == Base(0));
+    assert(claude.commit(0, receipt).base == Base(Base.missing));
+    assert(claude.commit(1, claudeEcho).base == Base(0));
 
     auto codex = ReferenceIndex("codex");
-    assert(codex.commit(0, receipt) == Base(Base.missing));
-    assert(codex.commit(1, codexEcho) == Base(0));
+    assert(codex.commit(0, receipt).base == Base(Base.missing));
+    assert(codex.commit(1, codexEcho).base == Base(0));
 }
 
 @("Repeated submissions sharing a nonce resolve and leave in display order")
@@ -916,10 +1047,10 @@ unittest
     auto cancel = `{"event":{"type":"user_message/consumed","consumed_as":"cancelled","correlation_id":"shared"}}`;
     enum count = 2048;
     foreach (seq; 0 .. count)
-        assert(index.commit(seq, pending) == Base.init);
+        assert(index.commit(seq, pending).base == Base.init);
     foreach (seq; 0 .. count)
-        assert(index.commit(count + seq, cancel) == Base(seq));
-    assert(index.commit(2 * count, cancel) == Base(Base.missing));
+        assert(index.commit(count + seq, cancel).base == Base(seq));
+    assert(index.commit(2 * count, cancel).base == Base(Base.missing));
 }
 
 @("Merge removes each row sharing overlapping aliases and preserves the canonical row")
@@ -929,18 +1060,18 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical","native_submission_uuid":"alias"}}`);
     index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member","browser_nonce":"alias"}}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"other","browser_nonce":"alias"}}`);
-    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","alias","other"]}}`) == Base(0));
-    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"canonical"},"setup_anchor":"other"}}`) == Base(0, Base.missing));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"other"}}`) == Base(0, Base.absent, Base.absent, 3));
+    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","alias","other"]}}`).base == Base(0));
+    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"canonical"},"setup_anchor":"other"}}`).base == Base(0, Base.missing));
+    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"other"}}`).base == Base(0, Base.absent, Base.absent, 3));
 }
 
 @("Ambiguous Claude transcript UUIDs do not resolve an unbound browser nonce")
 unittest
 {
     auto index = ReferenceIndex("claude");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`) == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"client","native_uuid_ambiguous":true}}`) == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"remapped","browser_nonce":"client"}}`) == Base(0));
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"client","native_uuid_ambiguous":true}}`).base == Base(Base.missing));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"remapped","browser_nonce":"client"}}`).base == Base(0));
 }
 
 @("Claude merge removes the member identified by the live echo UUID")
@@ -948,54 +1079,54 @@ unittest
 {
     // Claude 2.1.330 uses the submitted UUID on the member's stdout echo.
     ReferenceIndex index = ReferenceIndex("claude");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"member","native_uuid":"member"}`) == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member","browser_nonce":"member","is_replay":true}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`) == Base(Base.missing));
-    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`) == Base(2));
-    assert(index.commit(4, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"removed"}}`) == Base(Base.missing));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`) == Base(2, Base.absent, Base.absent, 3));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"steering"}}`) == Base(Base.missing));
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"member","native_uuid":"member"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member","browser_nonce":"member","is_replay":true}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
+    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`).base == Base(2));
+    assert(index.commit(4, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"removed"}}`).base == Base(Base.missing));
+    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base == Base(2, Base.absent, Base.absent, 3));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"steering"}}`).base == Base(Base.missing));
 }
 
 @("A late Claude member stays suppressed when a distinct earlier echo survives")
 unittest
 {
     auto index = ReferenceIndex("claude");
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","native_uuid":"M"}`) == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"E","browser_nonce":"n","is_replay":true}}`) == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"C","is_replay":true}}`) == Base(Base.missing));
-    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"C","merged_uuids":["M"]}}`) == Base(3));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"M"}}`) == Base(3, Base.absent, Base.absent, 4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"M"}}`) == Base(Base.missing));
-    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"E"}}`) == Base(2));
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","native_uuid":"M"}`).base == Base(Base.missing));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"E","browser_nonce":"n","is_replay":true}}`).base == Base(1));
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"C","is_replay":true}}`).base == Base(Base.missing));
+    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"C","merged_uuids":["M"]}}`).base == Base(3));
+    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"M"}}`).base == Base(3, Base.absent, Base.absent, 4));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"M"}}`).base == Base(Base.missing));
+    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"E"}}`).base == Base(2));
 }
 
 @("Steering changes the echo lookup identity while retaining the opening merge identity")
 unittest
 {
     auto index = ReferenceIndex("claude");
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","native_submission_uuid":"wire","pending":true}}`) == Base.init);
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"first","native_uuid":"steered","consumed_as":"steering"}}`) == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`) == Base(Base.missing));
-    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["steered"]}}`) == Base(3));
-    assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"first"}}`) == Base(1));
-    assert(index.commit(6, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["wire"]}}`) == Base(3));
-    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"first"}}`) == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","native_submission_uuid":"wire","pending":true}}`).base == Base.init);
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"first","native_uuid":"steered","consumed_as":"steering"}}`).base == Base(1));
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
+    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["steered"]}}`).base == Base(3));
+    assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"first"}}`).base == Base(1));
+    assert(index.commit(6, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["wire"]}}`).base == Base(3));
+    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"first"}}`).base == Base(Base.missing));
 }
 
 @("Merge ignores receipt and merge identities that a replacement did not carry")
 unittest
 {
     auto index = ReferenceIndex("claude");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client","native_uuid":"receipt-alias"}`) == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member-echo","browser_nonce":"client"}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/merged","uuid":"member-echo","merged_uuids":["previous-member"]}}`) == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"member-echo"}}`) == Base(1));
-    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`) == Base(Base.missing));
-    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["receipt-alias","previous-member","client"]}}`) == Base(4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"replacement","consumed_as":"removed"}}`) == Base(3));
-    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"previous-member"}}`) == Base(4, Base.absent, Base.absent, 5));
-    assert(index.commit(8, `{"event":{"type":"user_message/consumed","uuid":"previous-member","consumed_as":"steering"}}`) == Base(Base.missing));
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client","native_uuid":"receipt-alias"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member-echo","browser_nonce":"client"}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"user_message/merged","uuid":"member-echo","merged_uuids":["previous-member"]}}`).base == Base(1));
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"member-echo"}}`).base == Base(1));
+    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
+    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["receipt-alias","previous-member","client"]}}`).base == Base(4));
+    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"replacement","consumed_as":"removed"}}`).base == Base(3));
+    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"previous-member"}}`).base == Base(4, Base.absent, Base.absent, 5));
+    assert(index.commit(8, `{"event":{"type":"user_message/consumed","uuid":"previous-member","consumed_as":"steering"}}`).base == Base(Base.missing));
 }
 
 @("Run updates name an owner independent of patch fields")
@@ -1005,30 +1136,30 @@ unittest
     index.commit(0, `{"event":{"type":"task/started","task_id":"standalone"}}`);
     index.commit(1, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"launcher"}}`);
     index.commit(2, `{"event":{"type":"task/started","task_id":"native","tool_use_id":"launcher"}}`);
-    assert(index.commit(3, `{"event":{"type":"task/updated","task_id":"standalone","is_backgrounded":true}}`)
+    assert(index.commit(3, `{"event":{"type":"task/updated","task_id":"standalone","is_backgrounded":true}}`).base
         == Base(0));
-    assert(index.commit(4, `{"event":{"type":"task/updated","task_id":"native","is_backgrounded":true}}`) == Base(1));
-    assert(index.commit(5, `{"event":{"type":"task/updated","task_id":"native","extras":{}}}`) == Base(1));
-    assert(index.commit(6, `{"event":{"type":"task/updated","task_id":"native","is_backgrounded":false}}`) == Base(1));
-    assert(index.commit(7, `{"event":{"type":"task/updated","task_id":"standalone","extras":{"progress":0}}}`) == Base(0));
-    assert(index.commit(8, `{"event":{"type":"task/updated","task_id":"standalone","status":""}}`) == Base(0));
-    assert(index.commit(9, `{"event":{"type":"task/updated","task_id":"standalone","error":null}}`) == Base(0));
-    assert(index.commit(10, `{"event":{"type":"task/updated","task_id":"unknown"}}`) == Base(Base.missing));
+    assert(index.commit(4, `{"event":{"type":"task/updated","task_id":"native","is_backgrounded":true}}`).base == Base(1));
+    assert(index.commit(5, `{"event":{"type":"task/updated","task_id":"native","extras":{}}}`).base == Base(1));
+    assert(index.commit(6, `{"event":{"type":"task/updated","task_id":"native","is_backgrounded":false}}`).base == Base(1));
+    assert(index.commit(7, `{"event":{"type":"task/updated","task_id":"standalone","extras":{"progress":0}}}`).base == Base(0));
+    assert(index.commit(8, `{"event":{"type":"task/updated","task_id":"standalone","status":""}}`).base == Base(0));
+    assert(index.commit(9, `{"event":{"type":"task/updated","task_id":"standalone","error":null}}`).base == Base(0));
+    assert(index.commit(10, `{"event":{"type":"task/updated","task_id":"unknown"}}`).base == Base(Base.missing));
 }
 
 @("Receipts require a nullish parent while echoes match the normalized root")
 unittest
 {
     ReferenceIndex index;
-    assert(index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":"","browser_nonce":"n"}}`)
+    assert(index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":"","browser_nonce":"n"}}`).base
         == Base(Base.missing));
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n"}`) == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","browser_nonce":"n"}}`) == Base(1));
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n"}`).base == Base(Base.missing));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","browser_nonce":"n"}}`).base == Base(1));
 
     index = ReferenceIndex.init;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":null,"browser_nonce":"n","pending":true}}`);
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","agent_acked":true,"native_uuid":"native"}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":"","uuid":"native"}}`)
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","agent_acked":true,"native_uuid":"native"}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":"","uuid":"native"}}`).base
         == Base(Base.missing));
 }
 
@@ -1054,7 +1185,7 @@ unittest
         foreach (envelope; stream.frames)
         {
             auto frame = jsonParse!Frame(envelope.json);
-            auto actual = index.commit(frame.seq, envelope.json);
+            auto actual = index.commit(frame.seq, envelope.json).base;
             int expected = frame.base.json.length == 0 ? Base.absent
                 : frame.base.json == "null" ? Base.missing : jsonParse!int(frame.base.json);
             int merge = frame.merge_base.json.length ? jsonParse!int(frame.merge_base.json) : Base.absent;
@@ -1069,7 +1200,7 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"text","item_id":"first"}}`);
     index.commit(1, `{"event":{"type":"item/started","item_type":"text","item_id":"second"}}`);
     index.commit(2, `{"event":{"type":"turn/stop","uuid":"root"}}`);
-    assert(index.commit(3, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"root"}}}`)
+    assert(index.commit(3, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"root"}}}`).base
         == Base(0));
 }
 
@@ -1078,9 +1209,9 @@ unittest
 {
     ReferenceIndex index;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`);
-    assert(index.commit(1, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"canonical","consumed_as":"cancelled"}}`) == Base(0));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`)
+    assert(index.commit(1, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"canonical","consumed_as":"cancelled"}}`).base == Base(0));
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base
         == Base(Base.missing, Base.absent, Base.absent, 1));
 }
 
@@ -1089,8 +1220,8 @@ unittest
 {
     ReferenceIndex index;
     index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`);
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`) == Base(0));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"echo"}}`) == Base(1));
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`).base == Base(0));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"echo"}}`).base == Base(1));
     assert(index.users.length == 1 && index.users[0].seq == 2);
     assert(index.users[0].kind == ReferenceIndex.UserKind.echo);
 }
@@ -1102,8 +1233,8 @@ unittest
     ReferenceIndex index;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`);
     index.commit(1, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`);
-    assertThrown(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"side","is_sidechain":true,"native_submission_uuid":"canonical"}}`));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`) == Base(0, Base.absent, Base.absent, 1));
+    assertThrown(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"side","is_sidechain":true,"native_submission_uuid":"canonical"}}`).base);
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base == Base(0, Base.absent, Base.absent, 1));
 }
 
 @("Context owner and anchor use the most recent visible identity")
@@ -1113,8 +1244,8 @@ unittest
     index.commit(0, `{"event":{"type":"agent/notice","uuid":"repeat"}}`);
     index.commit(1, `{"event":{"type":"agent/notice","uuid":"repeat"}}`);
     index.commit(2, `{"event":{"type":"agent/notice","uuid":"owner"}}`);
-    assert(index.commit(3, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"repeat"}}}`) == Base(1));
-    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"owner"},"setup_anchor":"repeat"}}`) == Base(2, 1));
+    assert(index.commit(3, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"repeat"}}}`).base == Base(1));
+    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"owner"},"setup_anchor":"repeat"}}`).base == Base(2, 1));
 }
 
 @("Claude persisted send identities come from canonical starts, merges and steering")
