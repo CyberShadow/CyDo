@@ -2877,10 +2877,14 @@ private:
 		if (timeout > Duration.zero)
 		{
 			head.deadline = Clock.currTime + timeout;
+			auto reason = head.prompt.reason;
 			permissionPromptTimeouts_[tid] = setTimeout({
 				permissionPromptTimeouts_.remove(tid);
-				settleHead(tid, PermissionDecision(false, format!(
-					"Permission denied: nobody answered the permission prompt within %s")(timeout)));
+				auto message = format!(
+					"Permission denied: nobody answered the permission prompt within %s")(timeout);
+				if (reason.length)
+					message ~= ". The prompt was raised because: " ~ reason;
+				settleHead(tid, PermissionDecision(false, message));
 			}, timeout);
 		}
 		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline, head.draft));
@@ -7849,11 +7853,11 @@ package(cydo) final class PermissionQueueTest
 				request(id);
 	}
 
-	package(cydo) void request(string id)
+	package(cydo) void request(string id, string reason = "")
 	{
 		auto prompt = PermissionPrompt(id, "Bash", JSONFragment(toJson([
 			"command": "echo " ~ id,
-		])), "");
+		])), reason);
 		backend.decideToolPermission(tid, prompt, PermissionEscalation.policyAsk)
 			.then((string decision) { decisions[id] = decision; });
 	}
@@ -7963,11 +7967,13 @@ unittest // Each prompt gets its full timeout once visible.
 {
 	import ae.net.asockets : socketManager;
 	import core.time : MonoTime, msecs;
-	import std.algorithm.searching : canFind;
 
 	enum timeout = 50.msecs;
+	enum reason = "The command requires approval";
 	auto started = MonoTime.currTime;
-	auto t = new PermissionQueueTest(timeout);
+	auto t = new PermissionQueueTest(timeout, false);
+	t.request("first");
+	t.request("second", reason);
 	assert(t.shown == ["first"]);
 	socketManager.loop();
 
@@ -7976,11 +7982,9 @@ unittest // Each prompt gets its full timeout once visible.
 	assert(t.deadlines[0] != SysTime.init);
 	assert(t.deadlines[1] >= t.deadlines[0] + timeout);
 	assert(MonoTime.currTime - started >= timeout * 2);
-	foreach (id; t.shown)
-	{
-		assert(t.decisions[id].canFind(`"behavior":"deny"`));
-		assert(t.decisions[id].canFind("nobody answered the permission prompt"));
-	}
+	auto message = format!("Permission denied: nobody answered the permission prompt within %s")(timeout);
+	assert(t.decisions["first"] == makePermissionDenyJson(message));
+	assert(t.decisions["second"] == makePermissionDenyJson(message ~ ". The prompt was raised because: " ~ reason));
 }
 
 unittest // Cancelling the timeout notifies subscribers once and clears the replayed deadline.
