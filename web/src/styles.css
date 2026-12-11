@@ -1367,8 +1367,7 @@ button.task-bar-title {
 }
 
 .msg-action-btn,
-.btn-copy,
-.markdown-toggle-btn {
+.corner-button {
   width: 22px;
   height: 22px;
   padding: 0;
@@ -1384,8 +1383,7 @@ button.task-bar-title {
 }
 
 .msg-action-btn:hover,
-.btn-copy:hover,
-.markdown-toggle-btn:hover {
+.corner-button:hover {
   border-color: var(--warn);
 }
 
@@ -2212,8 +2210,12 @@ button.task-bar-title {
 .markdown pre {
   background: var(--overlay-dark);
   padding: 12px;
-  overflow-x: auto;
   margin: 0.5em 0;
+}
+
+/* Wrapping previews can appear inside Markdown through inline file links. */
+.markdown pre:not(.write-content, .markdown-source, .tool-result) {
+  overflow-x: auto;
 }
 
 .markdown pre code {
@@ -2494,15 +2496,17 @@ button.task-bar-title {
   width: 100%;
 }
 
+/* Keep anchored overlays in the host, inside any surrounding scroller. */
 .markdown-wrap,
 .markdown-diff-wrap {
+  position: relative;
+  anchor-scope: --corner-toggle;
   --toolbar-edge: 4px;
   --toolbar-slot: 23px;
   --toolbar-reserved-right: 0px;
 }
 
-/* Contain the toggle float without a block formatting context, which would
-   stop the first child's top margin collapsing with the wrapper's. */
+/* Preserve the toggle's existing clearance and first-child margin collapse. */
 .markdown-wrap::after,
 .markdown-diff-wrap::after {
   content: "";
@@ -2510,41 +2514,103 @@ button.task-bar-title {
   clear: both;
 }
 
-.markdown-toggle-btn {
-  /* A float reserves the corner, so the first lines wrap around the button. */
-  float: right;
-  margin-right: var(--toolbar-reserved-right);
-  /* Positioned blocks (.code-pre-wrap) paint above plain floats. */
-  position: relative;
-  z-index: 1;
+.corner-button {
   opacity: 0;
-  transition: none;
+  z-index: 1;
   line-height: 1;
+}
+
+/* Scrolling blocks keep their controls anchored outside the scroller. */
+.btn-copy {
+  position: absolute;
+  top: var(--copy-button-top);
+  right: var(--copy-button-right, 4px);
+}
+
+/* Positioned blocks paint above unpositioned floats. */
+.markdown-toggle-btn,
+:where(
+    .code-pre-wrap:not(.source-tree-blocks):has(
+        > :is(.markdown-source, .write-content):not(:empty)
+      ),
+    .tool-result-container .code-pre-wrap:has(> .tool-result:not(:empty)),
+    .system-user-full-text .code-pre-wrap:has(> pre:not(:empty)),
+    .system-user-body:has(> .user-text:not(:empty))
+  )
+  > .btn-copy,
+.source-view .code-pre-wrap > :is(.btn-copy, .edit-btn) {
+  position: relative;
+  float: right;
+  top: auto;
+  right: auto;
+  margin-right: var(--copy-button-right, 4px);
+  /* Reserve one unpadded line. The control can overhang the block's end
+     without growing it or covering preceding content. */
+  margin-bottom: -6px;
+  margin-left: 2px;
+}
+
+.markdown-toggle-btn {
+  anchor-name: --corner-toggle;
+  margin-right: var(--toolbar-reserved-right);
+  margin-bottom: 0;
+  margin-left: 0;
+  transition: none;
+}
+
+:is(.markdown-wrap, .markdown-diff-wrap)
+  > .code-pre-wrap:where(:has(> pre:not(:empty)))
+  > .btn-copy,
+.source-view .code-pre-wrap > .edit-btn {
+  margin-right: 1px;
+}
+
+/* Padded source previews and toggle hosts have room for the full float. */
+:is(.markdown-wrap, .markdown-diff-wrap) > .code-pre-wrap > .btn-copy,
+.markdown .code-pre-wrap:has(> .write-content) > .btn-copy,
+.system-user-full-text .code-pre-wrap > .btn-copy {
+  margin-bottom: 0;
+}
+
+/* No positioned element may sit between the host and an anchored
+   .code-pre-wrap. The host must contain both the overlay and its anchor. */
+:is(.markdown-wrap, .markdown-diff-wrap)
+  > .markdown
+  > .code-pre-wrap:first-child,
+:is(.markdown-wrap, .markdown-diff-wrap) > .code-pre-wrap:has(> pre:empty) {
+  position: static;
+}
+
+:is(.markdown-wrap, .markdown-diff-wrap)
+  > .markdown
+  > .code-pre-wrap:first-child
+  > .btn-copy,
+:is(.markdown-wrap, .markdown-diff-wrap)
+  > .code-pre-wrap:has(> pre:empty)
+  > .btn-copy {
+  position-anchor: --corner-toggle;
+  top: anchor(top);
+  right: calc(anchor(left) + 1px);
 }
 
 .markdown-wrap:hover > .markdown-toggle-btn,
 .markdown-raw > .markdown-toggle-btn,
-.markdown-diff-wrap:hover > .markdown-toggle-btn {
+.markdown-diff-wrap:hover > .markdown-toggle-btn,
+.code-pre-wrap:hover > .corner-button,
+.markdown-wrap:hover > .code-pre-wrap > .btn-copy,
+.markdown-raw > .code-pre-wrap > .btn-copy,
+.markdown-diff-wrap:hover > .code-pre-wrap > .btn-copy,
+:is(.markdown-wrap, .markdown-diff-wrap):hover
+  > .markdown
+  > .code-pre-wrap:first-child
+  > .btn-copy {
   opacity: 1;
 }
 
-/* Copy-to-clipboard button on code/pre blocks */
 .code-pre-wrap {
   position: relative;
   --copy-button-top: 4px;
-}
-
-.btn-copy {
-  position: absolute;
-  top: var(--copy-button-top);
-  right: 4px;
-  opacity: 0;
-  z-index: 1;
-  line-height: 1;
-}
-
-.code-pre-wrap:hover > .btn-copy {
-  opacity: 1;
+  --copy-button-right: 4px;
 }
 
 .btn-copy.copied {
@@ -2553,23 +2619,9 @@ button.task-bar-title {
   opacity: 1;
 }
 
-/* Reposition copy button when it coexists with a markdown-toggle-btn */
-.markdown-wrap > .code-pre-wrap > .btn-copy,
-.markdown-diff-wrap > .code-pre-wrap > .btn-copy {
-  top: 0;
-  right: calc(var(--toolbar-reserved-right) + var(--toolbar-slot));
-}
-
-.markdown-wrap:hover > .code-pre-wrap > .btn-copy,
-.markdown-raw > .code-pre-wrap > .btn-copy,
-.markdown-diff-wrap:hover > .code-pre-wrap > .btn-copy {
-  opacity: 1;
-}
-
 .markdown-source {
   background: var(--overlay-dark);
   padding: 12px;
-  overflow-x: auto;
   margin: 0;
   font-family: var(--font-mono);
   font-size: 12px;
@@ -3133,18 +3185,6 @@ dialog.modal::backdrop {
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.code-pre-wrap > .edit-btn {
-  position: absolute;
-  top: 4px;
-  right: 30px;
-  opacity: 0;
-  z-index: 1;
-}
-
-.code-pre-wrap:hover > .edit-btn {
-  opacity: 1;
 }
 
 /* Source event list (expandable per-event items) */
@@ -5850,11 +5890,10 @@ a.task-link:hover,
   opacity: 1;
 }
 
-.semantic-shell-output
-  > .semantic-shell-structured-piece
-  > .code-pre-wrap
-  > .btn-copy {
-  right: calc(var(--toolbar-edge, 4px) + var(--toolbar-slot, 23px));
+.semantic-shell-output > .semantic-shell-structured-piece > .code-pre-wrap {
+  --copy-button-right: calc(
+    var(--toolbar-edge, 4px) + var(--toolbar-slot, 23px)
+  );
 }
 
 .semantic-shell-output
@@ -5994,11 +6033,8 @@ a.task-link:hover,
 
 .system-user-body {
   position: relative;
+  --copy-button-top: 0px;
   margin-bottom: 8px;
-}
-
-.system-user-body > .btn-copy {
-  top: 0;
 }
 
 .system-user-message:hover .system-user-body > .btn-copy,

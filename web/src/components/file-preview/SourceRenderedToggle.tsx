@@ -15,7 +15,7 @@ export function SourceRenderedToggle({
   return (
     <div class="markdown-diff-wrap">
       <button
-        class="markdown-toggle-btn"
+        class="markdown-toggle-btn corner-button"
         onClick={() => {
           setShowSource(!showSource);
         }}

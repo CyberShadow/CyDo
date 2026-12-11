@@ -328,6 +328,16 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
       },
     };
   }
+  if (/codex markdown fence add fixture/i.test(userText)) {
+    return {
+      type: "tool_call",
+      name: "apply_patch",
+      input: {
+        input:
+          "*** Begin Patch\n*** Add File: tmp/codex-fence-preview.md\n+```sh\n+echo 'This opening fence contains a long line that extends across the nested Markdown preview and past the corner controls.'\n+```\n+\n+After the fence.\n*** End Patch\n",
+      },
+    };
+  }
   if (/codex markdown update fixture/i.test(userText)) {
     return {
       type: "tool_call",

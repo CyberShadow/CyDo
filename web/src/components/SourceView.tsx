@@ -85,7 +85,7 @@ function EditableRawJson({
           <CopyButton text={text} />
           {onEditRaw != null && (
             <button
-              class="msg-action-btn edit-btn"
+              class="msg-action-btn edit-btn corner-button"
               onClick={() => {
                 if (preRef.current) {
                   setPreHeight(preRef.current.offsetHeight);
