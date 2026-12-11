@@ -48,7 +48,7 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, ImportFailure, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
@@ -285,17 +285,17 @@ package(cydo.server) size_t[int] countTaskListChildren(TaskListScope[] scopes)
 	return childCounts;
 }
 
-package(cydo.server) string encodeNoticeProjectPath(string projectPath)
+package(cydo.server) string encodeNoticeKey(string key)
 {
-	auto encodedPath = appender!string();
-	foreach (immutable ubyte b; cast(const(ubyte)[]) projectPath)
-		encodedPath.put(format!"%02x"(b));
-	return encodedPath.data;
+	auto encodedKey = appender!string();
+	foreach (immutable ubyte b; cast(const(ubyte)[]) key)
+		encodedKey.put(format!"%02x"(b));
+	return encodedKey.data;
 }
 
 package(cydo.server) string mcpToolDescriptionLimitNoticeId(string projectPath, string taskType)
 {
-	return "mcp-tool-description-limit:" ~ encodeNoticeProjectPath(projectPath) ~ ":" ~ taskType;
+	return "mcp-tool-description-limit:" ~ encodeNoticeKey(projectPath) ~ ":" ~ taskType;
 }
 
 private Notice buildMcpToolDescriptionLimitNotice(
@@ -629,6 +629,7 @@ class App
 					mtime, projectPath, title, hasMessages, ownerSessionId);
 			},
 			reportDiscoveryFailures: &reportDiscoveryFailures,
+			reportImportFailures: &reportImportFailures,
 		));
 		configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
 			onConfigChanged: &onConfigChanged,
@@ -7203,8 +7204,8 @@ class App
 
 	private void reportEntryAgentErrors(string workspace, string projectPath, string[] errors)
 	{
-		auto id = "task-types:entry-agents:" ~ encodeNoticeProjectPath(workspace)
-			~ ":" ~ encodeNoticeProjectPath(projectPath);
+		auto id = "task-types:entry-agents:" ~ encodeNoticeKey(workspace)
+			~ ":" ~ encodeNoticeKey(projectPath);
 		setNotice(id, errors.length ? Nullable!Notice(Notice(NoticeLevel.warning,
 			"Entry point agents could not be resolved",
 			"These entry points lack a usable default agent.", errors.join("\n"))) : Nullable!Notice.init);
@@ -7788,9 +7789,32 @@ class App
 				"Projects in this workspace are not listed.", error)));
 	}
 
+	package(cydo.server) void reportImportFailures(ImportFailure[] failures)
+	{
+		import std.algorithm : startsWith;
+		import std.conv : to;
+
+		enum prefix = "import:";
+		Notice[string] current;
+		foreach (ref failure; failures)
+		{
+			auto id = prefix ~ encodeNoticeKey(DiscoveryService.groupKey(failure.driver, failure.profileRoot));
+			current[id] = Notice(NoticeLevel.warning,
+				"Importable " ~ to!string(failure.driver) ~ " sessions in " ~ failure.profileRoot ~ " cannot be listed",
+				"Sessions from this profile may be missing from import.", failure.reason);
+		}
+
+		foreach (id; activeNotices.keys)
+			if (id.startsWith(prefix) && id !in current)
+				setNotice(id, Nullable!Notice.init);
+
+		foreach (id, ref notice; current)
+			setNotice(id, Nullable!Notice(notice));
+	}
+
 	package(cydo.server) void reportProjectTaskTypeLoad(string projectPath, string error, bool keptPrevious)
 	{
-		auto id = "task-types:" ~ encodeNoticeProjectPath(projectPath);
+		auto id = "task-types:" ~ encodeNoticeKey(projectPath);
 		if (error is null)
 			setNotice(id, Nullable!Notice.init);
 		else

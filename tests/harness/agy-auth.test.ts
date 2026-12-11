@@ -5,6 +5,7 @@ import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { readGeminiRequests } from "../lib/gemini-capture";
+import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
 
 function waitForAgy(client: HarnessClient, name: string) {
@@ -332,5 +333,106 @@ workspaces:
       }
     }
     assert.deepEqual(importedReplies.sort(), replies.sort());
+  },
+);
+
+const importFailureLog = "/tmp/cydo-agy-import-failure.log";
+
+// The first configured Antigravity context supplies the shared profile's listing worker.
+harnessTest(
+  "agy import notices clear when the listing context becomes available",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's ACP listing context availability",
+    backendLogPath: importFailureLog,
+  },
+  async ({ client, agentType, backend }) => {
+    await scanNativeSessions(client);
+    for (const reply of ["First Import Marker", "Second Import Marker"]) {
+      const tid = await client.createTask(
+        agentType,
+        `Please reply with "${reply}"`,
+        undefined,
+        "blank",
+      );
+      await waitForReply(client, tid, reply);
+      await client.waitFor(
+        "the title one-shot completes",
+        () => client.tasks.get(tid)?.title === reply,
+      );
+    }
+
+    const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
+    const config = `default_agent: agy
+log_level: trace
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+agents:
+  agy:
+    driver: agy
+`;
+    client.disconnect();
+    await backend.stop();
+    backend.resetState();
+    writeTestConfig(
+      configPath,
+      config +
+        `  adc:
+    driver: agy
+    sandbox:
+      env:
+        AGY_ADC_AUTH: "1"
+`,
+    );
+    await backend.start();
+    await client.reconnect();
+    await scanNativeSessions(client);
+
+    await client.waitFor("Antigravity import failure notice", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "notices_list" &&
+          Object.entries(frame.notices).some(
+            ([id, notice]) =>
+              id.startsWith("import:") &&
+              /adc/.test(notice.action ?? "") &&
+              /AGY_ADC_AUTH/.test(notice.action ?? ""),
+          ),
+      ),
+    );
+    const offers = () =>
+      [...client.tasks.values()].filter((task) => task.status === "importable");
+    assert.equal(offers().length, 0);
+    assert.doesNotMatch(
+      readFileSync(importFailureLog, "utf8"),
+      /agent process spawned: agy-list/,
+    );
+
+    const beforeReload = client.frames.length;
+    writeTestConfig(configPath, config);
+    await client.waitFor("reloaded config without adc", () =>
+      client.frames
+        .slice(beforeReload)
+        .some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "agents_list" &&
+            !frame.agents.some(({ name }) => name === "adc"),
+        ),
+    );
+    await scanNativeSessions(client);
+    await client.waitFor("Antigravity import notices clear", () => {
+      const latest = client.frames
+        .slice(beforeReload)
+        .reverse()
+        .find((frame) => "type" in frame && frame.type === "notices_list");
+      return (
+        latest &&
+        !Object.keys(latest.notices).some((id) => id.startsWith("import:"))
+      );
+    });
+    assert.equal(offers().length, 2);
   },
 );

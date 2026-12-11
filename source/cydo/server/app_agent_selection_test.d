@@ -743,8 +743,8 @@ YAML");
 		definitions, name => agentMembers(app.config, name));
 
 	auto snapshot = parseJSON(app.taskTypesSnapshot("local", project));
-	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeProjectPath("local")
-		~ ":" ~ encodeNoticeProjectPath(project);
+	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeKey("local")
+		~ ":" ~ encodeNoticeKey(project);
 	auto notice = noticeId in app.activeNotices;
 	assert(notice !is null);
 	auto expected = [

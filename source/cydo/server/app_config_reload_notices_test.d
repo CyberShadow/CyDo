@@ -45,7 +45,7 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, ImportFailure, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
@@ -244,6 +244,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		workspacesDiscovered: () {},
 		reportDiscoveryFailures: (string[string] errors) {},
+		reportImportFailures: (ImportFailure[]) {},
 	), null, (WorkspaceDiscoveryJob[] jobs) =>
 		resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
 	auto socket = new SubmissionCaptureWebSocket;
@@ -534,7 +535,7 @@ unittest
 	assert("config" !in app.activeNotices);
 	auto error = catalog.loadError(project);
 	assert(error.canFind(overridePath) && error.canFind("worker.allowed_agents: 'retired'"), error);
-	auto notice = ("task-types:" ~ encodeNoticeProjectPath(project)) in app.activeNotices;
+	auto notice = ("task-types:" ~ encodeNoticeKey(project)) in app.activeNotices;
 	assert(notice !is null && notice.impact == "Keeping the previously loaded version.");
 	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
 }
@@ -684,7 +685,7 @@ YAML";
 	error = catalog.loadError(fixture.project);
 	assert(error.canFind(fixture.overridePath) && error.canFind("keep_context cluster")
 		&& error.canFind("review-p") && error.canFind("review-q"), error);
-	auto notice = ("task-types:" ~ encodeNoticeProjectPath(fixture.project)) in app.activeNotices;
+	auto notice = ("task-types:" ~ encodeNoticeKey(fixture.project)) in app.activeNotices;
 	assert(notice !is null && notice.level == NoticeLevel.alert);
 	assert(notice.action == error);
 	assert(notice.impact == "Keeping the previously loaded version.");
@@ -1678,4 +1679,31 @@ unittest
 	assert(app.updateArchiveTaskState(1, false, false));
 	assert(runner.deliveries == 1);
 	assert(!app.tasks[1].archived && !app.tasks[1].archiving);
+}
+
+@("Import notices track current failed groups and leave other notices in place")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+
+	enum unrelated = "discovery:local";
+	app.reportDiscoveryFailures(["local": "Discovery warning"]);
+	auto first = ImportFailure(AgentDriver.agy, "/first", "First reason");
+	auto second = ImportFailure(AgentDriver.claude, "/second", "Second reason");
+	auto firstId = "import:" ~ encodeNoticeKey(DiscoveryService.groupKey(first.driver, first.profileRoot));
+	auto secondId = "import:" ~ encodeNoticeKey(DiscoveryService.groupKey(second.driver, second.profileRoot));
+	app.reportImportFailures([first]);
+	assert(app.activeNotices[firstId].action == first.reason);
+
+	app.reportImportFailures([second]);
+	assert(firstId !in app.activeNotices && unrelated in app.activeNotices);
+	auto notice = app.activeNotices[secondId];
+	assert(notice.level == NoticeLevel.warning && notice.action == second.reason);
+	assert(notice.description == "Importable claude sessions in /second cannot be listed");
+
+	app.reportImportFailures([]);
+	assert(secondId !in app.activeNotices && unrelated in app.activeNotices);
 }

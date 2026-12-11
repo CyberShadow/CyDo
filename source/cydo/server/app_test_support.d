@@ -45,7 +45,7 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, ImportFailure, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
@@ -4160,6 +4160,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
 		workspacesDiscovered: &app.broadcastTaskTypeLists,
 		reportDiscoveryFailures: &app.reportDiscoveryFailures,
+		reportImportFailures: &app.reportImportFailures,
 	));
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	return app;

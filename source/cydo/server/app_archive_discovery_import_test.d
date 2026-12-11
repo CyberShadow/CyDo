@@ -45,7 +45,7 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, ImportFailure, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
@@ -1795,6 +1795,7 @@ unittest
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		workspacesDiscovered: () {},
 		reportDiscoveryFailures: (string[string]) {},
+		reportImportFailures: (ImportFailure[]) {},
 	), null, (WorkspaceDiscoveryJob[] jobs) {
 		assert(jobs.length == 1 && jobs[0].workspace == "retained");
 		WorkspaceDiscoveryOutcome outcome;

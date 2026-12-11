@@ -77,6 +77,13 @@ struct ImportableTaskSpec
 
 alias ImportableReconciliationCommit = void delegate();
 
+struct ImportFailure
+{
+	AgentDriver driver;
+	string profileRoot;
+	string reason;
+}
+
 struct DiscoveryServiceHost
 {
 	RuntimeDirBase runtimeBase;
@@ -102,6 +109,7 @@ struct DiscoveryServiceHost
 		long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId)
 		upsertSessionMetaCache;
 	void delegate(string[string] errorsByWorkspace) reportDiscoveryFailures;
+	void delegate(ImportFailure[] failures) reportImportFailures;
 }
 
 private struct DiscoveryCandidate
@@ -143,7 +151,7 @@ struct ScannedSessionRecord
 struct DiscoveryScanOutput
 {
 	ScannedSessionRecord[] records;
-	bool[string] failedGroupKeys;
+	string[string] failedGroups;
 }
 
 struct WorkspaceDiscoveryJob
@@ -434,7 +442,7 @@ class DiscoveryService
 							deletedGroups[cacheGroup] = true;
 						}
 					}
-					else if (cacheGroup !in output.failedGroupKeys
+					else if (cacheGroup !in output.failedGroups
 						&& !currentByDiscoveredKey.get(key, false))
 						host_.deleteSessionMetaCacheEntry(row.driverName, row.profileRoot,
 							row.sessionId);
@@ -492,6 +500,14 @@ class DiscoveryService
 			host_.broadcastWorkspaces(workspacesInfo_);
 			if (generation == scanGeneration_)
 			{
+				ImportFailure[] failures;
+				foreach (ref group; groups)
+				{
+					auto key = groupKey(group.agent.driver, group.profile.root);
+					if (auto reason = key in output.failedGroups)
+						failures ~= ImportFailure(group.agent.driver, group.profile.root, *reason);
+				}
+				host_.reportImportFailures(failures);
 				enumerationInFlight_ = false;
 				updateScanStatus();
 			}
@@ -545,12 +561,12 @@ class DiscoveryService
 						}
 					}
 				}
-				catch (Exception)
-					output.failedGroupKeys[key] = true;
+				catch (Exception e)
+					output.failedGroups[key] = e.msg;
 			}
 			output.records = output.records.filter!((ref record) {
 				auto key = groupKey(record.scanRecord.key.driver, record.scanRecord.key.profileRoot);
-				return key !in requiresMetadata || (key !in output.failedGroupKeys
+				return key !in requiresMetadata || (key !in output.failedGroups
 					&& (!record.hasMessages || record.projectPath.length > 0));
 			}).array;
 			return output;
@@ -578,7 +594,7 @@ class DiscoveryService
 			{
 				warningf("native session metadata unavailable for %s/%s: %s",
 					to!string(group.agent.driver), group.profile.root, e.msg);
-				throw e;
+				throw new Exception("Agent '" ~ group.producingContexts[0].agentName ~ "': " ~ e.msg, e);
 			}
 		});
 		metadataListings_[key] = listing;
@@ -779,6 +795,7 @@ private:
 			DiscoveryScanOutput output;
 			foreach (ref group; input.groups)
 			{
+				auto key = groupKey(group.agent.driver, group.profile.root);
 				DiscoveredSession[] discovered;
 				string[string] names;
 				try
@@ -790,12 +807,11 @@ private:
 				{
 					warningf("enumerateSessions: error enumerating %s/%s: %s",
 						to!string(group.agent.driver), group.profile.root, e.msg);
-					output.failedGroupKeys[groupKey(group.agent.driver, group.profile.root)] = true;
+					output.failedGroups[key] = e.msg;
 					continue;
 				}
 
 				ScannedSessionRecord[] groupResults;
-				bool groupFailed;
 				foreach (ref discoveredSession; discovered)
 				{
 					auto nativeKey = NativeSessionKey(group.agent.driver, group.profile.root,
@@ -845,22 +861,18 @@ private:
 					{
 						warningf("native session discovery skipped %s/%s: %s",
 							to!string(group.agent.driver), group.profile.root, e.msg);
-						groupFailed = true;
+						output.failedGroups[key] = e.msg;
 						break;
 					}
 				}
-				if (groupFailed)
-				{
-					output.failedGroupKeys[groupKey(group.agent.driver, group.profile.root)] = true;
-					continue;
-				}
-				output.records ~= groupResults;
+				if (key !in output.failedGroups)
+					output.records ~= groupResults;
 			}
 			return output;
 		});
 	}
 
-	static string groupKey(AgentDriver driver, string profileRoot)
+	package(cydo) static string groupKey(AgentDriver driver, string profileRoot)
 	{
 		return to!string(driver) ~ "\0" ~ profileRoot;
 	}
@@ -967,6 +979,7 @@ version (unittest)
 					events ~= "workspaces";
 				},
 				broadcastScanStatus: (bool active) { scanStatuses ~= active; },
+				reportImportFailures: (ImportFailure[]) {},
 				workspacesDiscovered: () { events ~= "discovered"; },
 				reportDiscoveryFailures: (string[string] errors) {
 					failures ~= errors;
@@ -1357,6 +1370,7 @@ SH");
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		broadcastWorkspaces: (WorkspaceInfo[]) {},
 		broadcastScanStatus: (bool) {},
+		reportImportFailures: (ImportFailure[]) {},
 		workspacesDiscovered: () {},
 		reportDiscoveryFailures: (string[string] errors) {
 			++reports;
@@ -1520,6 +1534,7 @@ unittest
 				broadcastScanStatus: (bool active) {
 					scanTransitions ~= active;
 				},
+				reportImportFailures: (ImportFailure[]) {},
 				deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
 					string sessionId) {},
 				deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
@@ -1592,6 +1607,7 @@ unittest
 			},
 			broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 			broadcastScanStatus: (bool active) {},
+			reportImportFailures: (ImportFailure[]) {},
 			deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
 				string sessionId) {},
 			deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
@@ -1683,6 +1699,7 @@ unittest
 			},
 			broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 			broadcastScanStatus: (bool active) {},
+			reportImportFailures: (ImportFailure[]) {},
 			deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
 				string sessionId) {},
 			deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
@@ -1751,7 +1768,7 @@ unittest
 	assert(output.records.length == 1);
 	assert(output.records[0].scanRecord.key.sessionId == sessionId);
 	assert(output.records[0].scanRecord.discovered.exactHistoryPath == newPath);
-	assert(DiscoveryService.groupKey(agent.driver, root) !in output.failedGroupKeys);
+	assert(DiscoveryService.groupKey(agent.driver, root) !in output.failedGroups);
 }
 
 @("Discovery scans the native title of a Claude session")
@@ -1831,6 +1848,7 @@ unittest
 		},
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		broadcastScanStatus: (bool active) {},
+		reportImportFailures: (ImportFailure[]) {},
 		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
 			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) {
 			cache ~= Persistence.CacheRow(driverName, profileRoot, id, mtime,
@@ -1868,29 +1886,42 @@ unittest
 	assert(cache.length == 1 && cache[0].title == "First message");
 }
 
-@("Discovery shares a profile metadata request and keeps the transcript title when the native title is empty")
-unittest
+version (unittest)
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : ProcessLaunch;
+}
 
-	static class MetadataAgent : ClaudeCodeAgent, NativeSessionMetadataAgent
+version (unittest) private final class MetadataAgent : ClaudeCodeAgent, NativeSessionMetadataAgent
+{
+	int calls;
+	Promise!(SessionMeta[string]) listing;
+
+	this()
 	{
-		int calls;
-		Promise!(SessionMeta[string]) listing;
-
-		this()
-		{
-			listing = new Promise!(SessionMeta[string]);
-		}
-
-		Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch)
-		{
-			++calls;
-			return listing;
-		}
+		listing = new Promise!(SessionMeta[string]);
 	}
 
+	override string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return sandbox.env.get("TEST_UNAVAILABLE_REASON", null);
+	}
+
+	override SessionMeta readSessionMeta(const ref DiscoveredSession session)
+	{
+		return SessionMeta("First message", null, true);
+	}
+
+	Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch)
+	{
+		++calls;
+		return listing;
+	}
+}
+
+@("Discovery shares a profile metadata request and keeps the transcript title when the native title is empty")
+unittest
+{
 	auto scratch = TestDir("ds");
 	auto agent = new MetadataAgent;
 	auto rule = agent.nativeHistoryRule;
@@ -1939,6 +1970,63 @@ unittest
 	assert(checked == 2);
 }
 
+@("Discovery reports an unavailable first listing context and clears the failure after recovery")
+unittest
+{
+	import std.file : write;
+
+	auto scratch = TestDir("ds");
+	auto project = scratch.sub(buildPath("projects", "-some-project"));
+	enum sessionId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	write(buildPath(project, sessionId ~ ".jsonl"), "{}\n");
+
+	auto agent = new MetadataAgent;
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path, true);
+	auto first = ConfiguredNativeHistoryContext("first", "", "", false);
+	auto second = ConfiguredNativeHistoryContext("second", "", "", false);
+	enum unavailableReason = "listing is unavailable for this context";
+	bool firstUnavailable = true;
+	ImportFailure[][] reports;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
+		snapshotNativeHistoryContexts: () => [second, first],
+		tryConfiguredAgent: (string) => agent,
+		resolveCurrentNativeHistoryContext: (Agent actual, const ref ConfiguredNativeHistoryContext context) {
+			auto rule = actual.nativeHistoryRule;
+			ResolvedSandbox sandbox;
+			sandbox.env["HOME"] = scratch.path;
+			sandbox.env[rule.profileEnvName] = profile.root;
+			if (firstUnavailable && context.agentName == first.agentName)
+				sandbox.env["TEST_UNAVAILABLE_REASON"] = unavailableReason;
+			return ResolvedNativeHistoryContext(actual, sandbox, rule, profile);
+		},
+		loadSessionMetaCache: () => Persistence.CacheRow[].init,
+		withMutationTransaction: (scope void delegate() work) => work(),
+		reconcileImportableTasks: (ulong generation, ImportableTaskSpec[] desired) =>
+			ImportableReconciliationCommit.init,
+		broadcastWorkspaces: (WorkspaceInfo[]) {},
+		broadcastScanStatus: (bool) {},
+		reportImportFailures: (ImportFailure[] failures) { reports ~= failures; },
+		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
+			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) {},
+	));
+
+	service.enumerateSessions();
+	socketManager.loop();
+	assert(agent.calls == 0);
+	assert(reports.length == 1 && reports[0] == [
+		ImportFailure(agent.driver, profile.root, "Agent 'first': " ~ unavailableReason),
+	]);
+
+	firstUnavailable = false;
+	agent.listing.fulfill([sessionId: SessionMeta("Native session", scratch.path)]);
+	service.enumerateSessions();
+	socketManager.loop();
+	assert(agent.calls == 1);
+	assert(reports.length == 2 && reports[1].length == 0);
+}
+
 @("Discovery offers sessions whose preview failed without caching the failure")
 unittest
 {
@@ -1983,6 +2071,7 @@ unittest
 		},
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		broadcastScanStatus: (bool active) {},
+		reportImportFailures: (ImportFailure[]) {},
 		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
 			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) { upsertCount++; },
 	));
@@ -2028,6 +2117,7 @@ unittest
 			},
 			broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 			broadcastScanStatus: (bool active) {},
+			reportImportFailures: (ImportFailure[]) {},
 			deleteSessionMetaCacheEntry: (string driverName, string root,
 				string sessionId) { entryDeletes++; },
 			deleteSessionMetaCacheGroup: (string driverName, string root) {
@@ -2040,7 +2130,7 @@ unittest
 		),
 		(DiscoveryScanInput input) {
 			DiscoveryScanOutput output;
-			output.failedGroupKeys[DiscoveryService.groupKey(agent.driver, profileRoot)] = true;
+			output.failedGroups[DiscoveryService.groupKey(agent.driver, profileRoot)] = "conflicted cache";
 			return resolve(output);
 		},
 	);
@@ -2136,6 +2226,7 @@ unittest
 		},
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		broadcastScanStatus: (bool active) {},
+		reportImportFailures: (ImportFailure[] failures) { assert(failures.length == 0); },
 		deleteSessionMetaCacheEntry: (string driver, string root, string sessionId) {
 			persistence.deleteSessionMetaCacheEntry(driver, root, sessionId);
 		},
