@@ -295,7 +295,8 @@ unittest // Reload works through a Unix web listener, and revokes sessions only 
 	import std.uuid : randomUUID;
 
 	import cydo.auth.credential : PasswordCredential, hashPassword, saveCredential;
-	import cydo.auth.sessions : AuthMethod, SessionStore;
+	import cydo.auth.sessions : SessionStore;
+import cydo.protocol : AuthMethod;
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import std.datetime : Clock;
 

@@ -22,7 +22,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
@@ -2295,25 +2295,6 @@ enum ResourceRunState
 	finished,
 	failed,
 	missing,
-}
-
-@JSONPartial struct RawHistorySource
-{
-	@JSONOptional JSONFragment cydo_primary;
-	@JSONOptional JSONFragment[] cydo_attached;
-
-	static string primary(string raw)
-	{
-		if (!raw.length)
-			return raw;
-		try
-		{
-			auto source = jsonParse!RawHistorySource(raw);
-			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
-		}
-		catch (Exception)
-			return raw;
-	}
 }
 
 enum NativeRunOutcome { none, completed, failed }

@@ -128,7 +128,8 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
-import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState, RawHistorySource;
+import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState;
+import cydo.protocol : RawHistorySource;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
@@ -297,7 +298,8 @@ unittest // Config reload publishes agent changes only after validation.
 	import std.datetime : Clock;
 	import std.logger : sharedLog;
 	import cydo.auth.credential : PasswordCredential;
-	import cydo.auth.sessions : AuthMethod, SessionStore;
+	import cydo.auth.sessions : SessionStore;
+import cydo.protocol : AuthMethod;
 	import cydo.runtime.config : configPath;
 	import cydo.web.auth_http : AuthGate;
 

@@ -219,7 +219,7 @@ alias BrowserRequests = AliasSeq!(RequestHistory, SetDraftRequest, RemoveDraftIm
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
 	AskUserQuestionResponse, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
-	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse);
+	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
 
 alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes,
 	ServerControlMessages, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, TaskPromptPreview.Variants);

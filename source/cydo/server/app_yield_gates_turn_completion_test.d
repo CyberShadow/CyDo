@@ -129,7 +129,8 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
-import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState, RawHistorySource;
+import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState;
+import cydo.protocol : RawHistorySource;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
@@ -2711,7 +2712,7 @@ unittest
 	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
 	import std.algorithm : canFind;
 	import std.uuid : randomUUID;
-	import cydo.agent.contract : RawHistorySource;
+	import cydo.protocol : RawHistorySource;
 
 	enum capture = import("claude-virtual/rewind-repeat.jsonl");
 	auto scratch = TestDir("a");

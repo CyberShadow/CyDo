@@ -9200,7 +9200,8 @@ unittest
 {
 	import ae.net.http.websocket : WebSocketAdapter;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
-	import cydo.agent.contract : DriverHistory, HistoryTarget, RawHistorySource;
+	import cydo.agent.contract : DriverHistory, HistoryTarget;
+	import cydo.protocol : RawHistorySource;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture, SO;
 	import cydo.agent.drivers.codex.rpc : TurnCompletedParams;
 	import cydo.domain.tasks.model : TaskData;

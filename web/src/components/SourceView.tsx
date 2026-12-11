@@ -1,3 +1,4 @@
+import type { RawHistorySource } from "../generated/protocol";
 import { usePaneHold } from "../mountedPanes";
 import { serverEndpoints } from "../serverEndpoints";
 import { createContext } from "preact";
@@ -212,7 +213,8 @@ function EventItem({
 
   const source =
     rawData != null && typeof rawData === "object" && "cydo_attached" in rawData
-      ? (rawData as { cydo_primary?: unknown; cydo_attached: unknown[] })
+      ? (rawData as RawHistorySource &
+          Required<Pick<RawHistorySource, "cydo_attached">>)
       : null;
   const primary = source ? source.cydo_primary : rawData;
   const rawText =

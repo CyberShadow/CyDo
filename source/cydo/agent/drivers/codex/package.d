@@ -35,7 +35,7 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.agent.contract : RawHistorySource;
+import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.session : NativeRunHost, NativeRunView;
 import cydo.agent.contract : HistoryAccess;

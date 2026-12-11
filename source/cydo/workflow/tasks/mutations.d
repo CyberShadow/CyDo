@@ -1627,7 +1627,7 @@ private:
 	static string[] compactEditableRawEvent(string proposed, string original)
 	{
 		import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
-		import cydo.agent.contract : RawHistorySource;
+		import cydo.protocol : RawHistorySource;
 
 		auto rows = compactRawEventObjectSequence(proposed);
 		if (!original.length)

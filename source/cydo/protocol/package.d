@@ -411,6 +411,39 @@ struct HeicConversionStatus
 	@JSONOptional string reason;
 }
 
+enum AuthMethod { password, login_link }
+
+struct SessionInfo
+{
+	string id;
+	Nullable!string user_agent;
+	Nullable!string peer_address;
+	long created_at;
+	long last_seen_at;
+	AuthMethod auth_method;
+	int persistent;
+	int current;
+}
+
+@JSONPartial struct RawHistorySource
+{
+	@JSONOptional JSONFragment cydo_primary;
+	@JSONOptional JSONFragment[] cydo_attached;
+
+	static string primary(string raw)
+	{
+		if (!raw.length)
+			return raw;
+		try
+		{
+			auto source = jsonParse!RawHistorySource(raw);
+			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
+		}
+		catch (Exception)
+			return raw;
+	}
+}
+
 enum DirectoryEntryKind
 {
 	directory,

@@ -6,7 +6,7 @@ import std.path : isAbsolute;
 import std.stdio : File;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import ae.utils.json : JSONFragment, JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
@@ -832,23 +832,4 @@ private void validateHistoryAccess(ref HistoryAccess value)
 	if (value.target.isSession)
 		enforce(isReadableRegularFile(value.path),
 			"History access requires an existing readable regular file");
-}
-
-@JSONPartial struct RawHistorySource
-{
-	@JSONOptional JSONFragment cydo_primary;
-	@JSONOptional JSONFragment[] cydo_attached;
-
-	static string primary(string raw)
-	{
-		if (!raw.length)
-			return raw;
-		try
-		{
-			auto source = jsonParse!RawHistorySource(raw);
-			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
-		}
-		catch (Exception)
-			return raw;
-	}
 }

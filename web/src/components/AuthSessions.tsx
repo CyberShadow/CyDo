@@ -1,17 +1,7 @@
+import type { SessionInfo } from "../generated/protocol";
 import { serverEndpoints } from "../serverEndpoints";
 import { Modal } from "../overlay";
 import { useEffect, useState } from "preact/hooks";
-
-interface AuthSession {
-  id: string;
-  user_agent: string | null;
-  peer_address: string | null;
-  created_at: number;
-  last_seen_at: number;
-  auth_method: "password" | "login_link";
-  persistent: number;
-  current: number;
-}
 
 function deviceName(agent: string | null): string {
   if (!agent) return "Unknown device";
@@ -45,7 +35,7 @@ const dateFormat = new Intl.DateTimeFormat(undefined, {
 });
 
 export function AuthSessions({ onClose }: { onClose: () => void }) {
-  const [sessions, setSessions] = useState<AuthSession[]>();
+  const [sessions, setSessions] = useState<SessionInfo[]>();
   const [error, setError] = useState("");
   const [revoking, setRevoking] = useState<string>();
 
@@ -54,7 +44,7 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
     fetch(serverEndpoints.authSessions, { signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error();
-        return response.json() as Promise<AuthSession[]>;
+        return response.json() as Promise<SessionInfo[]>;
       })
       .then(setSessions)
       .catch(() => {

@@ -4,27 +4,16 @@ version (unittest) import cydo.foundation.testing : TestDir;
 
 import cydo.auth : defaultLifetimeSeconds, randomToken, tokenHash, touchIntervalSeconds;
 import cydo.domain.storage.persistence : Durability, Persistence;
+import cydo.protocol : AuthMethod, SessionInfo;
+import std.conv : to;
 import std.datetime : SysTime;
 import std.typecons : Nullable;
 
-enum AuthMethod { password, login_link }
 
 struct ValidatedSession
 {
 	string hash;
 	int persistent;
-}
-
-struct SessionInfo
-{
-	string id;
-	string user_agent;
-	string peer_address;
-	long created_at;
-	long last_seen_at;
-	string auth_method;
-	int persistent;
-	int current;
 }
 
 struct SessionStore
@@ -97,7 +86,7 @@ struct SessionStore
 			~ "FROM auth_sessions WHERE credential_epoch = COALESCE(?, '') AND last_seen_at > ? "
 			~ "ORDER BY token_hash = ? DESC, last_seen_at DESC, id")
 			.iterate(currentHash, currentEpoch, clock().toUnixTime() - lifetime(), currentHash))
-			result ~= SessionInfo(id, userAgent, peerAddress, createdAt, lastSeenAt, authMethod, persistent, current);
+			result ~= SessionInfo(id, Nullable!string(userAgent), Nullable!string(peerAddress), createdAt, lastSeenAt, authMethod.to!AuthMethod, persistent, current);
 		return result;
 	}
 
@@ -296,6 +285,6 @@ unittest // The list includes only live sessions from the current epoch and iden
 	assert(currentId.length && otherId.length && currentId != otherId);
 	foreach (id; [currentId, otherId])
 		assert(id != currentHash && id != otherHash && id != current && id != other);
-	assert(sessions[0] == SessionInfo(currentId, "Browser A", "192.0.2.1", created, seen, "password", 0, 1));
-	assert(sessions[1] == SessionInfo(otherId, "Browser B", "192.0.2.2", seen, seen, "login_link", 1, 0));
+	assert(sessions[0] == SessionInfo(currentId, Nullable!string("Browser A"), Nullable!string("192.0.2.1"), created, seen, AuthMethod.password, 0, 1));
+	assert(sessions[1] == SessionInfo(otherId, Nullable!string("Browser B"), Nullable!string("192.0.2.2"), seen, seen, AuthMethod.login_link, 1, 0));
 }
