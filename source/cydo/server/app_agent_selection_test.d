@@ -1596,34 +1596,6 @@ unittest
 	assertUnavailableLiveBrowserSend(fixture, removedTestAgentReason);
 }
 
-@("Notification text skips existing history when the concrete agent was removed")
-unittest
-{
-	auto scratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto task = fixture.tid in fixture.app.tasks;
-	task.agentName = "removed";
-	enum assistant = `{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`;
-	task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
-		JSONFragment(assistant))).representation), null);
-	assert(fixture.app.extractLastAssistantText(fixture.tid) is null);
-	assert(task.history.lastEventContents().canFind(removedTestAgentReason));
-}
-
-@("Notification text can read a pool draft with only a launch failure in history")
-unittest
-{
-	auto scratch = TestDir("a");
-	auto fixture = new AgentChangeFixture(scratch.path);
-	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	configureTestPool(fixture, PoolStrategy.round_robin);
-	fixture.task.agentName = "pool";
-	fixture.task.agentSessionId = null;
-	fixture.app.historyPipeline.appendTaskDiagnostic(fixture.tid, "Failed to resume session", "Launch failed");
-	assert(fixture.app.extractLastAssistantText(fixture.tid).length == 0);
-}
-
 @("A live task with an unaccepted first submission rejects a removed agent without failing the task")
 unittest
 {

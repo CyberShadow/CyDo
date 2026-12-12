@@ -6171,24 +6171,12 @@ class App
 			persistence.setNeedsAttention(tid, true);
 			if (td.resultText.length > 0)
 				td.notificationBody = truncateTitle(td.resultText, 200);
+			else if (td.turns.interrupted)
+				td.notificationBody = "Turn interrupted";
+			else if (td.turns.failed)
+				td.notificationBody = "Turn failed";
 			else
-			{
-				// Only the text waits for history. It belongs to the notification
-				// this turn raises, on the history lineage the turn ran on.
-				td.notificationBody = "";
-				auto lineage = td.history.lineage;
-				bool announced;
-				historyPipeline.whenHistoryLoaded(tid, () {
-					auto current = tid in tasks;
-					if (current is null || current.history.lineage != lineage
-						|| !current.needsAttention || current.notificationBody.length > 0)
-						return;
-					current.notificationBody = extractLastAssistantText(tid);
-					if (announced)
-						taskList.broadcastTaskUpdate(tid);
-				});
-				announced = true;
-			}
+				td.notificationBody = "Awaiting input";
 		}
 		if (td.status != TaskStatus.alive)
 				transitionTask(tid, [TaskStatus.active, TaskStatus.waiting, TaskStatus.completed,
@@ -7584,29 +7572,6 @@ class App
 		}
 
 		return entries;
-	}
-
-	/// Extract the last assistant text from a task's history, truncated.
-	/// Used for notification body when a task needs attention.
-	package(cydo.server) string extractLastAssistantText(int tid)
-	{
-		auto selected = taskAgent(tid);
-		if (selected.agent is null)
-		{
-			reportUnavailableTaskAgent(tid, "Could not read the last assistant response", selected.name.unavailable);
-			return null;
-		}
-		foreach_reverse (ref const(Data) d; tasks[tid].history)
-		{
-			auto view = parseRawTaskEnvelope(cast(string) d.toGC());
-			if (view.isUnconfirmed)
-				continue;
-			import cydo.workflow.history.abbrev : extractTranslatedAssistantText;
-			auto text = extractTranslatedAssistantText(view.event);
-			if (text.length > 0)
-				return truncateTitle(text, 200);
-		}
-		return "";
 	}
 
 }

@@ -780,11 +780,9 @@ unittest
 		{
 			fixture.configureInitialSubmission(projectScratch.path);
 			app.config.suggestions = false;
-			app.appendClaudeMirrorEvent(tid,
-				`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`);
 			app.onTaskTurnCompletedAlive(tid);
 			drainNextTicks();
-			assert(td.needsAttention && td.notificationBody.length == 0);
+			assert(td.needsAttention && td.notificationBody == "Awaiting input");
 
 			runner.binding = typeof(runner.binding).init;
 			assert(runner.taskAgent(tid) is null);

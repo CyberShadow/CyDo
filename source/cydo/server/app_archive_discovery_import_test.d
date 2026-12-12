@@ -445,58 +445,32 @@ unittest
 
 }
 
-// A turn that ends without result text becomes alive at once; only the
-// notification text waits for the history read.
+@("A turn without result text notifies immediately without loading history")
 unittest
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto td = fixture.td;
-	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
-	assert(td.status == TaskStatus.alive && td.needsAttention);
-	assert(td.notificationBody.length == 0 && fixture.reads.length == 1);
+	import std.typecons : tuple;
 
-	auto updates = fixture.base.publicationOrder.length;
-	fixture.reads[0].fulfill(DriverHistory([TranslatedEvent(
-		`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`, null)], 0));
-	drainNextTicks();
-	assert(td.notificationBody == "last words");
-	assert(fixture.base.publicationOrder[updates .. $] == ["task_update"]);
-}
+	foreach (outcome; [
+		tuple(TurnResult.init, false, "Awaiting input"),
+		tuple(TurnResult.init, true, "Turn interrupted"),
+		tuple(TurnResult("failure"), false, "Turn failed"),
+	])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
+		scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto td = fixture.td;
+		assert(!td.history.isLoaded && !td.resultText.length);
+		td.turns.turnResult(outcome[0], outcome[1]);
+		td.turns.takeResult();
 
-@("Notification text skips an unconfirmed user envelope")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-	auto task = &fixture.app.tasks[fixture.tid];
-	enum assistant = `{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`;
-	task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
-		JSONFragment(assistant))).representation), null);
-	fixture.app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
-		[ContentBlock("text", "provisional")], null, null, "nonce");
-	assert(task.history.length == 2);
+		fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
+		drainNextTicks();
 
-	assert(fixture.app.extractLastAssistantText(fixture.tid) == "last words");
-}
-
-@("Notification text rejects an envelope without either event key")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-	fixture.app.tasks[fixture.tid].history.appendLive(Data(`{"tid":7,"ts":0}`), null);
-
-	assertThrown!AssertError(fixture.app.extractLastAssistantText(fixture.tid));
+		assert(td.status == TaskStatus.alive && td.needsAttention);
+		assert(td.notificationBody == outcome[2]);
+		assert(!td.history.isLoaded && fixture.reads.length == 0);
+	}
 }
 
 // A configured singleton finishes its turn without raising a notification.
@@ -541,54 +515,6 @@ unittest
 	auto row = app.persistence.loadTasks()[0];
 	assert(row.lastActive == td.lastActive);
 	assert(!row.needsAttention);
-}
-
-@("A notification awaiting history survives a same-lineage exit reload")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
-	auto app = fixture.base.app;
-	auto td = fixture.td;
-	app.onTaskTurnCompletedAlive(fixture.base.tid);
-	assert(td.needsAttention && td.notificationBody.length == 0 && fixture.reads.length == 1);
-
-	td.history.reload(Watermark.driverServed());
-	fixture.reads[0].fulfill(DriverHistory.init);
-	drainNextTicks();
-	assert(fixture.reads.length == 2);
-
-	auto updates = fixture.base.publicationOrder.length;
-	fixture.reads[1].fulfill(DriverHistory([TranslatedEvent(
-		`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`, null)], 0));
-	drainNextTicks();
-	assert(td.notificationBody == "last words");
-	assert(fixture.base.publicationOrder[updates .. $] == ["task_update"]);
-}
-
-// A new lineage makes both the pending read and its replacement stale for the
-// earlier notification.
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto td = fixture.td;
-	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
-	assert(fixture.reads.length == 1);
-
-	td.history.reset(Watermark.driverServed());
-	td.status = TaskStatus.failed;
-	auto updates = fixture.base.publicationOrder.length;
-	fixture.reads[0].fulfill(DriverHistory.init);
-	drainNextTicks();
-	assert(fixture.reads.length == 2);
-	fixture.reads[1].fulfill(DriverHistory([TranslatedEvent(
-		`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`, null)], 0));
-	drainNextTicks();
-	assert(td.status == TaskStatus.failed && td.notificationBody.length == 0);
-	assert(fixture.base.publicationOrder.length == updates);
 }
 
 // A release followed by a new claim in the same transition must leave all
