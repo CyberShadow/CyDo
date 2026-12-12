@@ -1331,7 +1331,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 	@property bool alive() { return lifecycle_.phase < AgyPhase.draining; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
-	@property bool inputClosed() { return lifecycle_.endRequested || lifecycle_.phase >= AgyPhase.draining; }
+	@property bool inputClosed()
+	{
+		return lifecycle_.endRequested || lifecycle_.phase >= AgyPhase.draining ||
+			(server_ !is null && server_.inputClosed);
+	}
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
 	// ---- PermissionPromptSession implementation ----
@@ -3588,6 +3592,39 @@ unittest
 	socketManager.loop();
 	assert(f.exits.length == 1);
 	f.assertLeaseFree();
+}
+
+@("Antigravity reports closed input when its ACP worker is reaped before session ending")
+unittest
+{
+	auto dir = TestDir("agy-reaped-input");
+	auto f = new AgyLifecycleFixture(dir.path);
+	AcpProcess server;
+	f.agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
+		// Keep both output pipes open until reap closes the input pipe, so
+		// output EOF cannot tell the session to end before the reap callback.
+		server = new AcpProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+IFS= read -r line || exit 1
+exec 3<&0
+cat <&3 &
+exit 0
+SH"]), null, dir.path, "agy-reaped-input", handler);
+		assert(!server.inputClosed);
+		return server;
+	};
+	f.start();
+	bool observedReap;
+	bool sessionInputClosedAtReap;
+	f.session.onReaped = {
+		assert(f.endings.length == 0);
+		assert(server.inputClosed);
+		sessionInputClosedAtReap = f.session.inputClosed;
+		observedReap = true;
+	};
+	socketManager.loop();
+	assert(observedReap && f.exits == [0]);
+	f.assertLeaseFree();
+	assert(sessionInputClosedAtReap, "Antigravity still accepts input after its ACP worker was reaped");
 }
 
 @("Antigravity waits for a natural prompt reply before starting a finish-turn shutdown")
