@@ -119,7 +119,7 @@ package bool isCodexContextualFragment(string text)
 {
 	import std.algorithm : endsWith;
 	import std.ascii : toLower;
-	import std.regex : ctRegex, matchFirst;
+	import std.regex : ctRegex, matchAll;
 	import std.string : indexOf, startsWith, strip;
 
 	auto trimmed = text.strip;
@@ -146,7 +146,7 @@ package bool isCodexContextualFragment(string text)
 	}
 
 	return (trimmed.startsWith("<goal_context>") && trimmed.endsWith("</goal_context>"))
-		|| (!trimmed.matchFirst(ctRegex!`^<codex_internal_context source="[a-z][a-z0-9_]*">`).empty
+		|| (!trimmed.matchAll(ctRegex!`^<codex_internal_context source="[a-z][a-z0-9_]*">`).empty
 			&& trimmed.endsWith("</codex_internal_context>"))
 		|| (trimmed.startsWith("Warning: apply_patch was requested via ")
 			&& trimmed.endsWith("Use the apply_patch tool instead of exec_command."))
@@ -160,7 +160,7 @@ package bool isCodexContextualFragment(string text)
 /// protocol/src/items.rs. The protocol requires a nonblank hook run ID.
 private bool isCodexHookPrompt(string text)
 {
-	import std.regex : ctRegex, matchFirst;
+	import std.regex : ctRegex, matchAll;
 	import std.string : strip;
 
 	import ae.utils.xml.entities : decodeEntities;
@@ -169,7 +169,7 @@ private bool isCodexHookPrompt(string text)
 	enum opening = `^<hook_prompt\s+hook_run_id\s*=\s*(?:"((?:[^"<&]|` ~ entity
 		~ `)*)"|'((?:[^'<&]|` ~ entity ~ `)*)')\s*`;
 	enum body = `(?:/>|>(?:[^<&]|` ~ entity ~ `)*</hook_prompt\s*>)$`;
-	auto match = text.matchFirst(ctRegex!(opening ~ body));
+	auto match = text.matchAll(ctRegex!(opening ~ body)).front;
 	if (match.empty)
 		return false;
 	try

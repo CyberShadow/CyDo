@@ -448,13 +448,13 @@ unittest
 {
 	import cydo.foundation.testing : repositoryTestPath;
 	import std.file : readText;
-	import std.regex : matchAll, matchFirst, regex;
+	import std.regex : matchAll, regex;
 
 	enum registryFile = "web/src/components/TaskTypeIcon.tsx";
 	auto registryPath = repositoryTestPath(registryFile);
 
-	auto registry = readText(registryPath).matchFirst(
-		regex(`(?ms)^const rawIcons\b[^=]*=\s*\{(.*?)^\};`));
+	auto registry = readText(registryPath).matchAll(
+		regex(`(?ms)^const rawIcons\b[^=]*=\s*\{(.*?)^\};`)).front;
 	assert(!registry.empty, "Cannot locate rawIcons in " ~ registryPath);
 	bool[string] registered;
 	foreach (entry; registry[1].matchAll(regex(`(?m)^\s*(?:"([^"]+)"|'([^']+)'|(\w+))\s*:`)))

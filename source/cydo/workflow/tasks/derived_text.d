@@ -12,7 +12,7 @@ import std.format : format;
 import std.logger : errorf, tracef, warningf;
 import std.path : buildPath;
 import std.random : uniform;
-import std.regex : ctRegex, matchFirst;
+import std.regex : ctRegex, matchAll;
 import std.string : strip;
 import std.typecons : Nullable;
 import std.utf : byDchar;
@@ -290,7 +290,7 @@ public:
 	private static string validateSuggestionTraceId(int tid, string traceId)
 	{
 		static immutable tracePattern = ctRegex!`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-(\d+)-[0-9a-f]{8}$`;
-		auto match = traceId.matchFirst(tracePattern);
+		auto match = traceId.matchAll(tracePattern).front;
 		if (match.empty || match.hit != traceId)
 			return "Invalid suggestion trace ID";
 		if (match[1] != format("%d", tid))
@@ -565,7 +565,7 @@ unittest
 	import std.file : dirEntries, exists, readText, rmdirRecurse, SpanMode, tempDir;
 	import std.json : parseJSON;
 	import std.path : baseName;
-	import std.regex : matchFirst, regex;
+	import std.regex : matchAll, regex;
 	import std.string : representation;
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -643,7 +643,7 @@ unittest
 		{
 			auto traceId = suggestions.traceId;
 			assert(traces.canFind(traceId));
-			assert(!traceId.matchFirst(regex(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-1-[0-9a-f]{8}$`)).empty);
+			assert(!traceId.matchAll(regex(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-1-[0-9a-f]{8}$`)).empty);
 			auto dir = buildPath(root, traceId);
 			assert(exists(buildPath(dir, "context.jsonl")));
 			assert(exists(buildPath(dir, "input.txt")));

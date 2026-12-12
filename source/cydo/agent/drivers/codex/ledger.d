@@ -328,7 +328,7 @@ private bool validMessageMetadata(const ref RolloutValue metadata)
 
 private bool validCreateTime(const ref RolloutValue field)
 {
-	import std.regex : ctRegex, matchFirst;
+	import std.regex : ctRegex, matchAll;
 
 	if (field.type == RolloutValueType.null_ || field.type == RolloutValueType.numeric)
 		return true;
@@ -336,7 +336,7 @@ private bool validCreateTime(const ref RolloutValue field)
 	return field.type == RolloutValueType.object && field.keys.length == 1
 		&& field.keys[0] == "$serde_json::private::Number"
 		&& field.values[0].type == RolloutValueType.string_
-		&& !field.values[0].text.matchFirst(
+		&& !field.values[0].text.matchAll(
 			ctRegex!`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`).empty;
 }
 

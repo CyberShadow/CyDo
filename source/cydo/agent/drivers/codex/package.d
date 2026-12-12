@@ -916,7 +916,7 @@ class CodexAgent : DriverServedHistoryAgent
 	{
 		import std.file : DirEntry, dirEntries, exists, SpanMode;
 		import std.path : baseName, buildPath;
-		import std.regex : ctRegex, matchFirst;
+		import std.regex : ctRegex, matchAll;
 
 		validateProfile(profile);
 		auto sessionsDir = buildPath(profile.root, "sessions");
@@ -932,7 +932,7 @@ class CodexAgent : DriverServedHistoryAgent
 		foreach (DirEntry entry; dirEntries(sessionsDir, "*.jsonl", SpanMode.depth))
 		{
 			auto base = baseName(entry.name, ".jsonl");
-			auto match = base.matchFirst(rolloutRx);
+			auto match = base.matchAll(rolloutRx).front;
 			DiscoveredSession session;
 			session.sessionId = match.empty ? base : match[1];
 			session.mtime = entry.timeLastModified.stdTime;
@@ -1048,7 +1048,7 @@ class CodexAgent : DriverServedHistoryAgent
 	{
 		import std.file : exists;
 		import std.path : buildPath;
-		import std.regex : ctRegex, matchFirst;
+		import std.regex : ctRegex, matchAll;
 		import std.stdio : File;
 		import std.string : strip;
 		import std.utf : validate;
@@ -1081,7 +1081,7 @@ class CodexAgent : DriverServedHistoryAgent
 				auto row = jsonParse!SessionNameRow(line);
 				enforce(!row.thread_name.isNull && !row.updated_at.isNull,
 					"Missing string thread_name or updated_at");
-				auto match = row.id.matchFirst(indexIdPattern);
+				auto match = row.id.matchAll(indexIdPattern).front;
 				enforce(!match.empty && match.hit == row.id, "Invalid thread ID");
 				auto uuid = row.id.length == 45 ? row.id[9 .. $] : row.id;
 				auto id = parseUUID(uuid).toString();

@@ -8242,12 +8242,12 @@ package(cydo) string translateLocalCommand(string rawLine)
 
 private string synthesizeCommandOutput(string text)
 {
-	import std.regex : ctRegex, matchFirst, replaceAll;
+	import std.regex : ctRegex, matchAll, replaceAll;
 	import std.string : indexOf;
 	import std.array : appender;
 
 	enum opening = ctRegex!`<local-command-(stdout|stderr)>`;
-	if (text.matchFirst(opening).empty)
+	if (text.matchAll(opening).empty)
 		return null;
 
 	// The CLI strips terminal controls before unwrapping the first stdout and
@@ -8268,7 +8268,7 @@ private string synthesizeCommandOutput(string text)
 	size_t frames;
 	while (frames < seen.length)
 	{
-		auto open = remaining.matchFirst(opening);
+		auto open = remaining.matchAll(opening).front;
 		if (open.empty)
 			break;
 		remaining = open.post;
@@ -10902,7 +10902,7 @@ unittest
 	import std.algorithm.searching : countUntil, startsWith;
 	import std.algorithm.sorting : sort;
 	import std.mmfile : MmFile;
-	import std.regex : matchAll, matchFirst, regex;
+	import std.regex : matchAll, regex;
 	import std.string : join, split;
 
 	if (!externalTestsEnabled("Claude event-coverage canary"))
@@ -10944,7 +10944,7 @@ unittest
 	auto eventNameShape = regex(`^` ~ eventName ~ `$`);
 	bool validEventName(string name)
 	{
-		auto match = name.matchFirst(eventNameShape);
+		auto match = name.matchAll(eventNameShape).front;
 		return !match.empty && match[0].length == name.length;
 	}
 	auto definition = regex(`(?:^|[^\w$])(` ~ ident ~ `)=` ~ ident ~ `\(\(\)=>`);
@@ -10969,7 +10969,7 @@ unittest
 	foreach (name, bodies; definitions)
 		foreach (body; bodies)
 		{
-			auto members = body.matchFirst(unionSchema);
+			auto members = body.matchAll(unionSchema).front;
 			if (!members.empty && members.post.startsWith(stdoutDescription[2 .. $]))
 			{
 				assert(stdoutRoot is null, "ambiguous Claude StdoutMessage schema");
@@ -10983,7 +10983,7 @@ unittest
 	string[string] readObject(string member, string body, size_t depth)
 	{
 		assert(depth < 10, "cyclic Claude stdout object schema: " ~ member);
-		auto object = body.matchFirst(objectSchema);
+		auto object = body.matchAll(objectSchema).front;
 		assert(!object.empty, "unrecognized Claude stdout object schema: " ~ member);
 		// Walk all top-level fields, including extension overrides. The
 		// schema values use calls, arrays, object literals and quoted strings.
@@ -10991,7 +10991,7 @@ unittest
 		string[string] properties;
 		void readField(string field)
 		{
-			auto parsed = field.matchFirst(property);
+			auto parsed = field.matchAll(property).front;
 			assert(!parsed.empty, "unrecognized Claude stdout schema field in " ~ member ~ ": " ~ field);
 			auto key = parsed[1].length ? parsed[1] : parsed[2];
 			assert(key !in properties, "duplicate Claude stdout schema field: " ~ member ~ "." ~ key);
@@ -11029,7 +11029,7 @@ unittest
 			cursor += value.length;
 		}
 		assert(!closers.length && fields[cursor + 1 .. $].startsWith(")")
-			&& !fields[cursor + 2 .. $].matchFirst(schemaEnd).empty,
+			&& !fields[cursor + 2 .. $].matchAll(schemaEnd).empty,
 			"unrecognized Claude stdout object schema suffix: " ~ member);
 		if (cursor || start)
 			readField(fields[start .. cursor]);
@@ -11053,17 +11053,17 @@ unittest
 		assert(bodies.length == 1, "missing or ambiguous Claude stdout schema: " ~ member);
 		auto body = bodies[0];
 
-		auto members = body.matchFirst(unionSchema);
+		auto members = body.matchAll(unionSchema).front;
 		if (!members.empty)
 		{
-			assert(!members.post.matchFirst(schemaEnd).empty,
+			assert(!members.post.matchAll(schemaEnd).empty,
 				"unrecognized Claude stdout union suffix: " ~ member);
 			foreach (call; members[1].matchAll(memberCall))
 				resolve(call[1], depth + 1);
 			return;
 		}
 		auto object = readObject(member, body, 0);
-		auto type = object.get("type", null).matchFirst(literal);
+		auto type = object.get("type", null).matchAll(literal).front;
 		assert(!type.empty, "Claude stdout schema has no literal type: " ~ member);
 		stdoutTypes[type[1]] = true;
 		void collectFields(string kind)
@@ -11079,12 +11079,12 @@ unittest
 		if (type[1] == "system")
 		{
 			auto subtypeSchema = object.get("subtype", null);
-			auto subtype = subtypeSchema.matchFirst(literal);
+			auto subtype = subtypeSchema.matchAll(literal).front;
 			if (!subtype.empty)
 				collectSystemFields(subtype[1]);
 			else
 			{
-				auto alternatives = subtypeSchema.matchFirst(stringEnum);
+				auto alternatives = subtypeSchema.matchAll(stringEnum).front;
 				assert(!alternatives.empty, "Claude stdout system schema has no literal subtype: " ~ member);
 				foreach (name; alternatives[1].matchAll(quotedName))
 					collectSystemFields(name[1]);
@@ -11153,14 +11153,14 @@ unittest
 				if (closers.length == 1 && (value == "," || value == "}"))
 				{
 					auto field = fields[start .. position];
-					auto key = field.matchFirst(subtypeKey);
+					auto key = field.matchAll(subtypeKey).front;
 					if (!key.empty)
 					{
 						assert(!sawSubtype, "duplicate Claude system subtype: " ~ fields[0 .. position]);
 						sawSubtype = true;
 						assert(!serialized || key[1] == `"subtype"`,
 							"unquoted Claude serialized system subtype key: " ~ field);
-						auto name = key.post.matchFirst(subtypeLiteral);
+						auto name = key.post.matchAll(subtypeLiteral).front;
 						if (!name.empty)
 						{
 							literalSystem[name[1]] = true;
@@ -11172,7 +11172,7 @@ unittest
 								interveningSystem[name[1]] = true;
 						}
 						else
-							assert(!serialized && !key.post.matchFirst(dynamicSubtype).empty,
+							assert(!serialized && !key.post.matchAll(dynamicSubtype).empty,
 								"unrecognized Claude system subtype: " ~ field);
 					}
 					if (value == "}")
@@ -11218,7 +11218,7 @@ unittest
 		bool[string] keys;
 		foreach (entry; ascii(start + 1, anchor + end).split(','))
 		{
-			auto pair = entry.matchFirst(field);
+			auto pair = entry.matchAll(field).front;
 			assert(!pair.empty, "invalid field in Claude history row policy table: " ~ entry);
 			auto key = pair[1].length ? pair[1] : pair[2];
 			assert(validEventName(key),
@@ -11238,10 +11238,10 @@ unittest
 	auto repeatPolicy = locate(`]].sort(([`) + 1;
 	auto replayStart = repeatPolicy - 1_024;
 	auto replay = ascii(replayStart, repeatPolicy);
-	auto appended = replay.matchFirst(regex(`\(\[\.\.\.(` ~ ident ~ `),([^;]+)$`));
+	auto appended = replay.matchAll(regex(`\(\[\.\.\.(` ~ ident ~ `),([^;]+)$`)).front;
 	assert(!appended.empty, "missing appended Claude history replay policies");
-	auto base = appended.pre.matchFirst(regex(`\},(` ~ ident ~ `)=new Map\(Object\.entries\((`
-		~ ident ~ `)\)\);`));
+	auto base = appended.pre.matchAll(regex(`\},(` ~ ident ~ `)=new Map\(Object\.entries\((`
+		~ ident ~ `)\)\);`)).front;
 	assert(!base.empty && base[1] == appended[1], "missing Claude history replay base map");
 	auto tableStart = readPolicyTable(replayStart + base.pre.length, 43);
 	auto assignment = base[2] ~ "=";

@@ -12,7 +12,7 @@ module cydo.foundation.system.framing;
 import std.array : array;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.conv : to;
-import std.regex : Regex, matchFirst, regex;
+import std.regex : Regex, matchAll, regex;
 import std.string : indexOf, strip;
 
 // ---------------------------------------------------------------------------
@@ -216,7 +216,7 @@ CompiledTemplate compileTemplate(string templateText)
         auto varName = remaining[0 .. cast(size_t) closeIdx].strip;
         remaining = remaining[cast(size_t) closeIdx + 2 .. $];
 
-        if (varName.matchFirst(identifier).empty)
+        if (varName.matchAll(identifier).empty)
             pattern ~= "(?:.*?)";
         else if (auto idxP = varName in groupIndex)
         {
@@ -238,7 +238,7 @@ CompiledTemplate compileTemplate(string templateText)
 /// Populates vars with captured values. Returns false if no match.
 bool tryMatchTemplate(ref CompiledTemplate compiled, string body, out string[string] vars)
 {
-    auto m = matchFirst(body, compiled.re);
+    auto m = matchAll(body, compiled.re).front;
     if (!m)
         return false;
     foreach (name; compiled.varNames)

@@ -2189,10 +2189,10 @@ TaskOverrideCarry carryOverridesToType(TaskOverrides overrides, const TaskTypeDe
 
 private string expandTemplateDefault(string source, string path, string name, lazy string inheritedSource)
 {
-	import std.regex : ctRegex, matchFirst, replaceAll;
+	import std.regex : ctRegex, matchAll, replaceAll;
 
 	static immutable defaultPlaceholder = ctRegex!`\{\{\s*default\s*\}\}`;
-	if (source.matchFirst(defaultPlaceholder).empty)
+	if (source.matchAll(defaultPlaceholder).empty)
 		return source;
 	auto inherited = inheritedSource;
 	if (inherited is null)

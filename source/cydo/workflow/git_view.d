@@ -437,8 +437,8 @@ string sandboxGitPath()
 
 private void parseGitVersion(string output)
 {
-	import std.regex : matchFirst, ctRegex;
-	auto result = output.strip.matchFirst(ctRegex!(r"^git version ([0-9]+)\.([0-9]+)(?:\..+)?$"));
+	import std.regex : ctRegex, matchAll;
+	auto result = output.strip.matchAll(ctRegex!(r"^git version ([0-9]+)\.([0-9]+)(?:\..+)?$")).front;
 	requireFormat(!result.empty, "unrecognised `git version` output: " ~ output);
 	const major = result[1].to!uint;
 	const minor = result[2].to!uint;
@@ -814,9 +814,9 @@ private string wireText(string input)
 
 private GitPerson logPerson(string[] fields)
 {
-	import std.regex : ctRegex, matchFirst;
+	import std.regex : ctRegex, matchAll;
 	// Known limit: Git emits expanded years, and this grammar rejects dates with five or more year digits.
-	requireFormat(!fields[2].matchFirst(ctRegex!(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})$")).empty,
+	requireFormat(!fields[2].matchAll(ctRegex!(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})$")).empty,
 		"malformed git identity");
 	return GitPerson(wireText(fields[0]), wireText(fields[1]), fields[2]);
 }
@@ -846,7 +846,7 @@ private ParsedCommit readCardMetadata(string gitPath, string repository, string 
 
 private string[] messageHashCandidates(string text)
 {
-	import std.regex : matchAll, ctRegex;
+	import std.regex : ctRegex, matchAll;
 	string[] candidates;
 	bool[string] seen;
 	foreach (match; text.matchAll(ctRegex!(r"(?<![0-9A-Za-z_])[0-9A-Fa-f]{7,40}(?![0-9A-Za-z_])")))
@@ -1028,8 +1028,8 @@ private enum newlineMarker = "\\ No newline at end of file";
 
 private GitDiffHunk parseHunk(GitProcess git, string line, ref size_t budget, ref bool marked)
 {
-	import std.regex : matchFirst, ctRegex;
-	auto header = sanitize(line).matchFirst(ctRegex!(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$"));
+	import std.regex : ctRegex, matchAll;
+	auto header = sanitize(line).matchAll(ctRegex!(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$")).front;
 	requireFormat(!header.empty, "malformed git hunk header");
 	GitDiffHunk hunk;
 	hunk.old_start = parseGitNumber!uint(header[1]);

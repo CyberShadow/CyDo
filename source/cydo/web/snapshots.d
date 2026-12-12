@@ -5,7 +5,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.file : exists, readText;
 import std.logger : warningf;
-import std.regex : matchFirst, regex;
+import std.regex : matchAll, regex;
 import std.typecons : Nullable;
 
 import ae.utils.json : toJson;
@@ -280,7 +280,7 @@ string readBuildId(string webDistDir)
 	if (!exists(indexHtml))
 		return "";
 	auto content = readText(indexHtml);
-	auto m = matchFirst(content, regex(serverPathPrefix ~ `/assets/index-([A-Za-z0-9_-]+)\.js`));
+	auto m = matchAll(content, regex(serverPathPrefix ~ `/assets/index-([A-Za-z0-9_-]+)\.js`)).front;
 	if (m.empty)
 	{
 		warningf("Could not extract build id from %s", indexHtml);

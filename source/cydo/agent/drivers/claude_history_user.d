@@ -32,14 +32,14 @@ package(cydo) ClaudeScalarUserKind classifyClaudeScalarUser(string text, bool is
 
 private bool isScalarCommandOutput(string text)
 {
-	import std.regex : ctRegex, matchFirst;
-	return !text.matchFirst(ctRegex!`^<local-command-(stdout|stderr)>(?:(?!</?local-command-(?:stdout|stderr)>)[\s\S])*</local-command-\1>$`).empty;
+	import std.regex : ctRegex, matchAll;
+	return !text.matchAll(ctRegex!`^<local-command-(stdout|stderr)>(?:(?!</?local-command-(?:stdout|stderr)>)[\s\S])*</local-command-\1>$`).empty;
 }
 
 private string legacyCommandInvocation(string text)
 {
 	import std.algorithm : startsWith;
-	import std.regex : ctRegex, matchFirst;
+	import std.regex : ctRegex, matchAll;
 	import std.string : strip;
 
 	text = text.strip();
@@ -48,7 +48,7 @@ private string legacyCommandInvocation(string text)
 	enum invocation = ctRegex!(r"^<command-name>(/[^<>\s]+)</command-name>\s*"
 		~ r"<command-message>[^<>]*</command-message>\s*"
 		~ r"<command-args>([\s\S]*)</command-args>$");
-	auto command = text.matchFirst(invocation);
+	auto command = text.matchAll(invocation).front;
 	if (command.empty)
 		return null;
 	auto args = command[2].strip();
@@ -621,4 +621,41 @@ unittest
 		assert(decoded.blocks[0].type.json == test.lastType && decoded.blocks[0].tool_use_id.json == test.lastId, row);
 		assert((collectException(decodeClaudeQueueUser(row, 1)) is null) == test.queue, row);
 	}
+}
+
+@("Claude scalar command output requires a single matching wrapper")
+unittest
+{
+	enum stdoutOpen = "<local-command-stdout>";
+	enum stdoutClose = "</local-command-stdout>";
+	enum stderrOpen = "<local-command-stderr>";
+	enum stderrClose = "</local-command-stderr>";
+
+	foreach (text; [
+		stdoutOpen ~ "first line\nsecond line" ~ stdoutClose,
+		stderrOpen ~ "error" ~ stderrClose,
+	])
+		assert(isScalarCommandOutput(text), text);
+
+	foreach (text; [
+		stdoutOpen ~ stdoutOpen ~ "output" ~ stdoutClose,
+		stdoutOpen ~ stderrOpen ~ "output" ~ stdoutClose,
+		stderrOpen ~ stdoutClose ~ "output" ~ stderrClose,
+		stderrOpen ~ stderrClose ~ "output" ~ stderrClose,
+		stdoutOpen ~ "output" ~ stderrClose,
+		stdoutOpen ~ "output" ~ stdoutClose ~ " trailing text",
+		stdoutOpen ~ "output" ~ stdoutClose ~ "\n",
+	])
+		assert(!isScalarCommandOutput(text), text);
+}
+
+@("Claude legacy command invocations recover the command and trimmed arguments")
+unittest
+{
+	enum invocation = "<command-name>/compact</command-name>\n"
+		~ "<command-message>compact</command-message>\n";
+	assert(legacyCommandInvocation(invocation ~ "<command-args></command-args>") == "/compact");
+	assert(legacyCommandInvocation(" \n" ~ invocation ~ "<command-args> keep X\nkeep Y </command-args>\n")
+		== "/compact keep X\nkeep Y");
+	assert(legacyCommandInvocation(invocation ~ "<command-args></command-args> trailing text") is null);
 }
