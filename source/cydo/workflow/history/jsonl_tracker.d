@@ -2,13 +2,18 @@
 ///
 /// Residual: a read between Claude's offset-zero write and subsequent truncate
 /// can see a spliced row. The prompt verdict treats malformed JSON there as a
-/// non-prompt row.
+/// non-prompt row. A withdrawal rebase, like other strict snapshot readers,
+/// rejects the snapshot and the line handler drops the mirror batch. This can
+/// happen when a delayed marker overlaps a later withdrawal's rewrite. CyDo
+/// cannot exclude that overlap without coordinating with the writer.
 ///
 /// The Claude row classifier accepts only JSON strings as UUIDs.
 /// Within a lineage, UUID-bearing rows are delivered once in file order, and
 /// UUID-less rows at most once. Claude can withdraw mirrored rows in place.
-/// Live prompt verdicts verify their scanned prefix. A mid-turn lineage
-/// reattach still uses the rows it observed at attach.
+/// Live prompt verdicts verify their scanned prefix. Announced withdrawals
+/// rebuild the context fold from active delivered rows, preserving the ledger
+/// of published context events. A mid-turn lineage reattach still uses the
+/// rows it observed at attach.
 module cydo.workflow.history.jsonl_tracker;
 
 version (unittest) import std.path : buildPath;
@@ -47,7 +52,7 @@ version (unittest) package(cydo) size_t claudePromptVerdictReads;
 /// especially "The mirror follows the file", "A rewind marker follows its
 /// rewind_conversation response", and "Exit is a barrier". It rejects inputs
 /// that violate these assumptions. While Claude owns the transcript, the prompt
-/// verdict verifies its scanned prefix.
+/// verdict verifies its scanned prefix and withdrawal markers rebase the feed.
 struct JsonlTracker
 {
 	private static bool boundaryHasCheckpoint(AgentDriver driver,
@@ -1131,6 +1136,20 @@ struct JsonlTracker
 		return refreshClaudePromptUuidVerdict(tid, access.path, feed);
 	}
 
+	private bool rebaseClaudeFeed(int tid, ref ClaudeTranscriptFeed feed, string content,
+		size_t observedBytes, const(ClassifiedRow)[] fileRows, const bool[int] inactive)
+	{
+		resetClaudePromptUuidVerdict(tid, feed, fileRows, content, observedBytes);
+		if (claudeHistoryRejected(tid))
+			return false;
+		feed.rememberContextVerdict(fileRows, inactive);
+		auto prefix = fileRows[0 .. feed.deliveredPrefixLength(fileRows)];
+		if (!rebuildClaudeBoundaries(tid, feed, prefix, inactive))
+			return false;
+		feed.mirrorContextEligibility = ClaudeHistoryRowEligibility.init;
+		return rebuildClaudeContextPrefix(tid, feed, prefix, inactive, false, feed.mirrorContextEligibility);
+	}
+
 	void ingestMirrorRows(int tid, const(string)[] rows)
 	{
 		import std.algorithm : canFind, find;
@@ -1149,33 +1168,30 @@ struct JsonlTracker
 		bool[int] inactive;
 		// Apply the complete marker's verdict before visiting any row in its
 		// frame. Earlier rows in the frame can belong to the abandoned branch.
-		if (attached && inputs.canFind!((ref input) {
+		auto rewound = attached && inputs.canFind!((ref input) {
 			auto rewound = input.probe.wire.rewound.json;
 			return !input.probe.structuralError.length && input.probe.type == "last-prompt"
 				&& rewound.length && rewound[0] == 't';
-		}))
+		});
+		if (rewound || (attached && inputs.canFind!(input =>
+			!input.probe.structuralError.length && input.probe.retractedMessageUuids.length)))
 		{
 			string tail;
 			auto content = readCompleteJsonl(feed.path, tail);
 			auto fileRows = classifyClaudeFileRows(content, feed.path);
-			auto frame = fileRows.find!((ref disk, mirror) => disk.row == mirror)(rows);
-			enforce(frame.length >= rows.length, "Claude rewind mirror frame is missing from its transcript");
-			inputs = frame[0 .. rows.length];
+			if (rewound)
+			{
+				auto frame = fileRows.find!((ref disk, mirror) => disk.row == mirror)(rows);
+				enforce(frame.length >= rows.length, "Claude rewind mirror frame is missing from its transcript");
+				inputs = frame[0 .. rows.length];
+			}
 			try inactive = requireLiveContext(tid).agent.inactiveHistoryLines(content, feed.path);
 			catch (ClaudeHistoryError error)
 			{
 				rejectClaudeHistory(tid, error.msg);
 				return;
 			}
-			resetClaudePromptUuidVerdict(tid, *feed, fileRows, content, content.length + tail.length);
-			if (claudeHistoryRejected(tid))
-				return;
-			feed.rememberContextVerdict(fileRows, inactive);
-			auto prefix = fileRows[0 .. feed.deliveredPrefixLength(fileRows)];
-			if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
-				return;
-			feed.mirrorContextEligibility = ClaudeHistoryRowEligibility.init;
-			if (!rebuildClaudeContextPrefix(tid, *feed, prefix, inactive, false, feed.mirrorContextEligibility))
+			if (!rebaseClaudeFeed(tid, *feed, content, content.length + tail.length, fileRows, inactive))
 				return;
 		}
 		else if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
@@ -5597,4 +5613,44 @@ unittest
 	assert(verdict.containsUser("p1") && verdict.containsUser("p2"));
 	assert(claudePromptVerdictReads == reads + 2);
 	assert(ClaudeCodeAgent.historyRowClassifications == classifications + 1);
+}
+
+@("Claude pairs a turn stop after retraction only if its assistant row remains on disk")
+unittest
+{
+	import std.file : write;
+
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"original prompt"}}`;
+	enum withdrawn = `{"type":"assistant","uuid":"withdrawn","parentUuid":"prompt","apiBlockIndex":0,"message":{"id":"m1","content":[{"type":"text","text":"withdrawn reply"}]}}`;
+	enum retry = `{"type":"user","uuid":"retry","parentUuid":"withdrawn","isMeta":true,"retractedMessageUuids":["withdrawn"],"message":{"content":"Retry the tool call."}}`;
+	enum stop = `{"type":"turn/stop","uuid":"m1","api_block_count":1}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	foreach (removed; [false, true])
+	{
+		write(path, "");
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+		startTestClaudeFeed(tracker, 1, path);
+
+		HistoryBoundary[] resolved;
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+			resolved ~= boundary;
+		};
+		write(path, prompt ~ "\n" ~ withdrawn ~ "\n");
+		tracker.ingestMirrorRows(1, [prompt, withdrawn]);
+		assert(resolved.length == 0);
+
+		write(path, prompt ~ "\n" ~ (removed ? "" : withdrawn ~ "\n") ~ retry ~ "\n");
+		tracker.ingestMirrorRows(1, [retry]);
+		tracker.noteLiveBoundaryCandidate(1, 4, stop);
+		assert(!tracker.claudeHistoryRejected(1));
+		assert(resolved.length == (removed ? 0 : 1));
+		if (!removed)
+			assert(resolved[0].kind == HistoryBoundaryKind.agent_turn && resolved[0].anchor == "m1");
+	}
 }

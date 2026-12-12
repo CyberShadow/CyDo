@@ -673,7 +673,7 @@ class ClaudeCodeAgent : Agent
 		{
 			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid, rendered;
 			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id, reason, commandUuid;
-			@JSONOptional JSONFragment content, mergedSendUuids, origin;
+			@JSONOptional JSONFragment content, mergedSendUuids, origin, retractedMessageUuids;
 			@JSONOptional @JSONName("version") JSONFragment version_;
 			@JSONOptional JSONFragment isSidechain, isMeta, is_meta, isCompactSummary, isApiErrorMessage, is_api_error_message;
 			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
@@ -710,6 +710,7 @@ class ClaudeCodeAgent : Agent
 		bool invalidJson;
 		Message message;
 		string messageId;
+		string[] retractedMessageUuids;
 		Nullable!string originKind;
 		ClaudeHistoryUser user;
 		ClaudeHistoryUser.Item[] items;
@@ -907,6 +908,18 @@ class ClaudeCodeAgent : Agent
 			row.parentUuid = wire.parentUuid;
 			field = "subtype";
 			row.subtype = readHistoryField!string(wire.subtype);
+			field = "retractedMessageUuids";
+			if (wire.retractedMessageUuids.json.length)
+			{
+				if (wire.retractedMessageUuids.json[0] != '[')
+					throw new Exception("expected array, got " ~ claudeHistoryValueKind(wire.retractedMessageUuids));
+				foreach (uuid; readHistoryField!(JSONFragment[])(wire.retractedMessageUuids))
+				{
+					if (uuid.json[0] != '"')
+						throw new Exception("expected string member, got " ~ claudeHistoryValueKind(uuid));
+					row.retractedMessageUuids ~= readHistoryField!string(uuid);
+				}
+			}
 			row.userBlocks = user.blocks;
 			row.toolResultCount = user.toolResultCount;
 			row.promptContent = user.promptContent;
@@ -13705,4 +13718,31 @@ unittest
 	assertDetachedSlices(messages, cast(const(void)[]) buffer);
 	messages.close();
 	assertDetachedSlices(messages, cast(const(void)[]) buffer);
+}
+
+@("Claude parses transcript retraction markers on both retry and refusal rows")
+unittest
+{
+	foreach (row; [
+		`{"type":"user","uuid":"retry","parentUuid":"withdrawn","isMeta":true,"message":{"content":"Retry the tool call."},"retractedMessageUuids":["withdrawn"]}`,
+		`{"type":"system","subtype":"model_refusal_fallback","content":"Refused; using fallback","retractedMessageUuids":["withdrawn","fallback"]}`,
+	])
+	{
+		auto parsed = ClaudeCodeAgent.parseHistoryRow(row);
+		assert(!parsed.structuralError.length, parsed.structuralError);
+		assert(parsed.retractedMessageUuids ==
+			(parsed.type == "user" ? ["withdrawn"] : ["withdrawn", "fallback"]));
+	}
+}
+
+@("Claude rejects transcript retraction markers that are not arrays of strings")
+unittest
+{
+	foreach (marker; [`"withdrawn"`, "null", "[null]", "[1]"])
+	{
+		auto parsed = ClaudeCodeAgent.parseHistoryRow(
+			`{"type":"user","uuid":"retry","isMeta":true,"message":{"content":"Retry."},"retractedMessageUuids":`
+			~ marker ~ "}");
+		assert(parsed.structuralErrorField == "retractedMessageUuids");
+	}
 }
