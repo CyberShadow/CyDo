@@ -579,7 +579,7 @@ struct TaskHistoryResolution
 	import cydo.agent.session : AgentSession;
 	AgentSession resourceOwnerSession;
 	Agent resourceOwnerAgent;
-	ulong resourceOwnerHistoryGeneration;
+	ulong resourceOwnerHistoryLineage;
 	NativeHistoryProfile missingResourceProfile;
 	string missingResourceSessionId;
 
@@ -587,7 +587,7 @@ struct TaskHistoryResolution
 	{
 		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
 			|| resourceOwnerAgent !is other.resourceOwnerAgent
-			|| resourceOwnerHistoryGeneration != other.resourceOwnerHistoryGeneration)
+			|| resourceOwnerHistoryLineage != other.resourceOwnerHistoryLineage)
 			return false;
 		final switch (kind_)
 		{

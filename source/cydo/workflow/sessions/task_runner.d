@@ -1789,7 +1789,7 @@ class TaskSessionRunner
 		resolution.resourceOwnerAgent = ownerAgent;
 		resolution.resourceOwnerSession = sessionForTask(owner);
 		if (target.kind == TaskResourceKind.claude_pre_undo)
-			resolution.resourceOwnerHistoryGeneration = host_.getTask(owner).history.generation;
+			resolution.resourceOwnerHistoryLineage = host_.getTask(owner).history.lineage;
 		return resolution;
 	}
 

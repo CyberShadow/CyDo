@@ -2905,6 +2905,41 @@ unittest
 	assert(reloads[view].reason == TaskReloadReason.history_lineage && reloads[view].undo_anchor is null);
 }
 
+@("A released Claude owner reload keeps an open pre-undo view")
+unittest
+{
+	import std.algorithm : canFind;
+
+	enum cut = "dbe1a8b4-f5de-4c24-ad08-78364db5cf3b";
+	auto scratch = TestDir("a");
+	auto fixture = rewindCaptureFixture(scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto watermark = watermarkFromPath(app.resolveTaskHistory(owner).requireAccess().path);
+	app.tasks[owner].history.reset(watermark);
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	auto view = app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	app.historyPipeline.ensureHistoryLoaded(view);
+	app.clientHub.subscribe(fixture.socket, view);
+	assert(app.tasks[view].history.isLoaded && app.clientHub.hasSubscribers(view));
+	auto generation = app.tasks[view].history.generation;
+	auto first = fixture.socket.sent.length;
+
+	app.tasks[owner].history.reload(watermark);
+	assert(!app.tasks[owner].history.isLoaded);
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	app.historyPipeline.prepareRewindView(view);
+	app.historyPipeline.ensureHistoryLoaded(view);
+
+	assert(app.clientHub.hasSubscribers(view));
+	assert(app.tasks[view].history.isLoaded && app.tasks[view].history.generation == generation);
+	assert(!fixture.socket.sent[first .. $].canFind!((frame) {
+		auto notice = jsonParse!TestPublicationProbe(frame);
+		return notice.type == "task_reload" && jsonParse!TaskReloadMessage(frame).tid == view;
+	}));
+}
+
 @("Claude truncating undo tombstones the owner view and rediscovers it in the EOF backup")
 unittest
 {
