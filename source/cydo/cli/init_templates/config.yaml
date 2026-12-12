@@ -520,23 +520,11 @@ workspaces: {}
 ## Memory limits require systemd 254 or later, cgroup v2, and delegation of
 ## the memory controller. CyDo must be the main process of a user service so
 ## systemd stops its agents when CyDo stops, restarts, or crashes.
-##
-## Example ~/.config/systemd/user/cydo.service:
-##   [Service]
-##   ExecStart=/path/to/cydo
-##   Restart=on-failure
-##   Environment=EDITOR=vim
-##
-##   [Install]
-##   WantedBy=default.target
-##
-## Run systemctl --user daemon-reload and systemctl --user start cydo.
-## Set Environment= for values read by sandbox.env templates. Transient
-## services do not inherit the shell environment. Pass it with --setenv:
-##   systemd-run --user --unit=cydo --setenv=EDITOR cydo
-## For development:
-##   systemd-run --user --pty --same-dir --wait --collect --unit=cydo-dev --setenv=EDITOR ./build/cydo
-## Run loginctl enable-linger to keep your user service running after logout.
+## The release tarball and the Nix flake's service package include a unit,
+## cydo.service. docs/deployment.md describes installing it and running
+## CyDo as a transient service.
+## Set the values that sandbox.env templates read in the service's
+## environment. The service uses the systemd user manager's environment.
 ## A Codex task and its operation routes share that task’s app-server limits.
 ## Server-run Bash commands get their own scope with the same per-scope limits.
 

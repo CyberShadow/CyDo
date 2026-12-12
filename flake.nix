@@ -638,32 +638,14 @@ EOF
           };
 
           # ── user service ─────────────────────────────────────────────────
-          # The unit, with ExecStart already pointing into the store: `nix
-          # build` is what updates it. The out-link is the build's GC root,
-          # and the unit is linked through it, so the link never changes.
-          # docs/deployment.md ("Running as a systemd user service") has the commands.
-          #
+          # packaging/cydo.service is installed with ExecStart pointing into
+          # the store. Run `nix build` to update it. The out-link is the
+          # build's GC root and the stable target for the unit symlink.
+          # See docs/deployment.md ("Running as a systemd user service").
           # The out-link also carries bin/cydo, the CLI for the same build
           # (`cydo passwd`, `cydo init`).
-          serviceUnit = pkgs.writeTextDir "cydo.service" ''
-            [Unit]
-            Description=CyDo — multi-agent orchestration web UI
-
-            [Service]
-            Type=exec
-            ExecStart=${lib.getExe cydo}
-            # SIGTERM to CyDo alone: it stops its agents and waits for them.
-            KillMode=mixed
-            TimeoutStopSec=infinity
-            Restart=on-failure
-            RestartSec=5
-            # With memory limits, agents run in their own scopes; what is
-            # left here is CyDo, which systemd-oomd should not pick to
-            # relieve pressure an agent caused.
-            ManagedOOMPreference=avoid
-
-            [Install]
-            WantedBy=default.target
+          serviceUnit = pkgs.runCommand "cydo-service-unit" { } ''
+            install -Dm644 ${pkgs.replaceVars ./packaging/cydo.service { cydo = lib.getExe cydo; }} $out/cydo.service
           '';
           service = pkgs.symlinkJoin {
             name = "cydo-service";
@@ -2025,6 +2007,13 @@ EOF
             '';
           });
           release-build = self.packages.${system}.default;
+          service-unit = pkgs.runCommand "cydo-service-unit-check" { } ''
+            service=${self.packages.${system}.service}
+            test -f "$service/cydo.service"
+            grep -qxF 'ExecStart=${lib.getExe self.packages.${system}.cydo}' "$service/cydo.service"
+            test -x "$service/bin/cydo"
+            touch "$out"
+          '';
           sandbox-init = pkgs.runCommand "cydo-sandbox-init-test" {
             nativeBuildInputs = [ pkgs.bubblewrap pkgs.python3 ];
           } ''
@@ -2199,6 +2188,9 @@ EOF
             release=${self.packages.${system}.releaseTarball}
             (cd "$release" && sha256sum -c cydo-linux-x64.tar.gz.sha256)
             tar -xzf "$release/cydo-linux-x64.tar.gz"
+            cmp cydo/cydo.service ${./packaging/cydo.service}
+            sed "s|@cydo@|$PWD/cydo/cydo|" cydo/cydo.service > unit
+            grep -qxF "ExecStart=$PWD/cydo/cydo" unit
             ${if releaseVersion == null then ''
               test ! -e cydo/cydo-version.txt
             '' else ''

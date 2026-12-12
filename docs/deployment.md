@@ -20,7 +20,7 @@ CyDo reads the listener, TLS, authentication and content-host variables at
 startup, then removes them from its environment before any child process starts.
 Agent executable overrides remain in the environment and are resolved when
 CyDo prepares an agent launch. For a systemd user service, set the variables in
-a [drop-in](#running-as-a-systemd-user-service).
+a [drop-in](#environment-and-logs).
 
 - `CYDO_LISTEN_ADDRESS` is the TCP hostname or address. It defaults to
   `localhost`. Use `*` to listen on all interfaces, or on all IPv4 interfaces
@@ -78,8 +78,15 @@ and SVG are available as source.
 
 ## Running as a systemd user service
 
-The flake's `service` package is a systemd user unit for the build it is in,
-together with the `cydo` CLI. Build it to an out-link, which keeps it from
+CyDo ships a systemd user unit, `cydo.service`, in the flake's `service`
+package and the release tarball. If you write your own unit, start from
+[packaging/cydo.service](../packaging/cydo.service), whose comments explain
+each setting.
+
+### With Nix
+
+The flake's `service` package includes the unit with `ExecStart` pointing
+into the build, together with the `cydo` CLI. Build it to an out-link, which keeps it from
 being garbage-collected, and link the unit through it once:
 
 ```bash
@@ -96,7 +103,43 @@ leaves behind. To update, run the `nix build` line again, then
 Use `~/.local/state/cydo-unit/bin/cydo` for CLI commands such as
 `cydo passwd`.
 
-Set [server environment variables](#server-environment) in a drop-in, `~/.config/systemd/user/cydo.service.d/local.conf`:
+### From the release tarball
+
+The tarball contains `cydo/cydo.service` with a placeholder in `ExecStart=`.
+The extraction path must contain only ASCII letters, digits, `/`, `.`,
+`_` and `-`. Run these commands from the directory where you extracted
+the tarball.
+
+```bash
+mkdir -p ~/.config/systemd/user
+sed "s|@cydo@|$PWD/cydo/cydo|" cydo/cydo.service > ~/.config/systemd/user/cydo.service
+systemctl --user daemon-reload && systemctl --user enable --now cydo
+```
+
+To update, save the new `cydo-linux-x64.tar.gz` in the same extraction
+directory. Extract it into a staging directory before replacing the
+installed bundle and reinstalling the unit.
+
+```bash
+staging=$(mktemp -d ./cydo-update.XXXXXX) &&
+  tar -xzf cydo-linux-x64.tar.gz -C "$staging" &&
+  chmod -R u+w cydo &&
+  rm -r -- cydo &&
+  mv -- "$staging/cydo" ./cydo &&
+  rmdir -- "$staging" &&
+  sed "s|@cydo@|$PWD/cydo/cydo|" cydo/cydo.service > ~/.config/systemd/user/cydo.service &&
+  systemctl --user daemon-reload &&
+  systemctl --user restart cydo
+```
+
+Use `cydo/cydo` for CLI commands such as `cydo passwd`.
+
+### Environment and logs
+
+A user service starts with your systemd user manager's environment. Set the
+[server environment variables](#server-environment), a `PATH` that contains the
+[runtime tools](#runtime-tools), and the values your `sandbox.env` templates
+read in the drop-in `~/.config/systemd/user/cydo.service.d/local.conf`.
 
 ```ini
 [Service]
@@ -105,9 +148,31 @@ Environment=CYDO_TLS_CERT=/path/to/fullchain.pem CYDO_TLS_KEY=/path/to/key.pem
 ```
 
 Uncaught errors are logged with a stack trace. Read the log with
-`journalctl --user -u cydo`. As a user service, CyDo can apply per-agent memory limits.
-See `sandbox.memory` and `total_agent_memory` in the config.yaml template
+`journalctl --user -u cydo`.
+
+As a user service, CyDo can apply per-agent memory limits. See
+`sandbox.memory` and `total_agent_memory` in the config.yaml template
 for the settings and their systemd requirements.
+
+Run `loginctl enable-linger` to keep your user services running after you log out.
+
+### Transient services
+
+Use `systemd-run` to start CyDo as a transient user service. Pass variables
+from your shell with `--setenv`.
+
+```bash
+systemd-run --user --unit=cydo --setenv=EDITOR cydo
+```
+
+For a development build, run the following command.
+
+```bash
+systemd-run --user --pty --same-dir --wait --collect --unit=cydo-dev --setenv=EDITOR ./build/cydo
+```
+
+Use the shipped unit for a long-running installation so CyDo can coordinate
+[restarts and shutdown](#restarts-and-shutdown).
 
 ## Restarts and shutdown
 
@@ -117,11 +182,9 @@ agent again. For a systemd user unit, use a drop-in with an empty
 `ExecStart=` followed by the unit's CyDo executable and
 `server --no-resume-tasks` on a new `ExecStart=` line.
 
-The flake's `service` unit already uses these settings. For your own unit, set
-`KillMode=mixed` and `TimeoutStopSec=infinity` in the service's
-`[Service]` section. On stop, systemd sends SIGTERM to the CyDo backend,
-which asks its agents to exit and waits for them. If an agent stalls during
-shutdown, run
+The shipped unit lets CyDo coordinate shutdown. On stop, systemd sends
+SIGTERM to the CyDo backend, which asks its agents to exit and waits for
+them. If an agent stalls during shutdown, run
 `systemctl --user kill --kill-whom=main --signal=SIGTERM cydo.service`
 to send the second signal and have CyDo force-kill the remaining agents.
 

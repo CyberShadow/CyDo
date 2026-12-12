@@ -5,6 +5,7 @@ pkgs.runCommand "cydo-release-tarball" {
   mkdir -p "$out" stage/cydo/web
   install -m755 ${backendStaticMusl}/bin/cydo stage/cydo/cydo
   cp ${../../LICENSE} stage/cydo/LICENSE
+  cp ${../cydo.service} stage/cydo/cydo.service
   cp -rL ${frontend}/{dist,dist-export} stage/cydo/web/
   cp -rL ${defs} stage/cydo/defs
   # The runtime reports "unknown" when the file is absent in unversioned builds.

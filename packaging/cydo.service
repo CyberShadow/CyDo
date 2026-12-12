@@ -1,0 +1,21 @@
+# CyDo systemd user unit. docs/deployment.md describes how to install it.
+
+[Unit]
+Description=CyDo — multi-agent orchestration web UI
+
+[Service]
+Type=exec
+# The Nix service package fills in the cydo executable's store path. For
+# the release tarball, the install command in docs/deployment.md does.
+ExecStart=@cydo@
+# SIGTERM to CyDo alone: it stops its agents and waits for them.
+KillMode=mixed
+TimeoutStopSec=infinity
+Restart=on-failure
+RestartSec=5
+# Agents run in their own scopes; what is left here is CyDo, which
+# systemd-oomd should not pick to relieve pressure an agent caused.
+ManagedOOMPreference=avoid
+
+[Install]
+WantedBy=default.target
