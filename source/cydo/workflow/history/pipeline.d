@@ -102,7 +102,7 @@ struct HistoryEventPipelineHost
 	Promise!DriverHistory delegate(int tid, HistoryAccess access) loadDriverHistory;
 	void delegate(int tid, string itemId, ulong generation) liveToolStarted;
 	void delegate(int tid) liveTurnEnded;
-	void delegate(int tid, string path, ulong lineage, size_t completeBytes, size_t observedBytes,
+	void delegate(int tid, string path, ulong lineage, string completeContent, size_t observedBytes,
 		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) seedClaudePromptVerdict;
 	void delegate(int tid, ResourceDiscovery[] discoveries) discoverResources;
 	void delegate(int tid) resourceFeedActivity;
@@ -925,7 +925,8 @@ class HistoryEventPipeline
 		sw.start();
 		Nullable!PersistedHistoryBoundary[] persistedBoundaries;
 		int[int] firstByLastLine;
-		size_t claudeVerdictBytes, claudeObservedBytes;
+		string completeClaudeVerdictContent;
+		size_t claudeObservedBytes;
 		ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
 		string[] ambiguousClaudePrompts;
 		bool readClaudeFile;
@@ -956,7 +957,7 @@ class HistoryEventPipeline
 				auto verdictContent = readClaudeFile ? claudeVerdictContent : completeJsonlPrefix(content);
 				claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
 					(string uuid) { ambiguousClaudePrompts ~= uuid; });
-				claudeVerdictBytes = verdictContent.length;
+				completeClaudeVerdictContent = verdictContent;
 			}
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
@@ -1212,7 +1213,7 @@ class HistoryEventPipeline
 			// Replay already withheld boundaries for ambiguous rows in this verdict.
 			if (readClaudeFile && host_.seedClaudePromptVerdict !is null)
 				host_.seedClaudePromptVerdict(tid, jsonlPath, td.history.lineage,
-					claudeVerdictBytes, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
+					completeClaudeVerdictContent, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
 
 			if (orphan)
 				appendLoadDiagnostic(tid, "Failed to load session history",

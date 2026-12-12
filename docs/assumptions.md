@@ -43,9 +43,18 @@ Cases listed under "Must be handled" are real and in scope.
 ## Claude transcript
 
 - **The mirror follows the file.** Claude appends rows to the session file
-  before emitting their `transcript_mirror` frame, frames arrive in file order
-  on one stdout stream, and mirror rows are the file's rows in order minus the
-  disk-only `api-request*` diagnostics. A violation rejects the history.
+  before emitting their `transcript_mirror` frames, which arrive in file order
+  on one stdout stream. Claude may delete withdrawn rows, including rows it
+  already mirrored, by truncating at the row and rewriting what follows or by
+  rewriting the whole file in place on the same inode. It emits no removal
+  frame and may skip deletion for large files. The mirror contains the file's
+  rows in order, minus disk-only `api-request*` diagnostics, plus any rows
+  later withdrawn. When Claude announces a withdrawal, it does so in a later
+  row carrying `retractedMessageUuids`. Byte offsets and row positions can
+  change during a live session. Claude changes its transcript in place only
+  while its process runs, so CyDo trusts a byte offset into it only when no
+  process has owned it since the offset was read. A violation rejects the
+  history.
 - **A rewind marker follows its `rewind_conversation` response** on stdout,
   and at most one rewind is in flight at a time.
 
@@ -54,3 +63,5 @@ Cases listed under "Must be handled" are real and in scope.
 - Arbitrary delay between the agent writing/emitting and CyDo consuming stdout
   (CyDo busy, machine under load).
 - Byte-identical rows repeating in a transcript; rows without a UUID.
+- Claude removing withdrawn rows from its live transcript (the file can shrink,
+  regrow past its old size, or change in the middle).
