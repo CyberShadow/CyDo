@@ -2239,6 +2239,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private string[] activeItemIds_;   // index → item_id for current turn
 	private string currentMessageId_;
 	private string[] activeItemTypes_; // index → "text", "thinking", "tool_use"
+	private string[] activeToolInputDeltas_;
+	private JSONFragment[] activeInitialToolInputs_;
 	/// What an assistant frame says about a streamed block, held until the
 	/// block's content_block_stop (the frame arrives just before it).
 	private static struct BlockCompletion
@@ -4083,7 +4085,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		{
 			case "content_block_start":
 			{
-				@JSONPartial static struct Block { string type; @JSONOptional string id, name; }
+				@JSONPartial static struct Block
+				{
+					string type;
+					@JSONOptional string id, name;
+					@JSONOptional JSONFragment input;
+				}
 				int idx;
 				Block block;
 				try
@@ -4110,9 +4117,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				{
 					activeItemIds_ ~= null;
 					activeItemTypes_ ~= null;
+					activeToolInputDeltas_ ~= null;
+					activeInitialToolInputs_ ~= JSONFragment.init;
 				}
 				activeItemIds_[idx] = itemId;
 				activeItemTypes_[idx] = blockType;
+				activeToolInputDeltas_[idx] = null;
+				activeInitialToolInputs_[idx] = block.input;
 
 				import cydo.protocol : ItemStartedEvent, decomposeToolName;
 				ItemStartedEvent ev;
@@ -4156,6 +4167,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				{
 					ev.delta_type = "input_json_delta";
 					ev.content = delta.partial_json;
+					activeToolInputDeltas_[idx] ~= delta.partial_json;
 				}
 				else
 				{
@@ -4185,6 +4197,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 					import cydo.protocol : ItemCompletedEvent;
 					ItemCompletedEvent ev;
 					ev.item_id = activeItemIds_[idx];
+					if (activeItemTypes_[idx] == "tool_use")
+					{
+						auto input = activeToolInputDeltas_[idx];
+						ev.input = input.length ? jsonParse!JSONFragment(input) : activeInitialToolInputs_[idx];
+						activeToolInputDeltas_[idx] = null;
+						activeInitialToolInputs_[idx] = JSONFragment.init;
+					}
 					if (auto completion = activeItemIds_[idx] in blockCompletions_)
 					{
 						ev.extras = completion.extras;
@@ -4243,6 +4262,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				currentMessageId_ = null;
 				activeItemIds_ = null;
 				activeItemTypes_ = null;
+				activeToolInputDeltas_ = null;
+				activeInitialToolInputs_ = null;
 				blockCompletions_ = null;
 				return;
 			}
@@ -5963,6 +5984,59 @@ private class ClaudeLiveReplyTest
 	enum interruptedThinking = `{"type":"thinking","thinking":"Completed thinking before disconnect."}`;
 	enum textStart = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`;
 	enum blockStop = `{"type":"content_block_stop","index":0}`;
+}
+
+@("Claude live tool completion carries input from the block start")
+unittest
+{
+	import cydo.protocol : ItemCompletedEvent;
+
+	auto test = new ClaudeLiveReplyTest;
+	scope(exit) killAndAwaitExit(test.session);
+
+	test.startStream("msg_tool");
+	test.stream(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_test","name":"Read","input":{"file_path":"/tmp/example"}}}`);
+	test.expect("item/started");
+	test.stream(ClaudeLiveReplyTest.blockStop);
+	auto completed = jsonParse!ItemCompletedEvent(test.expect("item/completed")[0].translated);
+	assert(completed.item_id == "toolu_test");
+	assert(completed.input.json == `{"file_path":"/tmp/example"}`);
+}
+
+@("Claude live tool completion carries input assembled from JSON deltas")
+unittest
+{
+	import cydo.protocol : ItemCompletedEvent;
+
+	auto test = new ClaudeLiveReplyTest;
+	scope(exit) killAndAwaitExit(test.session);
+
+	test.startStream("msg_tool");
+	test.stream(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_test","name":"Read","input":{}}}`);
+	test.stream(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"/tmp/"}}`);
+	test.stream(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"example\"}"}}`);
+	test.expect("item/started", "item/delta", "item/delta");
+	test.stream(ClaudeLiveReplyTest.blockStop);
+	auto completed = jsonParse!ItemCompletedEvent(test.expect("item/completed")[0].translated);
+	assert(completed.item_id == "toolu_test");
+	assert(completed.input.json == `{"file_path":"/tmp/example"}`);
+}
+
+@("Claude live tool completion rejects malformed accumulated JSON")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto test = new ClaudeLiveReplyTest;
+	scope(exit) killAndAwaitExit(test.session);
+
+	test.startStream("msg_tool");
+	test.stream(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_test","name":"Read","input":{}}}`);
+	test.stream(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}`);
+	test.stream(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}`);
+	test.expect("item/started", "item/delta", "item/delta");
+	assertThrown(test.stream(ClaudeLiveReplyTest.blockStop));
+	test.expect();
 }
 
 // Captured stdout L8–L21: two cut streams precede a complete-only answer.

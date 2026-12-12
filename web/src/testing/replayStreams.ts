@@ -365,7 +365,9 @@ export function* replayStream(
       yield* emit({
         type: "item/completed",
         item_id,
-        ...(driver === "pi" ? { input: { questions } } : {}),
+        ...(driver === "claude" || driver === "pi"
+          ? { input: { questions } }
+          : {}),
       });
       if (driver === "claude") {
         // Claude closes the assistant message before the user tool result.
