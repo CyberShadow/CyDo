@@ -585,7 +585,7 @@ function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
   socket.receive({ type: "task_history_end", tid });
 }
 
-it("rejects ambiguous attribution before either distinct bundle arrives", async () => {
+it("returns the final replay when a task reload overlaps an explicit reload", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({
@@ -602,14 +602,82 @@ it("rejects ambiguous attribution before either distinct bundle arrives", async 
     { type: "request_history", tid: 1 },
   ]);
 
-  const rejected = expect(explicit).rejects.toThrow(
-    "Ambiguous history reply for tid 1",
-  );
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
-  historyReply(socket, 1, "new-generation bundle");
-  historyReply(socket, 1, "old-generation bundle");
-  await vi.advanceTimersByTimeAsync(25);
-  await rejected;
+  historyReply(socket, 1, "first bundle");
+  socket.receive({
+    tid: 1,
+    event: {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "live row",
+      content: [{ type: "text", text: "live row" }],
+    },
+  });
+  historyReply(socket, 1, "final bundle");
+  await Promise.all([
+    expect(explicit).resolves.toMatchObject({
+      messages: [{ type: "user", content: [{ text: "final bundle" }] }],
+    }),
+    vi.advanceTimersByTimeAsync(25),
+  ]);
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+  ]);
+  client.assertHealthy();
+});
+
+it("captures an explicit reply that completes before a task reload arrives", async () => {
+  const client = new HarnessClient();
+  const socket = completeHandshake(sockets[0]!);
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
+  historyReply(socket, 1, "initial");
+  const explicit = client.reloadHistory(1);
+
+  historyReply(socket, 1, "pre-boundary");
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
+  await Promise.all([
+    expect(explicit).resolves.toMatchObject({
+      messages: [{ type: "user", content: [{ text: "pre-boundary" }] }],
+    }),
+    vi.advanceTimersByTimeAsync(25),
+  ]);
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+  ]);
+  client.assertHealthy();
+});
+
+it("fails an explicit reload when the final overlapping reply is an error", async () => {
+  const client = new HarnessClient();
+  const socket = completeHandshake(sockets[0]!);
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
+  historyReply(socket, 1, "initial");
+  const explicit = client.reloadHistory(1);
+
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
+  historyReply(socket, 1, "first bundle");
+  socket.receive({
+    type: "error",
+    operation: "request_history",
+    tid: 1,
+    message: "Task history is unavailable",
+  });
+  await Promise.all([
+    expect(explicit).rejects.toThrow("Task history is unavailable"),
+    vi.advanceTimersByTimeAsync(25),
+  ]);
 });
 
 it("settles after both overlapping history bundles without duplicating the final user row", async () => {

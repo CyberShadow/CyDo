@@ -11,10 +11,7 @@ it("accepts an explicit request only after previous history completes", () => {
   requests.complete(1, () => {});
   expect(capture).not.toHaveBeenCalled();
   expect(requests.tryExplicitReload(1, capture)).toBe(true);
-  expect(send.mock.calls).toEqual([
-    [1, false],
-    [1, false],
-  ]);
+  expect(send.mock.calls).toEqual([[1], [1]]);
   requests.start(1);
   requests.complete(1, () => {
     expect(capture).not.toHaveBeenCalled();
@@ -30,11 +27,7 @@ it("sends overlapping server reloads without attributing their replies", () => {
   requests.reloadSubscribed(1);
   requests.subscribe(2);
   requests.subscribe(2);
-  expect(send.mock.calls).toEqual([
-    [1, false],
-    [1, true],
-    [2, false],
-  ]);
+  expect(send.mock.calls).toEqual([[1], [1], [2]]);
 
   requests.start(1);
   requests.complete(1, () => {});
@@ -46,6 +39,59 @@ it("sends overlapping server reloads without attributing their replies", () => {
   requests.start(1);
   requests.complete(1, () => {});
   expect(requests.pendingTids()).toEqual([]);
+});
+
+it("captures an explicit reload only when an overlapping server reload's reply settles", () => {
+  const send = vi.fn();
+  const capture = vi.fn();
+  const requests = new HistoryRequests(send);
+  requests.subscribe(1);
+  requests.start(1);
+  requests.complete(1, () => {});
+
+  expect(requests.tryExplicitReload(1, capture)).toBe(true);
+  requests.reloadSubscribed(1);
+  expect(send.mock.calls).toEqual([[1], [1], [1]]);
+
+  requests.start(1);
+  requests.complete(1, () => {});
+  expect(capture).not.toHaveBeenCalled();
+  expect(requests.pendingTids()).toEqual([1]);
+
+  requests.start(1);
+  requests.complete(1, () => {
+    expect(capture).not.toHaveBeenCalled();
+  });
+  expect(capture.mock.calls).toEqual([[undefined]]);
+  expect(requests.pendingTids()).toEqual([]);
+});
+
+it("captures a final successful reply after an overlapping history error", () => {
+  const capture = vi.fn();
+  const requests = new HistoryRequests(vi.fn());
+  expect(requests.tryExplicitReload(1, capture)).toBe(true);
+  requests.reloadSubscribed(1);
+
+  requests.reject(1, "boom");
+  expect(capture).not.toHaveBeenCalled();
+
+  requests.start(1);
+  requests.complete(1, () => {});
+  expect(capture.mock.calls).toEqual([[undefined]]);
+});
+
+it("captures a final history error after an overlapping successful reply", () => {
+  const capture = vi.fn();
+  const requests = new HistoryRequests(vi.fn());
+  expect(requests.tryExplicitReload(1, capture)).toBe(true);
+  requests.reloadSubscribed(1);
+
+  requests.start(1);
+  requests.complete(1, () => {});
+  expect(capture).not.toHaveBeenCalled();
+
+  requests.reject(1, "boom");
+  expect(capture.mock.calls).toEqual([["boom"]]);
 });
 
 it("rejects a history end before its start", () => {

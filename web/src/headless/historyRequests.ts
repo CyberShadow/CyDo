@@ -4,33 +4,30 @@ interface HistoryRequest {
   outstanding: number;
   started: boolean;
   deleted?: true;
+  // Replies are atomic full replays on a FIFO socket. The server resets its
+  // store before broadcasting task_reload, which adds a replacement request.
+  // The last outstanding reply therefore reflects the latest lineage known
+  // to the client and is sent after the explicit request reaches the server.
   capture?: (error?: string) => void;
 }
 
 export class HistoryRequests {
   private readonly requests = new Map<number, HistoryRequest>();
 
-  constructor(
-    private readonly send: (tid: number, serverReload: boolean) => void,
-  ) {}
+  constructor(private readonly send: (tid: number) => void) {}
 
   subscribe(tid: number) {
-    if (!this.requests.has(tid)) this.sendRequest(tid, false);
+    if (!this.requests.has(tid)) this.sendRequest(tid);
   }
 
   reloadSubscribed(tid: number) {
-    const request = this.requests.get(tid);
-    if (!request) return;
-    if (request.capture)
-      throw new Error(
-        `Ambiguous history reply for tid ${tid}: task_reload arrived during explicit reloadHistory`,
-      );
-    this.sendRequest(tid, true);
+    if (!this.requests.has(tid)) return;
+    this.sendRequest(tid);
   }
 
   tryExplicitReload(tid: number, capture: (error?: string) => void): boolean {
     if (this.requests.get(tid)?.outstanding) return false;
-    this.sendRequest(tid, false).capture = capture;
+    this.sendRequest(tid).capture = capture;
     return true;
   }
 
@@ -44,20 +41,23 @@ export class HistoryRequests {
     const request = this.requests.get(tid);
     assertHistoryReplyPhase("end", request, tid);
     if (!request.deleted) finishReplay();
-    --request.outstanding;
     request.started = false;
-    request.capture?.();
-    request.capture = undefined;
-    if (request.deleted && request.outstanding === 0) this.requests.delete(tid);
+    this.settle(tid, request);
   }
 
   reject(tid: number, message: string) {
     const request = this.requests.get(tid);
     assertHistoryReplyPhase("error", request, tid);
+    this.settle(tid, request, message);
+  }
+
+  private settle(tid: number, request: HistoryRequest, error?: string) {
     --request.outstanding;
-    request.capture?.(message);
+    if (request.outstanding > 0) return;
+    const capture = request.capture;
     request.capture = undefined;
-    if (request.deleted && request.outstanding === 0) this.requests.delete(tid);
+    capture?.(error);
+    if (request.deleted) this.requests.delete(tid);
   }
 
   removeTask(tid: number) {
@@ -86,8 +86,8 @@ export class HistoryRequests {
     return request;
   }
 
-  private sendRequest(tid: number, serverReload: boolean) {
-    this.send(tid, serverReload);
+  private sendRequest(tid: number) {
+    this.send(tid);
     return this.expectReply(tid);
   }
 }
