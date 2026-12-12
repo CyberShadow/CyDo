@@ -20,7 +20,10 @@ const prompt: AskUserQuestionMessage = {
       multiSelect: true,
     },
   ],
-  draft: [{ selectedOptions: [], other: true, customText: "Previous" }],
+  draft: {
+    answers: [{ selectedOptions: [], other: true, customText: "Previous" }],
+    comment: "",
+  },
 };
 
 const update: AskUserDraftUpdatedMessage = {
@@ -28,14 +31,17 @@ const update: AskUserDraftUpdatedMessage = {
   tid: prompt.tid,
   tool_use_id: prompt.tool_use_id,
   old_draft: structuredClone(prompt.draft),
-  new_draft: [{ selectedOptions: [], other: true, customText: "Remote edit" }],
+  new_draft: {
+    answers: [{ selectedOptions: [], other: true, customText: "Remote edit" }],
+    comment: "",
+  },
 };
 
 const base = makeTaskState(prompt.tid);
 const pending = applyPromptControl(base, prompt);
 const locallyEdited = applyPromptControl(base, {
   ...prompt,
-  draft: [{ selectedOptions: [], other: true, customText: "Local edit" }],
+  draft: { ...prompt.draft, comment: "Local comment" },
 });
 
 it("applies an Ask draft update when the pending id and previous draft match", () => {
@@ -44,7 +50,18 @@ it("applies an Ask draft update when the pending id and previous draft match", (
   );
 });
 
-it("preserves an Ask draft with a local edit", () => {
+it("preserves an Ask draft with a local answer edit", () => {
+  const task = applyPromptControl(base, {
+    ...prompt,
+    draft: {
+      ...prompt.draft,
+      answers: [{ selectedOptions: [], other: true, customText: "Local edit" }],
+    },
+  });
+  expect(applyPromptDraftUpdate(task, update)).toEqual(task);
+});
+
+it("preserves an Ask draft with a comment-only local edit", () => {
   expect(applyPromptDraftUpdate(locallyEdited, update)).toEqual(locallyEdited);
 });
 

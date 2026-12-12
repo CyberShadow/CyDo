@@ -130,7 +130,11 @@ function makeRichState(): TaskState {
     undoResult: "undo-ok",
     suggestions: { items: ["next step"], traceId: "t" },
     serverDraft: "server draft",
-    pendingAskUser: { toolUseId: "ask-1", questions: [], draft: [] },
+    pendingAskUser: {
+      toolUseId: "ask-1",
+      questions: [],
+      draft: { answers: [], comment: "" },
+    },
     pendingPermission: {
       draft: { reasonOpen: false, reason: "" },
       toolUseId: "perm-1",

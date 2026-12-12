@@ -14,7 +14,7 @@ import ae.utils.json : JSONFragment, jsonParse, toJson;
 import cydo.domain.storage.persistence : draftHash, logDraftWrite;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, TaskStatus, WsMessage;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):
 
@@ -26,8 +26,8 @@ struct DraftSyncHost
 	void delegate(string payload) broadcast;
 	void delegate(int tid, WebSocketAdapter except, Data payload) sendToSubscribedExcept;
 	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
-	Nullable!(AskUserQuestionDraftAnswer[]) delegate(int tid, string toolUseId,
-		AskUserQuestionDraftAnswer[] draft) replaceAskUserDraft;
+	Nullable!AskUserQuestionDraft delegate(int tid, string toolUseId,
+		AskUserQuestionDraft draft) replaceAskUserDraft;
 	Nullable!PermissionPromptDraft delegate(int tid, string toolUseId,
 		PermissionPromptDraft draft) replacePermissionDraft;
 }
@@ -105,7 +105,7 @@ final class DraftSync
 
 	void setAskUserDraft(WebSocketAdapter ws, WsMessage json)
 	{
-		auto draft = parsePromptDraft!(AskUserQuestionDraftAnswer[])(json.draft);
+		auto draft = parsePromptDraft!AskUserQuestionDraft(json.draft);
 		auto oldDraft = host.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
 		if (!oldDraft.isNull)
 			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
@@ -217,49 +217,56 @@ unittest // Reject malformed answer drafts before passing them to the workflow.
 {
 	import std.exception : assertThrown;
 
-	AskUserQuestionDraftAnswer[][] replacements;
+	AskUserQuestionDraft[] replacements;
 	int broadcasts;
 	auto sync = new DraftSync(DraftSyncHost(
-		replaceAskUserDraft: (int tid, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
+		replaceAskUserDraft: (int tid, string toolUseId, AskUserQuestionDraft draft) {
 			assert(tid == 42 && toolUseId == "ask");
-			replacements ~= [draft];
-			return Nullable!(AskUserQuestionDraftAnswer[]).init;
+			replacements ~= draft;
+			return Nullable!AskUserQuestionDraft.init;
 		},
 		sendToSubscribedExcept: (int, WebSocketAdapter, Data) { broadcasts++; },
 	));
 	foreach (draft; [
 		`null`,
-		`[{"selectedOptions":null,"other":false,"customText":""}]`,
-		`[{"selectedOptions":[null],"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"other":false,"customText":null}]`,
-		`[{"selectedOptions":[],"other":null,"customText":""}]`,
-		`[null]`,
-		`[{"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"customText":""}]`,
-		`[{"selectedOptions":[],"other":false}]`,
+		`{"answers":[{"selectedOptions":null,"other":false,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[null],"other":false,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":false,"customText":null}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":null,"customText":""}],"comment":""}`,
+		`{"answers":[null],"comment":""}`,
+		`{"answers":[{"other":false,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":false}],"comment":""}`,
 		`{}`,
-		`[[]]`,
-		`[{"selectedOptions":{},"other":false,"customText":""}]`,
-		`[{"selectedOptions":[false],"other":false,"customText":""}]`,
-		`[{"selectedOptions":[],"other":0,"customText":""}]`,
-		`[{"selectedOptions":[],"other":false,"customText":true}]`,
-		`[{"selectedOptions":[],"other":false,"customText":"","extra":true}]`,
-		`[{"selectedOptions":[],"other":false,"customText":"","customText":""}]`,
+		`[]`,
+		`{"answers":null,"comment":""}`,
+		`{"answers":[]}`,
+		`{"answers":[],"comment":null}`,
+		`{"answers":[],"comment":1}`,
+		`{"answers":[],"comment":"","extra":1}`,
+		`{"answers":[],"comment":"","comment":"duplicate"}`,
+		`{"answers":[[]],"comment":""}`,
+		`{"answers":[{"selectedOptions":{},"other":false,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[false],"other":false,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":0,"customText":""}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":false,"customText":true}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":false,"customText":"","extra":true}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[],"other":false,"customText":"","customText":""}],"comment":""}`,
 	])
 	{
 		assertThrown(sync.setAskUserDraft(null,
 			WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(draft))));
 	}
 	assert(replacements.length == 0);
-	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`[]`)));
+	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`{"answers":[],"comment":""}`)));
 	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask",
-		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
+		draft: JSONFragment(`{"answers":[{"selectedOptions":[],"other":false,"customText":""}],"comment":""}`)));
 	sync.setAskUserDraft(null, WsMessage(tid: 42, tool_use_id: "ask",
-		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
+		draft: JSONFragment(`{"answers":[{"selectedOptions":[""],"other":false,"customText":""}],"comment":"x"}`)));
 	assert(replacements == [
-		null,
-		[AskUserQuestionDraftAnswer([], false, "")],
-		[AskUserQuestionDraftAnswer([""], false, "")],
+		AskUserQuestionDraft.init,
+		AskUserQuestionDraft([AskUserQuestionDraftAnswer([], false, "")]),
+		AskUserQuestionDraft([AskUserQuestionDraftAnswer([""], false, "")], "x"),
 	]);
 	assert(broadcasts == 0);
 }

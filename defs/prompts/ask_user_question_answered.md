@@ -1,1 +1,1 @@
-customText is the user's own typed answer; follow what it actually says.
+customText and comment are the user's own words; follow what they actually say.

@@ -16,6 +16,7 @@ import type {
 
 export type {
   AskUserQuestionResponse,
+  AskUserQuestionSubmission,
   AskUserQuestionSubmittedAnswer,
   DeniedCall,
   DraftSaveTrigger,
@@ -71,6 +72,7 @@ export type {
   AgentUsageMessage,
   AgentUsageMeasureMessage,
   AgentUsageRowMessage,
+  AskUserQuestionDraft,
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
   DraftImage,

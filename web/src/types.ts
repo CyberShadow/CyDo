@@ -8,7 +8,7 @@ import type { StoredSubmissions } from "./storedSubmissions";
 
 import type {
   DraftImageList,
-  AskUserQuestionDraftAnswer,
+  AskUserQuestionDraft,
   PermissionPromptDraft,
   AskQuestion,
   ModelUsageInfo,
@@ -500,7 +500,7 @@ export interface TaskState {
   pendingAskUser?: {
     toolUseId: string;
     questions: AskQuestion[];
-    draft: AskUserQuestionDraftAnswer[];
+    draft: AskUserQuestionDraft;
   } | null;
   /** Pending PermissionPrompt from the agent, waiting for Allow/Deny. */
   pendingPermission?: PermissionPromptState | null;

@@ -19,7 +19,12 @@ harnessTest(
 
     const selectedOptions = ["East, Central", 'Quote "this". Done'];
     const customText = 'Exclude the old "West". Then: TAILMARKER\n\n- first\n- second';
-    client.answerAskUserQuestion(tid, [{ selectedOptions, customText }]);
+    const comment = 'Remember the "East" office. COMMENTMARKER';
+    client.answerAskUserQuestion(
+      tid,
+      [{ selectedOptions, customText }],
+      comment,
+    );
     await client.waitFor("AskUserQuestion result", () =>
       client
         .toolBlocks(tid, "cydo:AskUserQuestion")
@@ -40,8 +45,14 @@ harnessTest(
       }
       await expect(view.locator(".ask-answer li")).toHaveCount(0);
       assert.equal(
-        await view.locator(".ask-answer .user-text").textContent(),
+        await view
+          .locator(".ask-answer:not(.ask-comment) .user-text")
+          .textContent(),
         customText,
+      );
+      assert.equal(
+        await view.locator(".ask-comment .user-text").textContent(),
+        comment,
       );
     };
     await expectAnswers();
@@ -53,6 +64,7 @@ harnessTest(
     for (const [index, needle] of [
       "ask_user_question_answers",
       "TAILMARKER",
+      "COMMENTMARKER",
     ].entries()) {
       client.sendMessage(
         tid,
@@ -69,23 +81,27 @@ harnessTest(
   },
 );
 
-const draft = [
-  {
-    selectedOptions: ["East, Central"],
-    other: true,
-    customText: "Include remote offices",
-  },
-];
+const draft = {
+  answers: [
+    {
+      selectedOptions: ["East, Central"],
+      other: true,
+      customText: "Include remote offices",
+    },
+  ],
+  comment: "Draft notes",
+};
 
 async function expectDraftView(client: HarnessClient, tid: number) {
   const view = taskView(client, tid);
   await expect(
     view.locator(".ask-option-btn.selected .ask-option-label"),
-  ).toHaveText(draft[0]!.selectedOptions[0]!);
+  ).toHaveText(draft.answers[0]!.selectedOptions[0]!);
   await expect(view.locator(".ask-option-btn.other.selected")).toBeVisible();
   await expect(view.locator(".ask-custom-input")).toHaveText(
-    draft[0]!.customText,
+    draft.answers[0]!.customText,
   );
+  await expect(view.locator(".ask-comment-input")).toHaveText(draft.comment);
 }
 
 harnessTest(
@@ -109,24 +125,25 @@ harnessTest(
         "subscribed AskUserQuestion",
         () => subscriber.tasks.get(tid)?.pendingAskUser ?? undefined,
       );
-      assert.deepEqual(pending.draft, [
-        { selectedOptions: [], other: false, customText: "" },
-      ]);
+      assert.deepEqual(pending.draft, {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      });
 
       client.setAskUserDraft(tid, draft);
       await subscriber.waitFor(
         "mirrored AskUserQuestion draft",
         () =>
-          subscriber.tasks.get(tid)?.pendingAskUser?.draft[0]?.customText ===
-          draft[0]!.customText,
+          subscriber.tasks.get(tid)?.pendingAskUser?.draft.comment ===
+          draft.comment,
       );
       assert.deepEqual(subscriber.tasks.get(tid)?.pendingAskUser?.draft, draft);
       await expectDraftView(subscriber, tid);
 
       client.answerAskUserQuestion(tid, [
         {
-          selectedOptions: draft[0]!.selectedOptions,
-          customText: draft[0]!.customText,
+          selectedOptions: draft.answers[0]!.selectedOptions,
+          customText: draft.answers[0]!.customText,
         },
       ]);
       await subscriber.waitFor(
@@ -170,8 +187,8 @@ harnessTest(
 
     client.answerAskUserQuestion(tid, [
       {
-        selectedOptions: restored.draft[0]!.selectedOptions,
-        customText: restored.draft[0]!.customText,
+        selectedOptions: restored.draft.answers[0]!.selectedOptions,
+        customText: restored.draft.answers[0]!.customText,
       },
     ]);
     const result = await client.waitFor(
@@ -217,17 +234,24 @@ harnessTest(
     );
     await expect(followingUserRow).toHaveCount(0);
 
-    client.answerAskUserQuestion(tid, [
-      { selectedOptions: ["East, Central", "West"], customText: "Skip holidays" },
-      { selectedOptions: ["Weekly"] },
-    ]);
+    client.answerAskUserQuestion(
+      tid,
+      [
+        {
+          selectedOptions: ["East, Central", "West"],
+          customText: "Skip holidays",
+        },
+        { selectedOptions: ["Weekly"] },
+      ],
+      "Ping me",
+    );
     await client.waitFor("AskUserQuestion result", () =>
       client
         .toolBlocks(tid, "cydo:AskUserQuestion")
         .find((block) => block.result),
     );
     await expect(followingUserRow).toHaveText(
-      "East, Central · West · Skip holidays · Weekly",
+      "East, Central · West · Skip holidays · Weekly · Ping me",
     );
   },
 );

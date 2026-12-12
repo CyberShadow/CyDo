@@ -50,7 +50,7 @@ import type {
   TaskPanelSettings,
 } from "../useSessionManager";
 import type {
-  AskUserQuestionDraftAnswer,
+  AskUserQuestionDraft,
   DraftImage,
   DraftImageList,
   HeicConversionStatus,
@@ -142,12 +142,12 @@ interface SessionViewProps {
   onAskUserDraftEdit: (
     tid: number,
     toolUseId: string,
-    draft: AskUserQuestionDraftAnswer[],
+    draft: AskUserQuestionDraft,
   ) => void;
   onAskUserDraftSave: (
     tid: number,
     toolUseId: string,
-    draft: AskUserQuestionDraftAnswer[],
+    draft: AskUserQuestionDraft,
   ) => void;
   onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
   onPermissionDraftEdit: (
@@ -480,8 +480,6 @@ function SessionViewInner({
           (current.pendingPermission || permissionAwaitingAgent(current))
         ) {
           addToast?.("info", "Click Deny to add a reason, then quote into it");
-        } else if (current?.capabilities?.respond && current.pendingAskUser) {
-          addToast?.("info", 'Open an "Other" answer to quote into it');
         } else {
           return false;
         }
@@ -1558,12 +1556,8 @@ const AskUserFormHost = memo(function AskUserFormHost({
         onAskUserDraftSave(tid, toolUseId, draft);
       }}
       insertTextRef={insertTextRef}
-      onSubmit={(answers) => {
-        onAskUserResponse(
-          tid,
-          toolUseId,
-          JSON.stringify({ answers } satisfies AskUserQuestionResponse),
-        );
+      onSubmit={(submission) => {
+        onAskUserResponse(tid, toolUseId, JSON.stringify(submission));
       }}
       onAbort={() => {
         onAskUserResponse(

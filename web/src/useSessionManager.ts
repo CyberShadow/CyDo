@@ -62,7 +62,7 @@ import type {
   AgnosticEvent,
   ControlMessage,
   ContentBlock,
-  AskUserQuestionDraftAnswer,
+  AskUserQuestionDraft,
   DraftImage,
   DraftUpdatedMessage,
   PermissionPromptDraft,
@@ -392,12 +392,12 @@ export interface TaskManager {
   editAskUserDraft: (
     tid: number,
     toolUseId: string,
-    draft: AskUserQuestionDraftAnswer[],
+    draft: AskUserQuestionDraft,
   ) => void;
   saveAskUserDraft: (
     tid: number,
     toolUseId: string,
-    draft: AskUserQuestionDraftAnswer[],
+    draft: AskUserQuestionDraft,
   ) => void;
   sendAskUserResponse: (
     tid: number,
@@ -4354,7 +4354,7 @@ export function useTaskManager(
   }, []);
 
   const editAskUserDraft = useCallback(
-    (tid: number, toolUseId: string, draft: AskUserQuestionDraftAnswer[]) => {
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
       const task = findByTid(tid);
       if (task?.pendingAskUser?.toolUseId !== toolUseId)
         throw new Error("Cannot edit a draft for a stale AskUserQuestion");
@@ -4367,7 +4367,7 @@ export function useTaskManager(
   );
 
   const saveAskUserDraft = useCallback(
-    (tid: number, toolUseId: string, draft: AskUserQuestionDraftAnswer[]) => {
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
       connRef.current?.setAskUserDraft(tid, toolUseId, draft);
     },
     [],

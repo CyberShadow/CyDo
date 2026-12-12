@@ -46,8 +46,8 @@ import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AskUserQuestionResponse, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
-import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
+import cydo.protocol : AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -177,7 +177,7 @@ struct WorkflowToolsHost
 
 	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
-	void delegate(int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft)
+	void delegate(int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft)
 		sendAskUserQuestionPrompt;
 	void delegate(int tid) clearAskUserQuestionPrompt;
 	void delegate(int tid, const PendingPermission pending) sendPermissionPrompt;
@@ -309,7 +309,7 @@ unittest
 		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {}, broadcastFocusHint: (int fromTid, int toTid) {},
-		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
+		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
@@ -345,7 +345,7 @@ private:
 		Promise!McpResult promise;
 		AskQuestion[] questions;
 		string toolUseId;
-		AskUserQuestionDraftAnswer[] draft;
+		AskUserQuestionDraft draft;
 	}
 	PendingAskUserQuestion[int] pendingAskUserQuestions_;
 	struct QueuedPermissionPrompt
@@ -900,9 +900,9 @@ public:
 
 		auto promise = new Promise!McpResult;
 		auto toolUseId = "ask_" ~ randomUUID().toString();
-		auto draft = new AskUserQuestionDraftAnswer[questions.length];
+		auto draft = AskUserQuestionDraft(new AskUserQuestionDraftAnswer[questions.length]);
 		// The JSON writer distinguishes an empty string from a null D string.
-		foreach (ref answer; draft)
+		foreach (ref answer; draft.answers)
 			answer.customText = "";
 		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId, draft);
 		host_.sendAskUserQuestionPrompt(tid, questions, toolUseId, draft);
@@ -1665,8 +1665,8 @@ public:
 			"AskUserQuestion single-select answer has multiple answers");
 	}
 
-	Nullable!(AskUserQuestionDraftAnswer[]) replaceAskUserDraft(int tid, string toolUseId,
-		AskUserQuestionDraftAnswer[] draft)
+	Nullable!AskUserQuestionDraft replaceAskUserDraft(int tid, string toolUseId,
+		AskUserQuestionDraft draft)
 	{
 		auto pending = tid in pendingAskUserQuestions_;
 		if (pending is null || pending.toolUseId != toolUseId)
@@ -1675,9 +1675,9 @@ public:
 			return typeof(return).init;
 		}
 
-		enforce(draft.length == pending.questions.length,
+		enforce(draft.answers.length == pending.questions.length,
 			"AskUserQuestion draft count must match question count");
-		foreach (i, ref answer; draft)
+		foreach (i, ref answer; draft.answers)
 			enforceAnswerShape(pending.questions[i], answer.selectedOptions, answer.other);
 
 		auto oldDraft = pending.draft;
@@ -1708,28 +1708,39 @@ public:
 		}
 
 		auto content = jsonParse!string(json.content.json);
-		auto payload = jsonParse!AskUserQuestionResponse(content);
-		// Typed decoding does not reject duplicate members or distinguish
-		// null from omission. Check the original object for these cases.
-		auto fields = parseJSON(content,
-			JSONOptions.strictParsing | JSONOptions.preserveObjectOrder).orderedObject;
-		enforce(fields.length == 1 && (fields[0].key == "answers" || fields[0].key == "error"),
-			"AskUserQuestion response requires exactly one of answers or error");
-		auto field = &fields[0];
+		// Retain duplicate members so the field counts reject them.
+		auto raw = parseJSON(content,
+			JSONOptions.strictParsing | JSONOptions.preserveObjectOrder);
+		auto fields = raw.orderedObject;
+		auto members = raw.objectNoRef;
+		auto answers = "answers" in members;
+		auto errorField = "error" in members;
+		auto comment = "comment" in members;
+		enforce((errorField !is null && fields.length == 1) ||
+			(answers !is null && fields.length == 1 + (comment !is null)),
+			"AskUserQuestion response requires error alone or answers with optional comment");
 		McpResult result;
-		if (field.key == "error")
+		if (errorField !is null)
 		{
-			enforce(field.value.type == JSONType.string && payload.error.length > 0,
+			auto payload = jsonParse!AskUserQuestionResponse(content);
+			enforce(errorField.type == JSONType.string && payload.error.length > 0,
 				"AskUserQuestion response error must be a non-empty string");
 			result = McpResult(payload.error, true);
 		}
 		else
 		{
-			auto submitted = field.value.array;
+			auto payload = jsonParse!AskUserQuestionSubmission(content);
+			auto submitted = answers.array;
 			enforce(submitted.length == pending.questions.length,
 				"AskUserQuestion response count must match question count");
 
 			AskUserQuestionAnswers value;
+			if (comment !is null)
+			{
+				enforce(comment.type == JSONType.string && payload.comment.length > 0,
+					"AskUserQuestion response comment must be non-empty when present");
+				value.comment = payload.comment;
+			}
 			value.answers.length = submitted.length;
 			foreach (i, ref answer; submitted)
 			{
@@ -1751,10 +1762,10 @@ public:
 				value.answers[i] = AskUserQuestionAnswer(question.question,
 					parsed.selectedOptions, parsed.customText);
 			}
-			auto note = host_.readPromptFile("prompts/ask_user_question_answered.md",
+			auto systemGuidance = host_.readPromptFile("prompts/ask_user_question_answered.md",
 				td.projectPath, null).stripRight;
 			// JSONOptional omits the null initializer by identity.
-			value.note = note.length ? note : null;
+			value.systemGuidance = systemGuidance.length ? systemGuidance : null;
 			result = McpResult.structured(toJson(value));
 		}
 
@@ -3392,7 +3403,7 @@ import std.typecons : Nullable;
 		broadcastTaskUpdate: (int tid) {},
 		broadcastFocusHint: (int fromTid, int toTid) {},
 		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
-			string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
+			string toolUseId, AskUserQuestionDraft draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
@@ -3831,7 +3842,7 @@ version (unittest)
 					});
 				},
 				sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
-					string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
+					string toolUseId, AskUserQuestionDraft draft) {},
 				clearAskUserQuestionPrompt: (int tid) {},
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 				clearPermissionPrompt: (int tid) {},
@@ -7866,12 +7877,12 @@ private final class AskUserResponseTest
 	TaskData task;
 	WorkflowToolsBackend backend;
 	string shown;
-	AskUserQuestionDraftAnswer[] shownDraft;
+	AskUserQuestionDraft shownDraft;
 	int clears;
 	bool answered;
 	McpResult result;
 
-	this(string note = "", string firstOption = "East, Central")
+	this(string systemGuidance = "", string firstOption = "East, Central")
 	{
 		task = TaskData(tid, "local", project);
 		task.taskType = "conversation";
@@ -7886,9 +7897,9 @@ private final class AskUserResponseTest
 		host.readPromptFile = (string path, string projectPath, string[string] vars) {
 			assert(path == "prompts/ask_user_question_answered.md");
 			assert(projectPath == project && vars is null);
-			return note;
+			return systemGuidance;
 		};
-		host.sendAskUserQuestionPrompt = (int id, AskQuestion[] questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
+		host.sendAskUserQuestionPrompt = (int id, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft) {
 			assert(id == tid);
 			shown = toolUseId;
 			shownDraft = draft;
@@ -7985,10 +7996,10 @@ unittest
 
 unittest
 {
-	import std.json : parseJSON;
+	import std.json : JSONOptions, parseJSON;
 
 	auto f = new AskUserResponseTest("Follow the custom text.\n");
-	f.respond(`{"answers":[{"selectedOptions":["East, Central","West"],"customText":"Exclude \"West\". Then:\n\n- first\n- second"},{"selectedOptions":[]}]}`);
+	f.respond(`{"answers":[{"selectedOptions":["East, Central","West"],"customText":"Exclude \"West\". Then:\n\n- first\n- second"},{"selectedOptions":[]}],"comment":"Also check \"X\".\n- y"}`);
 	f.assertCompleted();
 	assert(!f.result.isError);
 	assert(f.result.structuredContent.json == f.result.text);
@@ -7997,12 +8008,30 @@ unittest
 			AskUserQuestionAnswer("Which regions?", ["East, Central", "West"],
 				"Exclude \"West\". Then:\n\n- first\n- second"),
 			AskUserQuestionAnswer("When?", []),
-		], "Follow the custom text."));
+		], "Also check \"X\".\n- y", "Follow the custom text."));
+	auto ordered = parseJSON(f.result.text, JSONOptions.preserveObjectOrder);
+	import std.algorithm : map;
+	import std.array : array;
+	assert(ordered.orderedObject.map!(field => field.key).array ==
+		["type", "answers", "comment", "systemGuidance"]);
 	auto json = parseJSON(f.result.text);
 	assert(json["type"].str == "ask_user_question_answers");
 	auto unanswered = json["answers"][1];
 	assert(unanswered["selectedOptions"].array.length == 0);
 	assert(("customText" in unanswered) is null);
+}
+
+unittest // A comment can complete a prompt with every question unanswered.
+{
+	auto f = new AskUserResponseTest;
+	f.respond(`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"comment":"Rethink"}`);
+	f.assertCompleted();
+	assert(!f.result.isError);
+	assert(f.result.text.jsonParse!AskUserQuestionAnswers == AskUserQuestionAnswers(
+		"ask_user_question_answers", [
+			AskUserQuestionAnswer("Which regions?", []),
+			AskUserQuestionAnswer("When?", []),
+		], "Rethink"));
 }
 
 unittest
@@ -8028,6 +8057,14 @@ unittest
 		`{"answers":[{"selectedOptions":[]},{"selectedOptions":["Now"],"customText":"Tomorrow"}]}`,
 		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[],"customText":""}]}`,
 		`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}],"error":"Refused"}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"comment":""}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"comment":null}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"comment":1}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"comment":"first","comment":"second"}`,
+		`{"comment":"x"}`,
+		`{"error":"Refused","comment":"x"}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"extra":1}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"error":"Refused","comment":"x"}`,
 		`{}`,
 	])
 	{
@@ -8060,33 +8097,36 @@ unittest
 	f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
 	f.assertCompleted();
 	assert(!f.result.isError);
-	assert(("note" in parseJSON(f.result.text)) is null, f.result.text);
+	auto json = parseJSON(f.result.text);
+	assert(("comment" in json) is null, f.result.text);
+	assert(("systemGuidance" in json) is null, f.result.text);
 }
 
 unittest // A valid edit replaces the draft and is included in replay.
 {
 	auto f = new AskUserResponseTest;
-	AskUserQuestionDraftAnswer[] empty = [AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init];
+	auto empty = AskUserQuestionDraft([AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init]);
 	assert(f.shownDraft == empty);
-	assert(f.replay().draft[0].customText !is null);
+	assert(f.replay().draft.answers[0].customText !is null);
+	assert(f.replay().draft.comment !is null);
 
-	AskUserQuestionDraftAnswer[] draft = [
+	auto draft = AskUserQuestionDraft([
 		AskUserQuestionDraftAnswer(["West"], true, "Remote"),
 		jsonParse!AskUserQuestionDraftAnswer(`{"selectedOptions":["Now"],"other":false,"customText":""}`),
-	];
+	], "Draft comment");
 	auto old = f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
 	assert(!old.isNull && old.get == empty);
 	auto replayed = f.replay();
 	assert(replayed.tool_use_id == f.shown && replayed.draft == draft);
-	assert(replayed.draft[1].customText !is null && replayed.draft[1].customText.length == 0);
+	assert(replayed.draft.answers[1].customText !is null && replayed.draft.answers[1].customText.length == 0);
 }
 
 unittest // Stale edits cannot change the pending draft or recreate a resolved prompt.
 {
 	auto f = new AskUserResponseTest;
-	AskUserQuestionDraftAnswer[] draft = [
+	auto draft = AskUserQuestionDraft([
 		AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
-	];
+	], "Draft comment");
 	f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
 	assert(f.backend.replaceAskUserDraft(f.tid, "different-id", f.shownDraft).isNull);
 	assert(f.replay().draft == draft);
@@ -8102,9 +8142,9 @@ unittest // Invalid edits leave the accepted draft intact.
 	import std.exception : assertThrown;
 
 	auto f = new AskUserResponseTest;
-	AskUserQuestionDraftAnswer[] draft = [
+	auto draft = AskUserQuestionDraft([
 		AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
-	];
+	], "Draft comment");
 	f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
 	foreach (invalid; [
 		[AskUserQuestionDraftAnswer(["Unknown"]), AskUserQuestionDraftAnswer.init],
@@ -8113,7 +8153,7 @@ unittest // Invalid edits leave the accepted draft intact.
 		[AskUserQuestionDraftAnswer.init],
 	])
 	{
-		assertThrown(f.backend.replaceAskUserDraft(f.tid, f.shown, invalid));
+		assertThrown(f.backend.replaceAskUserDraft(f.tid, f.shown, AskUserQuestionDraft(invalid, "Rejected comment")));
 		assert(f.replay().draft == draft);
 	}
 }
@@ -8124,9 +8164,9 @@ unittest // A follow-up prompt starts with an empty draft after an answer or exi
 	{
 		auto f = new AskUserResponseTest;
 		auto id = f.shown;
-		f.backend.replaceAskUserDraft(f.tid, id, [
+		f.backend.replaceAskUserDraft(f.tid, id, AskUserQuestionDraft([
 			AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
-		]);
+		], "Previous comment"));
 		if (exit)
 		{
 			f.backend.failSessionQuestionsOnExit(f.tid, false);
@@ -8140,7 +8180,7 @@ unittest // A follow-up prompt starts with an empty draft after an answer or exi
 		}
 		f.open();
 		assert(f.shown != id);
-		assert(f.shownDraft == [AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init]);
+		assert(f.shownDraft == AskUserQuestionDraft([AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init]));
 	}
 }
 

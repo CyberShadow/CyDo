@@ -3,7 +3,7 @@ import { createRef } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { afterEach, expect, it, vi } from "vitest";
-import type { AskUserQuestionDraftAnswer, AskQuestion } from "../protocol";
+import type { AskUserQuestionDraft, AskQuestion } from "../protocol";
 import { ownedRoots } from "../test-support/preactAct";
 import { AskUserForm } from "./AskUserForm";
 import { LocalFileContext } from "./LocalFileContext";
@@ -13,22 +13,31 @@ type AskUserFormProps = Parameters<typeof AskUserForm>[0];
 
 function ControlledAskUserForm(
   props: Omit<AskUserFormProps, "draft" | "onDraftEdit" | "onDraftSave"> & {
+    onDraftEdit?: AskUserFormProps["onDraftEdit"];
     onDraftSave?: AskUserFormProps["onDraftSave"];
-    snapshot?: AskUserQuestionDraftAnswer[];
+    snapshot?: AskUserQuestionDraft;
+    initialDraft?: AskUserQuestionDraft;
   },
 ) {
-  const [draft, setDraft] = useState<AskUserQuestionDraftAnswer[]>(() =>
-    props.questions.map(() => ({
-      selectedOptions: [],
-      other: false,
-      customText: "",
-    })),
+  const [draft, setDraft] = useState<AskUserQuestionDraft>(
+    () =>
+      props.initialDraft ?? {
+        comment: "",
+        answers: props.questions.map(() => ({
+          selectedOptions: [],
+          other: false,
+          customText: "",
+        })),
+      },
   );
   return (
     <AskUserForm
       {...props}
       draft={props.snapshot ?? draft}
-      onDraftEdit={setDraft}
+      onDraftEdit={(next) => {
+        setDraft(next);
+        props.onDraftEdit?.(next);
+      }}
       onDraftSave={props.onDraftSave ?? (() => {})}
     />
   );
@@ -78,7 +87,7 @@ it("selects an option when its inert local file label is clicked", async () => {
   expect(onAbort).not.toHaveBeenCalled();
 });
 
-function renderQuoteForm() {
+function renderQuoteForm(snapshot?: AskUserQuestionDraft) {
   const root = roots.create();
   const insertTextRef = createRef<(text: string) => void>();
   const onSubmit = vi.fn();
@@ -93,28 +102,73 @@ function renderQuoteForm() {
       onSubmit={onSubmit}
       onAbort={() => {}}
       insertTextRef={insertTextRef}
+      initialDraft={snapshot}
     />,
     root,
   );
   const others = root.querySelectorAll<HTMLButtonElement>("button.other");
-  const inputs = () => root.querySelectorAll<HTMLTextAreaElement>("textarea");
+  const inputs = () =>
+    root.querySelectorAll<HTMLTextAreaElement>(".ask-custom-input");
   return { root, insertTextRef, onSubmit, others, inputs };
 }
 
-it("exposes an inserter only while an Other answer is open", async () => {
-  const { insertTextRef, others, inputs } = renderQuoteForm();
-  expect(insertTextRef.current).toBeNull();
-
-  await act(() => {
-    others[0]!.click();
-  });
+it("quotes into notes when no Other answer is open", async () => {
+  const { root, insertTextRef, inputs } = renderQuoteForm();
+  const comment =
+    root.querySelector<HTMLTextAreaElement>(".ask-comment-input")!;
+  expect(inputs()).toHaveLength(0);
   expect(insertTextRef.current).toBeTypeOf("function");
-  expect(document.activeElement).toBe(inputs()[0]);
 
+  const quote = "> Quote\n\n";
+  await act(() => {
+    insertTextRef.current!(quote);
+  });
+  expect(comment.value).toBe(quote);
+  expect(document.activeElement).toBe(comment);
+  expect(comment.selectionStart).toBe(quote.length);
+  expect(comment.selectionEnd).toBe(quote.length);
+});
+
+it("quotes into the first restored Other answer when no field was focused", async () => {
+  const { root, insertTextRef, inputs } = renderQuoteForm({
+    answers: [
+      { selectedOptions: [], other: true, customText: "" },
+      { selectedOptions: [], other: true, customText: "" },
+    ],
+    comment: "",
+  });
+  const [first, second] = inputs();
+  await act(() => {
+    insertTextRef.current!("> Restored question");
+  });
+  expect(first!.value).toBe("> Restored question");
+  expect(second!.value).toBe("");
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".ask-comment-input")?.value,
+  ).toBe("");
+});
+
+it("quotes into whichever of Notes and Other was focused most recently", async () => {
+  const { root, insertTextRef, others, inputs } = renderQuoteForm();
+  const comment =
+    root.querySelector<HTMLTextAreaElement>(".ask-comment-input")!;
   await act(() => {
     others[0]!.click();
   });
-  expect(insertTextRef.current).toBeNull();
+  const other = inputs()[0]!;
+  await act(() => {
+    comment.focus();
+    insertTextRef.current!("> Notes");
+  });
+  expect(comment.value).toBe("> Notes");
+  expect(other.value).toBe("");
+
+  await act(() => {
+    other.focus();
+    insertTextRef.current!("> Other");
+  });
+  expect(other.value).toBe("> Other");
+  expect(comment.value).toBe("> Notes");
 });
 
 it("appends the exact quote to the only open Other answer", async () => {
@@ -139,10 +193,12 @@ it("appends the exact quote to the only open Other answer", async () => {
   });
   expect(onSubmit.mock.calls).toStrictEqual([
     [
-      [
-        { selectedOptions: [] },
-        { selectedOptions: [], customText: "Existing text\n\n> quote\n\n" },
-      ],
+      {
+        answers: [
+          { selectedOptions: [] },
+          { selectedOptions: [], customText: "Existing text\n\n> quote\n\n" },
+        ],
+      },
     ],
   ]);
 });
@@ -198,12 +254,14 @@ it("falls back to the remaining Other answer when the focused one closes", async
 
 function renderSubmissionForm(questions: AskQuestion[]) {
   const onDraftSave = vi.fn();
+  const onDraftEdit = vi.fn();
   const root = roots.create();
-  const onSubmit = vi.fn();
-  const render = (snapshot?: AskUserQuestionDraftAnswer[]) => {
+  const onSubmit = vi.fn<AskUserFormProps["onSubmit"]>();
+  const render = (snapshot?: AskUserQuestionDraft) => {
     roots.render(
       <ControlledAskUserForm
         questions={questions}
+        onDraftEdit={onDraftEdit}
         onDraftSave={onDraftSave}
         onSubmit={onSubmit}
         onAbort={() => {}}
@@ -223,13 +281,22 @@ function renderSubmissionForm(questions: AskQuestion[]) {
         )!
         .click();
     });
-  const typeOther = (value: string) =>
+  const typeInto = (selector: string, value: string) =>
     act(() => {
-      const input = root.querySelector("textarea")!;
+      const input = root.querySelector<HTMLTextAreaElement>(selector)!;
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-  return { root, click, typeOther, onSubmit, onDraftSave, render };
+  return {
+    root,
+    click,
+    typeOther: (value: string) => typeInto(".ask-custom-input", value),
+    typeComment: (value: string) => typeInto(".ask-comment-input", value),
+    onSubmit,
+    onDraftEdit,
+    onDraftSave,
+    render,
+  };
 }
 
 const regions = {
@@ -254,12 +321,14 @@ it("submits multi-select labels in option order with separate custom text", asyn
 
   expect(onSubmit.mock.calls).toStrictEqual([
     [
-      [
-        {
-          selectedOptions: ["East, Central", 'Quote "this". Done'],
-          customText: 'a ". b\n- x',
-        },
-      ],
+      {
+        answers: [
+          {
+            selectedOptions: ["East, Central", 'Quote "this". Done'],
+            customText: 'a ". b\n- x',
+          },
+        ],
+      },
     ],
   ]);
 });
@@ -278,8 +347,9 @@ it("submits a selected label once when two options share it", async () => {
   await click("Submit");
 
   expect(onSubmit.mock.calls).toStrictEqual([
-    [[{ selectedOptions: ["Same"] }]],
+    [{ answers: [{ selectedOptions: ["Same"] }] }],
   ]);
+  expect(Object.hasOwn(onSubmit.mock.calls[0]![0], "comment")).toBe(false);
 });
 
 it("omits custom text when a single-select option replaces Other", async () => {
@@ -290,7 +360,7 @@ it("omits custom text when a single-select option replaces Other", async () => {
   await click("Submit");
 
   expect(onSubmit.mock.calls).toStrictEqual([
-    [[{ selectedOptions: ["West"] }]],
+    [{ answers: [{ selectedOptions: ["West"] }] }],
   ]);
 });
 
@@ -302,7 +372,7 @@ it("clears a single-select option when Other is chosen", async () => {
   await click("Submit");
 
   expect(onSubmit.mock.calls).toStrictEqual([
-    [[{ selectedOptions: [], customText: "Elsewhere" }]],
+    [{ answers: [{ selectedOptions: [], customText: "Elsewhere" }] }],
   ]);
 });
 
@@ -320,7 +390,7 @@ it("keeps the position of an unanswered question", async () => {
   await click("Submit");
 
   expect(onSubmit.mock.calls).toStrictEqual([
-    [[{ selectedOptions: [] }, { selectedOptions: ["Tomorrow"] }]],
+    [{ answers: [{ selectedOptions: [] }, { selectedOptions: ["Tomorrow"] }] }],
   ]);
 });
 
@@ -329,13 +399,16 @@ it("renders an open Other answer and selected option from the draft", () => {
   roots.render(
     <AskUserForm
       questions={[{ ...regions, multiSelect: true }]}
-      draft={[
-        {
-          selectedOptions: ["East, Central"],
-          other: true,
-          customText: "Remote",
-        },
-      ]}
+      draft={{
+        answers: [
+          {
+            selectedOptions: ["East, Central"],
+            other: true,
+            customText: "Remote",
+          },
+        ],
+        comment: "",
+      }}
       onDraftEdit={vi.fn()}
       onDraftSave={vi.fn()}
       onSubmit={vi.fn()}
@@ -351,7 +424,9 @@ it("renders an open Other answer and selected option from the draft", () => {
   expect(
     root.querySelector("button.other")?.classList.contains("selected"),
   ).toBe(true);
-  expect(root.querySelector("textarea")?.value).toBe("Remote");
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".ask-custom-input")?.value,
+  ).toBe("Remote");
   expect(
     root.querySelector<HTMLButtonElement>(".ask-submit-btn")?.disabled,
   ).toBe(false);
@@ -362,35 +437,45 @@ it("saves each option click immediately in question option order", async () => {
     { ...regions, multiSelect: true },
   ]);
   await click('Quote "this". Done');
-  expect(onDraftSave).toHaveBeenNthCalledWith(1, [
-    { selectedOptions: ['Quote "this". Done'], other: false, customText: "" },
-  ]);
+  expect(onDraftSave).toHaveBeenNthCalledWith(1, {
+    answers: [
+      { selectedOptions: ['Quote "this". Done'], other: false, customText: "" },
+    ],
+    comment: "",
+  });
   await click("West");
-  expect(onDraftSave).toHaveBeenNthCalledWith(2, [
-    {
-      selectedOptions: ["West", 'Quote "this". Done'],
-      other: false,
-      customText: "",
-    },
-  ]);
+  expect(onDraftSave).toHaveBeenNthCalledWith(2, {
+    answers: [
+      {
+        selectedOptions: ["West", 'Quote "this". Done'],
+        other: false,
+        customText: "",
+      },
+    ],
+    comment: "",
+  });
   expect(onDraftSave).toHaveBeenCalledTimes(2);
 });
 
 it("saves single-select option clicks with Other closed and its text retained", async () => {
   const { click, typeOther, onDraftSave } = renderSubmissionForm([regions]);
   await click("Other");
-  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith([
-    { selectedOptions: [], other: true, customText: "" },
-  ]);
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    answers: [{ selectedOptions: [], other: true, customText: "" }],
+    comment: "",
+  });
   await typeOther("Keep this for later");
   await click("West");
-  expect(onDraftSave).toHaveBeenNthCalledWith(2, [
-    {
-      selectedOptions: ["West"],
-      other: false,
-      customText: "Keep this for later",
-    },
-  ]);
+  expect(onDraftSave).toHaveBeenNthCalledWith(2, {
+    answers: [
+      {
+        selectedOptions: ["West"],
+        other: false,
+        customText: "Keep this for later",
+      },
+    ],
+    comment: "",
+  });
   expect(onDraftSave).toHaveBeenCalledTimes(2);
 });
 
@@ -417,9 +502,10 @@ it("saves only the latest text after 500 ms without typing", async () => {
   await act(() => {
     vi.advanceTimersByTime(1);
   });
-  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith([
-    { selectedOptions: [], other: true, customText: "Latest" },
-  ]);
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    answers: [{ selectedOptions: [], other: true, customText: "Latest" }],
+    comment: "",
+  });
 });
 
 it("cancels the queued text save when a snapshot replaces the displayed draft", async () => {
@@ -430,11 +516,18 @@ it("cancels the queued text save when a snapshot replaces the displayed draft", 
   await click("Other");
   onDraftSave.mockClear();
   await typeOther("Superseded");
-  expect(root.querySelector("textarea")?.value).toBe("Superseded");
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".ask-custom-input")?.value,
+  ).toBe("Superseded");
 
-  render([{ selectedOptions: [], other: true, customText: "Restored" }]);
+  render({
+    answers: [{ selectedOptions: [], other: true, customText: "Restored" }],
+    comment: "",
+  });
 
-  expect(root.querySelector("textarea")?.value).toBe("Restored");
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".ask-custom-input")?.value,
+  ).toBe("Restored");
   await act(() => {
     vi.advanceTimersByTime(500);
   });
@@ -452,9 +545,10 @@ it("flushes unsaved text on unmount", async () => {
   expect(onDraftSave).not.toHaveBeenCalled();
 
   roots.render(null, root);
-  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith([
-    { selectedOptions: [], other: true, customText: "Pending" },
-  ]);
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    answers: [{ selectedOptions: [], other: true, customText: "Pending" }],
+    comment: "",
+  });
   await act(() => {
     vi.advanceTimersByTime(500);
   });
@@ -470,9 +564,9 @@ it("submits current text and cancels its pending draft save", async () => {
   await typeOther("Submit this");
   await click("Submit");
 
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith([
-    { selectedOptions: [], customText: "Submit this" },
-  ]);
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
+    answers: [{ selectedOptions: [], customText: "Submit this" }],
+  });
   roots.render(null, root);
   await act(() => {
     vi.advanceTimersByTime(500);
@@ -488,7 +582,10 @@ it("leaves focus in place when a remote draft opens Other", () => {
     roots.render(
       <AskUserForm
         questions={[regions]}
-        draft={[{ selectedOptions: [], other, customText: "Remote" }]}
+        draft={{
+          answers: [{ selectedOptions: [], other, customText: "Remote" }],
+          comment: "",
+        }}
         onDraftEdit={vi.fn()}
         onDraftSave={vi.fn()}
         onSubmit={vi.fn()}
@@ -503,9 +600,86 @@ it("leaves focus in place when a remote draft opens Other", () => {
     externalInput.focus();
     expect(document.activeElement).toBe(externalInput);
     renderDraft(true);
-    expect(root.querySelector("textarea")?.value).toBe("Remote");
+    expect(
+      root.querySelector<HTMLTextAreaElement>(".ask-custom-input")?.value,
+    ).toBe("Remote");
     expect(document.activeElement).toBe(externalInput);
   } finally {
     externalInput.remove();
   }
+});
+
+it("places the notes field before Dismiss in the submit row", () => {
+  const { root } = renderSubmissionForm([regions]);
+  const row = root.querySelector(".ask-submit-row")!;
+  const comment = row.querySelector<HTMLTextAreaElement>(".ask-comment-input")!;
+  expect(comment.placeholder).toBe("Additional notes (optional)");
+  expect(comment.nextElementSibling?.textContent.trim()).toBe("Dismiss");
+  expect(root.querySelector(".ask-custom-input")).toBeNull();
+});
+
+it("publishes notes immediately and saves the draft after typing stops", async () => {
+  vi.useFakeTimers();
+  const { click, typeComment, onDraftEdit, onDraftSave } = renderSubmissionForm(
+    [regions],
+  );
+  await click("West");
+  const answers = [{ selectedOptions: ["West"], other: false, customText: "" }];
+  onDraftSave.mockClear();
+  onDraftEdit.mockClear();
+
+  await typeComment("First");
+  expect(onDraftEdit).toHaveBeenCalledExactlyOnceWith({
+    answers,
+    comment: "First",
+  });
+  await act(() => {
+    vi.advanceTimersByTime(300);
+  });
+  await typeComment("Latest");
+  expect(onDraftEdit).toHaveBeenLastCalledWith({ answers, comment: "Latest" });
+  await act(() => {
+    vi.advanceTimersByTime(499);
+  });
+  expect(onDraftSave).not.toHaveBeenCalled();
+  await act(() => {
+    vi.advanceTimersByTime(1);
+  });
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    answers,
+    comment: "Latest",
+  });
+});
+
+it.each(["Please reconsider.\nThank you.", "  "])(
+  "submits notes alone verbatim (%j)",
+  async (comment) => {
+    const { root, click, typeComment, onSubmit } = renderSubmissionForm([
+      regions,
+      { ...regions, question: "Which other regions?" },
+    ]);
+    const submit = root.querySelector<HTMLButtonElement>(".ask-submit-btn")!;
+    expect(submit.disabled).toBe(true);
+    await typeComment(comment);
+    expect(submit.disabled).toBe(false);
+    await click("Submit");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
+      answers: [{ selectedOptions: [] }, { selectedOptions: [] }],
+      comment,
+    });
+  },
+);
+
+it("enables Submit when a snapshot restores notes alone", () => {
+  const { root, render } = renderSubmissionForm([regions]);
+  render({
+    answers: [{ selectedOptions: [], other: false, customText: "" }],
+    comment: "Restored",
+  });
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".ask-comment-input")?.value,
+  ).toBe("Restored");
+  expect(
+    root.querySelector<HTMLButtonElement>(".ask-submit-btn")?.disabled,
+  ).toBe(false);
 });

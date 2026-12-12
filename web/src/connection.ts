@@ -8,7 +8,7 @@ import type {
 } from "./generated/protocol";
 import type {
   AgnosticEvent,
-  AskUserQuestionDraftAnswer,
+  AskUserQuestionDraft,
   ControlMessage,
   DeniedCall,
   DraftSaveTrigger,
@@ -491,11 +491,7 @@ export class Connection {
     this.send({ type: "delete_task", tid });
   }
 
-  setAskUserDraft(
-    tid: number,
-    toolUseId: string,
-    draft: AskUserQuestionDraftAnswer[],
-  ) {
+  setAskUserDraft(tid: number, toolUseId: string, draft: AskUserQuestionDraft) {
     const request: SetAskUserDraftRequest = {
       type: "set_ask_user_draft",
       tid,

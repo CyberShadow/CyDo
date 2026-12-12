@@ -4,7 +4,7 @@ import type {
   TaskEventEnvelope,
   TaskEventSeqEnvelope,
   TaskHistoryBoundaryReplacedEnvelope,
-  AskUserQuestionDraftAnswer,
+  AskUserQuestionDraft,
   AskUserQuestionSubmittedAnswer,
   PermissionPromptDraft,
   ControlMessage,
@@ -13,7 +13,7 @@ import type {
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
-  AskUserQuestionResponse,
+  AskUserQuestionSubmission,
   WsRequest,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
@@ -503,7 +503,7 @@ export class HarnessClient {
     this.send({ type: "compact_task", tid, instructions });
   }
 
-  setAskUserDraft(tid: number, draft: AskUserQuestionDraftAnswer[]) {
+  setAskUserDraft(tid: number, draft: AskUserQuestionDraft) {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingAskUser!;
     this.tasks.set(tid, { ...task, pendingAskUser: { ...pending, draft } });
@@ -518,12 +518,16 @@ export class HarnessClient {
   answerAskUserQuestion(
     tid: number,
     answers: AskUserQuestionSubmittedAnswer[],
+    comment?: string,
   ) {
     this.send({
       type: "ask_user_response",
       tid,
       tool_use_id: this.tasks.get(tid)!.pendingAskUser!.toolUseId,
-      content: JSON.stringify({ answers } satisfies AskUserQuestionResponse),
+      content: JSON.stringify({
+        answers,
+        ...(comment ? { comment } : {}),
+      } satisfies AskUserQuestionSubmission),
     });
   }
 

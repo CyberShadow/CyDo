@@ -764,7 +764,10 @@ it("ignores an acknowledged recovery when AskUser releases the composer", async 
           options: [],
         },
       ],
-      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      draft: {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      },
     },
   });
   expect(root.querySelector(".ask-question-header")?.textContent).toBe(
@@ -1358,23 +1361,6 @@ describe("tracked files", () => {
 });
 
 it.each([
-  {
-    prompt: {
-      pendingAskUser: {
-        toolUseId: "ask",
-        questions: [
-          {
-            multiSelect: false,
-            question: "Choose",
-            header: "Choice",
-            options: [],
-          },
-        ],
-        draft: [{ selectedOptions: [], other: false, customText: "" }],
-      },
-    },
-    toast: 'Open an "Other" answer to quote into it',
-  },
   {
     prompt: {
       pendingPermission: {

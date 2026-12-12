@@ -293,7 +293,7 @@ alias ServerControlMessages = AliasSeq!(
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage);
 alias BrowserRequests = AliasSeq!(RequestHistory, SetDraftRequest, RemoveDraftImagesRequest,
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
-	AskUserQuestionResponse, PermissionPromptResponse);
+	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
 

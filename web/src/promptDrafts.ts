@@ -1,13 +1,18 @@
-import type { AskUserQuestionDraftAnswer, AskQuestion } from "./protocol";
+import type {
+  AskUserQuestionDraft,
+  AskUserQuestionDraftAnswer,
+  AskQuestion,
+} from "./protocol";
 
 export function askUserDraftEquals(
-  a: AskUserQuestionDraftAnswer[],
-  b: AskUserQuestionDraftAnswer[],
+  a: AskUserQuestionDraft,
+  b: AskUserQuestionDraft,
 ): boolean {
   return (
-    a.length === b.length &&
-    a.every((answer, i) => {
-      const other = b[i]!;
+    a.comment === b.comment &&
+    a.answers.length === b.answers.length &&
+    a.answers.every((answer, i) => {
+      const other = b.answers[i]!;
       return (
         answer.other === other.other &&
         answer.customText === other.customText &&

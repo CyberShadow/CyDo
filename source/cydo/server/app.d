@@ -95,7 +95,7 @@ import cydo.agent.resolver : displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -766,7 +766,7 @@ class App
 			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 			sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
-				string toolUseId, AskUserQuestionDraftAnswer[] draft) {
+				string toolUseId, AskUserQuestionDraft draft) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
 						toolUseId, questions, draft)).representation));
@@ -774,7 +774,7 @@ class App
 			clearAskUserQuestionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
-						"", [], [])).representation));
+						"", [], AskUserQuestionDraft.init)).representation));
 			},
 			sendPermissionPrompt: (int tid, const PendingPermission pending) {
 				clientHub.sendToSubscribed(tid, Data(toJson(

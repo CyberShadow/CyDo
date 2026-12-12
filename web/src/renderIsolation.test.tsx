@@ -528,7 +528,10 @@ async function mountTranscript(
       type: "ask_user_question",
       tid,
       tool_use_id: "ask",
-      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      draft: {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      },
       questions: [
         {
           multiSelect: false,
@@ -582,9 +585,10 @@ it.each([1, 2])(
     await act(() => {
       other.click();
     });
-    expect(connection.setAskUserDraft).toHaveBeenLastCalledWith(tid, "ask", [
-      { selectedOptions: [], other: true, customText: "" },
-    ]);
+    expect(connection.setAskUserDraft).toHaveBeenLastCalledWith(tid, "ask", {
+      answers: [{ selectedOptions: [], other: true, customText: "" }],
+      comment: "",
+    });
     takeCounts();
 
     for (const value of ["a", "ab", "abc"]) {
@@ -596,9 +600,9 @@ it.each([1, 2])(
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
       });
       expect(textarea.value).toBe(value);
-      expect(store.getByTid(tid)?.pendingAskUser?.draft[0]?.customText).toBe(
-        value,
-      );
+      expect(
+        store.getByTid(tid)?.pendingAskUser?.draft.answers[0]?.customText,
+      ).toBe(value);
       checkPublication();
       expect(takeCounts(), `typing "${value}"`).toEqual({
         ...idlePaneCounts,
@@ -1916,7 +1920,10 @@ it("keeps chips draggable across an AskUserQuestion and refocuses the restored c
       type: "ask_user_question",
       tid,
       tool_use_id: "ask",
-      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      draft: {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      },
       questions: [
         {
           multiSelect: false,

@@ -575,7 +575,10 @@ it.each<{
       type: "ask_user_question",
       tid,
       tool_use_id: "ask",
-      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      draft: {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      },
       questions: [
         {
           header: "Scope",
@@ -588,7 +591,10 @@ it.each<{
     field: "pendingAskUser",
     expected: {
       toolUseId: "ask",
-      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      draft: {
+        answers: [{ selectedOptions: [], other: false, customText: "" }],
+        comment: "",
+      },
       questions: [
         {
           multiSelect: false,

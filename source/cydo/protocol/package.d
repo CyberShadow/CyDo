@@ -1576,6 +1576,7 @@ enum WsRequestType : string
 	set_draft = "set_draft",
 	remove_draft_images = "remove_draft_images",
 	delete_task = "delete_task",
+	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
 	ask_user_response = "ask_user_response",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
@@ -1677,6 +1678,13 @@ struct AskUserQuestionSubmittedAnswer
 	@JSONOptional string customText;
 }
 
+struct AskUserQuestionSubmission
+{
+	@JSONRequired AskUserQuestionSubmittedAnswer[] answers;
+	@WireSemantics("The user's verbatim comment. When present it must be non-empty.")
+	@JSONOptional string comment;
+}
+
 struct AskUserQuestionResponse
 {
 	@JSONOptional AskUserQuestionSubmittedAnswer[] answers;
@@ -1769,12 +1777,19 @@ struct AskUserQuestionDraftAnswer
 	string customText;
 }
 
+/// The in-progress answers and comment for one AskUserQuestion prompt.
+struct AskUserQuestionDraft
+{
+	AskUserQuestionDraftAnswer[] answers;
+	string comment = "";
+}
+
 struct SetAskUserDraftRequest
 {
 	string type = "set_ask_user_draft";
 	int tid;
 	string tool_use_id;
-	AskUserQuestionDraftAnswer[] draft;
+	AskUserQuestionDraft draft;
 }
 
 struct AskUserDraftUpdatedMessage
@@ -1782,8 +1797,8 @@ struct AskUserDraftUpdatedMessage
 	string type = "ask_user_draft_updated";
 	int tid;
 	string tool_use_id;
-	AskUserQuestionDraftAnswer[] old_draft;
-	AskUserQuestionDraftAnswer[] new_draft;
+	AskUserQuestionDraft old_draft;
+	AskUserQuestionDraft new_draft;
 }
 
 struct PermissionPromptDraft
@@ -2114,7 +2129,7 @@ struct AskUserQuestionMessage
 	int tid;
 	string tool_use_id;
 	AskQuestion[] questions;
-	AskUserQuestionDraftAnswer[] draft;
+	AskUserQuestionDraft draft;
 }
 
 struct PermissionPromptMessage
@@ -2222,8 +2237,8 @@ struct AskUserQuestionAnswers
 {
 	string type = "ask_user_question_answers";
 	AskUserQuestionAnswer[] answers;
-	@JSONOptional string note;
 	@JSONOptional string comment;
+	@JSONOptional string systemGuidance;
 }
 
 /// Attach a description to a tool (method) or parameter.

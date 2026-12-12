@@ -342,7 +342,7 @@ describe("task event batches", () => {
       tid,
       tool_use_id: "first",
       questions: [],
-      draft: [],
+      draft: { answers: [], comment: "" },
     };
     await flush(() => {
       connection.onControlMessage(prompt);
@@ -2389,7 +2389,10 @@ describe("task event batches", () => {
   });
 
   it("ignores AskUserQuestion draft updates after CAS misses and prompt changes", async () => {
-    const draft = [{ selectedOptions: [], other: true, customText: "" }];
+    const draft = {
+      answers: [{ selectedOptions: [], other: true, customText: "" }],
+      comment: "",
+    };
     const snapshot = {
       type: "ask_user_question" as const,
       tid,
@@ -2409,7 +2412,10 @@ describe("task event batches", () => {
       tid,
       tool_use_id: "ask",
       old_draft: draft,
-      new_draft: [{ ...draft[0]!, customText: "Remote" }],
+      new_draft: {
+        ...draft,
+        answers: [{ ...draft.answers[0]!, customText: "Remote" }],
+      },
     };
 
     const withoutPrompt = currentTask();
@@ -2428,9 +2434,10 @@ describe("task event batches", () => {
     expect(currentTask()).toBe(pending);
 
     await act(() => {
-      manager.editAskUserDraft(tid, "ask", [
-        { ...draft[0]!, customText: "Local" },
-      ]);
+      manager.editAskUserDraft(tid, "ask", {
+        ...draft,
+        answers: [{ ...draft.answers[0]!, customText: "Local" }],
+      });
     });
     const edited = currentTask();
     await flush(() => {

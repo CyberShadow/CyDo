@@ -4072,6 +4072,7 @@ dialog.modal::backdrop {
 
 /* AskUserForm (interactive) */
 .ask-user-form {
+  container: ask-user-form / inline-size;
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   max-height: 50vh;
@@ -4128,8 +4129,23 @@ dialog.modal::backdrop {
 }
 .ask-submit-row {
   display: flex;
+  align-items: flex-end;
   justify-content: flex-end;
   gap: 8px;
+}
+.ask-comment-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  resize: vertical;
+}
+@container ask-user-form (width < 28rem) {
+  .ask-submit-row {
+    flex-wrap: wrap;
+  }
+  .ask-comment-input {
+    flex-basis: 100%;
+  }
 }
 .ask-submit-btn {
   padding: 10px 20px;
