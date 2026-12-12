@@ -332,6 +332,10 @@ workspaces: {}
 ## Default: True, or the earlier layer’s value.
 ## Accepted values: True or false. Bubblewrap is selected if either filesystem
 ##   or process isolation is enabled.
+## Notes: The global isolate_filesystem and isolate_processes values also
+##   decide how the HEIC attachment converter runs: in Bubblewrap with
+##   read-only runtime mounts unless both are false, in which case CyDo runs
+##   heif-dec and jpegtran directly and does not need bwrap.
 # sandbox:
 #   isolate_processes: true
 
@@ -502,6 +506,12 @@ workspaces: {}
 ## high, since throttling can stall runaway processes for minutes.
 ## An OOM kill can pick the agent itself. These limits protect against
 ## accidental exhaustion and can be changed by a malicious agent.
+## With memory limits enabled, CyDo can resume a task automatically after
+## a recognized memory kill by the kernel OOM killer at the task or shared
+## limit, or by systemd-oomd: up to three times, reset by an accepted user
+## message.
+## To change the resume message, override prompts/memory_kill_resume.md in
+## ~/.config/cydo/defs/ or in a project's .cydo/defs/.
 
 # sandbox:
 #   memory: {max: 8G, high: 4G, swap_max: 0}
@@ -678,6 +688,12 @@ workspaces: {}
 ## for a new task. CyDo chooses a member at the task's first session start.
 ## The task keeps that member for subsequent sessions.
 ##
+## Use the pool name in workspace and task type `allowed_agents` lists to
+## permit choosing the pool. To allow choosing a member directly, list that
+## member by name. When an allocated task changes type or continues in the
+## same session, it can keep its concrete agent if the destination allows
+## that agent or a pool containing it.
+##
 ## ```yaml
 ## agents:
 ##   claude-work:
@@ -704,7 +720,7 @@ workspaces: {}
 ##   compared at full precision. Member order breaks ties.
 ## - `score` renders a required `score_formula` template for each member and
 ##   chooses the highest finite number. Member order breaks ties. Every member
-##   must support plan usage and have polling enabled.
+##   must use Claude or Codex and have polling enabled.
 ##
 ## This example uses the lowest headroom across the limits that apply to the
 ## task's model. When exhausted, it prefers the member whose blocking limits reset
@@ -775,13 +791,16 @@ workspaces: {}
 #     display_name: Claude with auto mode
 
 ## usage_polling_period
-## Purpose: Refresh account usage through running sessions with plan usage
-##   support (Claude, Codex signed in with ChatGPT, and Antigravity on its
-##   default profile). The first poll runs
-##   at session start. Usage is tracked per agent definition, so agents that
-##   share a profile but use different accounts each show their own usage.
+## Purpose: Refreshes the plan usage shown in the sidebar through running
+##   sessions. Claude, Codex signed in with ChatGPT in the agent's
+##   CODEX_HOME, and Antigravity on its default profile report plan usage.
+##   API-key sessions show none. The first poll runs at session start.
+##   Usage is tracked per agent definition, so agents that share a profile
+##   but use different accounts each show their own usage.
 ##   Claude agents whose account comes only from CLAUDE_CODE_OAUTH_TOKEN
-##   cannot be polled (no per-model weekly limits either); never suits them.
+##   cannot be polled. They show five-hour and weekly usage from the
+##   rate-limit events of their turns, without per-model weekly limits.
+##   Set never for them.
 ## Type: Mapping with turns (positive completed-turn count) and/or timespan
 ##   (positive duration mapping), or never to disable polling.
 ## Default: {turns: 1, timespan: {minutes: 20}} for Claude.

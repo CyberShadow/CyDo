@@ -280,9 +280,6 @@ Environment=CYDO_TLS_CERT=/path/to/fullchain.pem CYDO_TLS_KEY=/path/to/key.pem
 Uncaught errors are logged with a stack trace. Read the log with
 `journalctl --user -u cydo`. As a user service, CyDo can apply the
 `sandbox.memory` and `total_agent_memory` limits from `config.yaml`.
-With memory limits enabled, CyDo can automatically resume tasks after a
-recognized memory kill and uses the overridable `prompts/memory_kill_resume.md`
-template for the resume message.
 
 ### Running under systemd
 
@@ -308,11 +305,6 @@ and `bwrap` on the server's `PATH`. The Nix package supplies these tools.
 CyDo checks the converter at startup and reports a reason when conversion
 is unavailable. HEIC files containing multiple images are unsupported.
 
-By default, the converter runs in Bubblewrap with read-only runtime mounts.
-If both global `sandbox.isolate_filesystem` and `sandbox.isolate_processes`
-are set to `false`, CyDo runs the two image tools directly without needing
-`bwrap`.
-
 ### Development setup
 
 Run `nix develop` to get the build dependencies and
@@ -332,109 +324,6 @@ configuration, see the [config.yaml template](source/cydo/cli/init_templates/con
 and the [task-types.yaml template](source/cydo/cli/init_templates/task-types.yaml).
 For Pi setup and agent configuration, see the [Pi guide](docs/PI.md).
 Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
-
-Claude and Codex report plan usage in the sidebar. Codex requires a ChatGPT
-sign-in in the agent's `CODEX_HOME`. API-key sessions show no plan usage.
-Usage is tracked per agent definition. Agents that share a profile but use
-different accounts each show their own usage. Antigravity reports quota only
-for its default profile. Claude agents whose account comes only from the
-`CLAUDE_CODE_OAUTH_TOKEN` environment variable cannot be polled. They show
-five-hour and weekly usage from the rate-limit events of their turns, without
-per-model weekly limits.
-
-Supported sessions poll at session start. While the session is live, Claude
-defaults to `{turns: 1, timespan: {minutes: 20}}` and Codex defaults to
-`{timespan: {minutes: 20}}`. Under `agents:`, set `usage_polling_period`
-to a different turn count, duration, or both. Set
-`usage_polling_period: never` to disable polling, which suits agents using
-only `CLAUDE_CODE_OAUTH_TOKEN`.
-
-### Agent pools
-
-An `agents:` entry can name a pool of configured agents. Use the pool name
-in `default_agent`, in a task type's `agent:`, or when selecting an agent
-for a new task. CyDo chooses a member at the task's first session start.
-The task keeps that member for subsequent sessions.
-
-Use the pool name in workspace and task type `allowed_agents` lists to
-permit choosing the pool. To allow choosing a member directly, list that
-member by name. When an allocated task changes type or continues in the same
-session, it can keep its concrete agent if the destination allows that agent
-or a pool containing it.
-
-```yaml
-agents:
-  claude-work:
-    driver: claude
-    sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
-  claude-home:
-    driver: claude
-    sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-home}}
-  claude-rotate:
-    pool:
-      members: [claude-work, claude-home]
-      strategy: round_robin
-default_agent: claude-rotate
-```
-
-Members need the same driver, permissions, and sandbox settings apart from
-`env`. A pool can have its own `display_name`. A pool name must differ from
-every built-in driver name, and its members must be runnable agent names.
-
-- `round_robin` cycles through members in order. A restart resets the cycle.
-  Reload keeps the cursor when the strategy and ordered member list stay the same.
-- `least_recently_used` chooses an unused member first, then the member whose
-  most recent task activity is oldest. Activity within the same second is
-  compared at full precision. Member order breaks ties.
-- `score` renders a required `score_formula` template for each member and
-  chooses the highest finite number. Member order breaks ties. Every member
-  must use Claude or Codex and have polling enabled.
-
-This example uses the lowest headroom across the limits that apply to the
-task's model. When exhausted, it prefers the member whose blocking limits reset
-soonest.
-
-```yaml
-strategy: score
-score_formula: |-
-  {%- set ns = namespace(headroom=100, blocked=now) -%}
-  {%- for r in rows -%}
-    {%- set h = 0 if r.status == 'rejected' else r.headroom | default(100) -%}
-    {%- set ns.headroom = min(ns.headroom, h) -%}
-    {%- if h <= 0 -%}{%- set ns.blocked = max(ns.blocked, r.resets_at | default(now + 604800)) -%}{%- endif -%}
-  {%- endfor -%}
-  {{ ns.headroom if ns.headroom > 0 else now - ns.blocked }}
-```
-
-| Variable | Value |
-| --- | --- |
-| `member`, `driver` | Member agent name and driver name |
-| `model_class`, `model` | The class and resolved model for this member |
-| `now`, `last_used` | Unix seconds. `last_used` is none for an unused member |
-| `rows` | Applicable limits in provider report order |
-| `r.id`, `r.label` | Provider limit ID and display label |
-| `r.kind` | Measure kind, currently `percent` |
-| `r.utilization`, `r.headroom` | Percentage used and percentage left, or none |
-| `r.resets_at` | Reset time in Unix seconds, or none |
-| `r.period` | Limit period in seconds, or none |
-| `r.observed_age` | Seconds since CyDo observed the limit |
-| `r.status` | `allowed`, `warning`, `rejected`, or `unknown` |
-
-This formula handles weekly-only accounts, accounts with five-hour and weekly
-limits, and any model-specific limits that apply. Usage is unknown after a
-reset or when the provider supplies a limit without a value. The example uses
-`default(100)` to give these rows full headroom and scores a member with no
-known limits at 100. Use `default(50)` to score rows with unknown usage more
-cautiously.
-
-Division between integers truncates, and rendered floats keep six significant
-digits, so keep timestamps in integer arithmetic.
-The tags `include`, `import`, `from … import`, and `extends` are unavailable
-in CyDo templates. To insert a file, use `read_file` where it is available.
-See the [template helper reference](docs/task-types.md#prompt-templates).
-
-To retire a member, first remove it from `members`. Keep its `agents:`
-entry until the tasks assigned to it finish.
 
 ## Project Status
 

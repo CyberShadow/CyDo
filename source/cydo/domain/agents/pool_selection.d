@@ -327,7 +327,7 @@ unittest // Least recently used prefers unused members, then older use, then mem
 	assert(allocator.allocate("pool", &facts, 1000) == "b");
 }
 
-unittest // The README formula scores the lowest headroom and the last blocking reset.
+unittest // The config template's example formula scores the lowest headroom and the last blocking reset.
 {
 	enum now = 1000L;
 	auto formula = loadTemplate(accountScoreExample);
