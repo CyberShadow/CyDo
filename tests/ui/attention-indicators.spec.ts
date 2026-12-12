@@ -119,7 +119,7 @@ test("active sessions show pending questions first with question styling", async
   await sendMessage(page, "call askuserquestion Do you agree?");
   await page.goto("/local/cydo-test-workspace");
   await page.goto("/");
-  await expect(page.locator(".active-sessions-table")).toBeVisible();
+  await expect(page.locator(".active-sessions-table").first()).toBeVisible();
 
   const firstRow = page.locator(".active-sessions-row").first();
   await expect(firstRow).toHaveClass(/\basking\b/, {

@@ -703,6 +703,61 @@ describe("WelcomePage", () => {
     ]);
   });
 
+  it("splits active sessions into idle and running sections", async () => {
+    const tasks = [
+      { ...makeTaskState(1), isProcessing: true },
+      { ...makeTaskState(2), status: "waiting" as const },
+      {
+        ...makeTaskState(3),
+        status: "waiting" as const,
+        hasPendingQuestion: true,
+      },
+      { ...makeTaskState(4), needsAttention: true },
+      { ...makeTaskState(5), alive: true },
+    ];
+    mount(
+      new Map(tasks.map((task) => [task.uuid, task])),
+      true,
+      new Set([3, 4]),
+    );
+
+    const sections = () =>
+      Array.from(container.querySelectorAll(".workspace-group"), (section) => ({
+        heading: section.querySelector(".workspace-group-title")!.textContent,
+        titles: Array.from(
+          section.querySelectorAll(".active-sessions-title"),
+          (title) => title.textContent,
+        ),
+      })).filter((section) => section.heading.match(/^(Idle|Running)/));
+    expect(sections()).toEqual([
+      { heading: "Idle (3)", titles: ["Task 3", "Task 4", "Task 5"] },
+      { heading: "Running (2)", titles: ["Task 2", "Task 1"] },
+    ]);
+
+    const [idleHeading] = container.querySelectorAll<HTMLHeadingElement>(
+      ".workspace-group-title",
+    );
+    await act(() => {
+      idleHeading!.click();
+    });
+    expect(sections()).toEqual([
+      { heading: "Idle (3)", titles: [] },
+      { heading: "Running (2)", titles: ["Task 2", "Task 1"] },
+    ]);
+  });
+
+  it("omits an empty active sessions section", () => {
+    const task = { ...makeTaskState(1), isProcessing: true };
+    mount(new Map([[task.uuid, task]]), true);
+
+    const headings = Array.from(
+      container.querySelectorAll(".workspace-group-title"),
+      (h) => h.textContent,
+    );
+    expect(headings).toContain("Running (1)");
+    expect(headings.some((h) => h.startsWith("Idle"))).toBe(false);
+  });
+
   it("shows the question highlight and icon for a session that also needs attention", () => {
     const task = {
       ...makeTaskState(7),

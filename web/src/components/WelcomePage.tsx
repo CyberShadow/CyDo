@@ -33,7 +33,8 @@ interface Props {
 }
 
 const ungroupedKey = Symbol("Ungrouped");
-const activeSessionsKey = Symbol("Active Sessions");
+const idleSessionsKey = Symbol("Idle sessions");
+const runningSessionsKey = Symbol("Running sessions");
 
 function projectKey(workspace: string, path: string): string {
   return JSON.stringify([workspace, path]);
@@ -126,68 +127,37 @@ function writeWelcomeFilterHistoryValue(filter: string): void {
   window.history.replaceState(nextState, "");
 }
 
-function ActiveSessions({
+type ActiveTask = TaskSummary & { tid: number };
+
+function ActiveSessionsSection({
+  title,
+  activeTasks,
+  collapsed,
+  onToggleCollapsed,
   readInputDraft,
-  tasks,
-  filter,
   taskTypes,
   workspaces,
   getTaskHref,
-  collapsed,
-  onToggleCollapsed,
 }: {
-  tasks: ReadonlyMap<string, TaskSummary>;
-  filter: string;
+  title: string;
+  activeTasks: ActiveTask[];
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
   readInputDraft: (tid: number) => string;
-
   taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: TaskHref;
-  collapsed: boolean;
-  onToggleCollapsed: () => void;
 }) {
-  const filterLower = filter.toLowerCase();
-  const activeTasks = useMemo(() => {
-    const result: (TaskSummary & { tid: number })[] = [];
-    for (const t of tasks.values()) {
-      const includeInActiveSessions =
-        t.alive ||
-        t.isProcessing ||
-        t.needsAttention ||
-        t.hasPendingQuestion ||
-        t.status === "waiting";
-      if (!includeInActiveSessions) continue;
-      if (filterLower) {
-        const title = (t.title || `Task ${t.tid}`).toLowerCase();
-        const ws = (t.workspace || "").toLowerCase();
-        const proj = (t.projectPath || "").toLowerCase();
-        if (
-          !title.includes(filterLower) &&
-          !ws.includes(filterLower) &&
-          !proj.includes(filterLower)
-        )
-          continue;
-      }
-      const { tid } = t;
-      if (tid === null) throw new Error(`Active task ${t.uuid} has no tid`);
-      result.push({ ...t, tid });
-    }
-    result.sort(compareTasksByAttention);
-    return result;
-  }, [tasks, filterLower]);
-
-  if (activeTasks.length === 0) return null;
-
   return (
     <section class="workspace-group">
       <h2 class="workspace-group-title" onClick={onToggleCollapsed}>
         <Chevron open={!collapsed} />
-        Active Sessions ({activeTasks.length})
+        {title} ({activeTasks.length})
       </h2>
       {!collapsed && (
         <div class="active-sessions-table">
           {activeTasks.map((t) => {
-            const title = t.title || `Task ${t.tid}`;
+            const taskTitle = t.title || `Task ${t.tid}`;
             const tier = taskAttentionTier(t);
             const projName =
               workspaces
@@ -204,8 +174,8 @@ function ActiveSessions({
                 <span class="active-sessions-icon">
                   <TaskAttentionIcon task={t} taskTypes={taskTypes} />
                 </span>
-                <span class="active-sessions-title" title={title}>
-                  {title}
+                <span class="active-sessions-title" title={taskTitle}>
+                  {taskTitle}
                 </span>
                 {t.hasOrdinaryDraft && (
                   <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />
@@ -227,6 +197,93 @@ function ActiveSessions({
         </div>
       )}
     </section>
+  );
+}
+
+function ActiveSessions({
+  readInputDraft,
+  tasks,
+  filter,
+  taskTypes,
+  workspaces,
+  getTaskHref,
+  collapsed,
+  onToggleCollapsed,
+}: {
+  tasks: ReadonlyMap<string, TaskSummary>;
+  filter: string;
+  readInputDraft: (tid: number) => string;
+
+  taskTypes: TypeInfo[];
+  workspaces: WorkspaceInfo[];
+  getTaskHref: TaskHref;
+  collapsed: ReadonlySet<string | symbol>;
+  onToggleCollapsed: (key: string | symbol) => void;
+}) {
+  const filterLower = filter.toLowerCase();
+  const { idle, running } = useMemo(() => {
+    const idle: ActiveTask[] = [];
+    const running: ActiveTask[] = [];
+    for (const t of tasks.values()) {
+      const includeInActiveSessions =
+        t.alive ||
+        t.isProcessing ||
+        t.needsAttention ||
+        t.hasPendingQuestion ||
+        t.status === "waiting";
+      if (!includeInActiveSessions) continue;
+      if (filterLower) {
+        const title = (t.title || `Task ${t.tid}`).toLowerCase();
+        const ws = (t.workspace || "").toLowerCase();
+        const proj = (t.projectPath || "").toLowerCase();
+        if (
+          !title.includes(filterLower) &&
+          !ws.includes(filterLower) &&
+          !proj.includes(filterLower)
+        )
+          continue;
+      }
+      const { tid } = t;
+      if (tid === null) throw new Error(`Active task ${t.uuid} has no tid`);
+      // Running: the agent is working or waiting on something. Idle: it is
+      // the user's turn (including a pending question).
+      const isRunning =
+        (t.isProcessing || t.status === "waiting") && !t.hasPendingQuestion;
+      (isRunning ? running : idle).push({ ...t, tid });
+    }
+    idle.sort(compareTasksByAttention);
+    running.sort(compareTasksByAttention);
+    return { idle, running };
+  }, [tasks, filterLower]);
+
+  if (idle.length === 0 && running.length === 0) return null;
+
+  return (
+    <div class="active-sessions-columns">
+      {(
+        [
+          ["Idle", idle, idleSessionsKey],
+          ["Running", running, runningSessionsKey],
+        ] as const
+      ).map(
+        ([title, sectionTasks, key]) =>
+          sectionTasks.length > 0 && (
+            <ActiveSessionsSection
+              key={title}
+              title={title}
+              activeTasks={sectionTasks}
+              collapsed={collapsed.has(key)}
+              onToggleCollapsed={() => {
+                onToggleCollapsed(key);
+              }}
+              readInputDraft={readInputDraft}
+              taskTypes={taskTypes}
+              workspaces={workspaces}
+              getTaskHref={getTaskHref}
+            />
+          ),
+      )}
+    </div>
   );
 }
 
@@ -482,10 +539,8 @@ export function WelcomePage({
         taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}
-        collapsed={collapsed.has(activeSessionsKey)}
-        onToggleCollapsed={() => {
-          toggleCollapsed(activeSessionsKey);
-        }}
+        collapsed={collapsed}
+        onToggleCollapsed={toggleCollapsed}
       />
       {filteredWorkspaces.map(({ workspace: ws, projects }) => {
         const isCollapsed = collapsed.has(ws.name);

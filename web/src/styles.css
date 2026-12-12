@@ -4561,6 +4561,21 @@ div.task-panel-title .task-panel-title-control {
   transform: translateY(-50%);
 }
 
+/* Idle and Running sit side by side when each column can hold a row's title
+   and metadata; otherwise they stack. */
+.active-sessions-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr));
+  align-items: start;
+  gap: 32px 24px;
+  margin-bottom: 32px;
+}
+
+.active-sessions-columns > .workspace-group {
+  margin-bottom: 0;
+  min-width: 0;
+}
+
 .active-sessions-table {
   max-height: 240px;
   overflow-y: auto;
