@@ -80,7 +80,9 @@ Check the screenshots for missing glyphs.
   the integrator lands work on next, and it runs the full `nix flake check`
   on the exact tree it lands. It sends work back when the checks fail. The
   `reference-transaction` hook in `.githooks` rejects any update of next or
-  master to a commit whose checks have not all been built.
+  master to a commit whose checks have not all been built, unless the commit
+  is already on the branch's upstream (so pulling published history is not
+  gated).
 - **Everyone else runs the checks relevant to their change**, not the full
   suite: the unit tests, typecheck and linters for the code they touched, and
   the e2e specs that exercise the affected area. Use judgment — a protocol or
