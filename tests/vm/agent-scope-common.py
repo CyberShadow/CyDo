@@ -67,12 +67,14 @@ for pid in set(Path("/sys/fs/cgroup" + sys.argv[1], "cgroup.procs").read_text().
     proc = Path("/proc", pid)
     try:
         cmdline = (proc / "cmdline").read_bytes()
+        start_time = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
         # Read exe last to exclude processes that exited during the cmdline read.
         exe = basename(readlink(proc / "exe"))
     except (FileNotFoundError, ProcessLookupError):
         continue
     members[pid] = {
         "exe": exe,
+        "start_time": start_time,
         "argv": [arg.decode(errors="surrogateescape") for arg in cmdline.split(b"\0")[:-1]],
     }
 print(json.dumps(members))

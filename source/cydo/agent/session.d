@@ -264,6 +264,10 @@ interface AgentSession
 	/// Send a protocol-level interrupt (cancel current turn gracefully).
 	void interrupt();
 
+	/// SIGKILL an attached scope while keeping any read hold in place.
+	/// Throws on failure. Kill then releases the hold.
+	void signalScopeKill();
+
 	/// Force-kill the process backing this session and report whether it took effect.
 	bool kill();
 	@property bool canKill() const;

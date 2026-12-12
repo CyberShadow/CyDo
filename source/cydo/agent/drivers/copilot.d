@@ -1705,6 +1705,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		return pauseReady_ ? server.pauseUnavailable : "Task is starting";
 	}
 
+	void signalScopeKill()
+	{
+		server.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { server.setFrozen(frozen); }
 	@property bool frozen() const { return server.frozen; }
 	@property void onHeldReaped(void delegate() callback) { server.onHeldReaped = callback; }

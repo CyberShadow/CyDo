@@ -169,6 +169,24 @@ public:
 		errnoEnforce(write(fd, &value, 1) == 1, "Write scope cgroup.freeze");
 	}
 
+	void kill()
+	{
+		auto fd = openat(dirFd, "cgroup.kill", O_WRONLY | O_CLOEXEC);
+		errnoEnforce(fd >= 0, "Open scope cgroup.kill");
+		scope (exit) close(fd);
+		errnoEnforce(write(fd, "1".ptr, 1) == 1, "Write scope cgroup.kill");
+		version (unittest)
+			if (afterKill !is null)
+				afterKill();
+	}
+
+	void release()
+	{
+		close(writer);
+		close(dirFd);
+	}
+
+	version (unittest) package(cydo) void delegate() afterKill;
 	version (unittest) package(cydo) void delegate() beforeRelease;
 
 	Nullable!MemoryKill classifyAndRelease(int agentStatus)
@@ -176,11 +194,7 @@ public:
 		version (unittest)
 			if (beforeRelease !is null)
 				beforeRelease();
-		scope (exit)
-		{
-			close(writer);
-			close(dirFd);
-		}
+		scope (exit) release();
 
 		Nullable!MemoryEventCounts delta;
 		try

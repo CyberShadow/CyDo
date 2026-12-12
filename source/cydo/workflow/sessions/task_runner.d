@@ -2242,16 +2242,17 @@ public:
 		auto target = requireTask(tid, "Task must exist to kill");
 		auto session = sessionForTask(tid);
 		const wasPaused = target.paused;
-		if (wasPaused)
+		const canKill = session !is null && session.canKill;
+		const held = session !is null && session.frozen;
+		if (canKill || held)
 		{
 			try
-			{
-				if (session !is null)
-					session.setFrozen(false);
-			}
+				session.signalScopeKill();
 			catch (Exception e)
 				return e.msg;
-			// Release delivers callbacks asynchronously, after Kill is marked.
+		}
+		if (wasPaused)
+		{
 			setTaskPaused(target, false);
 			publishPauseChange(tid);
 		}
@@ -2264,16 +2265,15 @@ public:
 			(*operation).closeStdin();
 		if (session !is null)
 		{
-			const canKill = session.canKill;
-			if (!canKill && !wasPaused)
+			if (!canKill && !held && !wasPaused)
 				return null;
 			target.wasKilledByUser = true;
 			target.sessionKilled = true;
 			requestDead(tid).ignoreResult();
-			if (canKill)
+			if (canKill || held)
 			{
 				auto effective = session.kill();
-				assert(effective);
+				assert(effective || held);
 			}
 			endSessionToolCalls(tid, session);
 		}
@@ -6794,6 +6794,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property string pauseUnavailable() const { return "Agent scope unavailable"; }
 	void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
 	@property void onPauseAvailabilityChanged(void delegate() callback) {}
+	void signalScopeKill() {}
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	mixin ResourceSessionCallbacks;
@@ -9515,45 +9516,55 @@ unittest
 	assert(session.freezeAttempted && persisted == [true, false] && !task.paused);
 }
 
-@("Kill thaws before clearing Pause and signalling")
+@("Kill signals the frozen scope before clearing Pause and queues Dead before releasing reads")
 unittest
 {
+	auto task = TaskData(1, "local", "");
+	task.status = TaskStatus.active;
+	task.paused = true;
+	bool persistedPaused = true;
+	int pauseWrites, pausePublications;
+
 	class PausedKillSession : YieldGateTestSession
 	{
-		bool delegate() pauseCleared;
-		bool thawed, killed;
-		override void setFrozen(bool frozen)
+		bool held = true;
+		bool signalled, killed;
+		override @property bool frozen() const { return held; }
+		override void signalScopeKill()
 		{
-			assert(!frozen && !pauseCleared());
-			thawed = true;
+			assert(task.paused && persistedPaused && held);
+			assert(!task.wasKilledByUser && !task.sessionKilled && !task.processQueue.deadPending);
+			assert(pauseWrites == 0 && pausePublications == 0 && !signalled);
+			signalled = true;
 		}
 		override bool kill()
 		{
-			assert(thawed && pauseCleared());
+			assert(signalled && held && !task.paused && !persistedPaused);
+			assert(task.wasKilledByUser && task.sessionKilled && task.processQueue.deadPending);
+			assert(pauseWrites == 1 && pausePublications == 1);
+			held = false;
 			killed = true;
 			return true;
 		}
 	}
 
-	auto task = TaskData(1, "local", "");
-	task.status = TaskStatus.active;
-	task.paused = true;
-	bool persistedPaused = true;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => &task,
-		persistTaskPaused: (int tid, bool paused) { persistedPaused = paused; },
-		publishTaskSnapshot: (int tid) {},
+		persistTaskPaused: (int tid, bool paused) {
+			persistedPaused = paused;
+			++pauseWrites;
+		},
+		publishPauseChange: (int tid) { ++pausePublications; },
 		failPendingPermissionPromptOnExit: (int tid) {},
 		closeToolCalls: (int tid) {},
 	));
 	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
 	auto session = new PausedKillSession;
-	session.pauseCleared = () => !persistedPaused && !task.paused;
 	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
 
 	runner.killTask(1);
 	drainNextTicks();
-	assert(session.killed && task.wasKilledByUser && !task.paused && !persistedPaused);
+	assert(session.killed && !session.frozen && pauseWrites == 1);
 }
 
 @("Paused task starts assert at the session and fork-source launch boundaries")

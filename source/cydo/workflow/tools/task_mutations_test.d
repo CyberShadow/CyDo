@@ -94,7 +94,8 @@ unittest
 		@property string pauseUnavailable() const { return "Agent scope unavailable"; }
 		void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
 		@property void onPauseAvailabilityChanged(void delegate() callback) {}
-	@property string killScope() const { return "test process"; }
+		void signalScopeKill() {}
+		@property string killScope() const { return "test process"; }
 		@property void onNativeSessionStarted(void delegate(string)) {}
 		@property void onOutput(void delegate(TranslatedEvent)) {}
 		@property string startupFailure() { return null; }

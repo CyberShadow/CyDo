@@ -7,6 +7,8 @@ log_level: trace
 workspaces:
   local:
     root: /home/alice/ws
+    sandbox:
+      allow_privileged_task_overrides: true
 total_agent_memory: {max: 2G}
 """)
 
@@ -15,11 +17,15 @@ slice_limits = ("MemoryMax", "MemoryHigh", "MemorySwapMax")
 unlimited = dict.fromkeys(slice_limits, "infinity")
 
 
-def assert_scoped_turn(text, slice_name):
-    created = client("create-and-send", "local", "/home/alice/ws/proj", f'reply with "{text}"')
+def assert_scoped_turn(text, slice_name, *, isolate_processes=True):
+    options = [] if isolate_processes else ["--no-process-isolation"]
+    created = client("create-and-send", "local", "/home/alice/ws/proj",
+                     f'reply with "{text}"', *options)
     assert created["assistant_text"] == text, created
 
-    task_scope(created["tid"], slice_name)
+    pid, _, _ = task_scope(created["tid"], slice_name)
+    if not isolate_processes:
+        machine.succeed(f'test "$(readlink /proc/{pid}/ns/pid)" = "$(readlink /proc/1/ns/pid)"')
     return created["tid"]
 
 
@@ -45,13 +51,46 @@ def task_scope(tid, slice_name):
     return pid, group, holder
 
 
-def gated_turn(tid, name):
+def gated_turn(tid, name, *, background=False):
     marker = f"/home/alice/ws/proj/.{name}"
-    assert client("submit", tid, f"run command touch {marker}-started; "
-                  f"while test ! -e {marker}-gate; do sleep 0.1; done; "
-                  f"touch {marker}-finished")["submitted"]
+    command = ""
+    if background:
+        loop = (
+            f"touch {marker}-background-started; "
+            f"while test ! -e {marker}-background-gate; do sleep 0.01; done; "
+            f"while :; do touch {marker}-background-heartbeat; sleep 0.01; done"
+        )
+        detach = ("import subprocess, sys; "
+                  "subprocess.Popen(['bash', '-c', sys.argv[1]], start_new_session=True, "
+                  "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)")
+        command = shlex.join(["python3", "-c", detach, loop]) + "; "
+    command += (
+        f"touch {marker}-started; "
+        f"while test ! -e {marker}-gate; do sleep 0.01; done; "
+        f"touch {marker}-finished"
+    )
+    assert client("submit", tid, f"run command {command}")["submitted"]
     machine.wait_until_succeeds(f"test -e {marker}-started", timeout=HANG_TIMEOUT)
+    if background:
+        machine.wait_until_succeeds(f"test -e {marker}-background-started", timeout=HANG_TIMEOUT)
     return marker
+
+
+def assert_members_gone(members):
+    check = """
+from pathlib import Path
+import json
+import sys
+
+for pid, member in json.loads(sys.argv[1]).items():
+    try:
+        start_time = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    assert start_time != member["start_time"], (pid, member)
+"""
+    machine.wait_until_succeeds(shlex.join(["python3", "-I", "-c", check,
+                                            json.dumps(members)]), timeout=30)
 
 
 def wait_frozen(group, frozen):
@@ -174,14 +213,44 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     assert len(restart_nudges(tid)) == 1
     assert not client("snapshot", tid)["paused"]
 
-with subtest("killing a paused task clears pause and collects the scope"):
-    _, group, _ = task_scope(tid, slice_name)
+with subtest("Kill ends a paused scope without letting the tool or its background process run"):
+    tid = assert_scoped_turn("vm-paused-kill", slice_name, isolate_processes=False)
+    pid, group, holder = task_scope(tid, slice_name)
+    machine.succeed(alice(f"test -f /sys/fs/cgroup{group}/cgroup.kill && "
+                          f"test -w /sys/fs/cgroup{group}/cgroup.kill"))
+    marker = gated_turn(tid, "paused-kill", background=True)
     client("pause", tid)
     wait_frozen(group, True)
-    client("kill", tid)
+    members = scope_members(group)
+    assert pid in members and holder in members, members
+    assert any(member["exe"] == "bwrap" for member in members.values()), members
+    assert any(f"{marker}-finished" in " ".join(member["argv"])
+               for member in members.values()), members
+    assert any(f"{marker}-background-heartbeat" in " ".join(member["argv"])
+               and f"{marker}-finished" not in " ".join(member["argv"])
+               for member in members.values()), members
+    machine.succeed(f"touch {marker}-gate {marker}-background-gate")
+    snapshot = client("kill", tid)
     wait_collected(group)
-    assert not client("snapshot", tid)["paused"]
-    machine.fail(task_pattern(tid))
+    assert_members_gone(members)
+    machine.fail(f"test -e {marker}-finished")
+    machine.fail(f"test -e {marker}-background-heartbeat")
+    assert not snapshot["paused"] and not snapshot["alive"], snapshot
+
+with subtest("Kill also ends a detached background process in an unpaused scope"):
+    tid = assert_scoped_turn("vm-running-kill", slice_name, isolate_processes=False)
+    _, group, _ = task_scope(tid, slice_name)
+    marker = gated_turn(tid, "running-kill", background=True)
+    machine.succeed(f"touch {marker}-background-gate")
+    machine.wait_until_succeeds(f"test -e {marker}-background-heartbeat", timeout=HANG_TIMEOUT)
+    members = {pid: member for pid, member in scope_members(group).items()
+               if f"{marker}-background-heartbeat" in " ".join(member["argv"])
+               and f"{marker}-finished" not in " ".join(member["argv"])}
+    assert members, "Detached background process is missing from the agent scope"
+    snapshot = client("kill", tid)
+    wait_collected(group)
+    assert_members_gone(members)
+    assert not snapshot["paused"] and not snapshot["alive"], snapshot
 
 with subtest("a paused Claude death is reported at reap and processed at Unpause"):
     tid = assert_scoped_turn("vm-held-death", slice_name)

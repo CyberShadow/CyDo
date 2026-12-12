@@ -2735,6 +2735,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		return controlInitialized && nativeStartupComplete ? process.pauseUnavailable : "Task is starting";
 	}
 
+	void signalScopeKill()
+	{
+		process.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { process.setFrozen(frozen); }
 	@property bool frozen() const { return process.frozen; }
 	@property void onHeldReaped(void delegate() callback) { process.onHeldReaped = callback; }

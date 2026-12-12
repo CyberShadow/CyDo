@@ -616,41 +616,46 @@ unittest
 		}
 }
 
-@("A failed Kill thaw replies with a task error and preserves Pause")
+@("A failed scope Kill leaves paused and running tasks unchanged")
 unittest
 {
-	class FailedThawSession : GatedSubmissionSession
+	class FailedScopeKillSession : GatedSubmissionSession
 	{
-		override @property bool frozen() const { return true; }
-		override void setFrozen(bool value)
+		bool held;
+		override @property bool frozen() const { return held; }
+		override void signalScopeKill()
 		{
-			assert(!value);
-			throw new Exception("Freezer write failed");
+			throw new Exception("Scope kill write failed");
 		}
 	}
 
-	auto scratch = TestDir("kill-thaw-refused");
-	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto task = tid in app.tasks;
-	task.paused = true;
-	auto session = new FailedThawSession;
-	int pauseWrites;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
-		persistTaskPaused: (int, bool) { ++pauseWrites; },
-	));
-	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
-	drainNextTicks();
+	foreach (paused; [false, true])
+	{
+		auto scratch = TestDir("scope-kill-refused");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.paused = paused;
+		auto session = new FailedScopeKillSession;
+		session.held = paused;
+		int pauseWrites;
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
+			persistTaskPaused: (int, bool) { ++pauseWrites; },
+		));
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		drainNextTicks();
 
-	assert(task.paused && session.frozen && pauseWrites == 0);
-	assert(!task.wasKilledByUser && !task.sessionKilled && !task.processQueue.deadPending);
-	assert(session.stops == 0 && session.closes == 0);
-	assert(fixture.socket.sent.length == before + 1);
-	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(error.type == "error" && error.tid == tid && error.message == "Freezer write failed");
+		assert(task.paused == paused && session.frozen == paused && pauseWrites == 0);
+		assert(!task.exitRequested, "Failed scope Kill admitted Dead");
+		assert(!task.wasKilledByUser && !task.sessionKilled && !task.processQueue.deadPending);
+		assert(session.stops == 0 && session.closes == 0);
+		assert(fixture.socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+		assert(error.type == "error" && error.tid == tid && error.message == "Scope kill write failed");
+	}
 }
 
 @("A disk retry holds Pause through its submission receipt")

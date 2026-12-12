@@ -1170,17 +1170,25 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(server_.boundSessionId)));
 	}
 
+	void signalScopeKill() { server_.signalScopeKill(); }
+
 	bool kill()
 	{
 		const killable = canKill;
-		if (frozen)
-			setFrozen(false);
-		if (!killable)
+		const held = frozen;
+		if (!killable && !held)
 			return false;
-		lifecycle_.requestEnd(EndMode.terminate);
-		rejectPendingPrompts(new Exception("Antigravity session killed"));
-		withdrawPendingPermissions();
-		return server_.kill();
+		server_.signalScopeKill();
+		if (killable)
+		{
+			lifecycle_.requestEnd(EndMode.terminate);
+			rejectPendingPrompts(new Exception("Antigravity session killed"));
+			withdrawPendingPermissions();
+		}
+		auto effective = server_.kill();
+		if (held)
+			releasePauseOutput();
+		return effective;
 	}
 
 	@property bool canKill() const { return server_ !is null && server_.canKill; }
@@ -1200,10 +1208,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			output_.hold(pauseOutput_);
 		}
 		else
-		{
-			output_.commit(pauseOutput_);
-			pauseOutput_ = null;
-		}
+			releasePauseOutput();
+	}
+
+	private void releasePauseOutput()
+	{
+		output_.commit(pauseOutput_);
+		pauseOutput_ = null;
 	}
 	@property void onHeldReaped(void delegate() callback) { onHeldReaped_ = callback; }
 	@property void onPauseAvailabilityChanged(void delegate() callback) { onPauseAvailabilityChanged_ = callback; }
@@ -3021,6 +3032,79 @@ unittest
 	f.reply(`{"stopReason":"end_turn"}`);
 	session.end(EndMode.finishTurn);
 	f.finish();
+}
+
+version (linux)
+@("Antigravity Kill releases the process before delivering buffered output and exit")
+unittest
+{
+	import core.sys.posix.signal : kill, SIGKILL;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : mkdir, readText, write;
+
+	auto scratch = TestDir("agy-kill-paused");
+	enum scopePath = "/run-test.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/cgroup.freeze", "0");
+	write(dir ~ "/cgroup.kill", "0");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+
+	auto agent = new AgyAgent;
+	AgentProcess child;
+	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
+		auto worker = new AcpProcess(SandboxInitLaunch(null,
+			["sh", "-ec", "while read request; do :; done"]), null, null, "test-agy", handler);
+		child = __traits(getMember, worker, "process");
+		return worker;
+	};
+	ProcessLaunch launch;
+	launch.workDir = scratch.path;
+	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
+	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto session = cast(AgySession) agent.createSession(1, null, launch);
+	auto cleanup = new FixtureProcessCleanup;
+	auto guard = HangGuard("Antigravity Kill with buffered output", {
+		cleanup.kill();
+		if (session.frozen)
+			session.setFrozen(false);
+	});
+	scope (exit) guard.cancel();
+
+	enum buffered = `{"type":"turn/working"}`;
+	string[] delivered;
+	session.onOutput = (event) {
+		assert(event.translated == buffered && !session.frozen);
+		delivered ~= "output";
+	};
+	session.onExit = (status) {
+		assert(status == -SIGKILL);
+		delivered ~= "exit";
+		guard.cancel();
+	};
+	session.onWorkerSpawned = {
+		cleanup.capture(child, false);
+		attachMemoryScopeFixture(child, scratch.path, scopePath, {
+			session.setFrozen(true);
+			session.output_.publish(TranslatedEvent(buffered, null));
+			child.beforeReadRelease = {
+				assert(session.pauseOutput_ !is null, "Pause output barrier committed before process release");
+			};
+			auto holder = __traits(getMember, child, "scopeHolder");
+			holder.afterKill = {
+				assert(delivered.length == 0 && session.frozen);
+				assert(kill(child.registeredPid, SIGKILL) == 0);
+			};
+			session.signalScopeKill();
+			session.kill();
+		});
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(delivered == ["output", "exit"]);
+	assert(readText(dir ~ "/cgroup.freeze") == "1");
 }
 
 @("Antigravity waits for live model configuration before dispatching a queued prompt")

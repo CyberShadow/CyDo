@@ -894,6 +894,10 @@ class AcpProcess
 	}
 
 	@property bool frozen() const { return process !is null && process.frozen; }
+	void signalScopeKill()
+	{
+		if (process !is null) process.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { process.setFrozen(frozen); }
 	@property void onHeldReaped(void delegate() callback)
 	{
@@ -928,13 +932,14 @@ class AcpProcess
 
 	bool kill()
 	{
-		if (!canKill)
-			return false;
-		if (process !is null)
+		const killable = canKill;
+		if (process !is null && (killable || process.frozen))
 		{
 			auto effective = process.kill();
-			assert(effective);
+			assert(effective || !killable);
 		}
+		if (!killable)
+			return false;
 		beginRetiring(Retirement.cooperative, EndingCause.requested, "killing " ~ options_.serverLabel);
 		return true;
 	}
@@ -1693,4 +1698,55 @@ unittest
 	server.confirmedExit(1);
 	socketManager.loop();
 	assert(failures == 1 && handler.exits == [1] && handler.reaps == 1);
+}
+
+version (linux)
+@("ACP Kill releases a frozen worker that has already reaped")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard, TestDir;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("acp-kill-held-reap");
+	enum scopePath = "/run-test.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/cgroup.freeze", "0");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	auto release = scratch.path ~ "/release";
+	auto launch = SandboxInitLaunch(null, ["sh", "-ec",
+		`read request; while ! test -f "$1"; do sleep 0.02; done; exit 23`, "test", release]);
+	auto handler = new TestAcpSessionHandler;
+	auto worker = new AcpProcess(launch, null, null, "test-acp", handler);
+	auto child = worker.process;
+	auto cleanup = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("ACP Kill after held reap", {
+		cleanup.kill();
+		if (worker.frozen)
+			worker.setFrozen(false);
+	});
+	scope (exit) guard.cancel();
+
+	int[] exits;
+	auto onExit = child.onExit;
+	child.onExit = (status) {
+		assert(!worker.frozen);
+		exits ~= status;
+		onExit(status);
+		guard.cancel();
+	};
+	worker.onHeldReaped = {
+		assert(worker.frozen && !worker.canKill && exits.length == 0);
+		worker.kill();
+	};
+	attachMemoryScopeFixture(child, scratch.path, scopePath, {
+		worker.setFrozen(true);
+		write(release, "");
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(exits == [23]);
 }

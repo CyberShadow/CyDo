@@ -158,9 +158,28 @@ LiveAgentProcess[] liveAgentProcesses()
 void killAllAgentProcesses()
 {
 	foreach (process; agentProcesses.processes)
-		if (!process.kill())
-			infof("not signalling %s pid %s: already reaped",
-				process.registration.label, process.registration.pid);
+	{
+		auto registration = process.registration;
+		try
+			process.signalScopeKill();
+		catch (Exception e)
+		{
+			warningf("Could not kill scope of %s pid %s, signalling leader: %s",
+				registration.label, registration.pid, e.msg);
+			try
+				process.thawForEnd();
+			catch (Exception thawError)
+				warningf("Could not thaw scope of %s pid %s: %s",
+					registration.label, registration.pid, thawError.msg);
+		}
+		try
+		{
+			if (!process.finishKill())
+				infof("not signalling %s pid %s: already reaped", registration.label, registration.pid);
+		}
+		catch (Exception e)
+			warningf("Could not signal %s pid %s: %s", registration.label, registration.pid, e.msg);
+	}
 }
 
 Promise!void closeAgentProcesses()
@@ -534,6 +553,7 @@ class AgentProcess
 	{
 		private string memoryScopeSlice;
 		private ScopeHolder scopeHolder;
+		private bool scopeKilled;
 	}
 
 	void delegate(string line) onStdoutLine;
@@ -849,20 +869,25 @@ class AgentProcess
 		version (linux)
 		if (scopeHolder !is null)
 		{
-			if (frozen)
+			if (scopeKilled)
+				scopeHolder.release();
+			else
 			{
-				import core.stdc.errno : ENODEV, ENOENT;
-				import std.exception : ErrnoException;
-
-				try
-					scopeHolder.setFrozen(false);
-				catch (ErrnoException e)
+				if (frozen)
 				{
-					if (e.errno != ENOENT && e.errno != ENODEV)
-						throw e;
+					import core.stdc.errno : ENODEV, ENOENT;
+					import std.exception : ErrnoException;
+
+					try
+						scopeHolder.setFrozen(false);
+					catch (ErrnoException e)
+					{
+						if (e.errno != ENOENT && e.errno != ENODEV)
+							throw e;
+					}
 				}
+				memoryKill_ = scopeHolder.classifyAndRelease(status);
 			}
-			memoryKill_ = scopeHolder.classifyAndRelease(status);
 			scopeHolder = null;
 			if (!memoryKill_.isNull)
 				infof("memory kill of %s pid %d: %s", registration.label, registration.pid, memoryKill_.get);
@@ -1200,9 +1225,14 @@ class AgentProcess
 		stderrGate.setHeld(true);
 	}
 
+	version (unittest) package(cydo.agent) void delegate() beforeReadRelease;
+
 	private void releaseReads()
 	{
 		assert(reads == Reads.held);
+		version (unittest)
+			if (beforeReadRelease !is null)
+				beforeReadRelease();
 		if (reaped)
 		{
 			heldStdinLoss = null;
@@ -1246,7 +1276,7 @@ class AgentProcess
 			setFrozen(false);
 	}
 
-	version (unittest) private void delegate(int) beforeSignal;
+	version (unittest) package(cydo.agent) void delegate(int) beforeSignal;
 	version (unittest) package(cydo.agent) void delegate() beforeInputClose;
 
 	private void signalLeader(int signal)
@@ -1257,10 +1287,31 @@ class AgentProcess
 		killProcess(pid, signal);
 	}
 
-	/// For agents, user-requested only: App Kill handlers and the second shutdown signal.
+	/// Signal the attached scope before committing the task's user-kill state.
+	void signalScopeKill()
+	{
+		version (linux)
+			if (scopeHolder !is null && !scopeKilled)
+			{
+				scopeHolder.kill();
+				scopeKilled = true;
+			}
+	}
+
+	/// Force-kill this process and its attached scope.
 	bool kill()
 	{
-		thawForEnd();
+		signalScopeKill();
+		return finishKill();
+	}
+
+	private bool finishKill()
+	{
+		if (frozen)
+			releaseReads();
+		version (linux)
+			if (scopeKilled && !reaped)
+				return true;
 		if (!canKill)
 			return false;
 		signalLeader(SIGKILL);
@@ -1809,7 +1860,7 @@ unittest
 	assert(describeOsProcess(childPid) == "unavailable: No such file or directory");
 }
 
-@("AgentProcess explicit Kill reaps a TERM-resistant child")
+@("AgentProcess Kill without a scope signals and reaps a TERM-resistant child")
 unittest
 {
 	import std.format : format;
@@ -1832,7 +1883,8 @@ unittest
 		if (guard.fired())
 			return;
 		output ~= line;
-		child.kill();
+		child.signalScopeKill();
+		assert(child.kill());
 	};
 	child.onExit = (int status) {
 		guard.cancel();
@@ -2748,6 +2800,67 @@ unittest
 }
 
 version (linux)
+@("Forced shutdown thaws after a failed scope Kill and signals both leaders")
+unittest
+{
+	import std.file : mkdir, readText, write;
+
+	auto scratch = TestDir("agent-force-kill");
+	enum path = "/run-test.scope";
+	auto dir = scratch.path ~ path;
+	mkdir(dir);
+	mkdir(dir ~ "/cgroup.kill");
+	auto freezer = dir ~ "/cgroup.freeze";
+	write(freezer, "0");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+
+	withAgentProcessRegistryForTest({
+		auto a = new AgentProcess(["sh", "-ec", "read command"]);
+		auto b = new AgentProcess(["sh", "-ec", "read command"]);
+		auto cleanupA = new FixtureProcessCleanup(a);
+		auto cleanupB = new FixtureProcessCleanup(b);
+		auto guard = HangGuard("force Kill after a scope write fails", {
+			cleanupA.kill();
+			cleanupB.kill();
+		});
+		scope (exit) guard.cancel();
+
+		// Choose the first process in the registry traversal to force a subsequent attempt.
+		auto children = agentProcesses.processes.values;
+		auto scoped = children[0];
+		attachMemoryScopeFixture(scoped, scratch.path, path);
+		scoped.setFrozen(true);
+		assert(scoped.frozen && readText(freezer) == "1");
+		string freezerAtRelease;
+		scoped.scopeHolder.beforeRelease = { freezerAtRelease = readText(freezer); };
+		int[] statuses;
+		AgentProcess[] signalled;
+		void observe(AgentProcess child)
+		{
+			child.beforeSignal = (signal) {
+				assert(signal == SIGKILL);
+				signalled ~= child;
+			};
+			child.onExit = (status) {
+				statuses ~= status;
+				if (statuses.length == children.length)
+					guard.cancel();
+			};
+		}
+		observe(a);
+		observe(b);
+		killAllAgentProcesses();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(signalled == children && statuses == [-SIGKILL, -SIGKILL]);
+		assert(scoped.scopeHolder is null && !scoped.frozen);
+		assert(freezerAtRelease == "0", "Forced shutdown must thaw before releasing the holder");
+		assert(readText(freezer) == "0");
+	});
+}
+
+version (linux)
 @("Agent signals skip children waited on before their exit callback")
 unittest
 {
@@ -2815,7 +2928,7 @@ unittest
 	import core.time : msecs;
 	import std.file : mkdir, readText, rmdirRecurse, write;
 
-	foreach (mode; ["close input", "terminate", "kill", "external exit", "scope vanished"])
+	foreach (mode; ["close input", "terminate", "external exit", "scope vanished"])
 	{
 		auto scratch = TestDir("agent-freezer");
 		enum path = "/run-test.scope";
@@ -2855,7 +2968,6 @@ unittest
 			{
 				case "close input": child.closeInput(); break;
 				case "terminate": child.terminate(); break;
-				case "kill": child.kill(); break;
 				case "scope vanished":
 					rmdirRecurse(dir);
 					goto case "external exit";
@@ -2880,7 +2992,7 @@ unittest
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(froze && released && (mode == "scope vanished" || atRelease == "0"), mode);
-		assert(atSignal == (mode == "terminate" || mode == "kill" ? ["0"] : []), mode);
+		assert(atSignal == (mode == "terminate" ? ["0"] : []), mode);
 		assert(statuses == [mode == "close input" ? 0 : mode == "terminate" ? -SIGTERM : -SIGKILL], mode);
 		if (mode == "close input")
 			assert(lines == ["closed"]);
@@ -2888,6 +3000,176 @@ unittest
 	}
 }
 
+
+version (linux)
+@("AgentProcess kills its scope and drains output without thawing or attributing OOM")
+unittest
+{
+	import core.time : msecs;
+	import std.file : exists, mkdir, readText, write;
+
+	foreach (paused; [false, true])
+	{
+		auto scratch = TestDir("agent-scope-kill");
+		enum path = "/run-test.scope";
+		auto dir = scratch.path ~ path;
+		mkdir(dir);
+		auto freezer = dir ~ "/cgroup.freeze";
+		auto killer = dir ~ "/cgroup.kill";
+		auto events = dir ~ "/memory.events.local";
+		auto written = scratch.path ~ "/written";
+		write(freezer, "0");
+		write(killer, "0");
+		write(events, "oom 0\noom_kill 0\n");
+		write(dir ~ "/cgroup.procs", "");
+
+		auto child = new AgentProcess(["sh", "-ec",
+			`read command; echo output; touch "$1"; exec sleep 600`, "test", written]);
+		auto cleanup = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("scope kill", &cleanup.kill);
+		scope (exit) guard.cancel();
+
+		string[] output;
+		int[] statuses;
+		int scopeWrites;
+		child.onStdoutLine = (line) { output ~= line; };
+		child.beforeSignal = (int) { assert(0, "Scoped Kill signalled the leader directly"); };
+		child.onExit = (status) {
+			assert(output == ["output"]);
+			statuses ~= status;
+			guard.cancel();
+		};
+
+		void killWhenWritten()
+		{
+			if (guard.fired())
+				return;
+			if (!exists(written))
+			{
+				setTimeout(&killWhenWritten, 10.msecs);
+				return;
+			}
+			if (paused)
+				assert(output.length == 0 && child.frozen);
+			child.signalScopeKill();
+			assert(scopeWrites == 1);
+			assert(child.kill());
+		}
+
+		attachMemoryScopeFixture(child, scratch.path, path, {
+			if (paused)
+				child.setFrozen(true);
+			child.scopeHolder.afterKill = {
+				++scopeWrites;
+				assert(readText(killer) == "1");
+				assert(readText(freezer) == (paused ? "1" : "0"));
+				assert(child.frozen == paused);
+				// A counter increase would normally attribute this SIGKILL to OOM.
+				write(events, "oom 1\noom_kill 1\n");
+				killProcess(child.processId, SIGKILL);
+			};
+			child.sendMessage("write");
+			killWhenWritten();
+		});
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(statuses == [-SIGKILL] && child.memoryKill.isNull && !child.frozen);
+		assert(readText(freezer) == (paused ? "1" : "0"));
+		assert(scopeWrites == 1 && liveAgentProcesses().length == 0);
+	}
+}
+
+version (linux)
+@("AgentProcess Kill releases a held reap with the original exit status")
+unittest
+{
+	import std.file : mkdir, readText, write;
+
+	auto scratch = TestDir("agent-scope-kill-reaped");
+	enum path = "/run-test.scope";
+	auto dir = scratch.path ~ path;
+	mkdir(dir);
+	write(dir ~ "/cgroup.freeze", "0");
+	write(dir ~ "/cgroup.kill", "0");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	auto child = new AgentProcess(["sh", "-ec", "read command; echo held; exit 23"]);
+	auto cleanup = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("Kill after held reap", {
+		cleanup.kill();
+		if (child.frozen)
+			child.setFrozen(false);
+	});
+	scope (exit) guard.cancel();
+
+	string[] output;
+	int[] statuses;
+	child.onStdoutLine = (line) { output ~= line; };
+	child.onHeldReaped = {
+		assert(child.frozen && !child.canKill && output.length == 0);
+		child.signalScopeKill();
+		child.kill();
+	};
+	child.onExit = (status) {
+		assert(output == ["held"]);
+		statuses ~= status;
+		guard.cancel();
+	};
+	attachMemoryScopeFixture(child, scratch.path, path, {
+		child.setFrozen(true);
+		child.sendMessage("exit");
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(statuses == [23] && !child.frozen);
+	assert(readText(dir ~ "/cgroup.kill") == "0");
+}
+
+version (linux)
+@("A failed scope Kill leaves the read hold intact")
+unittest
+{
+	import std.exception : assertThrown, ErrnoException;
+	import std.file : mkdir, readText, write;
+
+	auto scratch = TestDir("agent-scope-kill-failure");
+	enum path = "/run-test.scope";
+	auto dir = scratch.path ~ path;
+	mkdir(dir);
+	write(dir ~ "/cgroup.freeze", "0");
+	mkdir(dir ~ "/cgroup.kill");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	auto child = new AgentProcess(["sh", "-ec", "read command; echo held; exit 23"]);
+	auto cleanup = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("failed scope Kill", &cleanup.kill);
+	scope (exit) guard.cancel();
+
+	string[] output;
+	int[] statuses;
+	child.onStdoutLine = (line) { output ~= line; };
+	child.onHeldReaped = {
+		assert(child.frozen && output.length == 0);
+		child.setFrozen(false);
+	};
+	child.onExit = (status) {
+		assert(output == ["held"]);
+		statuses ~= status;
+		guard.cancel();
+	};
+	attachMemoryScopeFixture(child, scratch.path, path, {
+		child.setFrozen(true);
+		assertThrown!ErrnoException(child.signalScopeKill());
+		assert(child.frozen && !child.scopeKilled);
+		assert(readText(dir ~ "/cgroup.freeze") == "1");
+		child.sendMessage("exit");
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(statuses == [23]);
+}
 
 @("AgentProcess holds stdout and stderr until release and drains before reporting a held reap")
 unittest

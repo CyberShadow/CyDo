@@ -3128,6 +3128,12 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		return routeReady_ ? server.pauseUnavailable : "Task is starting";
 	}
 
+	void signalScopeKill()
+	{
+		assert(ownerKind_ != RouteOwnerKind.child,
+			"Cannot kill the app-server through a Codex child route");
+		server.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { server.setFrozen(frozen); }
 	@property bool frozen() const { return server.frozen; }
 	@property void onHeldReaped(void delegate() callback) { server.onHeldReaped = callback; }

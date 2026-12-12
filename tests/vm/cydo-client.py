@@ -142,6 +142,7 @@ def run(args):
                 "project_path": args.project,
                 "entry_point": "direct",
                 "agent_name": "claude",
+                "overrides": {"isolate_processes": False} if args.no_process_isolation else {},
                 "content": [],
                 "correlation_id": correlation_id,
             }))
@@ -159,7 +160,8 @@ def run(args):
                 if frame.get("type") != "task_updated":
                     continue
                 task = frame["task"]
-                if task["tid"] == tid and task["paused"] is (args.command == "pause"):
+                if (task["tid"] == tid and task["paused"] is (args.command == "pause")
+                        and (args.command != "kill" or not task["alive"])):
                     return task
 
         ws.send(json.dumps({"type": "request_history", "tid": tid}))
@@ -248,6 +250,7 @@ create = commands.add_parser("create-and-send")
 create.add_argument("workspace")
 create.add_argument("project")
 create.add_argument("text")
+create.add_argument("--no-process-isolation", action="store_true")
 send = commands.add_parser("send")
 send.add_argument("tid", type=int)
 send.add_argument("text")

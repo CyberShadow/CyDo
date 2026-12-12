@@ -39,6 +39,7 @@ private struct PiConnection
 	void delegate(void delegate()) whenLaunchSettled;
 	bool delegate() frozen;
 	void delegate(void delegate()) onHeldReaped;
+	void delegate() signalScopeKill;
 }
 
 final class PiSession : AgentSession, AbortedToolCallCorrection
@@ -141,7 +142,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			() => process.inputClosed, () => process.exited, () => process.canKill,
 			() => process.execFailure, &process.kill, (callback) { process.onReaped = callback; },
 			() => process.memoryKill, &process.pauseUnavailable, &process.setFrozen, &process.thawForEnd, &process.whenLaunchSettled,
-			&process.frozen, (callback) { process.onHeldReaped = callback; });
+			&process.frozen, (callback) { process.onHeldReaped = callback; }, &process.signalScopeKill);
 	}
 
 	private void bindProcess(AgentProcess process, void delegate() cleanup)
@@ -1287,6 +1288,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	@property bool supportsImages() const { return true; }
 	bool kill()
 	{
+		signalScopeKill();
 		const probeKilled = defaultsProbe !is null && defaultsProbe.process.kill();
 		const ownerKilled = connection.kill();
 		if (ownerKilled || probeKilled)
@@ -1301,6 +1303,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return phase == Phase.running && journalRegistered ? connection.pauseUnavailable() : "Task is starting";
 	}
 
+	void signalScopeKill()
+	{
+		if (connection.signalScopeKill !is null) connection.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { connection.setFrozen(frozen); }
 	@property bool frozen() const { return connection.frozen !is null && connection.frozen(); }
 	@property void onHeldReaped(void delegate() callback)
@@ -3351,7 +3357,7 @@ PEER", "pi-peer", gate, state]);
 		}
 	}
 
-	private enum ProbeExitScenario { ownerFirst, finishTurn, probeError, shutdown, taskKill }
+	private enum ProbeExitScenario { ownerFirst, finishTurn, probeError, shutdown, taskKill, failedScopeKill }
 
 	// The RPC peers keep running behind separate release FIFOs. Advance only
 	// when the probe has reported EOF and, where required, the owner has exited.
@@ -3373,6 +3379,7 @@ PEER", "pi-peer", gate, state]);
 		const probeError = scenario == ProbeExitScenario.probeError;
 		const shutdown = scenario == ProbeExitScenario.shutdown;
 		const taskKill = scenario == ProbeExitScenario.taskKill;
+		const failedScopeKill = scenario == ProbeExitScenario.failedScopeKill;
 		auto scratch = TestDir("pi-probe");
 		auto ownerGate = buildPath(scratch.path, "owner");
 		auto probeGate = buildPath(scratch.path, "probe");
@@ -3470,6 +3477,36 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 								session.end(EndMode.terminate);
 							else if (finishTurn)
 								session.end(EndMode.finishTurn);
+							else if (failedScopeKill)
+							{
+								version (linux)
+								{
+									import cydo.agent.process : attachMemoryScopeFixture;
+									import std.exception : assertThrown, ErrnoException;
+									import std.file : mkdir, write;
+
+									enum scopePath = "/run-pi.scope";
+									auto dir = scratch.path ~ scopePath;
+									mkdir(dir);
+									write(dir ~ "/cgroup.freeze", "0");
+									mkdir(dir ~ "/cgroup.kill");
+									write(dir ~ "/cgroup.procs", "");
+									write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+									attachMemoryScopeFixture(owner, scratch.path, scopePath, {
+										session.setFrozen(true);
+										int probeSignals;
+										probe.beforeSignal = (int) { ++probeSignals; };
+										assertThrown!ErrnoException(session.kill());
+										assert(probeSignals == 0, "Pi signalled its probe before the owner scope Kill");
+										probe.beforeSignal = null;
+										assert(session.frozen && probe.canKill && !probe.inputClosed);
+										session.setFrozen(false);
+										release(ownerFd);
+									});
+								}
+								else
+									assert(0, "Pi scope Kill requires Linux");
+							}
 							else if (!probeError)
 								release(ownerFd);
 							return;
@@ -3545,6 +3582,10 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 
 	@("Pi lets a failed defaults probe exit through EOF")
 	unittest { checkDefaultsProbeExit(ProbeExitScenario.probeError); }
+
+	version (linux)
+	@("Pi leaves its pending defaults probe alive if the owner scope Kill fails")
+	unittest { checkDefaultsProbeExit(ProbeExitScenario.failedScopeKill); }
 
 	@("Pi shutdown sends TERM to the owner and closes the defaults probe through EOF")
 	unittest { checkDefaultsProbeExit(ProbeExitScenario.shutdown); }

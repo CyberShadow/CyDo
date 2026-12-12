@@ -608,6 +608,10 @@ class AppServerProcess : NativeRunHost
 		return process is null ? "Task is starting" : process.pauseUnavailable;
 	}
 
+	void signalScopeKill()
+	{
+		if (process !is null) process.signalScopeKill();
+	}
 	void setFrozen(bool frozen) { process.setFrozen(frozen); }
 	@property bool frozen() const { return process !is null && process.frozen; }
 	private void delegate() heldReapedHandler_;
@@ -641,14 +645,15 @@ class AppServerProcess : NativeRunHost
 
 	bool kill()
 	{
-		if (!canKill)
-			return false;
-		auto queued = launch.command.length != 0 && codec is null;
-		if (process !is null)
+		const killable = canKill;
+		if (process !is null && (killable || process.frozen))
 		{
 			auto effective = process.kill();
-			assert(effective);
+			assert(effective || !killable);
 		}
+		if (!killable)
+			return false;
+		auto queued = launch.command.length != 0 && codec is null;
 		const started = beginRetiring(Retirement.kill);
 		if (!killed)
 		{
