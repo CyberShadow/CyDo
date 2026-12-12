@@ -1961,6 +1961,7 @@ EOF
                 ./tests/data/claude-repeated-user-uuid.ldjson
                 ./tests/data/claude-virtual
                 ./tests/data/codex-child
+                ./tests/fixtures/suggestion-tags.json
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/user-reference-streams.json

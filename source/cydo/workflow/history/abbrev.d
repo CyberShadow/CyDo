@@ -807,9 +807,161 @@ private string renderUserLine(ref HistoryEventHead event, string text, size_t li
 	return "SYSTEM (" ~ label ~ ")";
 }
 
+private struct ScannedSuggestionTags
+{
+	string stripped;
+	string[] extracted;
+}
+
+// Suggestion bodies stay on one line and contain only plain text, inline code,
+// emphasis, strong or delete. Tags stay within the same Markdown construct in
+// a paragraph, list item, heading or blockquote. Links, references, footnotes,
+// tables, HTML, directives and malformed input are outside the contract.
+// Equal backtick runs form same-line code spans. Fences of at least three
+// backticks or tildes may open after whitespace, quote and list markers.
+// Closers keep the quote depth, use no list markers, and have a matching run
+// at least as long as the opening run, followed only by spaces or tabs.
+private ScannedSuggestionTags scanSuggestionTags(string markdown)
+{
+	import std.algorithm : all, canFind;
+	import std.array : appender;
+	import std.ascii : isDigit;
+	import std.regex : ctRegex, matchAll;
+	import std.string : strip;
+
+	enum opener = "<suggestion>";
+	enum closer = "</suggestion>";
+	if (!markdown.canFind(opener))
+		return ScannedSuggestionTags(markdown);
+
+	bool escaped(string line, size_t index)
+	{
+		auto start = index;
+		while (start && line[start - 1] == '\\')
+			start--;
+		return (index - start) % 2 != 0;
+	}
+
+	auto stripped = appender!string();
+	ScannedSuggestionTags result;
+	size_t copied;
+	char fence = 0;
+	size_t fenceLength, fenceQuotes;
+	foreach (lineMatch; markdown.matchAll(ctRegex!(r"[^\r\n]+")))
+	{
+		auto line = lineMatch.hit;
+		auto lineOffset = markdown.length - line.length - lineMatch.post.length;
+		size_t start, quotes;
+		bool hasListMarker;
+		while (start < line.length)
+		{
+			auto ch = line[start];
+			if (ch == ' ' || ch == '\t')
+				start++;
+			else if (ch == '>')
+			{
+				quotes++;
+				start++;
+			}
+			else
+			{
+				auto end = start;
+				while (end < line.length && end - start < 9 && isDigit(line[end]))
+					end++;
+				bool unordered = ch == '-' || ch == '+' || ch == '*';
+				bool ordered = end > start && end < line.length && (line[end] == '.' || line[end] == ')');
+				if (!unordered && !ordered)
+					break;
+				if (end + 1 == line.length || (line[end + 1] != ' ' && line[end + 1] != '\t'))
+					break;
+				hasListMarker = true;
+				start = end + 1;
+			}
+		}
+
+		auto end = start;
+		char marker = start < line.length ? line[start] : 0;
+		if (marker == '`' || marker == '~')
+			while (end < line.length && line[end] == marker)
+				end++;
+		auto runLength = end - start;
+		auto suffix = line[end .. $];
+		if (fence)
+		{
+			if (marker == fence && runLength >= fenceLength && quotes == fenceQuotes
+				&& !hasListMarker && suffix.all!(ch => ch == ' ' || ch == '\t'))
+				fence = 0;
+			continue;
+		}
+		if (runLength >= 3 && (marker == '~' || !suffix.canFind('`')))
+		{
+			fence = marker;
+			fenceLength = runLength;
+			fenceQuotes = quotes;
+			continue;
+		}
+		if (!line.canFind(opener))
+			continue;
+
+		struct Token
+		{
+			string value;
+			size_t offset;
+			bool isEscaped;
+			size_t codeEnd;
+		}
+		Token[] tokens;
+		foreach (token; line.matchAll(ctRegex!("\x60+|</?suggestion>")))
+		{
+			auto offset = line.length - token.hit.length - token.post.length;
+			tokens ~= Token(token.hit, offset, escaped(line, offset));
+		}
+
+		// Record the next equal run so unmatched backticks do not cause repeated scans.
+		size_t[size_t] nextRun;
+		foreach_reverse (i, ref token; tokens)
+		{
+			if (token.value[0] != '`')
+				continue;
+			token.codeEnd = nextRun.get(token.value.length - token.isEscaped, i);
+			nextRun[token.value.length] = i;
+		}
+
+		size_t opening = size_t.max;
+		for (size_t i; i < tokens.length; i++)
+		{
+			const token = tokens[i];
+			if (token.value[0] == '`')
+				i = token.codeEnd;
+			else if (!token.isEscaped)
+			{
+				if (token.value == opener)
+					opening = token.offset;
+				else if (opening != size_t.max)
+				{
+					auto body = line[opening + opener.length .. token.offset];
+					if (body.strip.length)
+					{
+						stripped.put(markdown[copied .. lineOffset + opening]);
+						stripped.put(body);
+						copied = lineOffset + token.offset + closer.length;
+						result.extracted ~= body;
+					}
+					opening = size_t.max;
+				}
+			}
+		}
+	}
+
+	stripped.put(markdown[copied .. $]);
+	result.stripped = stripped.data;
+	return result;
+}
+
 package(cydo) struct SuggestionContext
 {
 	string conversation, lastMessage;
+	string[] inlineSuggestions;
 }
 
 /// A separate final message has its own cap and is excluded from the conversation budget.
@@ -876,7 +1028,9 @@ private SuggestionContext buildSuggestionContext(bool separateFinalReply = true)
 			if (awaitingFinalAssistant)
 			{
 				awaitingFinalAssistant = false;
-				result.lastMessage = abbreviateFinalAssistant(text, limits.finalAssistantLimit);
+				auto tags = scanSuggestionTags(text);
+				result.inlineSuggestions = tags.extracted;
+				result.lastMessage = abbreviateFinalAssistant(tags.stripped, limits.finalAssistantLimit);
 				return !budgetExhausted;
 			}
 		}
@@ -1879,4 +2033,45 @@ unittest
 		],
 	])
 		assert(buildSuggestionContext(prefix ~ result).lastMessage == "assistant reply");
+}
+
+@("Suggestion tag scanner matches the shared strip and extract fixture")
+unittest
+{
+	import std.file : readText;
+	import cydo.foundation.testing : repositoryTestPath;
+
+	struct FixtureCase
+	{
+		string input, stripped;
+		string[] extracted;
+	}
+
+	auto fixture = readText(repositoryTestPath("tests/fixtures/suggestion-tags.json"));
+	foreach (ref testCase; jsonParse!(FixtureCase[])(fixture))
+	{
+		auto actual = scanSuggestionTags(testCase.input);
+		assert(actual.stripped == testCase.stripped, "Strip mismatch for: " ~ testCase.input);
+		assert(actual.extracted == testCase.extracted, "Extraction mismatch for: " ~ testCase.input);
+	}
+}
+
+@("Suggestion context keeps stripped bodies and extracts suggestions omitted by the final reply cap")
+unittest
+{
+	import std.algorithm : canFind, startsWith;
+	import std.array : replicate;
+	import ae.utils.json : toJson;
+
+	auto padding = "x".replicate(productionContext.finalAssistantLimit);
+	auto reply = "Try <suggestion>review **now**</suggestion>.\n" ~ padding
+		~ "\nOr <suggestion>wait for feedback</suggestion>.\n" ~ padding;
+	auto context = buildSuggestionContext([
+		`{"event":{"type":"turn/result","result":` ~ toJson(reply) ~ "}}",
+	]);
+
+	assert(context.lastMessage.startsWith("Try review **now**.\n"), context.lastMessage);
+	assert(context.lastMessage.length <= productionContext.finalAssistantLimit);
+	assert(!context.lastMessage.canFind("wait for feedback"));
+	assert(context.inlineSuggestions == ["review **now**", "wait for feedback"]);
 }
