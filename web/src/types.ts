@@ -60,6 +60,7 @@ export interface DisplayMessage {
     | "status"
     | "compact_boundary"
     | "task_lifecycle"
+    | "task_waiting"
     | "control_response"
     | "stop_hook_summary"
     | "stderr"

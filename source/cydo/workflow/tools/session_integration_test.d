@@ -2933,3 +2933,223 @@ unittest
 	session.exit(-15);
 	drainNextTicks();
 }
+
+private enum IdleWaitScenario
+{
+	endNow, kill, lost, exited, refusedUndo, memoryKill, pendingClaim, progress, reset,
+}
+
+private void testIdleWaitLifecycle(IdleWaitScenario scenario)
+{
+	import ae.sys.data : Data;
+	import cydo.agent.contract : HistoryAccess;
+	import cydo.agent.session : EndingCause;
+	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
+	import cydo.domain.tasks.model : ErrorMessage, UndoPreviewMessage, Watermark, WsMessage;
+	import cydo.domain.tasks.history_operations : NativeSessionState;
+	import cydo.protocol : CarrierWait, CydoTaskWaitingEvent, TaskReloadReason, WaitingBatch;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.workflow.sessions.task_runner : HistoryOwner;
+	import cydo.workflow.tasks.mutations : TaskMutationServiceHost, makeTestTaskMutationService;
+	import cydo.workflow.tools.backend : WorkflowToolsHost;
+	import std.file : write;
+
+	auto scratch = TestDir("idle-wait");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.waiting);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	foreach (tid; [2, 3])
+		fixture.tasks[tid] = TaskData(tid, "local", scratch.path);
+	auto task = fixture.task;
+	auto initial = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(1, [2, 3], 0)]));
+	auto progress = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(1, [3], 1)]));
+	enum cleared = CydoTaskWaitingEvent.init;
+	CydoTaskWaitingEvent[] events;
+	bool endingPublished;
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in fixture.tasks,
+		loadTaskDeps: () => [PersistedBatch(1, 1, [2, 3], [null, null])],
+		loadQuestions: () => cast(QuestionRecord[]) null,
+		shuttingDown: () => false,
+		resettleIdle: &runner.resettleIdle,
+		taskProducesCommitOutput: (string project, string type) => false,
+		persistTaskDepResult: (ulong batchId, int tid, string) {
+			assert(batchId == 1 && tid == 2);
+		},
+		appendTaskWaiting: (int tid, CydoTaskWaitingEvent event) {
+			assert(tid == 1);
+			events ~= event;
+		},
+	));
+	runner.host_.hasLiveBatchOwner = (int tid) => false;
+	runner.host_.hasOutstandingWork = &backend.hasOutstandingWork;
+	runner.host_.pump = &backend.pump;
+	runner.host_.unparkMailbox = &backend.unparkMailbox;
+	runner.host_.publishTaskSnapshot = (int tid) {
+		assert(tid == 1);
+		if (task.ending && !endingPublished)
+		{
+			assert(events == [initial, cleared], "The wait must clear before publishing ending");
+			endingPublished = true;
+		}
+	};
+	task.turns.onIdleWaitChanged = () => backend.publishTaskWaiting(1);
+	task.history.onHistoryReset = () => backend.publishTaskWaiting(1, true);
+	backend.rebuildWaits();
+	runner.resettleIdle(1);
+	drainNextTicks();
+	assert(task.turns.idleWaitingOnCydo && events == [initial]);
+
+	void assertRetired()
+	{
+		assert(!task.turns.idleWaitingOnCydo && events == [initial, cleared]);
+	}
+
+	void firstEnd()
+	{
+		runner.requestTaskEnd(1);
+		drainNextTicks();
+		assert(task.turns.endRequested && task.turns.idleWaitingOnCydo);
+		assert(!runner.sessionEnding(1) && events == [initial]);
+	}
+
+	final switch (scenario)
+	{
+	case IdleWaitScenario.endNow:
+		firstEnd();
+		runner.requestTaskEnd(1);
+		assert(runner.sessionEnding(1));
+		assertRetired();
+		drainNextTicks();
+		assert(endingPublished && runner.sessionForTask(1) is session);
+		session.exit(0);
+		break;
+	case IdleWaitScenario.kill:
+		session.killable = true;
+		runner.killTask(1);
+		assert(runner.sessionEnding(1) && runner.sessionForTask(1) is session);
+		assertRetired();
+		session.beginEnding(EndingCause.exited);
+		assert(endingPublished);
+		session.exit(-9);
+		break;
+	case IdleWaitScenario.lost:
+	case IdleWaitScenario.exited:
+		session.beginEnding(scenario == IdleWaitScenario.lost ? EndingCause.lost : EndingCause.exited);
+		assert(endingPublished && runner.sessionForTask(1) is session);
+		assertRetired();
+		session.exit(1);
+		break;
+	case IdleWaitScenario.refusedUndo:
+		auto path = buildPath(scratch.path, "history.jsonl");
+		enum first = `{"type":"user","uuid":"first","message":{"role":"user","content":"first turn"}}` ~ "\n";
+		enum removed = `{"type":"user","uuid":"removed","message":{"role":"user","content":"undo me"}}` ~ "\n";
+		write(path, first ~ removed);
+		auto access = HistoryAccess(fixture.agent, task.launch.nativeHistoryProfile, task.agentSessionId, path);
+		int reloads;
+		string[] replies;
+		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			getTask: (int tid) => tid in fixture.tasks,
+			injectAgentNameIntoSessionInit: (string event, string) => event,
+		));
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+			getTask: (int tid) => tid in fixture.tasks,
+			sessionForTask: &runner.sessionForTask,
+			historyOwner: (int tid) => HistoryOwner.unbound,
+			nativeSessionState: (int tid) => NativeSessionState.liveBusy,
+			resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
+			invalidateJsonlLineage: (int tid) {},
+			requestTaskDead: (int tid, void delegate() granted, EndMode mode) =>
+				runner.requestDead(tid, granted, mode),
+			readHistorySnapshot: &pipeline.readHistorySnapshot,
+			emitTaskReload: (int tid, TaskReloadReason reason, string anchor) {
+				assert(tid == 1 && reason == TaskReloadReason.undo && anchor is null);
+				++reloads;
+				assertRetired();
+			},
+		));
+		auto reply = (Data data) { replies ~= cast(string) data.toGC(); };
+		auto request = WsMessage(type: "undo_task", tid: 1, anchor: "removed",
+			dry_run: true, revert_conversation: true);
+		service.handleUndoTaskMsg(reply, request);
+		assert(replies.length == 1);
+		request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+		assert(request.expected_scope.length);
+		request.dry_run = false;
+		replies = null;
+		service.handleUndoTaskMsg(reply, request);
+		assertRetired();
+		drainNextTicks();
+		assert(endingPublished && reloads == 0);
+		auto generation = task.history.generation;
+		write(path, first);
+		session.exit(0);
+		drainNextTicks();
+		assert(reloads == 1 && task.history.generation > generation);
+		assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message == "UUID not found in task history");
+		assertRetired();
+		return;
+	case IdleWaitScenario.memoryKill:
+	case IdleWaitScenario.pendingClaim:
+		auto claim = scenario == IdleWaitScenario.pendingClaim
+			? runner.claimTurn(1, TurnPurpose.userWork) : null;
+		session.beginEnding(EndingCause.exited);
+		assert(endingPublished);
+		assertRetired();
+		fixture.exit();
+		assert(task.memoryKillResumes == 1 && fixture.agent.sessions.length == 2);
+		if (claim is null)
+			assert(task.turns.idleWaitingOnCydo && events == [initial, cleared, initial]);
+		else
+		{
+			assert(!claim.accepted && task.turns.busy);
+			assertRetired();
+		}
+		return;
+	case IdleWaitScenario.progress:
+		firstEnd();
+		fixture.tasks[2].status = TaskStatus.completed;
+		fixture.tasks[2].resultText = "finished";
+		assert(backend.recordChildTerminal(2));
+		drainNextTicks();
+		assert(task.turns.idleWaitingOnCydo && task.turns.endRequested);
+		assert(events == [initial, progress]);
+		return;
+	case IdleWaitScenario.reset:
+		task.history.reset(Watermark.none());
+		assert(task.turns.idleWaitingOnCydo && events == [initial, initial]);
+		return;
+	}
+
+	drainNextTicks();
+	assert(runner.sessionForTask(1) is null);
+	task.history.reset(Watermark.none());
+	assertRetired();
+}
+
+@("End now clears the idle wait before publishing ending or exiting")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.endNow); }
+
+@("Kill clears the idle wait before the process exits")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.kill); }
+
+@("Transport loss clears the idle wait before the process exits")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.lost); }
+
+@("Independent session ending clears the idle wait before detach")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.exited); }
+
+@("A refused fallback undo cannot restore the retired idle wait")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.refusedUndo); }
+
+@("Memory recovery restores the idle wait for outstanding child results")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.memoryKill); }
+
+@("Memory recovery with a pending claim does not restore an idle wait")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.pendingClaim); }
+
+@("Held End and child progress publish no intermediate idle wait clear")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.progress); }
+
+@("An in-place history reset re-emits the idle wait once")
+unittest { testIdleWaitLifecycle(IdleWaitScenario.reset); }

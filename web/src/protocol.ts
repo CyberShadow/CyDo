@@ -76,6 +76,7 @@ export type {
   UserMessageOriginEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
+  CydoTaskWaitingEvent,
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsDefaults,
@@ -127,6 +128,7 @@ import type {
   UserMessageOriginEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
+  CydoTaskWaitingEvent,
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsMessage,
@@ -231,7 +233,8 @@ export type AgnosticEvent =
   | CommandOutputEvent
   | ProcessStderrEvent
   | AgentUnrecognizedEvent
-  | CydoItemEnrichedEvent;
+  | CydoItemEnrichedEvent
+  | CydoTaskWaitingEvent;
 
 export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
   "session/init": true,
@@ -268,6 +271,7 @@ export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
   "process/stderr": true,
   "agent/unrecognized": true,
   "cydo/item_enriched": true,
+  "cydo/task_waiting": true,
 };
 
 export type TaskMessage = { tid: number; event: AgnosticEvent };

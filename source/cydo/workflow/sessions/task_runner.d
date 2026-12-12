@@ -1123,6 +1123,8 @@ class TaskSessionRunner
 		if (session !is null)
 			task.exitRequested |= intentional;
 		auto wasEnding = sessionEnding(tid);
+		// A requested Dead ends the writable session that owns the idle wait.
+		task.turns.setIdleWaitingOnCydo(false);
 		auto pending = observeProcessQueue(task).requestDead(granted, true,
 			TaskProcessQueue.DeadIntent(mode, userEnd), task.sessionIncarnation);
 		if (!wasEnding)
@@ -1135,6 +1137,7 @@ class TaskSessionRunner
 		auto task = requireTask(tid, "Task must exist when waiting for exit");
 		auto session = sessionForTask(tid);
 		auto wasEnding = sessionEnding(tid);
+		task.turns.setIdleWaitingOnCydo(false);
 		auto pending = observeProcessQueue(task).requestDead(granted, false,
 			TaskProcessQueue.DeadIntent.init, task.sessionIncarnation);
 		if (!wasEnding)
@@ -3028,6 +3031,7 @@ public:
 			if (current is null)
 				return;
 			current.ending = true;
+			current.turns.setIdleWaitingOnCydo(false);
 			infof("Session ending: tid=%d: %s", tid, reason);
 			final switch (cause)
 			{
@@ -3584,11 +3588,13 @@ public:
 
 	private void resumeInterruptedTask(int tid, Interruption interruption)
 	{
-		auto status = requireTask(tid, "Interrupted task must exist").status;
+		auto task = requireTask(tid, "Interrupted task must exist");
+		auto status = task.status;
 		// Active tasks can owe restored results after another event released
 		// their carrier. Capture restored work before waking the task.
 		bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
 			&& host_.hasOutstandingWork(tid);
+		task.turns.setIdleWaitingOnCydo(restoredWork && status == TaskStatus.waiting && task.turns.quiescent);
 		if (status == TaskStatus.active
 			|| (status == TaskStatus.waiting && !restoredWork))
 			resumeActiveTask(tid, !restoredWork, interruption);
@@ -3702,8 +3708,9 @@ public:
 		// through the mailbox when results arrive.
 		auto running = session.backgroundWork;
 		bool stoppedWithoutEnd = current.turns.interrupted && !current.turns.endRequested;
+		const waitingOnCydo = !stoppedWithoutEnd && host_.hasOutstandingWork(tid);
 		if (current.pendingContinuation is null && !failed
-			&& (running.length > 0 || (!stoppedWithoutEnd && host_.hasOutstandingWork(tid))))
+			&& (running.length > 0 || waitingOnCydo))
 		{
 			if (!stoppedWithoutEnd && host_.breakWaitCycles(tid, session))
 			{
@@ -3714,8 +3721,10 @@ public:
 			{
 				host_.sendBackgroundWorkReminder(tid, session, running);
 				host_.publishTaskSnapshot(tid);
+				return;
 			}
-			else if (owed.isNull || current.status == TaskStatus.waiting)
+			current.turns.setIdleWaitingOnCydo(waitingOnCydo);
+			if (owed.isNull || current.status == TaskStatus.waiting)
 				host_.publishTaskSnapshot(tid);
 			else
 				host_.transitionTaskFrom(tid,
@@ -3724,6 +3733,7 @@ public:
 			return;
 		}
 
+		current.turns.setIdleWaitingOnCydo(false);
 		bool consumerWaiting = result.batchWaiting
 			|| current.pendingContinuation !is null || hasOnYield;
 		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned

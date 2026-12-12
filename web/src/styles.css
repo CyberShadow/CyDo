@@ -2112,6 +2112,10 @@ button.task-bar-title {
   color: var(--text);
 }
 
+.task-waiting {
+  padding: 8px 12px;
+}
+
 .tool-waiting .tool-result-container {
   font-size: 12px;
 }

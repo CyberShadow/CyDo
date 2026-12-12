@@ -100,7 +100,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -328,6 +328,7 @@ class App
 	package(cydo.server) TaskMutationService taskMutationService;
 	package(cydo.server) SystemMessageNormalizer systemMessageNormalizer;
 	package(cydo.server) WorkflowToolsBackend workflowTools;
+	private void delegate(int tid, bool historyReset) taskWaitingPublisher;
 	// Set during SIGTERM shutdown — suppress onExit status updates so tasks
 	// stay "alive" in the DB and can be resumed after restart.
 	package(cydo.server) bool shuttingDown;
@@ -720,6 +721,13 @@ class App
 			settleClaim: (int tid, TurnClaim claim, SubmissionOutcome outcome) =>
 				taskSessionRunner.settleClaim(tid, claim, outcome),
 			resettleIdle: (int tid) => taskSessionRunner.resettleIdle(tid),
+			appendTaskWaiting: (int tid, CydoTaskWaitingEvent event) {
+				import std.datetime : Clock;
+				import ae.utils.time.types : AbsTime;
+
+				historyPipeline.appendAndBroadcastTaskEvent(tid,
+					TranslatedEvent(toJson(event), null, AbsTime(Clock.currStdTime)));
+			},
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 				const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
 				return sendTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
@@ -806,6 +814,7 @@ class App
 				onNextTick(socketManager, cb);
 			},
 		));
+		taskWaitingPublisher = &workflowTools.publishTaskWaiting;
 		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			liveToolStarted: &liveToolCalls.toolStarted,
 			liveTurnEnded: &liveToolCalls.turnEnded,
@@ -7361,6 +7370,12 @@ class App
 
 		auto configured = task.agentName in config.agents;
 		task.history.configureDriver(configured is null ? null : to!string(configured.driver.value));
+		if (taskWaitingPublisher && !task.resource.isVirtual)
+		{
+			const tid = task.tid;
+			task.history.onHistoryReset = () => taskWaitingPublisher(tid, true);
+			task.turns.onIdleWaitChanged = () => taskWaitingPublisher(tid, false);
+		}
 	}
 
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.

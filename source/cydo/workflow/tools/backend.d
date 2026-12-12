@@ -48,7 +48,7 @@ import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
 import cydo.protocol : TaskReloadReason;
-import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
+import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -105,6 +105,7 @@ struct WorkflowToolsHost
 	TurnClaim delegate(int tid, TurnPurpose purpose) claimTurn;
 	void delegate(int tid, TurnClaim claim, SubmissionOutcome outcome) settleClaim;
 	void delegate(int tid) resettleIdle;
+	void delegate(int tid, CydoTaskWaitingEvent event) appendTaskWaiting;
 	void delegate(int tid, string reason, string fallback) settleFailedOutcome;
 	void delegate(int tid, string taskStartHead) persistTaskStartHead;
 	void delegate(int tid) touchTask;
@@ -366,6 +367,7 @@ private:
 		Nullable!CarrierWait shown;
 	}
 	Carrier[][int] carriers_;
+	CarrierWait[int] shownTaskWait_;
 	Mailbox[int] mailboxes_;
 	package(cydo) ref Mailbox mailbox(int tid)
 	{
@@ -2101,7 +2103,10 @@ public:
 	void onTaskTerminal(int tid, bool deleting = false)
 	{
 		if (auto task = host_.getTask(tid))
+		{
+			task.turns.setIdleWaitingOnCydo(false);
 			++task.mailboxTerminalGeneration;
+		}
 		cleanUpAskedQuestions(tid);
 		auto askers = failQuestionsForAnswerer(tid, sessionEnded);
 		mailbox(tid).release(new Exception(sessionEnded));
@@ -2483,7 +2488,10 @@ private:
 
 	private void publishWait(int tid)
 	{
-		host_.onNextTick(() => host_.resettleIdle(tid));
+		host_.onNextTick({
+			host_.resettleIdle(tid);
+			publishTaskWaiting(tid);
+		});
 		auto carriers = tid in carriers_;
 		if (carriers is null)
 			return;
@@ -2494,6 +2502,23 @@ private:
 				carrier.call.enrich(CydoItemEnrichedEvent(waiting: Nullable!CarrierWait(wait)));
 				carrier.shown = wait;
 			}
+	}
+
+	public void publishTaskWaiting(int tid, bool historyReset = false)
+	{
+		auto task = host_.getTask(tid);
+		if (historyReset || task is null)
+			shownTaskWait_.remove(tid);
+		if (task is null || host_.appendTaskWaiting is null)
+			return;
+		auto wait = task.turns.idleWaitingOnCydo && tid !in carriers_ ? describeWait(tid) : CarrierWait.init;
+		if (shownTaskWait_.get(tid, CarrierWait.init) == wait)
+			return;
+		if (wait == CarrierWait.init)
+			shownTaskWait_.remove(tid);
+		else
+			shownTaskWait_[tid] = wait;
+		host_.appendTaskWaiting(tid, CydoTaskWaitingEvent(waiting: wait));
 	}
 
 	bool hasOutstandingWait(int tid)
@@ -2802,6 +2827,7 @@ private:
 						}
 					if (carriers.length == 0)
 						carriers_.remove(tid);
+					publishTaskWaiting(tid);
 				}
 
 			MailboxEvent ev;
@@ -2814,6 +2840,7 @@ private:
 					{
 						carriers_[tid] ~= Carrier(call);
 						registered = true;
+						publishTaskWaiting(tid);
 					}
 					publishWait(tid);
 				}
@@ -11611,6 +11638,52 @@ unittest
 	b.rebuildWaits();
 	assert(b.describeWait(1) == CarrierWait(
 		[WaitingBatch(2, [3], 1)], [WaitingQuestion(qid, 4)], 0));
+}
+
+@("Idle waiting history emits only changed snapshots and re-emits after restart")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.persistence.addTaskDep(1, 2, 2, 0);
+	f.persistence.addTaskDep(1, 3, 2, 1);
+	auto initial = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(2, [2, 3], 0)]));
+	auto progress = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(2, [3], 1)]));
+	CydoTaskWaitingEvent[] events;
+	auto record = (int tid, CydoTaskWaitingEvent event) {
+		assert(tid == 1);
+		events ~= event;
+	};
+
+	f.tasks[1].status = TaskStatus.pending;
+	auto b = f.makeBackend();
+	b.host_.appendTaskWaiting = record;
+	b.rebuildWaits();
+	drainNextTicks();
+	assert(events.length == 0);
+
+	f.tasks[1].turns.setIdleWaitingOnCydo(true);
+	b.publishTaskWaiting(1);
+	b.publishTaskWaiting(1);
+	assert(events == [initial]);
+
+	f.tasks[2].status = TaskStatus.completed;
+	assert(b.recordChildTerminal(2));
+	drainNextTicks();
+	assert(events == [initial, progress]);
+
+	auto claim = f.tasks[1].turns.claim(TurnPurpose.userWork);
+	b.publishTaskWaiting(1);
+	assert(events == [initial, progress, CydoTaskWaitingEvent.init]);
+	assert(f.tasks[1].turns.release(claim));
+
+	f.tasks[1].turns.setIdleWaitingOnCydo(true);
+	auto restarted = f.makeBackend();
+	restarted.host_.appendTaskWaiting = record;
+	restarted.rebuildWaits();
+	drainNextTicks();
+	assert(events == [initial, progress, CydoTaskWaitingEvent.init, progress]);
 }
 
 @("A Task publishes slot progress and stops publishing after it returns")

@@ -2506,12 +2506,14 @@ function TaskResultMarkdown({
   );
 }
 
-function CarrierWaitSection({
+export function CarrierWaitSection({
   waiting,
-  answer,
+  answer = false,
+  taskLevel = false,
 }: {
   waiting: CarrierWait;
-  answer: boolean;
+  answer?: boolean;
+  taskLevel?: boolean;
 }) {
   const { batches, questions, queued_events } = waiting;
   return (
@@ -2578,7 +2580,7 @@ function CarrierWaitSection({
         {queued_events > 0 && (
           <div data-testid="cydo-waiting-queued">
             {queued_events} queued {queued_events === 1 ? "event" : "events"}{" "}
-            this call does not take
+            {!taskLevel && "this call does not take"}
           </div>
         )}
         {batches.length === 0 &&

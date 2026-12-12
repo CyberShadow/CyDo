@@ -276,3 +276,39 @@ test("Ask/Answer: same-workspace non-direct Ask succeeds", async ({
     ),
   ).not.toBeVisible();
 });
+
+test("Idle waiting row shows its event in View source", async ({ page }) => {
+  const events = observeTaskEvents(page);
+  await enterSession(page);
+  await sendMessage(
+    page,
+    "call task research call ask waiting-source-question",
+  );
+
+  const { tid: parent, event } = await waitForTaskEvent(
+    events,
+    ({ event }) =>
+      event.type === "cydo/task_waiting" &&
+      (event.waiting?.batches.length ?? 0) > 0,
+  );
+  await openTask(page, parent);
+
+  const messages = currentMessageList(page);
+  const waiting = messages.getByTestId("task-waiting");
+  await expect(waiting).toBeVisible();
+  const wrapper = messages.locator(".message-wrapper").filter({
+    has: page.getByTestId("task-waiting"),
+  });
+  const viewSource = wrapper.getByTitle("View source");
+  expect(await viewSource.count()).toBe(1);
+  await viewSource.click();
+
+  const entry = messages.locator(".source-event").filter({
+    has: page.getByText("cydo/task_waiting", { exact: true }),
+  });
+  await entry.getByText("cydo/task_waiting", { exact: true }).click();
+  await entry.getByRole("button", { name: "Abstract" }).click();
+  await expect
+    .poll(async () => JSON.parse(await entry.locator("pre").innerText()))
+    .toEqual(event);
+});

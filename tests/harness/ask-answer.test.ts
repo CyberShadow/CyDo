@@ -850,7 +850,7 @@ harnessTest(
 
     const answerWait = () =>
       currentMessageList(taskView(client, parent)).locator(
-        '[data-testid="cydo-waiting"]',
+        '.tool-call [data-testid="cydo-waiting"]',
       );
     // The enriched carrier needs an MCP tool ID. agy does not send one.
     if (supportsMcpCallCorrelation(agentType)) {

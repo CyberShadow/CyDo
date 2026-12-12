@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { messageListView, taskView } from "../../web/src/headless/render";
+import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
+import { harnessTest } from "../lib/harness";
+import { currentMessageList } from "../lib/rendered-fixtures";
+import {
+  confirmConversationUndo,
+  previewUndo,
+  taskFrames,
+  waitForUserHistoryAnchor,
+} from "./history-actions";
+
+const waitingRow = '[data-testid="task-waiting"]';
+const waitTaskLink = '[data-testid="cydo-waiting-task-link"]';
+
+function events(client: HarnessClient, tid: number, cursor = 0) {
+  return taskFrames(client, tid, cursor).flatMap((frame) =>
+    "event" in frame ? [frame.event] : [],
+  );
+}
+
+function isNonemptyWait(event: ReturnType<typeof events>[number]) {
+  return (
+    event.type === "cydo/task_waiting" &&
+    (event.waiting.batches.length > 0 ||
+      event.waiting.questions.length > 0 ||
+      event.waiting.queued_events > 0)
+  );
+}
+
+harnessTest(
+  "Blocked first Task call never emits an idle wait",
+  {},
+  async ({ client, agentType, backend }) => {
+    const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call task research run held-question gate ${gate}`,
+    );
+    await client.waitFor(
+      "child is running while its parent's Task call is blocked",
+      () =>
+        client
+          .childTids(parent, "subtask")
+          .some((tid) => client.tasks.get(tid)?.isProcessing) &&
+        client.toolBlocks(parent, "cydo:Task").some((block) => !block.result),
+    );
+    assert.ok(
+      !events(client, parent).some((event) => event.type === "turn/result"),
+    );
+
+    writeFileSync(gate, "");
+    await client.waitFor(
+      "parent turn finishes after the child is released",
+      () =>
+        events(client, parent).some((event) => event.type === "turn/result"),
+    );
+    await client.waitForTurnIdle(parent);
+    await client.reloadHistory(parent);
+    assert.ok(
+      !events(client, parent).some(isNonemptyWait),
+      "A carrier that returns only after all work finishes must never publish an idle wait",
+    );
+  },
+);
+
+harnessTest(
+  "Idle waiting row updates as children finish",
+  {},
+  async ({ client, agentType, backend }) => {
+    const releasePath = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call held-question-test ${releasePath}`,
+    );
+    const { tid: asker, qid } = await client.waitFor(
+      "child asks the parent",
+      () => {
+        for (const { result } of client.toolBlocks(parent, "cydo:Task")) {
+          for (const item of getCydoTaskResultItems(result) ?? []) {
+            if (
+              typeof item === "object" &&
+              item !== null &&
+              "status" in item &&
+              item.status === "question" &&
+              "message" in item &&
+              item.message === "am I doing this right?" &&
+              "tid" in item &&
+              typeof item.tid === "number" &&
+              "qid" in item &&
+              typeof item.qid === "number"
+            ) {
+              return { tid: item.tid, qid: item.qid };
+            }
+          }
+        }
+      },
+    );
+    const sibling = await client.waitFor("other child is launched", () =>
+      client.childTids(parent, "subtask").find((tid) => tid !== asker),
+    );
+
+    const view = taskView(client, parent);
+    const messages = currentMessageList(view);
+    const waiting = messages.locator(waitingRow);
+    await client.waitFor(
+      "idle waiting row appears",
+      async () => (await waiting.count()) > 0,
+      15_000,
+    );
+    await expect(waiting).toContainText("0 of 2 finished");
+    await expect(waiting.locator(waitTaskLink)).toHaveCount(2);
+    await expect(
+      messages
+        .locator(".message-wrapper", { has: view.locator(waitingRow) })
+        .locator('button[title="View source"]'),
+    ).toHaveCount(1);
+
+    const initialEvents = events(client, parent);
+    const firstResult = initialEvents.findIndex(
+      (event) => event.type === "turn/result",
+    );
+    const firstWait = initialEvents.findIndex(isNonemptyWait);
+    assert.ok(
+      firstResult >= 0 && firstWait > firstResult,
+      "The first nonempty wait must follow the turn result after Task returns early",
+    );
+
+    const cursor = client.frames.length;
+    client.sendMessage(parent, "reply with wait-row-follow-up");
+    await client.waitFor(
+      "follow-up finishes with both children still outstanding",
+      () => events(client, parent, cursor).some(isNonemptyWait),
+    );
+    const followUpFrames = client.frames.slice(cursor);
+    const cleared = followUpFrames.findIndex(
+      (frame) =>
+        "event" in frame &&
+        frame.tid === parent &&
+        frame.event.type === "cydo/task_waiting" &&
+        !isNonemptyWait(frame.event),
+    );
+    const processing = followUpFrames.findIndex(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "task_updated" &&
+        frame.task.tid === parent &&
+        frame.task.isProcessing,
+    );
+    const result = followUpFrames.findIndex(
+      (frame) =>
+        "event" in frame &&
+        frame.tid === parent &&
+        frame.event.type === "turn/result",
+    );
+    const restored = followUpFrames.findIndex(
+      (frame) =>
+        "event" in frame && frame.tid === parent && isNonemptyWait(frame.event),
+    );
+    assert.ok(
+      cleared >= 0 &&
+        cleared < processing &&
+        processing < result &&
+        result < restored,
+      `Expected wait clear, processing snapshot, turn result, then restored wait (indices: ${cleared}, ${processing}, ${result}, ${restored})`,
+    );
+    await expect(waiting).toContainText("0 of 2 finished");
+    await expect(waiting.locator(waitTaskLink)).toHaveCount(2);
+
+    // The question holds one child until we answer it. Release only its sibling.
+    writeFileSync(releasePath, "");
+    await expect(waiting).toContainText("1 of 2 finished");
+    await expect(waiting).toHaveCount(1);
+    await expect(waiting.locator(waitTaskLink)).toHaveAttribute(
+      "href",
+      `/task/${asker}`,
+    );
+    await expect(waiting.locator(`[href="/task/${sibling}"]`)).toHaveCount(0);
+
+    const answerCursor = client.frames.length;
+    client.sendMessage(parent, `call answer ${qid} keep going`);
+    await client.waitFor(
+      "answer completes the last child",
+      () => client.tasks.get(asker)?.status === "completed",
+    );
+    await client.waitFor("parent receives the answer result", () =>
+      events(client, parent, answerCursor).some(
+        (event) => event.type === "turn/result",
+      ),
+    );
+    await client.waitForTurnIdle(parent);
+    await client.reloadHistory(parent);
+    await expect(waiting).toHaveCount(0);
+  },
+);
+
+// Copilot emits unrecognized session.info events on native Stop.
+harnessTest(
+  "Stopping a follow-up does not restore an idle wait",
+  {
+    except: ["copilot"],
+    because: "Copilot emits unrecognized session.info events on interrupt.",
+  },
+  async ({ client, agentType, backend }) => {
+    const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call held-question-test ${gate}`,
+    );
+    const waiting = messageListView(client, parent).locator(waitingRow);
+    await expect(waiting).toContainText("0 of 2 finished");
+
+    const followUpCursor = client.frames.length;
+    client.sendMessage(parent, "stall session");
+    await client.waitFor("interactive follow-up starts", () =>
+      events(client, parent, followUpCursor).some(
+        (event) => event.type === "turn/working",
+      ),
+    );
+
+    const stopCursor = client.frames.length;
+    client.interrupt(parent);
+    await client.waitFor("the stopped follow-up returns a turn result", () =>
+      events(client, parent, stopCursor).some(
+        (event) => event.type === "turn/result",
+      ),
+    );
+    await client.waitForTurnIdle(
+      parent,
+      undefined,
+      (task) => task.status === "alive",
+    );
+    const settled = client.tasks.get(parent);
+    assert.ok(settled?.workspace && settled.projectPath);
+    // The next request crosses the idle settlement that publishes waiting events.
+    await client.requestTaskTypes(settled.workspace, settled.projectPath);
+
+    assert.deepEqual(
+      events(client, parent, stopCursor).filter(isNonemptyWait),
+      [],
+      "Stop must not publish a nonempty idle wait while children are outstanding",
+    );
+    await expect(waiting).toHaveCount(0);
+    writeFileSync(gate, "");
+  },
+);
+
+// Codex supports a live in-place undo of a user turn in this waiting session.
+harnessTest(
+  "Live undo restores an unchanged idle wait",
+  {
+    only: ["codex"],
+    because:
+      "Exercises Codex live thread rollback while child tasks remain outstanding.",
+  },
+  async ({ client, agentType, backend }) => {
+    const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call held-question-test ${gate}`,
+    );
+    const messages = messageListView(client, parent);
+    const waiting = messages.locator(waitingRow);
+    await expect(waiting).toContainText("0 of 2 finished");
+
+    const marker = "wait-row-undo-follow-up";
+    const cursor = client.frames.length;
+    client.sendMessage(parent, `reply with ${marker}`);
+    await client.waitFor("follow-up turn result", () =>
+      events(client, parent, cursor).some(
+        (event) => event.type === "turn/result",
+      ),
+    );
+    await client.waitForTurnIdle(parent);
+    await expect(waiting).toContainText("0 of 2 finished");
+    const anchor = await waitForUserHistoryAnchor(client, parent, marker);
+    const preview = await previewUndo(client, parent, anchor);
+    const { events: replay } = await confirmConversationUndo(
+      client,
+      parent,
+      preview,
+    );
+
+    assert.ok(
+      client.tasks.get(parent)?.alive,
+      "Undo keeps the waiting session live",
+    );
+    assert.ok(
+      replay.some(({ event }) => isNonemptyWait(event)),
+      "The unchanged wait must appear in the replacement history",
+    );
+    await expect(
+      messages.locator(".message.user-message", { hasText: marker }),
+    ).toHaveCount(0);
+    await expect(waiting).toHaveCount(1);
+    await expect(waiting).toContainText("0 of 2 finished");
+    for (const child of client.childTids(parent, "subtask")) {
+      await expect(waiting.locator(`[href="/task/${child}"]`)).toHaveCount(1);
+    }
+    writeFileSync(gate, "");
+  },
+);
+
+harnessTest(
+  "End now clears the idle wait before the session ends",
+  {},
+  async ({ client, agentType, backend }) => {
+    const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call held-question-test ${gate}`,
+    );
+    const waiting = messageListView(client, parent).locator(waitingRow);
+    try {
+      await expect(waiting).toContainText("0 of 2 finished");
+      client.closeStdin(parent);
+      await client.waitFor(
+        "first End is held",
+        () => client.tasks.get(parent)?.endRequested,
+      );
+      await expect(waiting).toHaveCount(1);
+
+      const cursor = client.frames.length;
+      client.closeStdin(parent);
+      await client.waitFor("parent process exits", () =>
+        events(client, parent, cursor).some(
+          (event) => event.type === "process/exit",
+        ),
+      );
+      const frames = client.frames.slice(cursor);
+      const cleared = frames.findIndex(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === parent &&
+          frame.event.type === "cydo/task_waiting" &&
+          !isNonemptyWait(frame.event),
+      );
+      const ending = frames.findIndex(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "task_updated" &&
+          frame.task.tid === parent &&
+          frame.task.ending,
+      );
+      const exited = frames.findIndex(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === parent &&
+          frame.event.type === "process/exit",
+      );
+      assert.ok(
+        cleared >= 0 && cleared < ending && ending < exited,
+        `Expected wait clear, ending snapshot, then process exit (indices: ${cleared}, ${ending}, ${exited})`,
+      );
+      await client.waitFor(
+        "parent completes after End now",
+        () => client.tasks.get(parent)?.status === "completed",
+      );
+      assert.deepEqual(
+        events(client, parent, cursor).filter(isNonemptyWait),
+        [],
+      );
+      await client.reloadHistory(parent);
+      await expect(waiting).toHaveCount(0);
+
+      const wakeCursor = client.frames.length;
+      const delivered = client.systemMessages(
+        parent,
+        "Sub-task results",
+      ).length;
+      writeFileSync(gate, "");
+      await client.waitFor("child results wake the completed parent", () =>
+        events(client, parent, wakeCursor).some(
+          (event) => event.type === "turn/result",
+        ),
+      );
+      assert.equal(
+        client.systemMessages(parent, "Sub-task results").length,
+        delivered + 1,
+      );
+    } finally {
+      writeFileSync(gate, "");
+    }
+  },
+);

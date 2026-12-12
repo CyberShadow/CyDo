@@ -764,6 +764,7 @@ public:
 
     // The pipeline attaches this only while history continuations are queued.
     package(cydo) void delegate() onReset;
+    package(cydo) void delegate() onHistoryReset;
 
     // -------- state transitions --------
 
@@ -868,6 +869,8 @@ public:
                 bufferedReceiptIndices_ ~= history_.length;
             appendLive(event.data, event.raw, event.receipt, !event.receipt);
         }
+        if (onHistoryReset)
+            onHistoryReset();
         if (onReset)
             onReset();
     }
@@ -1843,6 +1846,8 @@ struct TurnResult
 struct TurnLedger
 {
 	private size_t pending_;
+	private bool idleWaitingOnCydo_;
+	void delegate() onIdleWaitChanged;
 	private bool turnOpen_, questionDelivered_;
 	private bool userOwned_; // Set on reopen, kept through detach, cleared when the task finishes.
 	private TurnPurpose turnPurpose_;
@@ -1867,6 +1872,16 @@ struct TurnLedger
 		interrupted_ = false;
 	}
 	private bool[string] remindedBackgroundWork_;
+
+	@property bool idleWaitingOnCydo() const { return idleWaitingOnCydo_; }
+	/// The wait belongs to the current writable attachment or its recovery seed.
+	void setIdleWaitingOnCydo(bool waiting)
+	{
+		assert(!waiting || quiescent);
+		if (idleWaitingOnCydo_ == waiting) return;
+		idleWaitingOnCydo_ = waiting;
+		if (onIdleWaitChanged) onIdleWaitChanged();
+	}
 
 	@property bool submissionPending() const { return pending_ != 0; }
 	@property bool quiescent() const { return !submissionPending && !turnOpen_; }
@@ -1898,7 +1913,9 @@ struct TurnLedger
 		claim.purpose_ = purpose;
 		if (endGate) endGateClaim_ = claim;
 		claim.submissionStateChanged_ = submissionStateChanged;
-		if (++pending_ == 1 && submissionStateChanged)
+		++pending_;
+		setIdleWaitingOnCydo(false);
+		if (pending_ == 1 && submissionStateChanged)
 			submissionStateChanged();
 		return claim;
 	}
@@ -1931,6 +1948,7 @@ struct TurnLedger
 		if (wasClosed)
 			turnPurpose_ = TurnPurpose.mainWork;
 		turnOpen_ = true;
+		setIdleWaitingOnCydo(false);
 		return wasClosed;
 	}
 
@@ -1999,6 +2017,7 @@ struct TurnLedger
 		owed_.nullify();
 		remindedBackgroundWork_ = null;
 		endRequested_ = false;
+		setIdleWaitingOnCydo(false);
 		return wasOpen;
 	}
 
@@ -2012,6 +2031,33 @@ struct TurnLedger
 		}
 		return anyNew;
 	}
+}
+
+@("Idle waiting changes publish once and belong to the current attachment")
+unittest
+{
+	TurnLedger ledger;
+	bool[] changes;
+	ledger.onIdleWaitChanged = () { changes ~= ledger.idleWaitingOnCydo; };
+
+	ledger.setIdleWaitingOnCydo(false);
+	ledger.setIdleWaitingOnCydo(true);
+	ledger.setIdleWaitingOnCydo(true);
+	assert(changes == [true]);
+	assert(ledger.release(ledger.claim(TurnPurpose.userWork)));
+	assert(ledger.release(ledger.claim(TurnPurpose.userWork)));
+	assert(changes == [true, false]);
+
+	ledger.setIdleWaitingOnCydo(true);
+	assert(ledger.observeTurn());
+	assert(!ledger.observeTurn());
+	assert(changes == [true, false, true, false]);
+	assert(ledger.detach());
+
+	ledger.setIdleWaitingOnCydo(true);
+	assert(!ledger.detach());
+	assert(!ledger.detach());
+	assert(changes == [true, false, true, false, true, false]);
 }
 
 @("Accepted submissions merge to the highest turn purpose")

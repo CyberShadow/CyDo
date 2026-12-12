@@ -14,7 +14,12 @@ import {
 } from "preact/hooks";
 import type { DisplayMessage, ItemEnrichment, UndoPending } from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
-import type { AgnosticEvent, TurnEndReason } from "../protocol";
+import type {
+  AgnosticEvent,
+  CydoTaskWaitingEvent,
+  TurnEndReason,
+} from "../protocol";
+import { CarrierWaitSection } from "./ToolCall";
 import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { browserSubmissionMessageId } from "../messageId";
@@ -764,6 +769,15 @@ const MessageView = memo(
               </details>
             </div>
           );
+        } else if (msg.subtype === "task_waiting") {
+          inner = (
+            <div class="message task-waiting" data-testid="task-waiting">
+              <CarrierWaitSection
+                waiting={(msg.rawSource as CydoTaskWaitingEvent).waiting}
+                taskLevel
+              />
+            </div>
+          );
         } else if (msg.subtype === "task_lifecycle") {
           inner = <TaskLifecycleView message={msg} />;
         } else if (msg.subtype === "control_response") {
@@ -1224,6 +1238,11 @@ export function MessageList({
 
   const rows = useMemo(() => {
     const topLevelMessages = composedMessages.filter((m) => !m.parentToolUseId);
+    const waiting = topLevelMessages.findIndex(
+      (m) => m.subtype === "task_waiting",
+    );
+    if (waiting >= 0)
+      topLevelMessages.push(...topLevelMessages.splice(waiting, 1));
     const firstUserMessage = userBeforeWindow
       ? undefined
       : topLevelMessages.find(

@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 50;
+enum protocolRevision = 51;
 
 enum WorkspaceRouteSegment : string
 {
@@ -1296,6 +1296,13 @@ struct CarrierWait
 	WaitingBatch[] batches;       /// incomplete batches, oldest first
 	WaitingQuestion[] questions;  /// open questions, by qid
 	int queued_events;            /// undelivered mailbox events this call does not take
+}
+
+/// Latest task-level CyDo wait. An empty value clears the row.
+struct CydoTaskWaitingEvent
+{
+	string type = "cydo/task_waiting";
+	CarrierWait waiting;
 }
 
 /// cydo/item_enriched — CyDo-side metadata about one agent tool call.

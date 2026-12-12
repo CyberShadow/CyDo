@@ -2564,6 +2564,26 @@ function reduceEvent(
       );
     }
 
+    case "cydo/task_waiting": {
+      const t = b.object(s);
+      t.messages = b.adopt(
+        s.messages.filter((m) => m.subtype !== "task_waiting"),
+      );
+      const { batches, questions, queued_events } = msg.waiting;
+      if (batches.length || questions.length || queued_events)
+        t.messages.push(
+          b.adopt<DisplayMessage>({
+            id: "task-waiting",
+            type: "system",
+            subtype: "task_waiting",
+            content: [],
+            rawSource: msg,
+            seq,
+          }),
+        );
+      return t;
+    }
+
     case "cydo/item_enriched":
       return reduceItemEnriched(b, s, msg, refs!.base as number | null, seq);
 
