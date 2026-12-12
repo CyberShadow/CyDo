@@ -62,7 +62,7 @@ import cydo.web.snapshots : buildAgentsList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
 	HistoryEventPipelineHost, LocalUserProvenance;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
@@ -75,7 +75,7 @@ import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
 import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
-import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
+import cydo.domain.agents.pool_selection : MemberFacts;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -92,7 +92,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 
 import cydo.agent.resolver : displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
@@ -109,17 +109,16 @@ import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection,
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
-import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
-import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	PromptTemplate, parsePromptTemplateText,
@@ -326,7 +325,11 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
-		runtimeState = new RuntimeState(configDir, RuntimeStateHost(agent => wireAgentTools(agent)));
+		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
+			wireAgentTools: agent => wireAgentTools(agent),
+			watchCustomCss: path => configWatcher.watchCustomCss(path),
+			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
+		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
 			forEachTask: (scope void delegate(ref TaskData) visit) {
@@ -434,27 +437,15 @@ class App
 					NoticePart(NoticePartKind.text, " to enable authentication."),
 				])));
 
-		runtimeState.config = loadRuntimeConfig(configDir);
+		runtimeState.loadConfig();
 		// Parse the template at startup. read_file runs on every render.
 		taskDirTemplate = parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
-		auto pools = preparePools(runtimeState.config);
+		auto pools = runtimeState.preparePools(runtimeState.config);
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = tempDir();
 		configureHeicConverter();
-		version (linux)
-		{
-			import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
-
-			const requireHost = memoryLimitingInUse(config);
-			auto probe = probeAgentScopeHost(configDir, config, requireHost);
-			runtimeState.agentScopeHost = probe.host;
-			runtimeState.pauseUnavailableReason_ = probe.reason;
-			if (probe.host.isNull)
-				infof("Agent scopes unavailable: %s", probe.reason);
-			else if (!requireHost)
-				infof("Agent scopes use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
-		}
+		version (linux) runtimeState.probeAgentScopes();
 		planUsageService.configChanged(config);
 		{
 			import ae.utils.path : findProgramDirectory;
@@ -498,9 +489,7 @@ class App
 			taskDirTemplate: () => taskDirTemplate,
 			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
 		));
-		foreach (name, ref ac; config.agents)
-			runtimeState.adoptAgent(name, runtimeState.createConfiguredAppAgent(runtimeState.config, name));
-		runtimeState.prepareNativeHistoryEnv();
+		runtimeState.createAgents();
 		initializeDraftImageService();
 		transport = new TransportAdapter(
 			webDistDir,
@@ -6833,90 +6822,22 @@ class App
 			previous.retire();
 	}
 
-	package(cydo.server) PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
-	{
-		import std.datetime : Clock;
-
-		if (runtimeState.poolAllocator is null)
-			runtimeState.poolAllocator = new PoolAllocator;
-		try
-			return runtimeState.poolAllocator.prepare(candidate.agents, Clock.currTime.toUnixTime);
-		catch (Exception e)
-			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
-	}
-
 	package(cydo.server) bool tryApplyRuntimeConfig()
 	{
-		CydoConfig candidate;
-		Nullable!AgentScopeHost candidateHost;
-		version (linux)
-			string candidatePauseUnavailableReason;
-		Agent[string] planned;
-		string[] reused;
-		PoolAllocator.PreparedConfig pools;
-		try
+		auto result = runtimeState.reload();
+		if (result.rejection !is null)
 		{
-			candidate = loadRuntimeConfig(configDir, &configWatcher.watchCustomCss);
-			taskTypeCatalog.checkAgents(name => agentMembers(candidate, name),
-				name => isConfiguredAgentName(config, name) == isConfiguredAgentName(candidate, name)
-					&& isPoolName(config, name) == isPoolName(candidate, name));
-			pools = preparePools(candidate);
-			foreach (name, ref ac; candidate.agents)
-			{
-				auto existing = runtimeState.registeredAgent(name);
-				auto old = name in config.agents;
-				if (existing && old && old.driver.value == ac.driver.value
-					&& old.sandbox.env == cast(const(string[string])) ac.sandbox.env)
-				{
-					planned[name] = existing;
-					reused ~= name;
-				}
-				else
-					planned[name] = runtimeState.createConfiguredAppAgent(candidate, name);
-			}
-			version (linux)
-			{
-				import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
-				try
-				{
-					const requireHost = memoryLimitingInUse(candidate);
-					auto probe = probeAgentScopeHost(configDir, candidate, requireHost);
-					candidateHost = probe.host;
-					candidatePauseUnavailableReason = probe.reason;
-				}
-				catch (Exception e)
-					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
-			}
-		}
-		catch (ConfigFileException e)
-		{
-			warningf("Config reload rejected; keeping the current config: %s", e.msg);
-			notices.reportLoadFailure("config", "config.yaml was not reloaded", e.msg, true);
+			notices.reportLoadFailure("config", "config.yaml was not reloaded", result.rejection, true);
 			return false;
 		}
-
-		auto jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
-		const authLifetimeChanged = candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds();
-		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
-		runtimeState.config = candidate;
-		runtimeState.nativeHistoryEnv = historyEnv;
-		runtimeState.poolAllocator.commit(pools);
-		if (jailChanged)
+		if (result.jailChanged)
 			configureHeicConverter();
-		runtimeState.agentScopeHost = candidateHost;
 		version (linux)
-		{
-			if (candidatePauseUnavailableReason != runtimeState.pauseUnavailableReason_)
-			{
-				runtimeState.pauseUnavailableReason_ = candidatePauseUnavailableReason;
-				if (runtimeState.pauseUnavailableReason_.length)
-					infof("Agent scopes unavailable: %s", runtimeState.pauseUnavailableReason_);
+			if (result.pauseUnavailableReasonChanged)
 				foreach (tid; tasks.byKey)
 					if (taskSessionRunner.sessionForTask(tid) !is null)
 						schedulePauseAvailability(tid);
-			}
-		}
-		if (authLifetimeChanged)
+		if (result.authLifetimeChanged)
 			transport.sweepAuthSessions();
 		planUsageService.configChanged(config);
 		applyConfiguredLogLevel(config.log_level);
@@ -6925,12 +6846,6 @@ class App
 		if (reloadedTaskDirTemplate != taskDirTemplate.text)
 			warningf("Config task_dir changed; restart CyDo for the new task directory template to take effect");
 
-		foreach (name; reused)
-		{
-			planned[name].setModelAliases(runtimeState.config.agents[name].model_aliases);
-			planned[name].setSystemKeyword(config.system_keyword);
-		}
-		runtimeState.replaceAgents(planned);
 		foreach (ref task; tasks)
 			configureHistoryDriver(task);
 		notices.set("config", Nullable!Notice.init);

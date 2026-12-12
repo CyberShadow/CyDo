@@ -5369,7 +5369,7 @@ version (unittest) package(cydo.server) void configureTestPool(AgentChangeFixtur
 
 	auto app = fixture.app;
 	app.runtimeState.testConfig.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude", "target"], strategy));
-	auto prepared = app.preparePools(app.runtimeState.testConfig);
+	auto prepared = app.runtimeState.preparePools(app.runtimeState.testConfig);
 	app.runtimeState.poolAllocator.commit(prepared);
 }
 
@@ -5519,7 +5519,7 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 	auto app = fixture.app;
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
 	app.runtimeState.testConfig.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
-	auto prepared = app.preparePools(app.runtimeState.testConfig);
+	auto prepared = app.runtimeState.preparePools(app.runtimeState.testConfig);
 	app.runtimeState.poolAllocator.commit(prepared);
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
