@@ -507,6 +507,7 @@ private struct HistoryEventHead
 	string type;
 	@JSONOptional string item_type, item_id, name;
 	@JSONOptional bool is_steering;
+	@JSONOptional string[] uuids;
 	mixin UserMessageOriginFields;
 	@JSONOptional JSONFragment tool_result;
 	mixin MessageTextFields;
@@ -563,6 +564,7 @@ private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
 		head.row = i;
 		history ~= head;
 	}
+	removeWithdrawnReplies(history);
 	resolveAssistantItems(history, sourcePath);
 	queue.reconcile();
 	foreach (ref event; history)
@@ -574,6 +576,86 @@ private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
 	return history.filter!(head => !head.isUserMessage || !queue.hidden(head.row)).array;
 }
 
+// Associate the transcript UUID with the same parent-scoped assistant turn
+// as the browser. The stop UUID identifies the API message and is only a fallback.
+private void removeWithdrawnReplies(ref HistoryEventHead[] history)
+{
+	import std.algorithm : any;
+
+	if (!history.any!(event => event.type == "turn/retracted"))
+		return;
+
+	struct Reply
+	{
+		string uuid;
+		size_t[] rows;
+		bool withdrawn;
+	}
+	Reply*[string] active;
+	Reply*[string] byItem;
+	Reply*[][string] byUuid;
+	Reply*[] replies;
+
+	foreach (i, ref event; history)
+	{
+		auto parent = event.parent_tool_use_id.isNull ? null : event.parent_tool_use_id.get;
+		switch (event.type)
+		{
+			case "item/started":
+				if (event.isUserMessage)
+					break;
+				auto reply = active.get(parent, null);
+				if (reply is null)
+				{
+					reply = new Reply;
+					active[parent] = reply;
+					replies ~= reply;
+				}
+				reply.rows ~= i;
+				byItem[event.item_id] = reply;
+				break;
+			case "item/delta":
+			case "item/completed":
+			case "item/abandoned":
+				if (auto reply = event.item_id in byItem)
+					(*reply).rows ~= i;
+				break;
+			case "turn/delta":
+				if (event.uuid.length)
+					if (auto reply = parent in active)
+						if ((*reply).uuid != event.uuid)
+						{
+							(*reply).uuid = event.uuid;
+							byUuid[event.uuid] ~= *reply;
+						}
+				break;
+			case "turn/stop":
+			case "turn/result":
+				if (auto reply = parent in active)
+				{
+					if (event.type == "turn/stop" && !(*reply).uuid.length && event.uuid.length)
+					{
+						(*reply).uuid = event.uuid;
+						byUuid[event.uuid] ~= *reply;
+					}
+					active.remove(parent);
+				}
+				break;
+			case "turn/retracted":
+				foreach (uuid; event.uuids)
+					foreach (reply; byUuid.get(uuid, null))
+						if (reply.uuid == uuid)
+							reply.withdrawn = true;
+				break;
+			default:
+				break;
+		}
+	}
+	foreach (reply; replies)
+		if (reply.withdrawn)
+			foreach (row; reply.rows)
+				history[row].type = null;
+}
 // Resolve text blocks in display order before the reverse context walk.
 private void resolveAssistantItems(HistoryEventHead[] history, string sourcePath)
 {
@@ -2074,4 +2156,28 @@ unittest
 	assert(context.lastMessage.length <= productionContext.finalAssistantLimit);
 	assert(!context.lastMessage.canFind("wait for feedback"));
 	assert(context.inlineSuggestions == ["review **now**", "wait for feedback"]);
+}
+
+@("Suggestion context omits the latest withdrawn Claude reply")
+unittest
+{
+	import std.algorithm : canFind;
+
+	auto history = [
+		`{"event":{"type":"item/started","item_type":"user_message","text":"Check the relay"}}`,
+		`{"event":{"type":"item/started","item_type":"text","item_id":"a","text":"Relay ready"}}`,
+		`{"event":{"type":"turn/delta","uuid":"kept"}}`,
+		`{"event":{"type":"turn/stop","uuid":"api-a"}}`,
+		`{"event":{"type":"item/started","item_type":"text","item_id":"b","text":"Withdrawn reply","parent_tool_use_id":"tool"}}`,
+		`{"event":{"type":"turn/delta","uuid":"earlier-row","parent_tool_use_id":"tool"}}`,
+		`{"event":{"type":"item/delta","item_id":"b","delta_type":"text_delta","content":" continued"}}`,
+		`{"event":{"type":"turn/delta","uuid":"kept"}}`,
+		`{"event":{"type":"turn/delta","uuid":"withdrawn","parent_tool_use_id":"tool"}}`,
+		`{"event":{"type":"turn/stop","uuid":"api-b","parent_tool_use_id":"tool"}}`,
+	];
+	assert(buildSuggestionContext(history).lastMessage == "Withdrawn reply continued");
+	auto context = buildSuggestionContext(history ~
+		`{"event":{"type":"turn/retracted","uuids":["withdrawn","unknown"]}}`);
+	assert(context.lastMessage == "Relay ready");
+	assert(!context.conversation.canFind("Withdrawn reply") && !context.conversation.canFind("continued"));
 }
