@@ -257,14 +257,31 @@ it("maps a region exactly when its HTML value is a strict prefix of the range", 
   expect(rootProvenance(input).sources.get(region!)).toBe(html);
 });
 
-it("omits the source for a region whose HTML range points past EOF", () => {
-  const input = parseRoot(":::note\n<div>x</div>\n:::\n<div>y</div>");
+it("maps the exact span of an HTML region following a directive", () => {
+  const directive = ":::note\n<div>x</div>\n:::\n";
+  const html = "<div>y</div>";
+  const input = parseRoot(directive + html);
   const [original] = input.originals.slice(-1);
-  expect(original).toMatchObject({ type: "html", value: "<div>y</div>" });
-  const { start, end } = input.ranges.get(original!)!;
-  expect(input.source.slice(start, end)).toBe("");
+  expect(original).toMatchObject({ type: "html", value: html });
+  expect(input.ranges.get(original!)).toEqual({
+    start: directive.length,
+    end: directive.length + html.length,
+  });
 
   const [region] = input.assembly.children.slice(-1);
+  expect(region).toMatchObject({ type: "htmlElement", tagName: "div" });
+  expect(rootProvenance(input).sources.get(region!)).toBe(html);
+});
+
+it("omits the source for an HTML region with an explicitly unanchored range", () => {
+  const input = parseRoot("<div>y</div>");
+  const [original] = input.originals;
+  input.ranges.set(original!, {
+    start: input.source.length + 1,
+    end: 2 * input.source.length + 1,
+  });
+
+  const [region] = input.assembly.children;
   expect(region).toMatchObject({ type: "htmlElement", tagName: "div" });
   expect(rootProvenance(input).sources.has(region!)).toBe(false);
 });

@@ -680,24 +680,18 @@ it("quotes consecutive HTML elements on one line with their original spacing", a
   expect(quoteRange(range)).toBe(source);
 });
 
-it("renders an unanchored HTML region after a directive without annotating it", async () => {
-  const root = roots.create();
-  await show(root, ":::note\n<div>x</div>\n:::\n<div>y</div>");
-  const region = root.querySelector(".markdown > div:last-child")!;
-  expect(region.textContent).toBe("y");
-  expect(region.hasAttribute("data-markdown")).toBe(false);
-});
-
-it("renders HTML after a text directive with exact or absent annotations", async () => {
-  const root = roots.create();
-  const source = ":::note\ntext\n:::\n<div>x</div>";
-  await show(root, source);
-  const markdown = root.querySelector(".markdown")!;
-  expect(markdown.querySelector(":scope > div:last-child")?.textContent).toBe(
-    "x",
-  );
-  expectExactRootAnnotations(markdown, source);
-});
+it.each(["<div>x</div>", "text"])(
+  "annotates HTML following a directive containing %s",
+  async (body) => {
+    const root = roots.create();
+    const html = "<div>y</div>";
+    await show(root, `:::note\n${body}\n:::\n${html}`);
+    const region = root.querySelector(".markdown > div:last-child")!;
+    expect(region.textContent).toBe("y");
+    expect(region.getAttribute("data-markdown")).toBe(html);
+    expect(quoteElement(region)).toBe(html);
+  },
+);
 
 it("quotes disclosures and adjacent paragraphs with normalized LF endings", async () => {
   const root = roots.create();

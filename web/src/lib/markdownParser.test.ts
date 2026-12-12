@@ -87,3 +87,20 @@ it("rejects an upstream builder that already configures inline transformers", ()
     Object.setPrototypeOf(CydoMarkedAstBuilder, original);
   }
 });
+
+it.each([
+  [":::note\nplain\n:::\n", "After"],
+  [":::note\nplain\n:::\n", "After [b][ref]."],
+  [":::note\n:::aside\nplain\n:::\n:::\n", "After"],
+] as const)(
+  "keeps a directive's tail in its own source span (%j, %j)",
+  (directive, tail) => {
+    const source = directive + tail + "\n\nThen one.";
+    const { children } = new CydoMarkedAstBuilder().parse(source);
+    expect(
+      children.map(({ position }) =>
+        source.slice(position?.start.offset, position?.end.offset),
+      ),
+    ).toEqual([directive, tail, "Then one."]);
+  },
+);
