@@ -36,6 +36,7 @@ mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.server.task_list : TaskListScope, countsAsTaskListChild, countTaskListChildren, TaskLaunchAvailability;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -244,47 +245,6 @@ package(cydo.server) string validateTaskOverrides(ref CydoConfig config, const T
 				return reject(field, e.msg);
 		}
 	return null;
-}
-
-package(cydo.server) struct TaskListScope
-{
-	int tid;
-	int parentTid;
-	string workspace;
-	string projectPath;
-}
-
-private bool countsAsTaskListChild(TaskListScope parent, TaskListScope child)
-{
-	return child.parentTid == parent.tid
-		&& parent.projectPath.length > 0
-		&& child.workspace == parent.workspace
-		&& child.projectPath == parent.projectPath;
-}
-
-package(cydo.server) size_t[int] countTaskListChildren(TaskListScope[] scopes)
-{
-	size_t[int] indexByTid;
-	size_t[int] childCounts;
-	foreach (index, taskScope; scopes)
-	{
-		enforce(taskScope.tid > 0, "Task list scope tid must be positive");
-		enforce((taskScope.tid in indexByTid) is null,
-			"Task list scopes must not contain duplicate tids");
-		indexByTid[taskScope.tid] = index;
-		childCounts[taskScope.tid] = 0;
-	}
-
-	foreach (child; scopes)
-	{
-		auto parentIndex = child.parentTid in indexByTid;
-		if (parentIndex is null)
-			continue;
-		auto parent = scopes[*parentIndex];
-		if (countsAsTaskListChild(parent, child))
-			childCounts[parent.tid]++;
-	}
-	return childCounts;
 }
 
 class App
@@ -2948,13 +2908,6 @@ class App
 		if (td.status == TaskStatus.importable)
 			return taskLaunchAvailability(td).importDestinations.get.length == 0 ? outsideWorkspaceReason : null;
 		return taskCreationRefusal(td.workspace, td.projectPath);
-	}
-
-	private struct TaskLaunchAvailability
-	{
-		bool nonOfferBrowseOnly;
-		Nullable!(string[]) importDestinations;
-		string importUnavailableReason;
 	}
 
 	package(cydo.server) TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false,

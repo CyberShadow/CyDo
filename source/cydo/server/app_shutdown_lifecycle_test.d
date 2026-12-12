@@ -166,6 +166,7 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
 import cydo.server.app_test_support;
+import cydo.server.task_list : countTaskListChildren;
 
 @("compaction triggers use the translated event type and status")
 unittest
@@ -871,26 +872,6 @@ unittest
 		error = jsonParse!ErrorMessage(socket.sent[3]);
 		assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
 	}
-}
-
-unittest
-{
-	auto childCounts = countTaskListChildren([
-		TaskListScope(1, 0, "main", "/repo"),
-		TaskListScope(2, 1, "main", "/repo"),
-		TaskListScope(3, 2, "main", "/repo"),
-		TaskListScope(4, 1, "main", "/other-project"),
-		TaskListScope(5, 1, "other", "/repo"),
-		TaskListScope(6, 0, "main", ""),
-		TaskListScope(7, 6, "main", ""),
-		TaskListScope(8, 1, "main", "/repo"),
-	]);
-	assert(childCounts[1] == 2,
-		"Only same-workspace, same-project direct children count");
-	assert(childCounts[2] == 1, "Grandchildren count only for their direct parent");
-	assert(childCounts[6] == 0, "Parents without a project do not advertise children");
-	assert(childCounts[3] == 0 && childCounts[4] == 0 && childCounts[5] == 0
-		&& childCounts[7] == 0 && childCounts[8] == 0);
 }
 
 @("Task snapshots, updates and reloads handle directory failure rows 7, 9, 12 and 15")
