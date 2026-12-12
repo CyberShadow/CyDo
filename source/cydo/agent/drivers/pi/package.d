@@ -92,6 +92,7 @@ final class PiAgent : Agent
 		return TaskCapabilities(
 			send: true, interrupt: true, stop: true, resume: true, draft: true,
 			configure: true, respond: true, manage: true, ask_target: true,
+			background_tool_call: true,
 		);
 	}
 	@property bool supportsLiveModelChange() { return true; }

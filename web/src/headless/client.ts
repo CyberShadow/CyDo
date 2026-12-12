@@ -499,6 +499,10 @@ export class HarnessClient {
     return correlation_id;
   }
 
+  backgroundToolCall(tid: number, toolUseId: string) {
+    this.send({ type: "background_tool_call", tid, tool_use_id: toolUseId });
+  }
+
   compactTask(tid: number, instructions?: string) {
     this.send({ type: "compact_task", tid, instructions });
   }

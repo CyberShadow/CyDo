@@ -3361,10 +3361,15 @@ class App
 		{
 			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 		}
+		if (auto call = liveToolCalls.admittedCall(tid, json.tool_use_id))
+		{
+			if (auto reason = workflowTools.backgroundCarrier(tid, call))
+				refuse(reason);
+			return;
+		}
 		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
 		if (claude is null)
-			return ws.send(Data(toJson(ErrorMessage("error",
-				"Only tool calls in a running Claude session can be moved to the background", tid)).representation));
+			return refuse("This tool call cannot be moved to the background");
 		claude.backgroundToolCall(json.tool_use_id).then((bool backgrounded) {
 			if (!backgrounded)
 				refuse("The tool call is no longer running in the foreground");

@@ -2692,8 +2692,8 @@ unittest
 	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend,
 		A.background_tool_call, A.fork, A.undo, A.edit_message, A.edit_raw_event];
 	enum common = [A.send, A.interrupt, A.stop, A.resume, A.fork, A.undo,
-		A.draft, A.configure, A.respond, A.approve_retry, A.manage, A.ask_target];
-	enum claudeExtra = [A.edit_message, A.edit_raw_event, A.unsend, A.background_tool_call];
+		A.draft, A.configure, A.respond, A.approve_retry, A.manage, A.ask_target, A.background_tool_call];
+	enum claudeExtra = [A.edit_message, A.edit_raw_event, A.unsend];
 	enum fallback = [A.manage, A.configure];
 
 	void verify(AgentDriver driver, Mapping mapping, Alias change)

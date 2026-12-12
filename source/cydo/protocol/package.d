@@ -373,6 +373,7 @@ struct TaskCapabilities
 	bool promote;
 	bool ask_target;
 	bool file_revert;
+	@WireSemantics("The user may move an eligible running tool call to the background, including a correlated CyDo call waiting for mailbox results.")
 	bool background_tool_call;
 	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, background tool calls, retry approval and file reverts.")
 	@JSONOptional bool actions_paused;
@@ -1551,6 +1552,7 @@ enum WsRequestType : string
 	unpause = "unpause",
 	interrupt = "interrupt",
 	unsend_message = "unsend_message",
+	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
 	background_tool_call = "background_tool_call",
 	compact_task = "compact_task",
 	close_stdin = "close_stdin",

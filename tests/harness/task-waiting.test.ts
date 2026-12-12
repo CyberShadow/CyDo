@@ -5,7 +5,12 @@ import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
-import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
+import {
+  extractResultText,
+  getCydoTaskResultItems,
+  parseCydoTaskResult,
+} from "../../web/src/toolResultFields";
+import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import { currentMessageList } from "../lib/rendered-fixtures";
 import {
@@ -387,4 +392,125 @@ harnessTest(
       writeFileSync(gate, "");
     }
   },
+);
+
+// Antigravity MCP calls carry no item ID, so a call cannot be addressed.
+harnessTest(
+  "Backgrounding a blocked Task delivers child results after the turn",
+  {
+    except: ["agy"],
+    because:
+      "Antigravity MCP calls carry no item ID, so a call cannot be addressed.",
+  },
+  async ({ client, agentType, backend }) => {
+    const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
+    const parent = await client.createTask(
+      agentType,
+      `call task research run held-question gate ${gate}`
+    );
+    try {
+      const { child, block } = await client.waitFor(
+        "child is running and the Task call has a waiting enrichment",
+        () => {
+          const task = client.tasks.get(parent);
+          const child = client
+            .childTids(parent, "subtask")
+            .find((tid) => client.tasks.get(tid)?.isProcessing);
+          if (!task || child === undefined) return;
+          const block = client.toolBlocks(parent, "cydo:Task").find((item) => {
+            const key = task.itemIdMap.get(item.itemId);
+            return (
+              !item.result &&
+              key !== undefined &&
+              task.itemEnrichments.get(key)?.waiting !== undefined
+            );
+          });
+          return block && { child, block };
+        }
+      );
+      if (agentType === "claude") assert.equal(block.nativeTask, undefined);
+
+      client.backgroundToolCall(parent, block.itemId);
+      const result = await client.waitFor(
+        "backgrounded Task result",
+        () =>
+          client
+            .toolBlocks(parent, "cydo:Task")
+            .find((item) => item.itemId === block.itemId)?.result
+      );
+      assert.ok(!result.isError);
+      const items = getCydoTaskResultItems(result);
+      assert.ok(items);
+      assert.equal(items.length, 1);
+      const [outcome] = items;
+      assert.ok(outcome && typeof outcome === "object" && "note" in outcome);
+      assert.deepEqual(outcome, {
+        tasks: [child],
+        status: "running",
+        note: outcome.note,
+      });
+      assert.equal(typeof outcome.note, "string");
+      assert.match(
+        String(outcome.note),
+        /^This call was manually backgrounded by the user\./
+      );
+      const raw = extractResultText(result.content);
+      assert.ok(raw);
+      assert.doesNotMatch(raw, /"incoming_event"/);
+
+      await client.waitFor(
+        "parent turn finishes before the child is released",
+        () =>
+          events(client, parent).some((event) => event.type === "turn/result")
+      );
+      assert.equal(client.tasks.get(child)?.isProcessing, true);
+      const waiting = messageListView(client, parent).locator(waitingRow);
+      await expect(waiting).toHaveCount(1);
+
+      const cursor = client.frames.length;
+      writeFileSync(gate, "");
+      const message = await client.waitForOne("Sub-task results", () =>
+        client.systemMessages(parent, "Sub-task results")
+      );
+      const body = canonicalUserTextFromDisplayMessage(message);
+      const payload = /<task_results>\n([\s\S]*?)\n<\/task_results>/.exec(
+        body
+      )?.[1];
+      assert.ok(payload);
+      assert.ok(
+        parseCydoTaskResult(payload)?.some(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            "tid" in item &&
+            item.tid === child &&
+            "summary" in item &&
+            item.summary === "Done."
+        ),
+        body
+      );
+      await client.waitFor("parent processes the sub-task results", () =>
+        events(client, parent, cursor).some(
+          (event) => event.type === "turn/result"
+        )
+      );
+      assert.equal(client.systemMessages(parent, "Sub-task results").length, 1);
+      assert.equal(
+        client.toolBlocks(parent, "cydo:Task").filter((item) => item.result)
+          .length,
+        1
+      );
+
+      const refused = client.expectServerError(
+        parent,
+        agentType === "claude"
+          ? "The tool call is no longer running in the foreground"
+          : "This tool call cannot be moved to the background"
+      );
+      client.backgroundToolCall(parent, block.itemId);
+      await refused;
+    } finally {
+      writeFileSync(gate, "");
+    }
+  }
 );

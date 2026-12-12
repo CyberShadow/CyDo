@@ -131,7 +131,7 @@ struct ResourceLiveState
 enum wholeSessionCapabilities = TaskCapabilities(
 	send: true, interrupt: true, stop: true, resume: true, fork: true,
 	undo: true, draft: true, configure: true, respond: true, manage: true,
-	ask_target: true);
+	ask_target: true, background_tool_call: true);
 
 /// Describes an agent type: its sandbox requirements, git identity,
 /// and how to create sessions. Separates agent metadata from

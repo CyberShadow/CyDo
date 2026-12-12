@@ -18,9 +18,11 @@ TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive 
 
 unittest
 {
+	import cydo.agent.drivers.agy : AgyAgent;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.drivers.pi : PiAgent;
 
 	TaskData task;
 	task.status = TaskStatus.completed;
@@ -28,7 +30,7 @@ unittest
 	const common = TaskCapabilities(
 		send: true, interrupt: true, stop: true, resume: true, fork: true,
 		undo: true, draft: true, configure: true, respond: true, manage: true,
-		ask_target: true,
+		ask_target: true, background_tool_call: true,
 	);
 
 	TaskCapabilities claude = common;
@@ -36,7 +38,6 @@ unittest
 	claude.edit_raw_event = true;
 	claude.unsend = true;
 	claude.file_revert = true;
-	claude.background_tool_call = true;
 	assert(taskCapabilities(task, new ClaudeCodeAgent()) == claude, "Claude whole session");
 
 	assert(taskCapabilities(task, new CodexAgent()) == common, "Codex whole session");
@@ -44,6 +45,8 @@ unittest
 	TaskCapabilities copilot = common;
 	copilot.edit_raw_event = true;
 	assert(taskCapabilities(task, new CopilotAgent()) == copilot, "Copilot whole session");
+	assert(taskCapabilities(task, new PiAgent()).background_tool_call, "Pi whole session");
+	assert(!taskCapabilities(task, new AgyAgent()).background_tool_call, "Antigravity whole session");
 }
 
 @("Codex child capabilities use the native running projection")

@@ -193,6 +193,21 @@ final class LiveToolCalls
 		return call;
 	}
 
+	LiveToolCall admittedCall(int tid, string itemId)
+	{
+		auto session = scopes_.get(tid, null);
+		if (session is null || itemId.length == 0)
+			return null;
+		LiveToolCall found;
+		foreach (call; session.admitted)
+			if (call.itemId_ == itemId && !call.cancellation_.cancelled)
+			{
+				assert(found is null, "Duplicate admitted tool call ID");
+				found = call;
+			}
+		return found;
+	}
+
 	void settle(LiveToolCall call)
 	{
 		import std.algorithm.mutation : remove;
@@ -252,6 +267,29 @@ version (unittest) private final class LiveToolCallsFixture
 	{
 		return calls.register(1, "x", new ToolCallCancellation);
 	}
+}
+
+@("Only an admitted and uncancelled call can be addressed by its item ID")
+unittest
+{
+	auto f = new LiveToolCallsFixture;
+	f.calls.openTask(1);
+	f.calls.openTask(2);
+	auto call = f.registerX();
+	auto uncorrelated = f.calls.register(1, "", new ToolCallCancellation, true);
+	assert(f.calls.admittedCall(1, "x") is call);
+	assert(f.calls.admittedCall(2, "x") is null);
+	assert(f.calls.admittedCall(1, "") is null);
+
+	f.calls.settle(call);
+	assert(f.calls.admittedCall(1, "x") is null);
+
+	auto cancelled = f.calls.register(1, "cancelled", new ToolCallCancellation);
+	assert(f.calls.admittedCall(1, "cancelled") is cancelled);
+	f.calls.abandonToolCalls(1);
+	assert(f.calls.admittedCall(1, "cancelled") is null);
+	f.calls.settle(cancelled);
+	f.calls.settle(uncorrelated);
 }
 
 // A live start already in history allows immediate publication.

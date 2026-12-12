@@ -115,7 +115,6 @@ class ClaudeCodeAgent : Agent
 		caps.edit_raw_event = true;
 		caps.unsend = true;
 		caps.file_revert = true;
-		caps.background_tool_call = true;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()

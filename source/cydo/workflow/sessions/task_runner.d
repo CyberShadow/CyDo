@@ -6632,7 +6632,7 @@ unittest
 
 	runner.removeSession(task.tid);
 	assert(runner.taskAgent(task.tid) is codex);
-	assert(!taskCapabilities(task, codex).background_tool_call);
+	assert(taskCapabilities(task, codex).background_tool_call);
 	assert(snapshots == 1 && historyUpdates == 1);
 }
 
