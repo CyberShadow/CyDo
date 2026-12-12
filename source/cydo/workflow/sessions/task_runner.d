@@ -719,7 +719,7 @@ class TaskSessionRunner
 	package(cydo) struct PendingDiskExit
 	{
 		ulong token;
-		ulong generation;
+		ulong lineage;
 		TaskStatus status;
 		int exitCode;
 		SharedTmpRuns.Run sharedTmpRun;
@@ -850,7 +850,7 @@ class TaskSessionRunner
 	{
 		auto task = host_.getTask(tid);
 		return task !is null
-			&& task.history.generation == pending.generation
+			&& task.history.lineage == pending.lineage
 			&& task.status == pending.status
 			&& sessionForTask(tid) is null && !task.processQueue.alivePending
 			&& host_.hasLiveBatchOwner(tid);
@@ -1387,8 +1387,9 @@ class TaskSessionRunner
 		return session !is null && session.alive;
 	}
 
-	/// A mapped session owns history until its exit settles. The live binding
-	/// confirms which native history it owns.
+	/// A mapped session owns history until it is unmapped at exit. Work that
+	/// outlives the mapping, such as a pending exit settlement, holds no history
+	/// and keys on the lineage.
 	HistoryOwner historyOwner(int tid)
 	{
 		auto session = sessionForTask(tid);
@@ -3378,7 +3379,7 @@ public:
 					token = ++nextDiskGateToken_;
 					diskExitPending = true;
 					beginDiskExit(tid, PendingDiskExit(token,
-						current.history.generation, current.status, exitCode, sharedTmpRun));
+						current.history.lineage, current.status, exitCode, sharedTmpRun));
 				}, (void delegate(SharedTmpExclusivity) finish) {
 					auto pending = tid in pendingDiskExits_;
 					if (pending is null || pending.token != token)

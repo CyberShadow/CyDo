@@ -1452,7 +1452,19 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (overlappingSubtask)
 					startOverlappingSession(true);
 				assert(diskEvaluation.usage.totalBytes >= 10_485_760
-					|| staleMode.length == 0);
+					|| staleMode.length == 0 || staleMode == "cache-reload");
+				if (staleMode == "cache-reload")
+				{
+					import cydo.domain.tasks.model : Watermark;
+					assert(runner.hasPendingDiskExit(1));
+					tasks[1].history.reload(Watermark.none());
+					pendingScan.fulfill(diskEvaluation);
+					socketManager.loop();
+					assert(deliveries == 1);
+					assert(tasks[1].status == TaskStatus.completed);
+					assert(!runner.hasPendingDiskExit(1));
+					return;
+				}
 				if (staleMode == "relaunch")
 				{
 					runner.resumeTask(1).ignoreResult();
@@ -1475,7 +1487,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					runner.killTask(1);
 					assert(!runner.taskCanKill(1));
 				}
-				else if (staleMode == "generation" || staleMode == "generation-reject")
+				else if (staleMode == "lineage" || staleMode == "lineage-reject")
 				{
 					import cydo.domain.tasks.model : Watermark;
 					tasks[1].history.reset(Watermark.none());
@@ -1516,7 +1528,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(deliveries == 0 && retries == 0 && failedDeliveries == 0);
 					if (staleMode != "removal")
 						assert(tasks[1].status == beforeStatus);
-					if (staleMode == "generation" || staleMode == "generation-reject"
+					if (staleMode == "lineage" || staleMode == "lineage-reject"
 						|| staleMode == "consumer")
 					{
 						assert(!runner.taskCanKill(1));
@@ -2068,10 +2080,10 @@ unittest
 unittest
 {
 	auto gitEnv = testGitEnvironment();
-	foreach (mode; ["generation", "generation-reject", "consumer"])
+	foreach (mode; ["lineage", "lineage-reject", "consumer"])
 		assertYieldGateRunnerCase(gitEnv, "pause-disk-stale-" ~ mode,
 			true, true, false, 0, false, false, false, highDisk: true, deferredScan: true,
-			staleMode: mode, rejectScan: mode == "generation-reject", probePause: true);
+			staleMode: mode, rejectScan: mode == "lineage-reject", probePause: true);
 }
 
 @("Unpause settles a buffered disk retry failure exactly once")
@@ -2140,11 +2152,11 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	foreach (mode; ["relaunch", "archive", "removal", "stop", "generation", "consumer", "goal-alive"])
+	foreach (mode; ["relaunch", "archive", "removal", "stop", "lineage", "consumer", "goal-alive"])
 		assertYieldGateRunnerCase(gitEnv, "disk-stale-" ~ mode, true, true, false, 0,
 			false, false, false, false, true, true, mode);
-	assertYieldGateRunnerCase(gitEnv, "disk-stale-generation-rejection", true, true, false, 0,
-		false, false, false, false, true, true, "generation-reject", true);
+	assertYieldGateRunnerCase(gitEnv, "disk-stale-lineage-rejection", true, true, false, 0,
+		false, false, false, false, true, true, "lineage-reject", true);
 	assertYieldGateRunnerCase(gitEnv, "disk-stop-rejected-late-scan", true, true, false, 0,
 		false, false, false, false, true, true, "stop-reject", true);
 	assertYieldGateRunnerCase(gitEnv, "disk-scan-rejection", true, true, false, 0,
@@ -2346,6 +2358,14 @@ unittest
 unittest
 {
 	assertHeldClosedInputBatch(HeldClosedInput.heldResult);
+}
+
+@("A pending disk exit settles after a history cache reload")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk-cache-reload", true, true, false, 0,
+		false, false, false, deferredScan: true, staleMode: "cache-reload");
 }
 
 @("a clean child exit fails and releases its shared temporary run when scan setup throws")
