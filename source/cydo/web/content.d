@@ -273,7 +273,7 @@ private string renderSourceLink(int tid, string path, string message)
 string renderWrapperDisabled(int tid, string path)
 {
 	return renderSourceLink(tid, path,
-		"Rendering HTML/SVG is disabled for this address. Set <code>CYDO_CONTENT_HOST</code> (see README).");
+		"Rendering HTML/SVG is disabled for this address. Set <code>CYDO_CONTENT_HOST</code> (see docs/deployment.md in the CyDo repository).");
 }
 
 string renderWrapperUnavailable(int tid, string path, string reason)

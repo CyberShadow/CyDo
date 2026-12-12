@@ -641,7 +641,7 @@ EOF
           # The unit, with ExecStart already pointing into the store: `nix
           # build` is what updates it. The out-link is the build's GC root,
           # and the unit is linked through it, so the link never changes.
-          # README.md ("Running as a user service") has the commands.
+          # docs/deployment.md ("Running as a systemd user service") has the commands.
           #
           # The out-link also carries bin/cydo, the CLI for the same build
           # (`cydo passwd`, `cydo init`).
