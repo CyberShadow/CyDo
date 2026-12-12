@@ -519,6 +519,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
+	void delegate(int tid, TranslatedEvent ev) appendTaskEvent;
 	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
 	int[] delegate(int owner) codexRunResources;
 	void delegate(int tid, NativeRunView view) applyNativeRun;
@@ -703,6 +704,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
 	if (host.codexRunResources is null)
 		host.codexRunResources = delegate int[](int) { return null; };
+	if (host.appendTaskEvent is null)
+		host.appendTaskEvent = host.broadcastTask;
 	return host;
 }
 
@@ -4022,7 +4025,7 @@ private:
 					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
 				TaskNotificationChange.preserve);
 		if (report.translated.length > 0)
-			host_.broadcastTask(tid, report);
+			host_.appendTaskEvent(tid, report);
 		else
 			publishLaunchFailure(tid, subject, body);
 		host_.recordChildTerminal(tid);

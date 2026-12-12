@@ -1632,6 +1632,17 @@ class HistoryEventPipeline
 		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
+	/// An event CyDo emits about the task outside any session's output.
+	/// No durable source reproduces it, so it survives reloads.
+	void appendTaskEvent(int tid, TranslatedEvent ev)
+	{
+		import std.datetime : Clock;
+
+		if (ev.ts == AbsTime.init)
+			ev.ts = AbsTime(Clock.currStdTime);
+		appendAndBroadcastTaskEvent(tid, ev, retention: HistoryEventRetention.task);
+	}
+
 	void appendTaskDiagnostic(int tid, string subject, string body)
 	{
 		appendDiagnostic(tid, subject, body, HistoryEventRetention.task);
@@ -1871,7 +1882,7 @@ class HistoryEventPipeline
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
 			: td.history.appendLive(historyData, ev.raw, base,
-				taskDiagnostic: retention == HistoryEventRetention.task
+				retained: retention == HistoryEventRetention.task
 					|| (retention == HistoryEventRetention.inferred && event.type == "cydo/task_diagnostic"));
 
 		if (seq != cast(size_t) -1)
@@ -4319,6 +4330,29 @@ unittest
 	finishEnrichmentHistoryRead(fixture, []);
 	assert(fixture.task.history.length == 1);
 	assert(historyEvent(fixture.task.history[0]) == diagnostic);
+}
+
+@("A task stderr event survives reloading driver history until the lineage resets")
+unittest
+{
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = fixture.tid;
+	enum stderr = `{"type":"process/stderr","text":"task operation failed"}`;
+	pipeline.whenHistoryLoaded(tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+	pipeline.appendTaskEvent(tid, TranslatedEvent(stderr, null));
+
+	fixture.task.history.reload(Watermark.driverServed());
+	pipeline.whenHistoryLoaded(tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+	assert(fixture.task.history.length == 1);
+	assert(historyEvent(fixture.task.history[0]) == stderr);
+
+	fixture.task.history.reset(Watermark.driverServed());
+	pipeline.whenHistoryLoaded(tid, () {});
+	finishEnrichmentHistoryRead(fixture, []);
+	assert(fixture.task.history.length == 0);
 }
 
 @("History replay adds the stored sequence to an unconfirmed user envelope")

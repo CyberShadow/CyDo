@@ -1222,7 +1222,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import core.stdc.errno : ENOENT;
 	import core.stdc.string : strerror;
 	import std.algorithm : canFind, startsWith;
-	import std.file : rmdirRecurse;
+	import std.file : rmdirRecurse, write;
 	import std.format : format;
 	import std.string : fromStringz;
 	import std.uuid : randomUUID;
@@ -1235,8 +1235,10 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.domain.tasks.history_operations : HistoryOperations;
 	import cydo.web.snapshots : buildTaskEntry;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
-	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
+	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope, watermarkFromPath;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
+	import cydo.agent.contract : HistoryAccess, TaskHistoryResolutionKind;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost;
 
 	auto scratch = TestDir("tr");
@@ -1290,13 +1292,23 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	int startupHistoryResets;
 	int historyUnsubscriptions;
 	int historyReloads;
+	auto historyResolution = TaskHistoryResolution.noSession();
+	if (resumeId.length && startupReport.translated.length)
+	{
+		auto path = buildPath(root, "resumed.jsonl");
+		write(path, "");
+		historyResolution = TaskHistoryResolution.access(
+			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, path));
+	}
 	task.history.reset(Watermark.none());
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: runner.host_.getTask,
 		planBroadcast: (int tid, TranslatedEvent event) => HistoryBroadcastPlan.init,
 		sendToSubscribed: &hub.sendToSubscribed,
 		subscribe: &hub.subscribe,
-		resolveTaskHistory: (int tid) => TaskHistoryResolution.noSession(),
+		resolveTaskHistory: (int tid) => historyResolution,
+		historyOperations: (int tid, Agent agent) => HistoryOperations.init,
+		broadcastHistoryOperations: (int tid) {},
 		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
 		sendReplaySupplementalState: (WebSocketAdapter ws, int tid) {},
 		onHistorySubscribed: (int tid) {},
@@ -1338,6 +1350,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		transitionTask = &lifecycle.transitionTask;
 		transitionTaskFrom = &lifecycle.transitionTask;
 		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
+		appendTaskEvent = &historyPipeline.appendTaskEvent;
 
 		unsubscribeTaskHistorySubscribers = (int tid) { historyUnsubscriptions++; hub.unsubscribeAll(tid); };
 		recordChildTerminal = (int tid) {
@@ -1474,18 +1487,32 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(task.history.length == 0);
 		return;
 	}
-	historyPipeline.handleRequestHistory(ws, 1);
-	assert(ws.sent.length == 4);
-	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
-	assert(jsonParse!TaskHistoryEndMessage(ws.sent[3]).type == "task_history_end");
-	assert(parseRawTaskEnvelope(ws.sent[2]).event ==
-		parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event);
-	assert(task.history.length == 1);
-	auto replayEvent = parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event;
+	string replayOnlyEvent()
+	{
+		auto start = ws.sent.length;
+		historyPipeline.handleRequestHistory(ws, 1);
+		auto frames = ws.sent[start .. $];
+		assert(frames.length == (historyResolution.kind == TaskHistoryResolutionKind.access ? 4 : 3));
+		assert(jsonParse!TaskHistoryStartMessage(frames[0]).type == "task_history_start");
+		assert(jsonParse!TaskHistoryEndMessage(frames[$ - 1]).type == "task_history_end");
+		assert(task.history.length == 1);
+		auto event = parseRawTaskEnvelope(frames[1]).event;
+		assert(event == parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event);
+		return event;
+	}
+	auto replayEvent = replayOnlyEvent();
 	if (startupReport.translated.length)
 	{
 		assert(replayEvent == startupReport.translated);
 		assert(task.history.rawAt(0) == startupReport.raw);
+		if (resumeId.length)
+		{
+			task.history.reload(watermarkFromPath(historyResolution.requireAccess().path));
+			assert(!task.history.isLoaded);
+			hub.unsubscribeAll(1);
+			assert(replayOnlyEvent() == startupReport.translated);
+			assert(task.history.rawAt(0) == startupReport.raw);
+		}
 		return;
 	}
 	static struct Diagnostic
@@ -1533,6 +1560,17 @@ unittest
 		`{"type":"turn/result","startup_failure_reason":"proxy_invalid"}`,
 		`{"type":"result","startup_failure_reason":"proxy_invalid"}`);
 	testStartupFailureAtExit(null, TaskStatus.pending,
+		startupFailure: "Claude refused to start (proxy_invalid): Invalid proxy URL",
+		startupReport: report);
+}
+
+@("A resumed Claude startup refusal is replayed once after history reload")
+unittest
+{
+	auto report = TranslatedEvent(
+		`{"type":"turn/result","startup_failure_reason":"proxy_invalid"}`,
+		`{"type":"result","startup_failure_reason":"proxy_invalid"}`);
+	testStartupFailureAtExit("existing-session", TaskStatus.active,
 		startupFailure: "Claude refused to start (proxy_invalid): Invalid proxy URL",
 		startupReport: report);
 }

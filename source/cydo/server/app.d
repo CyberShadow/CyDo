@@ -875,14 +875,7 @@ class App
 			broadcastTitleUpdate: &broadcastTitleUpdate,
 			broadcastSuggestionsUpdate: &broadcastSuggestionsUpdate,
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
-			emitTitleGenerationFailure: (int tid, string text) {
-				import ae.utils.json : toJson;
-				import cydo.protocol : ProcessStderrEvent;
-
-				ProcessStderrEvent ev;
-				ev.text = text;
-				historyPipeline.broadcastTask(tid, TranslatedEvent(toJson(ev), null));
-			},
+			emitTitleGenerationFailure: &emitTitleGenerationFailure,
 			devMode: () => config.dev_mode,
 			suggestionDebugRoot: () {
 				import ae.sys.paths : getDataDir;
@@ -931,6 +924,7 @@ class App
 			broadcastTask: (int tid, TranslatedEvent ev) {
 				historyPipeline.broadcastTask(tid, ev);
 			},
+			appendTaskEvent: &historyPipeline.appendTaskEvent,
 			discoverResource: &discoverLiveResourceTask,
 			codexRunResources: &codexRunResources,
 			applyNativeRun: &applyNativeRun,
@@ -6709,6 +6703,16 @@ class App
 		event.subject = subject;
 		event.body = body;
 		return toJson(event);
+	}
+
+	package(cydo.server) void emitTitleGenerationFailure(int tid, string text)
+	{
+		import ae.utils.json : toJson;
+		import cydo.protocol : ProcessStderrEvent;
+
+		ProcessStderrEvent ev;
+		ev.text = text;
+		historyPipeline.appendTaskEvent(tid, TranslatedEvent(toJson(ev), null));
 	}
 
 	private void broadcastTitleUpdate(int tid, string title)
