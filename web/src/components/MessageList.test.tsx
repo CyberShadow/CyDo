@@ -799,45 +799,45 @@ describe("MessageList parse-error rendering", () => {
     expect(noIdentity).not.toContain("undo-btn");
   });
 
-  it("puts assistant undo before the response and fork after it", () => {
-    const assistant: DisplayMessage = {
-      id: "a",
-      type: "assistant",
-      content: [],
-      seq: 9,
-    };
-    const render = (checkpointUuid?: string) =>
-      renderToString(
-        <MessageListWithTaskLinks
-          taskTid={1}
-          messages={[assistant]}
-          replacementEvents={
-            new Map([
-              [
-                9,
-                {
-                  type: "turn/stop",
-                  history_boundary: {
-                    anchor: "line:9",
-                    kind: "agent_turn",
-                    checkpoint_uuid: checkpointUuid,
-                  },
+  const renderAssistantWithActions = (
+    checkpointUuid?: string,
+    retracted = false,
+  ) =>
+    renderToString(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={[
+          { id: "a", type: "assistant", content: [], seq: 9, retracted },
+        ]}
+        replacementEvents={
+          new Map([
+            [
+              9,
+              {
+                type: "turn/stop",
+                history_boundary: {
+                  anchor: "line:9",
+                  kind: "agent_turn",
+                  checkpoint_uuid: checkpointUuid,
                 },
-              ],
-            ])
-          }
-          historyOperations={{
-            fork: { agent_turn: "jsonl" },
-            undo: { agent_turn: "jsonl" },
-          }}
-          blocks={new Map()}
-          isProcessing={false}
-          bandStatus=""
-          onFork={() => {}}
-          onUndo={() => {}}
-        />,
-      );
-    const html = render();
+              },
+            ],
+          ])
+        }
+        historyOperations={{
+          fork: { agent_turn: "jsonl" },
+          undo: { agent_turn: "jsonl" },
+        }}
+        blocks={new Map()}
+        isProcessing={false}
+        bandStatus=""
+        onFork={() => {}}
+        onUndo={() => {}}
+      />,
+    );
+
+  it("puts assistant undo before the response and fork after it", () => {
+    const html = renderAssistantWithActions();
     const bottomRow = html.indexOf("message-actions-bottom");
     expect(bottomRow).toBeGreaterThan(0);
     expect(html.slice(0, bottomRow)).toContain("undo-btn");
@@ -850,12 +850,26 @@ describe("MessageList parse-error rendering", () => {
     expect(html).toContain(
       'aria-label="Undo this response and later history, retaining its prompt"',
     );
-    const checkpoint = render("checkpoint");
+    const checkpoint = renderAssistantWithActions("checkpoint");
     expect(checkpoint).toContain(
       'title="Undo this response and later history, retaining its prompt (file checkpoint available)"',
     );
     expect(checkpoint).toContain(
       'aria-label="Undo this response and later history, retaining its prompt (file checkpoint available)"',
+    );
+  });
+
+  it("hides fork and undo on a withdrawn assistant response with a boundary", () => {
+    const available = renderAssistantWithActions();
+    expect(available).toContain('title="Fork session after this point"');
+    expect(available).toContain(
+      'title="Undo this response and later history, retaining its prompt"',
+    );
+    const withdrawn = renderAssistantWithActions(undefined, true);
+    expect(withdrawn).toContain("retracted-message");
+    expect(withdrawn).not.toContain('title="Fork session after this point"');
+    expect(withdrawn).not.toContain(
+      'title="Undo this response and later history, retaining its prompt"',
     );
   });
 

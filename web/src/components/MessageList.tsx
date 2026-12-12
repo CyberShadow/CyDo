@@ -1264,8 +1264,12 @@ export function MessageList({
       return {
         msg,
         boundary,
-        isForkable: !!operationKind && !!historyOperations?.fork[operationKind],
+        isForkable:
+          !msg.retracted &&
+          !!operationKind &&
+          !!historyOperations?.fork[operationKind],
         isUndoable:
+          !msg.retracted &&
           !!operationKind &&
           !!historyOperations?.undo[operationKind] &&
           !(
