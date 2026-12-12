@@ -2731,11 +2731,12 @@ it("keeps five panes mounted when only the scrolled-up pane is old enough to evi
     pendingIdle,
     runIdle,
     scroll,
-    visitOtherTasks,
+    visitLoadedTask,
   } = await mountPaneCapApp();
   await scroll(tid, -2);
+  await visitLoadedTask(backgroundTid);
   await advance(1000);
-  await visitOtherTasks();
+  for (const id of paneTaskIds.slice(2, 5)) await visitLoadedTask(id);
 
   await advance(defaultUnrenderAfter - 1000);
   if (pendingIdle.size) await runIdle();
@@ -2907,7 +2908,8 @@ it("flushes a pending composer draft save on eviction", async () => {
       performance: {
         rendered_tasks: {
           target: 4,
-          unrender_after_ms: defaultUnrenderAfter,
+          // Evict after leaving the pane while its draft save is still pending.
+          unrender_after_ms: idleDelay,
           idle_delay_ms: idleDelay,
         },
       },
@@ -2915,7 +2917,6 @@ it("flushes a pending composer draft save on eviction", async () => {
   });
   const composer = () =>
     pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea");
-  await advance(defaultUnrenderAfter);
   const text = "Draft awaiting its debounce";
   await act(() => {
     // Leave the composer unfocused so switching does not flush on blur.

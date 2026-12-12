@@ -132,6 +132,9 @@ export function useMountedPanes(
     for (const uuid of activeUuids) {
       if (!previousActive.current.includes(uuid)) lastVisits.set(uuid, now);
     }
+    for (const uuid of previousActive.current) {
+      if (!activeUuids.includes(uuid)) lastVisits.set(uuid, now);
+    }
     previousActive.current = activeUuids;
     for (const uuid of lastVisits.keys()) {
       if (!isEligible(uuid)) lastVisits.delete(uuid);
