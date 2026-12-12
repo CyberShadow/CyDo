@@ -21,6 +21,9 @@ nix develop -ic dub build                          # Build backend → build/cyd
 nix develop -ic env -C web npm ci                  # Install frontend deps
 nix develop -ic env -C web npm run build           # Build frontend → web/dist/
 nix develop -ic dub run                            # Build + run backend (serves on :3940)
+nix develop -ic build/cydo init                    # First run: write commented ~/.config/cydo config
+nix develop -ic build/cydo passwd                  # Set the sign-in password
+nix develop -ic env -C web npm run dev             # Frontend dev server with hot reload
 ```
 
 **Production build (sandboxed, no incremental):**
@@ -110,6 +113,20 @@ Check the screenshots for missing glyphs.
 ```bash
 cd web && npm run fmt   # Run prettier on frontend sources
 ```
+
+## Documentation
+
+README.md is the landing page: the pitch and feature list, the task type
+table, the support matrix, install commands, and pointers to further
+documentation. Do not add feature or operational detail to it.
+
+- Document a configurable feature in the comments next to its key in
+  `source/cydo/cli/init_templates/config.yaml` or `task-types.yaml`.
+- Document running and deploying CyDo (runtime tools, server environment
+  variables, services, remote access, shutdown) in `docs/deployment.md`.
+- Keep systemd unit settings, and the reasons for them, only in
+  `packaging/cydo.service`. Other documents point to it.
+- Put technical or contributor-facing detail in `docs/` or this file.
 
 ## Changelog
 

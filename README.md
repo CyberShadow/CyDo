@@ -229,17 +229,6 @@ build/cydo
 See the [deployment guide](docs/deployment.md) for the tools CyDo needs on
 the server's `PATH`, remote access, and running CyDo as a systemd service.
 
-### Development setup
-
-Run `nix develop` to get the build dependencies and
-`git config core.hooksPath .githooks` to gate updates of master on the full test suite.
-Use the build steps above for first-run setup. `dub run` starts the backend at
-http://localhost:3940. Set the sign-in password with `build/cydo passwd`.
-For frontend hot reload, use `npm --prefix web run dev`.
-Frontend dev, build, export build and test commands generate the protocol types
-from the shared D definitions. Run `npm --prefix web run generate` before using
-an editor or `tsc` in a fresh worktree. Run the full test suite with `nix flake check`.
-
 ## Configuration
 
 CyDo reads `~/.config/cydo/config.yaml` and `~/.config/cydo/task-types.yaml`.
