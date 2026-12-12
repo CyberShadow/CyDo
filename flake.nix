@@ -30,6 +30,28 @@
       pkgsFor = system: import nixpkgs {
         inherit system;
         overlays = [(final: prev: {
+          # Upstreamable Phobos/druntime fixes: errno captured before the exception
+          # is allocated, Socket.close skips an invalid handle (finalizers called
+          # close(-1)), the GC suspend handler preserves errno, and failed spawns
+          # are reaped. The source itself is patched because static-musl.nix reads
+          # ldc.src. --fuzz=0 makes a nixpkgs LDC bump fail loudly: refresh or
+          # drop each patch then (drop it once the bundled LDC contains the fix).
+          ldc = prev.ldc.overrideAttrs (old: {
+            src = final.applyPatches {
+              name = "ldc-${old.version}-src-errno-patched";
+              inherit (old) src;
+              patches = [
+                ./nix/ldc-patches/0001-fix-phobos-capture-system-errors-before-constructing.patch
+                ./nix/ldc-patches/0002-fix-socket-skip-closing-an-invalid-socket-handle.patch
+                ./nix/ldc-patches/0003-fix-druntime-preserve-errno-across-POSIX-thread-susp.patch
+                ./nix/ldc-patches/0004-fix-process-reap-children-that-report-a-spawn-failur.patch
+              ];
+              patchFlags = [ "-p1" "--fuzz=0" ];
+            };
+          });
+          # DUB itself can use stock LDC, preserving its cached derivation.
+          dub = prev.dub.override { ldc = prev.ldc; };
+
           # Claude Code stopped shipping the JS bundle on npm; recent versions
           # publish per-platform native binaries instead. Package those
           # directly — the linux-x64 binary is byte-identical to what the

@@ -1,0 +1,80 @@
+From f17b6a1b0e51c5b3b749e1a8e33406f4933546d0 Mon Sep 17 00:00:00 2001
+From: Codex CLI <noreply@openai.com>
+Date: Thu, 26 Nov 2026 15:46:33 +0000
+Subject: [PATCH 4/4] fix(process): reap children that report a spawn failure
+
+A non-detached child reports setup or exec errors through the status
+pipe before exiting. The parent throws without returning a Pid, so the
+caller has no process handle to reap the failed child.
+
+Read the reported error code, then wait for the child, retrying on
+EINTR. The detached flow already waits for the intermediate child.
+Exercise an exec failure and check the specific child using waitpid.
+---
+ runtime/phobos/std/process.d | 43 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/runtime/phobos/std/process.d b/runtime/phobos/std/process.d
+index 81db5ba..1712be0 100644
+--- a/runtime/phobos/std/process.d
++++ b/runtime/phobos/std/process.d
+@@ -1268,6 +1268,18 @@ private Pid spawnProcessPosix(scope const(char[])[] args,
+         {
+             int error;
+             readExecResult = read(forkPipe[0], &error, error.sizeof);
++
++            if (!(config.flags & Config.Flags.detached))
++            {
++                // abortOnError exits after writing the error to the pipe.
++                import core.sys.posix.sys.wait : waitpid;
++                int waitResult;
++                import core.stdc.errno : EINTR;
++                while (waitpid(id, &waitResult, 0) == -1 && .errno == EINTR)
++                {
++                }
++            }
++
+             string errorMsg;
+             final switch (status)
+             {
+@@ -1323,6 +1335,37 @@ private Pid spawnProcessPosix(scope const(char[])[] args,
+     }
+ }
+ 
++version (Posix)
++@system unittest
++{
++    import core.stdc.errno : ECHILD;
++    import core.sys.posix.sys.wait : waitpid, WNOHANG;
++    import core.sys.posix.unistd : getpid, pipe, read, write;
++    import std.exception : assertThrown;
++
++    // Identify this child without looking at or reaping other children.
++    int[2] pidPipe;
++    assert(pipe(pidPipe) == 0);
++    scope(exit) close(pidPipe[0]);
++
++    auto config = Config.inheritFDs;
++    config.preExecDelegate = () @trusted nothrow @nogc
++    {
++        const pid = getpid();
++        return write(pidPipe[1], &pid, pid.sizeof) == pid.sizeof;
++    };
++    {
++        scope(exit) close(pidPipe[1]);
++        assertThrown!ProcessException(spawnProcess([uniqueTempPath()], null, config));
++    }
++
++    pid_t pid;
++    assert(read(pidPipe[0], &pid, pid.sizeof) == pid.sizeof);
++    assert(pid > 0);
++    int waitStatus;
++    assert(waitpid(pid, &waitStatus, WNOHANG) == -1 && .errno == ECHILD);
++}
++
+ version (Posix)
+ @system unittest
+ {
+-- 
+2.56.0
+

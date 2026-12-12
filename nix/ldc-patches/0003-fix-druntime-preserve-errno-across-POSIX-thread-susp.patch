@@ -1,0 +1,35 @@
+From e834b176169a44e2894a3454fa8ff8cc9f41c442 Mon Sep 17 00:00:00 2001
+From: Codex CLI <noreply@openai.com>
+Date: Thu, 26 Nov 2026 15:24:20 +0000
+Subject: [PATCH] fix(druntime): preserve errno across POSIX thread suspension
+
+The garbage collector suspends threads with a signal handler that waits
+in sigsuspend. Resuming sets errno to EINTR on the suspended thread,
+even if that thread made no system call itself. A worker spinning with
+errno set to ENOENT observed the change while another thread called
+GC.collect repeatedly.
+
+Save errno on entry and restore it after the suspend handler returns
+from its stack shell. The resume handler performs no work.
+---
+ runtime/druntime/src/core/thread/osthread.d | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/runtime/druntime/src/core/thread/osthread.d b/runtime/druntime/src/core/thread/osthread.d
+index 498961560d..aeeba569c5 100644
+--- a/runtime/druntime/src/core/thread/osthread.d
++++ b/runtime/druntime/src/core/thread/osthread.d
+@@ -2690,6 +2690,10 @@ else version (Posix)
+         }
+         do
+         {
++            // sigsuspend sets errno to EINTR when the resume signal arrives.
++            const savedErrno = errno;
++            scope(exit) errno = savedErrno;
++
+             void op(void* sp) nothrow
+             {
+                 bool supported = thread_preSuspend(getStackTop());
+-- 
+2.56.0
+

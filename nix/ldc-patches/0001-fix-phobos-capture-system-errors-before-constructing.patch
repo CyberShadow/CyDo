@@ -1,0 +1,707 @@
+From 7ece15714116dd36f6bb51d0d05d3b9f9d06dc8b Mon Sep 17 00:00:00 2001
+From: Codex CLI <noreply@openai.com>
+Date: Thu, 26 Nov 2026 15:24:19 +0000
+Subject: [PATCH 1/2] fix(phobos): capture system errors before constructing
+ exceptions
+
+Class allocation precedes evaluation of constructor arguments. If it
+triggers a garbage collection, a finalizer can overwrite errno before an
+exception reads it. Lazy diagnostic expressions can also change it, and
+the mapped file constructor closes a descriptor on its failure paths.
+
+Capture errno, GetLastError, or the socket error before allocation,
+message conversion, or cleanup. Give errnoEnforce its own implementation
+so it captures the code before evaluating the lazy diagnostic. Keep the
+public exception constructor signatures and document their implicit
+error capture limitations.
+---
+ std/exception.d        | 51 +++++++++++++++++++++++++++++++++++++++++-----
+ std/file.d             | 44 +++++++++++++++++++--------------------
+ std/mmfile.d           |  7 ++++---
+ std/process.d          | 31 ++++++++++++++++++++--------
+ std/socket.d           | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++++++----------------
+ std/stdio.d            | 30 ++++++++++++++++-----------
+ std/windows/syserror.d | 11 +++++++---
+ 7 files changed, 182 insertions(+), 70 deletions(-)
+
+diff --git a/runtime/phobos/std/exception.d b/runtime/phobos/std/exception.d
+index fdcf3099e8..ca34aa9b07 100644
+--- a/runtime/phobos/std/exception.d
++++ b/runtime/phobos/std/exception.d
+@@ -623,13 +623,29 @@ private noreturn bailOut(E : Throwable = Exception)(string file, size_t line, sc
+     Params:
+         value = The value to test.
+         msg = The message to include in the `ErrnoException` if it is thrown.
++        file = The source file of the call.
++        line = The source line of the call.
+ 
+     Returns: `value`, if `cast(bool) value` is true. Otherwise,
+-    $(D new ErrnoException(msg)) is thrown.  It is assumed that the last
+-    operation set `errno` to an error code corresponding with the failed
+-    condition.
++    an `ErrnoException` is thrown with the value of `errno` captured before
++    evaluating the message. The last operation is assumed to have set
++    `errno` to an error code corresponding with the failed condition.
+  +/
+-alias errnoEnforce = enforce!ErrnoException;
++T errnoEnforce(T)(T value, lazy const(char)[] msg = null,
++    string file = __FILE__, size_t line = __LINE__)
++if (is(typeof({ if (!value) {} })))
++{
++    import core.stdc.errno : errno;
++
++    if (!value)
++    {
++        const error = errno;
++        auto message = msg();
++        throw new ErrnoException(message ? message.idup : "Enforcement failed",
++            error, file, line);
++    }
++    return value;
++}
+ 
+ ///
+ @system unittest
+@@ -802,6 +818,26 @@ enum emptyExceptionMsg = "<Empty Exception Message>";
+     static assert(__traits(compiles, collectException!(Exception, noreturn)(foo(), n)));
+ }
+ 
++@safe unittest
++{
++    import core.stdc.errno : EAGAIN, EBADF, errno;
++
++    const previous = errno;
++    scope (exit) errno = previous;
++
++    string message()
++    {
++        errno = EBADF;
++        return "failed operation";
++    }
++
++    errno = EAGAIN;
++    assert(errnoEnforce(true, message()));
++    assert(errno == EAGAIN);
++    auto failure = collectException!ErrnoException(errnoEnforce(false, message()));
++    assert(failure !is null && failure.errno == EAGAIN);
++}
++
+ /**
+ Casts a mutable array to an immutable array in an idiomatic
+ manner. Technically, `assumeUnique` just inserts a cast,
+@@ -1636,7 +1672,12 @@ class ErrnoException : Exception
+     /// Localized error message generated through $(REF strerror_r, core,stdc,string) or $(REF strerror, core,stdc,string).
+     final @property string errnoMsg() nothrow pure scope @nogc @safe { return _errnoMsg; }
+     private string _errnoMsg;
+-    /// Constructor which takes an error message. The current global $(REF errno, core,stdc,errno) value is used as error code.
++    /++
++        Constructor which takes an error message and reads
++        $(REF errno, core,stdc,errno) when the constructor runs.
++        Capture `errno` before allocating the exception and pass it explicitly
++        to preserve the error from a failed operation.
++    +/
+     this(string msg, string file = null, size_t line = 0) @safe
+     {
+         import core.stdc.errno : errno;
+diff --git a/runtime/phobos/std/file.d b/runtime/phobos/std/file.d
+index 0b8da501d3..c25fc58924 100644
+--- a/runtime/phobos/std/file.d
++++ b/runtime/phobos/std/file.d
+@@ -199,7 +199,8 @@ class FileException : Exception
+ 
+     /++
+         Constructor which takes the error number ($(LUCKY GetLastError)
+-        in Windows, $(D_PARAM errno) in POSIX).
++        in Windows, $(D_PARAM errno) in POSIX). Capture and pass the code
++        explicitly to preserve it across argument evaluation and allocation.
+ 
+         Params:
+             name  = Name of file for which the error occurred.
+@@ -240,11 +241,13 @@ private T cenforce(T)(T condition, lazy scope const(char)[] name, string file =
+         return condition;
+     version (Windows)
+     {
+-        throw new FileException(name, .GetLastError(), file, line);
++        const error = .GetLastError();
++        throw new FileException(name, error, file, line);
+     }
+     else version (Posix)
+     {
+-        throw new FileException(name, .errno, file, line);
++        const error = .errno;
++        throw new FileException(name, error, file, line);
+     }
+ }
+ 
+@@ -255,6 +258,7 @@ private T cenforce(T)(T condition, scope const(char)[] name, scope const(FSChar)
+ {
+     if (condition)
+         return condition;
++    const error = .GetLastError();
+     if (!name)
+     {
+         import core.stdc.wchar_ : wcslen;
+@@ -263,7 +267,7 @@ private T cenforce(T)(T condition, scope const(char)[] name, scope const(FSChar)
+         auto len = namez ? wcslen(namez) : 0;
+         name = to!string(namez[0 .. len]);
+     }
+-    throw new FileException(name, .GetLastError(), file, line);
++    throw new FileException(name, error, file, line);
+ }
+ 
+ version (Posix)
+@@ -273,6 +277,7 @@ private T cenforce(T)(T condition, scope const(char)[] name, scope const(FSChar)
+ {
+     if (condition)
+         return condition;
++    const error = .errno;
+     if (!name)
+     {
+         import core.stdc.string : strlen;
+@@ -280,7 +285,7 @@ private T cenforce(T)(T condition, scope const(char)[] name, scope const(FSChar)
+         auto len = namez ? strlen(namez) : 0;
+         name = namez[0 .. len].idup;
+     }
+-    throw new FileException(name, .errno, file, line);
++    throw new FileException(name, error, file, line);
+ }
+ 
+ // https://issues.dlang.org/show_bug.cgi?id=17102
+@@ -982,15 +987,14 @@ private void renameImpl(scope const(char)[] f, scope const(char)[] t,
+             import core.stdc.wchar_ : wcslen;
+             import std.conv : to, text;
+ 
++            const error = GetLastError();
+             if (!f)
+                 f = fromz ? to!(typeof(f))(fromz[0 .. wcslen(fromz)]) : "(null)";
+ 
+             if (!t)
+                 t = toz ? to!(typeof(t))(toz[0 .. wcslen(toz)]) : "(null)";
+ 
+-            enforce(false,
+-                new FileException(
+-                    text("Attempting to rename file ", f, " to ", t)));
++            throw new FileException(text("Attempting to rename file ", f, " to ", t), error);
+         }
+     }
+     else version (Posix)
+@@ -1117,9 +1121,7 @@ if (isSomeFiniteCharInputRange!R)
+         static void getFA(scope const(char)[] name, scope const(FSChar)* namez,
+                           out WIN32_FILE_ATTRIBUTE_DATA fad) @trusted
+         {
+-            import std.exception : enforce;
+-            enforce(GetFileAttributesExW(namez, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, &fad),
+-                new FileException(name.idup));
++            cenforce(GetFileAttributesExW(namez, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, &fad), name, namez);
+         }
+         getFA(name, namez, fad);
+     }
+@@ -1127,12 +1129,7 @@ if (isSomeFiniteCharInputRange!R)
+     {
+         static void getFA(scope const(FSChar)* namez, out WIN32_FILE_ATTRIBUTE_DATA fad) @trusted
+         {
+-            import core.stdc.wchar_ : wcslen;
+-            import std.conv : to;
+-            import std.exception : enforce;
+-
+-            enforce(GetFileAttributesExW(namez, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, &fad),
+-                new FileException(namez[0 .. wcslen(namez)].to!string));
++            cenforce(GetFileAttributesExW(namez, GET_FILEEX_INFO_LEVELS.GetFileExInfoStandard, &fad), null, namez);
+         }
+         getFA(namez, fad);
+     }
+@@ -3023,14 +3020,14 @@ if (isConvertibleToString!R)
+ //   "false" if it already existed.
+ private bool ensureDirExists()(scope const(char)[] pathname)
+ {
+-    import std.exception : enforce;
+     const pathz = pathname.tempCString!FSChar();
+ 
+     version (Windows)
+     {
+         if (() @trusted { return CreateDirectoryW(pathz, null); }())
+             return true;
+-        cenforce(GetLastError() == ERROR_ALREADY_EXISTS, pathname.idup);
++        const error = GetLastError();
++        const alreadyExists = error == ERROR_ALREADY_EXISTS;
+     }
+     else version (Posix)
+     {
+@@ -3038,9 +3035,11 @@ private bool ensureDirExists()(scope const(char)[] pathname)
+ 
+         if (() @trusted { return core.sys.posix.sys.stat.mkdir(pathz, octal!777); }() == 0)
+             return true;
+-        cenforce(errno == EEXIST || errno == EISDIR, pathname);
++        const error = errno;
++        const alreadyExists = error == EEXIST || error == EISDIR;
+     }
+-    enforce(pathname.isDir, new FileException(pathname.idup));
++    if (!alreadyExists || !pathname.isDir)
++        throw new FileException(pathname, error);
+     return false;
+ }
+ 
+@@ -4305,12 +4304,13 @@ private void copyImpl(scope const(char)[] f, scope const(char)[] t,
+             Because OS copyfilew handles both source and destination paths,
+             the GetLastError does not accurately locate whether the error is for the source or destination.
+             +/
++            const error = GetLastError();
+             if (!f)
+                 f = to!(typeof(f))(fromz[0 .. wcslen(fromz)]);
+             if (!t)
+                 t = to!(typeof(t))(toz[0 .. wcslen(toz)]);
+ 
+-            throw new FileException(format!"Copy from %s to %s"(f, t));
++            throw new FileException(format!"Copy from %s to %s"(f, t), error);
+         }
+     }
+     else version (Posix)
+diff --git a/runtime/phobos/std/mmfile.d b/runtime/phobos/std/mmfile.d
+index b2cab3157d..c59826bd4d 100644
+--- a/runtime/phobos/std/mmfile.d
++++ b/runtime/phobos/std/mmfile.d
+@@ -330,10 +330,10 @@ class MmFile
+                 stat_t statbuf;
+                 if (fstat(fd, &statbuf))
+                 {
+-                    //printf("\tfstat error, errno = %d\n", errno);
++                    const error = errno;
+                     .close(fd);
+                     fd = -1;
+-                    errnoEnforce(false, "Could not stat file "~filename);
++                    throw new ErrnoException("Could not stat file "~filename, error, __FILE__, __LINE__);
+                 }
+ 
+                 if (prot & PROT_WRITE && size > statbuf.st_size)
+@@ -357,12 +357,13 @@ class MmFile
+             p = mmap(address, initial_map, prot, flags, fd, 0);
+             if (p == MAP_FAILED)
+             {
++                const error = errno;
+                 if (fd != -1)
+                 {
+                     .close(fd);
+                     fd = -1;
+                 }
+-                errnoEnforce(false, "Could not map file "~filename);
++                throw new ErrnoException("Could not map file "~filename, error, __FILE__, __LINE__);
+             }
+ 
+             data = p[0 .. initial_map];
+diff --git a/runtime/phobos/std/process.d b/runtime/phobos/std/process.d
+index 1a020c88fe..81db5ba932 100644
+--- a/runtime/phobos/std/process.d
++++ b/runtime/phobos/std/process.d
+@@ -1456,9 +1456,10 @@ private Pid spawnProcessWin(scope const(char)[] commandLine,
+                                           HANDLE_FLAG_INHERIT,
+                                           HANDLE_FLAG_INHERIT))
+                 {
++                    const error = GetLastError();
+                     throw new StdioException(
+                         "Failed to make "~which~" stream inheritable by child process ("
+-                        ~generateSysErrorMsg() ~ ')',
++                        ~generateSysErrorMsg(error) ~ ')',
+                         0);
+                 }
+             }
+@@ -1484,7 +1485,10 @@ private Pid spawnProcessWin(scope const(char)[] commandLine,
+     if (!CreateProcessW(null, commandLine.tempCStringW().buffPtr,
+                         null, null, true, dwCreationFlags,
+                         envz, workDir.length ? pworkDir : null, &startinfo, &pi))
+-        throw ProcessException.newFromLastError("Failed to spawn process \"" ~ cast(string) program ~ '"');
++    {
++        const error = GetLastError();
++        throw ProcessException.newFromLastError(error, "Failed to spawn process \"" ~ cast(string) program ~ '"');
++    }
+ 
+     // figure out if we should close any of the streams
+     if (!(config.flags & Config.Flags.retainStdin ) && stdinFD  > STDERR_FILENO
+@@ -2899,15 +2903,15 @@ Pipe pipe() @trusted //TODO: @safe
+     import core.sys.posix.stdio : fdopen;
+     int[2] fds;
+     if (core.sys.posix.unistd.pipe(fds) != 0)
+-        throw new StdioException("Unable to create pipe");
++        StdioException("Unable to create pipe");
+     Pipe p;
+     auto readFP = fdopen(fds[0], "r");
+     if (readFP == null)
+-        throw new StdioException("Cannot open read end of pipe");
++        StdioException("Cannot open read end of pipe");
+     p._read = File(readFP, null);
+     auto writeFP = fdopen(fds[1], "w");
+     if (writeFP == null)
+-        throw new StdioException("Cannot open write end of pipe");
++        StdioException("Cannot open write end of pipe");
+     p._write = File(writeFP, null);
+     return p;
+ }
+@@ -2919,8 +2923,9 @@ Pipe pipe() @trusted //TODO: @safe
+     HANDLE writeHandle;
+     if (!CreatePipe(&readHandle, &writeHandle, null, 0))
+     {
++        const error = GetLastError();
+         throw new StdioException(
+-            "Error creating pipe (" ~ generateSysErrorMsg() ~ ')',
++            "Error creating pipe (" ~ generateSysErrorMsg(error) ~ ')',
+             0);
+     }
+ 
+@@ -3598,7 +3603,8 @@ class ProcessException : Exception
+                                          size_t line = __LINE__)
+     {
+         import core.stdc.errno : errno;
+-        return newFromErrno(errno, customMsg, file, line);
++        const error = errno;
++        return newFromErrno(error, customMsg, file, line);
+     }
+ 
+     // ditto, but error number is provided by caller
+@@ -3620,7 +3626,16 @@ class ProcessException : Exception
+                                              string file = __FILE__,
+                                              size_t line = __LINE__)
+     {
+-        auto lastMsg = generateSysErrorMsg();
++        const error = GetLastError();
++        return newFromLastError(error, customMsg, file, line);
++    }
++
++    version (Windows)
++    private static ProcessException newFromLastError(DWORD error, string customMsg,
++                                                      string file = __FILE__,
++                                                      size_t line = __LINE__)
++    {
++        auto lastMsg = generateSysErrorMsg(error);
+         auto msg = customMsg.empty ? lastMsg
+                                    : customMsg ~ " (" ~ lastMsg ~ ')';
+         return new ProcessException(msg, file, line);
+diff --git a/runtime/phobos/std/socket.d b/runtime/phobos/std/socket.d
+index 99ac97ac1e..cd990aa065 100644
+--- a/runtime/phobos/std/socket.d
++++ b/runtime/phobos/std/socket.d
+@@ -193,7 +193,11 @@ string formatSocketError(int err) @trusted
+     return formatSocketError(_lasterr());
+ }
+ 
+-/// Socket exception representing network errors reported by the operating system.
++/++
++    Socket exception representing network errors reported by the operating system.
++    Capture and pass the error code explicitly to preserve it across argument
++    evaluation and allocation.
+++/
+ class SocketOSException: SocketException
+ {
+     int errorCode;     /// Platform-specific error code.
+@@ -2717,7 +2721,10 @@ public:
+         _family = af;
+         auto handle = cast(socket_t) socket(af, type, protocol);
+         if (handle == socket_t.init)
+-            throw new SocketOSException("Unable to create socket");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to create socket", error);
++        }
+         setSock(handle);
+     }
+ 
+@@ -2737,7 +2744,10 @@ public:
+         protoent* proto;
+         proto = getprotobyname(protocolName.tempCString());
+         if (!proto)
+-            throw new SocketOSException("Unable to find the protocol");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to find the protocol", error);
++        }
+         this(af, type, cast(ProtocolType) proto.p_proto);
+     }
+ 
+@@ -2831,7 +2841,8 @@ public:
+         return;         // Success.
+ 
+  err:
+-        throw new SocketOSException("Unable to set socket blocking");
++        const error = _lasterr();
++        throw new SocketOSException("Unable to set socket blocking", error);
+     }
+ 
+ 
+@@ -2860,7 +2871,10 @@ public:
+     void bind(Address addr) @trusted
+     {
+         if (_SOCKET_ERROR == .bind(sock, addr.name, addr.nameLen))
+-            throw new SocketOSException("Unable to bind socket");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to bind socket", error);
++        }
+     }
+ 
+     /**
+@@ -2904,7 +2918,10 @@ public:
+     void listen(int backlog) @trusted
+     {
+         if (_SOCKET_ERROR == .listen(sock, backlog))
+-            throw new SocketOSException("Unable to listen on socket");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to listen on socket", error);
++        }
+     }
+ 
+     /**
+@@ -2931,7 +2948,10 @@ public:
+     {
+         auto newsock = cast(socket_t).accept(sock, null, null);
+         if (socket_t.init == newsock)
+-            throw new SocketAcceptException("Unable to accept socket connection");
++        {
++            const error = _lasterr();
++            throw new SocketAcceptException("Unable to accept socket connection", error);
++        }
+ 
+         Socket newSocket;
+         try
+@@ -2993,7 +3013,10 @@ public:
+     {
+         char[256] result;         // Host names are limited to 255 chars.
+         if (_SOCKET_ERROR == .gethostname(result.ptr, result.length))
+-            throw new SocketOSException("Unable to obtain host name");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to obtain host name", error);
++        }
+         return to!string(result.ptr);
+     }
+ 
+@@ -3003,7 +3026,10 @@ public:
+         Address addr = createAddress();
+         socklen_t nameLen = addr.nameLen;
+         if (_SOCKET_ERROR == .getpeername(sock, addr.name, &nameLen))
+-            throw new SocketOSException("Unable to obtain remote socket address");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to obtain remote socket address", error);
++        }
+         addr.setNameLen(nameLen);
+         assert(addr.addressFamily == _family);
+         return addr;
+@@ -3015,7 +3041,10 @@ public:
+         Address addr = createAddress();
+         socklen_t nameLen = addr.nameLen;
+         if (_SOCKET_ERROR == .getsockname(sock, addr.name, &nameLen))
+-            throw new SocketOSException("Unable to obtain local socket address");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to obtain local socket address", error);
++        }
+         addr.setNameLen(nameLen);
+         assert(addr.addressFamily == _family);
+         return addr;
+@@ -3216,7 +3245,10 @@ public:
+     {
+         socklen_t len = cast(socklen_t) result.length;
+         if (_SOCKET_ERROR == .getsockopt(sock, cast(int) level, cast(int) option, result.ptr, &len))
+-            throw new SocketOSException("Unable to get socket option");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to get socket option", error);
++        }
+         return len;
+     }
+ 
+@@ -3264,7 +3296,10 @@ public:
+     {
+         if (_SOCKET_ERROR == .setsockopt(sock, cast(int) level,
+                                         cast(int) option, value.ptr, cast(uint) value.length))
+-            throw new SocketOSException("Unable to set socket option");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to set socket option", error);
++        }
+     }
+ 
+ 
+@@ -3383,11 +3418,14 @@ public:
+             options.keepalivetime = time * 1000;
+             options.keepaliveinterval = interval * 1000;
+             uint cbBytesReturned;
+-            enforce(WSAIoctl(sock, SIO_KEEPALIVE_VALS,
++            if (WSAIoctl(sock, SIO_KEEPALIVE_VALS,
+                              &options, options.sizeof,
+                              null, 0,
+-                             &cbBytesReturned, null, null) == 0,
+-                    new SocketOSException("Error setting keep-alive"));
++                             &cbBytesReturned, null, null) != 0)
++            {
++                const error = _lasterr();
++                throw new SocketOSException("Error setting keep-alive", error);
++            }
+         }
+         else
+         static if (is(typeof(TCP_KEEPIDLE)) && is(typeof(TCP_KEEPINTVL)))
+@@ -3528,7 +3566,10 @@ public:
+         }
+ 
+         if (_SOCKET_ERROR == result)
+-            throw new SocketOSException("Socket select error");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Socket select error", error);
++        }
+ 
+         return result;
+     }
+@@ -3799,7 +3840,10 @@ Socket[2] socketPair() @trusted
+     {
+         int[2] socks;
+         if (socketpair(AF_UNIX, SOCK_STREAM, 0, socks) == -1)
+-            throw new SocketOSException("Unable to create socket pair");
++        {
++            const error = _lasterr();
++            throw new SocketOSException("Unable to create socket pair", error);
++        }
+ 
+         Socket toSocket(size_t id)
+         {
+diff --git a/runtime/phobos/std/stdio.d b/runtime/phobos/std/stdio.d
+index e71bc123e2..f9fb1cdd8f 100644
+--- a/runtime/phobos/std/stdio.d
++++ b/runtime/phobos/std/stdio.d
+@@ -56,6 +56,7 @@ Macros:
+ CSTDIO=$(HTTP cplusplus.com/reference/cstdio/$1/, $1)
+  */
+ module std.stdio;
++static import core.stdc.errno;
+ 
+ /*
+ # Glossary
+@@ -4962,7 +4963,8 @@ struct lines
+             }
+         }
+         // can only reach when _FGETC returned -1
+-        if (!f.eof) throw new StdioException("Error in reading file"); // error occured
++        const error = core.stdc.errno.errno;
++        if (!f.eof) throw new StdioException("Error in reading file", error);
+         return result;
+     }
+ }
+@@ -5197,7 +5199,8 @@ private struct ChunksImpl
+             if (r != size)
+             {
+                 // error occured
+-                if (!f.eof) throw new StdioException(null);
++                const error = core.stdc.errno.errno;
++                if (!f.eof) throw new StdioException(null, error);
+                 buffer.length = r;
+             }
+             static if (is(typeof(dg(tally, buffer))))
+@@ -5292,12 +5295,12 @@ if (is(typeof(copy(data, stdout.lockingBinaryWriter))))
+  */
+ class StdioException : Exception
+ {
+-    static import core.stdc.errno;
+     /// Operating system error code.
+     uint errno;
+ 
+ /**
+-Initialize with a message and an error code.
++Initialize with a message and an error code. Capture and pass the code
++explicitly to preserve it across argument evaluation and allocation.
+ */
+     this(string message, uint e = core.stdc.errno.errno) @trusted
+     {
+@@ -5313,13 +5316,15 @@ Initialize with a message and an error code.
+ /** Convenience functions that throw an `StdioException`. */
+     static void opCall(string msg) @safe
+     {
+-        throw new StdioException(msg);
++        const error = core.stdc.errno.errno;
++        throw new StdioException(msg, error);
+     }
+ 
+ /// ditto
+     static void opCall() @safe
+     {
+-        throw new StdioException(null, core.stdc.errno.errno);
++        const error = core.stdc.errno.errno;
++        throw new StdioException(null, error);
+     }
+ }
+ 
+@@ -5919,14 +5924,15 @@ version (linux)
+         static import core.sys.posix.unistd;
+         static import sock = core.sys.posix.sys.socket;
+         import std.conv : to;
+-        import std.exception : enforce;
+         import std.internal.cstring : tempCString;
+ 
+-        auto h = enforce( gethostbyname(host.tempCString()),
+-            new StdioException("gethostbyname"));
++        auto h = gethostbyname(host.tempCString());
++        if (h is null)
++            StdioException("gethostbyname");
+ 
+         int s = sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0);
+-        enforce(s != -1, new StdioException("socket"));
++        if (s == -1)
++            StdioException("socket");
+ 
+         scope(failure)
+         {
+@@ -5942,8 +5948,8 @@ version (linux)
+         addr.sin_port = htons(port);
+         memcpy(&addr.sin_addr.s_addr, h.h_addr, h.h_length);
+ 
+-        enforce(sock.connect(s, cast(sock.sockaddr*) &addr, addr.sizeof) != -1,
+-            new StdioException("Connect failed"));
++        if (sock.connect(s, cast(sock.sockaddr*) &addr, addr.sizeof) == -1)
++            StdioException("Connect failed");
+ 
+         File f;
+         f.fdopen(s, "w+", host ~ ":" ~ to!string(port));
+diff --git a/runtime/phobos/std/windows/syserror.d b/runtime/phobos/std/windows/syserror.d
+index dadf0e8749..aee16a0080 100644
+--- a/runtime/phobos/std/windows/syserror.d
++++ b/runtime/phobos/std/windows/syserror.d
+@@ -48,7 +48,8 @@ version (StdDdoc)
+ 
+     /++
+         If `!!value` is true, `value` is returned. Otherwise,
+-        $(D new WindowsException(GetLastError(), msg)) is thrown.
++        a `WindowsException` is thrown with the error code captured before
++        evaluating the message.
+         `WindowsException` assumes that the last operation set
+         `GetLastError()` appropriately.
+ 
+@@ -183,7 +184,10 @@ string file = __FILE__, size_t line = __LINE__)
+ if (isSomeString!S)
+ {
+     if (!value)
+-        throw new WindowsException(GetLastError(), to!string(msg), file, line);
++    {
++        const error = GetLastError();
++        throw new WindowsException(error, to!string(msg), file, line);
++    }
+     return value;
+ }
+ 
+@@ -191,6 +195,7 @@ T wenforce(T)(T condition, const(char)[] name, const(wchar)* namez, string file
+ {
+     if (condition)
+         return condition;
++    const error = GetLastError();
+     string names;
+     if (!name)
+     {
+@@ -206,7 +211,7 @@ T wenforce(T)(T condition, const(char)[] name, const(wchar)* namez, string file
+     }
+     else
+         names = to!string(name);
+-    throw new WindowsException(GetLastError(), names, file, line);
++    throw new WindowsException(error, names, file, line);
+ }
+ 
+ @system unittest
+-- 
+2.56.0
+

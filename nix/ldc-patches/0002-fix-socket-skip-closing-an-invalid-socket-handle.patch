@@ -1,0 +1,46 @@
+From ee3a670937ca556ba4e061f03988c62a83a6a646 Mon Sep 17 00:00:00 2001
+From: Codex CLI <noreply@openai.com>
+Date: Thu, 26 Nov 2026 15:24:19 +0000
+Subject: [PATCH 2/2] fix(socket): skip closing an invalid socket handle
+
+Socket's finalizer calls close even after an explicit close. A second
+close reaches the OS with the invalid handle, setting errno to EBADF
+on POSIX. Skip the OS call when the socket is already closed, and
+exercise finalization after explicitly closing a socket.
+---
+ std/socket.d | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/phobos/std/socket.d b/runtime/phobos/std/socket.d
+index cd990aa065..9efc18b671 100644
+--- a/runtime/phobos/std/socket.d
++++ b/runtime/phobos/std/socket.d
+@@ -3001,8 +3001,23 @@ public:
+      */
+     void close() scope @trusted nothrow @nogc
+     {
+-        _close(sock);
+-        sock = socket_t.init;
++        if (sock != socket_t.init)
++        {
++            _close(sock);
++            sock = socket_t.init;
++        }
++    }
++
++    version (Posix) @system unittest
++    {
++        auto s = new Socket(AddressFamily.INET, SocketType.STREAM);
++        s.close();
++
++        const previous = errno;
++        scope (exit) errno = previous;
++        errno = ENOENT;
++        destroy(s);
++        assert(errno == ENOENT);
+     }
+ 
+ 
+-- 
+2.56.0
+
