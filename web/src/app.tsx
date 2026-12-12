@@ -93,6 +93,13 @@ function shortProjectName(projectName: string): string {
   return slash === -1 ? projectName : projectName.slice(slash + 1);
 }
 
+const FreezeWhile = memo(
+  ({ children }: { frozen: boolean; children: ComponentChildren }) => (
+    <>{children}</>
+  ),
+  (_previous, next) => next.frozen,
+);
+
 const DocumentTitleSync = memo(function DocumentTitleSync({
   activeTaskId,
   activeProject,
@@ -583,65 +590,10 @@ function AppContent() {
     />
   );
 
-  // Welcome page: no workspace selected (on /)
-  if (activeWorkspace === null && activeTaskId === null) {
-    return (
-      <TaskStoreContext.Provider value={store}>
-        <NotificationEffects
-          activeTaskId={activeTaskId}
-          onDismiss={dismissAttention}
-        />
-        <DocumentTitleSync
-          activeTaskId={activeTaskId}
-          activeProject={activeProject}
-          activeProjectPath={activeProjectPath}
-        />
-        <TaskRoutesContext.Provider value={taskRoutes}>
-          <DevModeContext.Provider value={devMode}>
-            <ThemeContext.Provider value={theme}>
-              <div class="app welcome-page-container">
-                <div class="welcome-corner-controls">
-                  {connected && authEnabled && <AccountMenu />}
-                  <ThemeToggle theme={theme} onToggle={toggleTheme} />
-                </div>
-                {connected ? (
-                  <WelcomePage
-                    readInputDraft={readInputDraft}
-                    workspaces={workspaces}
-                    tasksLoaded={tasksLoaded}
-                    taskTypes={typeInfo}
-                    notices={mergedNotices}
-                    onNavigateToProject={navigateToProject}
-                    getProjectHref={getProjectHref}
-                    getTaskHref={getTaskHref}
-                    onRefreshWorkspaces={refreshWorkspaces}
-                    scanState={scanState}
-                  />
-                ) : (
-                  connectionOverlay
-                )}
-                {searchPopup}
-                {serverError && (
-                  <CommandErrorDialog
-                    message={serverError.message}
-                    onDismiss={dismissServerError}
-                  />
-                )}
-                <Toast
-                  toasts={toasts}
-                  onDismiss={dismissToast}
-                  onClearAll={clearToasts}
-                />
-              </div>
-            </ThemeContext.Provider>
-          </DevModeContext.Provider>
-        </TaskRoutesContext.Provider>
-      </TaskStoreContext.Provider>
-    );
-  }
+  const home = activeWorkspace === null && activeTaskId === null;
 
   // Ctrl+Shift+A: archive/unarchive active task
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
         const active =
@@ -664,7 +616,7 @@ function AppContent() {
   }, [activeTid, store, setArchived]);
 
   // Ctrl+Shift+E: end session (close stdin)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "E") {
         const active =
@@ -690,8 +642,9 @@ function AppContent() {
   // Alt+Shift+Up / Alt+Shift+Down: jump to next/prev session with attention
   // Ctrl+Shift+H: go to home page
   // Ctrl+Shift+O: new task
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (home) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "H") {
         e.preventDefault();
         navigateHome();
@@ -736,19 +689,19 @@ function AppContent() {
         if (next === undefined) return;
         setActiveTaskId(next);
         document
-          .querySelector(`.sidebar-item[data-tid="${next}"]`)
+          .querySelector(`.sidebar .sidebar-item[data-tid="${next}"]`)
           ?.scrollIntoView({ block: "nearest" });
       } else {
         const next = visual[(start + dir + len) % len] ?? null;
         if (next !== null) {
           setActiveTaskId(next);
           document
-            .querySelector(`.sidebar-item[data-tid="${next}"]`)
+            .querySelector(`.sidebar .sidebar-item[data-tid="${next}"]`)
             ?.scrollIntoView({ block: "nearest" });
         } else {
           navigateToNewTask();
           document
-            .querySelector(".sidebar-new-task")
+            .querySelector(".sidebar .sidebar-new-task")
             ?.scrollIntoView({ block: "nearest" });
         }
       }
@@ -768,6 +721,7 @@ function AppContent() {
     navigateToNewTask,
     navigateHome,
     hasNewTaskRow,
+    home,
   ]);
 
   const handleCloseSidebar = useCallback(() => {
@@ -874,34 +828,66 @@ function AppContent() {
       <TaskRoutesContext.Provider value={taskRoutes}>
         <DevModeContext.Provider value={devMode}>
           <ThemeContext.Provider value={theme}>
-            <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
-              {sidebarOpen && (
+            <div
+              class={
+                home
+                  ? "app welcome-page-container"
+                  : `app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`
+              }
+            >
+              {!home && sidebarOpen && (
                 <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
               )}
-              {!connected &&
+              {!home &&
+                !connected &&
                 (signedOut || connectionNotice) &&
                 connectionOverlay}
+              {home && (
+                <div class="welcome-corner-controls">
+                  {connected && authEnabled && <AccountMenu />}
+                  <ThemeToggle theme={theme} onToggle={toggleTheme} />
+                </div>
+              )}
+              {home &&
+                (connected ? (
+                  <WelcomePage
+                    readInputDraft={readInputDraft}
+                    workspaces={workspaces}
+                    tasksLoaded={tasksLoaded}
+                    taskTypes={typeInfo}
+                    notices={mergedNotices}
+                    onNavigateToProject={navigateToProject}
+                    getProjectHref={getProjectHref}
+                    getTaskHref={getTaskHref}
+                    onRefreshWorkspaces={refreshWorkspaces}
+                    scanState={scanState}
+                  />
+                ) : (
+                  connectionOverlay
+                ))}
               <AgentUsageContext.Provider value={agentUsage}>
-                <Sidebar
-                  readInputDraft={readInputDraft}
-                  activeWorkspace={activeWorkspace}
-                  activeProjectPath={activeProjectPath}
-                  tasksLoading={tasksLoading}
-                  activeTaskId={activeTaskId}
-                  onSelectTask={handleSidebarSelect}
-                  onNewTask={showNewTask ? handleSidebarNewTask : undefined}
-                  newTaskHref={projectHref ?? "/"}
-                  showBackButton={true}
-                  onBack={navigateHome}
-                  backHref="/"
-                  projectName={activeProject || undefined}
-                  projectHref={projectHref}
-                  getTaskHref={getTaskHref}
-                  visible={sidebarOpen}
-                  onOpenSearch={connected ? handleOpenSearch : undefined}
-                  onArchive={handleSidebarArchive}
-                  ui={ui}
-                />
+                <FreezeWhile frozen={home}>
+                  <Sidebar
+                    readInputDraft={readInputDraft}
+                    activeWorkspace={activeWorkspace}
+                    activeProjectPath={activeProjectPath}
+                    tasksLoading={tasksLoading}
+                    activeTaskId={activeTaskId}
+                    onSelectTask={handleSidebarSelect}
+                    onNewTask={showNewTask ? handleSidebarNewTask : undefined}
+                    newTaskHref={projectHref ?? "/"}
+                    showBackButton={true}
+                    onBack={navigateHome}
+                    backHref="/"
+                    projectName={activeProject || undefined}
+                    projectHref={projectHref}
+                    getTaskHref={getTaskHref}
+                    visible={sidebarOpen}
+                    onOpenSearch={connected ? handleOpenSearch : undefined}
+                    onArchive={handleSidebarArchive}
+                    ui={ui}
+                  />
+                </FreezeWhile>
               </AgentUsageContext.Provider>
               {connected ? (
                 <>
@@ -1045,7 +1031,7 @@ function AppContent() {
                       );
                     }}
                   />
-                  {!draftRoute && !activeTaskPaneRenderable && (
+                  {!home && !draftRoute && !activeTaskPaneRenderable && (
                     <>
                       {placeholderBar}
                       <div class="session-empty">
@@ -1055,22 +1041,23 @@ function AppContent() {
                       </div>
                     </>
                   )}
-                  {searchPopup}
-                  {serverError && (
-                    <CommandErrorDialog
-                      message={serverError.message}
-                      onDismiss={dismissServerError}
-                    />
-                  )}
-                  <Toast
-                    toasts={toasts}
-                    onDismiss={dismissToast}
-                    onClearAll={clearToasts}
-                  />
                 </>
               ) : (
-                placeholderBar
+                !home && placeholderBar
               )}
+              {/* The disconnect effect runs after render, when the catalog is already stale. */}
+              {connected && searchPopup}
+              {serverError && (
+                <CommandErrorDialog
+                  message={serverError.message}
+                  onDismiss={dismissServerError}
+                />
+              )}
+              <Toast
+                toasts={toasts}
+                onDismiss={dismissToast}
+                onClearAll={clearToasts}
+              />
             </div>
           </ThemeContext.Provider>
         </DevModeContext.Provider>

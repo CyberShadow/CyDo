@@ -151,7 +151,9 @@ async function waitForSidebarTask(
   timeoutMs = 540_000,
 ) {
   await expect(
-    page.locator(".sidebar-item .sidebar-label", { hasText: labelText }),
+    page.locator(".welcome-page .sidebar-item .sidebar-label", {
+      hasText: labelText,
+    }),
   ).toBeVisible({ timeout: timeoutMs });
 }
 
@@ -245,7 +247,9 @@ test(
     await backend.restart();
     await page.goto("/");
 
-    const taskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
+    const taskItems = page.locator(
+      ".welcome-page .sidebar-item:not(.sidebar-new-task)",
+    );
     await expect(taskItems).toHaveCount(1);
     await taskItems.last().click();
 
@@ -397,7 +401,7 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
   await page.goto("/");
   await waitForSidebarTask(page, "mcp-ready");
   await page
-    .locator(".sidebar-item .sidebar-label", { hasText: "mcp-ready" })
+    .locator(".welcome-page .sidebar-item .sidebar-label", { hasText: "mcp-ready" })
     .click();
 
   // Send a message that triggers an MCP tool call (Task tool).
@@ -738,8 +742,11 @@ gracefulRestartTest(
 
     await backend.start();
     await page.goto("/");
-    await expect(taskItems).toHaveCount(1);
-    await taskItems.last().click();
+    const welcomeTaskItems = page.locator(
+      ".welcome-page .sidebar-item:not(.sidebar-new-task)",
+    );
+    await expect(welcomeTaskItems).toHaveCount(1);
+    await welcomeTaskItems.last().click();
     const batch = page.locator(".result-divider.system-user-message", {
       hasText: "Sub-task results",
     });

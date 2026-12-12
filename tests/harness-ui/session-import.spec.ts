@@ -465,7 +465,7 @@ test(
           );
           await expect(realLabel).toBeVisible();
           await expect(
-            page.locator(".sidebar-item .sidebar-label", {
+            page.locator(".welcome-page .sidebar-item .sidebar-label", {
               hasText: poisonMarker,
             }),
           ).toHaveCount(0);

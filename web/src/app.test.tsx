@@ -50,6 +50,7 @@ const state = vi.hoisted(() => ({
   agentUsage: {} as TaskManager["agentUsage"],
   sendPermissionPromptResponse: vi.fn(),
   setArchived: vi.fn(),
+  closeStdin: vi.fn(),
   editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
   draftView: null as DraftView | null,
   activeTaskId: null as string | null,
@@ -204,6 +205,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
             : state.activeTaskId,
         setActiveTaskId: state.realNavigation
           ? (id: string) => {
+              state.setActiveTaskId(id);
               route("/task/" + id);
             }
           : state.setActiveTaskId,
@@ -217,7 +219,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         send: vi.fn(),
         interrupt: vi.fn(),
         kill: vi.fn(),
-        closeStdin: vi.fn(),
+        closeStdin: state.closeStdin,
         resume: vi.fn(),
         setPaused: vi.fn(),
         promote: vi.fn(),
@@ -479,6 +481,7 @@ beforeEach(() => {
   state.hasNewTaskRow = true;
   state.sendPermissionPromptResponse.mockClear();
   state.setArchived.mockClear();
+  state.closeStdin.mockClear();
   state.getByTid.mockReset();
   state.getByTid.mockImplementation((tid: number) =>
     Array.from(state.tasks.values()).find((task) => task.tid === tid),
@@ -4479,7 +4482,7 @@ describe("completion-aware task loading", () => {
     ] satisfies UndoPending[];
 
     it.each(previews)(
-      "dismisses a $kind Undo preview when Back unmounts the task pane at Home",
+      "dismisses a $kind Undo preview when Back leaves the task pane for Home",
       async (pending) => {
         mockScrolling(onTestFinished);
         state.realNavigation = true;
@@ -4501,10 +4504,11 @@ describe("completion-aware task loading", () => {
           history.back();
         });
         await actPoll({
-          description: "Home is visible and the task pane is unmounted",
+          description: "Home is visible and the task pane is hidden",
           ready: () =>
             root.querySelector(".welcome-page-container") !== null &&
-            root.querySelector(firstPane) === null,
+            root.querySelector<HTMLElement>(firstPane)?.style.display ===
+              "none",
         });
         await pressSearchKey("k");
         expect(document.activeElement).toBe(
@@ -4573,7 +4577,7 @@ describe("completion-aware task loading", () => {
     componentProps.searchPopup.length = 0;
     roots.render(h(App, {}), container);
     expectPlaceholderFrame(container.innerHTML, "disconnected");
-    expect(container.querySelector(".command-error-dialog")).toBeNull();
+    expect(container.querySelector(".command-error-dialog")).not.toBeNull();
     await act(pressSearch);
     expect(componentProps.searchPopup).toHaveLength(0);
 
@@ -4713,6 +4717,98 @@ describe("completion-aware task loading", () => {
 
     expect(completeHtml).toContain(`Task ${tid} not found`);
     expect(completeHtml).not.toContain("Loading task…");
+  });
+});
+
+describe("Home task shell", () => {
+  const roots = ownedRoots();
+
+  it("Home ignores task shortcuts after leaving a task", async () => {
+    const previousUrl = location.href;
+    const previousState: unknown = history.state;
+    onTestFinished(() => {
+      history.replaceState(previousState, "", previousUrl);
+    });
+    history.replaceState(null, "", "/task/7");
+    state.realNavigation = true;
+    state.hasNewTaskRow = false;
+    const task = { ...makeTaskState(7), alive: true };
+    state.tasks = new Map([[task.uuid, task]]);
+
+    const root = roots.create();
+    roots.render(h(App, {}), root);
+    const pressShortcut = (key: string) =>
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key,
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+        }),
+      );
+    await act(() => {
+      pressShortcut("A");
+      pressShortcut("E");
+    });
+    expect(state.setArchived).toHaveBeenCalledExactlyOnceWith(7, true);
+    expect(state.closeStdin).toHaveBeenCalledExactlyOnceWith(task.uuid);
+    state.setArchived.mockClear();
+    state.closeStdin.mockClear();
+
+    const welcomeState = { cydoWelcomeFilter: "retained filter" };
+    await act(() => {
+      // Commit the route synchronously while act still holds passive effects.
+      const debounceRendering = vi
+        .spyOn(options, "debounceRendering")
+        .mockImplementation((commit) => {
+          commit();
+        });
+      try {
+        history.pushState(welcomeState, "", "/");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      } finally {
+        debounceRendering.mockRestore();
+      }
+      expect(root.querySelector(".app.welcome-page-container")).not.toBeNull();
+      pressShortcut("A");
+      pressShortcut("E");
+      for (const key of ["ArrowDown", "ArrowUp"]) {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key, altKey: true }),
+        );
+      }
+    });
+    expect(state.setArchived).not.toHaveBeenCalled();
+    expect(state.closeStdin).not.toHaveBeenCalled();
+    expect(state.setActiveTaskId).not.toHaveBeenCalled();
+    expect(location.pathname).toBe("/");
+
+    const historyLength = history.length;
+    state.navigateHome.withImplementation(
+      () => {
+        history.pushState(null, "", "/");
+      },
+      () => {
+        pressShortcut("H");
+        pressShortcut("O");
+      },
+    );
+    expect(history.length).toBe(historyLength);
+    expect(history.state).toEqual(welcomeState);
+  });
+
+  it("mounts the sidebar without a task placeholder on cold Home", () => {
+    state.realSidebar = true;
+    const task = makeTaskState(7);
+    state.tasks = new Map([[task.uuid, task]]);
+
+    const root = roots.create();
+    roots.render(h(App, {}), root);
+
+    expect(
+      root.querySelector(".app.welcome-page-container > .sidebar"),
+    ).not.toBeNull();
+    expect(root.querySelector(".session-empty, .task-bar")).toBeNull();
   });
 });
 

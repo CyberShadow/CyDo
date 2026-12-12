@@ -4388,6 +4388,11 @@ div.task-panel-title .task-panel-title-control {
   overflow-y: auto;
 }
 
+/* The task sidebar stays mounted on the main page for instant return. */
+.app.welcome-page-container > .sidebar {
+  display: none;
+}
+
 .welcome-page {
   padding: 32px 48px;
 }

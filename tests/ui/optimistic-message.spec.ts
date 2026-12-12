@@ -507,7 +507,7 @@ test("an already connected tab sends the shared outbox once when opening the tas
   );
   try {
     await peer.goto(new URL("/", page.url()).href);
-    const task = peer.locator(".sidebar-item .sidebar-label", {
+    const task = peer.locator(".welcome-page .sidebar-item .sidebar-label", {
       hasText: seed,
     });
     await expect(task).toBeVisible();

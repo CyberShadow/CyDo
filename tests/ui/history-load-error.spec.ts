@@ -94,12 +94,12 @@ test(
     // Navigate to the app and open the orphan task.
     await page.goto(restartableBackend.baseURL + "/");
     await expect(
-      page.locator(".sidebar-item .sidebar-label", {
+      page.locator(".welcome-page .sidebar-item .sidebar-label", {
         hasText: "orphan-agent-task",
       }),
     ).toBeVisible();
     await page
-      .locator(".sidebar-item .sidebar-label", { hasText: "orphan-agent-task" })
+      .locator(".welcome-page .sidebar-item .sidebar-label", { hasText: "orphan-agent-task" })
       .click();
 
     // The stream must contain exactly one error diagnostic block.

@@ -336,8 +336,8 @@ test("draft sidebar title survives page reload", async ({ page }) => {
 
   // Home intentionally renders its own task links. Re-enter the hydrated task
   // route before asserting the project sidebar's persisted-draft title.
-  await expect(page.locator(`a[href$="/task/${draftTid}"]`)).toBeAttached();
-  await page.locator(`a[href$="/task/${draftTid}"]`).click();
+  await expect(page.locator(`.welcome-page a[href$="/task/${draftTid}"]`)).toBeAttached();
+  await page.locator(`.welcome-page a[href$="/task/${draftTid}"]`).click();
 
   // Sidebar title should still show the draft text, not "Task NNN"
   const reloadedLabel = page.locator(

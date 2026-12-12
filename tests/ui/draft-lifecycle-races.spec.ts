@@ -1551,7 +1551,7 @@ test("detached acknowledgement persists the latest controlled form without routi
   await settleDeliveredServerFrame(page);
 
   await expect(page).toHaveURL(/\/$/);
-  const homeTask = page.locator(`a[href$="/task/${tidA}"]`);
+  const homeTask = page.locator(`.welcome-page a[href$="/task/${tidA}"]`);
   await expect(homeTask).toHaveCount(1);
   await expect(homeTask.locator(".sidebar-label")).toHaveText(
     "latest detached acknowledgement text",

@@ -2572,20 +2572,51 @@ it("gives a warm pane a fresh grace period when revisited", async () => {
   expectMounted(backgroundTid, 44, 45, 46);
 });
 
-it("discards pending eviction when the pane host leaves for Home", async () => {
-  const { advance, expectMounted, list, pendingIdle, root, visitOtherTasks } =
-    await mountPaneCapApp();
+it("keeps retained panes and the sidebar mounted across a Home round trip", async () => {
+  const {
+    advance,
+    expectMounted,
+    list,
+    pane,
+    pendingIdle,
+    root,
+    runIdle,
+    visitOtherTasks,
+  } = await mountPaneCapApp();
   await visitOtherTasks();
+  const mountedIds = paneTaskIds.slice(0, 5);
+  const lastActiveId = mountedIds.at(-1)!;
+  const taskUrl = location.href;
+  const panes = mountedIds.map((id) => pane(id)!);
+  const lastActivePane = panes.at(-1)!;
+  const lastActiveList = list(lastActiveId);
+  const sidebar = root.querySelector(".sidebar");
+  expect(lastActivePane.style.display).toBe("contents");
+  expect(lastActiveList?.textContent).toContain(`Answer for ${lastActiveId}`);
+  expect(sidebar).not.toBeNull();
+
   await advance(defaultUnrenderAfter);
   expect(pendingIdle.size).toBe(1);
-  const taskUrl = new URL("/source/project/task/42", location.href);
   await act(() => {
+    // Match pointer navigation, which moves focus to the Home link.
+    root.querySelector<HTMLAnchorElement>(".sidebar-back-btn")!.focus();
     history.pushState(null, "", "/");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  expectMounted();
-  expect(pendingIdle.size).toBe(0);
+  expect(root.querySelector(".app.welcome-page-container")).not.toBeNull();
+  expect(root.querySelector(".app.welcome-page-container > .sidebar")).toBe(
+    sidebar,
+  );
+  expectMounted(...mountedIds);
+  for (const element of panes) {
+    expect(element.isConnected).toBe(true);
+    expect(element.style.display).toBe("none");
+    expect(element.contains(document.activeElement)).toBe(false);
+  }
+
   await advance(defaultUnrenderAfter);
+  await runIdle();
+  expectMounted(...mountedIds.slice(1));
   expect(pendingIdle.size).toBe(0);
 
   connection.requestHistory.mockClear();
@@ -2593,9 +2624,12 @@ it("discards pending eviction when the pane host leaves for Home", async () => {
     history.pushState(null, "", taskUrl);
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
-  expect(root.querySelector(".session-loading")).toBeNull();
+  expect(pane(lastActiveId)).toBe(lastActivePane);
+  expect(lastActivePane.style.display).toBe("contents");
+  expect(list(lastActiveId)).toBe(lastActiveList);
+  expect(lastActivePane.querySelector(".session-loading")).toBeNull();
   expect(connection.requestHistory).not.toHaveBeenCalled();
+  expect(root.querySelector(".sidebar")).toBe(sidebar);
 });
 
 it.each(["task", "animation frame"])(
