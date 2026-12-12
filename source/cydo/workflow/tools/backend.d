@@ -364,6 +364,7 @@ private:
 	{
 		ToolCallEnricher call;
 		Nullable!CarrierWait shown;
+		Promise!MailboxEvent waiter;
 	}
 	Carrier[][int] carriers_;
 	CarrierWait[int] shownTaskWait_;
@@ -1279,7 +1280,7 @@ public:
 				host_.transitionTaskFrom(answererTid,
 					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
 					TaskNotificationChange.preserve);
-			return awaitEvent(answererTid, call);
+			return awaitEvent(answererTid, call, 0, 0, qid);
 		}
 		return resolve(McpResult.structured(toJson(AnswerResult("delivered",
 			q.askerTid, qid, null, null, null))));
@@ -2797,9 +2798,58 @@ public:
 		return true;
 	}
 
-private:
-	Promise!McpResult awaitEvent(int tid, ToolCallEnricher call, ulong batchId = 0, int qid = 0)
+	public string backgroundCarrier(int tid, ToolCallEnricher call)
 	{
+		foreach (ref carrier; carriers_.get(tid, null))
+		{
+			if (carrier.call !is call)
+				continue;
+			if (host_.shuttingDown())
+				return "The server is shutting down";
+			if (!host_.canWrite(tid, host_.sessionForTask(tid)))
+				return "The task can no longer receive the results later";
+			if (!mailbox(tid).withdraw(carrier.waiter, new CarrierBackgrounded))
+				return "The call is already returning";
+			return null;
+		}
+		return "The call is no longer waiting";
+	}
+
+private:
+	static final class CarrierBackgrounded : Exception
+	{
+		this() { super("Carrier backgrounded"); }
+	}
+
+	enum backgroundedPrefix = "This call was manually backgrounded by the user. ";
+	enum laterDelivery = "will be returned by a later blocking Task/Ask/Answer call, "
+		~ "or delivered to you as a system message when you end your turn. "
+		~ "Ending your turn does not end your task while they are pending.";
+
+	Nullable!CallOutcome pendingCarrierOutcome(int tid, ulong batchId, int qid,
+		MailboxEvent ev, bool noEvent)
+	{
+		auto question = qid in questions_;
+		auto handle = BatchHandle(tid, batchId);
+		bool pendingBatch = batchId && (noEvent || ev.batchId != batchId)
+			&& batchRegistry_.exists(handle);
+		bool pendingQuestion = question !is null && question.state != QuestionState.cancelled
+			&& (noEvent || !(ev.qid == qid
+				&& (ev.kind == MailboxEvent.Kind.answer || ev.kind == MailboxEvent.Kind.failed)));
+		if (!pendingBatch && !pendingQuestion)
+			return Nullable!CallOutcome.init;
+		auto wait = describeWait(tid);
+		return Nullable!CallOutcome(pendingBatch
+			? CallOutcome(tasks: batchRegistry_.children(handle),
+				status: wait.batches.any!(batch => batch.batch_id == batchId) ? "running" : "ready")
+			: CallOutcome(qid: question.qid, tid: question.answererTid,
+				status: wait.questions.any!(item => item.qid == question.qid) ? "open" : "ready"));
+	}
+
+	Promise!McpResult awaitEvent(int tid, ToolCallEnricher call, ulong batchId = 0, int qid = 0,
+		int answeredQid = 0)
+	{
+		auto askerTid = answeredQid ? questions_[answeredQid].askerTid : 0;
 		auto recipient = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		auto terminalGeneration = requireTask(tid, "Mailbox waiter must belong to a task")
 			.mailboxTerminalGeneration;
@@ -2824,6 +2874,7 @@ private:
 
 			MailboxEvent ev;
 			string endError;
+			bool backgrounded;
 			while (true)
 			{
 				if (!mailbox(tid).events.any!(event => accepts(event)))
@@ -2836,7 +2887,20 @@ private:
 					}
 					publishWait(tid);
 				}
-				try ev = mailbox(tid).take(accepts).await;
+				auto waiter = mailbox(tid).take(accepts);
+				if (registered)
+					foreach (ref carrier; carriers_[tid])
+						if (carrier.call is call)
+						{
+							carrier.waiter = waiter;
+							break;
+						}
+				try ev = waiter.await;
+				catch (CarrierBackgrounded)
+				{
+					backgrounded = true;
+					break;
+				}
 				catch (Exception e)
 				{
 					endError = e.msg;
@@ -2861,6 +2925,17 @@ private:
 				pump(tid);
 			}
 			bool ended = endError !is null;
+			auto outcome = pendingCarrierOutcome(tid, batchId, qid, ev, ended || backgrounded);
+			if (backgrounded)
+			{
+				auto subject = outcome.isNull
+					? "Results of your outstanding sub-tasks and questions " : "Results for these ";
+				if (answeredQid)
+					outcome = Nullable!CallOutcome(CallOutcome(qid: answeredQid,
+						tid: askerTid, status: "delivered"));
+				return McpResult.structured(toJson(CarrierResult(result: outcome,
+					note: backgroundedPrefix ~ subject ~ laterDelivery)));
+			}
 			McpResult result;
 			if (ended)
 				result = McpResult.structured(toJson(FailedQuestionResult(status: "ended", error: endError)), true);
@@ -2891,27 +2966,9 @@ private:
 						"failed", ev.answererTid, ev.qid, ev.error)), true);
 					break;
 			}
-			auto wrapped = CarrierResult(incoming_event: result.structuredContent);
-			auto question = qid in questions_;
-			auto handle = BatchHandle(tid, batchId);
-			bool pendingBatch = batchId && (ended || ev.batchId != batchId)
-				&& batchRegistry_.exists(handle);
-			bool pendingQuestion = question !is null && question.state != QuestionState.cancelled
-				&& (ended || !(ev.qid == qid
-					&& (ev.kind == MailboxEvent.Kind.answer || ev.kind == MailboxEvent.Kind.failed)));
-			if (pendingBatch || pendingQuestion)
-			{
-				auto wait = describeWait(tid);
-				auto outcome = pendingBatch
-					? CallOutcome(tasks: batchRegistry_.children(handle),
-						status: wait.batches.any!(batch => batch.batch_id == batchId) ? "running" : "ready")
-					: CallOutcome(qid: question.qid, tid: question.answererTid,
-						status: wait.questions.any!(item => item.qid == question.qid) ? "open" : "ready");
-				wrapped.result = Nullable!CallOutcome(outcome);
-				wrapped.note = "Results for these will be returned by a later blocking Task/Ask/Answer call, "
-					~ "or delivered to you as a system message when you end your turn. "
-					~ "Ending your turn does not end your task while they are pending.";
-			}
+			auto wrapped = CarrierResult(result: outcome, incoming_event: result.structuredContent);
+			if (!outcome.isNull)
+				wrapped.note = "Results for these " ~ laterDelivery;
 			auto response = McpResult.structured(toJson(wrapped), result.isError);
 			if (!ended)
 				response.settleDelivery = deliveryAttempt(tid, [ev], recipient, terminalGeneration);
@@ -7625,6 +7682,210 @@ unittest
 	b.onToolCallDelivered("1", nextCarrier[0]);
 	assert(!b.batchRegistry_.exists(handle) && b.mailbox(1).empty);
 	assert(f.sendCalls == 0);
+}
+
+@("Backgrounding Task returns a running batch and preserves its later result")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	auto b = f.makeBackend();
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => true;
+	CydoTaskWaitingEvent[] waits;
+	b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent event) { waits ~= event; };
+
+	auto call = new RecordingEnricher;
+	McpResult result;
+	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult r) { result = r; }).ignoreResult();
+	drainNextTicks();
+	assert(b.mailbox(1).hasWaiter && f.tasks[1].status == TaskStatus.waiting);
+
+	assert(b.backgroundCarrier(1, call) is null);
+	assert(!b.mailbox(1).hasWaiter);
+	assert(b.backgroundCarrier(1, call).canFind("already returning"));
+	drainNextTicks();
+
+	assert(!result.isError && result.settleDelivery is null);
+	auto payload = parseJSON(result.text);
+	assert(payload.object.length == 2);
+	assert(payload["result"] == parseJSON(`{"tasks":[2],"status":"running"}`));
+	assert(payload["note"].str == "This call was manually backgrounded by the user. "
+		~ "Results for these will be returned by a later blocking Task/Ask/Answer call, "
+		~ "or delivered to you as a system message when you end your turn. "
+		~ "Ending your turn does not end your task while they are pending.");
+	assert(1 !in b.carriers_ && !b.mailbox(1).hasWaiter);
+	b.onToolCallDelivered("1", result);
+	b.publishTaskWaiting(1);
+	assert(f.tasks[1].status == TaskStatus.active && f.waitingToActiveTransitions == 1);
+	assert(waits.length == 0);
+
+	f.tasks[2].resultText = "backgrounded child result";
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(b.mailbox(1).events.length == 1);
+	auto event = b.mailbox(1).events[0];
+	assert(event.kind == MailboxEvent.Kind.batch && b.deliverable(1, event));
+
+	McpResult next;
+	b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { next = r; }).ignoreResult();
+	drainNextTicks();
+	assert(!next.isError && next.settleDelivery !is null);
+	assert(mailboxIncomingEvent(next).toString().canFind("backgrounded child result"));
+	b.onToolCallDelivered("1", next);
+	assert(b.mailbox(1).empty && !b.hasOutstandingWork(1));
+}
+
+@("Backgrounding Ask preserves the open question for later delivery")
+unittest
+{
+	import std.json : parseJSON;
+	import std.algorithm : startsWith;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[2].turns.observeTurn();
+	auto b = f.makeBackend();
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => true;
+	auto call = new RecordingEnricher;
+	McpResult ask, question;
+	b.handleAsk("1", call, "question to background", 2, new ToolCallCancellation)
+		.then((McpResult r) { ask = r; }).ignoreResult();
+	b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
+	drainNextTicks();
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("2", question);
+
+	assert(b.backgroundCarrier(1, call) is null);
+	drainNextTicks();
+	assert(!ask.isError && ask.settleDelivery is null);
+	auto payload = parseJSON(ask.text);
+	assert(payload.object.length == 2);
+	assert(payload["result"] == parseJSON(format!(`{"qid":%d,"tid":2,"status":"open"}`)(qid)));
+	assert(payload["note"].str.startsWith("This call was manually backgrounded by the user. Results for these "));
+	b.onToolCallDelivered("1", ask);
+
+	b.handleAnswer("2", new RecordingEnricher, qid, "answer after backgrounding").ignoreResult();
+	drainNextTicks();
+	assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.answer, qid: qid)]);
+
+	McpResult next;
+	b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { next = r; }).ignoreResult();
+	drainNextTicks();
+	assert(parseMailboxIncomingEvent!AnswerResult(next).message == "answer after backgrounding");
+	b.onToolCallDelivered("1", next);
+}
+
+@("Backgrounding a re-blocked Answer reports the answer already delivered")
+unittest
+{
+	import std.json : parseJSON;
+	import std.algorithm : startsWith;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[2].turns.observeTurn();
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].parentTid = 2;
+	f.tasks[3].status = TaskStatus.active;
+	auto b = f.makeBackend();
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => true;
+	f.createHeldBatch(b, 2, [3]);
+
+	McpResult ask, question, answer;
+	b.handleAsk("1", new RecordingEnricher, "question for a busy answerer", 2, new ToolCallCancellation)
+		.then((McpResult r) { ask = r; }).ignoreResult();
+	b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { question = r; }).ignoreResult();
+	drainNextTicks();
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("2", question);
+
+	auto call = new RecordingEnricher;
+	b.handleAnswer("2", call, qid, "already delivered")
+		.then((McpResult r) { answer = r; }).ignoreResult();
+	drainNextTicks();
+	assert(parseMailboxIncomingEvent!AnswerResult(ask).message == "already delivered");
+	b.onToolCallDelivered("1", ask);
+	assert(b.mailbox(2).hasWaiter && answer.text.length == 0);
+
+	assert(b.backgroundCarrier(2, call) is null);
+	drainNextTicks();
+	assert(!answer.isError && answer.settleDelivery is null);
+	auto payload = parseJSON(answer.text);
+	assert(payload.object.length == 2);
+	assert(payload["result"] == parseJSON(format!(`{"qid":%d,"tid":1,"status":"delivered"}`)(qid)));
+	assert(payload["note"].str.startsWith("This call was manually backgrounded by the user. "
+		~ "Results of your outstanding sub-tasks and questions "));
+}
+
+@("An event offered before backgrounding still returns with its delivery confirmation")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	auto b = f.makeBackend();
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => true;
+	auto call = new RecordingEnricher;
+	McpResult result;
+	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult r) { result = r; }).ignoreResult();
+	drainNextTicks();
+	assert(b.mailbox(1).hasWaiter);
+
+	f.tasks[2].resultText = "child finished first";
+	assert(b.finalizeCompletedSubTask(2));
+	assert(result.text.length == 0 && !b.mailbox(1).hasWaiter);
+	assert(b.backgroundCarrier(1, call).canFind("already returning"));
+	drainNextTicks();
+	assert(!result.isError && result.settleDelivery !is null);
+	assert(mailboxIncomingEvent(result).toString().canFind("child finished first"));
+	b.onToolCallDelivered("1", result);
+}
+
+@("Refused background requests leave a pending carrier blocked")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	auto b = f.makeBackend();
+	bool writable = true;
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => writable;
+	auto call = new RecordingEnricher;
+	McpResult result;
+	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult r) { result = r; }).ignoreResult();
+	drainNextTicks();
+	assert(b.mailbox(1).hasWaiter);
+
+	assert(b.backgroundCarrier(1, new RecordingEnricher).canFind("no longer waiting"));
+	assert(b.mailbox(1).hasWaiter);
+	writable = false;
+	assert(b.backgroundCarrier(1, call).canFind("can no longer receive"));
+	assert(b.mailbox(1).hasWaiter);
+	writable = true;
+	f.shuttingDown = true;
+	assert(b.backgroundCarrier(1, call) !is null);
+	assert(b.mailbox(1).hasWaiter);
+	drainNextTicks();
+	assert(result.text.length == 0);
+
+	f.shuttingDown = false;
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(!result.isError && result.settleDelivery !is null);
+	b.onToolCallDelivered("1", result);
 }
 
 @("Ended Task reports its outstanding batch whether running or ready")

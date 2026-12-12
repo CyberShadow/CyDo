@@ -2448,7 +2448,8 @@ struct CallOutcome
 struct CarrierResult
 {
 	@JSONOptional Nullable!CallOutcome result;
-	JSONFragment incoming_event;
+	@WireSemantics("The mailbox event that woke the carrier. Omitted when the user manually backgrounds the call, leaving outstanding results available for later delivery.")
+	@JSONOptional JSONFragment incoming_event;
 	@JSONOptional string note;
 }
 

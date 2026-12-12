@@ -179,6 +179,16 @@ function renderClaudeBashEditDiff(editDiff: unknown = bashEditDiff): string {
 }
 
 describe("CyDo task result helpers", () => {
+  it.each([
+    { tasks: [3], status: "running" },
+    { qid: 5, tid: 2, status: "delivered" },
+  ])("unwraps a backgrounded $status outcome", (result) => {
+    const note = "This call was manually backgrounded by the user.";
+    expect(
+      getCydoTaskResultItems(makeResult({}, JSON.stringify({ result, note }))),
+    ).toEqual([{ ...result, note }]);
+  });
+
   it("prefers structured tool results over content text", () => {
     const items = getCydoTaskResultItems(
       makeResult(

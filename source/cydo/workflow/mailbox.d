@@ -119,6 +119,19 @@ struct Mailbox
 		return promise;
 	}
 
+	bool withdraw(Promise!MailboxEvent promise, Exception cause)
+	{
+		foreach (i, waiter; waiters_)
+		{
+			if (waiter.promise !is promise)
+				continue;
+			waiters_ = waiters_[0 .. i] ~ waiters_[i + 1 .. $];
+			promise.reject(cause);
+			return true;
+		}
+		return false;
+	}
+
 	bool remove(bool delegate(in MailboxEvent) pred)
 	{
 		MailboxEvent[] remaining;
@@ -295,4 +308,56 @@ unittest
 	mailbox.putBack([second]);
 	assert(mailbox.events.length == 2 && mailbox.events[0].qid == 1 && mailbox.events[1].qid == 2,
 		"Put-back reversed the original push order");
+}
+
+@("Withdraw rejects a pending take and leaves the next event queued")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	Mailbox mailbox;
+	auto pending = mailbox.take((in MailboxEvent e) => true);
+	auto cause = new Exception("withdrawn");
+	Exception rejection;
+	pending.except((Exception e) { rejection = e; }).ignoreResult();
+
+	assert(mailbox.withdraw(pending, cause));
+	assert(!mailbox.hasWaiter);
+	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
+	mailbox.push(event);
+	drainNextTicks();
+	assert(rejection is cause && mailbox.events == [event]);
+}
+
+@("Withdraw cannot reclaim an event already offered to a waiter")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	Mailbox mailbox;
+	auto pending = mailbox.take((in MailboxEvent e) => true);
+	MailboxEvent[] received;
+	pending.then((MailboxEvent e) { received ~= e; }).ignoreResult();
+	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
+	mailbox.push(event);
+	assert(!mailbox.withdraw(pending, new Exception("withdrawn")));
+	drainNextTicks();
+	assert(received == [event] && mailbox.empty);
+}
+
+@("Withdraw leaves the other waiter eligible for the next event")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	Mailbox mailbox;
+	auto first = mailbox.take((in MailboxEvent e) => true);
+	first.except((Exception e) {}).ignoreResult();
+	MailboxEvent[] received;
+	mailbox.take((in MailboxEvent e) => true)
+		.then((MailboxEvent e) { received ~= e; }).ignoreResult();
+
+	assert(mailbox.withdraw(first, new Exception("withdrawn")));
+	assert(mailbox.hasWaiter);
+	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
+	mailbox.push(event);
+	drainNextTicks();
+	assert(received == [event] && mailbox.empty && !mailbox.hasWaiter);
 }

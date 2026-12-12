@@ -339,7 +339,10 @@ export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
     );
     if (structuredItems) return structuredItems;
   }
-  if (parsedObj?.incoming_event !== undefined) {
+  if (
+    parsedObj?.incoming_event !== undefined ||
+    parsedObj?.result !== undefined
+  ) {
     const wrapped = parsedObj as typeof parsedObj & CarrierResult;
     const { incoming_event, result, note } = wrapped;
     const incoming = parseCydoTaskResultPayload(incoming_event);
