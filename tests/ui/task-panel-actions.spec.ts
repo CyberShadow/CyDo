@@ -12,18 +12,74 @@ import {
   type Page,
 } from "./fixtures";
 
-async function openActions(page: Page, agentType: AgentType) {
+async function openActions(page: Page, agentType: AgentType, mobile: boolean) {
   await enterSession(page);
-  await sendMessage(page, 'Please reply with "task-panel-actions-ready"');
-  await expect(assistantText(page, "task-panel-actions-ready")).toBeVisible({
+  await sendMessage(page, "codex filechange create fixture");
+  await expect(assistantText(page, "Done.")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
+
+  const bar = page.locator(".task-bar:visible");
+  await expectIconGeometry(
+    bar.getByRole("button", { name: "Files 1", exact: true }),
+    14,
+    mobile,
+  );
+  await expectIconGeometry(
+    bar.getByRole("button", { name: "Conversation overview", exact: true }),
+    14,
+  );
+  await expectIconGeometry(
+    bar.getByRole("button", { name: /^Switch to .* theme$/ }),
+    16,
+  );
+  if (mobile) {
+    await expectIconGeometry(
+      bar.getByRole("button", { name: "Toggle sidebar", exact: true }),
+      16,
+    );
+  }
+  const toggle = taskDetailsToggle(page);
+  await expectSquareButton(toggle);
+
   const panel = page.getByRole("region", { name: "Task details" });
-  await taskDetailsToggle(page).click();
+  await toggle.click();
   const header = panel.locator(":scope > header");
   const compact = header.getByRole("button", { name: "Compact", exact: true });
   await expect(compact).toBeEnabled({ timeout: responseTimeout(agentType) });
+  await expectIconGeometry(
+    header.getByRole("button", { name: "Close task details" }),
+    16,
+  );
   return { panel, header, compact };
+}
+
+async function expectSquareButton(button: Locator) {
+  await expect(button).toBeVisible();
+  const box = (await button.boundingBox())!;
+  expect(box, `${button} dimensions`).toMatchObject({ width: 28, height: 28 });
+}
+
+async function expectIconGeometry(button: Locator, size: 14 | 16, square = true) {
+  await expect(button).toBeVisible();
+  const buttonBox = (await button.boundingBox())!;
+  expect(buttonBox, `${button} dimensions`).toMatchObject({
+    height: 28,
+    ...(square ? { width: 28 } : {}),
+  });
+  const svg = button.locator("svg");
+  await expect(svg).toBeVisible();
+  await expect(svg).toHaveAttribute("viewBox", new RegExp(` ${size} ${size}$`));
+  const iconBox = (await svg.boundingBox())!;
+  const inset = (28 - size) / 2;
+  expect(iconBox, `${button} icon dimensions and position`).toMatchObject({
+    width: size,
+    height: size,
+    y: buttonBox.y + inset,
+    ...(square ? { x: buttonBox.x + inset } : {}),
+  });
+  expect(iconBox.x, `${button} icon x`).toBe(Math.round(iconBox.x));
+  expect(iconBox.y, `${button} icon y`).toBe(Math.round(iconBox.y));
 }
 
 async function expectAlignedButtons(header: Locator, actions: Locator[]) {
@@ -40,13 +96,13 @@ async function expectAlignedButtons(header: Locator, actions: Locator[]) {
 }
 
 test.describe("desktop task details", () => {
-  test.use({ viewport: { width: 1440, height: 900 } });
+  test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
 
   test("compacts from the header and keeps Kill in the task bar", async ({
     page,
     agentType,
   }) => {
-    const { panel, header, compact } = await openActions(page, agentType);
+    const { panel, header, compact } = await openActions(page, agentType, false);
     await expect(
       panel.getByRole("button", { name: "Kill", exact: true }),
     ).toHaveCount(0);
@@ -66,6 +122,7 @@ test.describe("desktop task details", () => {
 test.describe("mobile task details", () => {
   test.use({
     viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 1,
     isMobile: true,
     hasTouch: true,
   });
@@ -74,7 +131,7 @@ test.describe("mobile task details", () => {
     page,
     agentType,
   }) => {
-    const { panel, header, compact } = await openActions(page, agentType);
+    const { panel, header, compact } = await openActions(page, agentType, true);
     const kill = header.getByRole("button", { name: "Kill", exact: true });
     await expect(
       page.getByRole("button", { name: "Kill", exact: true }),

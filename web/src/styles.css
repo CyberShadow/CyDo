@@ -796,10 +796,32 @@ button.task-bar-title {
   color: var(--accent);
 }
 
-.task-bar-panel-toggle {
+.task-bar-outline,
+.task-bar-panel-toggle,
+.task-bar .theme-toggle {
   width: var(--icon-btn-size);
   height: var(--icon-btn-size);
-  flex-shrink: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.task-bar :is(.task-bar-panel-toggle, .theme-toggle) > .action-icon,
+.task-panel-header-row > .close-btn > .action-icon,
+.task-bar
+  button:is(
+    .btn-banner-pause,
+    .btn-banner-end,
+    .btn-banner-stop,
+    .btn-banner-archive,
+    .btn-banner-resume
+  )
+  > .action-icon,
+.task-panel-mobile-action > button > .action-icon,
+.task-panel-header-row .task-bar-id > .action-icon {
+  width: 16px;
+  height: 16px;
 }
 
 .task-bar-panel-toggle[data-modified] {
@@ -807,13 +829,11 @@ button.task-bar-title {
 }
 
 .task-bar-files,
-.task-bar-outline,
 .task-bar-id {
   padding: 0 6px;
 }
 
-.task-bar-files,
-.task-bar-outline {
+.task-bar-files {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -5091,6 +5111,14 @@ div.task-panel-title .task-panel-title-control {
     display: none;
   }
 
+  .task-bar-files {
+    width: var(--icon-btn-size);
+    padding: 0;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
   .task-panel {
     height: calc(100dvh - var(--task-bar-height));
     max-height: none;
@@ -5102,6 +5130,12 @@ div.task-panel-title .task-panel-title-control {
 
   .hamburger-btn {
     display: flex;
+  }
+
+  .task-bar .hamburger-btn {
+    display: grid;
+    place-items: center;
+    padding: 0;
   }
 
   .app.has-sidebar {
