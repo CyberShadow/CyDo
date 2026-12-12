@@ -373,7 +373,7 @@ version (unittest)
 		{
 			RateLimitInfo info;
 			info.rateLimitType = window;
-			info.utilization = 25;
+			info.utilization = 0.25;
 			pending.fulfill(toPlanUsageReport(info));
 			drainNextTicks();
 		}
@@ -785,7 +785,7 @@ unittest
 		fixture.service.sessionStarted(1, new TestUsageSource, "claude", AgentDriver.claude);
 		fixture.service.sessionStarted(2, personal, "personal", AgentDriver.claude);
 		auto personalPush = toPlanUsageReport(jsonParse!RateLimitInfo(
-			`{"rateLimitType":"five_hour","utilization":25}`));
+			`{"rateLimitType":"five_hour","utilization":0.25}`));
 
 		if (duplicatePoll)
 		{

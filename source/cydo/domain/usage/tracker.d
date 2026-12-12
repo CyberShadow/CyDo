@@ -542,7 +542,7 @@ unittest
 	assert(byId(msg, "five_hour").measure.utilization.get == 42);
 
 	assert(tracker.applyReport("claude", toPlanUsageReport(jsonParse!RateLimitInfo(
-		`{"rateLimitType":"seven_day","utilization":71.5}`)), receivedAt, nowUnix, payload));
+		`{"rateLimitType":"seven_day","utilization":0.715}`)), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(byId(msg, "five_hour").measure.utilization.get == 42);
 	assert(byId(msg, "seven_day").measure.utilization.get == 71.5);
@@ -572,14 +572,14 @@ unittest
 	assert(tracker.snapshotMessages(nowUnix).length == 0);
 
 	assert(tracker.applyReport("personal", toPlanUsageReport(jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":20,"status":"allowed"}`)),
+		`{"rateLimitType":"five_hour","utilization":0.2,"status":"allowed"}`)),
 		receivedAt, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.agent == "personal");
 	assert(byId(msg, "five_hour").measure.utilization.get == 20);
 
 	assert(tracker.applyReport("work", toPlanUsageReport(jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":80}`)), receivedAt, nowUnix, payload));
+		`{"rateLimitType":"five_hour","utilization":0.8}`)), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.agent == "work");
 	assert(byId(msg, "five_hour").measure.utilization.get == 80);
@@ -608,9 +608,9 @@ unittest
 	const later = earlier + 1.seconds;
 	string payload;
 	auto newest = jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":80}`);
+		`{"rateLimitType":"five_hour","utilization":0.8}`);
 	auto stale = jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":20}`);
+		`{"rateLimitType":"five_hour","utilization":0.2}`);
 
 	assert(tracker.applyReport("personal", toPlanUsageReport(newest), later, nowUnix, payload));
 	assert(!tracker.applyReport("personal", toPlanUsageReport(stale), earlier, nowUnix, payload));

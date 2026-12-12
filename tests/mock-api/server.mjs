@@ -1643,6 +1643,18 @@ function findOriginalUserText(messages) {
 
 function usageTestHeadersForText(userText) {
   if (typeof userText !== "string") return {};
+  if (/usage headers fixture both/i.test(userText)) {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      "anthropic-ratelimit-unified-status": "allowed_warning",
+      "anthropic-ratelimit-unified-representative-claim": "five_hour",
+      "anthropic-ratelimit-unified-5h-utilization": "0.42",
+      "anthropic-ratelimit-unified-5h-reset": String(now + 3 * 3600),
+      "anthropic-ratelimit-unified-5h-surpassed-threshold": "0.25",
+      "anthropic-ratelimit-unified-7d-utilization": "0.71",
+      "anthropic-ratelimit-unified-7d-reset": String(now + 6 * 86400),
+    };
+  }
   const fiveHour = /usage headers fixture 5h(?: (\d{1,2}|100)%)?/i.exec(userText);
   if (fiveHour) {
     return {

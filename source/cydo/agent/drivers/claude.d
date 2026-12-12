@@ -29,7 +29,7 @@ import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSess
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
-import cydo.domain.usage.claude_usage : parseClaudeUsageReport, toPlanUsageReport;
+import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
@@ -9941,11 +9941,13 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 		@JSONOptional string overageDisabledReason;
 		@JSONOptional bool isUsingOverage;
 		@JSONOptional double surpassedThreshold;
+		@JSONOptional Nullable!ClaudePushWindows unifiedWindows;
 		JSONExtras _extras;
 	}
 	@JSONPartial static struct RawRateLimit { ClaudeRawRateLimitInfo rate_limit_info; }
 	SessionRateLimitEvent ev;
 	bool resetPresent;
+	Nullable!ClaudePushWindows windows;
 	string translated;
 	try
 	{
@@ -9963,6 +9965,9 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 		info.isUsingOverage = raw.rate_limit_info.isUsingOverage;
 		info.surpassedThreshold = raw.rate_limit_info.surpassedThreshold;
 		info.extras = raw.rate_limit_info._extras;
+		windows = raw.rate_limit_info.unifiedWindows;
+		if (!windows.isNull)
+			info.extras["unifiedWindows"] = JSONFragment(toJson(windows.get));
 		ev.rate_limit_info = info;
 		translated = toJson(ev);
 	}
@@ -9973,7 +9978,7 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 	{
 		PlanUsageReport report;
 		try
-			report = toPlanUsageReport(ev.rate_limit_info, resetPresent);
+			report = toPlanUsageReport(ev.rate_limit_info, resetPresent, windows.get(ClaudePushWindows.init));
 		catch (Exception e)
 		{
 			errorf("Claude usage push rejected: %s", e.msg);
@@ -10027,6 +10032,79 @@ unittest
 	assert(!overageReport.isNull);
 	assert(overageReport.get == PlanUsageReport.init);
 	assert(translatedEventAs!SessionRateLimitEvent(overage).rate_limit_info.rateLimitType == "overage");
+}
+
+unittest
+{
+	import cydo.domain.usage.plan_usage : PlanUsageStatus;
+	import std.algorithm : find;
+	import std.range.primitives : front;
+
+	foreach (i, frame; [
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1797063482,"status":"allowed"},"seven_day":{"utilization":0.2,"resetsAt":1797063482,"status":"allowed"}}},"uuid":"06006ada-481d-4f1c-a942-d1a0e7bf6bba","session_id":"dd366578-4974-4466-a294-73a0463f9b9c"}`,
+		`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1797063560},"seven_day":{"utilization":0.2,"resetsAt":1797063560}}},"uuid":"b36da2c2-82e2-4753-9976-781e6414dce9","session_id":"9de8730f-8e56-4091-958f-4dc2bde9fe7c"}`,
+	])
+	{
+		PlanUsageReport[] reports;
+		translateRateLimitEvent(frame, (PlanUsageReport report) { reports ~= report; });
+		assert(reports.length == 1);
+		assert(!reports[0].complete && reports[0].rows.length == 2);
+
+		const expectedReset = [1797063482, 1797063560][i];
+		auto fiveHour = reports[0].rows.find!(row => row.id == "five_hour").front;
+		assert(fiveHour.measure.utilization.get == 10);
+		assert(fiveHour.resetsAt.get == expectedReset);
+		assert(fiveHour.status.get == PlanUsageStatus.allowed);
+		auto sevenDay = reports[0].rows.find!(row => row.id == "seven_day").front;
+		assert(sevenDay.measure.utilization.get == 20);
+		assert(sevenDay.resetsAt.get == expectedReset);
+		if (i == 0)
+			assert(sevenDay.status.get == PlanUsageStatus.allowed);
+		else
+			assert(sevenDay.status.isNull);
+	}
+}
+
+unittest
+{
+	import cydo.domain.usage.plan_usage : PlanUsageStatus;
+	import std.algorithm : find;
+	import std.range.primitives : front;
+
+	// Captured CLI warning with overage and future windows added.
+	PlanUsageReport[] reports;
+	auto translated = translateRateLimitEvent(`{"type":"rate_limit_event","rate_limit_info":{
+		"status":"allowed_warning","resetsAt":1797063482,"rateLimitType":"five_hour",
+		"utilization":0.51,"isUsingOverage":false,"surpassedThreshold":0.25,
+		"unifiedWindows":{
+			"five_hour":{"utilization":0.51,"resetsAt":1797063482,"surpassedThreshold":0.25},
+			"seven_day":{"utilization":0.2,"resetsAt":1797063482,"surpassedThreshold":0.15},
+			"seven_day_overage_included":{"utilization":0.7,"resetsAt":1797063560},
+			"future_window":{"utilization":0.33,"resetsAt":1797063560}
+		}},"uuid":"13731ae4-1b5d-4b41-a56b-dc01a32bfe76","session_id":"c8b9a6ec-dfc3-427d-ae2a-cdbcc557efec"}`,
+		(PlanUsageReport report) { reports ~= report; });
+	assert(reports.length == 1);
+	assert(!reports[0].complete && reports[0].rows.length == 2);
+
+	auto fiveHour = reports[0].rows.find!(row => row.id == "five_hour").front;
+	assert(fiveHour.measure.utilization.get == 51);
+	assert(fiveHour.resetsAt.get == 1797063482);
+	assert(fiveHour.status.get == PlanUsageStatus.warning);
+	auto sevenDay = reports[0].rows.find!(row => row.id == "seven_day").front;
+	assert(sevenDay.measure.utilization.get == 20);
+	assert(sevenDay.resetsAt.get == 1797063482);
+	assert(sevenDay.status.isNull);
+
+	@JSONPartial static struct FutureWindow { double utilization; double resetsAt; }
+	auto ev = translatedEventAs!SessionRateLimitEvent(translated);
+	auto windows = jsonParse!ClaudePushWindows(ev.rate_limit_info.extras["unifiedWindows"].json);
+	assert(windows.five_hour.get.surpassedThreshold == 0.25);
+	assert(windows.seven_day.get.surpassedThreshold == 0.15);
+	assert(windows.seven_day_overage_included.get.utilization == 0.7);
+	assert(windows.seven_day_overage_included.get.resetsAt == 1797063560);
+	auto unknown = jsonParse!FutureWindow(windows.extras["future_window"].json);
+	assert(unknown.utilization == 0.33);
+	assert(unknown.resetsAt == 1797063560);
 }
 
 unittest

@@ -879,9 +879,36 @@ ${agentType === "claude" ? "    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: shared-
     await waitForSuccessfulTurn(client, y);
     await client.waitFor("y's 17% usage", () => usage("y", 17));
 
-    const x = await client.createTask("x", "usage headers fixture 5h");
+    const x = await client.createTask(
+      "x",
+      agentType === "claude"
+        ? "usage headers fixture both"
+        : "usage headers fixture 5h",
+    );
     await waitForSuccessfulTurn(client, x);
-    await client.waitFor("x's 42% usage", () => usage("x", 42));
+    if (agentType === "claude") {
+      const first = await client.waitFor("x's first row-bearing usage update", () =>
+        client.frames.find(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "agent_usage" &&
+            frame.agent === "x" &&
+            frame.rows.length > 0,
+        ),
+      );
+      assert.ok("type" in first && first.type === "agent_usage");
+      assert.equal(
+        first.rows.find((row) => row.id === "five_hour")?.measure.utilization,
+        42,
+      );
+      assert.equal(
+        first.rows.find((row) => row.id === "seven_day")?.measure.utilization,
+        71,
+      );
+      assert.equal(usage("y", 71), false, "x's weekly usage must not reach y");
+    } else {
+      await client.waitFor("x's 42% usage", () => usage("x", 42));
+    }
 
     assert.equal(client.tasks.get(x)?.usageAgent, "x");
     assert.equal(client.tasks.get(y)?.usageAgent, "y");

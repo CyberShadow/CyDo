@@ -11,7 +11,7 @@ import std.json : JSONType, JSONValue, parseJSON;
 import std.string : endsWith, indexOf, split, startsWith, toLower;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+import ae.utils.json : JSONExtras, JSONOptional, JSONPartial, jsonParse;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageRow, PlanUsageStatus, validate;
 import cydo.protocol : RateLimitInfo;
 
@@ -175,44 +175,79 @@ PlanUsageReport toPlanUsageReport(ClaudeUsageReport report)
 	return normalized;
 }
 
-PlanUsageReport toPlanUsageReport(RateLimitInfo info, bool resetPresent = false)
+struct ClaudePushWindow
 {
-	const hasReset = resetPresent || !isNaN(info.resetsAt);
-	enforce(!hasReset || (info.resetsAt >= long.min && info.resetsAt < cast(double) long.max),
-		"Unrepresentable Claude usage reset");
-	switch (info.rateLimitType)
-	{
-		case "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet": break;
-		default: return PlanUsageReport.init;
-	}
+	double utilization;
+	double resetsAt;
+	@JSONOptional string status;
+	@JSONOptional double surpassedThreshold;
+	JSONExtras extras;
+}
 
-	auto row = claudeLimitRow(info.rateLimitType);
-	if (isFinite(info.utilization))
-	{
-		auto percent = info.utilization;
-		if (percent >= 0 && percent <= 1)
-			percent *= 100;
-		row.measure.utilization = clamp(percent, 0.0, 100.0);
-	}
+struct ClaudePushWindows
+{
+	@JSONOptional Nullable!ClaudePushWindow five_hour;
+	@JSONOptional Nullable!ClaudePushWindow seven_day;
+	@JSONOptional Nullable!ClaudePushWindow seven_day_overage_included;
+	JSONExtras extras;
+}
+
+PlanUsageReport toPlanUsageReport(RateLimitInfo info, bool resetPresent = false,
+	ClaudePushWindows windows = ClaudePushWindows.init)
+{
+	PlanUsageReport normalized;
+	// Each window supplies its own measurements. The representative supplies
+	// a missing status for its own window or a row if that window is absent.
+	// seven_day_overage_included has no corresponding polled usage row.
+	static foreach (id; ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"])
+	{{
+		const representative = id == info.rateLimitType;
+		auto status = representative ? info.status : null;
+		Nullable!ClaudePushWindow window;
+		static if (__traits(hasMember, ClaudePushWindows, id))
+			window = __traits(getMember, windows, id);
+		if (!window.isNull)
+		{
+			auto observed = window.get;
+			normalized.rows ~= claudePushRow(id, observed.utilization, observed.resetsAt,
+				observed.status.length ? observed.status : status, true);
+		}
+		else if (representative)
+		{
+			auto row = claudePushRow(id, info.utilization, info.resetsAt, status,
+				resetPresent || !isNaN(info.resetsAt));
+			if (!row.measure.utilization.isNull || !row.resetsAt.isNull || !row.status.isNull)
+				normalized.rows ~= row;
+		}
+	}}
+	validate(normalized);
+	return normalized;
+}
+
+private PlanUsageRow claudePushRow(string id, double utilization, double resetsAt,
+	string status, bool hasReset)
+{
+	enforce(!hasReset || (resetsAt >= long.min && resetsAt < cast(double) long.max),
+		"Unrepresentable Claude usage reset");
+
+	auto row = claudeLimitRow(id);
+	if (isFinite(utilization))
+		row.measure.utilization = clamp(utilization * 100, 0.0, 100.0);
 	if (hasReset)
 	{
-		const whole = cast(long) info.resetsAt;
-		row.resetsAt = roundResetUp(whole, info.resetsAt > whole);
+		const whole = cast(long) resetsAt;
+		row.resetsAt = roundResetUp(whole, resetsAt > whole);
 	}
-	if (info.status.length != 0)
-		switch (info.status)
+	if (status.length != 0)
+		switch (status)
 		{
 			case "allowed": row.status = PlanUsageStatus.allowed; break;
 			case "allowed_warning": row.status = PlanUsageStatus.warning; break;
 			case "rejected": row.status = PlanUsageStatus.rejected; break;
-			default: throw new Exception("Unknown Claude usage status " ~ info.status);
+			default: throw new Exception("Unknown Claude usage status " ~ status);
 		}
 
-	PlanUsageReport normalized;
-	if (!row.measure.utilization.isNull || !row.resetsAt.isNull || !row.status.isNull)
-		normalized.rows = [row];
-	validate(normalized);
-	return normalized;
+	return row;
 }
 
 private void normalizePollRow(ref PlanUsageRow row, Nullable!double utilization,
@@ -232,6 +267,69 @@ private long roundResetUp(long truncatedSeconds, bool positiveFraction)
 {
 	// Truncation already rounds a negative fractional Unix instant up.
 	return truncatedSeconds + (positiveFraction ? 1 : 0);
+}
+
+unittest
+{
+	auto representative = jsonParse!RateLimitInfo(
+		`{"rateLimitType":"five_hour","status":"allowed_warning","utilization":0.25,"resetsAt":1797063400}`);
+	ClaudePushWindow fiveHour;
+	fiveHour.utilization = 0.5;
+	fiveHour.resetsAt = 1797063482.5;
+	fiveHour.status = "allowed";
+	ClaudePushWindows windows;
+	windows.five_hour = fiveHour;
+
+	auto report = toPlanUsageReport(representative, true, windows);
+	assert(!report.complete && report.rows.length == 1);
+	auto row = report.rows[0];
+	assert(row.id == "five_hour");
+	assert(row.measure.utilization.get == 50);
+	assert(row.resetsAt.get == 1797063483);
+	assert(row.status.get == PlanUsageStatus.allowed);
+}
+
+unittest
+{
+	import std.algorithm : find;
+	import std.range.primitives : front;
+
+	auto representative = jsonParse!RateLimitInfo(
+		`{"rateLimitType":"five_hour","status":"allowed_warning","utilization":0.25,"resetsAt":1797063400}`);
+	ClaudePushWindow sevenDay;
+	sevenDay.utilization = 0.2;
+	sevenDay.resetsAt = 1797063560;
+	ClaudePushWindows windows;
+	windows.seven_day = sevenDay;
+
+	auto report = toPlanUsageReport(representative, true, windows);
+	assert(!report.complete && report.rows.length == 2);
+	auto fiveHour = report.rows.find!(row => row.id == "five_hour").front;
+	assert(fiveHour.measure.utilization.get == 25);
+	assert(fiveHour.resetsAt.get == 1797063400);
+	assert(fiveHour.status.get == PlanUsageStatus.warning);
+	auto weekly = report.rows.find!(row => row.id == "seven_day").front;
+	assert(weekly.measure.utilization.get == 20);
+	assert(weekly.resetsAt.get == 1797063560);
+	assert(weekly.status.isNull);
+}
+
+unittest
+{
+	foreach (ratio; [1.0, 1.15])
+	{
+		RateLimitInfo representative;
+		representative.rateLimitType = "five_hour";
+		representative.utilization = ratio;
+
+		ClaudePushWindows windows;
+		windows.seven_day = ClaudePushWindow(ratio, 1797063482);
+
+		auto report = toPlanUsageReport(representative, false, windows);
+		assert(report.rows.length == 2);
+		assert(report.rows[0].measure.utilization.get == 100);
+		assert(report.rows[1].measure.utilization.get == 100);
+	}
 }
 
 unittest
