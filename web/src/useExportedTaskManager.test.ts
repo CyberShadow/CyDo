@@ -82,12 +82,14 @@ describe("useExportedTaskManager", () => {
       base:
         index === 0 ? null : index === 2 ? 101 : index === 5 ? 100 : undefined,
       anchor_base: index === 5 ? 104 : undefined,
+      row_base: index === 1 || index === 3 ? 101 : undefined,
     }));
     const expected = frames.reduce(
-      (state, { event, seq, base, anchor_base }) =>
+      (state, { event, seq, base, anchor_base, row_base }) =>
         reduceMessage(state, event, seq, undefined, {
           base,
           anchorBase: anchor_base,
+          rowBase: row_base,
         }),
       makeTaskState(
         tid,

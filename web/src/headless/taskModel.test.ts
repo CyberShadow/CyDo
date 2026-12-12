@@ -6,7 +6,6 @@ import {
   measureBatchCopies,
   receiptAndCancellation,
 } from "../test-support/receiptCopyWorkload";
-import { applyFixtureEvent } from "../testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
   PROTOCOL_FINGERPRINT,
@@ -64,8 +63,8 @@ describe("TaskModel", () => {
 
   it("reduces events into separate task transcripts even when sequence numbers coincide", () => {
     const model = new TaskModel();
-    applyFixtureEvent(model, 1, userMessage("Parent prompt"), 1, 1000);
-    applyFixtureEvent(model, 2, userMessage("Child prompt"), 1, 2000);
+    model.applyEvent(1, userMessage("Parent prompt"), 1, 1000, { base: null });
+    model.applyEvent(2, userMessage("Child prompt"), 1, 2000, { base: null });
 
     expect(model.tasks.get(1)?.messages).toMatchObject([
       { type: "user", content: [{ text: "Parent prompt" }], seq: 1, ts: 1000 },
@@ -77,7 +76,9 @@ describe("TaskModel", () => {
 
   it("rejects a stored echo with an invalid predecessor before updating the task", () => {
     const model = new TaskModel();
-    applyFixtureEvent(model, 1, userMessage("Existing prompt"), 1);
+    model.applyEvent(1, userMessage("Existing prompt"), 1, undefined, {
+      base: null,
+    });
     const previous = model.tasks.get(1);
     expect(() => {
       model.applyEvent(1, userMessage("Invalid echo"), 2, undefined, {
@@ -105,12 +106,18 @@ describe("TaskModel", () => {
         title: "Child task",
       }),
     });
-    applyFixtureEvent(model, 2, {
-      type: "item/started",
-      item_type: "text",
-      item_id: "removed-block",
-      text: "Removed output",
-    });
+    model.applyEvent(
+      2,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "removed-block",
+        text: "Removed output",
+      },
+      0,
+      undefined,
+      { rowBase: 0 },
+    );
 
     model.requestHistory(2);
     model.applyControl({
@@ -126,7 +133,9 @@ describe("TaskModel", () => {
       historyTotal: 1,
       historyReceived: 0,
     });
-    applyFixtureEvent(model, 2, userMessage("Stored prompt"), 1);
+    model.applyEvent(2, userMessage("Stored prompt"), 1, undefined, {
+      base: null,
+    });
     model.applyControl({ type: "task_history_end", tid: 2 });
 
     const task = model.tasks.get(2)!;
@@ -146,7 +155,7 @@ describe("TaskModel", () => {
   it("reports boundary replacement extras without changing the displayed message", () => {
     const model = new TaskModel();
     const message = userMessage("Original prompt");
-    applyFixtureEvent(model, 1, message, 4);
+    model.applyEvent(1, message, 4, undefined, { base: null });
 
     const displayed = [...model.tasks.get(1)!.messages];
     const replacement: ItemStartedEvent = {
@@ -167,10 +176,16 @@ describe("TaskModel", () => {
 
   it("retains a live unrecognized event omitted from replay", () => {
     const model = new TaskModel();
-    applyFixtureEvent(model, 1, {
-      type: "agent/unrecognized",
-      reason: "Unsupported event: vendor/live-only",
-    });
+    model.applyEvent(
+      1,
+      {
+        type: "agent/unrecognized",
+        reason: "Unsupported event: vendor/live-only",
+      },
+      undefined,
+      undefined,
+      { rowBase: null },
+    );
 
     model.requestHistory(1);
     model.applyControl({
@@ -181,7 +196,9 @@ describe("TaskModel", () => {
       history_length: 1,
       user_before_window: false,
     });
-    applyFixtureEvent(model, 1, userMessage("Stored prompt"), 1);
+    model.applyEvent(1, userMessage("Stored prompt"), 1, undefined, {
+      base: null,
+    });
     model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.unknownAgentData()).toEqual([
@@ -195,7 +212,7 @@ describe("TaskModel", () => {
       ...userMessage("Stored prompt"),
       extras: { vendorReplay: "same metadata" },
     };
-    applyFixtureEvent(model, 1, message, 1);
+    model.applyEvent(1, message, 1, undefined, { base: null });
     model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
@@ -205,7 +222,7 @@ describe("TaskModel", () => {
       history_length: 1,
       user_before_window: false,
     });
-    applyFixtureEvent(model, 1, message, 1);
+    model.applyEvent(1, message, 1, undefined, { base: null });
     model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.unknownAgentData()).toEqual([
@@ -233,7 +250,7 @@ describe("TaskModel", () => {
       history_length: 1,
       user_before_window: false,
     });
-    applyFixtureEvent(model, 1, message, 4);
+    model.applyEvent(1, message, 4, undefined, { base: null });
     model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.tasks.get(1)?.replacementEvents.get(4)).toEqual(message);
@@ -387,9 +404,12 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
   expect(model.tasks.get(2)).toEqual(otherTask);
 });
 
-it.each([true, false])(
-  "restores only unconfirmed input across repeated reloads (pending: %s)",
-  (pending) => {
+it.each([
+  { pending: true, refs: undefined },
+  { pending: false, refs: { base: null } },
+])(
+  "restores only unconfirmed input across repeated reloads (pending: $pending)",
+  ({ pending, refs }) => {
     const model = new TaskModel();
     model.applyControl(
       taskCreatedMessage({
@@ -397,11 +417,12 @@ it.each([true, false])(
       }),
     );
     model.tasks.set(1, { ...model.tasks.get(1)!, driver: "claude" });
-    applyFixtureEvent(
-      model,
+    model.applyEvent(
       1,
       { ...userMessage("Omitted prompt"), uuid: "submitted", pending },
       1,
+      undefined,
+      refs,
     );
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     expect(model.tasks.get(1)?.messages).toEqual([]);

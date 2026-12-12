@@ -76,21 +76,27 @@ export function replayItemReferences(
             }),
           };
         }
+        case "turn/delta":
+          return {
+            rowBase: active.get(event.parent_tool_use_id || "")?.seq ?? null,
+          };
         case "turn/stop": {
           const scope = event.parent_tool_use_id || "";
           const row = active.get(scope);
           if (row && event.uuid)
             context.set(row.seq, { id: event.uuid, position: row.seq });
           active.delete(scope);
-          return;
+          return { rowBase: row?.seq ?? null };
         }
         case "agent/command_output":
         case "session/compacted":
           if (event.uuid) context.set(seq, { id: event.uuid, position: seq });
           return;
-        case "turn/result":
+        case "turn/result": {
+          const rowBase = active.get("")?.seq ?? null;
           active.delete("");
-          return;
+          return { rowBase };
+        }
         case "agent/notice":
         case "turn/retracted":
         case "agent/unrecognized":
@@ -103,7 +109,7 @@ export function replayItemReferences(
               : event;
           if (notice?.type === "agent/notice" && notice.uuid)
             context.set(seq, { id: notice.uuid, position: root?.seq ?? seq });
-          return;
+          return { rowBase: root?.seq ?? null };
         }
         case "item/started": {
           if (event.item_type === "user_message") return;
@@ -114,7 +120,8 @@ export function replayItemReferences(
             blocks: new Map<string, Item>(),
             embedded: false,
           };
-          const item = row.blocks.get(event.item_id) ?? {
+          const previous = row.blocks.get(event.item_id);
+          const item = previous ?? {
             seq,
             tool: isHistoryItemTarget(event.item_type, "tool"),
             row,
@@ -122,7 +129,7 @@ export function replayItemReferences(
           row.blocks.set(event.item_id, item);
           items.set(event.item_id, item);
           active.set(scope, row);
-          return;
+          return { rowBase: row.seq, base: previous?.seq };
         }
         case "item/delta":
         case "item/completed":

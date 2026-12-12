@@ -69,10 +69,11 @@ it.each(fixtures)(
       }
       const event = frame.event as AgnosticEvent;
       const refs =
-        frame.base === undefined
+        frame.base === undefined && frame.row_base === undefined
           ? undefined
           : {
               base: frame.base,
+              rowBase: frame.row_base,
             };
       expect(recorder.emit(event, seq)).toEqual(refs);
       return {

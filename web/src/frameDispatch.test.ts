@@ -33,7 +33,7 @@ describe.each([
   ],
   ["control message", { type: "task_history_end", tid: 1 }],
 ] as const)("%s references", (_, frame) => {
-  it.each(["base", "anchor_base", "launcher_base"])(
+  it.each(["base", "anchor_base", "launcher_base", "row_base"])(
     "rejects %s before invoking a handler",
     (field) => {
       const callbacks = handlers();
@@ -50,13 +50,91 @@ describe.each([
 
 it.each([
   { type: "session/init", session_id: "session" },
-  { type: "item/started", item_type: "text", item_id: "assistant" },
   { ...user, pending: true },
   { ...user, uuid: "enqueue-1" },
 ])("rejects base on a non-dependent $type frame", (event) => {
   expect(() => {
     dispatchServerFrame({ tid: 1, seq: 3, event, base: null }, handlers());
   }).toThrow(`Unexpected base on ${event.type}`);
+});
+
+const assistant = {
+  type: "item/started",
+  item_type: "text",
+  item_id: "assistant",
+};
+
+it.each([
+  ["an opener marked as a duplicate", { row_base: 5, base: 0 }, "precedes"],
+  ["a block before its row", { row_base: 1, base: 0 }, "precedes"],
+  ["a self duplicate base", { row_base: 4, base: 5 }, "(base)"],
+  ["a future duplicate base", { row_base: 4, base: 6 }, "(base)"],
+  ["a future row", { row_base: 6 }, "(row_base)"],
+  ["a missing row", { base: 0 }, "Missing history row_base"],
+  ["a null row", { row_base: null }, "Null history row_base"],
+  ["a null duplicate base", { row_base: 0, base: null }, "Null history base"],
+] as const)("rejects an assistant start with %s", (_, refs, error) => {
+  const callbacks = handlers();
+  expect(() => {
+    dispatchServerFrame(
+      { tid: 1, seq: 5, event: assistant, ...refs },
+      callbacks,
+    );
+  }).toThrow(error);
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+});
+
+it.each([
+  [user, { base: null }],
+  [{ ...user, pending: true }, {}],
+  [{ ...user, uuid: "enqueue-1" }, {}],
+  [{ type: "turn/delta" }, {}],
+  [{ type: "turn/stop" }, {}],
+  [{ type: "turn/result" }, {}],
+  [{ type: "agent/notice" }, {}],
+  [{ type: "turn/retracted" }, {}],
+  [{ type: "agent/unrecognized" }, {}],
+  [{ type: "cydo/task_diagnostic" }, {}],
+] as const)("rejects self and future rows on $type", (event, refs) => {
+  const callbacks = handlers();
+  for (const row_base of [5, 6]) {
+    expect(() => {
+      dispatchServerFrame(
+        { tid: 1, seq: 5, event, ...refs, row_base },
+        callbacks,
+      );
+    }).toThrow("Invalid history base reference (row_base)");
+  }
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+});
+
+it.each([
+  [
+    { ...user, is_meta: true },
+    { base: null, row_base: 1 },
+    "Unexpected row_base",
+  ],
+  [user, { base: null, row_base: null }, "Null history row_base"],
+  [{ type: "turn/stop" }, {}, "Missing history row_base"],
+] as const)(
+  "validates row_base applicability on $type",
+  (event, refs, error) => {
+    const callbacks = handlers();
+    expect(() => {
+      dispatchServerFrame({ tid: 1, seq: 5, event, ...refs }, callbacks);
+    }).toThrow(error);
+    expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects row_base on item abandonment", () => {
+  const event = { type: "item/abandoned", item_id: "assistant" };
+  expect(() => {
+    dispatchServerFrame(
+      { tid: 1, seq: 3, event, base: 1, row_base: 1 },
+      handlers(),
+    );
+  }).toThrow("Unexpected row_base on item/abandoned");
 });
 
 it("rejects anchor_base on a context frame without a setup anchor", () => {
@@ -69,6 +147,10 @@ it("rejects anchor_base on a context frame without a setup anchor", () => {
 });
 
 it.each([
+  [assistant, { row_base: 1, base: 2 }, { rowBase: 1, base: 2 }],
+  [assistant, { row_base: 3 }, { rowBase: 3 }],
+  [assistant, { row_base: 1, base: 1 }, { rowBase: 1, base: 1 }],
+  [{ type: "turn/stop" }, { row_base: null }, { rowBase: null }],
   [user, { base: 1 }, { base: 1 }],
   [
     { type: "user_message/consumed", uuid: "user" },

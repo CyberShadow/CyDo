@@ -2275,6 +2275,7 @@ struct Base
     int primary = absent;
     int anchor = absent;
     int launcher = absent;
+    int row = absent;
 
     static JSONFragment wire(int seq)
     {
@@ -2299,6 +2300,13 @@ task/started: base                  tool block with tool_use_id                 
 task/notification: launcher_base    tool block carrying task_id/run_id          no launcher
 task/notification: base             first standalone start for task_id/run_id   no standalone
 task/updated: base                  launcher, else standalone for task_id/run_id unknown run
+non-user item/started: base          original block for a repeated start      no
+non-user item/started: row_base      assistant row, own seq when opening      no
+non-meta user start: row_base       assistant row to insert before            no (absent on append)
+turn/delta, turn/stop: row_base      streaming assistant row in event scope   no streaming row
+turn/result: row_base                streaming root assistant row to close    no streaming row
+agent/notice, turn/retracted, agent/unrecognized, cydo/task_diagnostic: row_base
+                                    streaming root assistant row to embed in standalone
 user echo: base                     user row in the same parent scope           new row
 receipt with identity: base         root user row                               new row
 user_message/consumed: base         user row by uuid or correlation nonce       unknown row
@@ -2308,8 +2316,8 @@ agent/context: anchor_base          context message identified by setup_anchor  
 A block starts at its first item start in a row and ends at abandonment or
 a start with the same id in another row. Launcher ownership ends at
 abandonment or reassignment. A standalone run never ends.
-Receipts and pending/enqueue starts create user rows. Cancellation,
-replacement of an enqueue row at turn start end them.
+Receipts and pending/enqueue starts create user rows. Cancellation
+and replacement of an enqueue row at turn start end them.
 Context names a message's current origin or its notice origin. A turn
 stop names its assistant row without creating it.`)
 struct TaskEventSeqEnvelope
@@ -2322,12 +2330,13 @@ struct TaskEventSeqEnvelope
 	@JSONOptional @TSType("number | null") JSONFragment base;
 	@JSONOptional @TSType("number | null") JSONFragment anchor_base;
 	@JSONOptional @TSType("number | null") JSONFragment launcher_base;
+	@JSONOptional @TSType("number | null") JSONFragment row_base;
 }
 
 TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
 {
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
-		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher));
+		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher), Base.wire(base.row));
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
@@ -2335,8 +2344,10 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 	import std.conv : to;
 
 	auto reference = Base.wire(base.primary);
+	auto row = Base.wire(base.row);
 	return stored[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string
-		~ (reference.json.length ? `,"base":` ~ reference.json : "") ~ "}";
+		~ (reference.json.length ? `,"base":` ~ reference.json : "")
+		~ (row.json.length ? `,"row_base":` ~ row.json : "") ~ "}";
 }
 
 @WireSemantics(`History-boundary enrichment of a canonical sequenced event after persistence correlation.`)
@@ -2376,6 +2387,7 @@ struct SequencedUserReceipt
 	@JSONOptional bool agent_acked;
 	int seq;
 	@JSONOptional @TSType("number | null") JSONFragment base;
+	@JSONOptional @TSType("number | null") JSONFragment row_base;
 }
 
 unittest

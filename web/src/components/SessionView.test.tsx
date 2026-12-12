@@ -843,6 +843,8 @@ it.each([
         input: { command: "echo hello" },
       },
       0,
+      undefined,
+      { rowBase: 0 },
     );
     task = reduceMessage(
       task,
@@ -1127,6 +1129,8 @@ describe("SessionView linked files", () => {
         input: { file_path: "./docs/report.md", content: "# Report" },
       },
       0,
+      undefined,
+      { rowBase: 0 },
     );
     task = reduceMessage(
       task,
@@ -1139,12 +1143,18 @@ describe("SessionView linked files", () => {
       undefined,
       { base: 0 },
     );
-    return reduceMessage(task, {
-      type: "item/started",
-      item_type: "text",
-      item_id: "link-report",
-      text: "[Report](docs/report.md)",
-    });
+    return reduceMessage(
+      task,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "link-report",
+        text: "[Report](docs/report.md)",
+      },
+      2,
+      undefined,
+      { rowBase: 0 },
+    );
   }
 
   it("opens a relative Markdown link in the same entry as a tracked edit", async () => {
@@ -1192,6 +1202,8 @@ describe("SessionView linked files", () => {
         input: { file_path: report, content: "# Exported edit" },
       },
       0,
+      undefined,
+      { rowBase: 0 },
     );
     task = reduceMessage(
       task,

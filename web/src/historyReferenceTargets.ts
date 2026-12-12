@@ -12,11 +12,14 @@ export type HistoryReferenceKind =
   | "standalone"
   | "run"
   | "user"
-  | "context";
+  | "context"
+  | "row";
 
 interface Target {
   kind: HistoryReferenceKind;
   nullable: boolean;
+  optional?: boolean;
+  allowSelf?: boolean;
 }
 
 export type HistoryReferenceField = Exclude<
@@ -59,9 +62,25 @@ export function historyReferenceTargets(
     case "task/updated":
       return { base: { kind: "run", nullable: true } };
     case "item/started":
-      return isUserEcho(event)
-        ? { base: { kind: "user", nullable: true } }
-        : {};
+      if (event.item_type !== "user_message")
+        return {
+          base: { kind: "block", nullable: false, optional: true },
+          row_base: { kind: "row", nullable: false, allowSelf: true },
+        };
+      return {
+        ...(isUserEcho(event) && { base: { kind: "user", nullable: true } }),
+        ...(!event.is_meta && {
+          row_base: { kind: "row", nullable: false, optional: true },
+        }),
+      };
+    case "turn/delta":
+    case "turn/stop":
+    case "turn/result":
+    case "agent/notice":
+    case "turn/retracted":
+    case "agent/unrecognized":
+    case "cydo/task_diagnostic":
+      return { row_base: { kind: "row", nullable: true } };
     case "user_message/consumed":
       return { base: { kind: "user", nullable: true } };
     case "agent/context":

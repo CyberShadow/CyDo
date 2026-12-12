@@ -226,7 +226,7 @@ it("includes a grandchild whose launcher is in a visible nested row", () => {
       ts: seq + 1,
     }),
   );
-  const state = replay(makeTaskState(1), operations, 0);
+  const state = replay(makeTaskState(1), stampHistoryOperations(operations), 0);
   expect(
     transcript(state, 0).messages.map((row) => row.parentToolUseId),
   ).toEqual([undefined, "root-launcher", "child-launcher"]);
@@ -389,10 +389,11 @@ it.each(
               event: frame.event as AgnosticEvent,
               ts: frame.seq,
               refs:
-                frame.base === undefined
+                frame.base === undefined && frame.row_base === undefined
                   ? undefined
                   : {
                       base: frame.base,
+                      rowBase: frame.row_base,
                     },
             },
     );

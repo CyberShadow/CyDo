@@ -111,7 +111,12 @@ function tasksList(complete: unknown, tasks: unknown = []) {
 }
 
 function taskEvent(tid: number) {
-  return JSON.stringify({ tid, event: { type: "turn/stop" } });
+  return JSON.stringify({
+    tid,
+    seq: 0,
+    row_base: null,
+    event: { type: "turn/stop" },
+  });
 }
 
 const matchingServerStatus = {

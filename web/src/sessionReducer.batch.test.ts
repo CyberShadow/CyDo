@@ -1,9 +1,8 @@
-import {
-  reduceFixtureMessage as reduceMessage,
-  reduceFixtureMessageIn as reduceMessageIn,
-} from "./testing/isolatedEventFixtures";
+import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
+  reduceMessage,
+  reduceMessageIn,
   replaceHistoryBoundary,
   replaceHistoryBoundaryIn,
 } from "./sessionReducer";
@@ -253,6 +252,8 @@ it("indexes a path once when a tool records multiple edits to it", () => {
       },
     },
     1,
+    undefined,
+    { rowBase: 1 },
   );
 
   expect(state.trackedFiles.get(path)?.edits).toHaveLength(2);
@@ -282,6 +283,8 @@ it("indexes every distinct path from a single file change event", () => {
       },
     },
     1,
+    undefined,
+    { rowBase: 1 },
   );
 
   expect(state.trackedEditPathsByToolUseId).toEqual(
@@ -339,7 +342,9 @@ it("promotes every replayed pending user message on assistant output", () => {
     true,
   ]);
 
-  const promoted = reduceMessage(deepFreeze(echoes), readA, 4);
+  const promoted = reduceMessage(deepFreeze(echoes), readA, 4, undefined, {
+    rowBase: 4,
+  });
   const users = promoted.messages.filter((message) => message.type === "user");
   expect(users.map((message) => message.uuid)).toEqual([
     "replayed-first",
@@ -382,20 +387,25 @@ const turnResult = {
 } satisfies Parameters<typeof reduceMessage>[1];
 
 function completedTurn() {
-  const streaming = reduceMessage(makeTaskState(1), readA, 1);
-  return deepFreeze(reduceMessage(streaming, stop, 2));
+  const stamp = fixtureEventStream("claude");
+  const streaming = reduceMessage(makeTaskState(1), ...stamp(readA, 1));
+  return deepFreeze(reduceMessage(streaming, ...stamp(stop, 2)));
 }
 
 it("leaves a completed turn unchanged when another turn stop arrives", () => {
   const state = completedTurn();
 
   expect(state.streamingMessageCount).toBe(0);
-  expect(reduceMessage(state, stop, 3)).toBe(state);
+  expect(reduceMessage(state, stop, 3, undefined, { rowBase: null })).toBe(
+    state,
+  );
 });
 
 it("appends the result after an already completed turn", () => {
   const state = completedTurn();
-  const output = reduceMessage(state, turnResult, 3);
+  const output = reduceMessage(state, turnResult, 3, undefined, {
+    rowBase: null,
+  });
 
   expect(output.streamingMessageCount).toBe(0);
   expect(output.messages).toHaveLength(2);
@@ -407,12 +417,14 @@ it("appends the result after an already completed turn", () => {
   });
 });
 
-it("throws when the count is positive but no assistant is streaming", () => {
-  const state = { ...completedTurn(), streamingMessageCount: 1 };
-
-  expect(() => reduceMessage(state, stop, 3)).toThrow(
-    "Streaming message count is inconsistent",
-  );
+it("rejects a stop that names a missing in-window assistant row", () => {
+  const state = completedTurn();
+  const batch = new WriteBatch();
+  expect(() =>
+    reduceMessageIn(batch, state, stop, 4, undefined, { rowBase: 3 }),
+  ).toThrow("Missing assistant row for row_base 3");
+  batch.close();
+  expect(state.streamingMessageCount).toBe(0);
 });
 
 it("leaves a streaming assistant alone when a different subagent stops", () => {
@@ -421,12 +433,20 @@ it("leaves a streaming assistant alone when a different subagent stops", () => {
       makeTaskState(1),
       { ...readA, parent_tool_use_id: "streaming-subagent" },
       1,
+      undefined,
+      { rowBase: 1 },
     ),
   );
 
   expect(state.streamingMessageCount).toBe(1);
   expect(
-    reduceMessage(state, { ...stop, parent_tool_use_id: "other-subagent" }, 2),
+    reduceMessage(
+      state,
+      { ...stop, parent_tool_use_id: "other-subagent" },
+      2,
+      undefined,
+      { rowBase: null },
+    ),
   ).toBe(state);
 });
 
@@ -536,15 +556,13 @@ describe.each(imageCompanionStreams)("$name", ({ events }) => {
         permission_mode: "default",
       },
     };
+    const stamp = fixtureEventStream("claude");
     const operations: ReplayOperation[] = events.map((event, i) => ({
       kind: "event",
       event,
       seq: i + 1,
       ts: 1_700_000_000_000 + i,
-      refs:
-        event.type === "item/completed" || event.type === "item/result"
-          ? { base: event.item_id === "read-a" ? 1 : 5 }
-          : undefined,
+      refs: stamp(event, i + 1)[3],
     }));
     checkBatches(initial, operations, size());
   });
@@ -628,11 +646,12 @@ it.each([
   },
 );
 
-it("allocates a message ID without mutating the wrapper input", () => {
+it("uses the stored sequence for the message ID without mutating the wrapper input", () => {
   const input = deepFreeze(makeTaskState(1));
   const counter = input.msgIdCounter;
-  const output = reduceMessage(input, readA);
-  expect(output.msgIdCounter).toBe(counter + 1);
+  const output = reduceMessage(input, readA, 1, undefined, { rowBase: 1 });
+  expect(output.msgIdCounter).toBe(counter);
+  expect(output.messages[0]?.id).toBe("streaming-0-1");
   expect(output.messages).toHaveLength(1);
   expect(input.msgIdCounter).toBe(counter);
 });
@@ -645,8 +664,10 @@ it("keys stored diagnostics by sequence without using the local counter", () => 
     subject: "Notice",
     body: "Generated notice",
   } as const;
-  const first = reduceMessage(input, notice, 1);
-  const second = reduceMessage(deepFreeze(first), notice, 2);
+  const first = reduceMessage(input, notice, 1, undefined, { rowBase: null });
+  const second = reduceMessage(deepFreeze(first), notice, 2, undefined, {
+    rowBase: null,
+  });
 
   expect(second.messages.map((message) => message.id)).toEqual([
     "task-diagnostic-0-1",
@@ -672,16 +693,9 @@ it("parses the streamed tool input before replacing the completed text", () => {
       text: '{"file_path":"replacement"}',
     },
   ] satisfies Parameters<typeof reduceMessage>[1][];
+  const stamp = fixtureEventStream("claude");
   const output = events.reduce(
-    (state, event, seq) =>
-      reduceMessageIn(
-        batch,
-        state,
-        event,
-        seq,
-        undefined,
-        seq === 0 ? undefined : { base: 0 },
-      ),
+    (state, event) => reduceMessageIn(batch, state, ...stamp(event)),
     input,
   );
   batch.close();

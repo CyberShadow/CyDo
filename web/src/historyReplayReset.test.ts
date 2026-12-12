@@ -1,9 +1,8 @@
 import { replay, type HistoryOperation } from "./historyWindowTestHelpers";
+import { reduceMessage } from "./sessionReducer";
+import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import {
-  reduceFixtureMessage as reduceMessage,
-  reduceFixtureTaskEvent as reduceTaskEvent,
-} from "./testing/isolatedEventFixtures";
-import {
+  reduceTaskEvent,
   applyTaskControl,
   insertOptimisticUserInput,
   reduceUnconfirmedUserMessage,
@@ -27,6 +26,7 @@ it("gives a replacement message a new ID when reload reuses its sequence", () =>
         kind: "event",
         seq: 1,
         ts: 1,
+        refs: { rowBase: 1 },
         event: { type: "item/started", item_type: "text", item_id: text, text },
       },
     ];
@@ -189,27 +189,14 @@ describe("history replay reset", () => {
       { type: "turn/stop" },
     ];
     const initial = makeTaskState(1, true, true);
-    const live = events.reduce<TaskState>(
-      (state, event, seq) =>
-        reduceMessage(
-          state,
-          asEvent(event),
-          seq,
-          undefined,
-          event.type === "item/delta" ? { base: seq - 1 } : undefined,
-        ),
-      initial,
-    );
-    const replayed = events.reduce<TaskState>(
-      (state, event, seq) =>
-        reduceMessage(
-          state,
-          asEvent(event),
-          seq,
-          undefined,
-          event.type === "item/delta" ? { base: seq - 1 } : undefined,
-        ),
-      resetTaskForHistoryReplay(live, events.length),
+    const stamp = fixtureEventStream("claude");
+    const frames = events.map((event) => stamp(asEvent(event)));
+    const apply = (state: TaskState, frame: (typeof frames)[number]) =>
+      reduceMessage(state, ...frame);
+    const live = frames.reduce(apply, initial);
+    const replayed = frames.reduce(
+      apply,
+      resetTaskForHistoryReplay(live, frames.length),
     );
 
     const shape = (state: typeof live) => ({
@@ -267,6 +254,9 @@ describe("history replay reset", () => {
         subject: "Failed to load session history",
         body: "The session is unavailable.",
       }),
+      undefined,
+      undefined,
+      { rowBase: null },
     );
     const pending: DisplayMessage = {
       id: "agent-acked",
@@ -296,12 +286,18 @@ describe("history replay reset", () => {
     const reset = applyTaskControl(request, start);
     expect(reset.messages).toEqual([before.messages[1]]);
     const replayed = applyTaskControl(
-      reduceTaskEvent(reset, {
-        type: "cydo/task_diagnostic",
-        severity: "error",
-        subject: "Failed to load session history",
-        body: "The session is unavailable.",
-      }),
+      reduceTaskEvent(
+        reset,
+        {
+          type: "cydo/task_diagnostic",
+          severity: "error",
+          subject: "Failed to load session history",
+          body: "The session is unavailable.",
+        },
+        undefined,
+        undefined,
+        { rowBase: null },
+      ),
       { type: "task_history_end", tid: 1 },
     );
 
@@ -581,7 +577,8 @@ describe("history replay reset", () => {
           item_type: "user_message",
           content,
         });
-        const replay = (state: TaskState) => reduceMessage(state, event);
+        const replay = (state: TaskState) =>
+          reduceMessage(state, event, undefined, undefined, { base: null });
         const first = replay(before);
         const live = {
           ...first,
@@ -641,14 +638,20 @@ describe("history replay reset", () => {
       );
       const content = [{ type: "text" as const, text: "Replayed prompt" }];
       const loaded = applyTaskControl(
-        reduceTaskEvent(replay, {
-          type: "item/started",
-          item_id: "replayed",
-          item_type: "user_message",
-          uuid: "replayed",
-          content,
-          is_replay: true,
-        }),
+        reduceTaskEvent(
+          replay,
+          {
+            type: "item/started",
+            item_id: "replayed",
+            item_type: "user_message",
+            uuid: "replayed",
+            content,
+            is_replay: true,
+          },
+          undefined,
+          undefined,
+          { base: null },
+        ),
         { type: "task_history_end", tid: 1 },
       );
       expect(loaded.historyLoaded).toBe(true);
@@ -825,6 +828,8 @@ describe("history replay reset", () => {
         tool_server: "cydo",
       },
       0,
+      undefined,
+      { rowBase: 0 },
     );
     before = reduceMessage(
       before,
@@ -944,7 +949,7 @@ describe("history replay reset", () => {
 
     const initial = makeTaskState(1, true, true);
     const firstBundle = reduceMessage(
-      reduceMessage(initial, userEvent),
+      reduceMessage(initial, userEvent, undefined, undefined, { base: null }),
       systemEvent,
       1,
       undefined,
@@ -958,7 +963,9 @@ describe("history replay reset", () => {
     ).toHaveLength(1);
 
     const duplicateWithoutReset = reduceMessage(
-      reduceMessage(firstBundle, userEvent),
+      reduceMessage(firstBundle, userEvent, undefined, undefined, {
+        base: null,
+      }),
       systemEvent,
       1,
       undefined,
@@ -973,7 +980,7 @@ describe("history replay reset", () => {
 
     const reset = resetTaskForHistoryReplay(firstBundle, 2);
     const secondBundle = reduceMessage(
-      reduceMessage(reset, userEvent),
+      reduceMessage(reset, userEvent, undefined, undefined, { base: null }),
       systemEvent,
       1,
       undefined,
@@ -1006,6 +1013,9 @@ describe("history replay reset", () => {
         content: [{ type: "text", text: "older replay" }],
         is_replay: true,
       }),
+      undefined,
+      undefined,
+      { base: null },
     );
 
     expect(
@@ -1086,6 +1096,9 @@ describe("history replay reset", () => {
           content: [{ type: "text", text: "local pending" }],
           is_replay: true,
         }),
+        undefined,
+        undefined,
+        { base: null },
       );
 
       expect(
@@ -1138,7 +1151,7 @@ it("restores context when a suffix replay expands to include its owner", () => {
         event,
         index + 1,
         undefined,
-        event === record ? { base: 0, anchorBase: 1 } : undefined,
+        event === record ? { base: 0, anchorBase: 1 } : { base: null },
       ),
     beginTaskHistoryReplay(makeTaskState(1), header),
   );
@@ -1163,7 +1176,7 @@ it("restores context when a suffix replay expands to include its owner", () => {
         event,
         seq,
         undefined,
-        event === record ? { base: 0, anchorBase: 1 } : undefined,
+        event === record ? { base: 0, anchorBase: 1 } : { base: null },
       ),
     expanded,
   );
@@ -1325,9 +1338,11 @@ it.each([
       recoveredDraftSeq: 1,
     };
     const confirmed = reduceMessage(
-      reduceMessage(initial, retained, 0),
+      reduceMessage(initial, retained, 0, undefined, { base: null }),
       removed,
       1,
+      undefined,
+      { base: null },
     );
     const expanded = reduceMessage(
       reduceMessage(
@@ -1341,9 +1356,13 @@ it.each([
         ),
         { ...retained, is_replay: true },
         0,
+        undefined,
+        { base: null },
       ),
       { ...removed, is_replay: true },
       1,
+      undefined,
+      { base: null },
     );
     expect(expanded.messages[0]?.nonce).toBe("local-1");
     const live = {
@@ -1361,9 +1380,13 @@ it.each([
         resetTaskForHistoryReplay(reloading, 2),
         { ...retained, is_replay: true },
         0,
+        undefined,
+        { base: null },
       ),
       { ...saved, is_replay: true },
       1,
+      undefined,
+      { base: null },
     );
     expect(reconcileInputDraft(replayed)).toBe(
       "Removed prompt\n\nRetained prompt",
@@ -1403,7 +1426,8 @@ it("restores only the submitted Claude prompt from an anchored undo suffix", () 
     historyLoaded: true,
   };
   const live = suffix.reduce(
-    (state, event, seq) => reduceMessage(state, event, seq),
+    (state, event, seq) =>
+      reduceMessage(state, event, seq, undefined, { base: null }),
     task,
   );
   live.replacementEvents.set(0, submitted);
@@ -1432,7 +1456,13 @@ it.each(["claude", "codex"] as const)(
         is_replay: true,
       });
     const initial = { ...makeTaskState(1, true, true), driver };
-    const confirmed = reduceMessage(initial, echo("earlier"));
+    const confirmed = reduceMessage(
+      initial,
+      echo("earlier"),
+      undefined,
+      undefined,
+      { base: null },
+    );
     const preReloadDrafts = snapshotUserDrafts({
       ...confirmed,
       messages: [
@@ -1451,7 +1481,9 @@ it.each(["claude", "codex"] as const)(
     expect(reconcileInputDraft({ ...confirmed, preReloadDrafts })).toBe(text);
     expect(
       reconcileInputDraft({
-        ...reduceMessage(confirmed, echo("later")),
+        ...reduceMessage(confirmed, echo("later"), undefined, undefined, {
+          base: null,
+        }),
         preReloadDrafts,
       }),
     ).toBeUndefined();

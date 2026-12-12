@@ -60,12 +60,15 @@ interface Case {
   nullAddsRow?: boolean;
 }
 
-const toolAtOrigin = (state: TaskState) => apply(state, tool, 5);
-const textAtOrigin = (state: TaskState) => apply(state, text, 5);
+const toolAtOrigin = (state: TaskState) =>
+  apply(state, tool, 5, { rowBase: 5 });
+const textAtOrigin = (state: TaskState) =>
+  apply(state, text, 5, { rowBase: 5 });
 const launch = (state: TaskState) =>
   apply(toolAtOrigin(state), start, 6, { base: 5 });
 const standalone = (state: TaskState) => apply(state, start, 5, { base: null });
-const noticeAtOrigin = (state: TaskState) => apply(state, notice, 5);
+const noticeAtOrigin = (state: TaskState) =>
+  apply(state, notice, 5, { rowBase: null });
 
 const kinds: Case[] = [
   ...["delta", "completed", "result", "denied", "abandoned", "permission"].map(
@@ -189,7 +192,7 @@ it("rejects the old origin of an abandoned and restarted block", () => {
   state = apply(state, event({ type: "item/abandoned", item_id: "tool" }), 6, {
     base: 5,
   });
-  state = apply(state, tool, 7);
+  state = apply(state, tool, 7, { rowBase: 7 });
   expect(() =>
     apply(state, event({ type: "item/completed", item_id: "tool" }), 8, {
       base: 5,
@@ -365,9 +368,11 @@ it.each(["base", "anchorBase"] as const)(
   "uses the stamped context origin for repeated identities in %s",
   (field) => {
     const initial = makeTaskState(1);
-    let state = apply(initial, notice, 0);
-    state = apply(state, notice, 1);
-    state = apply(state, event({ ...notice, uuid: "owner" }), 2);
+    let state = apply(initial, notice, 0, { rowBase: null });
+    state = apply(state, notice, 1, { rowBase: null });
+    state = apply(state, event({ ...notice, uuid: "owner" }), 2, {
+      rowBase: null,
+    });
     const dependent =
       field === "base"
         ? context

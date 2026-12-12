@@ -12,6 +12,7 @@ function check(frames: readonly WireReferenceFrame[]) {
 it("rejects null and wrong-kind bases for strict block mutations", () => {
   const assistantNotice: WireReferenceFrame = {
     seq: 0,
+    row_base: null,
     event: {
       type: "agent/notice",
       uuid: "notice",
@@ -158,8 +159,8 @@ it("ends the context origin when the closed assistant row loses its last block",
     owner: { kind: "message", id: "assistant" },
   } as const;
   const frames: WireReferenceFrame[] = [
-    { seq: 0, event: start },
-    { seq: 1, event: { type: "turn/stop", uuid: "assistant" } },
+    { seq: 0, event: start, row_base: 0 },
+    { seq: 1, event: { type: "turn/stop", uuid: "assistant" }, row_base: 0 },
     { seq: 2, base: 0, event: context },
     { seq: 3, base: 0, event: { type: "item/abandoned", item_id: "reply" } },
   ];
@@ -174,6 +175,7 @@ it("rejects nested abandonment", () => {
     check([
       {
         seq: 0,
+        row_base: 0,
         event: {
           type: "item/started",
           item_type: "text",
@@ -246,9 +248,9 @@ it.each(["base", "anchor_base"] as const)(
       id: field === "base" ? "repeat" : "owner",
     } as const;
     const prefix: WireReferenceFrame[] = [
-      { seq: 0, event: notice },
-      { seq: 1, event: notice },
-      { seq: 2, event: { ...notice, uuid: "owner" } },
+      { seq: 0, event: notice, row_base: null },
+      { seq: 1, event: notice, row_base: null },
+      { seq: 2, event: { ...notice, uuid: "owner" }, row_base: null },
     ];
     const ctx: WireReferenceFrame = {
       seq: 3,

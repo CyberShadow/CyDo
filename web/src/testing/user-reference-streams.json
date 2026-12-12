@@ -225,7 +225,8 @@
           "type": "item/started",
           "item_type": "tool_use",
           "item_id": "tool"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 1,
@@ -273,7 +274,8 @@
           "uuid": "root",
           "correlation_id": "shared"
         },
-        "base": 2
+        "base": 2,
+        "row_base": 0
       }
     ],
     "origins": [4, 1]

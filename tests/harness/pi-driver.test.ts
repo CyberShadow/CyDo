@@ -445,7 +445,7 @@ function cydoItems(
   );
 }
 
-// Pi exposes RPC acceptance separately from consumption and run settlement.
+// Pi exposes RPC acceptance separately and echoes the steer before closing its active row.
 harnessTest(
   "Pi accepts steering before the run settles",
   { only: ["pi"], because: "Exercises Pi RPC queued receipts and settlement." },
@@ -464,6 +464,42 @@ harnessTest(
     );
     assert.ok(echo.index > released, "steer echoes after release");
     assert.equal(echo.event.is_steering, true);
+    const opening = single(
+      liveFrames(client, tid, "item/started").filter(
+        ({ event, index }) =>
+          event.item_type !== "user_message" && index < echo.index,
+      ),
+      "one assistant row opens before the steering echo",
+    );
+    const openingFrame = client.frames[opening.index]!;
+    const echoFrame = client.frames[echo.index]!;
+    assert.ok("seq" in openingFrame && typeof openingFrame.seq === "number");
+    assert.ok("seq" in echoFrame && typeof echoFrame.seq === "number");
+    const wireEcho = single(
+      client.rawFrames.filter(
+        (frame): frame is Record<string, unknown> =>
+          typeof frame === "object" &&
+          frame !== null &&
+          "tid" in frame &&
+          frame.tid === tid &&
+          "seq" in frame &&
+          frame.seq === echoFrame.seq &&
+          "event" in frame,
+      ),
+      "one stored steering echo",
+    );
+    assert.equal(wireEcho.row_base, openingFrame.seq);
+    const messages = client.tasks.get(tid)!.messages;
+    const userIndex = messages.findIndex(
+      (row) => row.type === "user" && row.originSeq === echoFrame.seq,
+    );
+    const assistantIndex = messages.findIndex(
+      (row) => row.type === "assistant" && row.originSeq === openingFrame.seq,
+    );
+    assert.ok(
+      userIndex >= 0 && userIndex < assistantIndex,
+      "steering echo precedes the open row",
+    );
     const reply = replyAt(client, tid, "steer-consumed");
     assert.ok(reply > echo.index, "reply follows the steer echo");
     expectLiveSequence(client, tid, 0, client.frames.length, [

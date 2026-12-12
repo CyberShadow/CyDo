@@ -1,7 +1,7 @@
-import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { beginTaskHistoryReplay } from "./historyReplayReset";
 import { expect, it } from "vitest";
 import {
+  reduceTaskEvent,
   applyTaskControl,
   reduceUnconfirmedUserMessage,
   insertOptimisticUserInput,
@@ -46,7 +46,7 @@ it.each(["receipt", "duplicate"] as const)(
       content,
     };
     const replay = (event: ItemStartedEvent) => ({
-      ...reduceTaskEvent(start, event, 9),
+      ...reduceTaskEvent(start, event, 9, undefined, { base: null }),
       historyLoaded: true,
     });
     const settle = (

@@ -102,6 +102,7 @@ export type HistoryReferences = {
   base?: TaskEventSeqEnvelope["base"];
   anchorBase?: TaskEventSeqEnvelope["anchor_base"];
   launcherBase?: TaskEventSeqEnvelope["launcher_base"];
+  rowBase?: TaskEventSeqEnvelope["row_base"];
 };
 
 type ReferenceRule = "absent" | "nullable" | "non-null";
@@ -119,15 +120,26 @@ export function validateHistoryReferences(
     ["base", refs?.base],
     ["anchor_base", refs?.anchorBase],
     ["launcher_base", refs?.launcherBase],
+    ["row_base", refs?.rowBase],
   ] as const) {
     const target = targets[field];
+    if (value === undefined && target?.optional) continue;
     const rule = target
       ? target.nullable
         ? "nullable"
         : "non-null"
       : "absent";
-    validateReference(value, rule, seq, field, frameType);
+    validateReference(value, rule, seq, field, frameType, target?.allowSelf);
   }
+
+  if (
+    typeof event !== "string" &&
+    event?.type === "item/started" &&
+    event.item_type !== "user_message" &&
+    typeof refs?.base === "number" &&
+    refs.rowBase! > refs.base
+  )
+    throw new Error("Duplicate item base precedes its row_base");
 }
 
 function validateReference(
@@ -136,6 +148,7 @@ function validateReference(
   seq: number | undefined,
   field: string,
   frameType: string,
+  allowSelf = false,
 ): void {
   if (rule === "absent") {
     if (value !== undefined)
@@ -154,7 +167,7 @@ function validateReference(
     value < 0 ||
     seq === undefined ||
     !Number.isSafeInteger(seq) ||
-    value >= seq
+    (allowSelf ? value > seq : value >= seq)
   )
     throw new Error(`Invalid history base reference (${field})`);
 }
@@ -243,11 +256,15 @@ export function dispatchServerFrame(
   const userReceipt = raw as Partial<SequencedUserReceipt>;
   const seq = typeof envelope.seq === "number" ? envelope.seq : undefined;
   const refs: HistoryReferences | undefined =
-    "base" in raw || "anchor_base" in raw || "launcher_base" in raw
+    "base" in raw ||
+    "anchor_base" in raw ||
+    "launcher_base" in raw ||
+    "row_base" in raw
       ? {
           base: readBase(envelope.base, "base"),
           anchorBase: readBase(envelope.anchor_base, "anchor_base"),
           launcherBase: readBase(envelope.launcher_base, "launcher_base"),
+          rowBase: readBase(raw.row_base, "row_base"),
         }
       : undefined;
   const tid = envelope.tid;

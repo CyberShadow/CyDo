@@ -158,6 +158,8 @@ it("ignores an outside delta even when the visible row reuses its item ID", () =
       text: "visible",
     },
     5,
+    undefined,
+    { rowBase: 5 },
   );
   const event = {
     type: "item/delta",
@@ -181,6 +183,8 @@ it.each([0, 5])(
         text: "first",
       },
       5,
+      undefined,
+      { rowBase: 5 },
     );
     const state = reduceMessage(
       started,
@@ -191,6 +195,8 @@ it.each([0, 5])(
         text: "second",
       },
       6,
+      undefined,
+      { rowBase: 5 },
     );
     expect(() =>
       reduceMessage(
@@ -244,6 +250,8 @@ it.each([
       makeTaskState(1),
       { type: "item/started", item_type: "tool_use", item_id: "tool" },
       5,
+      undefined,
+      { rowBase: 5 },
     );
     expect(() => reduceMessage(state, event, 5, undefined, { base })).toThrow(
       "Invalid history base reference (base)",
@@ -330,6 +338,8 @@ it("updates permission only when its base identifies the visible block", () => {
     { ...makeTaskState(1), historyWindowStart: 5 },
     { type: "item/started", item_type: "tool_use", item_id: "tool" },
     5,
+    undefined,
+    { rowBase: 5 },
   );
   const key = state.itemIdMap.get("tool")!;
   const permission = {
@@ -359,6 +369,8 @@ it("rejects reducer-internal block keys as native item identities", () => {
     makeTaskState(1),
     { type: "item/started", item_type: "tool_use", item_id: "native" },
     0,
+    undefined,
+    { rowBase: 0 },
   );
   const key = state.itemIdMap.get("native")!;
   expect(key).not.toBe("native");

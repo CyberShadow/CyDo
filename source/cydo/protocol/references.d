@@ -416,10 +416,9 @@ struct ReferenceIndex
         const dependent = !e.pending && !e.uuid.startsWith("enqueue-");
 
         auto parent = e.parentScope;
-        auto order = DisplayOrder(seq);
-        if (!e.is_meta)
-            if (auto row = parent in streams)
-                order = DisplayOrder(*row, seq);
+        auto stream = e.is_meta ? null : parent in streams;
+        auto order = stream ? DisplayOrder(*stream, seq) : DisplayOrder(seq);
+        auto base = Base(row: stream ? cast(int) *stream : absent);
         User echo = User(seq: seq, order: order, uuid: e.uuid, nativeSubmission: e.native_submission_uuid,
             nonce: e.browser_nonce, correlation: e.correlation_id,
             parent: parent, pending: e.pending, sidechain: e.is_sidechain,
@@ -428,7 +427,7 @@ struct ReferenceIndex
         if (!dependent)
         {
             addUser(echo);
-            return Base.init;
+            return base;
         }
 
         enforce(!e.is_sidechain || matchingEcho(e, null, false) == missing,
@@ -442,10 +441,12 @@ struct ReferenceIndex
             echo.pending = echo.echoPending;
             echo.id = row.id;
             updateUser(users[previous], echo);
-            return Base(cast(int) row.seq);
+            base.primary = cast(int) row.seq;
+            return base;
         }
         addUser(echo);
-        return Base(missing);
+        base.primary = missing;
+        return base;
     }
 
     struct CommitResult
@@ -512,10 +513,12 @@ struct ReferenceIndex
         }
         if (event.type == "item/started" && event.item_type == "user_message")
             return commitUser(seq, event);
-        return Base(commitEvent(seq, event));
+        Base base;
+        base.primary = commitEvent(seq, event, base.row);
+        return base;
     }
 
-    private void commitNotice(size_t seq, string uuid)
+    private int commitNotice(size_t seq, string uuid)
     {
         if (auto root = null in streams)
         {
@@ -526,13 +529,15 @@ struct ReferenceIndex
                 addMessageIdentity(uuid, DisplayOrder(row), seq);
                 assistantRows[row].contextIds[uuid] = true;
             }
+            return cast(int) row;
         }
-        else
-            addMessageIdentity(uuid, DisplayOrder(seq), seq);
+        addMessageIdentity(uuid, DisplayOrder(seq), seq);
+        return missing;
     }
 
-    private int commitEvent(size_t seq, Probe e)
+    private int commitEvent(size_t seq, Probe e, out int rowBase)
     {
+        rowBase = absent;
         auto key = RunKey(e.task_id, e.run_id);
         auto parent = e.parentScope;
         switch (e.type)
@@ -540,9 +545,15 @@ struct ReferenceIndex
             case "session/init":
                 if (e.agent.length) sessionDriver = e.agent;
                 return absent;
+            case "turn/delta":
+                if (auto row = parent in streams) rowBase = cast(int) *row;
+                else rowBase = missing;
+                return absent;
             case "turn/stop":
+                rowBase = missing;
                 if (auto row = parent in streams)
                 {
+                    rowBase = cast(int) *row;
                     if (e.uuid.length)
                     {
                         // The stop names a row that was created by its opener.
@@ -555,6 +566,8 @@ struct ReferenceIndex
                 }
                 return absent;
             case "turn/result":
+                if (auto row = null in streams) rowBase = cast(int) *row;
+                else rowBase = missing;
                 closeStream(null);
                 return absent;
             case "agent/command_output":
@@ -562,14 +575,14 @@ struct ReferenceIndex
                 addMessageIdentity(e.uuid, DisplayOrder(seq), seq);
                 return absent;
             case "agent/notice":
-                commitNotice(seq, e.uuid);
+                rowBase = commitNotice(seq, e.uuid);
                 return absent;
             case "turn/retracted":
-                commitNotice(seq, e.notice.type == "agent/notice" ? e.notice.uuid : null);
+                rowBase = commitNotice(seq, e.notice.type == "agent/notice" ? e.notice.uuid : null);
                 return absent;
             case "agent/unrecognized":
             case "cydo/task_diagnostic":
-                commitNotice(seq, null);
+                rowBase = commitNotice(seq, null);
                 return absent;
             case "item/started":
                 if (!parent.length && !e.is_sidechain &&
@@ -582,7 +595,8 @@ struct ReferenceIndex
                 auto prior = e.item_id in *blocks;
                 items[e.item_id] = prior ? *prior
                     : ((*blocks)[e.item_id] = Item(seq, row, e.item_type == "tool_use"));
-                return absent;
+                rowBase = cast(int) row;
+                return prior ? cast(int) prior.seq : absent;
             case "item/abandoned":
                 if (auto current = e.item_id in items)
                 {
@@ -739,7 +753,7 @@ unittest
 
     auto original = seq;
     assert(commit(start) == Base.absent);
-    assert(commit(start) == Base.absent);
+    assert(commit(start) == original);
     foreach (type; ["item/delta", "item/completed", "item/result", "item/denied",
         "item/permission", "cydo/item_enriched"])
         assert(commit(mutation(type)) == original);
@@ -817,7 +831,7 @@ unittest
     auto context = `{"event":{"type":"agent/context","owner":{"kind":"tool","id":"tool"},"setup_anchor":"user"}}`;
     assert(index.commit(0, context).base == Base(Base.missing, Base.missing));
     assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"user"}}`).base == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`).base == Base.init);
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`).base == Base(row: 2));
     assert(index.commit(3, context).base == Base(2, 1));
     assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"user"}}}`).base == Base(1));
 }
@@ -857,7 +871,7 @@ unittest
     index.commit(0, `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`);
     index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"shared"}`);
     index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"queued","browser_nonce":"shared","pending":true}}`);
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"shared"}}`).base == Base(2));
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"shared"}}`).base == Base(primary: 2, row: 0));
     assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"echo"},"setup_anchor":"queued"}}`).base
         == Base(3, Base.missing));
     assert(index.commit(5, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`).base == Base(3));
@@ -999,6 +1013,7 @@ unittest
     {
         size_t seq;
         JSONFragment base;
+        JSONFragment row_base;
     }
 
     @JSONPartial static struct Stream
@@ -1014,9 +1029,8 @@ unittest
         {
             auto frame = jsonParse!Frame(envelope.json);
             auto actual = index.commit(frame.seq, envelope.json).base;
-            int expected = frame.base.json.length == 0 ? Base.absent
-                : frame.base.json == "null" ? Base.missing : jsonParse!int(frame.base.json);
-            assert(actual == Base(expected), stream.name);
+            assert(Base.wire(actual.primary).json == frame.base.json, stream.name);
+            assert(Base.wire(actual.row).json == frame.row_base.json, stream.name);
         }
     }
 }
@@ -1084,4 +1098,83 @@ unittest
         == null);
     assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt"}`,
         true) == null);
+}
+
+@("Assistant starts open, join and reopen rows in their own scope")
+unittest
+{
+    ReferenceIndex index;
+    assert(index.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`).base.row == 0);
+    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"text","item_id":"child","parent_tool_use_id":"tool"}}`).base.row == 1);
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"text","item_id":"root"}}`).base.row == 0);
+    assert(index.commit(3, `{"event":{"type":"turn/result"}}`).base.row == 0);
+    assert(index.commit(4, `{"event":{"type":"turn/result"}}`).base.row == Base.missing);
+    assert(index.commit(5, `{"event":{"type":"turn/delta","parent_tool_use_id":"tool"}}`).base.row == 1);
+    assert(index.commit(6, `{"event":{"type":"turn/stop","parent_tool_use_id":"tool"}}`).base.row == 1);
+    assert(index.commit(7, `{"event":{"type":"turn/stop","parent_tool_use_id":"tool"}}`).base.row == Base.missing);
+    assert(index.commit(8, `{"event":{"type":"item/started","item_type":"text","item_id":"child","parent_tool_use_id":"tool"}}`).base.row == 8);
+    assert(index.commit(9, `{"event":{"type":"item/started","item_type":"text","item_id":"root"}}`).base.row == 9);
+}
+
+@("Repeated starts name the original block and its row across interleaved scopes")
+unittest
+{
+    ReferenceIndex index;
+    enum root = `{"event":{"type":"item/started","item_type":"text","item_id":"shared"}}`;
+    enum child = `{"event":{"type":"item/started","item_type":"text","item_id":"shared","parent_tool_use_id":"tool"}}`;
+    index.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`);
+    index.commit(1, root);
+    index.commit(2, child);
+    const rootRepeat = index.commit(3, root).base;
+    assert(rootRepeat.primary == 1 && rootRepeat.row == 0);
+    enum delta = `{"event":{"type":"item/delta","item_id":"shared"}}`;
+    assert(index.commit(4, delta).base.primary == 1);
+    const childRepeat = index.commit(5, child).base;
+    assert(childRepeat.primary == 2 && childRepeat.row == 2);
+    assert(index.commit(6, delta).base.primary == 2);
+    index.commit(7, `{"event":{"type":"turn/stop"}}`);
+    const reopened = index.commit(8, root).base;
+    assert(reopened.primary == Base.absent && reopened.row == 8);
+}
+
+@("Abandoning the last block removes the row unless it has an embedded notice")
+unittest
+{
+    foreach (withNotice; [false, true])
+    {
+        ReferenceIndex index;
+        enum start = `{"event":{"type":"item/started","item_type":"text","item_id":"text"}}`;
+        assert(index.commit(0, `{"event":{"type":"agent/notice","uuid":"standalone"}}`).base.row == Base.missing);
+        assert(index.commit(1, start).base.row == 1);
+        size_t seq = 2;
+        if (withNotice)
+            assert(index.commit(seq++, `{"event":{"type":"agent/notice","uuid":"embedded"}}`).base.row == 1);
+        const abandoned = index.commit(seq++, `{"event":{"type":"item/abandoned","item_id":"text"}}`).base;
+        assert(abandoned.primary == 1 && abandoned.row == Base.absent);
+        assert(index.commit(seq, start).base.row == (withNotice ? 1 : seq));
+    }
+}
+
+@("Successive steering starts name the same insertion row")
+unittest
+{
+    auto index = ReferenceIndex("claude");
+    index.commit(0, `{"event":{"type":"item/started","item_type":"text","item_id":"root"}}`);
+    index.commit(1, `{"event":{"type":"item/started","item_type":"text","item_id":"child","parent_tool_use_id":"tool"}}`);
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","is_steering":true}}`).base.row == 0);
+    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"nested","parent_tool_use_id":"tool","is_steering":true}}`).base.row == 1);
+    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"second","is_steering":true}}`).base.row == 0);
+    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"meta","is_meta":true}}`).base.row == Base.absent);
+    index.commit(6, `{"event":{"type":"turn/stop"}}`);
+    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"next"}}`).base.row == Base.absent);
+    import std.algorithm : sort;
+    auto users = index.users.values;
+    assert(users.length == 5);
+    users.sort!((a, b) => a.order.before(b.order));
+    assert(users[0].uuid == "first" && users[1].uuid == "second");
+    assert(users[0].order.before(ReferenceIndex.DisplayOrder(0)));
+    assert(users[1].order.before(ReferenceIndex.DisplayOrder(0)));
+    assert(users[2].uuid == "nested" && users[3].uuid == "meta");
+    assert(users[4].uuid == "next");
+    assert(users[4].order == ReferenceIndex.DisplayOrder(7));
 }

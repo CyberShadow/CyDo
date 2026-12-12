@@ -131,6 +131,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
             return items.emit(event, seq);
           }
           const dependent = isUserEcho(event);
+          const rowBase = event.is_meta ? undefined : items.activeRow(parent);
           if (
             dependent &&
             event.is_sidechain &&
@@ -148,7 +149,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
           const row: UserRow = {
             id,
             seq,
-            position: event.is_meta ? seq : (items.activeRow(parent) ?? seq),
+            position: rowBase ?? seq,
             uuid: event.uuid,
             nonce: event.browser_nonce,
             correlation: event.correlation_id,
@@ -160,7 +161,9 @@ export function replayReferenceRecorder(configuredDriver = "") {
             echoPending,
           };
           users.set(id, row);
-          return dependent ? { base } : undefined;
+          return dependent || rowBase !== undefined
+            ? { base: dependent ? base : undefined, rowBase }
+            : undefined;
         }
         case "user_message/consumed": {
           const row = firstUser((row) => matchesHistoryConsumption(row, event));
@@ -202,6 +205,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
         base: references?.base,
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
+        row_base: references?.rowBase,
       });
       capture?.(seq, { event }, references);
       return references;

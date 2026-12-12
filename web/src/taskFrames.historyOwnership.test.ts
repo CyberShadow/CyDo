@@ -1,7 +1,7 @@
-import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { expect, it } from "vitest";
 import type { ItemStartedEvent } from "./protocol";
 import {
+  reduceTaskEvent,
   applyTaskControl,
   enqueueHistoryRequest,
   historyBusy,
@@ -87,7 +87,13 @@ it("keeps history busy after the earlier workspace error and stages a later expa
   expect(historyBusy(expansion)).toBe(true);
   expect(stagesHistoryReplay(expansion)).toBe(false);
 
-  const replay = reduceTaskEvent(start(expansion, 0, 1), userEvent, 0);
+  const replay = reduceTaskEvent(
+    start(expansion, 0, 1),
+    userEvent,
+    0,
+    undefined,
+    { base: null },
+  );
   expect(stagesHistoryReplay(replay)).toBe(true);
   expect(historyBusy(replay)).toBe(true);
 
@@ -103,7 +109,13 @@ it("stages an expansion ahead of a workspace error and keeps the expanded view a
     enqueueHistoryRequest(preview(), "expand"),
     "replace",
   );
-  const replay = reduceTaskEvent(start(outstanding, 0, 1), userEvent, 0);
+  const replay = reduceTaskEvent(
+    start(outstanding, 0, 1),
+    userEvent,
+    0,
+    undefined,
+    { base: null },
+  );
   expect(stagesHistoryReplay(replay)).toBe(true);
 
   const expanded = applyTaskControl(replay, end);
@@ -135,7 +147,7 @@ it("preserves an earlier expansion across reload and settles drafts after its re
   const replacement = start(expanded, 0, 1);
   expect(stagesHistoryReplay(replacement)).toBe(false);
   const settled = applyTaskControl(
-    reduceTaskEvent(replacement, userEvent, 0),
+    reduceTaskEvent(replacement, userEvent, 0, undefined, { base: null }),
     end,
   );
   expect(historyBusy(settled)).toBe(false);
@@ -168,7 +180,13 @@ it.each(["echo", "error"] as const)(
       reply === "error"
         ? settleHistoryRequestError(intermediate)
         : applyTaskControl(
-            reduceTaskEvent(start(intermediate, 0, 1), userEvent, 0),
+            reduceTaskEvent(
+              start(intermediate, 0, 1),
+              userEvent,
+              0,
+              undefined,
+              { base: null },
+            ),
             end,
           );
     expect(historyBusy(settled)).toBe(false);
@@ -207,7 +225,9 @@ it("recovers a confirmed undo suffix shown by a replay during an exit reload", (
     "replace",
   );
   const expanded = applyTaskControl(
-    reduceTaskEvent(start(first, 0, 1), anchoredUser, 0),
+    reduceTaskEvent(start(first, 0, 1), anchoredUser, 0, undefined, {
+      base: null,
+    }),
     end,
   );
   expect(expanded.messages).toMatchObject([
@@ -252,6 +272,8 @@ it("recovers a later pending prompt when an exit reload overlaps an undo", () =>
     },
     anchoredUser,
     4,
+    undefined,
+    { base: null },
   );
   const expansion = enqueueHistoryRequest(loaded, "expand");
   const first = enqueueHistoryRequest(
@@ -311,8 +333,10 @@ it.each(["unconfirmed", "recaptured"] as const)(
             reduceTaskEvent(base, { ...submission, pending: true }),
             anchoredUser,
             4,
+            undefined,
+            { base: null },
           )
-        : reduceTaskEvent(base, submission, 4);
+        : reduceTaskEvent(base, submission, 4, undefined, { base: null });
     const first = enqueueHistoryRequest(
       applyTaskControl(loaded, undo),
       "replace",
@@ -337,6 +361,8 @@ it.each(["unconfirmed", "recaptured"] as const)(
         start(intermediate, 0, 1),
         { ...submission, is_replay: true },
         0,
+        undefined,
+        { base: null },
       ),
       end,
     );
@@ -374,7 +400,12 @@ it.each(["empty", "echo"] as const)(
       "replace",
     );
     const replayPrompt = (task: TaskState) =>
-      applyTaskControl(reduceTaskEvent(start(task, 0, 1), submitted, 0), end);
+      applyTaskControl(
+        reduceTaskEvent(start(task, 0, 1), submitted, 0, undefined, {
+          base: null,
+        }),
+        end,
+      );
     const expanded = replayPrompt(first);
     const second = enqueueHistoryRequest(
       applyTaskControl(expanded, undo),

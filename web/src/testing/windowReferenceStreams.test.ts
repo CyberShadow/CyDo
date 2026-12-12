@@ -14,7 +14,10 @@ import type { AgnosticEvent, TaskEventSeqEnvelope } from "../protocol";
 import { makeTaskState } from "../types";
 import fixture from "./window-reference-streams.json";
 
-type Frame = Pick<TaskEventSeqEnvelope, "seq" | "base" | "anchor_base"> &
+type Frame = Pick<
+  TaskEventSeqEnvelope,
+  "seq" | "base" | "anchor_base" | "row_base"
+> &
   Record<Extract<keyof TaskEventSeqEnvelope, "event">, object>;
 
 const streams = fixture.map(({ name, driver, frames, cuts }) => ({
@@ -22,12 +25,12 @@ const streams = fixture.map(({ name, driver, frames, cuts }) => ({
   cuts,
   initial: { ...makeTaskState(1), driver },
   operations: (frames as Frame[]).map(
-    ({ seq, event, base, anchor_base }): HistoryOperation => ({
+    ({ seq, event, base, anchor_base, row_base }): HistoryOperation => ({
       kind: "event",
       seq,
       ts: seq,
       event: event as AgnosticEvent,
-      refs: { base, anchorBase: anchor_base },
+      refs: { base, anchorBase: anchor_base, rowBase: row_base },
     }),
   ),
 }));

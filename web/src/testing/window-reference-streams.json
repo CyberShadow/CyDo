@@ -10,14 +10,16 @@
           "item_type": "tool_use",
           "item_id": "T",
           "name": "Agent"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 1,
         "event": {
           "type": "turn/stop",
           "uuid": "root"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 2,
@@ -27,7 +29,8 @@
           "item_id": "first",
           "text": "first",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 3,
@@ -51,7 +54,8 @@
           "type": "turn/stop",
           "uuid": "nested-message",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 5,
@@ -82,14 +86,16 @@
           "item_type": "tool_use",
           "item_id": "T",
           "name": "Agent"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 1,
         "event": {
           "type": "turn/stop",
           "uuid": "root"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 2,
@@ -99,7 +105,8 @@
           "item_id": "first",
           "text": "first",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 3,
@@ -123,7 +130,8 @@
           "type": "turn/stop",
           "uuid": "nested-message",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 5,
@@ -156,14 +164,16 @@
           "item_type": "tool_use",
           "item_id": "T",
           "name": "Agent"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 1,
         "event": {
           "type": "turn/stop",
           "uuid": "root"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 2,
@@ -189,7 +199,8 @@
           "item_id": "first",
           "text": "first",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 3
       },
       {
         "seq": 4,
@@ -197,7 +208,8 @@
           "type": "turn/stop",
           "uuid": "nested-message",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 3
       },
       {
         "seq": 5,
@@ -228,14 +240,16 @@
           "item_type": "tool_use",
           "item_id": "T",
           "name": "Agent"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 1,
         "event": {
           "type": "turn/stop",
           "uuid": "root"
-        }
+        },
+        "row_base": 0
       },
       {
         "seq": 2,
@@ -245,7 +259,8 @@
           "item_id": "first",
           "text": "first",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 3,
@@ -271,7 +286,8 @@
           "severity": "info",
           "subject": "Test",
           "body": "Notice"
-        }
+        },
+        "row_base": null
       },
       {
         "seq": 5,
@@ -281,7 +297,8 @@
           "item_id": "second",
           "text": "second",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 6,
@@ -289,7 +306,8 @@
           "type": "turn/stop",
           "uuid": "nested-message",
           "parent_tool_use_id": "T"
-        }
+        },
+        "row_base": 2
       },
       {
         "seq": 7,
@@ -336,7 +354,8 @@
           "item_type": "text",
           "item_id": "first",
           "text": "first"
-        }
+        },
+        "row_base": 1
       },
       {
         "seq": 2,
@@ -345,14 +364,16 @@
           "item_type": "text",
           "item_id": "second",
           "text": "second"
-        }
+        },
+        "row_base": 1
       },
       {
         "seq": 3,
         "event": {
           "type": "turn/stop",
           "uuid": "root"
-        }
+        },
+        "row_base": 1
       },
       {
         "seq": 4,

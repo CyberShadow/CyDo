@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
 import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
 import { makeTaskState } from "../types";
-import { isolatedUserReferences } from "../testing/isolatedEventFixtures";
+import { fixtureEventStream } from "../testing/isolatedEventFixtures";
 import { HarnessClient } from "./client";
 
 const sockets: MockWebSocket[] = [];
@@ -48,16 +48,6 @@ class MockWebSocket {
   }
 
   receive(frame: unknown) {
-    if (
-      frame &&
-      typeof frame === "object" &&
-      "event" in frame &&
-      !("type" in frame) &&
-      !("base" in frame)
-    ) {
-      const refs = isolatedUserReferences(frame.event as AgnosticEvent);
-      if (refs) frame = { ...frame, base: refs.base };
-    }
     this.onmessage?.(
       new MessageEvent("message", { data: JSON.stringify(frame) }),
     );
@@ -279,6 +269,8 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   oldSocket.receive(taskCreated);
   const unknown = {
     tid: 1,
+    seq: 0,
+    row_base: null,
     event: {
       type: "agent/unrecognized",
       reason: "Unsupported event: vendor/old-connection",
@@ -323,6 +315,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   newSocket.receive({
     tid: 2,
     seq: 1,
+    base: null,
     event: {
       type: "item/started",
       item_type: "user_message",
@@ -367,7 +360,11 @@ it("replaces live messages with the empty replay", async () => {
     content: [{ type: "text", text: "Live prompt" }],
     meta: { label: "Live label" },
   } as const;
-  socket.receive({ tid: 1, event: { ...event, content: [...event.content] } });
+  socket.receive({
+    tid: 1,
+    base: null,
+    event: { ...event, content: [...event.content] },
+  });
   expect(client.tasks.get(1)?.messages).toMatchObject([
     { cydoMeta: { label: "Live label" } },
   ]);
@@ -512,7 +509,11 @@ it("returns the replay state even when a live message arrives before the next po
     user_before_window: false,
   });
   socket.receive({ type: "task_history_end", tid: 1 });
-  socket.receive({ tid: 1, event: { ...live, content: [...live.content] } });
+  socket.receive({
+    tid: 1,
+    base: null,
+    event: { ...live, content: [...live.content] },
+  });
   await vi.advanceTimersByTimeAsync(25);
   expect((await replayed).messages).toEqual([]);
   expect(client.tasks.get(1)?.messages).toMatchObject([
@@ -571,18 +572,16 @@ function startHistory(socket: MockWebSocket, tid: number, length: number) {
 
 function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
   startHistory(socket, tid, rows.length);
-  rows.forEach((text, seq) => {
-    socket.receive({
-      tid,
-      seq,
-      event: {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: text,
-        content: [{ type: "text", text }],
-      },
+  const stamp = fixtureEventStream();
+  for (const text of rows) {
+    const [event, seq, , refs] = stamp({
+      type: "item/started",
+      item_type: "user_message",
+      item_id: text,
+      content: [{ type: "text", text }],
     });
-  });
+    socket.receive({ tid, seq, event, base: refs?.base });
+  }
   socket.receive({ type: "task_history_end", tid });
 }
 
@@ -607,6 +606,7 @@ it("returns the final replay when a task reload overlaps an explicit reload", as
   historyReply(socket, 1, "first bundle");
   socket.receive({
     tid: 1,
+    base: null,
     event: {
       type: "item/started",
       item_type: "user_message",

@@ -344,7 +344,7 @@ unittest
 	@JSONPartial static struct Frame
 	{
 		size_t seq;
-		JSONFragment event, base, anchor_base;
+		JSONFragment event, base, anchor_base, row_base;
 	}
 
 	@JSONPartial static struct Stream
@@ -371,6 +371,9 @@ unittest
 			assert(Base.wire(actual.anchor).json == frame.anchor_base.json,
 				format("%s, seq %s: anchor base was %s, expected %s",
 					stream.name, frame.seq, Base.wire(actual.anchor).json, frame.anchor_base.json));
+			assert(Base.wire(actual.row).json == frame.row_base.json,
+				format("%s, seq %s: row base was %s, expected %s",
+					stream.name, frame.seq, Base.wire(actual.row).json, frame.row_base.json));
 		}
 
 		assertReplayFactsMatchEvents(history);

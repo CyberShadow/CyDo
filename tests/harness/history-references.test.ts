@@ -17,7 +17,7 @@ type StoredFrame =
   | (SequencedUserReceipt & { event?: never } & Partial<
         Pick<
           TaskEventSeqEnvelope,
-          "anchor_base" | "launcher_base"
+          "anchor_base" | "launcher_base" | "row_base"
         >
       >);
 
@@ -182,6 +182,42 @@ function expectReceiptEcho(frames: StoredFrame[], prompt: string) {
   }
 }
 
+// These fixtures exercise one foreground scope without abandoned blocks.
+function expectForegroundRowReferences(frames: StoredFrame[]) {
+  let openRow: number | null = null;
+  let closedRow = false;
+  for (const { event, seq, row_base } of frames) {
+    const label = `${event?.type} at seq ${seq}`;
+    switch (event?.type) {
+      case "item/started":
+        if (event.parent_tool_use_id) break;
+        if (event.item_type === "user_message") {
+          assert.equal(
+            row_base,
+            event.is_meta ? undefined : (openRow ?? undefined),
+            label,
+          );
+        } else {
+          openRow ??= seq;
+          assert.equal(row_base, openRow, label);
+        }
+        break;
+      case "turn/stop":
+        if (event.parent_tool_use_id) break;
+        assert.equal(row_base, openRow, label);
+        closedRow ||= openRow !== null;
+        openRow = null;
+        break;
+      case "turn/result":
+        assert.equal(row_base, openRow, label);
+        closedRow ||= openRow !== null;
+        openRow = null;
+        break;
+    }
+  }
+  assert.ok(closedRow, "a stop or result names a foreground row");
+}
+
 function expectBaseline(frames: StoredFrame[]) {
   const tools = frames.filter(
     ({ event }) =>
@@ -189,6 +225,7 @@ function expectBaseline(frames: StoredFrame[]) {
   );
   assert.equal(tools.length, 1, "the baseline has one tool start");
   expectToolReferences(frames, tools[0]!);
+  expectForegroundRowReferences(frames);
   expectReceiptEcho(frames, "run command echo reference-tool");
 }
 
@@ -256,7 +293,9 @@ harnessTest(
   },
 );
 
-// Copilot does not use Claude detached Bash or Codex quick-yield commands.
+// Claude drains queued prompts after the API message and tool batch finish.
+// Codex drains steering between model requests, after token usage closes the row.
+// Copilot and agy queue submissions until idle. Pi has its own live steering cell.
 harnessTest(
   "background and busy-turn submissions name their history bases",
   {
@@ -386,6 +425,22 @@ harnessTest(
       );
       expectBase(steered, steering.receipt, "live steering echo");
       if (agentType === "claude") assert.equal(steered.event.is_steering, true);
+      const close = steering.frames().find(
+        ({ event, seq }) =>
+          event?.type === "turn/stop" &&
+          !event.parent_tool_use_id &&
+          steering.tool.seq < seq &&
+          seq < steered.seq,
+      );
+      assert.ok(close, "the tool row closes before the steering echo");
+      assert.equal(close.row_base, steering.tool.row_base);
+      assert.equal(steered.row_base, undefined, "steering echo appends");
+      const precedingRows = client.tasks.get(tid)!.messages.filter(
+        (row) => row.originSeq !== undefined && row.originSeq <= steered.seq,
+      );
+      const last = precedingRows.at(-1);
+      assert.ok(last?.type === "user" && last.originSeq === steered.seq);
+
       await client.waitFor("steered turn result", () =>
         steering
           .frames()
@@ -439,6 +494,7 @@ harnessTest(
       expectReceiptEcho(live(), backgroundPrompt);
       expectToolReferences(live(), launcher);
       expectToolReferences(steering.frames(), steering.tool);
+      expectForegroundRowReferences(steering.frames());
       if (agentType === "claude") {
         client.killTask(tid, "task");
         await client.waitFor(

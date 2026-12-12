@@ -421,6 +421,7 @@ private:
     ReferenceIndex references_;
     bool[string] persistedUserIdentities_;
     int[] base_;
+    int[] rowBases_;
     EventFacts[] facts_;
     bool hasSessionInit_;
     int[size_t] anchorBases_;
@@ -454,7 +455,7 @@ public:
     Base baseAt(size_t seq) const
     {
         return Base(base_[seq], anchorBases_.get(seq, Base.absent),
-            launcherBases_.get(seq, Base.absent));
+            launcherBases_.get(seq, Base.absent), rowBases_[seq]);
     }
 
     EventFacts factsAt(size_t seq) const
@@ -484,6 +485,7 @@ private:
                 persistedUserIdentities_[persistedUserUuid] = true;
         });
         base_ ~= base.primary;
+        rowBases_ ~= base.row;
         if (base.anchor != Base.absent) anchorBases_[seq] = base.anchor;
         if (base.launcher != Base.absent) launcherBases_[seq] = base.launcher;
         return base;
@@ -839,6 +841,7 @@ public:
         references_.reset();
         persistedUserIdentities_ = null;
         base_ = null;
+        rowBases_ = null;
         facts_ = null;
         hasSessionInit_ = false;
         anchorBases_ = null;
@@ -991,6 +994,7 @@ private:
         assert(history_.length == sourceLine_.length,
                "history/sourceLine length mismatch");
         assert(base_.length == history_.length, "history/base length mismatch");
+        assert(rowBases_.length == history_.length, "history/row base length mismatch");
         assert(facts_.length == history_.length, "history/facts length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
@@ -3981,4 +3985,32 @@ unittest
     assert(history.hasPersistedUserIdentity("new-lineage"));
     history.reset(Watermark.none());
     assert(!history.hasPersistedUserIdentity("new-lineage"));
+}
+
+@("History preserves row references through mutation and rebuilds them on reload")
+unittest
+{
+    auto start = Data(`{"event":{"type":"item/started","item_type":"text","item_id":"text"}}`);
+    auto delta = Data(`{"event":{"type":"turn/delta","usage":{"output_tokens":1}}}`);
+    auto coalesced = Data(`{"event":{"type":"turn/delta","usage":{"output_tokens":2}}}`);
+    HistoryStore history;
+    history.reset(Watermark.atBytes(1));
+    history.appendLive(delta, null);
+    history.load((ulong) {
+        LoadedHistory prefix;
+        prefix.history ~= start;
+        return prefix;
+    });
+    assert(history.baseAt(0).row == 0 && history.baseAt(1).row == 0);
+
+    history.replaceLastEvent(coalesced);
+    assert(history.baseAt(1).row == 0);
+    history.replaceAt(1, delta);
+    assert(history.baseAt(1).row == 0);
+
+    history.reload(Watermark.none());
+    Base base;
+    auto seq = history.appendLive(delta, null, base);
+    assert(seq == 0);
+    assert(base.row == Base.missing && history.baseAt(seq).row == Base.missing);
 }

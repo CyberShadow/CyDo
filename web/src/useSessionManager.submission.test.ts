@@ -3,12 +3,12 @@ import {
   taskListEntry,
   taskCreatedMessage,
 } from "./testFixtures/controlMessages";
+import { reduceTaskEvent } from "./taskFrames";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import {
   deliverFixtureEvent,
   fixtureEventStream,
-  reduceFixtureTaskEvent as reduceTaskEvent,
 } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
@@ -1370,6 +1370,8 @@ describe("submission acknowledgement routing", () => {
           content: [{ type: "text", text: "surviving history" }],
         },
         0,
+        undefined,
+        { base: null },
       );
       connection.onControlMessage?.({ type: "task_history_end", tid: 2 });
     });
@@ -2370,11 +2372,18 @@ describe("submission acknowledgement routing", () => {
       };
 
       const reply = () => {
-        deliverFixtureEvent(connection.onTaskMessage, tid, {
-          type: "item/started",
-          item_id: "claude-reply",
-          item_type: "text",
-        });
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          {
+            type: "item/started",
+            item_id: "claude-reply",
+            item_type: "text",
+          },
+          0,
+          undefined,
+          { rowBase: 0 },
+        );
       };
       const userMessages = () =>
         manager!
@@ -3904,12 +3913,19 @@ describe("submission acknowledgement routing", () => {
 
     try {
       await act(() => {
-        deliverFixtureEvent(connection.onTaskMessage, 71, {
-          type: "item/started",
-          item_id: "active-a-message",
-          item_type: "user_message",
-          content: [{ type: "text", text: "A became active" }],
-        });
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          71,
+          {
+            type: "item/started",
+            item_id: "active-a-message",
+            item_type: "user_message",
+            content: [{ type: "text", text: "A became active" }],
+          },
+          undefined,
+          undefined,
+          { base: null },
+        );
       });
       expect(sawControllerHandoff).toBe(true);
       expect(manager!.getByTid(71)?.messages).toContainEqual(
@@ -4297,6 +4313,8 @@ describe("submission acknowledgement routing", () => {
           text: "existing message",
         },
         1,
+        undefined,
+        { base: null },
       );
     });
     testState.route.tid = "95";
@@ -6263,6 +6281,8 @@ describe("submission acknowledgement routing", () => {
               body: reason,
             },
             1,
+            undefined,
+            { rowBase: null },
           );
           rejectSubmission("submission-uuid", 61);
           connection.onControlMessage?.({
@@ -6395,6 +6415,8 @@ describe("submission acknowledgement routing", () => {
             body: "Agent executable missing",
           },
           1,
+          undefined,
+          { rowBase: null },
         );
         rejectSubmission(
           delivery === "normal" ? "normal-failure" : "submission-uuid",
@@ -6897,6 +6919,8 @@ describe("submission acknowledgement routing", () => {
             content: [{ type: "text", text: `earlier message ${seq}` }],
           },
           seq,
+          undefined,
+          { base: null },
         );
       };
       await act(() => connection.onControlMessage?.(serverStatus(1)));
@@ -7370,6 +7394,8 @@ describe("submission acknowledgement routing", () => {
             content: [{ type: "text", text: `earlier message ${seq}` }],
           },
           seq,
+          undefined,
+          { base: null },
         );
       };
       await act(() => {
@@ -8429,12 +8455,19 @@ describe("submission acknowledgement routing", () => {
       manager!.ordinaryDraftStore.ensure(task.uuid, "current ordinary draft");
       manager!.ordinaryDraftStore.register(task.uuid, draftListener);
       manager!.send(task.uuid, "retry this message");
-      deliverFixtureEvent(connection.onTaskMessage, 901, {
-        type: "cydo/task_diagnostic",
-        severity: "error",
-        subject: "Failed to submit message",
-        body: reason,
-      });
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        901,
+        {
+          type: "cydo/task_diagnostic",
+          severity: "error",
+          subject: "Failed to submit message",
+          body: reason,
+        },
+        undefined,
+        undefined,
+        { rowBase: null },
+      );
       connection.onControlMessage?.({
         type: "cydo/submission_rejected",
         correlation_id: testState.outboxEntries[0]!.nonce,
@@ -11737,7 +11770,9 @@ describe("submission acknowledgement routing", () => {
         history_boundary: { anchor: "stale", kind: "user" },
       } satisfies AgnosticEvent;
       connection.onHistoryBoundaryReplaced?.(71, event, 1);
-      deliverFixtureEvent(connection.onTaskMessage, 71, event, 1);
+      deliverFixtureEvent(connection.onTaskMessage, 71, event, 1, undefined, {
+        base: null,
+      });
     };
     emitPeerTraffic();
     await act(() => {

@@ -401,7 +401,9 @@ describe("AssistantMessage diagnostic blocks", () => {
     };
 
     for (const event of [live, history]) {
-      const state = reduceMessage(makeTaskState(1), event);
+      const state = reduceMessage(makeTaskState(1), event, 0, undefined, {
+        rowBase: null,
+      });
       const message = state.messages[0]!;
       const html = renderToString(
         <TaskDiagnosticView {...message.diagnostic!} body="" />,
@@ -900,6 +902,8 @@ it.each([
           item_id: itemId,
         },
         0,
+        undefined,
+        { rowBase: 0 },
       ),
       { type: "item/completed", item_id: itemId },
       1,

@@ -1,7 +1,4 @@
-import {
-  fixtureEventStream,
-  reduceFixtureMessage as reduceMessage,
-} from "../testing/isolatedEventFixtures";
+import { fixtureEventStream } from "../testing/isolatedEventFixtures";
 import {
   append,
   replay,
@@ -9,6 +6,7 @@ import {
 } from "../historyWindowTestHelpers";
 import { replayStream } from "../testing/replayStreams";
 import recordedWindows from "../testing/window-reference-streams.json";
+import { reduceMessage } from "../sessionReducer";
 import type { HistoryReferences } from "../frameDispatch";
 /** @vitest-environment jsdom */
 
@@ -1801,6 +1799,7 @@ describe("MessageList approval reconciliation", () => {
       ];
       const assistant: DisplayMessage = {
         id: "streaming-assistant",
+        originSeq: 18,
         type: "assistant",
         content: [],
         streaming: true,
@@ -1865,6 +1864,7 @@ describe("MessageList approval reconciliation", () => {
         };
         const echoed = reduceMessage(pending, echo, 20, undefined, {
           base: 19,
+          rowBase: streaming ? 18 : undefined,
         });
         expect(echoed.messages[0]).toMatchObject({
           uuid: "native-approval",
@@ -2463,6 +2463,8 @@ describe("native task status in tool headers", () => {
             name: "Agent",
           },
           0,
+          undefined,
+          { rowBase: 0 },
         );
         state = reduceMessage(
           state,
@@ -2596,6 +2598,7 @@ describe("native task status in tool headers", () => {
             item_id: "parent-agent",
             name: "Agent",
           },
+          { rowBase: 0 },
         ],
         [{ type: "item/completed", item_id: "parent-agent" }, { base: 0 }],
         [foregroundStart, { base: 0 }],
@@ -2607,6 +2610,7 @@ describe("native task status in tool headers", () => {
             parent_tool_use_id: "parent-agent",
             name: "Agent",
           },
+          { rowBase: 3 },
         ],
         [{ type: "item/completed", item_id: "child-agent" }, { base: 3 }],
       );
@@ -2845,7 +2849,10 @@ describe("MessageList history window", () => {
         event: frame.event as AgnosticEvent,
         seq: frame.seq,
         ts: frame.seq,
-        refs: { base: frame.base },
+        refs: {
+          base: frame.base,
+          rowBase: frame.row_base,
+        },
       }),
     );
     const narrow = replay({ ...makeTaskState(1), driver }, operations, 3);

@@ -4,7 +4,6 @@ import {
 } from "./testFixtures/controlMessages";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
-import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { expect, it } from "vitest";
 import type {
   ControlMessage,
@@ -12,6 +11,7 @@ import type {
   TaskListEntry,
 } from "./protocol";
 import {
+  reduceTaskEvent,
   acknowledgeRecoveredDrafts,
   appendRecoveredDraft,
   applyTaskControl,
@@ -392,9 +392,9 @@ it.each(["published", "replaced"] as const)(
     const task = { ...makeTaskState(tid), undoPending: shownUndoPreview };
     const next =
       action === "published"
-        ? reduceTaskEvent(task, undoBoundaryEvent, 1)
+        ? reduceTaskEvent(task, undoBoundaryEvent, 1, undefined, { base: null })
         : replaceHistoryBoundary(
-            reduceTaskEvent(task, userEvent, 1),
+            reduceTaskEvent(task, userEvent, 1, undefined, { base: null }),
             undoBoundaryEvent,
             1,
           );
@@ -417,16 +417,22 @@ const rootTurnResult = {
   usage: { input_tokens: 1, output_tokens: 1 },
 } as const;
 
-it.each([{ type: "turn/working" } as const, rootTurnResult])(
-  "invalidates an undo preview on $type without a history boundary",
-  (event) => {
+it.each([
+  { event: { type: "turn/working" } as const, refs: undefined },
+  { event: rootTurnResult, refs: { rowBase: null } },
+])(
+  "invalidates an undo preview on $event.type without a history boundary",
+  ({ event, refs }) => {
     const task = { ...makeTaskState(tid), undoPending: shownUndoPreview };
-    expect(reduceTaskEvent(task, event).undoPending).toMatchObject({
+    expect(
+      reduceTaskEvent(task, event, undefined, undefined, refs).undoPending,
+    ).toMatchObject({
       kind: "stale",
       shown: shownUndoPreview,
     });
     expect(
-      reduceTaskEvent(makeTaskState(tid), event).undoPending,
+      reduceTaskEvent(makeTaskState(tid), event, undefined, undefined, refs)
+        .undoPending,
     ).toBeUndefined();
   },
 );
@@ -438,7 +444,10 @@ it("keeps an undo preview ready on a sidechain result", () => {
     { is_sidechain: true },
   ]) {
     const event = { ...rootTurnResult, ...fields };
-    expect(reduceTaskEvent(task, event).undoPending).toBe(shownUndoPreview);
+    expect(
+      reduceTaskEvent(task, event, undefined, undefined, { rowBase: null })
+        .undoPending,
+    ).toBe(shownUndoPreview);
   }
 });
 
@@ -488,9 +497,10 @@ it("invalidates an undo preview on a counted append with unchanged history capab
 
 it("does not create an undo preview when a boundary arrives", () => {
   const task = makeTaskState(tid);
-  expect(reduceTaskEvent(task, undoBoundaryEvent, 1).undoPending).toBe(
-    task.undoPending,
-  );
+  expect(
+    reduceTaskEvent(task, undoBoundaryEvent, 1, undefined, { base: null })
+      .undoPending,
+  ).toBe(task.undoPending);
 });
 
 it("ignores an invalidated preview response and accepts the refresh", () => {
@@ -504,7 +514,9 @@ it("ignores an invalidated preview response and accepts the refresh", () => {
       shown: shownUndoPreview,
     } as const,
   };
-  const stale = reduceTaskEvent(task, undoBoundaryEvent, 1);
+  const stale = reduceTaskEvent(task, undoBoundaryEvent, 1, undefined, {
+    base: null,
+  });
   expect(stale.undoPending).toEqual({
     kind: "stale",
     anchor: shownUndoPreview.anchor,
@@ -646,7 +658,9 @@ it.each<{
 });
 
 it("starts replay with an empty transcript and counts events carrying history boundaries", () => {
-  const task = reduceTaskEvent(makeTaskState(tid), userEvent, 1);
+  const task = reduceTaskEvent(makeTaskState(tid), userEvent, 1, undefined, {
+    base: null,
+  });
   const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
     tid,
@@ -665,7 +679,7 @@ it("starts replay with an empty transcript and counts events carrying history bo
     ...userEvent,
     history_boundary: { anchor: "line:12", kind: "user" },
   } as const;
-  const received = reduceTaskEvent(replay, event, 1, 1234);
+  const received = reduceTaskEvent(replay, event, 1, 1234, { base: null });
   expect(received.historyReceived).toBe(1);
   expect(received.messages).toMatchObject([{ type: "user", seq: 1, ts: 1234 }]);
   expect(received.replacementEvents.get(1)).toEqual(event);
@@ -767,14 +781,20 @@ it("does not end the live turn when replaying a historical result", () => {
     },
   );
   expect(
-    reduceTaskEvent(task, {
-      type: "turn/result",
-      subtype: "success",
-      is_error: false,
-      num_turns: 1,
-      duration_ms: 1,
-      usage: { input_tokens: 1, output_tokens: 1 },
-    }),
+    reduceTaskEvent(
+      task,
+      {
+        type: "turn/result",
+        subtype: "success",
+        is_error: false,
+        num_turns: 1,
+        duration_ms: 1,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+      undefined,
+      undefined,
+      { rowBase: null },
+    ),
   ).toMatchObject({ isProcessing: true, historyReceived: 1 });
 });
 
@@ -795,7 +815,13 @@ it("displays only the echo after an identity-less receipt", () => {
   const task = makeTaskState(tid);
   const acknowledged = reduceUnconfirmedUserMessage(task, userEvent);
   expect(acknowledged).toBe(task);
-  const echoed = reduceTaskEvent(acknowledged, userEvent);
+  const echoed = reduceTaskEvent(
+    acknowledged,
+    userEvent,
+    undefined,
+    undefined,
+    { base: null },
+  );
   expect(echoed.messages).toHaveLength(1);
   expect(echoed.messages[0]?.rawSource).toEqual(userEvent);
 });
@@ -896,7 +922,7 @@ it("ignores live stored rows before the loaded window", () => {
     item_id: "older-prompt",
     content: [{ type: "text", text: "older prompt" }],
   } satisfies ItemStartedEvent;
-  expect(reduceTaskEvent(task, event, 9)).toBe(task);
+  expect(reduceTaskEvent(task, event, 9, undefined, { base: null })).toBe(task);
   expect(
     reduceUnconfirmedUserMessage(
       task,

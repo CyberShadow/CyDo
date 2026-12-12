@@ -1,10 +1,11 @@
-import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
+import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import {
   beginTaskHistoryReplay,
   reconcileInputDraft,
 } from "./historyReplayReset";
 import { expect, it } from "vitest";
 import {
+  reduceTaskEvent,
   appendRecoveredDraft,
   applyTaskControl,
   reduceUnconfirmedUserMessage,
@@ -34,8 +35,9 @@ const confirm = (
     history_length: start + events.length,
     user_before_window: start > 0,
   });
+  const stamp = fixtureEventStream(task.driver);
   const replayed = events.reduce(
-    (state, event, i) => reduceTaskEvent(state, event, start + i),
+    (state, event, i) => reduceTaskEvent(state, ...stamp(event, start + i)),
     started,
   );
   const loaded = { ...replayed, historyLoaded: true };

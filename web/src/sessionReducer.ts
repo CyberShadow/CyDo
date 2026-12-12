@@ -1239,6 +1239,7 @@ function reduceResultMessage(
   b: WriteBatch,
   s: SessionState,
   msg: ResultMessage,
+  rowBase: number | null,
   seq?: number,
 ): SessionState {
   // A result closes the root turn. Nested rows stay open until their
@@ -1247,7 +1248,7 @@ function reduceResultMessage(
   t.messages = b.array(t.messages);
   const messages = t.messages;
 
-  const i = findStreamingMessage(t, undefined);
+  const i = resolveStreamingRow(t, rowBase);
   if (i >= 0) {
     const updated = b.object(messages[i]!);
     updated.streaming = false;
@@ -1310,59 +1311,79 @@ function reduceResultMessage(
   return msg.is_error ? cancelPendingFileEdits(b, t) : t;
 }
 
-// Streaming rows belong to exactly one scope. An empty protocol parent is root.
-function findStreamingMessage(
+function resolveStreamingRow(
   s: SessionState,
-  parentToolUseId: string | undefined,
+  rowBase: number | null,
+  parentToolUseId?: string,
 ): number {
-  if (s.streamingMessageCount === 0) return -1;
-  const parent = parentToolUseId || undefined;
-  let sawStreaming = false;
+  const classification = classifyBase(s, rowBase);
+  if (classification === "none") return -1;
+  // A nested row rebuilt after a cut retains the published origin so later
+  // events can still address it. Unloaded targets with no rebuilt row are ignored.
   for (let i = s.messages.length - 1; i >= 0; i--) {
-    const message = s.messages[i]!;
-    if (message.type !== "assistant" || !message.streaming) continue;
-    if (message.parentToolUseId === parent) return i;
-    sawStreaming = true;
+    const row = s.messages[i]!;
+    if (row.type !== "assistant" || row.originSeq !== rowBase) continue;
+    if (
+      !row.streaming ||
+      row.parentToolUseId !== (parentToolUseId || undefined)
+    )
+      throw new Error(
+        `Invalid streaming assistant row for row_base ${rowBase}`,
+      );
+    return i;
   }
-  if (!sawStreaming) throw new Error("Streaming message count is inconsistent");
+  if (classification === "inside")
+    throw new Error(`Missing assistant row for row_base ${rowBase}`);
   return -1;
 }
 
-/** Insert a message before its in-progress streaming assistant message.
- *  User messages should always precede the assistant's response, but the
- *  protocol may deliver the user echo after streaming has already started. */
 function insertBeforeStreaming(
   b: WriteBatch,
   s: SessionState,
   msg: DisplayMessage,
+  rowBase: number | undefined,
 ): DisplayMessage[] {
-  const i = findStreamingMessage(s, msg.parentToolUseId || undefined);
+  const i = resolveStreamingRow(
+    s,
+    rowBase ?? null,
+    msg.parentToolUseId ?? undefined,
+  );
   const result = b.array(s.messages);
   if (i >= 0) result.splice(i, 0, msg);
   else result.push(msg);
   return result;
 }
 
-/** Find or create the streaming assistant message in the item's parent context.
- *  Root items share the parentless stream. */
-function getOrCreateStreamingMessage(
+function openStreamingRow(
   b: WriteBatch,
   s: SessionState,
+  rowBase: number,
   seq: number | undefined,
   parentToolUseId?: string,
   ts?: number,
 ): number {
-  const i = findStreamingMessage(s, parentToolUseId);
-  if (i >= 0) return i;
+  const parent = parentToolUseId || undefined;
+  if (
+    s.streamingMessageCount > 0 &&
+    s.messages.some(
+      (row) =>
+        row.type === "assistant" &&
+        row.streaming &&
+        row.parentToolUseId === parent,
+    )
+  )
+    throw new Error(
+      `Cannot open assistant row ${rowBase} while its scope is streaming`,
+    );
   const placeholder = b.adopt<DisplayMessage>({
     id: mintMessageId(s, "streaming", seq),
     type: "assistant",
-    originSeq: seq,
+    originSeq: rowBase,
     content: [],
     blockIds: b.adopt([]),
     streaming: true,
     nextCreationOrder: 0,
-    parentToolUseId: parentToolUseId || undefined,
+    parentToolUseId: parent,
     ts,
   });
   s.messages = b.array(s.messages);
@@ -1484,6 +1505,7 @@ function reduceItemStartedUserMessage(
   seq: number | undefined,
   ts: number | undefined,
   base: number | null,
+  rowBase: number | undefined,
 ): SessionState {
   const { local_command_recovery: localCommandRecovery, ...displayEvent } =
     event;
@@ -1563,7 +1585,7 @@ function reduceItemStartedUserMessage(
       state.messages = b.array(state.messages);
       state.messages.push(echoMsg);
     } else {
-      state.messages = insertBeforeStreaming(b, state, echoMsg);
+      state.messages = insertBeforeStreaming(b, state, echoMsg, rowBase);
     }
     return state;
   }
@@ -1611,7 +1633,7 @@ function reduceItemStartedUserMessage(
     state.messages = b.array(state.messages);
     state.messages.push(echoMsg);
   } else {
-    state.messages = insertBeforeStreaming(b, state, echoMsg);
+    state.messages = insertBeforeStreaming(b, state, echoMsg, rowBase);
   }
 
   return state;
@@ -1695,11 +1717,21 @@ function reduceItemStarted(
   event: ItemStartedEvent,
   seq?: number,
   ts?: number,
-  base?: number | null,
+  refs?: HistoryReferences,
 ): SessionState {
+  const base = refs?.base;
   if (event.item_type === "user_message") {
-    return reduceItemStartedUserMessage(b, s, event, seq, ts, base ?? null);
+    return reduceItemStartedUserMessage(
+      b,
+      s,
+      event,
+      seq,
+      ts,
+      base ?? null,
+      refs?.rowBase as number | undefined,
+    );
   }
+  const rowBase = refs!.rowBase as number;
 
   // Top-level assistant output proves the request containing the previously
   // echoed user messages reached the model — promote them from "submitted to
@@ -1727,13 +1759,11 @@ function reduceItemStarted(
   }
 
   const state = b.object(s);
-  const msgIdx = getOrCreateStreamingMessage(
-    b,
-    state,
-    seq,
-    event.parent_tool_use_id,
-    ts,
-  );
+  if (typeof base === "number" && classifyBase(s, base) === "outside") return s;
+  const parent = event.parent_tool_use_id;
+  let msgIdx =
+    rowBase === seq ? -1 : resolveStreamingRow(state, rowBase, parent);
+  if (msgIdx < 0) msgIdx = openStreamingRow(b, state, rowBase, seq, parent, ts);
   state.messages = b.array(state.messages);
   const msg = b.object(state.messages[msgIdx]!);
   state.messages[msgIdx] = msg;
@@ -1741,7 +1771,15 @@ function reduceItemStarted(
   // Block keys must be globally unique. Item IDs (e.g. "cc-block-0") are only
   // unique within a turn, so scope them with the message ID.
   const blockKey = itemBlockKey(msg.id, event.item_id);
-  const isDuplicateBlockKey = msg.blockIds?.includes(blockKey) ?? false;
+  const existingBlock = state.blocks.get(blockKey);
+  if (typeof base === "number")
+    assertOrigin(
+      existingBlock?.originSeq,
+      base,
+      `duplicate item ${event.item_id}`,
+    );
+  else if (existingBlock)
+    throw new Error(`Duplicate item ${event.item_id} without a history base`);
 
   appendRawSource(b, msg, event, seq);
 
@@ -1750,9 +1788,9 @@ function reduceItemStarted(
     state.itemIdMap.set(event.item_id, blockKey);
   }
   const extras = mergeExtras(getExtras(event), contentExtras(event.content));
-  if (isDuplicateBlockKey) {
+  if (typeof base === "number") {
     if (extras) {
-      const existing = b.object(state.blocks.get(blockKey)!);
+      const existing = b.object(existingBlock!);
       existing.extras = mergeExtras(existing.extras, extras);
       state.blocks = b.map(state.blocks);
       state.blocks.set(blockKey, existing);
@@ -2091,9 +2129,10 @@ function reduceTurnDelta(
   b: WriteBatch,
   s: SessionState,
   event: TurnDeltaEvent,
+  rowBase: number | null,
   seq?: number,
 ): SessionState {
-  const i = findStreamingMessage(s, event.parent_tool_use_id);
+  const i = resolveStreamingRow(s, rowBase, event.parent_tool_use_id);
   // An empty or pre-window turn may have no streaming row.
   if (i < 0) return s;
   const t = b.object(s);
@@ -2120,9 +2159,10 @@ function reduceTurnStop(
   b: WriteBatch,
   s: SessionState,
   event: TurnStopEvent,
+  rowBase: number | null,
   seq?: number,
 ): SessionState {
-  const i = findStreamingMessage(s, event.parent_tool_use_id);
+  const i = resolveStreamingRow(s, rowBase, event.parent_tool_use_id);
   // Claude may abandon every block or end an empty retry.
   if (i < 0) return s;
   const t = b.object(s);
@@ -2135,7 +2175,7 @@ function reduceTurnStop(
   // ??= guards prevent overwriting values already set by turn/delta.
   if (event.model) updated.model ??= event.model;
   if (event.usage) updated.usage ??= event.usage;
-  if (event.is_sidechain) updated.isSidechain ??= event.is_sidechain;
+  if (event.is_sidechain) updated.isSidechain = event.is_sidechain;
   const stopExtras = getExtras(event);
   updated.extraFields = mergeExtras(stopExtras, updated.extraFields);
   if (updated.nativeId !== undefined)
@@ -2239,6 +2279,7 @@ function reduceTurnRetracted(
   b: WriteBatch,
   s: SessionState,
   msg: Extract<AgnosticEvent, { type: "turn/retracted" }>,
+  rowBase: number | null,
   seq?: number,
   ts?: number,
 ): SessionState {
@@ -2259,7 +2300,7 @@ function reduceTurnRetracted(
     t.messages[i] = updated;
     updated.retracted = true;
   }
-  return reduceTaskDiagnostic(b, t, msg.notice, seq, ts);
+  return reduceTaskDiagnostic(b, t, msg.notice, rowBase, seq, ts);
 }
 
 function reduceTaskDiagnostic(
@@ -2269,6 +2310,7 @@ function reduceTaskDiagnostic(
     AgnosticEvent,
     { type: "cydo/task_diagnostic" | "agent/notice" }
   >,
+  rowBase: number | null,
   seq?: number,
   ts?: number,
 ): SessionState {
@@ -2277,7 +2319,8 @@ function reduceTaskDiagnostic(
     msg.type === "agent/notice" && msg.collapsible
       ? { stdout: msg.stdout, stderr: msg.stderr, output: msg.output }
       : undefined;
-  const i = findStreamingMessage(s, undefined);
+  const i = resolveStreamingRow(s, rowBase);
+  if (i < 0 && rowBase !== null) return s;
   if (i >= 0) {
     const t = b.object(s);
     t.messages = b.array(t.messages);
@@ -2378,7 +2421,14 @@ function reduceEvent(
       return reduceAgentContext(b, s, msg, seq, refs!);
     case "agent/notice":
     case "cydo/task_diagnostic":
-      return reduceTaskDiagnostic(b, s, msg, seq, ts);
+      return reduceTaskDiagnostic(
+        b,
+        s,
+        msg,
+        refs!.rowBase as number | null,
+        seq,
+        ts,
+      );
     case "agent/command_output": {
       const t = b.object(s);
       const id = mintMessageId(t, "command-output", seq);
@@ -2410,7 +2460,14 @@ function reduceEvent(
       return t;
     }
     case "turn/retracted":
-      return reduceTurnRetracted(b, s, msg, seq, ts);
+      return reduceTurnRetracted(
+        b,
+        s,
+        msg,
+        refs!.rowBase as number | null,
+        seq,
+        ts,
+      );
     case "session/init":
       return reduceSystemInit(b, s, msg, seq);
 
@@ -2441,7 +2498,7 @@ function reduceEvent(
       return reduceStopHookSummary(b, s, msg, seq);
 
     case "item/started":
-      return reduceItemStarted(b, s, msg, seq, ts, refs?.base);
+      return reduceItemStarted(b, s, msg, seq, ts, refs);
 
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg, refs!.base as number | null);
@@ -2468,13 +2525,19 @@ function reduceEvent(
       return reduceItemPermission(b, s, msg, refs!.base as number | null, seq);
 
     case "turn/delta":
-      return reduceTurnDelta(b, s, msg, seq);
+      return reduceTurnDelta(b, s, msg, refs!.rowBase as number | null, seq);
 
     case "turn/stop":
-      return reduceTurnStop(b, s, msg, seq);
+      return reduceTurnStop(b, s, msg, refs!.rowBase as number | null, seq);
 
     case "turn/result":
-      return reduceResultMessage(b, s, msg, seq);
+      return reduceResultMessage(
+        b,
+        s,
+        msg,
+        refs!.rowBase as number | null,
+        seq,
+      );
 
     case "session/summary":
       return reduceSummary(b, s, msg, seq);
@@ -2523,7 +2586,9 @@ function reduceEvent(
 
     case "agent/unrecognized": {
       // If mid-turn, embed in the streaming message to preserve temporal order.
-      const streamingMsgIdx = findStreamingMessage(s, undefined);
+      const rowBase = refs!.rowBase as number | null;
+      const streamingMsgIdx = resolveStreamingRow(s, rowBase);
+      if (streamingMsgIdx < 0 && rowBase !== null) return s;
       if (streamingMsgIdx >= 0) {
         const t = b.object(s);
         t.messages = b.array(t.messages);

@@ -80,6 +80,40 @@ export function createWireReferenceChecker(configuredDriver = "") {
           ? "receipt"
           : event,
       );
+      const scope =
+        event?.type === "item/started" ||
+        event?.type === "turn/delta" ||
+        event?.type === "turn/stop"
+          ? event.parent_tool_use_id || ""
+          : "";
+      const active = streams.get(scope);
+      let expectedRow: number | null | undefined;
+      switch (event?.type) {
+        case "item/started":
+          if (event.item_type !== "user_message") {
+            expectedRow = active?.origin ?? seq;
+            assert.equal(
+              frame.base,
+              active?.items.get(event.item_id),
+              `${label}: duplicate base`,
+            );
+          } else if (!event.is_meta) {
+            expectedRow = active?.origin;
+          }
+          break;
+        case "turn/delta":
+        case "turn/stop":
+          expectedRow = active?.origin ?? null;
+          break;
+        case "turn/result":
+        case "agent/notice":
+        case "turn/retracted":
+        case "agent/unrecognized":
+        case "cydo/task_diagnostic":
+          expectedRow = streams.get("")?.origin ?? null;
+          break;
+      }
+      assert.equal(frame.row_base, expectedRow, `${label}: row_base`);
       const run =
         event?.type === "task/started" ||
         event?.type === "task/notification" ||
@@ -172,7 +206,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
         kind: HistoryReferenceKind,
         field: HistoryReferenceField,
         parent: WireReferenceFrame,
-      ): boolean {
+      ) {
         const origin = parent.seq;
         const start = parent.event;
         switch (kind) {
@@ -190,7 +224,9 @@ export function createWireReferenceChecker(configuredDriver = "") {
               start?.type === "item/started" &&
               isHistoryItemTarget(start.item_type, kind) &&
               start.item_id === id &&
-              items.get(start.item_id)?.origin === origin &&
+              (event?.type === "item/started"
+                ? active?.items.get(start.item_id) === origin
+                : items.get(start.item_id)?.origin === origin) &&
               (event?.type !== "item/abandoned" || !start.parent_tool_use_id)
             );
           }
@@ -214,6 +250,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
       for (const field of ["base", "anchor_base", "launcher_base"] as const) {
         const reference = target[field];
         const value = frame[field];
+        if (reference?.optional && value === undefined) continue;
         if (!reference) {
           assert.equal(value, undefined, `${label}: unexpected ${field}`);
         } else if (value === null) {

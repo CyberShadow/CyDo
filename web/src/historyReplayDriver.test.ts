@@ -19,6 +19,7 @@ vi.hoisted(() => {
 });
 
 import { reduceMessage } from "./sessionReducer";
+import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import { qualifiedToolKey } from "./toolIdentity";
 import { type TaskState } from "./types";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
@@ -123,7 +124,7 @@ describe.each([
   it("qualifies Bash as a Claude built-in", () => {
     const next = reduceMessage(
       makeReloadedTask(agentName, "claude"),
-      BASH_STARTED,
+      ...fixtureEventStream("claude")(BASH_STARTED),
     );
 
     const blockKey = next.itemIdMap.get("bash-1");
@@ -138,8 +139,7 @@ describe.each([
   it("tracks a Claude Edit as a file edit", () => {
     const started = reduceMessage(
       makeReloadedTask(agentName, "claude"),
-      EDIT_STARTED,
-      0,
+      ...fixtureEventStream("claude")(EDIT_STARTED),
     );
     const next = reduceMessage(started, EDIT_RESULT, 1, undefined, { base: 0 });
 
@@ -156,14 +156,17 @@ describe.each([
       SESSION_INIT,
     );
     const replay = reduceMessage(
-      reduceMessage(makeReloadedTask(agentName, "claude"), BASH_STARTED, 0),
+      reduceMessage(
+        makeReloadedTask(agentName, "claude"),
+        ...fixtureEventStream("claude")(BASH_STARTED),
+      ),
       BASH_EDIT_DIFF_RESULT,
       1,
       undefined,
       { base: 0 },
     );
     const live = reduceMessage(
-      reduceMessage(initialized, BASH_STARTED, 0),
+      reduceMessage(initialized, ...fixtureEventStream("claude")(BASH_STARTED)),
       BASH_EDIT_DIFF_RESULT,
       1,
       undefined,
@@ -241,7 +244,10 @@ describe("live Claude session (session/init present) — control", () => {
       makeReloadedTask("claude", "claude"),
       SESSION_INIT,
     );
-    const next = reduceMessage(initialized, BASH_STARTED);
+    const next = reduceMessage(
+      initialized,
+      ...fixtureEventStream("claude")(BASH_STARTED),
+    );
 
     const blockKey = next.itemIdMap.get("bash-1");
     const block = next.blocks.get(blockKey!);
@@ -257,7 +263,10 @@ describe("live Claude session (session/init present) — control", () => {
       makeReloadedTask("claude", "claude"),
       SESSION_INIT,
     );
-    const started = reduceMessage(initialized, EDIT_STARTED, 0);
+    const started = reduceMessage(
+      initialized,
+      ...fixtureEventStream("claude")(EDIT_STARTED),
+    );
     const next = reduceMessage(started, EDIT_RESULT, 1, undefined, { base: 0 });
 
     const tracked = next.trackedFiles.get("/tmp/project/notes.md");

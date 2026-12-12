@@ -1,7 +1,10 @@
-import { reduceFixtureTaskEvent as reduceTaskEvent } from "../testing/isolatedEventFixtures";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
-import { applyTaskControl, enqueueHistoryRequest } from "../taskFrames";
+import {
+  reduceTaskEvent,
+  applyTaskControl,
+  enqueueHistoryRequest,
+} from "../taskFrames";
 import {
   makeTaskState as makeBaseTaskState,
   type Block,
@@ -148,7 +151,11 @@ it("rejects browser operations outside the render probe surface", () => {
   expect(() => document.getElementById("task")).toThrow("getElementById");
 });
 
-function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
+function taskAfterExitReload(
+  task: TaskState,
+  pending: boolean,
+  refs: { base: null } | undefined,
+): TaskState {
   const withPrompt = reduceTaskEvent(
     { ...task, driver: "claude" },
     {
@@ -159,6 +166,9 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
       pending,
       content: [{ type: "text", text: "Recovered input" }],
     },
+    undefined,
+    undefined,
+    refs,
   );
   const reloading = enqueueHistoryRequest(
     applyTaskControl(withPrompt, {
@@ -183,21 +193,29 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
 }
 it("does not recover a confirmed prompt when an exited task has empty history", () => {
   const { task } = fixture();
-  expect(taskAfterExitReload(task, false).recoveredDrafts).toEqual([]);
+  expect(
+    taskAfterExitReload(task, false, { base: null }).recoveredDrafts,
+  ).toEqual([]);
 });
 
 it("rejects a composer while the InputBox draft recovery effect is pending", async () => {
   const { client, task } = fixture();
-  const recovered = taskAfterExitReload(task, true);
+  const recovered = taskAfterExitReload(task, true, undefined);
   expect(recovered.recoveredDrafts.map(({ text }) => text)).toEqual([
     "Recovered input",
   ]);
-  const withReply = reduceTaskEvent(recovered, {
-    type: "item/started",
-    item_type: "text",
-    item_id: "reply",
-    text: "Retained reply",
-  });
+  const withReply = reduceTaskEvent(
+    recovered,
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "reply",
+      text: "Retained reply",
+    },
+    0,
+    undefined,
+    { rowBase: 0 },
+  );
 
   client.tasks.set(1, withReply);
   await expect(
