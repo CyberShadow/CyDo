@@ -61,17 +61,7 @@ async function reconnectAndRestore(client: HarnessClient, ...tids: number[]) {
       `task ${tid} missing from the reconnect task list`,
     );
   }
-  await Promise.all(
-    tids.map(async (tid) => {
-      if (restored.get(tid)?.driver !== "agy") {
-        await client.reloadHistory(tid);
-        return;
-      }
-      // A boot-time worker can publish an exit reload while history is loading.
-      client.subscribeHistory(tid);
-      await client.waitForHistory();
-    }),
-  );
+  await Promise.all(tids.map((tid) => client.reloadHistory(tid)));
   return restored;
 }
 

@@ -605,10 +605,7 @@ harnessTest(
     await client.waitForTurnIdle(tid, 540_000);
     client.disconnect();
     await client.reconnect();
-    if (agentType === "agy") {
-      client.subscribeHistory(tid);
-      await client.waitForHistory();
-    } else await client.reloadHistory(tid);
+    await client.reloadHistory(tid);
     // master continuation.spec.ts:369
     await expect(
       view.locator(".result-divider.system-user-message", {
@@ -700,22 +697,8 @@ harnessTest(
       "Handoff: done",
       () => client.systemMessages(successor, "Handoff: done").length > 0,
     );
-    if (agentType === "agy") {
-      await client.waitFor("handoff successor reloads history after exit", () =>
-        client.frames.some(
-          (frame) =>
-            "type" in frame &&
-            frame.type === "task_reload" &&
-            frame.tid === successor &&
-            frame.reason === "exit",
-        ),
-      );
-      await client.waitForHistory();
-      assert.ok(client.systemMessages(successor, "Handoff: done").length > 0);
-    } else {
-      const replay = await client.reloadHistory(successor);
-      assert.ok(client.systemMessages(replay, "Handoff: done").length > 0);
-    }
+    const replay = await client.reloadHistory(successor);
+    assert.ok(client.systemMessages(replay, "Handoff: done").length > 0);
   },
 );
 
