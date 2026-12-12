@@ -948,7 +948,7 @@ unittest
 		runner.installControllableSession(task.tid, session, agent,
 			NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot), "");
 
-		assert(app.publishedImportAvailability_[fixture.tid].importDestinations.get == ["local"]);
+		assert((*app.taskList.publishedAvailability(fixture.tid)).importDestinations.get == ["local"]);
 		session.emitNativeSessionStarted(fixture.sessionId);
 		assert(task.agentSessionId.length == 0);
 		fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_updated", fixture.tid)]);
@@ -973,7 +973,7 @@ unittest
 		drainNextTicks();
 		assert(exitSettled);
 		assert(runner.sessionForTask(task.tid) is null);
-		auto availability = app.publishedImportAvailability_[fixture.tid];
+		auto availability = (*app.taskList.publishedAvailability(fixture.tid));
 		if (persisted)
 			assert(availability.importUnavailableReason == "owned");
 		else

@@ -462,7 +462,7 @@ unittest
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			systemKeyword: () => app.config.system_keyword,
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: &app.broadcastTaskUpdate,
+			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			broadcastFocusHint: (int, int) {},
 			shuttingDown: () => false,
 			wakeSession: (int id, TaskWakeWrite write) {
@@ -2998,7 +2998,7 @@ unittest
 		host: TaskSessionRunnerHost(persistTaskPaused: &app.persistence.setTaskPaused));
 	assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
 
-	app.broadcastTaskUpdate(tid);
+	app.taskList.broadcastTaskUpdate(tid);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 	assert(snapshot.tid == tid && snapshot.paused && !snapshot.alive && snapshot.canKill);
 

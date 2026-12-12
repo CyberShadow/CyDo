@@ -544,7 +544,7 @@ unittest
 				app.taskLifecycle = TaskLifecycle(
 					getTask: (int tid) => tid in app.tasks,
 					persistStatus: &app.persistence.setLifecycleStatus,
-					publishSnapshot: &app.broadcastTaskUpdate,
+					publishSnapshot: &app.taskList.broadcastTaskUpdate,
 				);
 				app.handleCreateTaskMsg(fixture.socket, WsMessage(type: "create_task",
 					workspace: "local", project_path: workspaceRoot, agent_name: "claude", entry_point: "blank",
@@ -958,9 +958,9 @@ unittest
 	auto checkout = buildPath(defsScratch.path, "tasks", "3", "worktree");
 	string[int] expectedCwds = [1: "/repo", 4: "/other-project", 3: checkout];
 
-	auto bulkCounts = countTaskListChildren(app.captureTaskListScopes());
+	auto bulkCounts = countTaskListChildren(app.taskList.captureTaskListScopes());
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
-		assert(app.countTaskListChildrenOf(tid) == bulkCounts[tid],
+		assert(app.taskList.countTaskListChildrenOf(tid) == bulkCounts[tid],
 			"Single-task and bulk child counts agree");
 
 	auto ws = new TestWebSocket;
@@ -969,9 +969,9 @@ unittest
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 3,
 			"Each snapshot task samples the binding for capabilities, taskAlive and taskCanKill");
-	app.broadcastTaskUpdate(1);
-	app.broadcastTaskUpdate(4);
-	app.broadcastTaskUpdate(3);
+	app.taskList.broadcastTaskUpdate(1);
+	app.taskList.broadcastTaskUpdate(4);
+	app.taskList.broadcastTaskUpdate(3);
 
 	assert(ws.sent.length == 12);
 	assert(jsonParse!FrameHeader(ws.sent[0]).type == "server_status");
@@ -1058,7 +1058,7 @@ unittest
 			~ "/{{ tid }}{% endif %}");
 		reloadAndCheckCwd("main", alternateRoot, null, true);
 
-		auto packets = app.buildCurrentTasksListPackets(ws);
+		auto packets = app.taskList.buildCurrentTasksListPackets(ws);
 		string[int] directories;
 		foreach (packet; packets)
 			foreach (entry; jsonParse!TasksListMessage(packet).tasks)
@@ -1067,7 +1067,7 @@ unittest
 		assert(3 in directories && directories[3] is null);
 		assert(directories[4] == expectedCwds[4]);
 
-		app.broadcastTaskUpdate(3);
+		app.taskList.broadcastTaskUpdate(3);
 		auto unavailableUpdate = jsonParse!TaskUpdatedMessage(ws.sent[$ - 1]);
 		assert(unavailableUpdate.task.tid == 3 && unavailableUpdate.task.effective_cwd is null);
 		assert(!ws.sent[$ - 1].canFind(`"effective_cwd"`));

@@ -1,7 +1,18 @@
 module cydo.server.task_list;
 
+import ae.net.http.websocket : WebSocketAdapter;
+import ae.sys.data : Data;
+import ae.utils.json : toJson;
 import std.exception : enforce;
+import std.string : representation;
 import std.typecons : Nullable;
+
+import cydo.agent.contract : Agent;
+import cydo.domain.tasks.model : TaskData, TaskStatus, TaskListEntry, TaskUpdatedMessage,
+	TaskCreatedMessage, TaskDeletedMessage;
+import cydo.protocol : TaskCapabilities;
+import cydo.web.snapshots : buildTaskEntry, buildTasksListPackets;
+import cydo.workflow.discovery.service : NativeSessionOwners;
 
 package(cydo):
 
@@ -13,7 +24,7 @@ struct TaskListScope
 	string projectPath;
 }
 
-bool countsAsTaskListChild(TaskListScope parent, TaskListScope child)
+private bool countsAsTaskListChild(TaskListScope parent, TaskListScope child)
 {
 	return child.parentTid == parent.tid
 		&& parent.projectPath.length > 0
@@ -53,6 +64,202 @@ struct TaskLaunchAvailability
 	string importUnavailableReason;
 }
 
+struct TaskListHost
+{
+	TaskData* delegate(int tid) getTask;
+	void delegate(scope void delegate(ref TaskData td)) forEachTask;
+	bool delegate(int tid) taskAlive;
+	bool delegate(int tid, out string killScope) taskCanKill;
+	string delegate(const TaskData* td) pauseUnavailable;
+	void delegate(int tid) onTaskUpdatePublished;
+	string delegate(const TaskData* td) tryEffectiveCwd;
+	TaskCapabilities delegate(ref TaskData td, Agent* resolved, Agent* runtime) capabilities;
+	string delegate(int tid) usageAgent;
+	string delegate(int tid) usageModel;
+	long delegate() draftImageSequence;
+	NativeSessionOwners delegate() snapshotImportOfferOwners;
+	TaskLaunchAvailability delegate(ref const TaskData td,
+		scope const(NativeSessionOwners)* owners) launchAvailability;
+	void delegate(string payload) broadcast;
+	void delegate(WebSocketAdapter except, Data payload) broadcastExcept;
+}
+
+final class TaskList
+{
+	private TaskListHost host;
+	private TaskLaunchAvailability[int] published;
+	private bool[int]* collecting;
+
+	this(TaskListHost host)
+	{
+		this.host = host;
+	}
+
+	/// The count `countTaskListChildren` yields for one task, without
+	/// indexing every task.
+	size_t countTaskListChildrenOf(int parentTid)
+	{
+		auto parentData = host.getTask(parentTid);
+		assert(parentData !is null, "Child count requested for missing task");
+		if (parentData.projectPath.length == 0)
+			return 0;
+		auto parent = TaskListScope(parentTid, parentData.parentTid,
+			parentData.workspace, parentData.projectPath);
+		size_t count;
+		host.forEachTask((ref TaskData td) {
+			if (countsAsTaskListChild(parent,
+				TaskListScope(td.tid, td.parentTid, td.workspace, td.projectPath)))
+				count++;
+		});
+		return count;
+	}
+
+	TaskListScope[] captureTaskListScopes()
+	{
+		TaskListScope[] scopes;
+		host.forEachTask((ref TaskData td) {
+			scopes ~= TaskListScope(td.tid, td.parentTid, td.workspace, td.projectPath);
+		});
+		return scopes;
+	}
+
+	string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
+	{
+		auto scopes = captureTaskListScopes();
+		auto childCounts = countTaskListChildren(scopes);
+		auto owners = host.snapshotImportOfferOwners();
+		TaskListEntry[] entries;
+		foreach (taskScope; scopes)
+		{
+			auto td = host.getTask(taskScope.tid);
+			assert(td !is null, "Captured task disappeared while building task list");
+			auto alive = host.taskAlive(taskScope.tid);
+			string killScope;
+			auto canKill = host.taskCanKill(taskScope.tid, killScope);
+			Agent agent;
+			Agent runtimeAgent;
+			auto caps = host.capabilities(*td, &agent, &runtimeAgent);
+			auto availability = host.launchAvailability(*td, &owners);
+			if (td.status == TaskStatus.importable)
+			{
+				// Send any change to existing clients; the connecting client receives
+				// the same availability in its initial list.
+				if (td.tid in published)
+					publishAvailabilityChange(*td, availability, TaskLaunchAvailability.init, connectingSocket);
+				else
+					published[td.tid] = availability;
+			}
+			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
+				host.tryEffectiveCwd(td), agent,
+				host.usageAgent(taskScope.tid), availability.nonOfferBrowseOnly,
+				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(taskScope.tid),
+				host.pauseUnavailable(td));
+		}
+		return buildTasksListPackets(entries);
+	}
+
+	string encodeTaskCreated(TaskCreatedMessage message)
+	{
+		message.capabilities = host.capabilities(*host.getTask(message.tid), null, null);
+		return toJson(message);
+	}
+
+	void broadcastTaskCreated(TaskCreatedMessage message)
+	{
+		host.broadcast(encodeTaskCreated(message));
+	}
+
+	void broadcastTaskUpdate(int tid)
+	{
+		if (collecting !is null)
+		{
+			(*collecting)[tid] = true;
+			return;
+		}
+		auto td = host.getTask(tid);
+		assert(td !is null, "Task update requested for missing task");
+		sendTaskUpdate(*td, host.launchAvailability(*td, null));
+	}
+
+	void broadcastTaskUpdates(scope const(int)[] tids)
+	{
+		auto childCounts = tids.length > 1 ? countTaskListChildren(captureTaskListScopes()) : null;
+		foreach (tid; tids)
+		{
+			auto task = host.getTask(tid);
+			assert(task !is null, "Task update requested for missing task");
+			sendTaskUpdate(*task, host.launchAvailability(*task, null), null, childCounts);
+		}
+	}
+
+	void publishAvailabilityChange(ref TaskData task, TaskLaunchAvailability availability,
+		TaskLaunchAvailability before = TaskLaunchAvailability.init, WebSocketAdapter excluded = null)
+	{
+		if (task.status == TaskStatus.importable)
+		{
+			auto previous = task.tid in published;
+			if (previous is null)
+				return; // No client has received an availability snapshot for this offer.
+			before = *previous;
+		}
+		if (before != availability)
+			sendTaskUpdate(task, availability, excluded);
+	}
+
+	void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null, size_t[int] childCounts = null)
+	{
+		auto effectiveCwd = host.tryEffectiveCwd(&td);
+		auto tid = td.tid;
+		if (td.status == TaskStatus.importable)
+			published[tid] = availability;
+		else
+			published.remove(tid);
+		Agent agent;
+		Agent runtimeAgent;
+		auto caps = host.capabilities(td, &agent, &runtimeAgent);
+		string killScope;
+		auto canKill = host.taskCanKill(tid, killScope);
+		auto pauseReason = host.pauseUnavailable(&td);
+		if (excluded is null)
+			host.onTaskUpdatePublished(tid);
+		host.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
+			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), host.taskAlive(tid), canKill,
+				effectiveCwd, agent, host.usageAgent(tid), availability.nonOfferBrowseOnly,
+				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason))).representation));
+	}
+
+	void sendTaskUpdates(TaskLaunchAvailability[int] updates)
+	{
+		if (updates.length)
+		{
+			auto childCounts = countTaskListChildren(captureTaskListScopes());
+			foreach (tid, availability; updates)
+				sendTaskUpdate(*host.getTask(tid), availability, null, childCounts);
+		}
+	}
+
+	const(TaskLaunchAvailability)* publishedAvailability(int tid)
+	{
+		return tid in published;
+	}
+
+	bool[int] collectTaskUpdates(scope void delegate() dg)
+	{
+		bool[int] snapshots;
+		assert(collecting is null);
+		collecting = &snapshots;
+		scope(exit) collecting = null;
+		dg();
+		return snapshots;
+	}
+
+	void publishTaskDeleted(int tid)
+	{
+		published.remove(tid);
+		host.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
+	}
+}
+
 unittest
 {
 	auto childCounts = countTaskListChildren([
@@ -71,4 +278,275 @@ unittest
 	assert(childCounts[6] == 0, "Parents without a project do not advertise children");
 	assert(childCounts[3] == 0 && childCounts[4] == 0 && childCounts[5] == 0
 		&& childCounts[7] == 0 && childCounts[8] == 0);
+}
+
+version (unittest) import std.json : JSONValue;
+
+version (unittest) private final class TaskListFixture
+{
+	import std.json : parseJSON;
+
+	struct Frame
+	{
+		WebSocketAdapter excluded;
+		JSONValue json;
+	}
+
+	TaskData[int] tasks;
+	TaskLaunchAvailability[int] availability;
+	TaskCapabilities[int] capabilities;
+	Frame[] frames;
+	TaskList list;
+
+	this()
+	{
+		list = new TaskList(TaskListHost(
+			getTask: (int tid) => tid in tasks,
+			forEachTask: (scope void delegate(ref TaskData) visit) {
+				foreach (ref task; tasks)
+					visit(task);
+			},
+			taskAlive: (int) => false,
+			taskCanKill: (int, out string) => false,
+			pauseUnavailable: (const TaskData*) => cast(string) null,
+			onTaskUpdatePublished: (int) {},
+			tryEffectiveCwd: (const TaskData* task) => task.projectPath,
+			capabilities: (ref TaskData task, Agent*, Agent*) =>
+				capabilities.get(task.tid, TaskCapabilities.init),
+			usageAgent: (int) => cast(string) null,
+			usageModel: (int) => cast(string) null,
+			draftImageSequence: () => 0L,
+			snapshotImportOfferOwners: () => NativeSessionOwners.init,
+			launchAvailability: (ref const TaskData task, scope const(NativeSessionOwners)*) =>
+				availability.get(task.tid, TaskLaunchAvailability.init),
+			broadcast: (string payload) {
+				frames ~= Frame(null, parseJSON(payload));
+			},
+			broadcastExcept: (WebSocketAdapter excluded, Data payload) {
+				frames ~= Frame(excluded, parseJSON(cast(string) payload.toGC()));
+			},
+		));
+	}
+
+	JSONValue taskUpdate(size_t index, int tid, WebSocketAdapter excluded = null)
+	{
+		auto frame = frames[index];
+		assert(frame.excluded is excluded);
+		assert(frame.json["type"].str == "task_updated");
+		auto task = frame.json["task"];
+		assert(task["tid"].integer == tid);
+		return task;
+	}
+}
+
+@("Task list single and batch updates agree on scoped child counts")
+unittest
+{
+	auto fixture = new TaskListFixture;
+	fixture.tasks = [
+		1: TaskData(1, "main", "/repo"),
+		2: TaskData(2, "main", "/repo"),
+		3: TaskData(3, "main", "/repo"),
+		4: TaskData(4, "other", "/repo"),
+		5: TaskData(5, "main", "/other-project"),
+		6: TaskData(6, "main", ""),
+		7: TaskData(7, "main", ""),
+		8: TaskData(8, "main", "/repo"),
+	];
+	fixture.tasks[2].parentTid = 1;
+	fixture.tasks[3].parentTid = 2;
+	fixture.tasks[4].parentTid = 1;
+	fixture.tasks[5].parentTid = 1;
+	fixture.tasks[7].parentTid = 6;
+	fixture.tasks[8].parentTid = 1;
+
+	auto list = fixture.list;
+	auto childCounts = countTaskListChildren(list.captureTaskListScopes());
+	auto expectedCounts = [1: 2, 2: 1, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0];
+	assert(childCounts.length == expectedCounts.length);
+	foreach (tid, count; expectedCounts)
+	{
+		assert(childCounts[tid] == count);
+		assert(list.countTaskListChildrenOf(tid) == count);
+	}
+
+	list.broadcastTaskUpdate(1);
+	list.broadcastTaskUpdate(2);
+	list.broadcastTaskUpdates([2, 1]);
+	assert(fixture.frames.length == 4);
+	foreach (index, tid; [1, 2, 2, 1])
+		assert(fixture.taskUpdate(index, tid)["child_count"].integer == expectedCounts[tid]);
+}
+
+@("Task list reload collects single updates and still sends batch updates")
+unittest
+{
+	auto fixture = new TaskListFixture;
+	fixture.tasks = [
+		1: TaskData(1, "main", "/repo"),
+		2: TaskData(2, "main", "/repo"),
+		3: TaskData(3, "main", "/repo"),
+		4: TaskData(4, "main", "/repo"),
+	];
+	auto list = fixture.list;
+
+	auto snapshots = list.collectTaskUpdates({
+		list.broadcastTaskUpdate(1);
+		list.broadcastTaskUpdate(2);
+		assert(fixture.frames.length == 0);
+
+		list.broadcastTaskUpdates([3, 4]);
+		assert(fixture.frames.length == 2);
+	});
+	assert(snapshots == [1: true, 2: true]);
+	assert(fixture.frames.length == 2);
+	fixture.taskUpdate(0, 3);
+	fixture.taskUpdate(1, 4);
+
+	list.broadcastTaskUpdate(1);
+	assert(fixture.frames.length == 3);
+	fixture.taskUpdate(2, 1);
+}
+
+version (unittest) private void assertImportWorkspace(JSONValue task, string workspace)
+{
+	auto workspaces = task["import_workspaces"].array;
+	assert(workspaces.length == 1 && workspaces[0].str == workspace);
+}
+
+@("Task list publishes changes to cached import availability and clears obsolete entries")
+unittest
+{
+	auto fixture = new TaskListFixture;
+	fixture.tasks = [
+		1: TaskData(1, "main", "/repo"),
+		2: TaskData(2, "independent", "/independent-repo"),
+	];
+	auto task = &fixture.tasks[1];
+	task.status = TaskStatus.importable;
+	fixture.tasks[2].status = TaskStatus.importable;
+	fixture.availability[1] = TaskLaunchAvailability(
+		importDestinations: Nullable!(string[])(["main"]));
+	fixture.availability[2] = TaskLaunchAvailability(
+		importDestinations: Nullable!(string[])(["independent"]));
+	auto list = fixture.list;
+
+	list.broadcastTaskUpdate(2);
+	assert(fixture.frames.length == 1);
+	assertImportWorkspace(fixture.taskUpdate(0, 2), "independent");
+	assert(*list.publishedAvailability(2) == fixture.availability[2]);
+
+	list.publishAvailabilityChange(*task, fixture.availability[1]);
+	assert(fixture.frames.length == 1);
+	assert(list.publishedAvailability(1) is null);
+
+	list.broadcastTaskUpdate(1);
+	assert(fixture.frames.length == 2);
+	assertImportWorkspace(fixture.taskUpdate(1, 1), "main");
+	assert(*list.publishedAvailability(1) == fixture.availability[1]);
+
+	list.publishAvailabilityChange(*task, fixture.availability[1]);
+	assert(fixture.frames.length == 2);
+
+	fixture.availability[1].importDestinations = ["other"];
+	list.publishAvailabilityChange(*task, fixture.availability[1]);
+	assert(fixture.frames.length == 3);
+	assertImportWorkspace(fixture.taskUpdate(2, 1), "other");
+	assert(*list.publishedAvailability(1) == fixture.availability[1]);
+	assert(*list.publishedAvailability(2) == fixture.availability[2]);
+
+	task.status = TaskStatus.pending;
+	fixture.availability[1] = TaskLaunchAvailability.init;
+	list.broadcastTaskUpdate(1);
+	assert(fixture.frames.length == 4);
+	auto pending = fixture.taskUpdate(3, 1);
+	assert(pending["status"].str == "pending");
+	assert("import_workspaces" !in pending.object);
+	assert(list.publishedAvailability(1) is null);
+	assert(*list.publishedAvailability(2) == fixture.availability[2]);
+
+	task.status = TaskStatus.importable;
+	fixture.availability[1].importDestinations = ["reopened"];
+	list.broadcastTaskUpdate(1);
+	assert(fixture.frames.length == 5);
+	assertImportWorkspace(fixture.taskUpdate(4, 1), "reopened");
+	assert(*list.publishedAvailability(1) == fixture.availability[1]);
+
+	list.publishTaskDeleted(1);
+	assert(list.publishedAvailability(1) is null);
+	assert(*list.publishedAvailability(2) == fixture.availability[2]);
+	assert(fixture.frames.length == 6);
+	auto deleted = fixture.frames[5];
+	assert(deleted.excluded is null);
+	assert(deleted.json["type"].str == "task_deleted");
+	assert(deleted.json["tid"].integer == 1);
+}
+
+@("Task list sends changed import availability to the connecting socket in its initial list")
+unittest
+{
+	import ae.utils.json : jsonParse;
+	import std.json : parseJSON;
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	auto fixture = new TaskListFixture;
+	fixture.tasks = [
+		7: TaskData(7, "main", "/repo"),
+		9: TaskData(9, "independent", "/independent-repo"),
+	];
+	fixture.tasks[7].status = TaskStatus.importable;
+	fixture.tasks[9].status = TaskStatus.importable;
+	fixture.availability[7] = TaskLaunchAvailability(
+		importDestinations: Nullable!(string[])(["main"]));
+	fixture.availability[9] = TaskLaunchAvailability(
+		importDestinations: Nullable!(string[])(["independent"]));
+	auto list = fixture.list;
+	auto connectingSocket = new TestWebSocket;
+	scope (exit) connectingSocket.disconnectIfConnected();
+
+	void assertPackets(string[4] packets, string[long] expectedWorkspaces)
+	{
+		foreach (index, packet; packets)
+		{
+			auto json = parseJSON(packet);
+			assert(json["type"].str == "tasks_list");
+			assert(json["complete"].boolean == (index == packets.length - 1));
+			foreach (task; json["tasks"].array)
+			{
+				auto tid = task["tid"].integer;
+				assertImportWorkspace(task, expectedWorkspaces[tid]);
+				expectedWorkspaces.remove(tid);
+			}
+		}
+		assert(expectedWorkspaces.length == 0);
+	}
+
+	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+		[7: "main", 9: "independent"]);
+	assert(*list.publishedAvailability(7) == fixture.availability[7]);
+	assert(*list.publishedAvailability(9) == fixture.availability[9]);
+	assert(fixture.frames.length == 0);
+
+	fixture.availability[7].importDestinations = ["other"];
+	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+		[7: "other", 9: "independent"]);
+	assert(fixture.frames.length == 1);
+	assertImportWorkspace(fixture.taskUpdate(0, 7, connectingSocket), "other");
+	assert(*list.publishedAvailability(7) == fixture.availability[7]);
+	assert(*list.publishedAvailability(9) == fixture.availability[9]);
+
+	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+		[7: "other", 9: "independent"]);
+	assert(fixture.frames.length == 1);
+
+	fixture.capabilities[7] = TaskCapabilities(send: true);
+	fixture.capabilities[9] = TaskCapabilities(promote: true);
+	foreach (tid, capabilities; fixture.capabilities)
+	{
+		auto message = TaskCreatedMessage("task_created", tid);
+		message.capabilities = TaskCapabilities(manage: true);
+		auto created = jsonParse!TaskCreatedMessage(list.encodeTaskCreated(message));
+		message.capabilities = capabilities;
+		assert(created == message);
+	}
 }

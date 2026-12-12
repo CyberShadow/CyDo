@@ -635,7 +635,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
-			publishSnapshot: &app.broadcastTaskUpdate,
+			publishSnapshot: &app.taskList.broadcastTaskUpdate,
 		);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", buildPath(root, "project"));
@@ -733,7 +733,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			subscribers: &app.clientHub.subscribers,
-			publishTaskSnapshot: &app.broadcastTaskUpdate,
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -1390,7 +1390,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 		},
 		publishSnapshot: (int tid) {
-			fixture.app.broadcastTaskUpdate(tid);
+			fixture.app.taskList.broadcastTaskUpdate(tid);
 		},
 	);
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
@@ -1504,7 +1504,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				fixture.app.clientHub.sendTo(fixture.socket, Data(event.translated.representation));
 		},
 		publishTaskSnapshot: (int tid) {
-			fixture.app.broadcastTaskUpdate(tid);
+			fixture.app.taskList.broadcastTaskUpdate(tid);
 		},
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
 		hasOutstandingWork: (int tid) => (endDiskProbe || mailboxWithdrawal) && fixture.app.workflowTools.hasOutstandingWork(tid),
@@ -3843,7 +3843,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => HistoryForkDestination("backup", backup),
 		makeProcessQueueSF: &app.taskSessionRunner.makeProcessQueueSF,
 		broadcastTaskCreated: (TaskCreatedMessage message) { app.clientHub.broadcast(toJson(message)); },
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		invalidateJsonlLineage: &app.jsonlTracker.invalidateLineage,
 		resetSubmissionLineage: &app.resetSubmissionLineage,
 		unsubscribeTaskHistorySubscribers: &app.clientHub.unsubscribeAll,
@@ -3887,7 +3887,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	}
 
 	const beforeSnapshot = fixture.socket.sent.length;
-	app.broadcastTaskUpdate(tid);
+	app.taskList.broadcastTaskUpdate(tid);
 	const initialPauseReason = latestPublishedPauseReason(beforeSnapshot);
 	enum undoPauseReason = "Undo is in progress";
 	assert(initialPauseReason != undoPauseReason);
@@ -3979,7 +3979,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		auto peer = new TestWebSocket;
 		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, peer);
-		app.broadcastTaskUpdate(tid);
+		app.taskList.broadcastTaskUpdate(tid);
 		auto snapshot = jsonParse!TaskUpdatedMessage(peer.sent[$ - 1]).task;
 		assert(snapshot.tid == tid && snapshot.pause_unavailable == "Task is ending", toJson(snapshot));
 	}
@@ -4459,7 +4459,7 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
-			publishSnapshot: (int tid) => app.broadcastTaskUpdate(tid),
+			publishSnapshot: (int tid) => app.taskList.broadcastTaskUpdate(tid),
 		);
 		td = &app.tasks[base.tid];
 		td.agentName = "claude";
@@ -4678,7 +4678,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		loadQuestions: &app.persistence.loadQuestions,
 		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
 		broadcastFocusHint: (int fromTid, int toTid) {},
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
@@ -5136,7 +5136,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		subscribers: (int) => cast(WebSocketAdapter[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -5150,7 +5150,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		shuttingDown: () => false,
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		snapshotTaskIds: () => app.tasks.keys,
 		taskAgent: &app.taskAgent,
 	));
@@ -5241,7 +5241,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		subscribe: &app.clientHub.subscribe,
 		onHistorySubscribed: (int) {},
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
 

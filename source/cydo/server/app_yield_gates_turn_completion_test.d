@@ -1328,7 +1328,7 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1455,7 +1455,7 @@ unittest
 		tryTaskDir: (int id, string workspace, string projectPath) => root,
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1568,7 +1568,7 @@ unittest
 		subscribers: (int) => cast(WebSocketAdapter[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 	bool discover(ref ResourceDiscovery discovery) { return app.discoverLiveResourceTask(owner, discovery); }
@@ -1673,7 +1673,7 @@ unittest
 			subscribers: (int) => cast(WebSocketAdapter[]) null,
 			getTask: &app.lookupTask,
 			resolveTaskHistory: &app.resolveTaskHistory,
-			publishTaskSnapshot: &app.broadcastTaskUpdate,
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 		));
 		write(buildPath(root, start.session_id ~ "-.jsonl"), "");
@@ -1776,7 +1776,7 @@ unittest
 		subscribers: (int) => cast(WebSocketAdapter[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 
 	auto writer = new TestWebSocket;
@@ -1940,7 +1940,7 @@ unittest
 			shuttingDown: () => false,
 			resourceOwnerBindingChanged: &app.refreshOwnerResourceHistory,
 			releaseResourceRuns: &app.releaseResourceRuns,
-			publishTaskSnapshot: &app.broadcastTaskUpdate,
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			broadcastHistoryOperations: (int) {},
 		));
 		if (liveOwner)
@@ -1958,7 +1958,7 @@ unittest
 				return resolution;
 			},
 			resourceHistoryInvalidated: &app.publishResourceHistoryReset,
-			publishTaskSnapshot: &app.broadcastTaskUpdate,
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &app.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			injectAgentNameIntoSessionInit: (string event, string) => event,
@@ -2186,7 +2186,7 @@ unittest
 			app.tasks[tid] = move(restored);
 			app.resourceTasks = null;
 			app.initializeLoadedResources();
-			auto packets = app.buildCurrentTasksListPackets(fixture.socket);
+			auto packets = app.taskList.buildCurrentTasksListPackets(fixture.socket);
 			assert(app.tasks[tid].resourceMissing);
 			assert(packets[].any!(packet => jsonParse!TasksListMessage(packet).tasks.any!(entry =>
 				entry.tid == tid && entry.resource_missing)));

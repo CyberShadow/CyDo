@@ -370,7 +370,7 @@ unittest
 			fixture.app.persistence.setNeedsAttention(lookupTid, needsAttention);
 		},
 		publishSnapshot: (int lookupTid) {
-			fixture.app.broadcastTaskUpdate(lookupTid);
+			fixture.app.taskList.broadcastTaskUpdate(lookupTid);
 		},
 	);
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
@@ -1990,7 +1990,7 @@ unittest
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			systemKeyword: () => "SYSTEM",
 			broadcastTaskCreated: (TaskCreatedMessage message) {},
-			broadcastTaskUpdate: &app.broadcastTaskUpdate,
+			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			broadcastFocusHint: (int fromTid, int toTid) {},
 			wakeSession: &app.wakeWorkflowTask,
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,

@@ -455,8 +455,8 @@ unittest
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
-		TaskSessionRunnerHost(publishTaskSnapshot: &app.broadcastTaskUpdate));
-	app.broadcastTaskUpdate(tid);
+		TaskSessionRunnerHost(publishTaskSnapshot: &app.taskList.broadcastTaskUpdate));
+	app.taskList.broadcastTaskUpdate(tid);
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
 	fixture.socket.sent = null;
 
@@ -1889,7 +1889,7 @@ unittest
 		releaseResourceRuns: &app.releaseResourceRuns,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		broadcastHistoryOperations: (int tid) {},
 		shuttingDown: () => false,
 	));
@@ -1905,7 +1905,7 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1972,7 +1972,7 @@ unittest
 		discoverResource: &app.discoverLiveResourceTask,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -1985,7 +1985,7 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (WebSocketAdapter, int tid, string message) { refusals ~= message; },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -2045,7 +2045,7 @@ unittest
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2094,7 +2094,7 @@ unittest
 		discoverResource: &app.discoverLiveResourceTask,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2300,7 +2300,7 @@ unittest
 		discoverResource: &app.discoverLiveResourceTask,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2311,7 +2311,7 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: &app.sendAsyncArchiveError,
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -2378,7 +2378,7 @@ unittest
 		applyNativeRun: &app.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.discoverLiveResourceTask,
-		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent,

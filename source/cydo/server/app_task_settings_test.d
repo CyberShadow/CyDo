@@ -452,7 +452,7 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
 		shuttingDown: () => false,
 		wakeSession: &app.wakeWorkflowTask,
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		broadcastFocusHint: (int, int) {},
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",

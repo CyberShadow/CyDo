@@ -36,7 +36,7 @@ mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
-import cydo.server.task_list : TaskListScope, countsAsTaskListChild, countTaskListChildren, TaskLaunchAvailability;
+import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -57,7 +57,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
-	buildServerStatus, buildTaskEntry, buildTasksListPackets, buildTaskTypesList,
+	buildServerStatus, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -301,9 +301,8 @@ class App
 	package(cydo.server) PromptTemplate taskDirTemplate;
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
-	package(cydo.server) TaskLaunchAvailability[int] publishedImportAvailability_;
+	package(cydo.server) TaskList taskList;
 	private bool[int] pendingPauseAvailability_;
-	private bool[int]* configReloadSnapshots_;
 	package(cydo.server) ulong importableScanGeneration_;
 	package(cydo.server) ConfigWatcher configWatcher;
 	package(cydo.server) Agent[string] agentsByName;
@@ -337,6 +336,27 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
+		taskList = new TaskList(TaskListHost(
+			getTask: tid => tid in tasks,
+			forEachTask: (scope void delegate(ref TaskData) visit) {
+				foreach (ref td; tasks)
+					visit(td);
+			},
+			taskAlive: &taskAlive,
+			taskCanKill: (int tid, out string killScope) => taskSessionRunner.taskCanKill(tid, killScope),
+			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, pauseUnavailableReason),
+			onTaskUpdatePublished: (int tid) { pendingPauseAvailability_.remove(tid); },
+			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td),
+			capabilities: &currentTaskCapabilities,
+			usageAgent: tid => taskSessionRunner.usageAgentForTask(tid),
+			usageModel: tid => taskSessionRunner.usageModelForTask(tid),
+			draftImageSequence: () => draftImageSequence(),
+			snapshotImportOfferOwners: &snapshotImportOfferOwners,
+			launchAvailability: (ref const TaskData td, scope const(NativeSessionOwners)* owners) =>
+				taskLaunchAvailability(td, false, owners),
+			broadcast: &clientHub.broadcast,
+			broadcastExcept: &clientHub.broadcastExcept,
+		));
 		draftSync = new DraftSync(DraftSyncHost(
 			lookupTask: tid => tid in tasks,
 			persistDraft: (tid, draft) => persistence.setDraft(tid, draft),
@@ -469,7 +489,7 @@ class App
 				persistStatus: &persistence.setLifecycleStatus,
 				persistNeedsAttention: (int tid, bool needsAttention) =>
 					persistence.setNeedsAttention(tid, needsAttention),
-				publishSnapshot: &broadcastTaskUpdate,
+				publishSnapshot: &taskList.broadcastTaskUpdate,
 				onTaskTerminal: (int tid) {
 					if (workflowTools !is null) workflowTools.onTaskTerminal(tid);
 				},
@@ -525,7 +545,7 @@ class App
 			persistArchived: (int tid, bool archived) {
 				persistence.setArchived(tid, archived);
 			},
-			broadcastTaskUpdate: &broadcastTaskUpdate,
+			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			sendError: (WebSocketAdapter ws, int tid, string message) {
 				ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 			},
@@ -712,7 +732,7 @@ class App
 			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject,
 				string body) {
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 			},
 			taskAlive: &taskAlive,
 			findExistingSingleton: &findExistingSingleton,
@@ -754,7 +774,7 @@ class App
 			persistCancelQuestion: &persistence.cancelQuestion,
 			persistRemindQuestion: &persistence.remindQuestion,
 			persistDeleteQuestion: &persistence.deleteQuestion,
-			broadcastTaskUpdate: &broadcastTaskUpdate,
+			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 			sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
 				string toolUseId, AskUserQuestionDraftAnswer[] draft) {
@@ -780,7 +800,7 @@ class App
 					PermissionPromptMessage("permission_prompt", tid,
 						"", "", "", null, null, JSONFragment("{}"), draft: PermissionPromptDraft.init)).representation));
 			},
-			broadcastTaskCreated: &broadcastTaskCreated,
+			broadcastTaskCreated: &taskList.broadcastTaskCreated,
 			permissionSettings: &permissionSettings,
 			onNextTick: (void delegate() cb) {
 				onNextTick(socketManager, cb);
@@ -794,7 +814,7 @@ class App
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
 			resourceHistoryInvalidated: &publishResourceHistoryReset,
-			publishTaskSnapshot: &broadcastTaskUpdate,
+			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
 			normalizeKnownSystemMessageMeta: (string translated, int tid) {
@@ -873,7 +893,7 @@ class App
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			publishPauseChange: (int tid) {
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 				scheduleHistoryOperations(tid);
 				if (auto resources = tid in resourceTasks)
 					broadcastTaskUpdates((*resources).values);
@@ -923,7 +943,7 @@ class App
 			appendTaskDiagnostic: (int tid, string subject, string body) {
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
-			publishTaskSnapshot: &broadcastTaskUpdate,
+			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
 			onTaskTurnCompletedAlive: &onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
@@ -1083,8 +1103,8 @@ class App
 				clientHub.unsubscribeAll(tid);
 			},
 			emitTaskReload: &emitTaskReload,
-			broadcastTaskCreated: &broadcastTaskCreated,
-			broadcastTaskUpdate: &broadcastTaskUpdate,
+			broadcastTaskCreated: &taskList.broadcastTaskCreated,
+			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 		));
 		bindJsonlTrackerToTasks();
@@ -1277,7 +1297,7 @@ class App
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		serveTaskTypes(ws, "", "");
 		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
-		auto taskListPackets = buildCurrentTasksListPackets(ws);
+		auto taskListPackets = taskList.buildCurrentTasksListPackets(ws);
 		foreach (packet; taskListPackets)
 			ws.send(Data(packet.representation));
 		ws.send(Data(notices.listMessage().representation));
@@ -1624,7 +1644,7 @@ class App
 			touchAndPersistLastActive(parsedTid);
 			bool activated = activateRunningTurn(parsedTid, false);
 			if (activated || observed)
-				broadcastTaskUpdate(parsedTid);
+				taskList.broadcastTaskUpdate(parsedTid);
 		}
 		return async({
 			scope (exit)
@@ -1793,7 +1813,7 @@ class App
 			return;
 		}
 		reportUnavailableTaskAgent(tid, subject, reason);
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 	}
 
 	version (unittest) package(cydo.server) bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
@@ -2122,7 +2142,7 @@ class App
 
 		change.commit(td, tid, &persistence.setTaskType,
 			(int id, TaskOverrides overrides) { persistence.setOverrides(id, toJson(overrides)); },
-			&broadcastTaskUpdate);
+			&taskList.broadcastTaskUpdate);
 		auto reasons = taskTypeChangeResetReasons(change);
 		infof("Type change: tid=%d %s → %s (user)%s", tid, source, destination,
 			reasons.length ? " reset overrides: " ~ reasons : "");
@@ -2331,7 +2351,7 @@ class App
 		{
 			tasks[tid].overrides = json.overrides;
 			persistence.setOverrides(tid, toJson(json.overrides));
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 			finishTaskWrite(ws, json);
 		}
 
@@ -3000,11 +3020,11 @@ class App
 			td.inFlightUiNonceLineage[nonce] = lineage;
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
-		clientHub.sendTo(ws, Data(encodeTaskCreated(TaskCreatedMessage("task_created", tid,
+		clientHub.sendTo(ws, Data(taskList.encodeTaskCreated(TaskCreatedMessage("task_created", tid,
 			json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
 		unicastFocusHint(ws, 0, tid);
 		// Broadcast updated task state so all other clients see the new task.
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 
 		// The initial replay subscribes the origin before the atomic send.
 		if (blocks.length > 0)
@@ -3060,9 +3080,9 @@ class App
 		persistence.setCreatorTid(tid, spec.creatorTid);
 		persistence.setDraft(tid, spec.draft);
 		logDraftWrite(tid, task.status, "create-task-seed", "", spec.draft);
-		broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
+		taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
 			spec.projectPath, 0, ""));
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 		return tid;
 	}
 
@@ -3118,9 +3138,9 @@ class App
 		auto tid = createEntryPointTask(workspace, projectPath, agentName, ep);
 		tasks[tid].title = singleton.title;
 		persistence.setTitle(tid, tasks[tid].title);
-		broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
+		taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
 			projectPath, 0, ""));
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)],
 			MessageSource.harness).then((SubmissionOutcome outcome) {
 				enforce(outcome.rejection is null, format!"Could not start singleton %s (task %d): %s"(
@@ -3162,7 +3182,7 @@ class App
 				historyPipeline.appendTaskDiagnostic(tid,
 					"Failed to submit initial message", e.msg);
 				workflowTools.recordChildTerminal(tid);
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 			}
 			if (onRejected !is null)
 				onRejected(e);
@@ -3897,7 +3917,7 @@ class App
 				reportUnavailableTaskAgent(tid, "Failed to submit message", e.msg);
 			else
 				historyPipeline.appendTaskDiagnostic(tid, "Failed to submit message", e.msg);
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 		}
 		sendBrowserSubmissionRejected(ws, msgNonce, tid, kind, browserSubmissionRejectionReason(e));
 	}
@@ -4195,7 +4215,7 @@ class App
 			tasks[tid].turns.accept(claim);
 			if (!taskSessionRunner.sessionEnding(tid))
 				activateRunningTurn(tid, false);
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 		}, (Exception error) {
 			taskSessionRunner.settleClaim(tid, claim, SubmissionOutcome(error));
 			refuse(error.msg);
@@ -4227,7 +4247,7 @@ class App
 			tasks[tid].needsAttention = false;
 			persistence.setNeedsAttention(tid, false);
 			tasks[tid].notificationBody = "";
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 		}
 	}
 
@@ -4366,9 +4386,8 @@ class App
 
 	private void publishTaskDeletion(int tid)
 	{
-		publishedImportAvailability_.remove(tid);
 		pendingPauseAvailability_.remove(tid);
-		clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
+		taskList.publishTaskDeleted(tid);
 		historyPipeline.taskDeleted(tid);
 	}
 
@@ -4588,7 +4607,7 @@ class App
 			accepted.notificationBody = "";
 			derivedTextJobs.clearSuggestions(tid);
 			derivedTextJobs.discardInFlightSuggestions(tid);
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 			return SubmissionOutcome();
 		}, (Exception e) {
 			releaseReservation();
@@ -4807,7 +4826,7 @@ class App
 			onNextTick(socketManager, {
 				historyPipeline.appendTaskDiagnostic(tid,
 					"Failed to deliver post-compaction reminder", reason);
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 			});
 			return false;
 		}
@@ -4832,7 +4851,7 @@ class App
 					"Compaction reminder task disappeared during submission");
 				rejected.compactionReminderInFlight = false;
 				reportUnavailableTaskAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 			}).except(&failFast).ignoreResult();
 		return true;
 	}
@@ -5134,15 +5153,15 @@ class App
 				assert(td !is null,
 					"Committed importable task is missing before its broadcast");
 				logDraftWrite(tid, TaskStatus.importable, "importable-create", "", "");
-				broadcastTaskCreated(TaskCreatedMessage("task_created", tid, "",
+				taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, "",
 					(*td).projectPath, 0, ""));
-				sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
+				taskList.sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
 			}
 			foreach (ref entry; kept)
 				if (entry.metadataChanged)
 				{
 					auto td = &tasks[entry.tid];
-					sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
+					taskList.sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
 				}
 		};
 	}
@@ -5155,7 +5174,7 @@ class App
 		auto owners = snapshotImportOfferOwners();
 		foreach (ref task; tasks)
 			if (task.status == TaskStatus.importable)
-				publishAvailabilityChange(task, taskLaunchAvailability(task, true, &owners));
+				taskList.publishAvailabilityChange(task, taskLaunchAvailability(task, true, &owners));
 	}
 
 	package(cydo.server) void broadcastDiscoveryScanStatus(bool active)
@@ -5594,7 +5613,7 @@ class App
 				task.status = status;
 			}
 		}
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 	}
 
 	package(cydo.server) void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
@@ -5645,7 +5664,7 @@ class App
 	{
 		assert(tasks[tid].resource.isVirtual);
 		touchAndPersistLastActive(tid);
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 	}
 
 	package(cydo.server) TaskHistoryResolution resolveTaskHistory(int tid)
@@ -5662,7 +5681,7 @@ class App
 				NativeHistoryRule.init, NativeHistoryProfile.init))
 			: resolveImportableScanRecord(*record);
 		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
-			publishAvailabilityChange(*td, taskLaunchAvailability(*td));
+			taskList.publishAvailabilityChange(*td, taskLaunchAvailability(*td));
 		return resolution;
 	}
 
@@ -5670,7 +5689,7 @@ class App
 	{
 		if (auto owner = importOfferOwner(task))
 		{
-			publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), "owned"));
+			taskList.publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), "owned"));
 			throw new Exception(format!"This conversation is already open in task %d"(owner));
 		}
 	}
@@ -5678,7 +5697,7 @@ class App
 	package(cydo.server) void publishResourceHistoryReset(int tid)
 	{
 		emitTaskReload(tid, TaskReloadReason.history_lineage);
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 	}
 
 	package(cydo.server) HistoryAccess resolveImportPreview(ref TaskData task, string workspace)
@@ -5691,12 +5710,12 @@ class App
 			ImportPreparation prepared;
 			if (auto refusal = importWorkspaceRefusal(task, workspace, 0, prepared, true))
 			{
-				publishAvailabilityChange(task, taskLaunchAvailability(task));
+				taskList.publishAvailabilityChange(task, taskLaunchAvailability(task));
 				throw new Exception(refusal);
 			}
-			if (auto published = task.tid in publishedImportAvailability_)
+			if (auto published = taskList.publishedAvailability(task.tid))
 				if (!published.importDestinations.get.canFind(workspace))
-					publishAvailabilityChange(task, taskLaunchAvailability(task));
+					taskList.publishAvailabilityChange(task, taskLaunchAvailability(task));
 			prepared.access.previewWorkspace = Nullable!string(workspace);
 			return prepared.access;
 		}
@@ -5888,7 +5907,7 @@ class App
 		td.agentName = member;
 		configureHistoryDriver(*td);
 		touchAndPersistLastActive(tid);
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 	}
 
 	package(cydo.server) Agent tryAgentByName(string name)
@@ -6156,7 +6175,7 @@ class App
 						return;
 					current.notificationBody = extractLastAssistantText(tid);
 					if (announced)
-						broadcastTaskUpdate(tid);
+						taskList.broadcastTaskUpdate(tid);
 				});
 				announced = true;
 			}
@@ -6166,7 +6185,7 @@ class App
 					TaskStatus.failed], TaskStatus.alive,
 				TaskNotificationChange.preserve);
 		else
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 		try
 			derivedTextJobs.generateSuggestions(tid);
 		catch (Exception e)
@@ -6379,7 +6398,7 @@ class App
 			failed.error = failureNote(e.msg, failureDiagnostic);
 			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
-			broadcastTaskUpdate(tid);
+			taskList.broadcastTaskUpdate(tid);
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -6801,7 +6820,7 @@ class App
 		if (auto refusal = importWorkspaceRefusal(*td, json.workspace, importOfferOwner(*td), prepared))
 		{
 			rejectPromotion(refusal);
-			publishAvailabilityChange(*td, taskLaunchAvailability(*td));
+			taskList.publishAvailabilityChange(*td, taskLaunchAvailability(*td));
 			return;
 		}
 		agentsByName[td.agentName] = prepared.taskAgent;
@@ -6824,7 +6843,7 @@ class App
 		td.firstSubmissionAccepted = true;
 		td.status = TaskStatus.completed;
 		importableScanRecords_.remove(tid);
-		broadcastTaskUpdate(tid);
+		taskList.broadcastTaskUpdate(tid);
 		scheduleHistoryOperations(tid);
 	}
 
@@ -6960,7 +6979,7 @@ class App
 		PublishedTaskConfig[int] snapshot;
 		auto owners = snapshotImportOfferOwners();
 		foreach (tid, ref task; tasks)
-			if (task.status != TaskStatus.importable || tid in publishedImportAvailability_)
+			if (task.status != TaskStatus.importable || taskList.publishedAvailability(tid) !is null)
 			{
 				Agent displayAgent;
 				auto capabilities = currentTaskCapabilities(task, &displayAgent);
@@ -6986,12 +7005,7 @@ class App
 			if (tid in snapshots || (previous !is null && *current != *previous))
 				updates[tid] = current.availability;
 		}
-		if (updates.length)
-		{
-			auto childCounts = countTaskListChildren(captureTaskListScopes());
-			foreach (tid, availability; updates)
-				sendTaskUpdate(tasks[tid], availability, taskPathResolver.tryEffectiveCwd(&tasks[tid]), null, childCounts);
-		}
+		taskList.sendTaskUpdates(updates);
 	}
 
 	package(cydo.server) void onConfigChanged()
@@ -7002,13 +7016,7 @@ class App
 			return;
 
 		taskTypeCatalog.reloadProjects();
-		bool[int] snapshots;
-		{
-			assert(configReloadSnapshots_ is null);
-			configReloadSnapshots_ = &snapshots;
-			scope(exit) configReloadSnapshots_ = null;
-			refreshConfiguredTaskHistory();
-		}
+		auto snapshots = taskList.collectTaskUpdates(&refreshConfiguredTaskHistory);
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
@@ -7327,67 +7335,6 @@ class App
 		return td.isRunning(taskAlive(td.tid));
 	}
 
-	/// The count `countTaskListChildren` yields for one task, without
-	/// indexing every task.
-	package(cydo.server) size_t countTaskListChildrenOf(int parentTid)
-	{
-		auto parentData = parentTid in tasks;
-		assert(parentData !is null, "Child count requested for missing task");
-		if (parentData.projectPath.length == 0)
-			return 0;
-		auto parent = TaskListScope(parentTid, parentData.parentTid,
-			parentData.workspace, parentData.projectPath);
-		size_t count;
-		foreach (tid, ref td; tasks)
-			if (countsAsTaskListChild(parent,
-				TaskListScope(tid, td.parentTid, td.workspace, td.projectPath)))
-				count++;
-		return count;
-	}
-
-	package(cydo.server) TaskListScope[] captureTaskListScopes()
-	{
-		TaskListScope[] scopes;
-		foreach (tid, ref td; tasks)
-			scopes ~= TaskListScope(tid, td.parentTid, td.workspace, td.projectPath);
-		return scopes;
-	}
-
-	package(cydo.server) string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
-	{
-		auto scopes = captureTaskListScopes();
-		auto childCounts = countTaskListChildren(scopes);
-		auto owners = snapshotImportOfferOwners();
-		TaskListEntry[] entries;
-		foreach (taskScope; scopes)
-		{
-			auto td = taskScope.tid in tasks;
-			assert(td !is null, "Captured task disappeared while building task list");
-			auto alive = taskAlive(taskScope.tid);
-			string killScope;
-			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
-			Agent agent;
-			Agent runtimeAgent;
-			auto caps = currentTaskCapabilities(*td, &agent, &runtimeAgent);
-			auto availability = taskLaunchAvailability(*td, false, &owners);
-			if (td.status == TaskStatus.importable)
-			{
-				// Send any change to existing clients; the connecting client receives
-				// the same availability in its initial list.
-				if (td.tid in publishedImportAvailability_)
-					publishAvailabilityChange(*td, availability, TaskLaunchAvailability.init, connectingSocket);
-				else
-					publishedImportAvailability_[td.tid] = availability;
-			}
-			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
-				taskPathResolver.tryEffectiveCwd(td), agent,
-				taskSessionRunner.usageAgentForTask(taskScope.tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid),
-				taskSessionRunner.pauseUnavailable(td, pauseUnavailableReason));
-		}
-		return buildTasksListPackets(entries);
-	}
-
 	package(cydo.server) void schedulePauseAvailability(int tid)
 	{
 		if (shuttingDown || tid in pendingPauseAvailability_)
@@ -7397,31 +7344,8 @@ class App
 		pendingPauseAvailability_[tid] = true;
 		onNextTick(socketManager, () {
 			if (pendingPauseAvailability_.remove(tid) && !shuttingDown && tid in tasks)
-				broadcastTaskUpdate(tid);
+				taskList.broadcastTaskUpdate(tid);
 		});
-	}
-
-	private string encodeTaskCreated(TaskCreatedMessage message)
-	{
-		message.capabilities = currentTaskCapabilities(tasks[message.tid]);
-		return toJson(message);
-	}
-
-	private void broadcastTaskCreated(TaskCreatedMessage message)
-	{
-		clientHub.broadcast(encodeTaskCreated(message));
-	}
-
-	package(cydo.server) void broadcastTaskUpdate(int tid)
-	{
-		if (configReloadSnapshots_ !is null)
-		{
-			(*configReloadSnapshots_)[tid] = true;
-			return;
-		}
-		auto td = tid in tasks;
-		assert(td !is null, "Task update requested for missing task");
-		sendTaskUpdate(*td, taskLaunchAvailability(*td));
 	}
 
 	package(cydo.server) void publishImportOwnershipChange(string sessionId)
@@ -7431,7 +7355,7 @@ class App
 		NativeSessionCandidates candidates;
 		int[] affected;
 		foreach (tid, ref record; importableScanRecords_)
-			if (record.key.sessionId == sessionId && tid in publishedImportAvailability_)
+			if (record.key.sessionId == sessionId && taskList.publishedAvailability(tid) !is null)
 			{
 				candidates.sessions[sessionId][record.key.driver] = true;
 				affected ~= tid;
@@ -7440,62 +7364,16 @@ class App
 		foreach (tid; affected)
 		{
 			auto td = &tasks[tid];
-			publishAvailabilityChange(*td, taskLaunchAvailability(*td, false, &owners));
+			taskList.publishAvailabilityChange(*td, taskLaunchAvailability(*td, false, &owners));
 		}
 	}
 
 	private void broadcastTaskUpdates(scope const(int)[] tids)
 	{
-		auto childCounts = tids.length > 1 ? countTaskListChildren(captureTaskListScopes()) : null;
+		taskList.broadcastTaskUpdates(tids);
 		foreach (tid; tids)
-		{
-			auto task = tid in tasks;
-			assert(task !is null, "Task update requested for missing task");
-			sendTaskUpdate(*task, taskLaunchAvailability(*task), null, childCounts);
-			if (task.resource.isVirtual)
+			if (tasks[tid].resource.isVirtual)
 				scheduleHistoryOperations(tid);
-		}
-	}
-
-	private void publishAvailabilityChange(ref TaskData task, TaskLaunchAvailability availability,
-		TaskLaunchAvailability before = TaskLaunchAvailability.init, WebSocketAdapter excluded = null)
-	{
-		if (task.status == TaskStatus.importable)
-		{
-			auto published = task.tid in publishedImportAvailability_;
-			if (published is null)
-				return; // No client has received an availability snapshot for this offer.
-			before = *published;
-		}
-		if (before != availability)
-			sendTaskUpdate(task, availability, excluded);
-	}
-
-	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null, size_t[int] childCounts = null)
-	{
-		sendTaskUpdate(td, availability, taskPathResolver.tryEffectiveCwd(&td), excluded, childCounts);
-	}
-
-	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability,
-		string effectiveCwd, WebSocketAdapter excluded, size_t[int] childCounts = null)
-	{
-		auto tid = td.tid;
-		if (td.status == TaskStatus.importable)
-			publishedImportAvailability_[tid] = availability;
-		else
-			publishedImportAvailability_.remove(tid);
-		Agent agent;
-		Agent runtimeAgent;
-		auto caps = currentTaskCapabilities(td, &agent, &runtimeAgent);
-		string killScope;
-		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
-		auto pauseReason = taskSessionRunner.pauseUnavailable(&td, pauseUnavailableReason);
-		if (excluded is null)
-			pendingPauseAvailability_.remove(tid);
-		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), taskAlive(tid), canKill,
-				effectiveCwd, agent, taskSessionRunner.usageAgentForTask(tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(tid), pauseReason))).representation));
 	}
 
 	package(cydo.server) void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
