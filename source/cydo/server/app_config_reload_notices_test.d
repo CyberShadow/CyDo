@@ -284,7 +284,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	assertReload(configHeader ~ "  a: {root: ~}\n", []);
 
 	auto runner = new GatedSubmissionRunner(app, fixture.session);
-	runner.binding.agent = app.tryAgentByName("claude");
+	runner.binding.agent = app.runtimeState.tryAgentByName("claude");
 	app.taskSessionRunner = runner;
 	foreach (ref task; app.tasks)
 		task.agentName = "claude";
@@ -333,7 +333,7 @@ import cydo.protocol : AuthMethod;
 		name => agentMembers(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	foreach (agentName; app.config.agents.keys)
-		app.runtimeState.testAgentsByName[agentName] = app.createConfiguredAppAgent(app.runtimeState.testConfig, agentName);
+		app.runtimeState.testAgentsByName[agentName] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, agentName);
 
 	auto acceptedConfig = app.config;
 	auto acceptedAgents = app.runtimeState.testAgentsByName.dup;

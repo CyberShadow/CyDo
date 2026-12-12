@@ -91,11 +91,11 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
+import cydo.agent.resolver : displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
-	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
+	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, AgentInfoEntry, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -109,16 +109,16 @@ import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection,
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
-import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
+import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
@@ -499,7 +499,7 @@ class App
 			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
 		));
 		foreach (name, ref ac; config.agents)
-			runtimeState.adoptAgent(name, createConfiguredAppAgent(runtimeState.config, name));
+			runtimeState.adoptAgent(name, runtimeState.createConfiguredAppAgent(runtimeState.config, name));
 		runtimeState.prepareNativeHistoryEnv();
 		initializeDraftImageService();
 		transport = new TransportAdapter(
@@ -558,7 +558,7 @@ class App
 			snapshotTasks: &snapshotDiscoveryTasks,
 			snapshotNativeSessionOwners: &snapshotNativeSessionOwners,
 			snapshotNativeHistoryContexts: &snapshotNativeHistoryContexts,
-			tryConfiguredAgent: &tryCreateConfiguredAppAgent,
+			tryConfiguredAgent: &runtimeState.tryCreateConfiguredAppAgent,
 			resolveCurrentNativeHistoryContext: (Agent configured,
 				const ref ConfiguredNativeHistoryContext context) {
 				return resolveNativeHistoryContext(config, configured, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
@@ -1291,7 +1291,7 @@ class App
 		).representation));
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		serveTaskTypes(ws, "", "");
-		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
+		ws.send(Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
 		auto taskListPackets = taskList.buildCurrentTasksListPackets(ws);
 		foreach (packet; taskListPackets)
 			ws.send(Data(packet.representation));
@@ -2083,7 +2083,7 @@ class App
 		if (selected.name.state == TaskAgentState.boundPool)
 			return selected.name.unavailable;
 		foreach (member; members)
-			if (!tryAgentByName(member).supportsDeveloperPrompt)
+			if (!runtimeState.tryAgentByName(member).supportsDeveloperPrompt)
 				return "Agent '" ~ member
 					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
 		return null;
@@ -2481,7 +2481,7 @@ class App
 		ModelSpec agreed;
 		foreach (index, member; agentMembers(config, agentName))
 		{
-			auto agent = tryAgentByName(member);
+			auto agent = runtimeState.tryAgentByName(member);
 			assert(agent !is null);
 			ModelSpec spec;
 			try
@@ -2521,7 +2521,7 @@ class App
 		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
 			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
-				agentName, tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
+				agentName, runtimeState.tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
 		};
 	}
 
@@ -2531,30 +2531,7 @@ class App
 		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
 		auto role = resolveSystemPromptSource(def, dirs).text;
 		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
-			describeModelClass(agentName, agent, modelClass), prompt, role);
-	}
-
-	private ModelSpec describeModelClass(string agentName, Agent view, string modelClass)
-	{
-		enforce(view !is null, "Unknown configured agent: " ~ agentName);
-		if (!isPoolName(config, agentName))
-			return view.resolveModelSpec(modelClass);
-
-		ModelSpec agreed;
-		try
-		{
-			foreach (index, member; agentMembers(config, agentName))
-			{
-				auto spec = tryAgentByName(member).resolveModelSpec(modelClass);
-				if (index == 0)
-					agreed = spec;
-				else if (agreed != spec)
-					return ModelSpec.init;
-			}
-		}
-		catch (Exception)
-			return ModelSpec.init;
-		return agreed;
+			runtimeState.describeModelClass(agentName, agent, modelClass), prompt, role);
 	}
 
 	private static TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, string workspace,
@@ -2785,7 +2762,7 @@ class App
 		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
 			return resolution.requireUnavailable().detail;
 		auto access = resolution.requireAccess();
-		auto candidate = tryAgentByName(context.agentName);
+		auto candidate = runtimeState.tryAgentByName(context.agentName);
 		assert(candidate !is null);
 		auto resolved = resolveNativeHistoryContext(config, candidate, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		if (!resolved.profile.sameHistory(access.profile))
@@ -5742,7 +5719,7 @@ class App
 		string failure = "No current configured profile produces this importable session";
 		foreach (ref context; record.producingContexts)
 		{
-			auto agent = tryCreateConfiguredAppAgent(context.agentName);
+			auto agent = runtimeState.tryCreateConfiguredAppAgent(context.agentName);
 			if (agent is null)
 				continue;
 			ResolvedNativeHistoryContext resolved;
@@ -5855,7 +5832,7 @@ class App
 	package(cydo.server) TaskAgent taskAgent(const TaskData* task, bool bound)
 	{
 		auto name = resolveTaskAgentName(config, task.tid, task.agentName, bound);
-		return TaskAgent(name, name.configured is null ? null : tryAgentByName(name.configured));
+		return TaskAgent(name, name.configured is null ? null : runtimeState.tryAgentByName(name.configured));
 	}
 
 	package(cydo.server) TaskAgent taskAgent(int tid)
@@ -5891,7 +5868,7 @@ class App
 			facts.lastUsedStdTime = lastUsedStdTime.get(name, Nullable!long.init);
 			if (pool.strategy == PoolStrategy.score)
 			{
-				auto agent = tryAgentByName(name);
+				auto agent = runtimeState.tryAgentByName(name);
 				facts.driver = agent.driver.to!string;
 				auto def = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
 				auto definition = def is null ? TaskTypeDef.init : *def;
@@ -5912,17 +5889,6 @@ class App
 		taskList.broadcastTaskUpdate(tid);
 	}
 
-	package(cydo.server) Agent tryAgentByName(string name)
-	{
-		if (auto agent = runtimeState.registeredAgent(name))
-			return agent;
-		auto a = tryCreateConfiguredAppAgent(name);
-		if (!a)
-			return null;
-		runtimeState.adoptAgent(name, a);
-		return a;
-	}
-
 	package(cydo.server) Agent agentForTask(int tid)
 	{
 		auto selected = taskAgent(tid);
@@ -5930,13 +5896,6 @@ class App
 		auto configured = selected.require();
 		auto binding = taskSessionRunner.sessionBinding(tid);
 		return binding is null ? configured : cast(Agent) binding.agent;
-	}
-
-	private Agent decorateConfiguredAgent(Agent a, ref AgentConfig ac)
-	{
-		a.setModelAliases(ac.model_aliases);
-		wireAgentTools(a);
-		return a;
 	}
 
 	private void wireAgentTools(Agent a)
@@ -5951,23 +5910,6 @@ class App
 			ca.onToolResultDeliveryFailed_ = (string callerTid, McpResult result) =>
 				workflowTools.onMcpDeliveryFailed(callerTid, result);
 		}
-	}
-
-	package(cydo.server) Agent createConfiguredAppAgent(ref CydoConfig config, string agentName)
-	{
-		auto ac = agentName in config.agents;
-		assert(ac !is null);
-		return decorateConfiguredAgent(createConfiguredAgent(config, agentName), *ac);
-	}
-
-	/// Create an Agent by user-chosen agent name (config.agents key).
-	/// Returns null if the name isn't in config.agents.
-	package(cydo.server) Agent tryCreateConfiguredAppAgent(string agentName)
-	{
-		auto ac = agentName in runtimeState.config.agents;
-		if (!ac)
-			return null;
-		return decorateConfiguredAgent(tryCreateConfiguredAgent(runtimeState.config, agentName), *ac);
 	}
 
 	/// Finalize pending task runtime state right before the first message starts it.
@@ -6786,7 +6728,7 @@ class App
 			return preview ? missingCheckout
 				: "Select a configured workspace containing this project before importing";
 		enum agentUnavailable = "The agent configured for this imported session is unavailable";
-		auto selectedAgent = tryCreateConfiguredAppAgent(record.agentName);
+		auto selectedAgent = runtimeState.tryCreateConfiguredAppAgent(record.agentName);
 		if (selectedAgent is null)
 			return agentUnavailable;
 		ResolvedNativeHistoryContext selectedContext;
@@ -6822,7 +6764,7 @@ class App
 		}
 		auto taskAgent = runtimeState.registeredAgent(task.agentName);
 		if (taskAgent is null)
-			taskAgent = tryCreateConfiguredAppAgent(task.agentName);
+			taskAgent = runtimeState.tryCreateConfiguredAppAgent(task.agentName);
 		if (taskAgent is null)
 			return profileRefusal is null ? agentUnavailable : profileRefusal;
 		if (profileRefusal !is null)
@@ -6930,7 +6872,7 @@ class App
 					reused ~= name;
 				}
 				else
-					planned[name] = createConfiguredAppAgent(candidate, name);
+					planned[name] = runtimeState.createConfiguredAppAgent(candidate, name);
 			}
 			version (linux)
 			{
@@ -7050,7 +6992,7 @@ class App
 		auto snapshots = taskList.collectTaskUpdates(&refreshConfiguredTaskHistory);
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
-		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
+		clientHub.broadcast(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent));
 		publishTaskConfigChanges(before, snapshots);
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
@@ -7454,121 +7396,6 @@ class App
 		}
 		serveTaskTypes(ws, json.workspace, projectPath);
 	}
-
-	package(cydo.server) AgentInfoEntry[] snapshotAgentEntries()
-	{
-		import std.conv : to;
-		import std.algorithm : find;
-
-		AgentInfoEntry[] entries;
-		size_t[string] memberIndices;
-		foreach (name, ref ac; config.agents)
-		{
-			// Build merged env: global sandbox.env → per-agent sandbox.env
-			// (per-agent layered on top, matching resolveSandbox launch logic).
-			ResolvedSandbox sandbox;
-			foreach (k, v; config.sandbox.env)
-				sandbox.env[k] = v;
-			foreach (k, v; ac.sandbox.env)
-				sandbox.env[k] = v;
-
-			auto driver = ac.driver.value;  // SetInfo: post-overlay always set
-			auto a = runtimeState.registeredAgent(name);
-			if (a is null)
-				a = createConfiguredAppAgent(runtimeState.config, name);
-
-			auto availability = AgentAvailability.unavailable;
-			string reason;
-			try
-				renderResolvedEnv(sandbox.env);
-			catch (Exception e)
-				reason = e.msg;
-			if (reason is null)
-			{
-				resolveIsolationFlags(sandbox, config.sandbox, ac.sandbox,
-					SandboxConfig.init, TaskIsolationOverrides.init);
-				reason = a.unavailableReason(sandbox);
-				if (reason is null)
-				{
-					auto executable = a.executableName(sandbox.env);
-					if (resolveExecutablePath(executable, sandbox.env).length)
-						availability = AgentAvailability.available;
-					else
-					{
-						availability = AgentAvailability.not_installed;
-						reason = executable ~ " was not found";
-					}
-				}
-			}
-
-			// Display name resolution priority:
-			//   1. ac.display_name (user-configured override)
-			//   2. driver registry's display name (e.g. "Claude Code")
-			string displayName = displayNameForDriver(driver);
-			if (ac.display_name.length > 0)
-				displayName = ac.display_name;
-
-			ModelChoice[] models;
-			foreach (modelName; sort(["small", "medium", "large"] ~ ac.model_aliases.keys).uniq)
-			{
-				auto model = a.resolveModelSpec(modelName);
-				models ~= ModelChoice(modelName, model.model is null ? "" : model.model,
-					model.effort is null ? "" : model.effort);
-			}
-
-			memberIndices[name] = entries.length;
-			entries ~= AgentInfoEntry(
-				name,
-				to!string(driver),
-				displayName,
-				availability,
-				reason,
-				driverSupportsEffort(driver),
-				a.supportsLiveModelChange,
-				models,
-			);
-		}
-		foreach (name, ref pool; config.agents.pools)
-		{
-			auto members = pool.pool.members;
-			auto unavailable = members.find!(member =>
-				entries[memberIndices[member]].availability != AgentAvailability.available);
-			auto availability = AgentAvailability.available;
-			string reason;
-			if (unavailable.length)
-			{
-				auto member = entries[memberIndices[unavailable[0]]];
-				availability = member.availability;
-				reason = member.name ~ ": " ~ member.unavailable_reason;
-			}
-			auto agent = tryAgentByName(members[0]);
-			string[] classes = ["small", "medium", "large"];
-			foreach (member; members)
-				classes ~= config.agents[member].model_aliases.keys;
-			ModelChoice[] models;
-			foreach (modelClass; classes.sort.uniq)
-			{
-				auto spec = describeModelClass(name, agent, modelClass);
-				models ~= ModelChoice(modelClass, spec.model is null ? "" : spec.model,
-					spec.effort is null ? "" : spec.effort);
-			}
-			entries ~= AgentInfoEntry(
-				name,
-				agent.driver.to!string,
-				pool.display_name.length ? pool.display_name : name,
-				availability,
-				reason,
-				driverSupportsEffort(agent.driver),
-				agent.supportsLiveModelChange,
-				models,
-				members.dup,
-				Nullable!PoolStrategy(pool.pool.strategy),
-			);
-		}
-
-		return entries;
-	}
-
 }
 
 /// Install robust logger implementation once.

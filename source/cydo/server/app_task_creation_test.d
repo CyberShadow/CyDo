@@ -1388,7 +1388,7 @@ unittest
 		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
 		return fixture.app.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
 			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
-			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
+			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.runtimeState.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
 	}
 	auto baseline = defaultsFor("claude");
 	assert(baseline.isolate_filesystem && baseline.isolate_processes && baseline.isolate_environment);
@@ -1460,12 +1460,12 @@ unittest
 	{
 		import cydo.foundation.testing : ScopedEnv;
 		auto missing = ScopedEnv(["CYDO_COPILOT_BIN": "/nonexistent/cydo-copilot"]);
-		auto entries = fixture.app.snapshotAgentEntries();
+		auto entries = fixture.app.runtimeState.snapshotAgentEntries();
 		auto copilot = entries.find!(agent => agent.name == "copilot");
 		assert(copilot.length > 0 && copilot[0].availability == AgentAvailability.not_installed);
 	}
 
-	auto agentEntries = fixture.app.snapshotAgentEntries();
+	auto agentEntries = fixture.app.runtimeState.snapshotAgentEntries();
 	foreach (name, driver; ["claude": "claude", "copilot": "copilot", "test": "codex"])
 	{
 		auto configured = agentEntries.find!(agent => agent.name == name);

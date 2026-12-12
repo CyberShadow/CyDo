@@ -4167,7 +4167,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		name => agentMembers(app.config, name), &app.notices.reportProjectTaskTypeLoad,
 		&app.configWatcher.ensureProjectWatch);
 	foreach (name; app.config.agents.keys)
-		app.runtimeState.testAgentsByName[name] = app.createConfiguredAppAgent(app.runtimeState.testConfig, name);
+		app.runtimeState.testAgentsByName[name] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, name);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,

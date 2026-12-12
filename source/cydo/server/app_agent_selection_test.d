@@ -1377,7 +1377,7 @@ EOS");
 	assert(rows.length == 2 && rows[1].agentName == "pool");
 	auto tid = rows[1].tid;
 	assert(app.driverForTask(tid) == "claude");
-	auto catalog = app.snapshotAgentEntries();
+	auto catalog = app.runtimeState.snapshotAgentEntries();
 	auto poolCatalog = catalog.find!(agent => agent.name == "pool");
 	assert(poolCatalog.length && poolCatalog[0].driver == "claude");
 	assert(poolCatalog[0].pool_members == ["claude", "target"]);

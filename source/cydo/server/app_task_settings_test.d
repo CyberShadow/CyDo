@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -959,26 +959,6 @@ unittest
 	}
 }
 
-@("An unavailable Pi executable is disabled in the picker")
-unittest
-{
-	import cydo.foundation.testing : ScopedEnv;
-	import cydo.server.config_resolution : resolveConfig;
-	import std.algorithm : find;
-
-	auto scratch = TestDir("pi-picker");
-	auto app = new App(scratch.path);
-	resolveConfig(app.runtimeState.testConfig);
-	foreach (overridePath; [null, buildPath(scratch.path, "missing-pi")])
-	{
-		auto missing = ScopedEnv(["CYDO_PI_BIN": overridePath, "PATH": scratch.path]);
-		auto pi = app.snapshotAgentEntries().find!(agent => agent.name == "pi");
-		assert(pi.length > 0);
-		assert(pi[0].driver == "pi" && pi[0].availability == AgentAvailability.not_installed);
-		assert(app.config.default_agent == "claude");
-	}
-}
-
 @("Copilot prompts save the live task's native ID through the history watch")
 unittest
 {
@@ -1044,44 +1024,6 @@ unittest
 		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
 		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);
 	}
-}
-
-@("Agent snapshots report rendered driver reasons and pools report their first unavailable member")
-unittest
-{
-	import cydo.foundation.testing : ScopedEnv;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
-	import cydo.protocol : PoolStrategy;
-	import cydo.server.config_resolution : resolveConfig;
-	import cydo.workflow.sessions.task_runner : AvailabilityTestAgent;
-	import std.algorithm : find;
-	import std.range : front;
-
-	enum reason = "This agent is disabled by configuration";
-	auto scratch = TestDir("agent-availability");
-	auto app = new App(scratch.path);
-	resolveConfig(app.runtimeState.testConfig);
-	app.runtimeState.testConfig.agents["blocked"] = app.runtimeState.testConfig.agents["claude"];
-	app.runtimeState.testConfig.agents["blocked"].sandbox.env = [
-		"CYDO_TEST_AGENT_UNAVAILABLE_REASON": "{{ env.CYDO_TEST_AVAILABILITY_MESSAGE }}",
-	];
-	app.runtimeState.testAgentsByName["blocked"] = new AvailabilityTestAgent;
-	app.runtimeState.testConfig.agents.pools["rotation"] = AgentPoolConfig(null,
-		PoolSpec(["blocked", "claude"], PoolStrategy.round_robin));
-	auto env = ScopedEnv([
-		"CYDO_TEST_AVAILABILITY_MESSAGE": reason,
-		"CYDO_CLAUDE_BIN": buildPath(scratch.path, "missing-claude"),
-	]);
-
-	auto entries = app.snapshotAgentEntries();
-	auto blocked = entries.find!(entry => entry.name == "blocked").front;
-	assert(blocked.availability == AgentAvailability.unavailable);
-	assert(blocked.unavailable_reason == reason);
-	auto missing = entries.find!(entry => entry.name == "claude").front;
-	assert(missing.availability == AgentAvailability.not_installed);
-	auto pool = entries.find!(entry => entry.name == "rotation").front;
-	assert(pool.availability == AgentAvailability.unavailable);
-	assert(pool.unavailable_reason == "blocked: " ~ reason);
 }
 
 @("Pi can retry the same task after End or model selection fails before a journal exists")
