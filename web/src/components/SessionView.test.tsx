@@ -168,7 +168,9 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   };
 
   display(true);
-  expect(root.querySelector(".btn-banner-stop")?.textContent).toBe("Kill");
+  expect(
+    root.querySelector(".btn-banner-stop")?.getAttribute("aria-label"),
+  ).toBe("Kill");
   expect(root.querySelector(".btn-banner-end")).toBeNull();
   const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
   expect(draft.disabled).toBe(false);
@@ -359,7 +361,7 @@ it.each([true, false])(
     );
 
     const button = root.querySelector<HTMLButtonElement>(".btn-banner-resume");
-    expect(button?.textContent).toBe("Resume");
+    expect(button?.getAttribute("aria-label")).toBe("Resume");
     expect(button?.disabled).toBe(browseOnly);
     if (browseOnly) {
       expect(button?.title).toBe(BROWSE_ONLY_REASON);

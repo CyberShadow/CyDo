@@ -1,5 +1,6 @@
 import {
   assistantText,
+  currentTaskTid,
   enterSession,
   expect,
   expectTaskSettingsScroll,
@@ -20,10 +21,20 @@ async function openActions(page: Page, agentType: AgentType, mobile: boolean) {
   });
 
   const bar = page.locator(".task-bar:visible");
+  const taskId = `#${currentTaskTid(page)}`;
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  await page.bringToFront();
+  if (!mobile) {
+    await expectCopyFeedback(bar.getByRole("button", { name: taskId, exact: true }));
+  }
+  const files = bar.getByRole("button", { name: "Files 1", exact: true });
+  await expectIconGeometry(files, 14, mobile);
+  if (!mobile) await expect(files).toHaveText("1");
   await expectIconGeometry(
-    bar.getByRole("button", { name: "Files 1", exact: true }),
-    14,
-    mobile,
+    bar.getByRole("button", { name: "End", exact: true }),
+    16,
   );
   await expectIconGeometry(
     bar.getByRole("button", { name: "Conversation overview", exact: true }),
@@ -40,24 +51,36 @@ async function openActions(page: Page, agentType: AgentType, mobile: boolean) {
     );
   }
   const toggle = taskDetailsToggle(page);
-  await expectSquareButton(toggle);
+  await expectIconGeometry(toggle, 16);
 
   const panel = page.getByRole("region", { name: "Task details" });
   await toggle.click();
   const header = panel.locator(":scope > header");
+  await expectIconGeometry(
+    (mobile ? header : bar).getByRole("button", { name: "Pause", exact: true }),
+    16,
+  );
   const compact = header.getByRole("button", { name: "Compact", exact: true });
   await expect(compact).toBeEnabled({ timeout: responseTimeout(agentType) });
   await expectIconGeometry(
     header.getByRole("button", { name: "Close task details" }),
     16,
   );
+  const panelId = header.getByRole("button", { name: taskId, exact: true });
+  const compactBox = await compact.boundingBox();
+  await expectCopyFeedback(panelId);
+  expect(await compact.boundingBox()).toEqual(compactBox);
+  await expect(panelId).toHaveAttribute("title", "Copy task ID");
   return { panel, header, compact };
 }
 
-async function expectSquareButton(button: Locator) {
-  await expect(button).toBeVisible();
-  const box = (await button.boundingBox())!;
-  expect(box, `${button} dimensions`).toMatchObject({ width: 28, height: 28 });
+async function expectCopyFeedback(button: Locator) {
+  const box = await button.boundingBox();
+  expect(box).not.toBeNull();
+  await button.click();
+  await expect(button).toHaveAttribute("title", "Copied!");
+  await expect(button.locator("svg")).toBeVisible();
+  expect(await button.boundingBox()).toEqual(box);
 }
 
 async function expectIconGeometry(button: Locator, size: 14 | 16, square = true) {
@@ -106,9 +129,10 @@ test.describe("desktop task details", () => {
     await expect(
       panel.getByRole("button", { name: "Kill", exact: true }),
     ).toHaveCount(0);
-    await expect(
+    await expectIconGeometry(
       page.getByRole("button", { name: "Kill", exact: true }),
-    ).toBeVisible();
+      16,
+    );
     await expectAlignedButtons(header, [compact]);
 
     await compact.click();
@@ -136,16 +160,31 @@ test.describe("mobile task details", () => {
     await expect(
       page.getByRole("button", { name: "Kill", exact: true }),
     ).toHaveCount(1);
+    await expectIconGeometry(kill, 16);
     await expectAlignedButtons(header, [compact, kill]);
+    for (const control of [
+      header.getByText("Task", { exact: true }),
+      header.getByTitle("Copy task ID"),
+      compact,
+    ]) {
+      await expect(control).toHaveCSS("white-space", "nowrap");
+      await expect(control).toHaveCSS("flex-shrink", "0");
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
 
     await header.getByRole("button", { name: "Close task details" }).click();
     await page.locator(".btn-banner-end").click();
+    await expectIconGeometry(
+      page.getByRole("button", { name: "Resume", exact: true }),
+      16,
+    );
     await taskDetailsToggle(page).click();
 
     const archive = header.getByRole("button", {
       name: "Archive",
       exact: true,
     });
+    await expectIconGeometry(archive, 16);
     await expectAlignedButtons(header, [compact, archive]);
     await expect(compact).toBeDisabled();
     await expect(compact).toHaveAttribute(

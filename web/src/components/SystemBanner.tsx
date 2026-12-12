@@ -12,9 +12,25 @@ import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import outlineIcon from "../icons/outline.svg?raw";
 import hamburgerIcon from "../icons/hamburger.svg?raw";
+import pauseIcon from "../icons/pause.svg?raw";
+import endIcon from "../icons/session-end.svg?raw";
+import killIcon from "../icons/session-kill.svg?raw";
+import playIcon from "../icons/play.svg?raw";
+import archiveIcon from "../icons/archive.svg?raw";
+import chevronDownIcon from "../icons/chevron-down.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
 import { ThemeToggle } from "./ThemeToggle";
 import { ensureIconStyles } from "./TaskTypeIcon";
+
+function actionIcon(icon: string) {
+  return (
+    <span
+      class="action-icon"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: icon }}
+    />
+  );
+}
 
 interface Props {
   isActive?: boolean;
@@ -221,28 +237,47 @@ export const SystemBanner = memo(function SystemBanner({
           ? connectionLabel
           : undefined);
   const showKill = canKillTask({ canKill });
-  const pauseAction = canPause && !paused && onPause && (
+  const pause = (paused ? onUnpause : canPause && onPause) && (
     <button
-      class="btn"
-      onClick={onPause}
-      disabled={pauseUnavailable !== undefined}
-      title={pauseUnavailable}
+      class="btn-banner-pause"
+      onClick={paused ? onUnpause : onPause}
+      aria-label="Pause"
+      aria-pressed={!!paused}
+      disabled={!paused && pauseUnavailable !== undefined}
+      title={
+        paused ? "Paused — click to resume" : (pauseUnavailable ?? "Pause")
+      }
     >
-      Pause
+      {actionIcon(pauseIcon)}
     </button>
   );
-  const secondaryAction =
+  const secondary =
     !exportMode &&
     (showKill ? (
-      <button class="btn-banner-stop" onClick={onKill} title={killScope}>
-        Kill
+      <button
+        class="btn-banner-stop"
+        onClick={onKill}
+        aria-label="Kill"
+        title={killScope ?? "Kill"}
+      >
+        {actionIcon(killIcon)}
       </button>
     ) : (
       !alive &&
       onSetArchived && (
         <button
-          class={`btn-banner-archive${archived ? " archived" : ""}`}
+          class="btn-banner-archive"
           onClick={onSetArchived}
+          aria-label={
+            archiving
+              ? archived
+                ? "Archiving…"
+                : "Unarchiving…"
+              : archived
+                ? "Unarchive"
+                : "Archive"
+          }
+          aria-pressed={!!archived}
           disabled={paused || archiving}
           title={
             paused
@@ -254,13 +289,7 @@ export const SystemBanner = memo(function SystemBanner({
                   : "Archive task (Ctrl+Shift+A)"
           }
         >
-          {archiving
-            ? archived
-              ? "Archiving…"
-              : "Unarchiving…"
-            : archived
-              ? "Unarchive"
-              : "Archive"}
+          {actionIcon(archiveIcon)}
         </button>
       )
     ));
@@ -362,7 +391,7 @@ export const SystemBanner = memo(function SystemBanner({
             aria-hidden="true"
             dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
           />
-          <span class="task-bar-desktop">Files {trackedFileCount}</span>
+          <span class="task-bar-desktop">{trackedFileCount}</span>
         </button>
       )}
       {tid !== undefined && onToggleOutline && (
@@ -385,34 +414,20 @@ export const SystemBanner = memo(function SystemBanner({
         <span class="task-bar-exported">Exported</span>
       ) : (
         <>
-          {paused && (
-            <>
-              <span class="task-bar-end-requested" role="status">
-                Paused
-              </span>
-              {onUnpause && (
-                <button class="btn-banner-resume" onClick={onUnpause}>
-                  Resume
-                </button>
-              )}
-            </>
-          )}
-          {!paused && alive && endRequested && !ending && (
-            <span class="task-bar-end-requested" role="status">
-              Ending when it finishes…
-            </span>
-          )}
+          {pause && <span class="task-bar-desktop">{pause}</span>}
           {!paused && alive && !ending && onCloseStdin && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}
+              aria-label={endRequested ? "End now" : "End"}
+              aria-pressed={!!endRequested}
               title={
                 endRequested
-                  ? "End the session now, without waiting (Ctrl+Shift+E)"
+                  ? "Ending when it finishes — click to end now (Ctrl+Shift+E)"
                   : "End session gracefully (Ctrl+Shift+E)"
               }
             >
-              {endRequested ? "End now" : "End"}
+              {actionIcon(endIcon)}
             </button>
           )}
           {!paused &&
@@ -421,18 +436,14 @@ export const SystemBanner = memo(function SystemBanner({
               <button
                 class="btn-banner-resume"
                 onClick={onResume}
+                aria-label="Resume"
                 disabled={resumeDisabledReason !== undefined}
                 title={resumeDisabledReason ?? "Resume session"}
               >
-                Resume
+                {actionIcon(playIcon)}
               </button>
             )}
-          {(pauseAction || secondaryAction) && (
-            <span class="task-bar-desktop">
-              {pauseAction}
-              {secondaryAction}
-            </span>
-          )}
+          {secondary && <span class="task-bar-desktop">{secondary}</span>}
         </>
       )}
       {panel && (
@@ -449,7 +460,7 @@ export const SystemBanner = memo(function SystemBanner({
             else panel.onOpenChange(true);
           }}
         >
-          ▾
+          {actionIcon(chevronDownIcon)}
         </button>
       )}
       {panelVisible && (
@@ -489,13 +500,15 @@ export const SystemBanner = memo(function SystemBanner({
           createdAt={createdAt}
           lastActive={lastActive}
           mobileAction={
-            (pauseAction || secondaryAction) && (
+            (pause || secondary) && (
               <>
-                {pauseAction}
-                {secondaryAction}
-                {paused && showKill && secondaryAction && (
+                {pause}
+                {secondary}
+                {paused && showKill && secondary && (
                   <span class="task-settings-note">
-                    Kills the agent process
+                    {alive
+                      ? "Kills the agent process"
+                      : "Cancels the paused task"}
                   </span>
                 )}
               </>

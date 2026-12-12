@@ -1203,7 +1203,7 @@ describe("server command errors", () => {
         ".btn-banner-archive",
       );
       if (manage) {
-        expect(archive?.textContent).toBe("Archive");
+        expect(archive?.getAttribute("aria-label")).toBe("Archive");
         await act(() => {
           archive!.click();
         });

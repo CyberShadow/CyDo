@@ -233,7 +233,7 @@ describe("task bar", () => {
   );
 
   it.each([
-    [true, true, ["End", "Kill"]],
+    [true, true, ["Pause", "End", "Kill"]],
     [false, true, ["Resume", "Kill"]],
     [false, false, ["Resume", "Archive"]],
   ] as const)(
@@ -244,6 +244,8 @@ describe("task bar", () => {
         bar({
           alive,
           canKill,
+          canPause: alive,
+          onPause: vi.fn(),
           resumable: true,
           onResume: vi.fn(),
           onSetArchived: vi.fn(),
@@ -253,10 +255,13 @@ describe("task bar", () => {
       );
       expect(
         Array.from(
-          root.querySelectorAll('button[class^="btn-banner-"]'),
-          (button) => button.textContent,
+          root.querySelectorAll('.task-bar button[class^="btn-banner-"]'),
+          (button) => [
+            button.getAttribute("aria-label"),
+            button.textContent.trim(),
+          ],
         ),
-      ).toEqual(actions);
+      ).toEqual(actions.map((label) => [label, ""]));
     },
   );
 
@@ -271,7 +276,7 @@ describe("task bar", () => {
 
     function button(container: Element, label: string) {
       return Array.from(container.querySelectorAll("button")).find(
-        (button) => button.textContent.trim() === label,
+        (button) => button.getAttribute("aria-label") === label,
       );
     }
 
@@ -331,10 +336,11 @@ describe("task bar", () => {
 
   it.each([
     [true, true],
+    [true, false],
     [false, false],
     [false, true],
   ])(
-    "offers only the pause Resume action when a paused task has alive=%s, canKill=%s",
+    "resumes through the pressed Pause control with alive=%s and canKill=%s",
     async (alive, canKill) => {
       const root = roots.create();
       const onResume = vi.fn();
@@ -344,7 +350,8 @@ describe("task bar", () => {
           tid: 42,
           alive,
           canKill,
-          canPause: true,
+          canPause: alive,
+          pauseUnavailable: "Agent scope unavailable",
           paused: true,
           resumable: !alive,
           onPause: vi.fn(),
@@ -354,43 +361,111 @@ describe("task bar", () => {
         root,
       );
 
-      expect(root.querySelector('[role="status"]')?.textContent).toBe("Paused");
+      expect(root.querySelector('[role="status"]')).toBeNull();
       expect(root.querySelector(".btn-banner-end")).toBeNull();
-      const labels = Array.from(root.querySelectorAll("button"), (button) =>
-        button.textContent.trim(),
-      );
-      expect(labels).not.toContain("Pause");
-      expect(labels.includes("Kill")).toBe(canKill);
-      const resumes = root.querySelectorAll(".btn-banner-resume");
-      expect(resumes).toHaveLength(1);
-      const resume = resumes[0]!;
-      expect(resume.textContent).toBe("Resume");
-      await click(resume);
+      expect(root.querySelector(".btn-banner-resume")).toBeNull();
+      expect(root.querySelector(".btn-banner-stop") !== null).toBe(canKill);
+      const pauses =
+        root.querySelectorAll<HTMLButtonElement>(".btn-banner-pause");
+      expect(pauses).toHaveLength(1);
+      const pause = pauses[0]!;
+      expect(pause.getAttribute("aria-label")).toBe("Pause");
+      expect(pause.getAttribute("aria-pressed")).toBe("true");
+      expect(pause.title).toBe("Paused — click to resume");
+      expect(pause.disabled).toBe(false);
+      await click(pause);
       expect(onUnpause).toHaveBeenCalledOnce();
       expect(onResume).not.toHaveBeenCalled();
     },
   );
 
-  it("describes Kill in paused mobile task details", async () => {
+  it("orders Pause, Kill and its note in paused mobile task details", async () => {
     const root = roots.create();
     roots.render(
-      bar({ tid: 42, alive: true, canKill: true, paused: true }),
+      bar({
+        tid: 42,
+        alive: true,
+        canKill: true,
+        paused: true,
+        onUnpause: vi.fn(),
+      }),
       root,
     );
     await click(root.querySelector(".task-bar-panel-toggle")!);
 
-    const mobileActions = root.querySelector(".task-panel-mobile-action");
-    expect(mobileActions?.querySelector(".btn-banner-stop")?.textContent).toBe(
-      "Kill",
-    );
+    const mobileActions = root.querySelector(".task-panel-mobile-action")!;
     expect(
-      mobileActions?.querySelector(".task-settings-note")?.textContent,
-    ).toBe("Kills the agent process");
+      Array.from(
+        mobileActions.children,
+        (child) => child.getAttribute("aria-label") ?? child.textContent,
+      ),
+    ).toEqual(["Pause", "Kill", "Kills the agent process"]);
   });
+
+  it("explains Kill on a paused task without an agent process", async () => {
+    const root = roots.create();
+    roots.render(
+      bar({
+        tid: 42,
+        alive: false,
+        canKill: true,
+        paused: true,
+        onUnpause: vi.fn(),
+      }),
+      root,
+    );
+    await click(root.querySelector(".task-bar-panel-toggle")!);
+
+    expect(
+      root.querySelector(".task-panel-mobile-action .task-settings-note")
+        ?.textContent,
+    ).toBe("Cancels the paused task");
+  });
+
+  it("shows a pressed Unarchive action on an archived task", async () => {
+    const root = roots.create();
+    const onSetArchived = vi.fn();
+    roots.render(bar({ alive: false, archived: true, onSetArchived }), root);
+
+    const archive = root.querySelector<HTMLButtonElement>(
+      ".btn-banner-archive",
+    )!;
+    expect(archive.getAttribute("aria-label")).toBe("Unarchive");
+    expect(archive.getAttribute("aria-pressed")).toBe("true");
+    expect(archive.disabled).toBe(false);
+    await click(archive);
+    expect(onSetArchived).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [true, "Archiving…"],
+    [false, "Unarchiving…"],
+  ] as const)(
+    "disables the pending archive action when archived=%s",
+    async (archived, label) => {
+      const root = roots.create();
+      const onSetArchived = vi.fn();
+      roots.render(
+        bar({ alive: false, archived, archiving: true, onSetArchived }),
+        root,
+      );
+
+      const archive = root.querySelector<HTMLButtonElement>(
+        ".btn-banner-archive",
+      )!;
+      expect(archive.getAttribute("aria-label")).toBe(label);
+      expect(archive.disabled).toBe(true);
+      expect(archive.title).toBe("Archive operation in progress…");
+      await click(archive);
+      expect(onSetArchived).not.toHaveBeenCalled();
+    },
+  );
 
   it("copies the bare task number", async () => {
     const root = roots.create();
-    const writeText = vi.fn().mockResolvedValue(undefined);
+    const writeText = vi
+      .fn<Clipboard["writeText"]>()
+      .mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -399,11 +474,14 @@ describe("task bar", () => {
     try {
       roots.render(bar({ tid: 42 }), root);
       const id = root.querySelector<HTMLButtonElement>(".task-bar-id")!;
-      expect(id.textContent).toBe("#42");
-      await act(() => {
+      expect(id.textContent.trim()).toBe("#42");
+      await act(async () => {
         id.click();
+        await writeText.mock.results[0]!.value;
       });
       expect(writeText).toHaveBeenCalledWith("42");
+      expect(id.querySelector('[aria-hidden="true"] svg')).not.toBeNull();
+      expect(id.textContent.trim()).toBe("#42");
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
@@ -460,16 +538,16 @@ describe("task bar", () => {
 
     const files = root.querySelector('[aria-label="Files 2"]');
     expect(files?.querySelector(".action-icon svg")).toBeTruthy();
-    expect(files?.textContent).not.toContain("⎘");
+    expect(files?.textContent.trim()).toBe("2");
   });
 
   it("requests panel changes and renders the supplied open state and settings", async () => {
     const root = roots.create();
     const onOpenChange = vi.fn();
     const settings = h("p", null, "Inherited task settings");
-    const render = (open: boolean) => {
+    const render = (open: boolean, modified = false) => {
       roots.render(
-        bar({ tid: 42, panel: { open, onOpenChange, settings } }),
+        bar({ tid: 42, modified, panel: { open, onOpenChange, settings } }),
         root,
       );
     };
@@ -481,10 +559,14 @@ describe("task bar", () => {
     await click(toggle);
     expect(onOpenChange).toHaveBeenLastCalledWith(true);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.hasAttribute("data-modified")).toBe(false);
+    expect(toggle.querySelector('[aria-hidden="true"] svg')).not.toBeNull();
+    expect(toggle.textContent.trim()).toBe("");
     expect(root.querySelector(".task-panel")).toBeNull();
 
-    render(true);
+    render(true, true);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.hasAttribute("data-modified")).toBe(true);
     expect(root.querySelector(".task-panel")?.textContent).toContain(
       "Inherited task settings",
     );
@@ -539,7 +621,9 @@ describe("task bar", () => {
       const mobileActions = taskHeader(root).querySelector(
         ".task-panel-mobile-action",
       )!;
-      expect(mobileActions.textContent).toBe(action);
+      expect(
+        mobileActions.querySelector("button")?.getAttribute("aria-label"),
+      ).toBe(action);
     },
   );
 

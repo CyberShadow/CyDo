@@ -11,7 +11,6 @@ export const stylesheetHidden = {
     '.status-band:not([data-status="starting"], [data-status="working"]) > .sb-layer-working, .status-band:not([data-status="compacting"]) > .sb-layer-compacting, .status-band:not([data-status="ending"]) > .sb-layer-ending',
   ],
   visibility: [
-    ".task-bar-id > :first-child:not(:only-child)",
     ".task-bar-agent-pool::before",
     ".history-window-row.expanding > :is(span, button)",
   ],

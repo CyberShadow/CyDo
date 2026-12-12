@@ -127,13 +127,15 @@ test(
 
           await expect(async () => {
             await page.goto(`${BACKEND_URL}/task/${spikeTidA}`);
-            await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
+            await expect(page.locator(".btn-banner-archive:visible")).toHaveAttribute(
+              "aria-label",
               "Archive",
             );
           }).toPass();
 
           await page.locator(".btn-banner-archive:visible").click();
-          await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
+          await expect(page.locator(".btn-banner-archive:visible")).toHaveAttribute(
+            "aria-label",
             "Unarchive",
             { timeout: responseTimeout(agentType) },
           );

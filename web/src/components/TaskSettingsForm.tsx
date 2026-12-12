@@ -1,3 +1,4 @@
+import resetIcon from "../icons/undo.svg?raw";
 import { AgentPicker, type SavedAgentSelection } from "./AgentPicker";
 import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
@@ -512,7 +513,11 @@ export function TaskSettingsForm({
         disabled={reason !== undefined}
         onClick={onReset}
       >
-        ↺
+        <span
+          class="action-icon"
+          aria-hidden="true"
+          dangerouslySetInnerHTML={{ __html: resetIcon }}
+        />
       </button>
     </span>
   );

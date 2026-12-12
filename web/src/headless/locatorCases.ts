@@ -496,8 +496,8 @@ export const locatorCases: LocatorCase[] = [
   {
     name: "a scoped transcript retains the stylesheet-hidden structural context",
     css: "app",
-    html: `<div class="task-bar-id">
-      <div class="message-list"><div class="message user-message">Hidden list</div></div>
+    html: `<div class="history-window-row expanding">
+      <span><div class="message-list"><div class="message user-message">Hidden list</div></div></span>
       <div>Sibling</div>
     </div><div class="message user-message">Outside list</div>`,
     scope: ".message-list",
@@ -703,12 +703,13 @@ export const locatorCases: LocatorCase[] = [
       "app",
     ),
   ),
-  hidden(
-    "app stylesheet hides the first task bar ID child",
-    '<div class="task-bar-id"><b id="target">First</b><b>Second</b></div>',
-    undefined,
-    "app",
-  ),
+  {
+    name: "the transparent first task bar ID child remains locator-visible",
+    css: "app",
+    html: '<div class="task-bar-id"><b id="target">First</b><b>Second</b></div>',
+    chain: [["locator", "#target:visible"]],
+    node: { op: "toBeVisible" },
+  },
   hidden(
     "app stylesheet hides empty permission prompt details",
     '<div class="permission-prompt-form"><div id="target" class="permission-prompt-tool-details"></div></div>',

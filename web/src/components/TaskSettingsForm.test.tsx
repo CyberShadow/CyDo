@@ -81,7 +81,8 @@ it("marks a U+FEFF-only title as modified and resettable", async () => {
   expect(input("Title").value).toBe(title);
   const reset = button("Reset Title")!;
   expect(reset.parentElement?.textContent).toContain("Modified");
-  expect(reset.textContent).toBe("↺");
+  expect(reset.querySelector('[aria-hidden="true"] svg')).not.toBeNull();
+  expect(reset.textContent.trim()).toBe("");
   await act(() => {
     reset.click();
   });
@@ -256,7 +257,8 @@ it.each([
     );
     const reset = button(`Reset ${field}`)!;
     expect(reset.disabled).toBe(false);
-    expect(reset.textContent).toBe("↺");
+    expect(reset.querySelector('[aria-hidden="true"] svg')).not.toBeNull();
+    expect(reset.textContent.trim()).toBe("");
     expect(reset.parentElement!.textContent).toContain("Refused");
     await act(() => {
       reset.click();
@@ -1051,7 +1053,8 @@ it("commits a custom model once and resets only the model override", async () =>
   render({ ...props, overrides });
   const reset = button("Reset Model")!;
   expect(reset.parentElement?.textContent).toContain("Modified");
-  expect(reset.textContent).toBe("↺");
+  expect(reset.querySelector('[aria-hidden="true"] svg')).not.toBeNull();
+  expect(reset.textContent.trim()).toBe("");
   await act(() => {
     reset.click();
   });

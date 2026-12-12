@@ -1,3 +1,4 @@
+import checkIcon from "../icons/check.svg?raw";
 import closeIcon from "../icons/close.svg?raw";
 import { useOverlay } from "../overlay";
 import { TaskOrigin } from "./TaskOrigin";
@@ -19,7 +20,13 @@ export function TaskId({ tid }: { tid: number }) {
       title={copyFailed ? "Copy failed" : copied ? "Copied!" : "Copy task ID"}
     >
       <span>#{tid}</span>
-      {copied && <span>✓</span>}
+      {copied && (
+        <span
+          class="action-icon"
+          aria-hidden="true"
+          dangerouslySetInnerHTML={{ __html: checkIcon }}
+        />
+      )}
     </button>
   );
 }

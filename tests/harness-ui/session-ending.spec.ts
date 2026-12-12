@@ -49,7 +49,6 @@ test("End during a running turn lets it finish", async ({
   const releasePath = join(backend.wsDir, `end-hold-${randomUUID()}`);
   const timeout = responseTimeout(agentType);
   const end = page.locator(".btn-banner-end");
-  const held = page.locator(".task-bar-end-requested");
   const archive = page.locator(".btn-banner-archive");
   const exitReload = new Promise<void>((resolve) => {
     let exitedTid: number | undefined;
@@ -70,8 +69,8 @@ test("End during a running turn lets it finish", async ({
     await expect(page.locator(".tool-call").first()).toBeVisible({ timeout });
 
     await end.click();
-    await expect(held).toHaveText("Ending when it finishes…");
-    await expect(end).toHaveText("End now");
+    await expect(end).toHaveAttribute("aria-pressed", "true");
+    await expect(end).toHaveAttribute("aria-label", "End now");
     await expect(activeStatusBand(page)).not.toHaveAttribute("data-status", "ending");
     await expect(archive).not.toBeVisible();
     await expect(page.locator(".sidebar-item.active .task-type-icon.ending")).toBeVisible();
@@ -122,7 +121,7 @@ test("End during a running turn lets it finish", async ({
     await expect(page.locator(".tool-result", { hasText: "end-hold-done" })).toBeVisible({ timeout });
     await expect(assistantText(page, /^Done\.$/)).toBeVisible({ timeout });
     await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
-    await expect(held).not.toBeVisible();
+    await expect(end).not.toBeVisible();
     await expect(page.locator(".sidebar-item.active .task-type-icon.failed")).not.toBeVisible();
   } finally {
     rmSync(releasePath, { force: true });
@@ -138,7 +137,6 @@ test("End stays held while an idle task waits for a subtask result", async ({
   const timeout = responseTimeout(agentType);
   const parent = page.locator('.sidebar-item[data-tid="2"]');
   const end = page.locator(".btn-banner-end:visible");
-  const held = page.locator(".task-bar-end-requested:visible");
   const archive = page.locator(".btn-banner-archive:visible");
   const parentExitReload = new Promise<void>((resolve) => {
     let exited = false;
@@ -169,8 +167,8 @@ test("End stays held while an idle task waits for a subtask result", async ({
     });
 
     await end.click();
-    await expect(held).toHaveText("Ending when it finishes…");
-    await expect(end).toHaveText("End now");
+    await expect(end).toHaveAttribute("aria-pressed", "true");
+    await expect(end).toHaveAttribute("aria-label", "End now");
     await expect(archive).not.toBeVisible();
 
     writeFileSync(releasePath, "");

@@ -45,9 +45,12 @@ test("archive button appears for inactive tasks, not active ones", async ({
 
   await killSession(page, agentType);
 
-  // Task is now inactive — archive button must be visible with text "Archive"
+  // The stopped task exposes the Archive action.
   await expect(page.locator(".btn-banner-archive")).toBeVisible();
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Archive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Archive",
+  );
 });
 
 test("archiving a task moves it under Archive node", async ({
@@ -91,7 +94,10 @@ test("archive node expands when selected", async ({ page, agentType }) => {
   // Wait for server to confirm archived state before navigating away.
   // The button only changes to "Unarchive" after the server processes set_archived
   // and broadcasts task_updated — this ensures the DB is updated before page reload.
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   // Navigate away so archive collapses
   await enterSession(page);
@@ -127,7 +133,10 @@ test("unarchiving a task removes it from Archive", async ({
   // Wait for server confirmation before navigating away — prevents the race
   // condition where page.goto closes the WebSocket before set_archived is processed.
   // The button changes to "Unarchive" only after the server broadcasts task_updated.
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   // Navigate away so archive collapses
   await enterSession(page);
@@ -141,11 +150,17 @@ test("unarchiving a task removes it from Archive", async ({
   await restoreLabel.click();
 
   // The button now says "Unarchive" — click it
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
   await page.locator(".btn-banner-archive").click();
 
   // After unarchiving, the button must say "Archive" again
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Archive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Archive",
+  );
 
   // Task must be back in the normal sidebar list (not under the Archive node)
   await expect(
@@ -157,12 +172,18 @@ test("archive node shows count", async ({ page, agentType }) => {
   await createCompletedTask(page, "arch-count-one", agentType);
   await page.locator(".btn-banner-archive").click();
   // Wait for server confirmation before navigating away (createCompletedTask calls enterSession).
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   await createCompletedTask(page, "arch-count-two", agentType);
   await page.locator(".btn-banner-archive").click();
   // Wait for server confirmation before navigating away.
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   // Navigate away so we see the collapsed Archive node
   await enterSession(page);
@@ -198,7 +219,10 @@ test("archived task cannot be resumed without unarchiving", async ({
   // Archive the task
   await page.locator(".btn-banner-archive").click();
   // Wait for server confirmation before navigating away.
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   // Navigate away, expand archive, select the archived task
   await enterSession(page);
@@ -225,7 +249,10 @@ test("URL routing for archive nodes", async ({ page, agentType }) => {
   // Archive the task
   await page.locator(".btn-banner-archive").click();
   // Wait for server confirmation before navigating away.
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive");
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+  );
 
   // Navigate away so archive collapses
   await enterSession(page);

@@ -55,21 +55,22 @@ describe("task lifecycle controls", () => {
       const kill = root.querySelector<HTMLButtonElement>(
         "button.btn-banner-stop",
       );
-      expect(kill?.textContent ?? null).toBe(killLabel);
+      expect(kill?.getAttribute("aria-label") ?? null).toBe(killLabel);
       expect(kill?.disabled).toBe(killLabel === null ? undefined : false);
-      expect(root.querySelector(".btn-banner-end")?.textContent ?? null).toBe(
-        endLabel,
-      );
+      expect(
+        root.querySelector(".btn-banner-end")?.getAttribute("aria-label") ??
+          null,
+      ).toBe(endLabel);
     },
   );
 
   it.each([
-    [true, false, "End now", "Kill", "Ending when it finishes…"],
-    [true, true, null, "Kill", null],
-    [false, false, null, "Kill", null],
+    [true, false, "End now", "Kill"],
+    [true, true, null, "Kill"],
+    [false, false, null, "Kill"],
   ] as const)(
     "shows held End controls for alive=%s, ending=%s",
-    (alive, ending, endLabel, killLabel, status) => {
+    (alive, ending, endLabel, killLabel) => {
       const onCloseStdin = vi.fn();
       const root = renderBanner({
         alive,
@@ -79,15 +80,16 @@ describe("task lifecycle controls", () => {
         onCloseStdin,
       });
       const end = root.querySelector<HTMLButtonElement>(".btn-banner-end");
-      expect(end?.textContent ?? null).toBe(endLabel);
-      expect(root.querySelector(".btn-banner-stop")?.textContent ?? null).toBe(
-        killLabel,
-      );
+      expect(end?.getAttribute("aria-label") ?? null).toBe(endLabel);
       expect(
-        root.querySelector(".task-bar-end-requested")?.textContent ?? null,
-      ).toBe(status);
+        root.querySelector(".btn-banner-stop")?.getAttribute("aria-label") ??
+          null,
+      ).toBe(killLabel);
       if (endLabel) {
-        expect(end?.title).toContain("now");
+        expect(end?.getAttribute("aria-pressed")).toBe("true");
+        expect(end?.title).toBe(
+          "Ending when it finishes — click to end now (Ctrl+Shift+E)",
+        );
         end?.click();
         expect(onCloseStdin).toHaveBeenCalledOnce();
       }
@@ -99,7 +101,9 @@ describe("task lifecycle controls", () => {
     expect(
       root.querySelector<HTMLButtonElement>(".btn-banner-end")?.title,
     ).toContain("gracefully");
-    expect(root.querySelector(".task-bar-end-requested")).toBeNull();
+    expect(
+      root.querySelector(".btn-banner-end")?.getAttribute("aria-pressed"),
+    ).toBe("false");
   });
 
   it("keeps Kill actionable on a draining task snapshot", () => {

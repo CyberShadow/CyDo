@@ -85,7 +85,10 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
       page.locator(`.sidebar-item[data-tid="${spikeTid}"].active`),
     ).toBeVisible();
     await expect(page.locator(".btn-banner-archive")).toBeVisible();
-    await expect(page.locator(".btn-banner-archive")).toHaveText("Archive");
+    await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+      "aria-label",
+      "Archive",
+    );
   }).toPass();
 
   // Verify worktree directory exists before archiving.
@@ -100,9 +103,13 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
 
   // 6. Archive the spike task.
   await page.locator(".btn-banner-archive").click();
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Unarchive", {
-    timeout: responseTimeout(agentType),
-  });
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Unarchive",
+    {
+      timeout: responseTimeout(agentType),
+    },
+  );
 
   // Verify worktree directory is removed and archive ref exists.
   expect(existsSync(wtDir)).toBe(false);
@@ -130,9 +137,13 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
 
   // 7. Unarchive the spike task.
   await page.locator(".btn-banner-archive").click();
-  await expect(page.locator(".btn-banner-archive")).toHaveText("Archive", {
-    timeout: responseTimeout(agentType),
-  });
+  await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
+    "aria-label",
+    "Archive",
+    {
+      timeout: responseTimeout(agentType),
+    },
+  );
 
   // Verify worktree directory is restored.
   expect(existsSync(wtDir)).toBe(true);

@@ -582,7 +582,7 @@ describe("DraftSessionView draft availability", () => {
 
     const onSetArchived = vi.fn();
     mount(settingsDraft(), undefined, undefined, undefined, { onSetArchived });
-    expect(archiveButton()?.textContent).toBe("Archive");
+    expect(archiveButton()?.getAttribute("aria-label")).toBe("Archive");
     await act(() => {
       archiveButton()!.click();
     });

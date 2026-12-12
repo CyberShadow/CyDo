@@ -179,8 +179,7 @@ test("archiving parent task archives spike's worktree", async ({
   await stop.or(archive).evaluate((button: HTMLButtonElement) => {
     if (button.matches(".btn-banner-stop")) button.click();
   });
-  await expect(archive).toHaveText(
-    "Archive",
+  await expect(archive).toHaveAttribute("aria-label", "Archive",
     { timeout: responseTimeout(agentType) },
   );
 
@@ -190,7 +189,8 @@ test("archiving parent task archives spike's worktree", async ({
 
   // 8. Archive the parent conversation task.
   await page.locator(".btn-banner-archive:visible").click();
-  await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
+  await expect(page.locator(".btn-banner-archive:visible")).toHaveAttribute(
+    "aria-label",
     "Unarchive",
     { timeout: responseTimeout(agentType) },
   );
@@ -200,7 +200,8 @@ test("archiving parent task archives spike's worktree", async ({
 
   // 9. Unarchive the parent conversation task.
   await page.locator(".btn-banner-archive:visible").click();
-  await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
+  await expect(page.locator(".btn-banner-archive:visible")).toHaveAttribute(
+    "aria-label",
     "Archive",
     { timeout: responseTimeout(agentType) },
   );

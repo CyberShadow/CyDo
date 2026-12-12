@@ -459,7 +459,8 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     seedPage.locator(`.sidebar-item[data-tid="${parentTid}"].active`),
   ).toBeVisible();
   await seedPage.locator(".btn-banner-stop:visible").click();
-  await expect(seedPage.locator(".btn-banner-archive:visible")).toHaveText(
+  await expect(seedPage.locator(".btn-banner-archive:visible")).toHaveAttribute(
+    "aria-label",
     "Archive",
   );
 
@@ -470,9 +471,9 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     seedPage.locator(`.sidebar-item[data-tid="${childTid}"].active`),
   ).toBeVisible();
   const archiveButton = seedPage.locator(".btn-banner-archive:visible");
-  await expect(archiveButton).toHaveText("Archive");
+  await expect(archiveButton).toHaveAttribute("aria-label", "Archive");
   await archiveButton.click();
-  await expect(archiveButton).toHaveText("Unarchive");
+  await expect(archiveButton).toHaveAttribute("aria-label", "Unarchive");
 
   const parentURL = await taskURLFromSidebar(seedPage, parentTid);
   const childURL = await taskURLFromSidebar(seedPage, childTid);
@@ -480,7 +481,8 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   await expect(
     seedPage.locator(`.sidebar-item[data-tid="${parentTid}"].active`),
   ).toBeVisible();
-  await expect(seedPage.locator(".btn-banner-archive:visible")).toHaveText(
+  await expect(seedPage.locator(".btn-banner-archive:visible")).toHaveAttribute(
+    "aria-label",
     "Archive",
   );
   await seedContext.close();
