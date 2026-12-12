@@ -780,6 +780,8 @@ workspaces: {}
 ##   default profile). The first poll runs
 ##   at session start. Usage is tracked per agent definition, so agents that
 ##   share a profile but use different accounts each show their own usage.
+##   Claude agents whose account comes only from CLAUDE_CODE_OAUTH_TOKEN
+##   cannot be polled (no per-model weekly limits either); never suits them.
 ## Type: Mapping with turns (positive completed-turn count) and/or timespan
 ##   (positive duration mapping), or never to disable polling.
 ## Default: {turns: 1, timespan: {minutes: 20}} for Claude.

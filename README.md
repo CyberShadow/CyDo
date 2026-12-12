@@ -337,13 +337,17 @@ Claude and Codex report plan usage in the sidebar. Codex requires a ChatGPT
 sign-in in the agent's `CODEX_HOME`. API-key sessions show no plan usage.
 Usage is tracked per agent definition. Agents that share a profile but use
 different accounts each show their own usage. Antigravity reports quota only
-for its default profile.
+for its default profile. Claude agents whose account comes only from the
+`CLAUDE_CODE_OAUTH_TOKEN` environment variable cannot be polled. They show
+five-hour and weekly usage from the rate-limit events of their turns, without
+per-model weekly limits.
 
 Supported sessions poll at session start. While the session is live, Claude
 defaults to `{turns: 1, timespan: {minutes: 20}}` and Codex defaults to
 `{timespan: {minutes: 20}}`. Under `agents:`, set `usage_polling_period`
 to a different turn count, duration, or both. Set
-`usage_polling_period: never` to disable polling.
+`usage_polling_period: never` to disable polling, which suits agents using
+only `CLAUDE_CODE_OAUTH_TOKEN`.
 
 ### Agent pools
 
