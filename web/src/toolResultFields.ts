@@ -88,6 +88,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "answers",
     "type",
     "note",
+    "comment",
+    "systemGuidance",
     "content",
     "structuredContent",
   ]),

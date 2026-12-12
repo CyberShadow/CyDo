@@ -307,6 +307,48 @@ describe("conversation overview", () => {
     },
   );
 
+  it.each([
+    ["after selected answers", ["East", "West"], "East · West · Ping me"],
+    ["on its own", [], "Ping me"],
+  ] as const)(
+    "previews a submitted comment %s",
+    (_label, selected, preview) => {
+      let task = replayInitialState("codex");
+      for (const op of replayStream("codex", 1, {
+        askUserQuestion: "structured",
+      })) {
+        if (op.kind !== "event") continue;
+        task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
+      }
+
+      const key = task.itemIdMap.get("overview-question")!;
+      const block = task.blocks.get(key)!;
+      const result = {
+        type: "ask_user_question_answers",
+        answers: [
+          { question: "Which regions?", selectedOptions: selected },
+          { question: "Which schedule?", selectedOptions: [] },
+        ],
+        comment: "Ping me",
+      };
+      const blocks = new Map(task.blocks);
+      blocks.set(key, {
+        ...block,
+        result: {
+          ...block.result!,
+          content: [{ type: "text", text: JSON.stringify(result) }],
+          toolResult: result,
+        },
+      });
+
+      expect(
+        conversationOutline({ ...task, blocks }).filter(
+          ({ blockKey, kind }) => blockKey === key && kind === "user",
+        ),
+      ).toMatchObject([{ preview }]);
+    },
+  );
+
   it("collapses whitespace and truncates by Unicode code point", () => {
     const text = "🙂".repeat(76);
     expect(outlinePreview(`\uFEFF a\t\nb \u00a0${text}界`)).toBe(`a b ${text}`);

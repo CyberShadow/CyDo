@@ -2010,6 +2010,54 @@ describe("cydo:AskUserQuestion result rendering", () => {
     expect(answer?.querySelector("li, strong")).toBeNull();
   });
 
+  it("renders a comment literally with its original whitespace", () => {
+    const comment = "Line one\n\n- **not bold**";
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoAskUserQuestionResult(
+      [regions],
+      JSON.stringify({ ...answerPayload([regionAnswer]), comment }),
+    );
+
+    const text = container.querySelector(".ask-comment .user-text");
+    expect(text?.textContent).toBe(comment);
+    expect(text?.querySelector("li, strong")).toBeNull();
+  });
+
+  it("renders only the Notes row for a comment-only result", () => {
+    const comment = "Revisit the options.";
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoAskUserQuestionResult(
+      [regions, timing],
+      JSON.stringify({
+        ...answerPayload(
+          [regionAnswer, timingAnswer].map(({ question }) => ({
+            question,
+            selectedOptions: [],
+          })),
+        ),
+        comment,
+      }),
+    );
+
+    expect(container.querySelector(".ask-option-selected")).toBeNull();
+    expect(container.querySelector(".ask-answer:not(.ask-comment)")).toBeNull();
+    const rows = container.querySelectorAll(".ask-comment");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.textContent).toBe(`Notes: ${comment}`);
+  });
+
+  it("rejects all answers when the comment is not a string", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoAskUserQuestionResult(
+      [regions],
+      JSON.stringify({ ...answerPayload([regionAnswer]), comment: 5 }),
+    );
+
+    expect(container.querySelectorAll(".ask-question")).toHaveLength(1);
+    expect(container.querySelector(".ask-option-selected")).toBeNull();
+    expect(container.querySelector(".ask-answer")).toBeNull();
+  });
+
   it("renders selected labels literally in the answer row", () => {
     const container = renderAnswers([
       { ...regionAnswer, selectedOptions: ["**bold**"] },
@@ -2064,6 +2112,35 @@ describe("cydo:AskUserQuestion result rendering", () => {
     expect(container.querySelectorAll(".ask-question")).toHaveLength(2);
     expect(selectedLabels(container)).toEqual([]);
     expect(container.querySelector(".ask-answer")).toBeNull();
+  });
+
+  it("recognizes comment and system guidance in Codex structured results", async () => {
+    const payload = {
+      type: "ask_user_question_answers",
+      answers: [regionAnswer],
+      comment: "Confirm the schedule too.",
+      systemGuidance: "Use the submitted answers.",
+    };
+    const root = roots.create();
+    roots.render(
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        cydoAskUserQuestionCall(
+          [regions],
+          JSON.stringify(payload),
+          payload,
+          "codex",
+        ),
+      ),
+      root,
+    );
+
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-result-header")!.click();
+    });
+    expect(root.querySelector(".tool-result-container")).not.toBeNull();
+    expect(root.querySelector(".unknown-result-fields")).toBeNull();
   });
 
   it("omits the answer row for an unanswered question", () => {

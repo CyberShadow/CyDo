@@ -672,9 +672,11 @@ function TaskSpecsInput({
 function AskUserQuestionInput({
   questions,
   answers,
+  comment,
 }: {
   questions: AskQuestions;
   answers: AskAnswer[];
+  comment?: string;
 }) {
   return (
     <Fragment>
@@ -744,6 +746,12 @@ function AskUserQuestionInput({
           </div>
         );
       })}
+      {comment && (
+        <div class="ask-answer ask-comment">
+          <span class="ask-answer-label">Notes:</span>{" "}
+          <div class="user-text">{comment}</div>
+        </div>
+      )}
     </Fragment>
   );
 }
@@ -1409,12 +1417,14 @@ const askQuestionView =
       questions.length === 1
         ? questions[0]!.header
         : `${questions.length} questions`;
+    const { answers, comment } = askAnswerReaders[key](questions, result);
     return {
       subtitle: caption && subtitleText(caption),
       body: (
         <AskUserQuestionInput
           questions={questions}
-          answers={askAnswerReaders[key](questions, result)}
+          answers={answers}
+          comment={comment}
         />
       ),
     };

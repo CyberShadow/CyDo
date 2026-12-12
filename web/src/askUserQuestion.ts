@@ -47,20 +47,26 @@ export function decodeAskQuestions(value: unknown, streaming: boolean) {
 }
 export type AskAnswer = { joined: string } | AskUserQuestionAnswer | undefined;
 
+type AskResult = Pick<AskUserQuestionAnswers, "comment"> & {
+  answers: AskAnswer[];
+};
+
 function nativeAskAnswers(
   questions: AskQuestions,
   result?: ToolResult,
-): AskAnswer[] {
-  if (!result || result.isError) return [];
+): AskResult {
+  if (!result || result.isError) return { answers: [] };
   const tur = result.toolResult as Record<string, unknown> | undefined;
   const answers =
     tur?.answers && typeof tur.answers === "object"
       ? new Map(Object.entries(tur.answers))
       : undefined;
-  return questions.map(({ question }) => {
-    const joined: unknown = answers?.get(question);
-    return typeof joined === "string" ? { joined } : undefined;
-  });
+  return {
+    answers: questions.map(({ question }) => {
+      const joined: unknown = answers?.get(question);
+      return typeof joined === "string" ? { joined } : undefined;
+    }),
+  };
 }
 
 function legacyAskAnswers(questions: string[], body: string) {
@@ -134,41 +140,46 @@ const decodeAskResult = object<AskUserQuestionAnswers>((fields) => {
     answers.some(({ rest }) => Object.hasOwn(rest, "customText"))
   )
     return undefined;
-  return { type, answers };
+  return { type, answers, comment: fields.take("comment", string) };
 });
 
 function cydoAskAnswers(
   questions: AskQuestions,
   result?: ToolResult,
-): AskAnswer[] {
-  if (!result || result.isError) return [];
+): AskResult {
+  if (!result || result.isError) return { answers: [] };
   const resultText = extractResultText(result.content);
-  if (resultText == null) return [];
+  if (resultText == null) return { answers: [] };
   const prefix = "User has answered your questions: ";
   if (resultText.startsWith(prefix)) {
     const answers = legacyAskAnswers(
       questions.map(({ question }) => question),
       resultText.slice(prefix.length),
     );
-    return questions.map(({ question }) => {
-      const joined = answers.get(question);
-      return joined === undefined ? undefined : { joined };
-    });
+    return {
+      answers: questions.map(({ question }) => {
+        const joined = answers.get(question);
+        return joined === undefined ? undefined : { joined };
+      }),
+    };
   }
 
   let value: unknown;
   try {
     value = JSON.parse(resultText);
   } catch {
-    return [];
+    return { answers: [] };
   }
-  const answers = decodeAskResult(value)?.answers;
+  const decoded = decodeAskResult(value);
   if (
-    answers?.length !== questions.length ||
-    answers.some(({ question }, i) => question !== questions[i]!.question)
+    decoded?.answers.length !== questions.length ||
+    Object.hasOwn(decoded.rest, "comment") ||
+    decoded.answers.some(
+      ({ question }, i) => question !== questions[i]!.question,
+    )
   )
-    return [];
-  return answers;
+    return { answers: [] };
+  return decoded;
 }
 
 export const askAnswerReaders = {
@@ -185,9 +196,9 @@ export function readAskUserQuestion(block: Block) {
     (value) => decodeAskQuestions(value, !block.completed),
   );
   if (!questions?.length) return;
-  const answers =
+  const { answers, comment } =
     block.completed && !block.denial
       ? askAnswerReaders[key](questions, block.result)
-      : [];
-  return { questions, answers };
+      : { answers: [] };
+  return { questions, answers, comment };
 }

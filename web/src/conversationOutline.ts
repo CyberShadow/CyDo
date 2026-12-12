@@ -86,7 +86,7 @@ export function conversationOutline({
         if (block.type === "tool_use") {
           const ask = readAskUserQuestion(block);
           if (!ask) continue;
-          const { questions, answers } = ask;
+          const { questions, answers, comment } = ask;
           entries.push({
             kind: "agent",
             questionCount: questions.length,
@@ -96,16 +96,19 @@ export function conversationOutline({
             blockKey: key,
             final: false,
           });
-          if (!answers.some((answer) => answer !== undefined)) continue;
+          if (!comment && !answers.some((answer) => answer !== undefined))
+            continue;
           const preview = outlinePreview(
-            answers
-              .flatMap((value) =>
+            [
+              ...answers.flatMap((value) =>
                 !value
                   ? []
                   : "joined" in value
                     ? [value.joined]
                     : [...value.selectedOptions, value.customText ?? ""],
-              )
+              ),
+              comment ?? "",
+            ]
               .map(outlinePreview)
               .filter(Boolean)
               .join(" · "),

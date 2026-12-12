@@ -2223,6 +2223,7 @@ struct AskUserQuestionAnswers
 	string type = "ask_user_question_answers";
 	AskUserQuestionAnswer[] answers;
 	@JSONOptional string note;
+	@JSONOptional string comment;
 }
 
 /// Attach a description to a tool (method) or parameter.
