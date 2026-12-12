@@ -4,7 +4,7 @@ import std.exception : enforce;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 

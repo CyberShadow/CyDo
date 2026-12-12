@@ -18,7 +18,7 @@ import std.string : strip;
 import std.typecons : Nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
-import ae.utils.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 

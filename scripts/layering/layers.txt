@@ -96,3 +96,6 @@ layer auth
 layer base
   foundation: cydo.foundation*
   protocol: cydo.protocol* cydo.agent.protocol_codegen
+
+layer json
+  json: cydo.foundation.json

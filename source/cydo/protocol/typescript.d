@@ -8,7 +8,7 @@ import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.typecons : Nullable;
 import std.traits : Fields, FieldNameTuple, isArray, ForeachType, OriginalType, Unqual;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
 
 // ---------------------------------------------------------------------------
@@ -811,7 +811,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	struct QualifiedAttributes
 	{

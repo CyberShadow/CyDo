@@ -12,7 +12,7 @@ import std.format : format;
 import std.string : representation;
 
 import ae.sys.data : Data;
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
@@ -136,7 +136,7 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 unittest
 {
 	import ae.utils.array : as;
-	import ae.utils.json : JSONOptional;
+	import cydo.foundation.json : JSONOptional;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.claude_transcript_fixtures : manualCompaction, mirrorCombined, nativeRewind;
 	import cydo.domain.tasks.model : extractEventFromEnvelope;
@@ -686,7 +686,7 @@ string findNextUserUuid(string jsonlPath, string forkId,
 	bool delegate(string line, int lineNum, string forkId) matchFn)
 {
 	import std.file : exists;
-	import ae.utils.serialization.store : SerializedObject;
+	import cydo.foundation.json : SerializedObject;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return null;
 

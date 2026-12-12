@@ -1,11 +1,11 @@
 module cydo.mcp.payloads;
 
-import ae.utils.json : JSONFragment;
+import cydo.foundation.json : JSONFragment;
 
 /// Structured result returned to the parent agent as JSON via MCP.
 struct TaskResult
 {
-	import ae.utils.json : JSONOptional;
+	import cydo.foundation.json : JSONOptional;
 
 	string summary;                   // agent's final message (one-sentence summary)
 	@JSONOptional string output_file; // path to output artifact, if any
@@ -34,7 +34,7 @@ struct McpContentItem
 
 struct McpContentResult
 {
-	import ae.utils.json : JSONOptional;
+	import cydo.foundation.json : JSONOptional;
 
 	McpContentItem[] content;
 	bool isError;

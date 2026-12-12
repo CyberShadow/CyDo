@@ -2,8 +2,8 @@
 module cydo.agent.drivers.codex.ledger;
 
 import std.conv : to;
-import ae.utils.serialization.json : JsonParser;
-import ae.utils.serialization.serialization : isProtocolArray, isProtocolBoolean,
+import cydo.foundation.json : JsonParser;
+import cydo.foundation.json : isProtocolArray, isProtocolBoolean,
 	isProtocolField, isProtocolMap, isProtocolNull, isProtocolNumeric,
 	isProtocolString;
 

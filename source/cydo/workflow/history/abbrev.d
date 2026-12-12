@@ -2,7 +2,7 @@ module cydo.workflow.history.abbrev;
 
 import std.logger : tracef;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.tasks.model : extractEventFromEnvelope, parseRawTaskEnvelope;
 import cydo.workflow.history.user_message_origin : UserMessageOrigin, UserMessageOriginFields, UserMessageOriginHead, classifyUserMessageOrigin, mergeUserOriginSignals;
@@ -1374,7 +1374,7 @@ unittest
 @("Abbreviated live history skips unconfirmed user messages")
 unittest
 {
-	import ae.utils.json : JSONFragment, toJson;
+	import cydo.foundation.json : JSONFragment, toJson;
 	import cydo.protocol : TaskEventEnvelope, UnconfirmedUserEventEnvelope;
 
 	auto unconfirmed = UnconfirmedUserEventEnvelope(1, JSONFragment(
@@ -1461,7 +1461,7 @@ unittest
 unittest
 {
 	import std.array : replicate;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	string envelope(string event)
 	{
@@ -1510,7 +1510,7 @@ unittest
 unittest
 {
 	import std.array : replicate;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	string envelope(string event)
 	{
@@ -1583,7 +1583,7 @@ unittest
 unittest
 {
 	import std.array : replicate;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	string envelope(string event)
 	{
@@ -1673,7 +1673,7 @@ unittest
 {
 	import std.algorithm : canFind, endsWith, startsWith;
 	import std.array : replicate;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	string render(string reply)
 	{
@@ -1700,7 +1700,7 @@ unittest
 unittest
 {
 	import std.algorithm : canFind;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.foundation.system.framing : wrapSystemMessage;
 
 	string user(string text, string flags = "")
@@ -2118,7 +2118,7 @@ unittest
 {
 	import std.algorithm : canFind, startsWith;
 	import std.array : replicate;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	auto padding = "x".replicate(productionContext.finalAssistantLimit);
 	auto reply = "Try <suggestion>review **now**</suggestion>.\n" ~ padding

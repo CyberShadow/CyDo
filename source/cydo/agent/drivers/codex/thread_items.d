@@ -9,7 +9,7 @@ module cydo.agent.drivers.codex.thread_items;
 import std.conv : to;
 import std.exception : enforce;
 
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.codex.app_server : extractCodexErrorMessage;

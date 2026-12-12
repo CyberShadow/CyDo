@@ -4,7 +4,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.string : strip;
 
-import ae.utils.json : JSONFragment, toJson;
+import cydo.foundation.json : JSONFragment, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise;
 
@@ -162,7 +162,7 @@ private final class CodexOneShotOperation
 
 version (unittest)
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcRequest;
 	import cydo.agent.drivers.codex : TestCodexConnection;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;

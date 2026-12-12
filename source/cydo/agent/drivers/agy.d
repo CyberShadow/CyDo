@@ -17,7 +17,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
@@ -2569,7 +2569,7 @@ version (unittest) private final class AgyLifecycleFixture
 	string[] methods(FakeAcpConnection peer = null)
 	{
 		import ae.utils.jsonrpc : JsonRpcRequest;
-		import ae.utils.serialization.store : SerializedObject;
+		import cydo.foundation.json : SerializedObject;
 		string[] result;
 		foreach (line; (peer is null ? conn : peer).sent)
 		{
@@ -2583,7 +2583,7 @@ version (unittest) private final class AgyLifecycleFixture
 	void reply(string result = "{}", FakeAcpConnection peer = null, bool error = false)
 	{
 		import ae.utils.jsonrpc : JsonRpcRequest;
-		import ae.utils.serialization.store : SerializedObject;
+		import cydo.foundation.json : SerializedObject;
 		peer = peer is null ? conn : peer;
 		foreach_reverse (line; peer.sent)
 		{
@@ -3176,7 +3176,7 @@ unittest
 version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 {
 	import ae.utils.jsonrpc : JsonRpcRequest;
-	import ae.utils.serialization.store : SerializedObject;
+	import cydo.foundation.json : SerializedObject;
 
 	auto dir = TestDir("agy-live-config-restore");
 	auto f = new AgyLifecycleFixture(dir.path, exitOnRetire: !refuseRestore);
@@ -3410,7 +3410,7 @@ version (unittest) private string agyPermissionRequest(int id, string name = "re
 version (unittest) private AcpPermissionResult agyPermissionReply(FakeAcpConnection peer, int id)
 {
 	import ae.utils.jsonrpc : JsonRpcResponse;
-	import ae.utils.serialization.store : SerializedObject;
+	import cydo.foundation.json : SerializedObject;
 	foreach (line; peer.sent)
 	{
 		auto packet = jsonParse!(SerializedObject!(immutable char))(line);
@@ -3529,7 +3529,7 @@ unittest
 @("Antigravity diagnoses a rejected host permission promise and fails the worker")
 unittest
 {
-	import ae.utils.serialization.store : SerializedObject;
+	import cydo.foundation.json : SerializedObject;
 
 	auto dir = TestDir("agy-rejected-permission");
 	auto f = new AgyLifecycleFixture(dir.path);

@@ -13,7 +13,7 @@ import std.uuid : randomUUID;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 
@@ -143,7 +143,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
-	import ae.utils.json : JSONFragment, jsonParse, toJson;
+	import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.web.client_hub : ClientHub, addTestClient;

@@ -31,7 +31,7 @@ subPackage {
 	targetPath "build"
 	sourcePaths "source/cydo/agent/codegen_only"
 	importPaths "source"
-	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d" "source/cydo/agent/protocol_codegen.d"
+	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d" "source/cydo/agent/protocol_codegen.d"
 	dflags "-lowmem" platform="ldc"
 	dependency "ae" version="~>0.0.4164"
 }
@@ -43,6 +43,6 @@ subPackage {
 	targetPath "build"
 	sourcePaths "tools/reference-parity"
 	importPaths "source"
-	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d" "source/cydo/protocol/ask_user_question.d"
+	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d" "source/cydo/protocol/ask_user_question.d"
 	dependency "ae" version="~>0.0.4164"
 }

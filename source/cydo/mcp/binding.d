@@ -8,7 +8,7 @@ import cydo.protocol : Description;
 
 import std.traits : FunctionTypeOf, isCallable, Parameters, ParameterDefaults, ParameterIdentifierTuple, ReturnType;
 
-import ae.utils.json : JSONFragment, JSONOptional, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, jsonParse, toJson;
 import ae.utils.meta : hasAttribute, getAttribute;
 
 import cydo.mcp : McpName, McpResult;

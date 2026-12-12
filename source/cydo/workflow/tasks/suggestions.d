@@ -1,6 +1,6 @@
 module cydo.workflow.tasks.suggestions;
 
-import ae.utils.json : jsonParse;
+import cydo.foundation.json : jsonParse;
 
 import cydo.domain.task_types.definition : substituteVars;
 import cydo.workflow.history.abbrev : buildSuggestionContext, SuggestionContext;

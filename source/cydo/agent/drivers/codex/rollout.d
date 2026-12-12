@@ -7,7 +7,7 @@ import std.array : join;
 import std.logger : tracef;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 
 import cydo.agent.contract : PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
 import cydo.protocol : ContentBlock, decomposeToolName, makeUnrecognizedEvent;

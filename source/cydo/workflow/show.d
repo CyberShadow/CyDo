@@ -14,7 +14,7 @@ import std.typecons : Nullable;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
 
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
 import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
 import cydo.runtime.launch.sandbox : cydoBinaryPath;

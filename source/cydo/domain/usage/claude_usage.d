@@ -11,7 +11,7 @@ import std.json : JSONType, JSONValue, parseJSON;
 import std.string : endsWith, indexOf, split, startsWith, toLower;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONExtras, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONExtras, JSONOptional, JSONPartial, jsonParse;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageRow, PlanUsageStatus, validate;
 import cydo.protocol : RateLimitInfo;
 

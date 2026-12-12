@@ -1,6 +1,6 @@
 module cydo.agent.drivers.pi.session;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.pi.rpc;

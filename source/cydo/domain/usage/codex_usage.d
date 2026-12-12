@@ -6,7 +6,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONPartial, JSONRequired;
+import cydo.foundation.json : JSONPartial, JSONRequired;
 
 import cydo.domain.usage.plan_usage;
 
@@ -139,7 +139,7 @@ PlanUsageReport codexPushReport(CodexRateLimitSnapshot snapshot)
 version (unittest)
 {
 	// Results and push snapshots captured from the pinned Codex app-server.
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 
 	enum proPoll = `{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":70,"windowDurationMins":10080,"resetsAt":1797170656},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"58584.5537830000"},"individualLimit":null,"spendControlReached":false,"planType":"pro","rateLimitReachedType":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":70,"windowDurationMins":10080,"resetsAt":1797170656},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"58584.5537830000"},"individualLimit":null,"spendControlReached":false,"planType":"pro","rateLimitReachedType":null}},"rateLimitResetCredits":{"availableCount":1,"credits":null},"accountId":"[redacted]","rateLimitUpsell":null}`;
 	enum proPush = `{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":70,"windowDurationMins":10080,"resetsAt":1797170656},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"58584.5537830000"},"individualLimit":null,"spendControlReached":null,"planType":"pro","rateLimitReachedType":null}`;

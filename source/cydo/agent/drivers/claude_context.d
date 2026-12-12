@@ -5,7 +5,7 @@ import std.algorithm : canFind;
 import std.string : startsWith;
 import std.sumtype : SumType, match;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
 import cydo.foundation.owned_string_set : OwnedStringSet, ownedString;

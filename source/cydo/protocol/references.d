@@ -1,6 +1,6 @@
 module cydo.protocol.references;
 
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
 import cydo.protocol.context_order : ContextTarget;

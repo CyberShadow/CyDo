@@ -13,7 +13,7 @@ import std.range : empty;
 import std.string : representation, split, strip, toLower;
 import std.typecons : Nullable;
 
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
 import cydo.protocol : GitChangedFile, GitChangeStatus, GitCommitView, GitDiffHunk, GitFileDiff,
 	GitFileDiffKind, GitFileTexts, GitMessageReference, GitPerson, GitCommitSubjectsRequest, GitCommitSubjects,

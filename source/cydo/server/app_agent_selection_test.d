@@ -29,7 +29,7 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
 import ae.sys.timing : setInterval, TimerTask;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -2117,7 +2117,7 @@ unittest
 unittest
 {
 	import ae.utils.jsonrpc : JsonRpcResponse;
-	import ae.utils.serialization.store : SerializedObject;
+	import cydo.foundation.json : SerializedObject;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
 	import cydo.agent.drivers.codex.rpc : ThreadStartResult;
 	import std.conv : to;

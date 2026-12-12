@@ -5,7 +5,7 @@ module cydo.agent.drivers.codex.history;
 import std.exception : enforce;
 
 import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcResponse;
-import ae.utils.json : JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.contract : DriverHistory;
@@ -275,7 +275,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 
 private bool isTurnStop(string translated)
 {
-	import ae.utils.json : JSONPartial;
+	import cydo.foundation.json : JSONPartial;
 
 	@JSONPartial static struct Probe { string type; }
 	return translatedEventAs!Probe(translated).type == "turn/stop";
@@ -283,7 +283,7 @@ private bool isTurnStop(string translated)
 
 version (unittest)
 {
-	import ae.utils.json : JSONOptional, JSONPartial;
+	import cydo.foundation.json : JSONOptional, JSONPartial;
 
 	import cydo.agent.drivers.codex.history_fixtures;
 
@@ -853,7 +853,7 @@ unittest
 @("Session history pages through descendant threads after turns and items")
 unittest
 {
-	import ae.utils.json : JSONFragment, JSONPartial;
+	import cydo.foundation.json : JSONFragment, JSONPartial;
 	import cydo.agent.drivers.codex.thread_items_fixtures : coldDescendantsCapture;
 	import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 	import cydo.foundation.text.jsonl : jsonlRows;

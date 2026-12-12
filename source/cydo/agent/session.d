@@ -4,7 +4,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment;
+import cydo.foundation.json : JSONFragment;
 import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;

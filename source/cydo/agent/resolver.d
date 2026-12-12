@@ -161,7 +161,7 @@ Agent tryCreateConfiguredAgent(const ref CydoConfig config, string agentName)
 
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent, TurnResultEvent;
 
 	CydoConfig config;

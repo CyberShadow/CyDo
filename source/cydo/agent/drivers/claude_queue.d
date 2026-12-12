@@ -100,7 +100,7 @@ import cydo.foundation.text.jsonl : jsonlRows, JsonlRowDigest, jsonlRowDigest;
 
 public import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 enum ClaudeQueueOutcomeKind
 {
@@ -1268,7 +1268,7 @@ unittest
 unittest
 {
 	import std.array : join;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	string enqueue(string text)
 	{
@@ -1522,7 +1522,7 @@ unittest
 {
 	import std.array : join;
 	import std.string : split;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	enum intro = `{"type":"user","version":"2.1.330","message":{"content":"initial"}}`;
 	enum histories = q"HISTORIES
@@ -1575,7 +1575,7 @@ unittest
 {
 	import std.array : join;
 	import std.string : split;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	void check(string version_, string records, ClaudeQueueOutcome[int] expected)
 	{

@@ -15,7 +15,7 @@ import std.datetime.systime : SysTime;
 
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
@@ -309,7 +309,7 @@ class ResourceHistoryReplay
 
 	bool recordRow(string row)
 	{
-		import ae.utils.json : jsonParse;
+		import cydo.foundation.json : jsonParse;
 		@JSONPartial static struct RowIdentity { @JSONOptional string uuid; }
 		auto uuid = jsonParse!RowIdentity(row).uuid;
 		if (uuid.length == 0)
@@ -2894,7 +2894,7 @@ struct TaskData
 unittest
 {
 	import core.exception : AssertError;
-	import ae.utils.json : jsonParse, toJson;
+	import cydo.foundation.json : jsonParse, toJson;
 	import std.exception : assertThrown;
 
 	auto task = TaskData(1, "local", "/tmp");
@@ -3052,7 +3052,7 @@ ItemStartedEvent buildSyntheticUserEvent(string text,
 
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import std.json : parseJSON;
 
 	auto message = SuggestionTraceMessage("suggestion_trace", 7, "2026-11-28T12:00:00-7-1234abcd");
@@ -3645,7 +3645,7 @@ unittest
 {
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.protocol : TaskEventEnvelope, UnconfirmedUserEventEnvelope;
 
 	@JSONPartial static struct Head { string type, item_id; }

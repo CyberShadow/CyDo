@@ -1,6 +1,6 @@
 module cydo.mcp.tool_descriptions;
 
-import ae.utils.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, UserEntryPointDef,
 	ContinuationDef, CreatableTaskDef, WorktreeMode,

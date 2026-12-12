@@ -337,7 +337,7 @@ class PlanUsageService
 version (unittest)
 {
 	import ae.utils.promise : Promise;
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.domain.usage.claude_usage : toPlanUsageReport;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : RateLimitInfo;

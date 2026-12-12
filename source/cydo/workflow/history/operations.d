@@ -2,7 +2,7 @@ module cydo.workflow.history.operations;
 
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONOptional, JSONPartial;
+import cydo.foundation.json : JSONOptional, JSONPartial;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
 import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
@@ -347,7 +347,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import std.json : parseJSON;
 
 	assert(compactionMechanism(AgentDriver.claude).get == CompactionMechanism.claude_command);

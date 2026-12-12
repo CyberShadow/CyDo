@@ -2,7 +2,7 @@ module cydo.workflow.history.user_message_origin;
 
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial;
 
 import cydo.foundation.system.framing : ParsedSystemFraming, tryExtractSubject, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,

@@ -2,7 +2,7 @@ module cydo.workflow.history.copilot_history_test;
 
 version (unittest):
 
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
 import cydo.protocol : ItemStartedEvent, TurnResultEvent;
@@ -63,7 +63,7 @@ unittest
 @("Copilot classifies correction provenance consistently in live output and replay")
 unittest
 {
-	import ae.utils.json : JSONPartial;
+	import cydo.foundation.json : JSONPartial;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessageSubject, wrapKnownSystemMessage;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.protocol : TranslatedEvent, translatedEventHead;
@@ -159,7 +159,7 @@ unittest
 @("An ordinary SYSTEM-framed prompt keeps its existing behavior under a custom keyword")
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.foundation.system.framing : wrapSystemMessage;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.workflow.history.user_message_origin :

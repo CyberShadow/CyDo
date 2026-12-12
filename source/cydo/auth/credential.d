@@ -2,7 +2,7 @@ module cydo.auth.credential;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import ae.utils.json : JSONName;
+import cydo.foundation.json : JSONName;
 import std.typecons : Nullable;
 
 private enum credentialVersion = 1;
@@ -62,7 +62,7 @@ bool verifyPassword(const(char)[] password, const ref PasswordCredential credent
 
 Nullable!PasswordCredential loadCredential(string path = credentialPath())
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import core.stdc.errno : ENOENT;
 	import std.algorithm : all;
 	import std.ascii : isHexDigit;
@@ -93,7 +93,7 @@ Nullable!PasswordCredential loadCredential(string path = credentialPath())
 
 void saveCredential(const ref PasswordCredential credential, string path = credentialPath())
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import core.sys.posix.stdlib : mkstemp;
 	import core.sys.posix.sys.stat : fchmod;
 	import core.sys.posix.unistd : fsync;
@@ -169,7 +169,7 @@ unittest // A saved credential is private and round-trips unchanged.
 
 unittest // Loading distinguishes a missing credential from an invalid file.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import std.exception : assertThrown;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;

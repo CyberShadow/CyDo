@@ -7,7 +7,7 @@ import std.typecons : Nullable;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, TaskAgent, TaskAgentUnavailable;
@@ -520,7 +520,7 @@ unittest
 
 unittest // An unknown task gets one reply with a diagnostic for each preview.
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.foundation.testing.websocket : TestWebSocket;
 	import cydo.protocol : TaskPromptPreview, TaskPromptsMessage, WsMessage;
 	import cydo.domain.tasks.model : TaskData;

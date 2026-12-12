@@ -1,7 +1,7 @@
 module cydo.agent.drivers.pi;
 
 import ae.sys.file : realPath;
-import ae.utils.json : JSONPartial, toJson;
+import cydo.foundation.json : JSONPartial, toJson;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 import cydo.agent.contract;
@@ -387,7 +387,7 @@ final class PiAgent : Agent
 @("Pi isolates RPC and print launches while resuming by registered path")
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.foundation.testing : TestDir;
 	import std.algorithm.searching : startsWith;
 	import std.file : readText, write;
@@ -436,7 +436,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.agent.session : EndMode;
 	import cydo.foundation.testing : HangGuard, TestDir;
 	import cydo.protocol : SessionInitEvent;
@@ -572,7 +572,7 @@ unittest
 @("Pi MCP bridge distinguishes late cancelled replies from unknown responses")
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.foundation.testing : externalTestsEnabled, hangTimeout, TestDir;
 	import std.conv : octal;
 	import std.file : setAttributes, write;

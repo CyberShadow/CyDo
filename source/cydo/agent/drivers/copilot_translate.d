@@ -2,7 +2,7 @@ module cydo.agent.drivers.copilot_translate;
 
 import std.algorithm : any, canFind, startsWith;
 import std.typecons : Nullable;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session : AgentSubmissionReceipt;

@@ -11,9 +11,9 @@ import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection, onNextTick;
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher,
 	RPCFlatten, RPCName, RPCNamedParams;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcRequest, JsonRpcResponse;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : SerializedObject;
 
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;

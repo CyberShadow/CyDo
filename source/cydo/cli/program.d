@@ -17,7 +17,7 @@ import ae.net.ssl.openssl;
 import ae.sys.data : Data, setGCThreshold;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -330,7 +330,7 @@ static:
 	{
 		import core.stdc.stdlib : exit;
 		import std.stdio : stdout;
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		import cydo.workflow.git_view : readGitCommitView, sandboxGitPath;
 
 		initializeProcessSignals();
@@ -355,7 +355,7 @@ static:
 		import core.stdc.stdlib : exit;
 		import std.exception : enforce;
 		import std.stdio : stdout;
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		import cydo.workflow.git_view : GitCommitFileQuery, readGitFileDiff, sandboxGitPath;
 
 		initializeProcessSignals();
@@ -379,7 +379,7 @@ static:
 	{
 		import core.stdc.stdlib : exit;
 		import std.stdio : stdout;
-		import ae.utils.json : jsonParse, toJson;
+		import cydo.foundation.json : jsonParse, toJson;
 		import cydo.workflow.git_view : GitSubjectsCommand, GitSubjectsCommandReference,
 			readGitSubjects, sandboxGitPath;
 
@@ -735,7 +735,7 @@ static:
 
 		import std.file : exists, readText;
 		import std.path : buildPath;
-		import ae.utils.json : jsonParse;
+		import cydo.foundation.json : jsonParse;
 		import cydo.agent.contract : Agent;
 		import std.string : splitLines;
 		import cydo.runtime.launch.sandbox : prepareProcessLaunch;

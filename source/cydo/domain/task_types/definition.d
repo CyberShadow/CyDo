@@ -3375,7 +3375,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 
 	auto inherited = TaskTypeDef(name: "worker", prompt_template: "prompt.md",
 		system_prompt_template: "role.md");

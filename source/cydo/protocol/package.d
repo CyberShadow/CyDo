@@ -1,8 +1,8 @@
 module cydo.protocol;
 
 import std.typecons : Nullable;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, jsonParse, toJson;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : SerializedObject;
 import ae.utils.time.types : AbsTime;
 
 struct TSType
@@ -625,7 +625,7 @@ struct TaskReloadMessage
 
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import std.json : parseJSON;
 
 	auto exit = parseJSON(toJson(TaskReloadMessage(tid: 7, reason: TaskReloadReason.exit)));
@@ -2529,7 +2529,7 @@ struct QuestionResult
 /// Structured content of an "answered"/"delivered" MCP result for Ask/Answer tools.
 struct AnswerResult
 {
-	import ae.utils.json : JSONOptional;
+	import cydo.foundation.json : JSONOptional;
 
 	string status;
 	int tid;
@@ -2635,7 +2635,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	auto boundary = HistoryBoundary("anchor", HistoryBoundaryKind.user, "checkpoint");
 	auto replacement = toJson(TaskHistoryBoundaryReplacedEnvelope("task_history_boundary_replaced", 7, 4, 9,
 		JSONFragment(`{"type":"item/started","item_type":"user_message","history_boundary":` ~ toJson(boundary) ~ `}`)));

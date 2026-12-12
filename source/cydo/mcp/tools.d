@@ -3,7 +3,7 @@ module cydo.mcp.tools;
 
 import cydo.protocol : CydoItemEnrichedEvent, AskQuestion, AskUserQuestionAnswers, Description;
 
-import ae.utils.json : JSONFragment;
+import cydo.foundation.json : JSONFragment;
 import cydo.mcp : McpName, McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : TaskResult;
 
@@ -336,7 +336,7 @@ class CydoToolsImpl : CydoTools
 
 	McpResult createTasks(TaskSpec[] tasks)
 	{
-		import ae.utils.json : JSONFragment, toJson;
+		import cydo.foundation.json : JSONFragment, toJson;
 		import ae.utils.promise : Promise;
 		import ae.utils.promise.await : await;
 		import std.array : join;
@@ -464,7 +464,7 @@ class CydoToolsImpl : CydoTools
 @("subtask eligibility errors take precedence over the writer preflight")
 unittest
 {
-	import ae.utils.json : jsonParse, toJson;
+	import cydo.foundation.json : jsonParse, toJson;
 	import cydo.mcp.payloads : TaskResult;
 	import std.algorithm.searching : canFind;
 

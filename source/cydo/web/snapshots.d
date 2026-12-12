@@ -8,9 +8,9 @@ import std.logger : warningf;
 import std.regex : matchAll, regex;
 import std.typecons : Nullable;
 
-import ae.utils.json : toJson;
-import ae.utils.serialization.json : JsonOptions, encodeJson = toJson;
-import ae.utils.serialization.serialization : SerializerOptions;
+import cydo.foundation.json : toJson;
+import cydo.foundation.json : JsonOptions, encodeJson;
+import cydo.foundation.json : SerializerOptions;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState;
@@ -312,7 +312,7 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 
 unittest
 {
-	import ae.utils.json : JSONPartial, jsonParse;
+	import cydo.foundation.json : JSONPartial, jsonParse;
 	import core.time : msecs;
 	import std.algorithm : canFind;
 

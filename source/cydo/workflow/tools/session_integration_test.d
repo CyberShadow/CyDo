@@ -16,7 +16,7 @@ import std.path : buildPath;
 import std.json : parseJSON;
 import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
-import ae.utils.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;

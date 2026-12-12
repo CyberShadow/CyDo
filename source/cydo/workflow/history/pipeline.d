@@ -21,7 +21,7 @@ import ae.net.asockets : ConnectionState, onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : as;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
@@ -2317,7 +2317,7 @@ unittest
 {
 	import std.exception : assertThrown;
 	import core.exception : AssertError;
-	import ae.utils.json : JSONFragment, toJson;
+	import cydo.foundation.json : JSONFragment, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 	// pending is absent here: queue-emitted user messages are pending until
@@ -2343,7 +2343,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : JSONFragment, toJson;
+	import cydo.foundation.json : JSONFragment, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TurnStopEvent;
 	import std.exception : assertThrown;
@@ -2376,7 +2376,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : JSONFragment, toJson;
+	import cydo.foundation.json : JSONFragment, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent;
 
@@ -2418,7 +2418,7 @@ unittest
 // does not emit a live replacement frame for a client that has just reset.
 unittest
 {
-	import ae.utils.json : JSONFragment, toJson;
+	import cydo.foundation.json : JSONFragment, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 

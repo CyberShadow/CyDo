@@ -25,7 +25,7 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
 import ae.sys.timing : setInterval, TimerTask;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -2201,7 +2201,7 @@ class App
 
 	package(cydo.server) void sendHistoryReplaySupplementalState(WebSocketAdapter ws, int tid)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 
 		auto td = tid in tasks;
 		assert(td !is null, format!"History replay tail requested for missing task %d"(tid));
@@ -3024,7 +3024,7 @@ class App
 
 	package(cydo.server) void handleDeleteTaskMsg(WsMessage json)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
@@ -4421,7 +4421,7 @@ class App
 
 	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 
 		if (tid !in tasks)
 			return;
@@ -4445,7 +4445,7 @@ class App
 
 	package(cydo.server) void emitTitleGenerationFailure(int tid, string text)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		import cydo.protocol : ProcessStderrEvent;
 
 		ProcessStderrEvent ev;
@@ -4455,13 +4455,13 @@ class App
 
 	private void broadcastTitleUpdate(int tid, string title)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
 	}
 
 	private void broadcastSuggestionTrace(int tid, string traceId)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		clientHub.sendToSubscribed(tid, Data(toJson(
 			SuggestionTraceMessage("suggestion_trace", tid, traceId)).representation));
 	}
@@ -4851,13 +4851,13 @@ class App
 
 	private void broadcastFocusHint(int fromTid, int toTid)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		clientHub.broadcast(toJson(FocusHintMessage("focus_hint", fromTid, toTid)));
 	}
 
 	private void unicastFocusHint(WebSocketAdapter ws, int fromTid, int toTid)
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		clientHub.sendTo(ws, Data(toJson(FocusHintMessage("focus_hint", fromTid, toTid)).representation));
 	}
 }

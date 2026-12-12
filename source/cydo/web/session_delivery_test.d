@@ -17,7 +17,7 @@ import std.file : mkdirRecurse, tempDir;
 import std.path : buildPath;
 import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
-import ae.utils.json : JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;

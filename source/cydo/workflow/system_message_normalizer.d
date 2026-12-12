@@ -2,7 +2,7 @@ module cydo.workflow.system_message_normalizer;
 
 import std.logger : warningf;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, toJson;
 
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName;
 import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,

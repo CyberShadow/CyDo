@@ -1,6 +1,6 @@
 module cydo.protocol.context_order;
 
-import ae.utils.json : JSONOptional, JSONPartial;
+import cydo.foundation.json : JSONOptional, JSONPartial;
 
 import cydo.protocol : TranslatedEvent, translatedEventAs;
 

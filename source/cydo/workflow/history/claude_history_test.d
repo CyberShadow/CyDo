@@ -2,7 +2,7 @@ module cydo.workflow.history.claude_history_test;
 
 version (unittest):
 
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, killAndAwaitExit;
 import cydo.agent.drivers.claude_queue : ClaudeQueueOutcomeKind, classifyClaudeQueueRecords, claudeTwoSendMergeFixture;
@@ -128,7 +128,7 @@ unittest
 {
 	import cydo.domain.tasks.model : ResourceRunTail;
 	import std.json : parseJSON;
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.agent.contract : HistoryReplay, HistoryTarget, ResourceDiscovery, TaskResource;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.foundation.text.jsonl : jsonlRows;

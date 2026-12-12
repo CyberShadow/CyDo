@@ -26,7 +26,7 @@ string replaceClaudeQueueMessageContent(string content, string target,
 	import std.format : format;
 	import std.range : enumerate;
 
-	import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, toJson;
+	import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, toJson;
 	import cydo.agent.drivers.claude_history_user : claudeQueueObject, claudeQueueProbe, claudeQueueString;
 	import cydo.agent.drivers.claude_queue : ClaudeQueueOutcomeKind, classifyClaudeQueueRecords;
 	import cydo.foundation.text.jsonl : jsonlRows;

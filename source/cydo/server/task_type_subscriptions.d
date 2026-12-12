@@ -4,7 +4,7 @@ import std.string : representation;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : toJson;
+import cydo.foundation.json : toJson;
 
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.foundation.platform.path : canonicalProjectPath;

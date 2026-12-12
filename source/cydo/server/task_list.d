@@ -2,7 +2,7 @@ module cydo.server.task_list;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : toJson;
+import cydo.foundation.json : toJson;
 import std.exception : enforce;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -486,7 +486,7 @@ unittest
 @("Task list sends changed import availability to the connecting socket in its initial list")
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import std.json : parseJSON;
 	import cydo.foundation.testing.websocket : TestWebSocket;
 

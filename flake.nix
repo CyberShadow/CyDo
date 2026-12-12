@@ -509,6 +509,7 @@
               fileset = lib.fileset.unions [
                 ./dub.sdl
                 ./dub.selections.json
+                ./source/cydo/foundation/json.d
                 ./source/cydo/protocol/package.d
                 ./source/cydo/protocol/typescript.d
                 ./source/cydo/agent/protocol_codegen.d

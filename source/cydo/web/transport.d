@@ -22,7 +22,7 @@ import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
 import ae.utils.compression.zlib;
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.foundation.platform.path : existingPathAttributes;

@@ -21,7 +21,7 @@ import std.typecons : Nullable;
 import std.utf : byDchar;
 
 import ae.sys.data : Data;
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;

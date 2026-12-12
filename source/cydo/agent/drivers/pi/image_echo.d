@@ -337,7 +337,7 @@ unittest
 @("Pi echo matching backtracks when a resize note belongs to the image after conversion")
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.agent.drivers.pi.rpc : classify, messageBlocks, Prompt, RecordType;
 	import std.exception : assertThrown;
 	import std.string : lineSplitter;

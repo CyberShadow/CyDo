@@ -106,7 +106,7 @@ version (unittest)
 	import std.string : representation;
 	import ae.sys.data : Data;
 	import ae.utils.array : as;
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.domain.tasks.model : Watermark, extractEventFromEnvelope;
 	import cydo.workflow.history.operations : HistoryBoundaryEvent;
 
@@ -348,7 +348,7 @@ unittest
 	import std.algorithm : sort, uniq;
 	import std.array : array;
 	import std.format : format;
-	import ae.utils.json : JSONFragment, JSONPartial;
+	import cydo.foundation.json : JSONFragment, JSONPartial;
 	import cydo.protocol : Base;
 
 	@JSONPartial static struct Frame

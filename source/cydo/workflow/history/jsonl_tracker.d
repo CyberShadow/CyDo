@@ -272,7 +272,7 @@ struct JsonlTracker
 		string raw = null, int sourceLine = 0,
 		bool registeredLocal = false)
 	{
-		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial;
+		import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial;
 		import cydo.protocol : translatedEventAs;
 		@JSONPartial static struct Probe { string type; @JSONOptional string item_type;
 			@JSONOptional JSONFragment uuid; @JSONOptional string item_id;
@@ -349,7 +349,7 @@ struct JsonlTracker
 		if (td is null)
 			return true;
 
-		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+		import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 		import cydo.agent.drivers.claude_history_user :
 			claudeQueueObject, claudeQueueString, partialClaudeQueueString,
 			requireClaudeQueueUuid, isClaudeRootUser;
@@ -1328,7 +1328,7 @@ struct JsonlTracker
 	private void publishClaudeContextRow(int tid, ref ClaudeTranscriptFeed feed,
 		const ref ClassifiedRow input, bool delivered = true)
 	{
-		import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+		import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 		assert(feed.attached);
 		assert(feed.historyGeneration == getTask(tid).history.generation,
 			"Claude transcript feed belongs to a different history generation");
@@ -2848,7 +2848,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.utils.json : JSONPartial, jsonParse, toJson;
+	import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 	import std.algorithm : canFind;
 	import std.array : join;
 	import std.file : write;
@@ -4358,7 +4358,7 @@ unittest
 version (unittest)
 private void recordTestContextPublication(ref TaskData task, TranslatedEvent[] events)
 {
-	import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+	import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 	@JSONPartial static struct Identity
 	{
 		string type;
@@ -5087,7 +5087,7 @@ unittest
 @("Claude indexed assistant with malformed content rejects the tracker generation")
 unittest
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import std.algorithm : canFind;
 
 	foreach (content; ["null", "true", "42", "{}"])
@@ -5779,7 +5779,7 @@ unittest
 {
 	import cydo.protocol : ItemStartedEvent, TurnResultEvent;
 	import std.conv : to;
-	import ae.utils.json : jsonParse, toJson;
+	import cydo.foundation.json : jsonParse, toJson;
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
 

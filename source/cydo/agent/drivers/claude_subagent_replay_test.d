@@ -2,7 +2,7 @@ module cydo.agent.drivers.claude_subagent_replay_test;
 
 version (unittest)
 {
-	import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+	import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 	import cydo.agent.contract : HistoryReplay, HistoryTarget;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.foundation.text.jsonl : jsonlRows;

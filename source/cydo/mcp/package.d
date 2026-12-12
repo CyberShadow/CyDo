@@ -31,7 +31,7 @@ struct McpResult
 	}
 }
 
-import ae.utils.json : JSONFragment;
+import cydo.foundation.json : JSONFragment;
 
 /// Cancellation signal for a single dispatched tool call.
 /// A disconnect can cancel the token after the handler has produced its result.

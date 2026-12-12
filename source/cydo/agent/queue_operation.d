@@ -1,6 +1,6 @@
 module cydo.agent.queue_operation;
 
-import ae.utils.json : JSONPartial;
+import cydo.foundation.json : JSONPartial;
 
 /// Claude queue rows are session-level bookkeeping. Only the parsed
 /// top-level type determines membership, including both wire spellings.
@@ -12,7 +12,7 @@ package(cydo) bool isQueueOperationType(string type)
 /// Check the top-level event type without looking inside message content.
 bool parseQueueOperation(string line, out QueueOperationProbe probe)
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	try
 	{
 		probe = jsonParse!QueueOperationProbe(line);

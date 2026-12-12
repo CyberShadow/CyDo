@@ -10,7 +10,7 @@ import std.exception : enforce;
 import std.logger : tracef, warningf;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 

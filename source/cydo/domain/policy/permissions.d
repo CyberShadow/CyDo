@@ -3,7 +3,7 @@ module cydo.domain.policy.permissions;
 import core.time : Duration;
 import std.logger : warningf;
 
-import ae.utils.json : JSONFragment, toJson;
+import cydo.foundation.json : JSONFragment, toJson;
 
 import cydo.protocol : PermissionAllow, PermissionDeny;
 

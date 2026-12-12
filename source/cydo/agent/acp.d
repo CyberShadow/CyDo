@@ -8,10 +8,10 @@ import std.typecons : Nullable;
 import ae.net.asockets : DisconnectType, IConnection, LineBufferedAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : asBytes;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : SerializedObject;
 
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode,
 	ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;

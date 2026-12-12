@@ -280,7 +280,7 @@ unittest // An exit notification waits for every earlier barrier and event.
 
 unittest // Output and actions enqueued by a held action follow the queued tail.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto output = new SessionOutput;
@@ -305,7 +305,7 @@ unittest // Output and actions enqueued by a held action follow the queued tail.
 
 unittest // A nested publish waits for the action to return.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	auto output = new SessionOutput;
 	string[] order;
@@ -330,7 +330,7 @@ unittest // An idle action runs before whenIdle returns.
 
 unittest // Output queued after an idle request still runs before it.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto output = new SessionOutput;
@@ -350,7 +350,7 @@ unittest // Output queued after an idle request still runs before it.
 
 unittest // Repeated requests run once after both barriers commit.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto output = new SessionOutput;
@@ -376,7 +376,7 @@ unittest // Repeated requests run once after both barriers commit.
 
 unittest // A sink requesting an idle action returns before the action runs.
 {
-	import ae.utils.json : toJson;
+	import cydo.foundation.json : toJson;
 
 	auto output = new SessionOutput;
 	string[] order;

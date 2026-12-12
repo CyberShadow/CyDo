@@ -6,7 +6,7 @@ import std.string : representation;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
@@ -367,7 +367,7 @@ bool isCompactionReminderSteerFailureEvent(P)(const ref P probe)
 @("compaction triggers use the translated event type and status")
 unittest
 {
-	import ae.utils.json : JSONOptional;
+	import cydo.foundation.json : JSONOptional;
 
 	@JSONPartial static struct Probe
 	{
@@ -405,7 +405,7 @@ unittest
 
 version (unittest)
 {
-	import ae.utils.json : JSONFragment, JSONOptional;
+	import cydo.foundation.json : JSONFragment, JSONOptional;
 
 	import cydo.foundation.testing.websocket : TestWebSocket;
 	import cydo.server.runtime_state : RuntimeStateHost;

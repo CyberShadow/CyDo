@@ -4,7 +4,7 @@ version (unittest):
 
 import std.typecons : Nullable;
 
-import ae.utils.json : jsonParse;
+import cydo.foundation.json : jsonParse;
 
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.agent.drivers.codex : CodexAgent;

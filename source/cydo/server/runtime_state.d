@@ -550,7 +550,7 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 
 unittest // Reload reuses, replaces, removes, and adds agents according to the candidate.
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.protocol : ItemStartedEvent, translatedEventHead;
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
@@ -653,7 +653,7 @@ unittest // Reload reports changes to effective auth lifetime.
 
 unittest // Server status reflects the host, loaded config, and current HEIC converter.
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
 	import cydo.protocol : ServerStatusMessage;

@@ -3,7 +3,7 @@ module cydo.agent.drivers.claude_history_user;
 
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 import cydo.foundation.owned_string_set : ownedString;
 import cydo.protocol : ContentBlock, LocalCommandRecovery, LocalCommandRecoveryRole;
 
@@ -105,7 +105,7 @@ private string legacyCommandInvocation(string text)
 
 		void handle(V)(V value)
 		{
-			import ae.utils.serialization.serialization : isProtocolArray;
+			import cydo.foundation.json : isProtocolArray;
 
 			static if (isProtocolArray!V)
 			{
@@ -132,8 +132,8 @@ private string legacyCommandInvocation(string text)
 
 		void handle(V)(V value)
 		{
-			import ae.utils.serialization.json : jsonCustomDeserializer;
-			import ae.utils.serialization.serialization : isProtocolField, isProtocolMap;
+			import cydo.foundation.json : jsonCustomDeserializer;
+			import cydo.foundation.json : isProtocolField, isProtocolMap;
 
 			static if (isProtocolMap!V)
 				value.reader(&this);

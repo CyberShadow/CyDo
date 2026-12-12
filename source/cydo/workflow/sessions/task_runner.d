@@ -17,7 +17,7 @@ import std.logger : infof, tracef, warningf;
 import std.typecons : Nullable, Rebindable, rebindable;
 
 import ae.net.asockets : onNextTick, socketManager;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
@@ -8730,7 +8730,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import configy.attributes : SetInfo;
 	import cydo.runtime.config : AgentConfig;
 
@@ -8757,7 +8757,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import configy.attributes : SetInfo;
 	import cydo.runtime.config : AgentConfig;
 
@@ -8777,7 +8777,7 @@ unittest
 
 unittest // Only launches that render developer prompts check the stored role template.
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import configy.attributes : SetInfo;
 	import std.file : mkdirRecurse, write;
 

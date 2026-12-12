@@ -11,7 +11,7 @@ import std.format : format;
 import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, expandTilde;
 import std.typecons : Nullable;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;

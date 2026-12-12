@@ -7,7 +7,7 @@ version (unittest)
 	import std.typecons : Nullable;
 
 	import ae.net.http.websocket : WebSocketAdapter;
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 
 	import cydo.agent.contract : Agent;
 	import cydo.protocol : HistoryOperations;
@@ -22,7 +22,7 @@ import std.exception : enforce;
 import std.datetime : Clock;
 import std.logger : tracef;
 
-import ae.utils.json : toJson;
+import cydo.foundation.json : toJson;
 import ae.utils.time.types : AbsTime;
 
 import cydo.mcp : ToolCallCancellation;
@@ -245,7 +245,7 @@ final class LiveToolCalls
 
 version (unittest) private final class LiveToolCallsFixture
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 
 	ulong generation = 1;
 	CydoItemEnrichedEvent[][int] events;

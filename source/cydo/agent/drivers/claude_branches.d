@@ -13,7 +13,7 @@ module cydo.agent.drivers.claude_branches;
 
 import std.exception : enforce;
 
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
 import cydo.protocol : HistoryBoundaryKind;
 
@@ -40,8 +40,8 @@ package struct ClaudeRewindFailure
 
 	void handle(V)(V value)
 	{
-		import ae.utils.serialization.json : jsonCustomDeserializer;
-		import ae.utils.serialization.serialization : isProtocolField, isProtocolMap;
+		import cydo.foundation.json : jsonCustomDeserializer;
+		import cydo.foundation.json : isProtocolField, isProtocolMap;
 		import cydo.agent.drivers.claude_history_user : claudeHistoryValueKind;
 
 		static if (isProtocolMap!V)
@@ -260,7 +260,7 @@ struct ClaudeAppendUndo
 
 	string marker(string sessionId) const
 	{
-		import ae.utils.json : toJson;
+		import cydo.foundation.json : toJson;
 		import std.typecons : Nullable;
 
 		static struct Marker
@@ -287,7 +287,7 @@ struct ClaudeAppendUndo
 ClaudeAppendUndo classifyClaudeUndo(string content, string anchor, HistoryBoundaryKind boundary,
 	scope bool delegate(string, int, string) matches)
 {
-	import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+	import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser, isCanonicalClaudeQueueUuid;
 	import std.range : enumerate;
 

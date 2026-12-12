@@ -1,7 +1,7 @@
 module cydo.protocol.ask_user_question;
 
-import ae.utils.json : JSONFragment, jsonParse;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : JSONFragment, jsonParse;
+import cydo.foundation.json : SerializedObject;
 import cydo.protocol : AskAnswerData, AskOptionData, AskQuestionData, AskString;
 import std.algorithm : countUntil, startsWith;
 import std.utf : byCodeUnit;

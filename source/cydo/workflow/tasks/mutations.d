@@ -21,7 +21,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
@@ -1925,7 +1925,7 @@ private:
 		import std.ascii : isWhite;
 		import std.json : JSONType, JSONValue, parseJSON;
 
-		import ae.utils.serialization.json : JsonParser;
+		import cydo.foundation.json : JsonParser;
 
 		string[] compactLines;
 		auto parser = JsonParser!(immutable char)(input, 0);
@@ -2910,7 +2910,7 @@ unittest
 
 unittest
 {
-	import ae.utils.json : JSONFragment;
+	import cydo.foundation.json : JSONFragment;
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
 	import cydo.domain.storage.persistence : LoadedHistory;
 	import cydo.protocol : TaskEventEnvelope, UnconfirmedUserEventEnvelope;
@@ -2965,7 +2965,7 @@ unittest
 	import std.path : buildPath;
 	import std.process : thisProcessID;
 
-	import ae.utils.json : JSONFragment, JSONPartial;
+	import cydo.foundation.json : JSONFragment, JSONPartial;
 	import ae.utils.promise : resolve;
 
 	import cydo.agent.contract : SessionConfig;

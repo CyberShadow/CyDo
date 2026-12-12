@@ -18,7 +18,7 @@ import std.math : isNaN;
 import std.typecons : Nullable;
 
 import ae.sys.file : realPath;
-import ae.utils.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
+import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
@@ -178,7 +178,7 @@ class ClaudeCodeAgent : Agent
 
 	string extractResultText(string line)
 	{
-		import ae.utils.json : JSONPartial;
+		import cydo.foundation.json : JSONPartial;
 
 		@JSONPartial static struct ResultProbe { string type; string result; }
 		auto probe = translatedEventAs!ResultProbe(line);
@@ -3537,7 +3537,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			if (startupFailure_.length > 0)
 				return;
 			import cydo.protocol : makeUnrecognizedEvent;
-			import ae.utils.json : toJson;
+			import cydo.foundation.json : toJson;
 			emitEvent(TranslatedEvent(makeUnrecognizedEvent("non-JSON output"), toJson(rawLine)));
 			return;
 		}
@@ -3862,7 +3862,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		import std.algorithm.searching : endsWith, startsWith;
 		import std.path : baseName, extension, isAbsolute, stripExtension;
 		import std.uuid : UUID;
-		import ae.utils.serialization.serialization : isProtocolArray;
+		import cydo.foundation.json : isProtocolArray;
 
 		@JSONPartial static struct Frame
 		{
@@ -11281,7 +11281,7 @@ unittest
 	string[] missingFields;
 	void checkFields(Probes...)(string type, size_t minimum)
 	{
-		import ae.utils.serialization.serialization : getSerializedName;
+		import cydo.foundation.json : getSerializedName;
 
 		auto fields = stdoutMessageFields.get(type, null);
 		assert(fields.length >= minimum, "too few fields in Claude stdout " ~ type ~ " schemas");

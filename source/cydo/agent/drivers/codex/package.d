@@ -17,10 +17,10 @@ import std.typecons : Nullable;
 import ae.sys.data : Data;
 import ae.sys.timing : setTimeout, TimerTask;
 import ae.utils.time.types : AbsTime;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial,
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial,
 	jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : SerializedObject;
 
 package(cydo) alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;

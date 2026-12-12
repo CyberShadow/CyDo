@@ -3,7 +3,7 @@ module cydo.workflow.history.codex_history_test;
 version (unittest):
 
 import ae.sys.data : Data;
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 
 import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, SessionConfig;

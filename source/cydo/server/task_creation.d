@@ -6,7 +6,7 @@ import std.string : representation;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : isPoolName, isSelectableAgentName, resolveTaskAgentPolicy;
@@ -410,7 +410,7 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 
 unittest // Browser creation refusals report the error without creating a task.
 {
-	import ae.utils.json : JSONFragment;
+	import cydo.foundation.json : JSONFragment;
 	import cydo.foundation.testing.websocket : TestWebSocket;
 	import cydo.runtime.config : WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;

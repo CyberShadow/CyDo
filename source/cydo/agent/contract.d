@@ -6,7 +6,7 @@ import std.path : isAbsolute;
 import std.stdio : File;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONOptional;
+import cydo.foundation.json : JSONFragment, JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 

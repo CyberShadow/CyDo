@@ -9,7 +9,7 @@ import std.string : representation, strip;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : toJson;
+import cydo.foundation.json : toJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent;
@@ -40,7 +40,7 @@ import cydo.workflow.tools.backend : taskTypeChangeResetReasons;
 
 version (unittest)
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.agent.resolver : resolveTaskAgentName;
 	import cydo.domain.task_types.definition : WorktreeMode;
 	import cydo.runtime.config : AgentConfig;

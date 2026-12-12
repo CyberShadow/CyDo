@@ -4,7 +4,7 @@ import core.time : MonoTime;
 import std.math : fabs;
 import std.typecons : Nullable;
 
-import ae.utils.json : toJson;
+import cydo.foundation.json : toJson;
 
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageRow, PlanUsageStatus, validate;
 import cydo.protocol : AgentUsageMeasureMessage, AgentUsageMessage, AgentUsageRowMessage;
@@ -289,7 +289,7 @@ private AgentUsageMessage buildAgentUsageMessage(string agent, ref AgentUsage st
 
 version (unittest)
 {
-	import ae.utils.json : jsonParse;
+	import cydo.foundation.json : jsonParse;
 	import cydo.domain.usage.claude_usage : ClaudeUsageReport, toPlanUsageReport;
 	import cydo.protocol : RateLimitInfo;
 

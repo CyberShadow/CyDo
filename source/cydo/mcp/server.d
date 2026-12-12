@@ -24,10 +24,10 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.timing : setInterval, TimerTask;
 import ae.utils.array : asBytes;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, toJson, jsonParse, JSONPartial;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, toJson, jsonParse, JSONPartial;
 import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, resolve;
-import ae.utils.serialization.store : SerializedObject;
+import cydo.foundation.json : SerializedObject;
 
 private alias SO = SerializedObject!(immutable char);
 
@@ -69,8 +69,8 @@ final class McpStdioConnection : ConnectionAdapter
 	override void onReadData(Data data)
 	{
 		import ae.utils.array : as;
-		import ae.utils.serialization.json : JsonParser;
-		import ae.utils.serialization.serialization : isProtocolArray;
+		import cydo.foundation.json : JsonParser;
+		import cydo.foundation.json : isProtocolArray;
 
 		static struct RootKind
 		{
@@ -821,7 +821,7 @@ struct BackendToolCall
 
 struct ServerInfo
 {
-	import ae.utils.serialization.json : JSONName;
+	import cydo.foundation.json : JSONName;
 	string name;
 	@JSONName("version") string version_;
 }

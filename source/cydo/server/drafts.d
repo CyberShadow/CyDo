@@ -9,7 +9,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : DisconnectType;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.storage.persistence : draftHash, logDraftWrite;
 import cydo.domain.tasks.model : TaskData;
@@ -144,7 +144,7 @@ final class DraftSync
 // The pinned decoder supplies defaults for omitted struct fields.
 private T parsePromptDraft(T)(JSONFragment draft)
 {
-	import ae.utils.serialization.serialization : getSerializedName;
+	import cydo.foundation.json : getSerializedName;
 	import std.json : JSONOptions, JSONType, JSONValue, parseJSON;
 	import std.traits : FieldNameTuple;
 

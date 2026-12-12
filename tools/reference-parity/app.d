@@ -3,7 +3,7 @@ import std.file : dirEntries, SpanMode;
 import std.stdio : File, stderr, writeln;
 import std.string : chomp;
 
-import ae.utils.json;
+import cydo.foundation.json;
 import std.json : JSONOptions, parseJSON;
 import cydo.protocol : Base;
 import cydo.protocol.references : ReferenceIndex;
