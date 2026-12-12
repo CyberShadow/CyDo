@@ -210,8 +210,9 @@ export function replayReferenceRecorder(configuredDriver = "") {
   const checker = createWireReferenceChecker(configuredDriver);
 
   return {
-    emit(event: AgnosticEvent, seq: number) {
+    emit(event: AgnosticEvent, seq: number, ask?: HistoryReferences["ask"]) {
       const references = recorder.emit(event, seq);
+      const published = ask === undefined ? references : { ...references, ask };
       checker.check({
         seq,
         event,
@@ -222,8 +223,8 @@ export function replayReferenceRecorder(configuredDriver = "") {
         echo_pending: references?.echoPending,
         confirmed_bases: references?.confirmedBases,
       });
-      capture?.(seq, { event }, references);
-      return references;
+      capture?.(seq, { event }, published);
+      return published;
     },
     recordReceipt(seq: number, receipt: Receipt) {
       const base = recorder.recordReceipt(seq, receipt);

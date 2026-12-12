@@ -1,7 +1,8 @@
 module cydo.protocol.references;
 
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse;
-import cydo.protocol : Base;
+import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.protocol : AskData, AskString, AskQuestionData, Base;
+import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
 import cydo.protocol.context_order : ContextTarget;
 import std.algorithm : canFind, sort, startsWith;
 import std.container.rbtree : RedBlackTree;
@@ -45,7 +46,9 @@ static assert(EventFacts.sizeof == 2);
     string type, item_type, item_id, tool_use_id, task_id, run_id;
     Nullable!string parent_tool_use_id;
     string uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
-    string consumed_as, agent, setup_anchor;
+    string consumed_as, agent, setup_anchor, name, tool_server;
+    JSONFragment input, content, tool_result;
+    bool is_error;
     ContextTarget owner;
     NoticeProbe notice;
     bool pending, is_replay, is_sidechain, is_meta, is_synthetic, native_uuid_ambiguous;
@@ -160,6 +163,8 @@ struct ReferenceIndex
     {
         size_t seq, row;
         bool tool;
+        AskTool ask;
+        Nullable!(AskQuestionData[]) questions;
     }
 
     private struct AssistantRow
@@ -540,6 +545,13 @@ struct ReferenceIndex
         return missing;
     }
 
+    private void commitAskInput(ref Item item, JSONFragment input, ref Base base)
+    {
+        item.questions = decodeAskQuestions(input);
+        if (!item.questions.isNull)
+            base.ask = JSONFragment(toJson(AskData(questions: item.questions)));
+    }
+
     private int commitEvent(size_t seq, Probe e, ref Base base)
     {
         auto key = RunKey(e.task_id, e.run_id);
@@ -597,8 +609,13 @@ struct ReferenceIndex
                 if (!stream) assistantRows[row] = AssistantRow(scopeId: parent);
                 auto blocks = &assistantRows[row].blocks;
                 auto prior = e.item_id in *blocks;
-                items[e.item_id] = prior ? *prior
-                    : ((*blocks)[e.item_id] = Item(seq, row, e.item_type == "tool_use"));
+                Item item = prior ? *prior : Item(seq, row, e.item_type == "tool_use");
+                if (!prior && item.tool)
+                    item.ask = askTool(e.name, e.tool_server,
+                        sessionDriver.length ? sessionDriver : configuredDriver);
+                if (item.ask != AskTool.none && e.input.json.length && e.input.json != "null")
+                    commitAskInput(item, e.input, base);
+                (*blocks)[e.item_id] = items[e.item_id] = item;
                 base.row = cast(int) row;
                 return prior ? cast(int) prior.seq : absent;
             case "item/abandoned":
@@ -619,9 +636,30 @@ struct ReferenceIndex
                     return cast(int) item.seq;
                 }
                 return missing;
-            case "item/delta":
             case "item/completed":
+                if (auto item = e.item_id in items)
+                {
+                    if (item.ask != AskTool.none && e.input.json.length && e.input.json != "null")
+                    {
+                        commitAskInput(*item, e.input, base);
+                        assistantRows[item.row].blocks[e.item_id] = *item;
+                    }
+                    return cast(int) item.seq;
+                }
+                return missing;
             case "item/result":
+                if (auto item = e.item_id in items)
+                {
+                    if (!item.questions.isNull && !e.is_error)
+                    {
+                        Nullable!AskString comment;
+                        auto answers = decodeAskAnswers(item.ask, item.questions.get, e.content, e.tool_result, comment);
+                        base.ask = JSONFragment(toJson(AskData(answers: nullable(answers), comment: comment)));
+                    }
+                    return cast(int) item.seq;
+                }
+                return missing;
+            case "item/delta":
             case "item/denied":
             case "item/permission":
                 if (auto item = e.item_id in items) return cast(int) item.seq;
@@ -1008,6 +1046,111 @@ unittest
     assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","agent_acked":true,"native_uuid":"native"}`).base == Base(0));
     assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","parent_tool_use_id":"","uuid":"native"}}`).base
         == Base(Base.missing));
+}
+
+@("Shared AskUserQuestion vectors publish data on the input commit and result")
+unittest
+{
+    import std.json : JSONOptions, parseJSON;
+
+    static struct Expected
+    {
+        JSONFragment questions, answers, comment;
+    }
+
+    static struct Vector
+    {
+        string name, driver;
+        JSONFragment[] events;
+        Expected expected;
+    }
+
+    foreach (vector; jsonParse!(Vector[])(import("ask-user-question-vectors.json"))
+        ~ jsonParse!(Vector[])(import("ask-comment-vectors.json")))
+    {
+        auto index = ReferenceIndex(vector.driver);
+        foreach (seq, event; vector.events)
+        {
+            auto probe = jsonParse!Probe(event.json);
+            auto actual = index.commit(seq, `{"event":` ~ event.json ~ "}").base.ask;
+            string expected;
+            if ((probe.type == "item/started" || probe.type == "item/completed")
+                && probe.input.json.length && vector.expected.questions.json.length)
+                expected = `{"questions":` ~ vector.expected.questions.json ~ "}";
+            if (probe.type == "item/result" && vector.expected.answers.json.length)
+                expected = `{"answers":` ~ vector.expected.answers.json
+                    ~ (vector.expected.comment.json.length ? `,"comment":` ~ vector.expected.comment.json : "") ~ "}";
+            assert((actual.json.length > 0) == (expected.length > 0), vector.name ~ " " ~ probe.type);
+            if (expected.length)
+                assert(parseJSON(actual.json, JSONOptions.strictParsing).toString() ==
+                    parseJSON(expected, JSONOptions.strictParsing).toString(), vector.name ~ " " ~ probe.type ~ ": " ~ actual.json);
+        }
+    }
+}
+
+@("New history items publish ask data according to the shared identity table")
+unittest
+{
+    static struct Case { string name, server, driver, expected; }
+    foreach (test; jsonParse!(Case[])(import("ask-identity-vectors.json")))
+    {
+        auto index = ReferenceIndex(test.driver);
+        auto event = `{"event":{"type":"item/started","item_type":"tool_use","item_id":"ask","name":`
+            ~ toJson(test.name) ~ `,"tool_server":` ~ toJson(test.server ? test.server : "")
+            ~ `,"input":{"questions":[]}}}`;
+        auto expected = test.expected == "none" ? "" : `{"questions":[]}`;
+        assert(index.commit(0, event).base.ask.json == expected);
+
+        auto fallback = !test.driver.length ? "" : test.driver == "claude" ? "codex" : "claude";
+        auto explicitDriver = ReferenceIndex(fallback);
+        explicitDriver.commit(0, `{"event":{"type":"session/init","agent":` ~ toJson(test.driver) ~ "}}");
+        assert(explicitDriver.commit(1, event).base.ask.json == expected);
+    }
+}
+
+@("Ask data follows the original item and each input commit")
+unittest
+{
+    enum input = `{"questions":[{"question":"Choose","options":[]}]}`;
+    enum start = `{"type":"item/started","item_type":"tool_use","item_id":"ask","name":"AskUserQuestion"`;
+    enum duplicate = `{"type":"item/started","item_type":"text","item_id":"ask","name":"Read","tool_server":"other"`;
+    enum complete = `{"type":"item/completed","item_id":"ask"`;
+    enum result = `{"type":"item/result","item_id":"ask","content":"","tool_result":{"answers":{"Choose":"yes","Replace":"new"}}`;
+    enum questions = input;
+    enum replacement = `{"questions":[{"question":"Replace","options":[]}]}`;
+
+    foreach (update; [duplicate, complete])
+        foreach (newInput; [replacement, `{"questions":false}`, "null", ""])
+        {
+            auto index = ReferenceIndex("claude");
+            Base commit(size_t seq, string event)
+            {
+                return index.commit(seq, `{"event":` ~ event ~ "}").base;
+            }
+            assert(commit(0, start ~ `,"input":` ~ input ~ "}").ask.json == questions);
+            auto updateBase = commit(1, update ~ (newInput.length ? `,"input":` ~ newInput : "") ~ "}");
+            assert(updateBase.primary == 0);
+            assert(updateBase.ask.json == (newInput == replacement ? replacement : ""));
+            assert(!commit(2, result ~ `,"is_error":true}`).ask.json.length);
+            auto answers = commit(3, result ~ "}").ask.json;
+            assert(answers == (newInput == `{"questions":false}` ? ""
+                : newInput == replacement ? `{"answers":[{"joined":"new"}]}` : `{"answers":[{"joined":"yes"}]}`));
+        }
+
+    auto index = ReferenceIndex("codex");
+    assert(!index.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"ask","name":"Read"}}`).base.ask.json.length);
+    index.commit(1, `{"event":{"type":"session/init","agent":"claude"}}`);
+    auto existing = index.commit(2, `{"event":` ~ start ~ `,"tool_server":"cydo","input":` ~ input ~ "}}").base;
+    assert(existing.primary == 0 && !existing.ask.json.length);
+    assert(!index.commit(3, `{"event":` ~ result ~ "}}").base.ask.json.length);
+    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"new","name":"AskUserQuestion","input":` ~ input ~ "}}").base.ask.json == questions);
+    index.commit(5, `{"event":{"type":"session/init","agent":"codex"}}`);
+    auto fresh = index.commit(6, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"later","name":"AskUserQuestion","input":` ~ input ~ "}}").base;
+    assert(fresh.primary == Base.absent && !fresh.ask.json.length);
+    auto existingAsk = index.commit(7, `{"event":{"type":"item/completed","item_id":"new","input":` ~ replacement ~ "}}").base;
+    assert(existingAsk.primary == 4 && existingAsk.ask.json == replacement);
+    auto existingAnswer = index.commit(8, `{"event":{"type":"item/result","item_id":"new","content":"","tool_result":{"answers":{"Replace":"new"}}}}`).base;
+    assert(existingAnswer.primary == 4 && existingAnswer.ask.json == `{"answers":[{"joined":"new"}]}`);
 }
 
 @("Shared user reference streams name the expected row origins")

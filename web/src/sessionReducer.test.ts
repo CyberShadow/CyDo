@@ -1702,7 +1702,7 @@ describe("tracked file edits", () => {
     const initial = makeState();
     let state: TaskState = {
       ...initial,
-      driver: "claude",
+      configuredDriver: "claude",
       sessionInfo: { ...initial.sessionInfo, cwd: "/w" },
     };
     for (const [id, path] of [
@@ -1738,7 +1738,7 @@ describe("tracked file edits", () => {
 
   it("tracks every included Claude Bash edit-diff hunk at result time", () => {
     const started = reduceMessage(
-      { ...makeState(), driver: "claude" },
+      { ...makeState(), configuredDriver: "claude" },
       asEvent({
         type: "item/started",
         item_type: "tool_use",
@@ -1858,7 +1858,7 @@ describe("tracked file edits", () => {
       newLines: 1,
       lines: ["-a", "+b"],
     };
-    let state: TaskState = { ...makeState(), driver: "claude" };
+    let state: TaskState = { ...makeState(), configuredDriver: "claude" };
     state = result(start(state, "created"), "created", {
       files: [{ filePath: "/created", hunks: [hunk], created: true }],
       moreFiles: 0,
@@ -1913,7 +1913,7 @@ describe("tracked file edits", () => {
 
   it("leaves tracked files unchanged when a Bash result has no sidecar", () => {
     const started = reduceMessage(
-      { ...makeState(), driver: "claude" },
+      { ...makeState(), configuredDriver: "claude" },
       asEvent({
         type: "item/started",
         item_type: "tool_use",
@@ -1972,7 +1972,7 @@ describe("tracked file edits", () => {
           }),
         ),
       );
-    let state: TaskState = { ...makeState(), driver: "claude" };
+    let state: TaskState = { ...makeState(), configuredDriver: "claude" };
     state = result(
       start(state, "write", "Write", { file_path: target, content: "a\n" }),
       "write",
@@ -2038,7 +2038,7 @@ describe("tracked file edits", () => {
 
   it("does not silently accept malformed Bash sidecars", () => {
     const started = reduceMessage(
-      { ...makeState(), driver: "claude" },
+      { ...makeState(), configuredDriver: "claude" },
       asEvent({
         type: "item/started",
         item_type: "tool_use",
@@ -2071,7 +2071,7 @@ describe("tracked file edits", () => {
     const state = {
       ...makeState(),
       agentName: "work-codex",
-      driver: "codex",
+      configuredDriver: "codex",
     };
     const next = reduceMessage(
       state,
@@ -2112,7 +2112,7 @@ describe("tracked file edits", () => {
     const state = {
       ...makeState(),
       agentName: "work-codex",
-      driver: "codex",
+      configuredDriver: "codex",
     };
     const next = reduceMessage(
       state,
@@ -2151,7 +2151,7 @@ describe("tracked file edits", () => {
   it("tracks the path offered by View File for competing apply_patch aliases", () => {
     const input = applyPatchCompetingAliases;
     const next = reduceMessage(
-      { ...makeState(), agentName: "work-codex", driver: "codex" },
+      { ...makeState(), agentName: "work-codex", configuredDriver: "codex" },
       asEvent({
         type: "item/started",
         item_type: "tool_use",
@@ -2173,7 +2173,7 @@ describe("tracked file edits", () => {
 
   it("keeps claude Write tracking behavior", () => {
     const started = reduceMessage(
-      { ...makeState(), agentName: "work-claude", driver: "claude" },
+      { ...makeState(), agentName: "work-claude", configuredDriver: "claude" },
       asEvent({
         type: "item/started",
         item_type: "tool_use",

@@ -1,0 +1,417 @@
+[
+  {
+    "name": "notes",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"]}],\"comment\":\"  Remember \\\"East\\\".\\n\"}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "When?",
+          "selectedOptions": ["Now"]
+        }
+      ],
+      "comment": "  Remember \"East\".\n"
+    }
+  },
+  {
+    "name": "empty notes",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"]}],\"comment\":\"\"}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "When?",
+          "selectedOptions": ["Now"]
+        }
+      ],
+      "comment": ""
+    }
+  },
+  {
+    "name": "missing notes",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"]}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "When?",
+          "selectedOptions": ["Now"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "notes without a selected option",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[]}],\"comment\":\"Later\"}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "When?",
+          "selectedOptions": []
+        }
+      ],
+      "comment": "Later"
+    }
+  },
+  {
+    "name": "null notes",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"]}],\"comment\":null}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "non-string notes",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"]}],\"comment\":[\"Later\"]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "notes with invalid custom text",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"When?\",\"selectedOptions\":[\"Now\"],\"customText\":null}],\"comment\":\"Later\"}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "notes with mismatched question",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "notes",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "When?",
+              "header": "Timing",
+              "options": [
+                {
+                  "label": "Now"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "notes"
+      },
+      {
+        "type": "item/result",
+        "item_id": "notes",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Where?\",\"selectedOptions\":[\"Now\"]}],\"comment\":\"Later\"}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "When?",
+          "header": "Timing",
+          "options": [
+            {
+              "label": "Now"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  }
+]

@@ -1,0 +1,2023 @@
+[
+  {
+    "name": "native",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "User has answered your questions"
+          }
+        ],
+        "tool_result": {
+          "answers": {
+            "Which schedule?": "Weekly",
+            "Which regions?": "East, Central, West"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "joined": "East, Central, West"
+        },
+        {
+          "joined": "Weekly"
+        }
+      ]
+    }
+  },
+  {
+    "name": "structured",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question"
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[\"East, Central\",\"West\"]},{\"question\":\"Which schedule?\",\"selectedOptions\":[],\"customText\":\"After\\nreview\"}]}"
+          }
+        ],
+        "tool_result": {
+          "type": "ask_user_question_answers",
+          "answers": [
+            {
+              "question": "Which regions?",
+              "selectedOptions": ["East, Central", "West"]
+            },
+            {
+              "question": "Which schedule?",
+              "selectedOptions": [],
+              "customText": "After\nreview"
+            }
+          ]
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "Which regions?",
+          "selectedOptions": ["East, Central", "West"]
+        },
+        {
+          "question": "Which schedule?",
+          "selectedOptions": [],
+          "customText": "After\nreview"
+        }
+      ]
+    }
+  },
+  {
+    "name": "legacy",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "User has answered your questions: \"Which schedule?\"=\"Weekly\". \"Which regions?\"=\"East, Central, West\"."
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "joined": "East, Central, West"
+        },
+        {
+          "joined": "Weekly"
+        }
+      ]
+    }
+  },
+  {
+    "name": "free-text",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [],
+              "multiSelect": true
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[],\"customText\":\"East only\"}]}"
+          }
+        ],
+        "tool_result": {
+          "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[],\"customText\":\"East only\"}]}",
+          "structuredContent": {
+            "type": "ask_user_question_answers",
+            "answers": [
+              {
+                "question": "Which regions?",
+                "selectedOptions": [],
+                "customText": "East only"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": []
+        }
+      ],
+      "answers": [
+        {
+          "question": "Which regions?",
+          "selectedOptions": [],
+          "customText": "East only"
+        }
+      ]
+    }
+  },
+  {
+    "name": "whitespace",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[],\"customText\":\" \\t\\n \"},{\"question\":\"Which schedule?\",\"selectedOptions\":[],\"customText\":\" \\n\\t \"}]}"
+          }
+        ],
+        "tool_result": {
+          "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[],\"customText\":\" \\t\\n \"},{\"question\":\"Which schedule?\",\"selectedOptions\":[],\"customText\":\" \\n\\t \"}]}",
+          "structuredContent": {
+            "type": "ask_user_question_answers",
+            "answers": [
+              {
+                "question": "Which regions?",
+                "selectedOptions": [],
+                "customText": " \t\n "
+              },
+              {
+                "question": "Which schedule?",
+                "selectedOptions": [],
+                "customText": " \n\t "
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "Which regions?",
+          "selectedOptions": [],
+          "customText": " \t\n "
+        },
+        {
+          "question": "Which schedule?",
+          "selectedOptions": [],
+          "customText": " \n\t "
+        }
+      ]
+    }
+  },
+  {
+    "name": "mixed-whitespace",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[\"East\"],\"customText\":\" \\t\\n \"},{\"question\":\"Which schedule?\",\"selectedOptions\":[\"Weekly\"]}]}"
+          }
+        ],
+        "tool_result": {
+          "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[\"East\"],\"customText\":\" \\t\\n \"},{\"question\":\"Which schedule?\",\"selectedOptions\":[\"Weekly\"]}]}",
+          "structuredContent": {
+            "type": "ask_user_question_answers",
+            "answers": [
+              {
+                "question": "Which regions?",
+                "selectedOptions": ["East"],
+                "customText": " \t\n "
+              },
+              {
+                "question": "Which schedule?",
+                "selectedOptions": ["Weekly"]
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "Which regions?",
+          "selectedOptions": ["East"],
+          "customText": " \t\n "
+        },
+        {
+          "question": "Which schedule?",
+          "selectedOptions": ["Weekly"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "error",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question"
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which regions?\",\"selectedOptions\":[\"East, Central\",\"West\"]},{\"question\":\"Which schedule?\",\"selectedOptions\":[],\"customText\":\"After\\nreview\"}]}"
+          }
+        ],
+        "tool_result": {
+          "type": "ask_user_question_answers",
+          "answers": [
+            {
+              "question": "Which regions?",
+              "selectedOptions": ["East, Central", "West"]
+            },
+            {
+              "question": "Which schedule?",
+              "selectedOptions": [],
+              "customText": "After\nreview"
+            }
+          ]
+        },
+        "is_error": true
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "cancelled",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "The user doesn't want to proceed with this tool use."
+          }
+        ],
+        "is_error": true
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "denied",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/denied",
+        "item_id": "overview-question",
+        "by": "settingsRule"
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "Tool use was denied."
+          }
+        ],
+        "is_error": true
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "pending",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "native-missing-answer",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion"
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question",
+        "input": {
+          "questions": [
+            {
+              "header": "Regions",
+              "question": "Which regions?",
+              "options": [
+                {
+                  "label": "East",
+                  "description": "Eastern region"
+                },
+                {
+                  "label": "East, Central",
+                  "description": "Combined region"
+                },
+                {
+                  "label": "West",
+                  "description": "Western region"
+                }
+              ],
+              "multiSelect": true
+            },
+            {
+              "header": "Schedule",
+              "question": "Which schedule?",
+              "options": [
+                {
+                  "label": "Daily",
+                  "description": "Run every day"
+                },
+                {
+                  "label": "Weekly",
+                  "description": "Run every week"
+                }
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "User has answered your questions"
+          }
+        ],
+        "tool_result": {
+          "answers": {
+            "Which regions?": "East, Central, West"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which regions?",
+          "header": "Regions",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "East",
+              "description": "Eastern region"
+            },
+            {
+              "label": "East, Central",
+              "description": "Combined region"
+            },
+            {
+              "label": "West",
+              "description": "Western region"
+            }
+          ]
+        },
+        {
+          "question": "Which schedule?",
+          "header": "Schedule",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "Daily",
+              "description": "Run every day"
+            },
+            {
+              "label": "Weekly",
+              "description": "Run every week"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "joined": "East, Central, West"
+        },
+        null
+      ]
+    }
+  },
+  {
+    "name": "extras",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "overview-question",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "tool_source": "mcp",
+        "input": {
+          "questions": [
+            {
+              "question": "Which region?",
+              "header": 7,
+              "multiSelect": "yes",
+              "source": "historical",
+              "options": [
+                {
+                  "label": "East",
+                  "description": false,
+                  "code": 1
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "overview-question"
+      },
+      {
+        "type": "item/result",
+        "item_id": "overview-question",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Which region?\",\"selectedOptions\":[\"East\"],\"note\":{\"source\":\"historical\"}}]}"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Which region?",
+          "options": [
+            {
+              "label": "East",
+              "extra": {
+                "description": false,
+                "code": 1
+              }
+            }
+          ],
+          "extra": {
+            "header": 7,
+            "multiSelect": "yes",
+            "source": "historical"
+          }
+        }
+      ],
+      "answers": [
+        {
+          "question": "Which region?",
+          "selectedOptions": ["East"],
+          "extra": {
+            "note": {
+              "source": "historical"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "trailing-text",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"]}]} trailing"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "trailing-object-comma",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"],}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "trailing-array-comma",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"]},]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "trailing-outer-comma",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"]}],}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "ordered-extras",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ],
+              "zeta": 1,
+              "alpha": 2,
+              "gamma": 3,
+              "beta": 4
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"]}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ],
+          "extra": {
+            "zeta": 1,
+            "alpha": 2,
+            "gamma": 3,
+            "beta": 4
+          }
+        }
+      ],
+      "answers": [
+        {
+          "question": "Choose",
+          "selectedOptions": ["yes"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "literal-and-escaped-surrogate-pair",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "😀",
+              "options": [
+                {
+                  "label": "😀"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"\\ud83d\\ude00\",\"selectedOptions\":[\"\\ud83d\\ude00\"]}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "😀",
+          "options": [
+            {
+              "label": "😀"
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "😀",
+          "selectedOptions": ["😀"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "typed-answer-count-mismatch",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            },
+            {
+              "question": "When?",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Choose\",\"selectedOptions\":[\"yes\"]}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        },
+        {
+          "question": "When?",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "typed-question-mismatch",
+    "driver": "codex",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "ask",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "Choose",
+              "options": [
+                {
+                  "label": "yes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "ask"
+      },
+      {
+        "type": "item/result",
+        "item_id": "ask",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"Other\",\"selectedOptions\":[\"yes\"]}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "Choose",
+          "options": [
+            {
+              "label": "yes"
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  },
+  {
+    "name": "empty-native-fields",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "empty",
+        "name": "AskUserQuestion",
+        "input": {
+          "questions": [
+            {
+              "question": "",
+              "header": "",
+              "options": [
+                {
+                  "label": "",
+                  "description": ""
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "empty"
+      },
+      {
+        "type": "item/result",
+        "item_id": "empty",
+        "content": "",
+        "tool_result": {
+          "answers": {
+            "": ""
+          }
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "",
+          "header": "",
+          "options": [
+            {
+              "label": "",
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "joined": ""
+        }
+      ]
+    }
+  },
+  {
+    "name": "empty-structured-fields",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "empty",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "",
+              "header": "",
+              "options": [
+                {
+                  "label": "",
+                  "description": ""
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "empty"
+      },
+      {
+        "type": "item/result",
+        "item_id": "empty",
+        "content": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"\",\"selectedOptions\":[\"\"],\"customText\":\"\"}]}"
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "",
+          "header": "",
+          "options": [
+            {
+              "label": "",
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "",
+          "selectedOptions": [""],
+          "customText": ""
+        }
+      ]
+    }
+  },
+  {
+    "name": "typed-after-empty-text-blocks",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "empty",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "",
+              "header": "",
+              "options": [
+                {
+                  "label": "",
+                  "description": ""
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "empty"
+      },
+      {
+        "type": "item/result",
+        "item_id": "empty",
+        "content": [
+          {
+            "type": "text"
+          },
+          {
+            "type": "text",
+            "text": null
+          },
+          {
+            "type": "text",
+            "text": "{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"\",\"selectedOptions\":[\"\"]}]}"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "",
+          "header": "",
+          "options": [
+            {
+              "label": "",
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "question": "",
+          "selectedOptions": [""]
+        }
+      ]
+    }
+  },
+  {
+    "name": "legacy-after-empty-text-blocks",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "empty",
+        "name": "AskUserQuestion",
+        "tool_server": "cydo",
+        "input": {
+          "questions": [
+            {
+              "question": "",
+              "header": "",
+              "options": [
+                {
+                  "label": "",
+                  "description": ""
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "empty"
+      },
+      {
+        "type": "item/result",
+        "item_id": "empty",
+        "content": [
+          {
+            "type": "text",
+            "text": null
+          },
+          {
+            "type": "text"
+          },
+          {
+            "type": "text",
+            "text": "User has answered your questions: \"\"=\"one\"."
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "",
+          "header": "",
+          "options": [
+            {
+              "label": "",
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "answers": [
+        {
+          "joined": "one"
+        }
+      ]
+    }
+  },
+  {
+    "name": "native-unreadable-answer-map",
+    "driver": "claude",
+    "events": [
+      {
+        "type": "item/started",
+        "item_type": "tool_use",
+        "item_id": "empty",
+        "name": "AskUserQuestion",
+        "input": {
+          "questions": [
+            {
+              "question": "",
+              "header": "",
+              "options": [
+                {
+                  "label": "",
+                  "description": ""
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "type": "item/completed",
+        "item_id": "empty"
+      },
+      {
+        "type": "item/result",
+        "item_id": "empty",
+        "content": "",
+        "tool_result": {
+          "answers": true
+        }
+      }
+    ],
+    "expected": {
+      "questions": [
+        {
+          "question": "",
+          "header": "",
+          "options": [
+            {
+              "label": "",
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "answers": []
+    }
+  }
+]

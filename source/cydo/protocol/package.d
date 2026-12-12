@@ -2,6 +2,7 @@ module cydo.protocol;
 
 import std.typecons : Nullable;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, jsonParse, toJson;
+import ae.utils.serialization.store : SerializedObject;
 import ae.utils.time.types : AbsTime;
 
 struct TSType
@@ -2269,6 +2270,52 @@ struct TaskEventEnvelope
 	@TSType("AgnosticEvent") JSONFragment event;
 }
 
+alias AskExtraFields = SerializedObject!(immutable(char));
+
+struct AskString
+{
+	string value;
+
+	JSONFragment toJSON() const
+	{
+		// The JSON writer uses null for a D string with no backing storage.
+		return JSONFragment(value.length ? toJson(value) : `""`);
+	}
+}
+
+struct AskOptionData
+{
+	AskString label;
+	@JSONOptional Nullable!AskString description;
+	@JSONOptional AskExtraFields extra;
+}
+
+struct AskQuestionData
+{
+	AskString question;
+	@JSONOptional Nullable!AskString header;
+	AskOptionData[] options;
+	@JSONOptional Nullable!bool multiSelect;
+	@JSONOptional AskExtraFields extra;
+}
+
+struct AskAnswerData
+{
+	@JSONOptional Nullable!AskString joined;
+	@JSONOptional Nullable!AskString question;
+	@JSONOptional Nullable!(AskString[]) selectedOptions;
+	@JSONOptional Nullable!AskString customText;
+	@JSONOptional AskExtraFields extra;
+}
+
+struct AskData
+{
+	@JSONOptional Nullable!(AskQuestionData[]) questions;
+	@JSONOptional Nullable!(Nullable!AskAnswerData[]) answers;
+	@WireSemantics("A string comment from a valid structured CyDo answer result. Absent for legacy and native results or when the structured result has no comment.")
+	@JSONOptional Nullable!AskString comment;
+}
+
 struct Base
 {
     enum int absent = -2, missing = -1;
@@ -2278,6 +2325,7 @@ struct Base
     int row = absent;
     bool echoPending;
     const(int)[] confirmed;
+    JSONFragment ask;
 
     static JSONFragment wire(bool flag)
     {
@@ -2324,6 +2372,8 @@ root text/thinking/tool start: confirmed_bases  confirmed echo origins          
 user echo: base                     user row in the same parent scope           new row
 receipt with identity: base         root user row                               new row
 user_message/consumed: base         user row by uuid or correlation nonce       unknown row
+ask item start/completion: ask      decoded questions                           no
+ask item result: ask                decoded answers and optional comment        no
 agent/context: base                 tool or message identified by owner         no
 agent/context: anchor_base          context message identified by setup_anchor  no
 
@@ -2349,6 +2399,7 @@ struct TaskEventSeqEnvelope
 	@JSONOptional @TSType("number | null") JSONFragment row_base;
 	@JSONOptional @TSType("true") JSONFragment echo_pending;
 	@JSONOptional @TSType("readonly number[]") JSONFragment confirmed_bases;
+	@JSONOptional @TSType("AskData") JSONFragment ask;
 }
 
 TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
@@ -2356,7 +2407,7 @@ TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment eve
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
 		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
 		Base.wire(base.row), Base.wire(base.echoPending),
-		Base.wire(base.confirmed));
+		Base.wire(base.confirmed), base.ask);
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)

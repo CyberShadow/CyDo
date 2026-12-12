@@ -1,3 +1,4 @@
+import askVectors from "./ask-user-question-vectors.json";
 import { insertOptimisticUserInput } from "../taskFrames";
 import type { HistoryReferences } from "../frameDispatch";
 import type { AgnosticEvent, ItemStartedEvent } from "../protocol";
@@ -73,9 +74,12 @@ export function* replayStream(
 ): Generator<ReplayOperation> {
   let seq = windowed ? -1 : 0;
   const references = replayReferenceRecorder(driver);
-  function* emit(event: BoundaryEvent): Generator<ReplayOperation> {
+  function* emit(
+    event: BoundaryEvent,
+    ask?: HistoryReferences["ask"],
+  ): Generator<ReplayOperation> {
     const eventSeq = ++seq;
-    const refs = references.emit(event, eventSeq);
+    const refs = references.emit(event, eventSeq, ask);
     yield {
       kind: "event",
       event,
@@ -296,6 +300,9 @@ export function* replayStream(
     });
     yield* emit({ type: "item/completed", item_id: item });
     if (askUserQuestion && turn === 0) {
+      const vector = askVectors.find(({ name }) => name === askUserQuestion)!;
+      const askQuestions = { questions: vector.expected.questions };
+      const askAnswers = { answers: vector.expected.answers };
       const item_id = "overview-question";
       const region = "Which regions?";
       const schedule = "Which schedule?";
@@ -328,14 +335,17 @@ export function* replayStream(
         askUserQuestion === "native" ||
         askUserQuestion === "cancelled" ||
         askUserQuestion === "denied";
-      yield* emit({
-        type: "item/started",
-        item_type: "tool_use",
-        item_id,
-        name: "AskUserQuestion",
-        ...(native ? {} : { tool_server: "cydo", tool_source: "mcp" }),
-        ...(driver === "codex" ? { input: { questions } } : {}),
-      });
+      yield* emit(
+        {
+          type: "item/started",
+          item_type: "tool_use",
+          item_id,
+          name: "AskUserQuestion",
+          ...(native ? {} : { tool_server: "cydo", tool_source: "mcp" }),
+          ...(driver === "codex" ? { input: { questions } } : {}),
+        },
+        driver === "codex" ? askQuestions : undefined,
+      );
       if (driver !== "codex") {
         const deltas = [`{"questions":[${JSON.stringify(regionQuestion)}`];
         if (!freeText) {
@@ -362,13 +372,15 @@ export function* replayStream(
           });
         }
       }
-      yield* emit({
-        type: "item/completed",
-        item_id,
-        ...(driver === "claude" || driver === "pi"
-          ? { input: { questions } }
-          : {}),
-      });
+      const commitsInputOnCompletion = driver === "claude" || driver === "pi";
+      yield* emit(
+        {
+          type: "item/completed",
+          item_id,
+          ...(commitsInputOnCompletion ? { input: { questions } } : {}),
+        },
+        commitsInputOnCompletion ? askQuestions : undefined,
+      );
       if (driver === "claude") {
         // Claude closes the assistant message before the user tool result.
         yield* emit({ type: "turn/stop", uuid: prefix, api_block_count: 3 });
@@ -413,45 +425,54 @@ export function* replayStream(
           }
           const result = { type: "ask_user_question_answers", answers };
           const resultText = JSON.stringify(result);
-          yield* emit({
-            type: "item/result",
-            item_id,
-            content: [{ type: "text", text: resultText }],
-            ...(driver === "codex" ? { tool_result: result } : {}),
-            ...(driver === "claude"
-              ? {
-                  tool_result: {
-                    content: resultText,
-                    structuredContent: result,
-                  },
-                }
-              : {}),
-          });
+          yield* emit(
+            {
+              type: "item/result",
+              item_id,
+              content: [{ type: "text", text: resultText }],
+              ...(driver === "codex" ? { tool_result: result } : {}),
+              ...(driver === "claude"
+                ? {
+                    tool_result: {
+                      content: resultText,
+                      structuredContent: result,
+                    },
+                  }
+                : {}),
+            },
+            askAnswers,
+          );
           break;
         }
         case "legacy":
-          yield* emit({
-            type: "item/result",
-            item_id,
-            content: [
-              {
-                type: "text",
-                text: `User has answered your questions: "${schedule}"="Weekly". "${region}"="${joinedRegions}".`,
-              },
-            ],
-          });
+          yield* emit(
+            {
+              type: "item/result",
+              item_id,
+              content: [
+                {
+                  type: "text",
+                  text: `User has answered your questions: "${schedule}"="Weekly". "${region}"="${joinedRegions}".`,
+                },
+              ],
+            },
+            askAnswers,
+          );
           break;
         case "native":
-          yield* emit({
-            type: "item/result",
-            item_id,
-            content: [
-              { type: "text", text: "User has answered your questions" },
-            ],
-            tool_result: {
-              answers: { [schedule]: "Weekly", [region]: joinedRegions },
+          yield* emit(
+            {
+              type: "item/result",
+              item_id,
+              content: [
+                { type: "text", text: "User has answered your questions" },
+              ],
+              tool_result: {
+                answers: { [schedule]: "Weekly", [region]: joinedRegions },
+              },
             },
-          });
+            askAnswers,
+          );
           break;
         case "denied":
           yield* emit({ type: "item/denied", item_id, by: "settingsRule" });

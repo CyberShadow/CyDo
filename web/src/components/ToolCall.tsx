@@ -27,12 +27,12 @@ import type {
   ToolResult,
   ToolResultContent,
 } from "../types";
-import {
-  askAnswerReaders,
-  decodeAskQuestions,
-  type AskAnswer,
-  type AskQuestions,
-} from "../askUserQuestion";
+import { decodeStreamingAskQuestions } from "../askUserQuestion";
+import type {
+  AskAnswerData,
+  AskData,
+  AskQuestionData,
+} from "../generated/protocol";
 import {
   cydoAskQuestionKey,
   nativeAskQuestionKey,
@@ -262,6 +262,7 @@ interface Props {
   toolUseId?: string;
   outlineKey?: string;
   input: Record<string, unknown>;
+  ask?: AskData;
   result?: ToolResult;
   contextRecords?: readonly AgentContextEvent[];
   nativeTask?: NativeTaskRun;
@@ -674,78 +675,85 @@ function AskUserQuestionInput({
   answers,
   comment,
 }: {
-  questions: AskQuestions;
-  answers: AskAnswer[];
+  questions: AskQuestionData[];
+  answers: (AskAnswerData | null)[];
   comment?: string;
 }) {
   return (
     <Fragment>
-      {questions.map(({ question, header, options, multiSelect, rest }, qi) => {
-        const answer = answers[qi];
-        const joined = answer && "joined" in answer ? answer.joined : undefined;
-        const structured =
-          answer && "selectedOptions" in answer ? answer : undefined;
-        return (
-          <div key={qi} class="ask-question">
-            <div class="ask-question-header">{header}</div>
-            <Markdown text={question} class="ask-question-text" />
-            <div class="ask-options">
-              {options.map(({ label, description, rest: optionFields }, oi) => {
-                const isSelected =
-                  structured?.selectedOptions.includes(label) ??
-                  (joined !== undefined &&
-                    (multiSelect
-                      ? joined.split(", ").includes(label)
-                      : joined === label));
-                return (
-                  <div
-                    key={oi}
-                    class={`ask-option${
-                      isSelected ? " ask-option-selected" : ""
-                    }`}
-                  >
-                    <div class="ask-option-label">{label}</div>
-                    {description && (
-                      <Markdown text={description} class="ask-option-desc" />
-                    )}
-                    {Object.keys(optionFields).length > 0 &&
-                      formatGenericInput(optionFields)}
-                  </div>
-                );
-              })}
-            </div>
-            {joined !== undefined && (
-              <div class="ask-answer">
-                <span class="ask-answer-label">Answer:</span>{" "}
-                {options.some(({ label }) => label === joined) ? (
-                  joined
-                ) : (
-                  <div class="user-text">{joined}</div>
+      {questions.map(
+        ({ question, header, options, multiSelect, extra }, qi) => {
+          const answer = answers[qi];
+          const joined = answer?.joined ?? undefined;
+          const selected = answer?.selectedOptions;
+          return (
+            <div key={qi} class="ask-question">
+              <div class="ask-question-header">{header}</div>
+              <Markdown text={question} class="ask-question-text" />
+              <div class="ask-options">
+                {options.map(
+                  ({ label, description, extra: optionFields }, oi) => {
+                    const isSelected =
+                      selected?.includes(label) ??
+                      (joined !== undefined &&
+                        (multiSelect
+                          ? joined.split(", ").includes(label)
+                          : joined === label));
+                    return (
+                      <div
+                        key={oi}
+                        class={`ask-option${
+                          isSelected ? " ask-option-selected" : ""
+                        }`}
+                      >
+                        <div class="ask-option-label">{label}</div>
+                        {description && (
+                          <Markdown
+                            text={description}
+                            class="ask-option-desc"
+                          />
+                        )}
+                        {optionFields &&
+                          Object.keys(optionFields).length > 0 &&
+                          formatGenericInput(optionFields)}
+                      </div>
+                    );
+                  },
                 )}
               </div>
-            )}
-            {structured &&
-              (structured.selectedOptions.length > 0 ||
-                structured.customText) && (
+              {joined !== undefined && (
                 <div class="ask-answer">
                   <span class="ask-answer-label">Answer:</span>{" "}
-                  {structured.selectedOptions.map((label) => (
+                  {options.some(({ label }) => label === joined) ? (
+                    joined
+                  ) : (
+                    <div class="user-text">{joined}</div>
+                  )}
+                </div>
+              )}
+              {selected && (selected.length > 0 || answer.customText) && (
+                <div class="ask-answer">
+                  <span class="ask-answer-label">Answer:</span>{" "}
+                  {selected.map((label) => (
                     <span key={label} class="ask-answer-option">
                       {label}
                     </span>
                   ))}
-                  {structured.customText && (
-                    <div class="user-text">{structured.customText}</div>
+                  {answer.customText && (
+                    <div class="user-text">{answer.customText}</div>
                   )}
                 </div>
               )}
-            {multiSelect && (
-              <div class="ask-multi-hint">Multiple selections allowed</div>
-            )}
-            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
-          </div>
-        );
-      })}
+              {multiSelect && (
+                <div class="ask-multi-hint">Multiple selections allowed</div>
+              )}
+              {extra &&
+                Object.keys(extra).length > 0 &&
+                formatGenericInput(extra)}
+            </div>
+          );
+        },
+      )}
       {comment && (
         <div class="ask-answer ask-comment">
           <span class="ask-answer-label">Notes:</span>{" "}
@@ -1131,6 +1139,7 @@ function isCodexCollaboration(
 
 type ToolInputContext = {
   streaming: boolean;
+  ask?: AskData;
   result?: ToolResult;
   spawnedTids?: ReadonlyMap<number, number>;
 };
@@ -1406,29 +1415,30 @@ const todoView: ToolInputView = (fields) => {
   };
 };
 
-const askQuestionView =
-  (key: keyof typeof askAnswerReaders): ToolInputView =>
-  (fields, { result, streaming }) => {
-    const questions = fields.take("questions", (value) =>
-      decodeAskQuestions(value, streaming),
-    );
-    if (questions === undefined) return null;
-    const caption =
-      questions.length === 1
-        ? questions[0]!.header
-        : `${questions.length} questions`;
-    const { answers, comment } = askAnswerReaders[key](questions, result);
-    return {
-      subtitle: caption && subtitleText(caption),
-      body: (
-        <AskUserQuestionInput
-          questions={questions}
-          answers={answers}
-          comment={comment}
-        />
-      ),
-    };
+const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
+  const questions = fields.take("questions", (value) =>
+    ask !== undefined
+      ? (ask.questions ?? undefined)
+      : streaming
+        ? decodeStreamingAskQuestions(value)
+        : undefined,
+  );
+  if (questions === undefined) return null;
+  const caption =
+    questions.length === 1
+      ? questions[0]!.header
+      : `${questions.length} questions`;
+  return {
+    subtitle: caption && subtitleText(caption),
+    body: (
+      <AskUserQuestionInput
+        questions={questions}
+        answers={ask?.answers ?? []}
+        comment={ask?.comment ?? undefined}
+      />
+    ),
   };
+};
 
 const taskPromptView =
   (typeKey: string, alternativeKey: string, agent = false): ToolInputView =>
@@ -1910,7 +1920,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "claude/Edit": editView,
   "claude/Write": writeView("file_path"),
   "claude/TodoWrite": todoView,
-  [nativeAskQuestionKey]: askQuestionView(nativeAskQuestionKey),
+  [nativeAskQuestionKey]: askQuestionView,
   "claude/ExitPlanMode": markdownView("plan"),
   "claude/Task": taskPromptView("subagent_type", "agent_type"),
   "claude/Agent": taskPromptView("agent_type", "agentType", true),
@@ -1945,7 +1955,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "pi/ls": fileSearchView(true),
   "cydo:Bash": shellView(),
   "cydo:UnsandboxedCommand": shellView("unsandboxed"),
-  [cydoAskQuestionKey]: askQuestionView(cydoAskQuestionKey),
+  [cydoAskQuestionKey]: askQuestionView,
   "cydo:CreateTask": createTaskView,
   "cydo:Ask": markdownView("message"),
   "cydo:Answer": markdownView("message"),
@@ -2664,6 +2674,7 @@ export const ToolCall = memo(
     toolUseId,
     outlineKey,
     input,
+    ask,
     result,
     contextRecords,
     nativeTask: taskRun,
@@ -2700,6 +2711,7 @@ export const ToolCall = memo(
     >(null);
     const userToggledInput = useRef(false);
     const inputView = toolInputView(name, toolServer, driver, input, {
+      ask,
       result,
       spawnedTids: enrichment?.spawnedTids,
       streaming: streaming ?? false,

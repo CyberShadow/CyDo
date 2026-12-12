@@ -1146,6 +1146,22 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
       },
     };
 
+  if (/^call askuserquestion-empty$/im.test(userText))
+    return {
+      type: "tool_call",
+      name: "mcp__cydo__AskUserQuestion",
+      input: {
+        questions: [
+          {
+            header: "Empty",
+            question: "",
+            options: [{ label: "", description: "An empty label" }],
+            multiSelect: false,
+          },
+        ],
+      },
+    };
+
   // "call askuserquestion <question>" → MCP AskUserQuestion tool call
   match = userText.match(/call askuserquestion (.*)/is);
   if (match)

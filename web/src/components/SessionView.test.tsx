@@ -1191,7 +1191,7 @@ describe("SessionView linked files", () => {
 
   it("keeps edit-derived views available without Live in an exported session", async () => {
     const root = roots.create();
-    const initial = { ...linkedSession(), driver: "claude" as const };
+    const initial = { ...linkedSession(), configuredDriver: "claude" as const };
     let task = reduceMessage(
       initial,
       {

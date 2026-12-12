@@ -1,9 +1,63 @@
 import assert from "node:assert/strict";
+import type { AskData } from "../../web/src/generated/protocol";
+import type { AgnosticEvent } from "../../web/src/protocol";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
-import { conversationOverviewView, taskView } from "../../web/src/headless/render";
+import {
+  conversationOverviewView,
+  taskView,
+} from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
 
+function assertAskWireFrames(
+  frames: readonly unknown[],
+  tid: number,
+  expected: Required<Pick<AskData, "questions" | "answers">> & Pick<AskData, "comment">,
+  inputCommitCount?: number,
+) {
+  const events = frames.filter(
+    (frame): frame is { tid: number; event: AgnosticEvent; ask?: AskData } =>
+      typeof frame === "object" &&
+      frame !== null &&
+      "tid" in frame &&
+      frame.tid === tid &&
+      "event" in frame,
+  );
+  const start = events.find(
+    ({ event }) =>
+      event.type === "item/started" &&
+      event.name === "AskUserQuestion" &&
+      event.tool_server === "cydo",
+  );
+  assert.ok(start?.event.type === "item/started");
+  const itemId = start.event.item_id;
+  let inputCommits = 0;
+  let results = 0;
+  for (const { event, ask } of events) {
+    if (!("item_id" in event) || event.item_id !== itemId) continue;
+    if (
+      (event.type === "item/started" || event.type === "item/completed") &&
+      event.input != null
+    ) {
+      inputCommits++;
+      assert.deepEqual(ask, { questions: expected.questions });
+    } else if (event.type === "item/result") {
+      results++;
+      assert.deepEqual(ask, {
+        answers: expected.answers,
+        ...(expected.comment !== undefined && { comment: expected.comment }),
+      });
+    } else {
+      assert.equal(ask, undefined);
+    }
+  }
+  if (inputCommitCount === undefined) assert.ok(inputCommits > 0);
+  else assert.equal(inputCommits, inputCommitCount);
+  assert.equal(results, 1);
+}
+
+// Every agent supports the CyDo MCP tool. Native Claude asks are disabled in
+// live sessions and covered by the shared history vectors.
 harnessTest(
   "round-trips structured AskUserQuestion answers",
   {},
@@ -29,6 +83,29 @@ harnessTest(
       client
         .toolBlocks(tid, "cydo:AskUserQuestion")
         .find((block) => block.result),
+    );
+
+    const expected = {
+      questions: [
+        {
+          question: "Which regions?",
+          header: "Regions",
+          options: [
+            { label: "East, Central", description: "Combined region" },
+            { label: "East", description: "East only" },
+            { label: 'Quote "this". Done', description: "Quoted label" },
+          ],
+          multiSelect: true,
+        },
+      ],
+      answers: [{ question: "Which regions?", selectedOptions, customText }],
+      comment,
+    };
+    assertAskWireFrames(
+      client.rawFrames,
+      tid,
+      expected,
+      agentType === "copilot" ? 2 : undefined,
     );
 
     const view = taskView(client, tid);
@@ -76,8 +153,42 @@ harnessTest(
 
     client.disconnect();
     await client.reconnect();
+    const replayStart = client.rawFrames.length;
     await client.reloadHistory(tid);
+    assertAskWireFrames(client.rawFrames.slice(replayStart), tid, expected);
     await expectAnswers();
+
+    const emptyStart = client.rawFrames.length;
+    client.sendMessage(tid, "call askuserquestion-empty");
+    await client.waitFor(
+      "pending AskUserQuestion with empty fields",
+      () => client.tasks.get(tid)?.pendingAskUser ?? undefined,
+    );
+    client.answerAskUserQuestion(tid, [{ selectedOptions: [""] }]);
+    await client.waitFor("empty-field AskUserQuestion result", () =>
+      client
+        .toolBlocks(tid, "cydo:AskUserQuestion")
+        .find(
+          (block) => block.ask?.questions?.[0]?.question === "" && block.result,
+        ),
+    );
+    assertAskWireFrames(
+      client.rawFrames.slice(emptyStart),
+      tid,
+      {
+        questions: [
+          {
+            question: "",
+            header: "Empty",
+            options: [{ label: "", description: "An empty label" }],
+            multiSelect: false,
+          },
+        ],
+        answers: [{ question: "", selectedOptions: [""] }],
+      },
+      agentType === "copilot" ? 2 : undefined,
+    );
+    await client.waitForTurnIdle(tid, 540_000);
   },
 );
 

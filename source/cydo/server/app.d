@@ -1345,7 +1345,8 @@ class App
 				td.turns.yield();
 			td.needsAttention = row.needsAttention;
 			td.titleGenDone = td.resource.isVirtual || row.title.length > 0;
-			configureHistoryDriver(td);
+			if (!td.resource.isVirtual)
+				configureHistoryDriver(td);
 			auto rowTid = row.tid;
 			tasks[rowTid] = move(td);
 			tasks[rowTid].processQueue = new TaskProcessQueue(
@@ -3828,6 +3829,7 @@ class App
 			enforce(task.resource !in *resources, "Duplicate virtual task resource");
 			(*resources)[task.resource] = tid;
 			task.agentName = tasks[owner].agentName;
+			configureHistoryDriver(task);
 		}
 	}
 
@@ -4146,6 +4148,7 @@ class App
 				task.titleGenDone = true;
 				task.createdAt = task.lastActive = Clock.currStdTime;
 				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid), ProcessState.Dead);
+				configureHistoryDriver(task);
 				tasks[tid] = move(task);
 				(*resources)[resource] = tid;
 			}
@@ -5778,8 +5781,9 @@ class App
 	{
 		import std.conv : to;
 
-		auto configured = task.agentName in config.agents;
-		task.history.configureDriver(configured is null ? null : to!string(configured.driver.value));
+		auto owner = task.resource.isVirtual ? lookupTask(ownerTid(task, &lookupTask)) : &task;
+		auto configured = taskAgent(owner).agent;
+		task.history.configureDriver(configured is null ? null : to!string(configured.driver));
 		if (taskWaitingPublisher && !task.resource.isVirtual)
 		{
 			const tid = task.tid;

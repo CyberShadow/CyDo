@@ -1959,6 +1959,9 @@ EOF
                 ./tests/fixtures/suggestion-tags.json
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
+                ./web/src/testing/ask-user-question-vectors.json
+                ./web/src/testing/ask-identity-vectors.json
+                ./web/src/testing/ask-comment-vectors.json
                 ./web/src/testing/user-reference-streams.json
                 ./web/src/testing/window-reference-streams.json
               ];

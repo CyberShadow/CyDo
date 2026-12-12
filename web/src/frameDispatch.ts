@@ -1,5 +1,5 @@
 import { historyReferenceTargets, isUserEcho } from "./historyReferenceTargets";
-import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
+import { PROTOCOL_FINGERPRINT, type AskData } from "./generated/protocol";
 import type {
   AgnosticEvent,
   ControlMessage,
@@ -105,6 +105,7 @@ export type HistoryReferences = {
   rowBase?: TaskEventSeqEnvelope["row_base"];
   echoPending?: TaskEventSeqEnvelope["echo_pending"];
   confirmedBases?: TaskEventSeqEnvelope["confirmed_bases"];
+  ask?: TaskEventSeqEnvelope["ask"];
 };
 
 type ReferenceRule = "absent" | "nullable" | "non-null";
@@ -117,6 +118,8 @@ export function validateHistoryReferences(
     ? event
     : (event?.type ?? "unconfirmedUserEvent"),
 ): void {
+  if (refs?.ask !== undefined && seq === undefined)
+    throw new Error(`Unexpected ask on ${frameType}`);
   const targets = historyReferenceTargets(event);
   for (const [field, value] of [
     ["base", refs?.base],
@@ -135,6 +138,23 @@ export function validateHistoryReferences(
   }
 
   const ordinary = typeof event === "string" ? undefined : event;
+  if (refs?.ask !== undefined) {
+    const { ask } = refs;
+    const valid =
+      (Array.isArray(ask.questions) &&
+        ask.answers === undefined &&
+        ask.comment === undefined &&
+        ((ordinary?.type === "item/started" &&
+          ordinary.item_type !== "user_message" &&
+          ordinary.input != null) ||
+          (ordinary?.type === "item/completed" && ordinary.input != null))) ||
+      (Array.isArray(ask.answers) &&
+        ask.questions === undefined &&
+        (ask.comment == null || typeof ask.comment === "string") &&
+        ordinary?.type === "item/result" &&
+        !ordinary.is_error);
+    if (!valid) throw new Error(`Unexpected ask on ${frameType}`);
+  }
   if (
     refs?.echoPending !== undefined &&
     (!isUserEcho(ordinary) ||
@@ -290,6 +310,11 @@ export function dispatchServerFrame(
   const envelope = raw as Partial<TaskEventSeqEnvelope>;
   const userReceipt = raw as Partial<SequencedUserReceipt>;
   const seq = typeof envelope.seq === "number" ? envelope.seq : undefined;
+  if (
+    raw.ask !== undefined &&
+    (raw.ask === null || typeof raw.ask !== "object")
+  )
+    throw new Error("Invalid history ask data");
   const echoPending = raw.echo_pending;
   if (echoPending !== undefined && echoPending !== true)
     throw new Error("Invalid history echo_pending flag");
@@ -299,7 +324,8 @@ export function dispatchServerFrame(
     "launcher_base" in raw ||
     "row_base" in raw ||
     "echo_pending" in raw ||
-    "confirmed_bases" in raw
+    "confirmed_bases" in raw ||
+    "ask" in raw
       ? {
           base: readBase(envelope.base, "base"),
           anchorBase: readBase(envelope.anchor_base, "anchor_base"),
@@ -307,6 +333,7 @@ export function dispatchServerFrame(
           rowBase: readBase(raw.row_base, "row_base"),
           echoPending,
           confirmedBases: raw.confirmed_bases as readonly number[] | undefined,
+          ask: raw.ask as AskData | undefined,
         }
       : undefined;
   const tid = envelope.tid;

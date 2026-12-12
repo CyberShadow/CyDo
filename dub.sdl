@@ -43,6 +43,6 @@ subPackage {
 	targetPath "build"
 	sourcePaths "tools/reference-parity"
 	importPaths "source"
-	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d"
+	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d" "source/cydo/protocol/ask_user_question.d"
 	dependency "ae" version="~>0.0.4119"
 }

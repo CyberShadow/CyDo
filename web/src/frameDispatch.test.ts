@@ -393,3 +393,146 @@ it.each([false, null, 1, "true"])("rejects echo_pending=%j", (flag) => {
     );
   }).toThrow("Invalid history echo_pending flag");
 });
+
+const askStart = {
+  type: "item/started",
+  item_type: "tool_use",
+  item_id: "ask",
+  name: "AskUserQuestion",
+  tool_server: "other",
+  input: { questions: [] },
+};
+const questionData = { questions: [] };
+const answerData = { answers: [] };
+
+it.each([
+  { seq: undefined, event: askStart, ask: questionData },
+  { event: askStart, ask: {} },
+  { event: askStart, ask: { ...questionData, ...answerData } },
+  { event: askStart, ask: answerData },
+  {
+    event: { ...askStart, item_type: "user_message" },
+    ask: questionData,
+    base: null,
+    row_base: undefined,
+  },
+  { event: { ...askStart, input: undefined }, ask: questionData },
+  { event: { ...askStart, input: null }, ask: questionData },
+  {
+    event: { type: "item/completed", item_id: "ask", input: {} },
+    base: 0,
+    row_base: undefined,
+    ask: answerData,
+  },
+  ...[
+    { type: "item/completed", item_id: "ask" },
+    { type: "item/completed", item_id: "ask", input: null },
+  ].map((event) => ({
+    event,
+    base: 0,
+    row_base: undefined,
+    ask: questionData,
+  })),
+  ...["item/result", "item/delta", "item/denied"].map((type) => ({
+    event: { type, item_id: "ask" },
+    base: 0,
+    row_base: undefined,
+    ask: questionData,
+  })),
+  {
+    event: { type: "item/result", item_id: "ask", is_error: true },
+    base: 0,
+    row_base: undefined,
+    ask: answerData,
+  },
+])("rejects invalid ask applicability %j", (frame) => {
+  expect(() => {
+    dispatchServerFrame({ tid: 1, seq: 1, row_base: 1, ...frame }, handlers());
+  }).toThrow(`Unexpected ask on ${frame.event.type}`);
+});
+
+it.each([
+  { server: undefined, repeatedName: "AskUserQuestion" },
+  { server: "cydo", repeatedName: "AskUserQuestion" },
+  { server: "other", repeatedName: "Read" },
+])(
+  "defers ask identity to the reducer for starts from $server",
+  ({ server, repeatedName }) => {
+    const callbacks = handlers();
+    const { tool_server: _server, ...bareStart } = askStart;
+    const start =
+      server === undefined ? bareStart : { ...bareStart, tool_server: server };
+    const duplicate = {
+      ...start,
+      item_type: server === "other" ? "text" : start.item_type,
+      name: repeatedName,
+    };
+    dispatchServerFrame(
+      { tid: 1, seq: 1, row_base: 1, event: start, ask: questionData },
+      callbacks,
+    );
+    dispatchServerFrame(
+      {
+        tid: 1,
+        seq: 2,
+        base: 1,
+        row_base: 1,
+        event: duplicate,
+        ask: questionData,
+      },
+      callbacks,
+    );
+    expect(callbacks.onTaskMessage).toHaveBeenNthCalledWith(
+      1,
+      1,
+      start,
+      1,
+      undefined,
+      expect.objectContaining({ rowBase: 1, ask: questionData }),
+    );
+    expect(callbacks.onTaskMessage).toHaveBeenNthCalledWith(
+      2,
+      1,
+      duplicate,
+      2,
+      undefined,
+      expect.objectContaining({ base: 1, rowBase: 1, ask: questionData }),
+    );
+    dispatchServerFrame(
+      {
+        tid: 1,
+        seq: 3,
+        base: 1,
+        event: { type: "item/completed", item_id: "ask", input: {} },
+        ask: questionData,
+      },
+      callbacks,
+    );
+    dispatchServerFrame(
+      {
+        tid: 1,
+        seq: 4,
+        base: 1,
+        event: { type: "item/result", item_id: "ask", content: "" },
+        ask: answerData,
+      },
+      callbacks,
+    );
+    expect(callbacks.onTaskMessage).toHaveBeenCalledTimes(4);
+    expect(callbacks.onTaskMessage).toHaveBeenNthCalledWith(
+      3,
+      1,
+      { type: "item/completed", item_id: "ask", input: {} },
+      3,
+      undefined,
+      expect.objectContaining({ base: 1, ask: questionData }),
+    );
+    expect(callbacks.onTaskMessage).toHaveBeenLastCalledWith(
+      1,
+      { type: "item/result", item_id: "ask", content: "" },
+      4,
+      undefined,
+      expect.objectContaining({ base: 1, ask: answerData }),
+    );
+  },
+);

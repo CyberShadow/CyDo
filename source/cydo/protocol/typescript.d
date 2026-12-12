@@ -17,7 +17,7 @@ import cydo.protocol;
 
 template tsTypeName(T)
 {
-	static if (is(Unqual!T == string))
+	static if (is(Unqual!T == string) || is(T == AskString))
 		enum tsTypeName = "string";
 	else static if (is(T == bool))
 		enum tsTypeName = "boolean";
@@ -29,6 +29,8 @@ template tsTypeName(T)
 		enum tsTypeName = inlineEnumType!(T, `"user" | "provisional_user" | "agent_turn"`);
 	else static if (is(T == LocalCommandRecoveryRole))
 		enum tsTypeName = inlineEnumType!(T, `"invocation" | "output"`);
+	else static if (is(T == AskExtraFields))
+		enum tsTypeName = "Record<string, unknown>";
 	else static if (is(T == JSONExtras))
 		enum tsTypeName = "__jsonextras__";
 	else static if (is(T == enum))
@@ -36,7 +38,10 @@ template tsTypeName(T)
 	else static if (is(T == V[K], V, K))
 		enum tsTypeName = "Record<" ~ tsTypeName!K ~ ", " ~ tsTypeName!V ~ ">";
 	else static if (isArray!T)
-		enum tsTypeName = tsTypeName!(ForeachType!T) ~ "[]";
+	{
+		enum element = tsTypeName!(ForeachType!T);
+		enum tsTypeName = element.indexOf(" | ") >= 0 ? "(" ~ element ~ ")[]" : element ~ "[]";
+	}
 	else static if (is(T == Nullable!U, U))
 		enum tsTypeName = tsTypeName!U ~ " | null";
 	else static if (is(T == struct))
@@ -267,7 +272,8 @@ template collectDependencies(Structs...)
 {
 	template needsStruct(T)
 	{
-		enum needsStruct = !is(T == TaskPromptPreview) && staticIndexOf!(T, Structs) < 0
+		enum needsStruct = !is(T == TaskPromptPreview) && !is(T == AskString)
+			&& !is(T == AskExtraFields) && staticIndexOf!(T, Structs) < 0
 			&& dependencyFilter!Structs.matches!T;
 	}
 
@@ -298,7 +304,7 @@ alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
 
 alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes,
-	ServerControlMessages, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, TaskPromptPreview.Variants);
+	ServerControlMessages, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, AskData, TaskPromptPreview.Variants);
 alias EmittedStructs = collectDependencies!RootStructs;
 
 private template isDependencyStruct(T)
@@ -320,7 +326,7 @@ alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
 
 alias NonWireProtocolDecls = AliasSeq!(
 	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
-	TaskPromptOutcome, WorkspaceRouteSegment,
+	TaskPromptOutcome, WorkspaceRouteSegment, AskString, AskExtraFields,
 	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
 
 private template protocolDeclsCovered(Decls...)

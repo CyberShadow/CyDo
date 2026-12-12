@@ -894,7 +894,7 @@ it.each([
     const itemId = "claude-task-call";
     const state = reduceMessage(
       reduceMessage(
-        { ...makeTaskState(tid), driver: "claude" },
+        { ...makeTaskState(tid), configuredDriver: "claude" },
         {
           type: "item/started",
           item_type: "tool_use",

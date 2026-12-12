@@ -37,6 +37,7 @@ import {
 import { itemBlockKey } from "./types";
 import { WriteBatch } from "./writeBatch";
 import { toolIs } from "./toolIdentity";
+import { isAskBlock } from "./askUserQuestion";
 import { normalizeFilePath } from "./lib/localFileLinks";
 import type {
   AgnosticEvent,
@@ -1731,6 +1732,30 @@ export function resultTargetBlock(
   return s.blocks.get(s.itemIdMap.get(itemId) ?? itemId);
 }
 
+function applyAsk(
+  block: Block,
+  event: ItemStartedEvent | ItemCompletedEvent | ItemResultEvent,
+  ask: HistoryReferences["ask"],
+): void {
+  if (!isAskBlock(block)) {
+    if (ask !== undefined)
+      throw new Error(`Unexpected ask for item ${block.itemId}`);
+    return;
+  }
+  if (event.type !== "item/result") {
+    if (event.input != null) {
+      block.input = event.input;
+      block.ask = ask;
+    }
+    return;
+  }
+  const questions = block.ask?.questions;
+  if ((!event.is_error && questions != null) !== (ask !== undefined))
+    throw new Error(`Unexpected ask answers for item ${block.itemId}`);
+  if (questions != null)
+    block.ask = { questions, answers: ask?.answers, comment: ask?.comment };
+}
+
 function reduceItemStarted(
   b: WriteBatch,
   s: SessionState,
@@ -1805,9 +1830,10 @@ function reduceItemStarted(
   }
   const extras = mergeExtras(getExtras(event), contentExtras(event.content));
   if (typeof base === "number") {
-    if (extras) {
+    if (extras || event.input != null || refs?.ask !== undefined) {
       const existing = b.object(existingBlock!);
       existing.extras = mergeExtras(existing.extras, extras);
+      applyAsk(existing, event, refs?.ask);
       state.blocks = b.map(state.blocks);
       state.blocks.set(blockKey, existing);
     }
@@ -1824,7 +1850,7 @@ function reduceItemStarted(
     event.item_type === "user_message"
       ? event.item_type
       : "other";
-  const driver = s.driver ?? s.sessionInfo?.agent;
+  const driver = s.sessionInfo?.agent ?? s.configuredDriver;
   const block = b.adopt<Block>({
     itemId: event.item_id,
     isSidechain: event.is_sidechain,
@@ -1843,6 +1869,7 @@ function reduceItemStarted(
     creationOrder,
   });
 
+  applyAsk(block, event, refs?.ask);
   msg.blockIds = msg.blockIds ? b.array(msg.blockIds) : b.adopt([]);
   msg.blockIds.push(blockKey);
   state.blocks = b.map(state.blocks);
@@ -1926,17 +1953,15 @@ function reduceItemCompleted(
   b: WriteBatch,
   s: SessionState,
   event: ItemCompletedEvent,
-  base: number | null,
+  refs: HistoryReferences,
   seq?: number,
 ): SessionState {
-  const target = resolveItemBase(s, event.item_id, base);
+  const target = resolveItemBase(s, event.item_id, refs.base as number | null);
   if (target === undefined) return s;
   const { blockKey, block } = target;
 
   const isToolUse = block.type === "tool_use";
-  const input = isToolUse
-    ? (event.input ?? block.input ?? tryParseJson(block.text))
-    : undefined;
+  const input = isToolUse ? (event.input ?? block.input) : undefined;
   const t = b.object(s);
   t.blocks = b.map(t.blocks);
   const updated = b.object(block);
@@ -1946,6 +1971,7 @@ function reduceItemCompleted(
   if (event.is_narration) updated.narration = true;
   updated.extras = mergeExtras(block.extras, getExtras(event));
   if (isToolUse) updated.input = input;
+  applyAsk(updated, event, refs.ask);
 
   appendItemRawSource(b, t, blockKey, event, seq);
 
@@ -2107,10 +2133,10 @@ function reduceItemResult(
   b: WriteBatch,
   s: SessionState,
   event: ItemResultEvent,
-  base: number | null,
+  refs: HistoryReferences,
   seq?: number,
 ): SessionState {
-  const target = resolveItemBase(s, event.item_id, base);
+  const target = resolveItemBase(s, event.item_id, refs.base as number | null);
   if (target === undefined) return s;
   const { blockKey, block } = target;
 
@@ -2122,6 +2148,7 @@ function reduceItemResult(
     block.extras,
     mergeExtras(getExtras(event), contentExtras(event.content)),
   );
+  applyAsk(updated, event, refs.ask);
   updated.result = {
     toolUseId: event.item_id,
     content: event.content as import("./types").ToolResultContent,
@@ -2529,10 +2556,10 @@ function reduceEvent(
       return reduceItemAbandoned(b, s, msg, refs!.base as number | null);
 
     case "item/completed":
-      return reduceItemCompleted(b, s, msg, refs!.base as number | null, seq);
+      return reduceItemCompleted(b, s, msg, refs!, seq);
 
     case "item/result":
-      return reduceItemResult(b, s, msg, refs!.base as number | null, seq);
+      return reduceItemResult(b, s, msg, refs!, seq);
 
     case "item/denied":
       return reduceItemDenied(b, s, msg, refs!.base as number | null);

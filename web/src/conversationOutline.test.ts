@@ -324,9 +324,8 @@ describe("conversation overview", () => {
       const key = task.itemIdMap.get("overview-question")!;
       const block = task.blocks.get(key)!;
       const result = {
-        type: "ask_user_question_answers",
         answers: [
-          { question: "Which regions?", selectedOptions: selected },
+          { question: "Which regions?", selectedOptions: [...selected] },
           { question: "Which schedule?", selectedOptions: [] },
         ],
         comment: "Ping me",
@@ -334,11 +333,7 @@ describe("conversation overview", () => {
       const blocks = new Map(task.blocks);
       blocks.set(key, {
         ...block,
-        result: {
-          ...block.result!,
-          content: [{ type: "text", text: JSON.stringify(result) }],
-          toolResult: result,
-        },
+        ask: { questions: block.ask?.questions, ...result },
       });
 
       expect(

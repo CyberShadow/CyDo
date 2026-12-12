@@ -20,6 +20,7 @@ if (directory) {
         row_base: references?.rowBase,
         echo_pending: references?.echoPending,
         confirmed_bases: references?.confirmedBases,
+        ask: references?.ask,
       };
       appendFileSync(file, JSON.stringify(frame) + "\n");
     };

@@ -294,6 +294,21 @@ export const AssistantMessage = memo(
                     outlineKey={itemBlockKey(message.id, itemId)}
                     streaming={!block.completed}
                     input={toolInput(block)}
+                    ask={
+                      block.ask || block.input != null
+                        ? {
+                            questions: block.ask?.questions,
+                            answers:
+                              block.completed && !block.denial
+                                ? block.ask?.answers
+                                : undefined,
+                            comment:
+                              block.completed && !block.denial
+                                ? block.ask?.comment
+                                : undefined,
+                          }
+                        : undefined
+                    }
                     result={block.completed ? block.result : undefined}
                     contextRecords={block.contextRecords}
                     nativeTask={block.nativeTask}

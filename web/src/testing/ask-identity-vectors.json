@@ -1,0 +1,506 @@
+[
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": null,
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": null,
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "claude",
+    "expected": "native"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "claude",
+    "expected": "native"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "claude",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "claude",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "codex",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "codex",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "copilot",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "copilot",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "pi",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "pi",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": null,
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": null,
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": null,
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "cydo",
+    "driver": "agy",
+    "expected": "cydo"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "cydo",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "cydo",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "AskUserQuestion",
+    "server": "other",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "askUserQuestion",
+    "server": "other",
+    "driver": "agy",
+    "expected": "none"
+  },
+  {
+    "name": "Read",
+    "server": "other",
+    "driver": "agy",
+    "expected": "none"
+  }
+]

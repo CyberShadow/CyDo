@@ -1078,6 +1078,10 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
 	assert(snapshot.agent_name == "pool" && snapshot.driver.get == "claude" && snapshot.usage_agent.isNull);
+	fixture.task.history.reset(Watermark.none());
+	auto ask = Data(`{"event":{"type":"item/started","item_type":"tool_use","item_id":"ask","name":"AskUserQuestion","input":{"questions":[]}}}`.representation);
+	auto askSeq = fixture.task.history.appendLive(ask, null);
+	assert(fixture.task.history.baseAt(askSeq).ask.json == `{"questions":[]}`, snapshot.driver.get);
 	assert(fixture.app.driverForTask(fixture.tid) == "claude");
 	assert(fixture.app.persistence.loadTasks()[0].agentName == "pool");
 	import core.exception : AssertError;
@@ -3057,4 +3061,41 @@ unittest
 	verify(AgentDriver.claude, Mapping.ending, Alias.workspaceRemoved);
 	verify(AgentDriver.copilot, Mapping.unmapped, Alias.available);
 	verify(AgentDriver.copilot, Mapping.unmapped, Alias.workspaceRemoved);
+}
+
+@("A newly discovered Claude virtual task publishes pre-init native asks")
+unittest
+{
+	auto scratch = TestDir("virtual-ask");
+	auto app = makeResourceTestApp(scratch.path);
+	AgentConfig config;
+	config.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	app.runtimeState.testConfig.agents["claude"] = config;
+	auto owner = createResourceTestOwner(app);
+	auto agent = app.taskAgent(owner).agent;
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, `{"type":"assistant","uuid":"70bffad0-15d8-4dee-9cd3-b2d6ee5a12b1","message":{"role":"assistant","id":"msg_ask","content":[{"type":"tool_use","id":"tool_ask","name":"AskUserQuestion","input":{"questions":[{"question":"Choose","options":[]}]}}]}}` ~ "\n");
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(
+			HistoryAccess(agent, profile, app.tasks[owner].agentSessionId, path)),
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		publishTaskSnapshot: (int) {},
+		broadcastHistoryOperations: (int) {},
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+	));
+	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, "cut");
+	auto discovered = app.discoverResourceTasks(owner, [ResourceDiscovery(resource, title: "Backup")],
+		App.ResourceDiscoveryOrigin.live);
+	assert(discovered.length == 1 && resource in discovered);
+	auto tid = app.resourceTasks[owner][resource];
+	auto task = app.lookupTask(tid);
+	app.historyPipeline.ensureHistoryLoaded(tid);
+	assert(task.history.isLoaded && !task.history.hasSessionInit);
+	bool foundAsk;
+	foreach (seq; 0 .. task.history.length)
+		foundAsk |= task.history.baseAt(seq).ask.json == `{"questions":[{"question":"Choose","options":[]}]}`;
+	assert(foundAsk);
 }

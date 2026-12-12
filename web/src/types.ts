@@ -1,5 +1,6 @@
 import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
+import type { AskData } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
 //
@@ -277,6 +278,7 @@ interface BlockBase {
   toolSource?: string; // "mcp" for MCP tools; absent for built-ins
   driver?: string; // registered driver name (claude/codex/copilot/pi)
   input?: unknown; // tool input
+  ask?: AskData;
   output?: string; // accumulated output (output_delta)
   stdin?: string; // accumulated stdin (stdin_delta)
   completed: boolean; // false while streaming, true after item/completed or turn/stop

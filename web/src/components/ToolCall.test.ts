@@ -36,6 +36,7 @@ import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
 import { getCydoTaskResultItems } from "../toolResultFields";
+import type { AskData, AskQuestionData } from "../generated/protocol";
 import type { AskUserQuestionAnswer } from "../protocol";
 import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
 import {
@@ -409,7 +410,7 @@ describe("tool input views", () => {
       toolServer,
       fixture.driver,
       input,
-      fixture.ctx ?? { streaming: false },
+      fixture.ctx ?? { streaming: fixture.name === "AskUserQuestion" },
     );
     roots.render(
       withTaskLinks(
@@ -566,7 +567,18 @@ describe("tool input views", () => {
             // completes. Populate the cache before rendering that command.
             await analyzeEmbedded(toolProgram("bash"), value);
           }
-          renderInput(root, fixture, input);
+          const rejectsCompletedAsk =
+            fixture.name === "AskUserQuestion" &&
+            (dottedPath === "questions.0.question" ||
+              dottedPath === "questions.0.options.0.label") &&
+            typeof value !== "string";
+          renderInput(
+            root,
+            rejectsCompletedAsk
+              ? { ...fixture, ctx: { streaming: false } }
+              : fixture,
+            input,
+          );
           const hasRemainder = () =>
             fieldRows(root, key).length > 0 ||
             ownerPath.some((ancestor, index) =>
@@ -1143,9 +1155,12 @@ describe("tool input views", () => {
   it("renders a free-text AskUserQuestion as a question", () => {
     const root = roots.create();
     const questions = [{ question: "Sample question", options: [] }];
-    renderInput(root, toolInputFixtures["claude/AskUserQuestion"]!, {
-      questions,
-    });
+    const fixture = toolInputFixtures["claude/AskUserQuestion"]!;
+    renderInput(
+      root,
+      { ...fixture, ctx: { streaming: false, ask: { questions } } },
+      { questions },
+    );
     expect(
       root.querySelector(".ask-question .ask-question-text")?.textContent,
     ).toBe("Sample question");
@@ -1375,7 +1390,7 @@ describe("tool input views", () => {
     expect(onViewFile).toHaveBeenCalledExactlyOnceWith("/second.txt");
   });
 
-  it("ignores inherited AskUserQuestion answers and renders own answers", () => {
+  it("renders a published AskUserQuestion answer in its own question", () => {
     const root = roots.create();
     const fixture = toolInputFixtures["claude/AskUserQuestion"]!;
     const option = {
@@ -1394,11 +1409,7 @@ describe("tool input views", () => {
         ...fixture,
         ctx: {
           streaming: false,
-          result: {
-            toolUseId: "sample-ask",
-            content: "",
-            toolResult: { answers: { ["__proto__"]: option.label } },
-          },
+          ask: { questions, answers: [null, { joined: option.label }] },
         },
       },
       { questions },
@@ -1698,17 +1709,29 @@ function renderCydoResultPayload(name: string, payload: unknown): string {
 }
 
 function renderCydoAskUserQuestionResult(
-  questions: Array<Record<string, unknown>>,
-  resultText: string,
+  questions: AskQuestionData[],
+  answers: AskData["answers"],
+  comment?: string,
 ): string {
-  return renderToString(cydoAskUserQuestionCall(questions, resultText));
+  return renderToString(
+    cydoAskUserQuestionCall(
+      questions,
+      answers,
+      "",
+      undefined,
+      "claude",
+      comment,
+    ),
+  );
 }
 
 function cydoAskUserQuestionCall(
-  questions: Array<Record<string, unknown>>,
-  resultText: string,
+  questions: AskQuestionData[],
+  answers: AskData["answers"],
+  resultText = "",
   structuredResult?: Record<string, unknown>,
   driver: "claude" | "codex" = "claude",
+  comment?: string,
 ) {
   return h(ToolCall, {
     name: "AskUserQuestion",
@@ -1716,6 +1739,7 @@ function cydoAskUserQuestionCall(
     driver,
     toolUseId: "tool-q1",
     input: { questions },
+    ask: { questions, answers, comment },
     result: {
       toolUseId: "tool-q1",
       content: [{ type: "text", text: resultText }],
@@ -1969,14 +1993,11 @@ describe("cydo:AskUserQuestion result rendering", () => {
   }
 
   function renderAnswers(
-    answers: AskUserQuestionAnswer[],
-    questions: Array<Record<string, unknown>> = [regions],
+    answers: AskData["answers"],
+    questions: AskQuestionData[] = [regions],
   ) {
     const container = document.createElement("div");
-    container.innerHTML = renderCydoAskUserQuestionResult(
-      questions,
-      JSON.stringify(answerPayload(answers)),
-    );
+    container.innerHTML = renderCydoAskUserQuestionResult(questions, answers);
     return container;
   }
 
@@ -2012,7 +2033,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const container = document.createElement("div");
     container.innerHTML = renderCydoAskUserQuestionResult(
       [regions],
-      `User has answered your questions: "${regions.question}"="${customText}".`,
+      [{ joined: customText }],
     );
 
     const answer = container.querySelector(".ask-answer");
@@ -2025,7 +2046,8 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const container = document.createElement("div");
     container.innerHTML = renderCydoAskUserQuestionResult(
       [regions],
-      JSON.stringify({ ...answerPayload([regionAnswer]), comment }),
+      [regionAnswer],
+      comment,
     );
 
     const text = container.querySelector(".ask-comment .user-text");
@@ -2038,15 +2060,11 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const container = document.createElement("div");
     container.innerHTML = renderCydoAskUserQuestionResult(
       [regions, timing],
-      JSON.stringify({
-        ...answerPayload(
-          [regionAnswer, timingAnswer].map(({ question }) => ({
-            question,
-            selectedOptions: [],
-          })),
-        ),
-        comment,
-      }),
+      [regionAnswer, timingAnswer].map(({ question }) => ({
+        question,
+        selectedOptions: [],
+      })),
+      comment,
     );
 
     expect(container.querySelector(".ask-option-selected")).toBeNull();
@@ -2054,18 +2072,6 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const rows = container.querySelectorAll(".ask-comment");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.textContent).toBe(`Notes: ${comment}`);
-  });
-
-  it("rejects all answers when the comment is not a string", () => {
-    const container = document.createElement("div");
-    container.innerHTML = renderCydoAskUserQuestionResult(
-      [regions],
-      JSON.stringify({ ...answerPayload([regionAnswer]), comment: 5 }),
-    );
-
-    expect(container.querySelectorAll(".ask-question")).toHaveLength(1);
-    expect(container.querySelector(".ask-option-selected")).toBeNull();
-    expect(container.querySelector(".ask-answer")).toBeNull();
   });
 
   it("renders selected labels literally in the answer row", () => {
@@ -2091,6 +2097,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
           { value: false },
           cydoAskUserQuestionCall(
             [regions],
+            [regionAnswer],
             resultText,
             driver === "claude"
               ? { content: resultText, structuredContent: payload }
@@ -2110,20 +2117,6 @@ describe("cydo:AskUserQuestion result rendering", () => {
     },
   );
 
-  it.each([
-    ["a mismatched entry count", [regionAnswer]],
-    [
-      "a mismatched question",
-      [regionAnswer, { ...timingAnswer, question: "When should this happen?" }],
-    ],
-  ])("rejects the entire answer payload with %s", (_reason, answers) => {
-    const container = renderAnswers(answers, [regions, timing]);
-
-    expect(container.querySelectorAll(".ask-question")).toHaveLength(2);
-    expect(selectedLabels(container)).toEqual([]);
-    expect(container.querySelector(".ask-answer")).toBeNull();
-  });
-
   it("recognizes comment and system guidance in Codex structured results", async () => {
     const payload = {
       type: "ask_user_question_answers",
@@ -2138,9 +2131,11 @@ describe("cydo:AskUserQuestion result rendering", () => {
         { value: false },
         cydoAskUserQuestionCall(
           [regions],
+          [regionAnswer],
           JSON.stringify(payload),
           payload,
           "codex",
+          payload.comment,
         ),
       ),
       root,
@@ -2151,6 +2146,9 @@ describe("cydo:AskUserQuestion result rendering", () => {
     });
     expect(root.querySelector(".tool-result-container")).not.toBeNull();
     expect(root.querySelector(".unknown-result-fields")).toBeNull();
+    expect(root.querySelector(".ask-comment")?.textContent).toContain(
+      payload.comment,
+    );
   });
 
   it("omits the answer row for an unanswered question", () => {
@@ -2175,7 +2173,6 @@ describe("cydo:AskUserQuestion result rendering", () => {
     const q3 =
       "hierarchy_nodes/edges is one graph built by 4 assets and read by ~14. It cannot cleanly be one-asset-one-table. How should it be treated?";
     const a3 = "Keep as shared accumulator, delete by level";
-    const resultText = `User has answered your questions: "${q1}"="${a1}". "${q2}"="${a2}". "${q3}"="${a3}".`;
 
     const html = renderCydoAskUserQuestionResult(
       [
@@ -2226,7 +2223,7 @@ describe("cydo:AskUserQuestion result rendering", () => {
           ],
         },
       ],
-      resultText,
+      [{ joined: a1 }, { joined: a2 }, { joined: a3 }],
     );
 
     expect(html).toMatch(

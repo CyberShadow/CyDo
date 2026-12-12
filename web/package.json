@@ -16,7 +16,8 @@
     "pretest:watch": "npm run generate",
     "test:references": "sh scripts/test-references.sh",
     "test:watch": "vitest",
-    "lint:css": "stylelint 'src/**/*.css'"
+    "lint:css": "stylelint 'src/**/*.css'",
+    "generate:ask-vectors": "node scripts/generate-ask-vectors.mjs && prettier --write src/testing/ask-user-question-vectors.json src/testing/ask-identity-vectors.json src/testing/ask-comment-vectors.json"
   },
   "dependencies": {
     "@incremark/core": "^0.3.10",

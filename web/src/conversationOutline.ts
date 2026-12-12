@@ -96,16 +96,18 @@ export function conversationOutline({
             blockKey: key,
             final: false,
           });
-          if (!comment && !answers.some((answer) => answer !== undefined))
-            continue;
+          if (!comment && !answers.some((answer) => answer !== null)) continue;
           const preview = outlinePreview(
             [
               ...answers.flatMap((value) =>
                 !value
                   ? []
-                  : "joined" in value
+                  : value.joined != null
                     ? [value.joined]
-                    : [...value.selectedOptions, value.customText ?? ""],
+                    : [
+                        ...(value.selectedOptions ?? []),
+                        value.customText ?? "",
+                      ],
               ),
               comment ?? "",
             ]

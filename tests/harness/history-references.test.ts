@@ -17,7 +17,7 @@ type StoredFrame =
   | (SequencedUserReceipt & { event?: never } & Partial<
         Pick<
           TaskEventSeqEnvelope,
-          "anchor_base" | "launcher_base" | "row_base"
+          "anchor_base" | "launcher_base" | "row_base" | "echo_pending" | "confirmed_bases"
         >
       >);
 

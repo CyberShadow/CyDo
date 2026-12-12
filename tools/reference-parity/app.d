@@ -4,6 +4,7 @@ import std.stdio : File, stderr, writeln;
 import std.string : chomp;
 
 import ae.utils.json;
+import std.json : JSONOptions, parseJSON;
 import cydo.protocol : Base;
 import cydo.protocol.references : ReferenceIndex;
 
@@ -12,7 +13,7 @@ import cydo.protocol.references : ReferenceIndex;
     string stream, driver;
     size_t seq;
     JSONFragment envelope, base, anchor_base, launcher_base, row_base;
-    JSONFragment echo_pending, confirmed_bases;
+    JSONFragment echo_pending, confirmed_bases, ask;
 }
 
 @JSONPartial struct Event
@@ -48,7 +49,10 @@ int main(string[] args)
             frames++;
             void compare(string field, JSONFragment recorded, JSONFragment expected)
             {
-                if (recorded.json == expected.json) return;
+                if (recorded.json == expected.json || (field == "ask" &&
+                    recorded.json.length && expected.json.length &&
+                    parseJSON(recorded.json, JSONOptions.strictParsing).toString() ==
+                    parseJSON(expected.json, JSONOptions.strictParsing).toString())) return;
                 auto envelope = jsonParse!Envelope(frame.envelope.json);
                 auto eventType = envelope.unconfirmedUserEvent.json.length
                     ? "unconfirmedUserEvent" : envelope.event.type;
@@ -63,6 +67,7 @@ int main(string[] args)
             compare("row_base", frame.row_base, Base.wire(actual.row));
             compare("echo_pending", frame.echo_pending, Base.wire(actual.echoPending));
             compare("confirmed_bases", frame.confirmed_bases, Base.wire(actual.confirmed));
+            compare("ask", frame.ask, actual.ask);
         }
     }
 

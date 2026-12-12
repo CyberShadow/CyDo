@@ -231,7 +231,7 @@ function checkBatches(
 it("indexes a path once when a tool records multiple edits to it", () => {
   const path = "/tmp/project/repeated.md";
   const state = reduceMessage(
-    { ...makeTaskState(1), driver: "codex" },
+    { ...makeTaskState(1), configuredDriver: "codex" },
     {
       type: "item/started",
       item_type: "tool_use",
@@ -261,7 +261,7 @@ it("indexes every distinct path from a single file change event", () => {
     (_, i) => `/tmp/project/file-${i}.md`,
   );
   const state = reduceMessage(
-    { ...makeTaskState(1), driver: "codex" },
+    { ...makeTaskState(1), configuredDriver: "codex" },
     {
       type: "item/started",
       item_type: "tool_use",
@@ -668,7 +668,7 @@ it("keys stored diagnostics by sequence without using the local counter", () => 
   expect(second.msgIdCounter).toBe(input.msgIdCounter);
 });
 
-it("parses the streamed tool input before replacing the completed text", () => {
+it("uses the committed tool input independently of streamed and completed text", () => {
   const input = deepFreeze(makeTaskState(1));
   const batch = new WriteBatch();
   const events = [
@@ -676,13 +676,14 @@ it("parses the streamed tool input before replacing the completed text", () => {
     {
       type: "item/delta",
       item_id: readA.item_id,
-      delta_type: "text_delta",
-      content: '{"file_path":"original"}',
+      delta_type: "input_json_delta",
+      content: '{"file_path":"streamed"}',
     },
     {
       type: "item/completed",
       item_id: readA.item_id,
       text: '{"file_path":"replacement"}',
+      input: { file_path: "original" },
     },
   ] satisfies Parameters<typeof reduceMessage>[1][];
   const stamp = fixtureEventStream("claude");

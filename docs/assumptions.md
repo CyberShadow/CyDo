@@ -40,6 +40,13 @@ Cases listed under "Must be handled" are real and in scope.
   the user's responsibility. CyDo does not record or restore earlier
   locations.
 
+## Agent configuration
+
+- **Agent alias drivers stay put once tasks have history.** Changing an
+  alias's driver or removing the alias while tasks that use it have history
+  is unsupported. Affected task views may fail fast until their history
+  reloads on session stop or server restart.
+
 ## Claude transcript
 
 - **The mirror follows the file.** Claude appends rows to the session file

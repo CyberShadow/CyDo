@@ -428,6 +428,7 @@ private:
     int[size_t] launcherBases_;
     bool[size_t] echoPending_;
     const(int)[][size_t] confirmedBases_;
+    JSONFragment[size_t] ask_;
 
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
@@ -458,7 +459,8 @@ public:
     {
         return Base(base_[seq], anchorBases_.get(seq, Base.absent),
             launcherBases_.get(seq, Base.absent), rowBases_[seq],
-            echoPending_.get(seq, false), confirmedBases_.get(seq, null));
+            echoPending_.get(seq, false), confirmedBases_.get(seq, null),
+            ask_.get(seq, JSONFragment.init));
     }
 
     EventFacts factsAt(size_t seq) const
@@ -493,6 +495,7 @@ private:
         if (base.launcher != Base.absent) launcherBases_[seq] = base.launcher;
         if (base.echoPending) echoPending_[seq] = true;
         if (base.confirmed.length) confirmedBases_[seq] = base.confirmed;
+        if (base.ask.json.length) ask_[seq] = base.ask;
         return base;
     }
 
@@ -853,6 +856,7 @@ public:
         launcherBases_ = null;
         echoPending_ = null;
         confirmedBases_ = null;
+        ask_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
