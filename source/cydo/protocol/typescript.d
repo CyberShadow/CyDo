@@ -1,6 +1,7 @@
 /// CTFE-based TypeScript codegen for cydo.protocol structs.
 module cydo.protocol.typescript;
 
+import std.algorithm : canFind;
 import std.conv : to;
 
 import std.meta : AliasSeq, Filter, staticIndexOf;
@@ -25,9 +26,9 @@ template tsTypeName(T)
 	else static if (is(T == JSONFragment))
 		enum tsTypeName = "unknown";
 	else static if (is(T == HistoryBoundaryKind))
-		enum tsTypeName = `"user" | "provisional_user" | "agent_turn"`;
+		enum tsTypeName = inlineEnumType!(T, `"user" | "provisional_user" | "agent_turn"`);
 	else static if (is(T == LocalCommandRecoveryRole))
-		enum tsTypeName = `"invocation" | "output"`;
+		enum tsTypeName = inlineEnumType!(T, `"invocation" | "output"`);
 	else static if (is(T == JSONExtras))
 		enum tsTypeName = "__jsonextras__";
 	else static if (is(T == enum))
@@ -48,14 +49,22 @@ template tsTypeName(T)
 // UDA helpers
 // ---------------------------------------------------------------------------
 
-template hasUDA(alias sym, UDA)
+private template hasAttribute(UDA, Attributes...)
 {
-	enum hasUDA = (){
-		foreach (attr; __traits(getAttributes, sym))
+	enum hasAttribute = (){
+		foreach (attr; Attributes)
 			static if (is(typeof(attr) == UDA) || is(attr == UDA))
+				return true;
+			else static if (is(UDA == WireSemantics)
+				&& (is(Unqual!(typeof(attr)) == UDA) || is(Unqual!attr == UDA)))
 				return true;
 		return false;
 	}();
+}
+
+template hasUDA(alias sym, UDA)
+{
+	enum hasUDA = hasAttribute!(UDA, __traits(getAttributes, sym));
 }
 
 template getJSONName(alias sym)
@@ -66,6 +75,73 @@ template getJSONName(alias sym)
 				return attr.name;
 		return null;
 	}();
+}
+
+private template wireSemanticsOf(Attributes...)
+{
+	enum wireSemanticsOf = (){
+		string[] texts;
+		foreach (attr; Attributes)
+			static if (is(Unqual!attr == WireSemantics))
+				static assert(false, "Use @WireSemantics with text");
+			else static if (is(Unqual!(typeof(attr)) == WireSemantics))
+			{
+				static assert(attr.text.length > 0, "Empty @WireSemantics text");
+				texts ~= attr.text;
+			}
+		return texts;
+	}();
+}
+
+private template rejectWireSemantics(alias member)
+{
+	static assert(!hasUDA!(member, WireSemantics), "@WireSemantics requires an output site");
+	enum rejectWireSemantics = true;
+}
+
+private template checkUnemittedMembers(Decl, Members...)
+{
+	static foreach (member; Members)
+	{
+		static if (is(member == struct) || is(member == enum) || is(member == union)
+			|| is(member == class) || is(member == interface))
+		{
+			static if (__traits(isSame, __traits(parent, member), Decl))
+				static assert(checkWireSemanticsSites!(member, false, false));
+		}
+		else
+			static assert(rejectWireSemantics!member);
+	}
+	enum checkUnemittedMembers = true;
+}
+
+private template checkWireSemanticsSites(Decl, bool emitsDeclaration, bool emitsMembers)
+{
+	static if (!emitsDeclaration)
+		static assert(rejectWireSemantics!Decl);
+	static foreach (name; __traits(allMembers, Decl))
+	{
+		static if (!emitsMembers || (is(Decl == struct) && staticIndexOf!(name, FieldNameTuple!Decl) < 0))
+		{
+			static if (is(Decl == enum))
+				static assert(!hasAttribute!(WireSemantics, __traits(getAttributes, __traits(getMember, Decl, name))),
+					"@WireSemantics requires an output site");
+			else static if (__traits(getOverloads, Decl, name, true).length)
+			{
+				static foreach (overload; __traits(getOverloads, Decl, name, true))
+					static assert(rejectWireSemantics!overload);
+			}
+			else
+				static assert(checkUnemittedMembers!(Decl, __traits(getMember, Decl, name)));
+		}
+	}
+	enum checkWireSemanticsSites = true;
+}
+
+private template inlineEnumType(E, string tsType)
+{
+	static assert(checkWireSemanticsSites!(E, false, false));
+	enum inlineEnumType = tsType;
 }
 
 template fieldTypeName(T, alias field)
@@ -243,17 +319,21 @@ alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
 	WsRequestType, DraftSaveTrigger);
 
 alias NonWireProtocolDecls = AliasSeq!(
-	TSType, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
+	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
 	TaskPromptOutcome, WorkspaceRouteSegment,
 	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
 
 private template protocolDeclsCovered(Decls...)
 {
 	static foreach (Decl; Decls)
+	{
 		static assert(staticIndexOf!(Decl, EmittedStructs, EmittedEnums,
 			TaskPromptPreview, HistoryBoundaryKind, LocalCommandRecoveryRole,
 			NonWireProtocolDecls) >= 0,
 			Decl.stringof ~ " must be generated or listed in NonWireProtocolDecls");
+		static if (staticIndexOf!(Decl, EmittedStructs, EmittedEnums) < 0)
+			static assert(checkWireSemanticsSites!(Decl, is(Decl == ProtocolRules) || is(Decl == TaskPromptPreview), false));
+	}
 
 	enum protocolDeclsCovered = true;
 }
@@ -267,10 +347,41 @@ static assert(!__traits(compiles, protocolDeclsCovered!UnregisteredProtocolDecl)
 // Code generation
 // ---------------------------------------------------------------------------
 
+private string jsDoc(string indent, const(string)[] texts) pure
+{
+	import std.uni : isWhite;
+	import std.string : split;
+
+	if (!texts.length)
+		return "";
+
+	string result = indent ~ "/**\n";
+	foreach (text; texts)
+	{
+		assert(text.length, "Empty @WireSemantics text");
+		assert(text.indexOf("*/") < 0, "@WireSemantics text contains */");
+		foreach (line; text.split("\n"))
+		{
+			dchar last;
+			foreach (dchar codePoint; line)
+			{
+				assert(codePoint != '\r' && codePoint != '\v' && codePoint != '\f'
+					&& codePoint != '\u0085' && codePoint != '\u2028' && codePoint != '\u2029',
+					"Use only LF line breaks in @WireSemantics text");
+				last = codePoint;
+			}
+			assert(!line.length || !isWhite(last), "Trailing whitespace in @WireSemantics text");
+			result ~= indent ~ (line.length ? " * " ~ line : " *") ~ "\n";
+		}
+	}
+	return result ~ indent ~ " */\n";
+}
+
 string generateStruct(S)() pure
 {
-	string out_ = "export interface " ~ S.stringof ~ " {\n";
-	bool hasExtras = false;
+	static assert(checkWireSemanticsSites!(S, true, true));
+	string out_ = jsDoc("", wireSemanticsOf!(__traits(getAttributes, S))) ~ "export interface " ~ S.stringof ~ " {\n";
+	string extrasSignature;
 
 	static foreach (i, FT; Fields!S)
 	{{
@@ -282,17 +393,20 @@ string generateStruct(S)() pure
 			enum tsType = fieldType;
 
 		// JSONExtras — emit as index signature at end, skip the field itself
+		enum docs = jsDoc("  ", wireSemanticsOf!(__traits(getAttributes, S.tupleof[i])));
 		static if (is(FT == JSONExtras))
 		{
-			hasExtras = true;
+			static assert(staticIndexOf!(JSONExtras, Fields!S[0 .. i]) < 0, "Only one JSONExtras field can be emitted");
+			extrasSignature = docs ~ "  [key: string]: unknown;\n";
 		}
 		// `extras` fields of type JSONFragment carry opaque key/value pairs (always an object).
 		else static if (is(FT == JSONFragment) && fname == "extras" && !hasUDA!(S.tupleof[i], TSType))
 		{
-			out_ ~= "  extras?: Record<string, unknown>;\n";
+			out_ ~= docs ~ "  extras?: Record<string, unknown>;\n";
 		}
 		else
 		{
+			out_ ~= docs;
 			// Pass S.tupleof[i] directly to UDA helpers — no alias needed
 			enum jsonName = getJSONName!(S.tupleof[i]);
 			enum fieldKey = (jsonName !is null && jsonName.length > 0) ? jsonName : fname;
@@ -314,31 +428,31 @@ string generateStruct(S)() pure
 		}
 	}}
 
-	if (hasExtras)
-		out_ ~= "  [key: string]: unknown;\n";
-
-	out_ ~= "}\n";
-	return out_;
+	return out_ ~ extrasSignature ~ "}\n";
 }
 
 string generateEnum(E)() pure
 {
-	string out_ = "export type " ~ E.stringof ~ " = ";
+	static assert(checkWireSemanticsSites!(E, true, true));
+	auto texts = wireSemanticsOf!(__traits(getAttributes, E)).dup;
+	string values;
 	static foreach (i, member; __traits(allMembers, E))
 	{
 		static if (is(OriginalType!E == string))
 			static assert(cast(string) __traits(getMember, E, member) == member,
 				E.stringof ~ "." ~ member ~ " must have its member name as its wire value");
 		static if (i > 0)
-			out_ ~= " | ";
-		out_ ~= `"` ~ member ~ `"`;
+			values ~= " | ";
+		values ~= `"` ~ member ~ `"`;
+		foreach (text; wireSemanticsOf!(__traits(getAttributes, __traits(getMember, E, member))))
+			texts ~= `- "` ~ member ~ `":` ~ (text[0] == '\n' ? "" : " ") ~ text;
 	}
-	return out_ ~ ";\n";
+	return jsDoc("", texts) ~ "export type " ~ E.stringof ~ " = " ~ values ~ ";\n";
 }
 
 string generateAll() pure
 {
-	string out_;
+	string out_ = jsDoc("", wireSemanticsOf!(__traits(getAttributes, ProtocolRules))) ~ "\n";
 
 	static foreach (E; EmittedEnums)
 		out_ ~= generateEnum!E() ~ "\n";
@@ -350,7 +464,7 @@ string generateAll() pure
 	static foreach (S; RootStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	out_ ~= "export type TaskPromptPreview = ";
+	out_ ~= jsDoc("", wireSemanticsOf!(__traits(getAttributes, TaskPromptPreview))) ~ "export type TaskPromptPreview = ";
 	static foreach (i, Variant; TaskPromptPreview.Variants)
 		out_ ~= (i ? " | " : "") ~ Variant.stringof;
 	out_ ~= ";\n\n";
@@ -370,6 +484,12 @@ string generateAll() pure
 
 // Compute the entire output at compile time.
 enum protocolTypeScript = generateAll();
+private enum protocolRulesTexts = wireSemanticsOf!(__traits(getAttributes, ProtocolRules));
+static assert(protocolRulesTexts.canFind(protocolHandshakeRule), "ProtocolRules must document the handshake");
+private enum protocolRulesDoc = jsDoc("", protocolRulesTexts);
+static assert(protocolRulesDoc.length && protocolTypeScript[0 .. protocolRulesDoc.length] == protocolRulesDoc);
+private enum firstExport = protocolTypeScript.indexOf("\nexport ");
+static assert(firstExport >= 0 && protocolRulesDoc.length <= firstExport);
 static assert(protocolTypeScript.indexOf(`export type TaskDiagnosticSeverity = "info" | "warning" | "error";`) >= 0);
 static assert(protocolTypeScript.indexOf("severity: TaskDiagnosticSeverity;") >= 0);
 
@@ -402,12 +522,6 @@ string fnv1a64Hex(string input) pure
 	return hex[].idup;
 }
 
-string protocolFingerprintOf(string types, int revision) pure
-{
-	return fnv1a64Hex(types ~ "\nprotocol-revision " ~ revision.to!string);
-}
-
-enum protocolFingerprint = protocolFingerprintOf(protocolTypeScript, protocolRevision);
 string generateWorkspaceRouteSegments() pure
 {
 	string out_ = "export const workspaceRouteSegments = {\n";
@@ -416,9 +530,10 @@ string generateWorkspaceRouteSegments() pure
 	return out_ ~ "} as const;\n\n";
 }
 
-enum protocolTypeScriptModule = protocolTypeScript ~ generateWorkspaceRouteSegments()
-	~ `export const PROTOCOL_FINGERPRINT = "`
-	~ protocolFingerprint ~ "\";\n";
+enum protocolTypeScriptBody = protocolTypeScript ~ generateWorkspaceRouteSegments();
+enum protocolFingerprint = fnv1a64Hex(protocolTypeScriptBody);
+private enum fingerprintLine = `export const PROTOCOL_FINGERPRINT = "` ~ protocolFingerprint ~ "\";\n";
+enum protocolTypeScriptModule = protocolTypeScriptBody ~ fingerprintLine;
 
 unittest
 {
@@ -426,10 +541,281 @@ unittest
 
 	assert(fnv1a64Hex("") == "cbf29ce484222325");
 	assert(fnv1a64Hex("a") == "af63dc4c8601ec8c");
-	assert(protocolFingerprintOf("a", 1) != protocolFingerprintOf("a", 2));
-	assert(protocolFingerprintOf("a", 1) != protocolFingerprintOf("b", 1));
 	assert(protocolFingerprint.length == 16);
 	assert(protocolFingerprint.all!(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')));
-	assert(protocolTypeScriptModule.endsWith(
-		`export const PROTOCOL_FINGERPRINT = "` ~ protocolFingerprint ~ "\";\n"));
+	assert(protocolTypeScriptModule.endsWith(fingerprintLine));
+	auto body = protocolTypeScriptModule[0 .. $ - fingerprintLine.length];
+	assert(protocolFingerprint == fnv1a64Hex(body));
+	auto routes = body.indexOf("\nexport const workspaceRouteSegments = {\n");
+	assert(routes >= 0);
+	assert(body[routes .. $].indexOf("\n  task: \"task\",\n") >= 0);
+}
+
+unittest
+{
+	struct Original
+	{
+		/// Original implementation documentation.
+		@WireSemantics("The server supplies the value.")
+		struct Payload
+		{
+			@WireSemantics("Counts accepted items.")
+			int count;
+		}
+	}
+
+	struct ChangedStruct
+	{
+		/// Original implementation documentation.
+		@WireSemantics("The client supplies the value.")
+		struct Payload
+		{
+			@WireSemantics("Counts accepted items.")
+			int count;
+		}
+	}
+
+	struct ChangedField
+	{
+		/// Original implementation documentation.
+		@WireSemantics("The server supplies the value.")
+		struct Payload
+		{
+			@WireSemantics("Counts rejected items.")
+			int count;
+		}
+	}
+
+	struct ChangedComment
+	{
+		/// Revised implementation documentation.
+		@WireSemantics("The server supplies the value.")
+		struct Payload
+		{
+			@WireSemantics("Counts accepted items.")
+			int count;
+		}
+	}
+
+	enum original = generateStruct!(Original.Payload)();
+	enum changedStruct = generateStruct!(ChangedStruct.Payload)();
+	enum changedField = generateStruct!(ChangedField.Payload)();
+	enum changedComment = generateStruct!(ChangedComment.Payload)();
+
+	assert(original ==
+		"/**\n * The server supplies the value.\n */\nexport interface Payload {\n"
+		~ "  /**\n   * Counts accepted items.\n   */\n  count: number;\n}\n");
+	assert(original != changedStruct);
+	assert(fnv1a64Hex(original) != fnv1a64Hex(changedStruct));
+	assert(original != changedField);
+	assert(fnv1a64Hex(original) != fnv1a64Hex(changedField));
+	assert(original == changedComment);
+}
+
+unittest
+{
+	struct Original
+	{
+		@WireSemantics("Applies to new requests.\nThe server chooses the state.")
+		enum State : string
+		{
+			@WireSemantics("The request is queued.")
+			pending = "pending",
+		}
+	}
+
+	struct ChangedEnum
+	{
+		@WireSemantics("Applies to retried requests.\nThe server chooses the state.")
+		enum State : string
+		{
+			@WireSemantics("The request is queued.")
+			pending = "pending",
+		}
+	}
+
+	struct ChangedMember
+	{
+		@WireSemantics("Applies to new requests.\nThe server chooses the state.")
+		enum State : string
+		{
+			@WireSemantics("The request is awaiting approval.")
+			pending = "pending",
+		}
+	}
+
+	enum original = generateEnum!(Original.State)();
+	enum changedEnum = generateEnum!(ChangedEnum.State)();
+	enum changedMember = generateEnum!(ChangedMember.State)();
+
+	assert(original ==
+		"/**\n * Applies to new requests.\n * The server chooses the state.\n"
+		~ " * - \"pending\": The request is queued.\n */\nexport type State = \"pending\";\n");
+	assert(original != changedEnum);
+	assert(fnv1a64Hex(original) != fnv1a64Hex(changedEnum));
+	assert(original != changedMember);
+	assert(fnv1a64Hex(original) != fnv1a64Hex(changedMember));
+}
+
+unittest
+{
+	static assert(jsDoc("", ["First line.\nSecond line.", "Another annotation."]) ==
+		"/**\n * First line.\n * Second line.\n * Another annotation.\n */\n");
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", [""]); }));
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", ["Closes */ the block."]); }));
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", ["Trailing space. \nNext line."]); }));
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", ["Trailing tab.\t"]); }));
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", ["Trailing NBSP.\u00a0\nNext line."]); }));
+	static assert(!__traits(compiles, { enum rendered = jsDoc("", ["Trailing em space.\u2003"]); }));
+	static foreach (separator; ["\r", "\v", "\f", "\u0085", "\u2028", "\u2029"])
+		static assert(!__traits(compiles, { enum rendered = jsDoc("", ["First line." ~ separator ~ "Next line."]); }));
+}
+
+unittest
+{
+	enum Plain : string { pending = "pending" }
+
+	@WireSemantics("Applies to new requests.")
+	enum AnnotatedEnum : string { pending = "pending" }
+
+	enum AnnotatedMember : string
+	{
+		@WireSemantics("The request is queued.")
+		pending = "pending",
+	}
+
+	enum tsType = `"pending"`;
+	static assert(inlineEnumType!(Plain, tsType) == tsType);
+	static assert(!__traits(compiles, inlineEnumType!(AnnotatedEnum, tsType)));
+	static assert(!__traits(compiles, inlineEnumType!(AnnotatedMember, tsType)));
+}
+
+unittest
+{
+	@WireSemantics
+	struct BareAnnotation {}
+
+	@WireSemantics("Route semantics.")
+	enum AnnotatedRoute : string { task = "task" }
+
+	enum AnnotatedRouteMember : string
+	{
+		@WireSemantics("Task route semantics.")
+		task = "task",
+	}
+
+	@WireSemantics("Internal type semantics.")
+	struct AnnotatedInternal {}
+
+	struct AnnotatedInternalField
+	{
+		@WireSemantics("Internal field semantics.")
+		int value;
+	}
+
+	static assert(!__traits(compiles, { enum rendered = generateStruct!BareAnnotation(); }));
+	static assert(!__traits(compiles, checkWireSemanticsSites!(AnnotatedRoute, false, false)));
+	static assert(!__traits(compiles, checkWireSemanticsSites!(AnnotatedRouteMember, false, false)));
+	static assert(!__traits(compiles, checkWireSemanticsSites!(AnnotatedInternal, false, false)));
+	static assert(!__traits(compiles, checkWireSemanticsSites!(AnnotatedInternalField, true, false)));
+}
+
+unittest
+{
+	struct StaticField
+	{
+		@(cast(immutable) WireSemantics("No output site."))
+		static int value;
+	}
+
+	struct AnnotatedOverload
+	{
+		void action() {}
+		@WireSemantics("No output site.")
+		void action(int value) {}
+	}
+
+	struct NestedEnum
+	{
+		enum Values
+		{
+			@WireSemantics("No output site.")
+			value,
+		}
+	}
+
+	struct QualifiedField
+	{
+		@(cast(immutable) WireSemantics("Qualified wire text."))
+		int value;
+	}
+
+	struct InvalidQualifiedField
+	{
+		@(cast(const) WireSemantics("Closes */ the block."))
+		int value;
+	}
+
+	struct DuplicateExtras
+	{
+		@WireSemantics("First extras field.")
+		JSONExtras first;
+		JSONExtras second;
+	}
+
+	static assert(!__traits(compiles, { enum rendered = generateStruct!StaticField(); }));
+	static assert(!__traits(compiles, { enum rendered = generateStruct!AnnotatedOverload(); }));
+	static assert(!__traits(compiles, { enum rendered = generateStruct!NestedEnum(); }));
+	static assert(generateStruct!QualifiedField().indexOf(" * Qualified wire text.\n") >= 0);
+	static assert(!__traits(compiles, { enum rendered = generateStruct!InvalidQualifiedField(); }));
+	static assert(!__traits(compiles, { enum rendered = generateStruct!DuplicateExtras(); }));
+}
+
+unittest
+{
+	struct Original
+	{
+		enum State
+		{
+			available = 0,
+			@WireSemantics("The agent is missing.")
+			not_installed = 0,
+		}
+	}
+
+	struct Changed
+	{
+		enum State
+		{
+			available = 0,
+			@WireSemantics("The agent could not be found.")
+			not_installed = 0,
+		}
+	}
+
+	enum original = generateEnum!(Original.State)();
+	enum changed = generateEnum!(Changed.State)();
+	assert(original ==
+		"/**\n * - \"not_installed\": The agent is missing.\n */\n"
+		~ "export type State = \"available\" | \"not_installed\";\n");
+	assert(original != changed);
+	assert(fnv1a64Hex(original) != fnv1a64Hex(changed));
+	static assert(!__traits(compiles, inlineEnumType!(Original.State, `"available" | "not_installed"`)));
+}
+
+unittest
+{
+	import ae.utils.json : toJson;
+
+	struct QualifiedAttributes
+	{
+		alias QualifiedOptional = const(JSONOptional);
+		@QualifiedOptional int field;
+		@(cast(const) TSType("number")) JSONFragment fragment;
+	}
+
+	enum generated = generateStruct!QualifiedAttributes();
+	assert(generated.indexOf("  field: number;\n") >= 0);
+	assert(generated.indexOf("  fragment: unknown;\n") >= 0);
+	assert(toJson(QualifiedAttributes(0, JSONFragment("null"))) == `{"field":0,"fragment":null}`);
 }

@@ -9,6 +9,19 @@ struct TSType
 	string text;
 }
 
+struct WireSemantics
+{
+	string text;
+}
+
+enum protocolHandshakeRule = "Every socket receives server_status first. Clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. The browser app uses the server's build_id, when available, to decide whether to reload.";
+
+@WireSemantics(protocolHandshakeRule)
+@WireSemantics("Initial frames after server_status arrive in order: workspaces_list, unscoped task_types_list, agents_list, four tasks_list packets, notices_list, scan_status if a scan is running, and agent_usage snapshots. Broadcasts can interleave with these initial snapshots.")
+@WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
+@WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. Unknown request types have no handler. A request targeting an importable task can receive an import-first error.")
+struct ProtocolRules {}
+
 version (unittest) size_t translatedEventParses;
 
 T translatedEventAs(T, C)(C[] translated) if (is(immutable C == immutable char))
@@ -74,16 +87,23 @@ struct TaskTypeChangeChoice
 
 struct EntryPointEntry
 {
-	string name;         // entry point name (used as display name in UI)
-	string task_type;    // resolved type name
-	string description;  // from entry point
+	@WireSemantics(`entry point name (used as display name in UI)`)
+	string name;
+	@WireSemantics(`resolved type name`)
+	string task_type;
+	@WireSemantics(`from entry point`)
+	string description;
 	string default_agent;
 	string[] allowed_agents;
 	@JSONOptional string agent_error;
-	string model_class;  // rendered for the effective default agent
-	@JSONOptional string[string] model_classes; // rendered per allowed agent
-	bool read_only;      // from task type
-	@JSONOptional string icon;         // from task type
+	@WireSemantics(`rendered for the effective default agent`)
+	string model_class;
+	@WireSemantics(`Rendered model classes keyed by configured agent or pool name. allowed_agents determines eligibility.`)
+	@JSONOptional string[string] model_classes;
+	@WireSemantics(`from task type`)
+	bool read_only;
+	@WireSemantics(`from task type`)
+	@JSONOptional string icon;
 	@JSONOptional TaskSettingsDefaults[string] settings_defaults;
 }
 
@@ -278,12 +298,6 @@ JSONFragment extrasToFragment(JSONExtras extras)
 
 // ── Agnostic protocol struct definitions ───────────────────────────────────
 
-/// Bump when existing fields or values change meaning, message ordering or the
-/// handshake changes, browser-to-server WsMessage requests change, or fields
-/// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
-/// Then run npm run generate.
-enum protocolRevision = 50;
-
 enum WorkspaceRouteSegment : string
 {
 	empty = "",
@@ -316,10 +330,11 @@ struct AgentUsageRowMessage
 	@JSONOptional Nullable!long resets_at;
 	@JSONOptional Nullable!long period_seconds;
 	@JSONOptional Nullable!PlanUsageStatus status;
-	/// Unix time of the newest observation of this row's utilization, reset or status.
+	@WireSemantics(`Unix time of the newest observation of this row's utilization, reset or status.`)
 	long observed_at;
 }
 
+@WireSemantics("Plan-usage polling skips frozen agent sessions as polling sources.")
 struct AgentUsageMessage
 {
 	string type = "agent_usage";
@@ -359,6 +374,7 @@ struct TaskCapabilities
 	bool ask_target;
 	bool file_revert;
 	bool background_tool_call;
+	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, background tool calls, retry approval and file reverts.")
 	@JSONOptional bool actions_paused;
 }
 
@@ -629,10 +645,14 @@ struct ServerStatusMessage
 
 struct ProjectInfo
 {
-	string name;      // relative path within workspace
-	string path;      // absolute path
-	@JSONName("virtual") bool virtual_;    // true = implied by tasks, not discovered
-	bool exists;      // false = directory no longer on disk (only meaningful when virtual_)
+	@WireSemantics(`Project display name.`)
+	string name;
+	@WireSemantics(`absolute path`)
+	string path;
+	@WireSemantics(`true = implied by tasks, not discovered`)
+	@JSONName("virtual") bool virtual_;
+	@WireSemantics(`false = directory no longer on disk (only meaningful when virtual_)`)
+	bool exists;
 }
 
 enum WorkspaceDiscoveryState : string
@@ -646,8 +666,10 @@ struct WorkspaceInfo
 {
 	string name;
 	ProjectInfo[] projects;
-	string default_agent;   // per-workspace override, empty = use global
-	string default_task_type;    // per-workspace override, empty = use global
+	@WireSemantics(`per-workspace override, empty = use global`)
+	string default_agent;
+	@WireSemantics(`per-workspace override, empty = use global`)
+	string default_task_type;
 	WorkspaceDiscoveryState discovery;
 }
 
@@ -659,16 +681,23 @@ struct WorkspacesListMessage
 
 // ── Content types ──────────────────────────────────────────────
 
-/// Content block in a message (assistant or user).
+@WireSemantics(`Content block in a message (assistant or user).`)
 struct ContentBlock
 {
-	string type;                     // "text", "tool_use", "thinking", "image"
-	@JSONOptional string text;       // text and thinking blocks
-	@JSONOptional string id;         // tool_use blocks
-	@JSONOptional string name;       // tool_use blocks
-	@JSONOptional JSONFragment input; // tool_use blocks (opaque)
-	@JSONOptional string data;       // image blocks: base64-encoded image data
-	@JSONOptional string media_type; // image blocks: MIME type (e.g., "image/png")
+	@WireSemantics(`Content blocks include "text", "tool_use", "thinking", and "image". Browser message requests can use "draft_image" to reference an uploaded draft image by id.`)
+	string type;
+	@WireSemantics(`text and thinking blocks`)
+	@JSONOptional string text;
+	@WireSemantics("A tool call ID, or the uploaded draft image ID in a message request.")
+	@JSONOptional string id;
+	@WireSemantics(`tool_use blocks`)
+	@JSONOptional string name;
+	@WireSemantics(`tool_use blocks (opaque)`)
+	@JSONOptional JSONFragment input;
+	@WireSemantics(`image blocks: base64-encoded image data`)
+	@JSONOptional string data;
+	@WireSemantics(`image blocks: MIME type (e.g., "image/png")`)
+	@JSONOptional string media_type;
 	@JSONOptional JSONFragment extras;
 }
 
@@ -688,14 +717,15 @@ string extractContentText(const(ContentBlock)[] blocks)
 	return result;
 }
 
-/// Usage info (token counts).
 struct UsageInfo
 {
+	@WireSemantics("Number of input tokens.")
 	int input_tokens;
+	@WireSemantics("Number of output tokens.")
 	int output_tokens;
 }
 
-/// Per-model usage entry (used in the model_usage map).
+@WireSemantics(`Per-model usage entry (used in the model_usage map).`)
 struct ModelUsageInfo
 {
 	@JSONOptional int input_tokens;
@@ -723,7 +753,8 @@ struct SessionInitEvent
 	string agent_version;                  // was claude_code_version
 	string permission_mode;                // was permissionMode
 	@JSONOptional string agent;
-	@JSONOptional string agent_name;       // user-chosen agent name (config key)
+	@WireSemantics(`The effective session agent's config key.`)
+	@JSONOptional string agent_name;
 	@JSONOptional string api_key_source;   // was apiKeySource
 	@JSONOptional string fast_mode_state;
 	@JSONOptional string[] skills;
@@ -745,7 +776,8 @@ struct SessionStatusEvent
 {
 	string type = "session/status";
 	@JSONOptional string status;
-	@JSONOptional Nullable!int compact_output_chars; /// Characters streamed for the compaction summary
+	@WireSemantics(`Characters streamed for the compaction summary`)
+	@JSONOptional Nullable!int compact_output_chars;
 	@JSONOptional string permission_mode;
 	@JSONOptional JSONFragment extras;
 }
@@ -760,35 +792,41 @@ struct TurnWorkingEvent
 struct SessionCompactedEvent
 {
 	string type = "session/compacted";
-	@JSONOptional string uuid; /// transcript row uuid (Claude)
+	@WireSemantics(`The agent-native identifier of the compaction record, when available.`)
+	@JSONOptional string uuid;
 	@JSONOptional CompactMetadata compact_metadata;
 }
 
 /// turn/result
-/// Why a turn ended, where the agent says more than success or failure.
+@WireSemantics(`Why a turn ended, where the agent says more than success or failure.`)
 enum TurnEndReason : string
 {
 	unspecified = "unspecified",
 	completed = "completed",
-	interrupted = "interrupted",             /// stopped by the user
-	hook_stopped = "hook_stopped",           /// stopped by a hook
-	context_limit = "context_limit",         /// the conversation no longer fits
-	max_turns = "max_turns",                 /// the turn limit was reached
-	auto_mode_stopped = "auto_mode_stopped", /// auto mode could not judge a tool call
+	@WireSemantics("The turn was interrupted.")
+	interrupted = "interrupted",
+	@WireSemantics("stopped by a hook.")
+	hook_stopped = "hook_stopped",
+	@WireSemantics("A token limit was reached.")
+	context_limit = "context_limit",
+	@WireSemantics("the turn limit was reached.")
+	max_turns = "max_turns",
+	@WireSemantics("A permission check stopped the turn in auto mode.")
+	auto_mode_stopped = "auto_mode_stopped",
 }
 
-/// Tool invocation that remains pending when a turn ends.
+@WireSemantics(`Tool invocation that remains pending when a turn ends.`)
 struct DeferredToolUse
 {
-	/// Identifier for the pending invocation.
+	@WireSemantics(`Identifier for the pending invocation.`)
 	string id;
-	/// Name of the tool.
+	@WireSemantics(`Name of the tool.`)
 	string name;
-	/// Arguments supplied for the invocation.
+	@WireSemantics(`Arguments supplied for the invocation.`)
 	JSONFragment input;
 }
 
-/// Configuration file that prevented an agent from starting.
+@WireSemantics(`Configuration file that prevented an agent from starting.`)
 struct InvalidConfigFile
 {
 	string path;
@@ -806,7 +844,7 @@ struct TurnResultEvent
 	int num_turns;
 	int duration_ms;
 	@JSONOptional int duration_api_ms;
-	/// Omitted when the agent does not report a turn cost.
+	@WireSemantics(`Agent-reported cost in US dollars, when included.`)
 	@JSONOptional double total_cost_usd;
 	UsageInfo usage;
 	@JSONOptional ModelUsageInfo[string] model_usage;
@@ -814,20 +852,19 @@ struct TurnResultEvent
 	@JSONOptional string stop_reason;
 	@JSONOptional string[] errors;
 	@JSONOptional TurnEndReason end_reason;
-	/// Typed category of the API error that ended the turn.
+	@WireSemantics(`Typed category of the API error that ended the turn.`)
 	@JSONOptional string api_error;
-	/// Error type reported by the API response.
+	@WireSemantics(`Error type reported by the API response.`)
 	@JSONOptional string api_error_type;
-	/// Detail code reported by the API response.
+	@WireSemantics(`Detail code reported by the API response.`)
 	@JSONOptional string api_error_code;
-	/// Tool invocation on which the turn paused.
+	@WireSemantics(`Tool invocation on which the turn paused.`)
 	@JSONOptional Nullable!DeferredToolUse deferred_tool_use;
-	/// Category of the failure that prevented the agent from starting.
+	@WireSemantics(`Category of the failure that prevented the agent from starting.`)
 	@JSONOptional string startup_failure_reason;
-	/// Invalid configuration file associated with the startup failure.
+	@WireSemantics(`Invalid configuration file associated with the startup failure.`)
 	@JSONOptional Nullable!InvalidConfigFile invalid_config_file;
-	/// When the agent's account login ends for good (ISO 8601), where the
-	/// agent reports it.
+	@WireSemantics(`Credential expiry reported by the agent, when available.`)
 	@JSONOptional string credential_expires_at;
 	@JSONOptional JSONFragment extras;
 }
@@ -839,15 +876,15 @@ struct SessionSummaryEvent
 	string summary;
 }
 
-/// session/cost — the session's running total cost, as the agent last
-/// recorded it.
+@WireSemantics(`session/cost — the session's running total cost, as the agent last
+recorded it.`)
 struct SessionCostEvent
 {
 	string type = "session/cost";
 	@JSONOptional double total_cost_usd;
 }
 
-/// Rate limit information.
+@WireSemantics(`Rate limit information.`)
 struct RateLimitInfo
 {
 	@JSONOptional string status;
@@ -882,16 +919,16 @@ struct TaskStartedEvent
 	@JSONOptional JSONFragment extras;
 }
 
-/// task/updated — a task's state changed (fields absent: unchanged).
+@WireSemantics(`A patch to the task's state. Omitted patch fields leave the previous values unchanged.`)
 struct TaskUpdatedEvent
 {
 	string type = "task/updated";
 	string task_id;
 	@JSONOptional string run_id;
-	/// pending, running, completed, failed, killed or paused
+	@WireSemantics(`Status values include pending, running, completed, failed, killed, and paused.`)
 	@JSONOptional string status;
 	@JSONOptional string error;
-	/// Set when the CLI moved the task to the background.
+	@WireSemantics(`Set when the CLI moved the task to the background.`)
 	@JSONOptional bool is_backgrounded;
 	@JSONOptional JSONFragment extras;
 }
@@ -909,7 +946,7 @@ struct TaskNotificationEvent
 	@JSONOptional JSONFragment extras;
 }
 
-/// Payload of a control/response event.
+@WireSemantics(`Payload of a control/response event.`)
 struct ControlResponse
 {
 	@JSONOptional string subtype;
@@ -957,7 +994,8 @@ struct TaskDiagnosticEvent
 struct AgentNoticeEvent
 {
 	string type = "agent/notice";
-	@JSONOptional string uuid; /// transcript row uuid (Claude informational notice)
+	@WireSemantics(`transcript row uuid (Claude informational notice)`)
+	@JSONOptional string uuid;
 	TaskDiagnosticSeverity severity;
 	string subject;
 	string body;
@@ -991,7 +1029,7 @@ unittest
 	assert(markdownLiteral("    [path]\n\t café & *") == "&#32;   &#91;path&#93;&#10;&#9; café &#38; &#42;");
 }
 
-/// The message or tool call that owns a transcript context record.
+@WireSemantics(`The message or tool call that owns a transcript context record.`)
 enum ContextOwnerKind : string
 {
 	message = "message",
@@ -1010,37 +1048,38 @@ enum ContextRecordKind : string
 	bookkeeping = "bookkeeping",
 }
 
-/// agent/context — one attachment record from the Claude Code transcript.
+@WireSemantics(`A transcript context record.`)
 struct AgentContextEvent
 {
 	string type = "agent/context";
 	string uuid;
 	string category;
 	ContextRecordKind kind;
-	@JSONOptional string[] model_text; /// rendered[].content in transcript order
+	@WireSemantics(`rendered[].content in transcript order`)
+	@JSONOptional string[] model_text;
 	ContextOwner owner;
-	@JSONOptional string setup_anchor; /// native id of the message anchoring the setup box
+	@WireSemantics(`native id of the message anchoring the setup box`)
+	@JSONOptional string setup_anchor;
 }
 
 struct CommandOutputEvent
 {
 	string type = "agent/command_output";
-	@JSONOptional string uuid; /// transcript row uuid (Claude)
+	@WireSemantics(`transcript row uuid (Claude)`)
+	@JSONOptional string uuid;
 	string text;
 }
 
-/// turn/retracted — the agent withdrew messages it had already delivered
-/// (the response a model refused, before retrying it on a fallback model),
-/// saying why in `notice`. CyDo keeps them on display, marked as retracted.
+@WireSemantics(`The agent withdrew earlier messages. The notice describes the reason.`)
 struct TurnRetractedEvent
 {
 	string type = "turn/retracted";
-	string[] uuids;  /// the withdrawn messages' native uuids
+	@WireSemantics(`the withdrawn messages' native uuids`)
+	string[] uuids;
 	TaskDiagnosticEvent notice;
 }
 
-/// Why a browser-initiated first submission reached a terminal non-accepted
-/// outcome. This is a delivery disposition, not a diagnostic subject.
+@WireSemantics(`Why a browser submission was rejected.`)
 enum BrowserSubmissionRejectionKind : string
 {
 	validation = "validation",
@@ -1054,12 +1093,7 @@ enum BrowserSubmissionRejectionKind : string
 	session_ended = "session_ended",
 }
 
-/// cydo/submission_rejected — sender-only terminal disposition for a browser
-/// submission. `correlation_id` is the create_task correlation or message
-/// nonce supplied by the browser. `tid` is absent when create validation
-/// or attachment conversion failed before a task was allocated. An admission
-/// rejection for an unsubscribed socket is final for the nonce within one
-/// server process. After a restart that nonce can still be accepted once.
+@WireSemantics(`Terminal disposition for a browser submission. The sender receives it, and some rejections are also sent to other subscribers. correlation_id identifies the create_task request or message nonce. tid is included when nonnegative, even if the task does not exist. Rejection for sending before subscribing to task history reserves the nonce for that task for the lifetime of the server process.`)
 struct BrowserSubmissionRejectedEvent
 {
 	string type = "cydo/submission_rejected";
@@ -1071,7 +1105,7 @@ struct BrowserSubmissionRejectedEvent
 	@JSONOptional string error_field;
 }
 
-/// Sender-only receipt for a browser submission already accepted.
+@WireSemantics(`Sender-only receipt for a browser submission already accepted.`)
 struct BrowserSubmissionDuplicateEvent
 {
 	string type = "cydo/submission_duplicate";
@@ -1080,7 +1114,6 @@ struct BrowserSubmissionDuplicateEvent
 	string correlation_id;
 }
 
-/// item/started — a new content item begins streaming.
 enum HistoryBoundaryKind
 {
 	user,
@@ -1133,17 +1166,25 @@ struct CydoMeta
 	@JSONOptional CydoMetaSeverity severity;
 }
 
+@WireSemantics("Introduces a content item.")
 struct ItemStartedEvent
 {
 	string type = "item/started";
 	string item_id;
-	string item_type;            // "text", "thinking", "tool_use", "user_message"
-	@JSONOptional string name;           // tool name for tool_use (canonical, no prefix)
-	@JSONOptional string tool_server;    // MCP server name (e.g. "cydo", "github"); null = built-in
-	@JSONOptional string tool_source;    // "mcp" for MCP tools; null = built-in
-	@JSONOptional JSONFragment input;    // initial input for tool_use
-	@JSONOptional string text;           // initial text for text/thinking or user_message
-	@JSONOptional ContentBlock[] content; // structured content blocks (for user messages with images)
+	@WireSemantics(`Common kinds include "text", "thinking", "tool_use", and "user_message".`)
+	string item_type;
+	@WireSemantics(`Tool name for a tool_use item.`)
+	@JSONOptional string name;
+	@WireSemantics(`MCP server name (e.g. "cydo", "github"). Omitted for built-in tools.`)
+	@JSONOptional string tool_server;
+	@WireSemantics(`"mcp" for MCP tools. Omitted for built-in tools.`)
+	@JSONOptional string tool_source;
+	@WireSemantics(`initial input for tool_use`)
+	@JSONOptional JSONFragment input;
+	@WireSemantics(`initial text for text/thinking or user_message`)
+	@JSONOptional string text;
+	@WireSemantics(`Structured user-message blocks, including text and images.`)
+	@JSONOptional ContentBlock[] content;
 	@JSONOptional bool is_replay;
 	@JSONOptional bool is_synthetic;
 	@JSONOptional LocalCommandRecovery local_command_recovery;
@@ -1152,9 +1193,9 @@ struct ItemStartedEvent
 	@JSONOptional bool is_steering;
 	@JSONOptional bool pending;
 	@JSONOptional string uuid;
-	/// Replay identity for legacy Claude prompts without an editable row UUID.
+	@WireSemantics(`Native submission identity for matching a user echo to an earlier submission or receipt.`)
 	@JSONOptional string native_submission_uuid;
-	/// Agent-provided origin kind for a nonhuman user message.
+	@WireSemantics(`Agent-provided origin kind for a user message.`)
 	@JSONOptional string native_origin;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool native_uuid_ambiguous;
@@ -1162,22 +1203,24 @@ struct ItemStartedEvent
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool is_sidechain;
 	@JSONOptional string correlation_id;
-	/// Present only for submissions from a browser.
+	@WireSemantics(`Present only for submissions from a browser.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
 	@JSONOptional CydoMeta meta;
 }
 
-/// item/delta — incremental content for the active item.
+@WireSemantics(`Incremental content for the item identified by item_id.`)
+@WireSemantics(`Stored streaming fragments coalesce for replay only when consecutive deltas have the same item_id and delta_type.`)
 struct ItemDeltaEvent
 {
 	string type = "item/delta";
 	string item_id;
-	string delta_type;  // "text_delta", "thinking_delta", "input_json_delta", "output_delta"
+	@WireSemantics(`Common kinds include "text_delta", "thinking_delta", "input_json_delta", "output_delta", and "stdin_delta".`)
+	string delta_type;
 	string content;
 }
 
-/// item/completed — the active item has finished streaming.
+@WireSemantics(`Marks a content item as completed.`)
 struct ItemCompletedEvent
 {
 	string type = "item/completed";
@@ -1186,62 +1229,68 @@ struct ItemCompletedEvent
 	@JSONOptional JSONFragment input;
 	@JSONOptional string output;
 	@JSONOptional bool is_error;
-	/// A thinking item that is narration: progress prose the agent wrote for
-	/// the user between tool calls, as opposed to its own reasoning. Only
-	/// known while the agent is live; items loaded from history never set it.
+	@WireSemantics(`Marks a thinking item as progress prose for the user.`)
 	@JSONOptional bool is_narration;
 	@JSONOptional JSONFragment extras;
 }
 
-/// item/abandoned — the agent discarded a provisional block in a root streaming row.
-/// Claude's abandoned_blocks contract allows removing these blocks even
-/// after content_block_stop because no assistant frame will arrive.
+@WireSemantics(`Discards a provisional block from a root streaming row. An abandonment can follow item/completed.`)
 struct ItemAbandonedEvent
 {
 	string type = "item/abandoned";
 	string item_id;
 }
 
-/// item/result — tool result returned for a previously started tool_use item.
+@WireSemantics(`Result of a tool call.`)
 struct ItemResultEvent
 {
 	string type = "item/result";
 	string item_id;
-	JSONFragment content;  // string or content block array
+	@WireSemantics(`Tool-result JSON, which can include a string, a content-block array, or an object.`)
+	JSONFragment content;
 	@JSONOptional bool is_error;
-	@JSONOptional JSONFragment tool_result;  // opaque payload (toolUseResult/tool_use_result)
+	@WireSemantics(`Opaque tool result metadata.`)
+	@JSONOptional JSONFragment tool_result;
 	@JSONOptional JSONFragment extras;
 }
 
-/// Who refused a tool call without asking anyone.
+@WireSemantics(`Who refused a tool call without asking anyone.`)
 enum ItemDenier : string
 {
-	classifier = "classifier",            /// auto mode classifier; a person may overrule it
-	settingsRule = "settingsRule",        /// a deny rule in the agent's own settings
-	backgroundAgent = "backgroundAgent",  /// a call needing approval where none can be asked for
+	@WireSemantics(`The auto mode classifier denied the call.`)
+	classifier = "classifier",
+	@WireSemantics(`a deny rule in the agent's own settings`)
+	settingsRule = "settingsRule",
+	@WireSemantics(`a call needing approval where none can be asked for`)
+	backgroundAgent = "backgroundAgent",
 }
 
-/// item/denied — the agent refused a tool_use item on its own, without a
-/// permission prompt.
+@WireSemantics(`item/denied — the agent refused a tool_use item on its own, without a
+permission prompt.`)
 struct ItemDeniedEvent
 {
 	string type = "item/denied";
 	string item_id;
 	ItemDenier by;
-	@JSONOptional string reason;  /// the agent's own wording, when it gives one
+	@WireSemantics(`the agent's own wording, when it gives one`)
+	@JSONOptional string reason;
 }
 
-/// Where the permission decision for a tool call stands between the agent
-/// and CyDo.
+@WireSemantics(`Where the permission decision for a tool call stands between the agent
+and CyDo.`)
 enum ItemPermissionStage : string
 {
-	asked = "asked",          /// the agent awaits CyDo's decision
-	answered = "answered",    /// CyDo sent its decision; the agent has yet to take it
-	accepted = "accepted",    /// the agent took the decision
-	withdrawn = "withdrawn",  /// the agent stopped awaiting the decision
+	@WireSemantics(`the agent awaits CyDo's decision`)
+	asked = "asked",
+	@WireSemantics(`CyDo has determined its response to the permission request.`)
+	answered = "answered",
+	@WireSemantics(`The permission response was sent.`)
+	accepted = "accepted",
+	@WireSemantics(`the agent stopped awaiting the decision`)
+	withdrawn = "withdrawn",
 }
 
-/// item/permission — the permission decision for a tool_use item advanced.
+@WireSemantics(`item/permission — the permission decision for a tool_use item advanced.`)
 struct ItemPermissionEvent
 {
 	string type = "item/permission";
@@ -1249,29 +1298,22 @@ struct ItemPermissionEvent
 	ItemPermissionStage stage;
 }
 
-/// user_message/consumed — the agent's queue confirmed what became of a
-/// previously displayed user message. The message itself is emitted from the
-/// queue enqueue record (the authoritative "user sent this" fact, shown with
-/// the pending presentation); this confirmation upgrades it once the queue
-/// records prove the outcome: consumed as a mid-turn steering injection,
-/// consumed as an ordinary turn opener, or removed without being consumed.
+@WireSemantics("Updates the disposition of a user message previously shown as pending.")
 struct UserMessageConsumedEvent
 {
 	string type = "user_message/consumed";
-	string uuid;          // identity of the user message being upgraded
-	/// "steering" | "turn_start" | "removed" (taken off the queue unconsumed
-	/// by a pre-2.1.250 CLI; kept, marked not delivered) | "cancelled"
-	/// (withdrawn by CyDo before consumption; dropped from the conversation)
+	@WireSemantics(`identity of the user message being upgraded`)
+	string uuid;
+	@WireSemantics(`"steering" is a mid-turn injection, "turn_start" is a turn opener, "removed" stays visible as undelivered, and "cancelled" removes the pending row.`)
 	string consumed_as;
-	@JSONOptional string correlation_id;  // send nonce, when the backend can link it
-	// The consumption echo's own uuid (the CLI's user-line identity). Replay
-	// swallows that line; live sessions display the message under this
-	// identity, so anchor resolution accepts either name.
+	@WireSemantics(`send nonce, when the backend can link it`)
+	@JSONOptional string correlation_id;
+	@WireSemantics("The native identity of the consumption echo, when available. History can match the row by its original UUID or by this alias.")
 	@JSONOptional string native_uuid;
 	@JSONOptional string native_origin;
 }
 
-/// Typed origin discovered after an in-place steering confirmation.
+@WireSemantics(`Typed origin discovered after an in-place steering confirmation.`)
 struct UserMessageOriginEvent
 {
 	string type = "user_message/origin";
@@ -1280,7 +1322,7 @@ struct UserMessageOriginEvent
 	string native_origin;
 }
 
-/// turn/stop — the assistant turn has finished (replaces stream/turn_stop + message/assistant).
+@WireSemantics(`Ends an assistant output segment. turn/result reports the turn outcome.`)
 struct TurnStopEvent
 {
 	string type = "turn/stop";
@@ -1288,18 +1330,18 @@ struct TurnStopEvent
 	@JSONOptional UsageInfo usage;
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool is_sidechain;
-	/// Claude uses the API message id for this stop identity.
+	@WireSemantics(`Claude uses the API message id for this stop identity.`)
 	@JSONOptional string uuid;
-	/// Claude live stops carry the exclusive upper bound on persisted
-	/// indexes, compared with the last index covered by the persisted rows.
-	/// For streams, blocks started are capped by abandoned_blocks.from_block_index.
-	/// Zero publishes no live boundary.
+	@WireSemantics(`Claude live stops carry the exclusive upper bound on persisted
+indexes, compared with the last index covered by the persisted rows.
+For streams, blocks started are capped by abandoned_blocks.from_block_index.
+Zero publishes no live boundary.`)
 	@JSONOptional int api_block_count = -1;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional JSONFragment extras;
 }
 
-/// turn/delta — turn-level metadata update from assistant events.
+@WireSemantics(`Turn-level metadata update from assistant events.`)
 struct TurnDeltaEvent
 {
 	string type = "turn/delta";
@@ -1318,11 +1360,12 @@ struct CommandInput
 	string description;
 }
 
-/// agent/unrecognized — data from the agent process that we couldn't translate.
+@WireSemantics("The agent emitted data CyDo could not translate.")
 struct AgentUnrecognizedEvent
 {
 	string type = "agent/unrecognized";
-	string reason;      // e.g. "unknown event type: foo", "unknown method: bar/baz", "non-JSON output"
+	@WireSemantics(`e.g. "unknown event type: foo", "unknown method: bar/baz", "non-JSON output"`)
+	string reason;
 }
 
 string makeUnrecognizedEvent(string reason)
@@ -1332,55 +1375,60 @@ string makeUnrecognizedEvent(string reason)
 	return toJson(ev);
 }
 
-/// One child task created for a cydo:Task call.
+@WireSemantics(`One child task created for a cydo:Task call.`)
 struct ItemEnrichmentSpawnedChild
 {
-	int spec_index;  /// 0-based index within the call's tasks[] array
+	@WireSemantics(`0-based index within the call's tasks[] array`)
+	int spec_index;
 	int child_tid;
 }
 
-/// A Task batch whose results the waiting task has not received.
+@WireSemantics(`A Task batch whose results the waiting task has not received.`)
 struct WaitingBatch
 {
-	ulong batch_id;  /// tid of the batch's first child
-	int[] running;   /// children without a recorded result, in request order
-	int finished;    /// children whose result is recorded
+	@WireSemantics(`Task ID of the first child originally launched in the batch.`)
+	ulong batch_id;
+	@WireSemantics(`children without a recorded result, in request order`)
+	int[] running;
+	@WireSemantics(`children whose result is recorded`)
+	int finished;
 }
 
-/// A question the waiting task asked that has no answer yet.
+@WireSemantics(`A question the waiting task asked that has no answer yet.`)
 struct WaitingQuestion
 {
 	int qid;
 	int target_tid;
 }
 
-/// What a blocked Task, Ask, Answer or Request call is waiting on.
-/// Describes the whole task: any blocked call returns any mailbox event.
+@WireSemantics(`A snapshot of what the task is waiting on, shared by its blocked calls.`)
 struct CarrierWait
 {
-	WaitingBatch[] batches;       /// incomplete batches, oldest first
-	WaitingQuestion[] questions;  /// open questions, by qid
-	int queued_events;            /// undelivered mailbox events this call does not take
+	@WireSemantics("Incomplete batches in creation order.")
+	WaitingBatch[] batches;
+	@WireSemantics(`open questions, by qid`)
+	WaitingQuestion[] questions;
+	@WireSemantics("Number of pending mailbox events.")
+	int queued_events;
 }
 
-/// Latest task-level CyDo wait. An empty value clears the row.
+@WireSemantics("Latest task-level CyDo wait. An empty wait clears the displayed row.")
 struct CydoTaskWaitingEvent
 {
 	string type = "cydo/task_waiting";
 	CarrierWait waiting;
 }
 
-/// cydo/item_enriched — CyDo-side metadata about one agent tool call.
-/// item_id is the agent tool-call ID. The event lives in in-memory history.
+@WireSemantics(`CyDo metadata for an agent tool call, identified by its tool-call ID.`)
 struct CydoItemEnrichedEvent
 {
 	string type = "cydo/item_enriched";
 	string item_id;
-	/// The task addressed by an implicit Ask, Answer, or Request.
+	@WireSemantics(`The task addressed by an implicit Ask, Answer, or Request.`)
 	@JSONOptional int target_tid;
-	/// A child created by a cydo:Task call.
+	@WireSemantics(`A child created by a cydo:Task call.`)
 	@JSONOptional ItemEnrichmentSpawnedChild spawned_child;
-	/// Latest snapshot of what this blocked call waits on. Sent again on each change.
+	@WireSemantics(`Current wait snapshot for the task.`)
 	@JSONOptional Nullable!CarrierWait waiting;
 }
 
@@ -1456,9 +1504,9 @@ struct TranslatedEvent
 
 // ── Envelope structs ───────────────────────────────────────────────────────
 
-/// The workspace is empty for an unscoped task view. A message is judged
-/// after the same socket's earlier history request for the task. An atomic
-/// create with a first prompt receives the history reply as part of creation.
+@WireSemantics(`The workspace is empty for an unscoped task view. A message is judged
+after the same socket's earlier history request for the task unless the task is effectively paused. An atomic
+create with a first prompt receives the history reply as part of creation.`)
 struct RequestHistory
 {
 	string type = "request_history";
@@ -1490,26 +1538,38 @@ struct DraftImageUploadResponse
 enum WsRequestType : string
 {
 	create_task = "create_task",
+	@WireSemantics(`A subsequent message on the same socket for this task is judged after the history request unless the task is effectively paused.`)
 	request_history = "request_history",
+	@WireSemantics(`Use a fresh canonical lowercase non-nil correlation_id UUID for a new submission. Replays are deduplicated by nonce.`)
+	@WireSemantics("An effectively paused task bypasses the history queue. A submission leaving the queue checks effective pause again. After nonce validation and deduplication, a new paused submission gets cydo/submission_rejected with kind validation and reason Task is paused. The origin and other subscribers receive the rejection. The refusal leaves the nonce reusable after unpause.")
 	message = "message",
 	resume = "resume",
+	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
 	pause = "pause",
+	@WireSemantics("Clears pause, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
+	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
 	unpause = "unpause",
 	interrupt = "interrupt",
 	unsend_message = "unsend_message",
 	background_tool_call = "background_tool_call",
 	compact_task = "compact_task",
 	close_stdin = "close_stdin",
+	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
 	kill = "kill",
 	dismiss_attention = "dismiss_attention",
 	fork_task = "fork_task",
+	@WireSemantics(`Set dry_run to preview. A scope-checked confirmation must echo a nonempty preview scope as expected_scope.`)
+	@WireSemantics("An effectively paused task gets error with the undo correlation_id when supplied. The operation is undo_preview for a preview or undo for a correlated confirmation.")
 	undo_task = "undo_task",
 	edit_message = "edit_message",
 	edit_raw_event = "edit_raw_event",
 	set_archived = "set_archived",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
 	suggestion_feedback = "suggestion_feedback",
 	suggestion_outcome = "suggestion_outcome",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
 	set_task_overrides = "set_task_overrides",
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
@@ -1524,9 +1584,13 @@ enum WsRequestType : string
 	approve_retry = "approve_retry",
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_task_type = "set_task_type",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_entry_point = "set_entry_point",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_agent_name = "set_agent_name",
+	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_draft_selection = "set_draft_selection",
 	request_task_types = "request_task_types",
 }
@@ -1559,12 +1623,15 @@ enum SuggestionOutcomeAction : string
 	typed = "typed",
 }
 
+@WireSemantics("For an effectively paused task, interrupt, close_stdin, resume, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived and compact_task return error with message Task is paused. Message, Undo and override writes have their own refusal replies.")
+@WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {
 	string type;
 	string title;
 	@JSONOptional TaskOverrides overrides;
-	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
+	@WireSemantics("Content is request-specific. Message and first-prompt content use a ContentBlock array. Requests with JSON-in-string payloads carry a string.")
+	@JSONOptional JSONFragment content;
 	@JSONOptional string[] ids;
 	@JSONOptional JSONFragment draft;
 	int tid = -1;
@@ -1598,7 +1665,7 @@ struct WsMessage
 	@JSONRequired @TSType("RetryCommandInput & Record<string, unknown>") JSONFragment input;
 }
 
-// The original tool input can contain any of the tool's arguments.
+@WireSemantics(`The original tool input can contain any of the tool's arguments.`)
 @JSONPartial struct RetryCommandInput
 {
 	@JSONOptional string command;
@@ -1694,7 +1761,7 @@ struct DraftImagesUpdatedMessage
 	DraftImageList draft_images;
 }
 
-/// One question's in-progress answer.
+@WireSemantics(`One question's in-progress answer.`)
 struct AskUserQuestionDraftAnswer
 {
 	string[] selectedOptions;
@@ -1760,6 +1827,7 @@ enum TaskStatus : string
 	importable = "importable",
 }
 
+@WireSemantics(`A request_history reply opens with task_history_start, then sends sequenced replay frames and history_operations when available, and closes the replay window with task_history_end. Buffered frames and supplemental state can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
 	string type = "task_history_start";
@@ -1789,6 +1857,7 @@ struct TaskCreatedMessage
 	TaskCapabilities capabilities;
 }
 
+@WireSemantics(`The four packets contain unarchived non-importable top-level tasks, unarchived descendants of alive roots from the first packet, remaining unarchived tasks, and effectively archived tasks. Only the last packet has complete=true. Each tid appears once.`)
 struct TasksListMessage
 {
 	string type = "tasks_list";
@@ -1831,7 +1900,10 @@ struct TaskListEntry
 	bool end_requested;
 	bool canKill;
 	Nullable!string killScope;
+	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
 	bool paused;
+	@WireSemantics("The current reason Pause is unavailable, or null when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
+	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
 	Nullable!string pause_unavailable;
 	bool needsAttention;
 	bool hasPendingQuestion;
@@ -1853,7 +1925,8 @@ struct TaskListEntry
 	Nullable!string usage_agent;
 	@JSONOptional string usage_model;
 	bool archived;
-	bool archiving;  // true while an archive/unarchive transition is in progress
+	@WireSemantics(`true while an archive/unarchive transition is in progress`)
+	bool archiving;
 	string draft;
 	DraftImageList draft_images;
 	string error;
@@ -1899,9 +1972,12 @@ enum AgentAvailability { available, not_installed, unavailable }
 
 struct AgentInfoEntry
 {
-	string name;           // user-chosen agent name (or driver name when no agents{} block)
-	string driver;         // "claude" | "codex" | "copilot"
-	string display_name;   // "Claude Code", "Codex", "Copilot"
+	@WireSemantics(`user-chosen agent name (or driver name when no agents{} block)`)
+	string name;
+	@WireSemantics(`"claude", "codex", "copilot", "pi", or "agy".`)
+	string driver;
+	@WireSemantics("The configured display name, the driver display name for an individual agent, or the pool name for a pool.")
+	string display_name;
 	AgentAvailability availability;
 	@JSONOptional string unavailable_reason;
 	bool supports_effort;
@@ -1915,7 +1991,8 @@ struct AgentsListMessage
 {
 	string type = "agents_list";
 	AgentInfoEntry[] agents;
-	string default_agent;   // global default from config
+	@WireSemantics(`global default from config`)
+	string default_agent;
 }
 
 struct ScanStatusMessage
@@ -2004,6 +2081,7 @@ struct UndoPreviewMessage
 	int messages_removed;
 	UndoCountUnit count_unit;
 	bool can_revert_files;
+	@WireSemantics(`Echo a nonempty scope as expected_scope for a scope-checked confirmation. An empty scope cannot authorize the operation.`)
 	@JSONName("scope") string scope_;
 	@JSONOptional Nullable!FileRevertPreview file_changes;
 }
@@ -2043,15 +2121,16 @@ struct PermissionPromptMessage
 {
 	string type = "permission_prompt";
 	int tid;
-	string tool_use_id; // empty: the prompt is resolved
+	@WireSemantics(`empty: the prompt is resolved`)
+	string tool_use_id;
 	string tool_name;
 	string name;
 	@JSONOptional string tool_server;
 	@JSONOptional string tool_source;
 	@TSType("Record<string, unknown>") JSONFragment input;
 	@JSONOptional string reason;
-	/// When CyDo denies the call unanswered, in Unix milliseconds; absent
-	/// when it waits indefinitely.
+	@WireSemantics(`When CyDo denies the call unanswered, in Unix milliseconds; absent
+when it waits indefinitely.`)
 	@JSONOptional long expires_at;
 	PermissionPromptDraft draft;
 }
@@ -2061,14 +2140,20 @@ enum HistoryOperationMechanism { none, jsonl, codex_native, claude_native }
 struct HistoryOperationKinds
 {
 	@JSONOptional HistoryOperationMechanism user;
-	/// A user boundary on the conversation's first user message.
+	@WireSemantics(`A user boundary on the conversation's first user message.`)
 	@JSONOptional HistoryOperationMechanism first_user;
 	@JSONOptional HistoryOperationMechanism provisional_user;
 	@JSONOptional HistoryOperationMechanism agent_turn;
 }
 
-/// How the task's agent compacts its context on request.
-enum CompactionMechanism { claude_command, codex_native, pi_native }
+@WireSemantics(`How the task's agent compacts its context on request.`)
+enum CompactionMechanism
+{
+	claude_command,
+	codex_native,
+	@WireSemantics("A live idle Pi session can compact with optional focus instructions.")
+	pi_native,
+}
 
 struct CompactOperation
 {
@@ -2077,21 +2162,23 @@ struct CompactOperation
 	@JSONOptional bool ready;
 }
 
+@WireSemantics("Effective pause suppresses fork, undo and both edit operations, and makes compaction unready.")
 struct HistoryOperations
 {
 	HistoryOperationKinds fork;
 	HistoryOperationKinds undo;
 	@JSONOptional bool edit_message;
 	@JSONOptional bool edit_raw_event;
-	/// The mapped Codex session's open-turn snapshot for Undo invalidation.
+	@WireSemantics(`The mapped Codex session's open-turn snapshot for Undo invalidation.`)
 	@JSONOptional string codex_undo_state;
 	@JSONOptional CompactOperation compact;
 }
 
-/// What a file rewind would change, as the agent reports it.
+@WireSemantics(`What a file rewind would change, as the agent reports it.`)
 struct FileRevertPreview
 {
-	@JSONOptional Nullable!(string[]) files_changed; /// Absent when the agent reports counts only.
+	@WireSemantics(`Absent when the agent reports counts only.`)
+	@JSONOptional Nullable!(string[]) files_changed;
 	uint insertions;
 	uint deletions;
 
@@ -2102,7 +2189,7 @@ struct FileRevertPreview
 	}
 }
 
-/// A single option for an AskUserQuestion question.
+@WireSemantics(`A single option for an AskUserQuestion question.`)
 struct AskOption
 {
 	@Description("Short label for this option")
@@ -2111,7 +2198,7 @@ struct AskOption
 	string description;
 }
 
-/// A single question in an AskUserQuestion request.
+@WireSemantics(`A single question in an AskUserQuestion request.`)
 struct AskQuestion
 {
 	@Description("Short header/label for the question (max 12 chars)")
@@ -2146,11 +2233,12 @@ struct Description
 
 enum PoolStrategy { round_robin, least_recently_used, score }
 
-/// Envelope wrapping a translated event with its task ID.
+@WireSemantics(`Envelope wrapping a translated event with its task ID.`)
 struct TaskEventEnvelope
 {
 	int tid;
-	long ts;           // AbsTime.stdTime; 0 = not available
+	@WireSemantics(`AbsTime.stdTime; 0 = not available`)
+	long ts;
 	@TSType("AgnosticEvent") JSONFragment event;
 }
 
@@ -2171,37 +2259,38 @@ struct Base
     }
 }
 
-/// A history reference names the current origin of its target entity in this
-/// generation. User rows are tracked by entity id and re-originated by echoes.
-/// Item and run origins are immutable for the entity's lifetime. Unused
-/// reference fields are absent. Null is reserved for the cases below.
-///
-/// Event and field                     Target                                      Null
-/// item delta/completed/result/denied/abandoned: base  block with item_id            no
-/// item permission: base               block with item_id                          before start
-/// cydo/item_enriched: base              tool block with item_id                     no
-/// task/started: base                  tool block with tool_use_id                 standalone
-/// task/notification: launcher_base    tool block carrying task_id/run_id          no launcher
-/// task/notification: base             first standalone start for task_id/run_id   no standalone
-/// task/updated: base                  launcher, else standalone for task_id/run_id unknown run
-/// user echo: base                     user row in the same parent scope           new row
-/// receipt with identity: base         root user row                               new row
-/// user_message/consumed: base         user row by uuid or correlation nonce       unknown row
-/// agent/context: base                 tool or message identified by owner         no
-/// agent/context: anchor_base          context message identified by setup_anchor  no
-///
-/// A block starts at its first item start in a row and ends at abandonment or
-/// a start with the same id in another row. Launcher ownership ends at
-/// abandonment or reassignment. A standalone run never ends.
-/// Receipts and pending/enqueue starts create user rows. Cancellation,
-/// replacement of an enqueue row at turn start end them.
-/// Context names a message's current origin or its notice origin. A turn
-/// stop names its assistant row without creating it.
+@WireSemantics(`A history reference names the current origin of its target entity in this
+generation. User rows are tracked by entity id and re-originated by echoes.
+Item and run origins are immutable for the entity's lifetime. Unused
+reference fields are absent. Null is reserved for the cases below.
+
+Event and field                     Target                                      Null
+item delta/completed/result/denied/abandoned: base  block with item_id            no
+item permission: base               block with item_id                          before start
+cydo/item_enriched: base              tool block with item_id                     no
+task/started: base                  tool block with tool_use_id                 standalone
+task/notification: launcher_base    tool block carrying task_id/run_id          no launcher
+task/notification: base             first standalone start for task_id/run_id   no standalone
+task/updated: base                  launcher, else standalone for task_id/run_id unknown run
+user echo: base                     user row in the same parent scope           new row
+receipt with identity: base         root user row                               new row
+user_message/consumed: base         user row by uuid or correlation nonce       unknown row
+agent/context: base                 tool or message identified by owner         no
+agent/context: anchor_base          context message identified by setup_anchor  no
+
+A block starts at its first item start in a row and ends at abandonment or
+a start with the same id in another row. Launcher ownership ends at
+abandonment or reassignment. A standalone run never ends.
+Receipts and pending/enqueue starts create user rows. Cancellation,
+replacement of an enqueue row at turn start end them.
+Context names a message's current origin or its notice origin. A turn
+stop names its assistant row without creating it.`)
 struct TaskEventSeqEnvelope
 {
 	int tid;
 	int seq;
-	long ts;           // AbsTime.stdTime; 0 = not available
+	@WireSemantics(`AbsTime.stdTime; 0 = not available`)
+	long ts;
 	@TSType("AgnosticEvent") JSONFragment event;
 	@JSONOptional @TSType("number | null") JSONFragment base;
 	@JSONOptional @TSType("number | null") JSONFragment anchor_base;
@@ -2223,7 +2312,7 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 		~ (reference.json.length ? `,"base":` ~ reference.json : "") ~ "}";
 }
 
-/// History-boundary enrichment of a canonical sequenced event after persistence correlation.
+@WireSemantics(`History-boundary enrichment of a canonical sequenced event after persistence correlation.`)
 struct TaskHistoryBoundaryReplacedEnvelope
 {
 	string type = "task_history_boundary_replaced";
@@ -2233,15 +2322,17 @@ struct TaskHistoryBoundaryReplacedEnvelope
 	@TSType("AgnosticEvent") JSONFragment event;
 }
 
-/// Envelope for an unconfirmed user event broadcast.
-/// Browser `message` sends carry their required correlation UUID here.
-/// Harness sends have no browser correlation ID.
+@WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
+@WireSemantics(`Envelope for an unconfirmed user event broadcast.
+Browser message submissions carry their required correlation UUID here.
+Harness sends have no browser correlation ID.
+Stored receipts gain seq. base is absent when there is neither a browser nonce nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.`)
 @JSONPartial struct UnconfirmedUserEventEnvelope
 {
 	int tid;
 	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
-	/// Present only for submissions from a browser.
+	@WireSemantics(`Present only for submissions from a browser.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
 	@JSONOptional bool agent_acked;
@@ -2252,7 +2343,7 @@ struct SequencedUserReceipt
 	int tid;
 	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
-	/// Present only for submissions from a browser.
+	@WireSemantics(`Present only for submissions from a browser.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
 	@JSONOptional bool agent_acked;
