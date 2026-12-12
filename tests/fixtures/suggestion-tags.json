@@ -1,0 +1,210 @@
+[
+  {
+    "input": "Try <suggestion>do `x`</suggestion>.",
+    "stripped": "Try do `x`.",
+    "extracted": [
+      "do `x`"
+    ]
+  },
+  {
+    "input": "Try <suggestion>do `` a`b ``</suggestion>.",
+    "stripped": "Try do `` a`b ``.",
+    "extracted": [
+      "do `` a`b ``"
+    ]
+  },
+  {
+    "input": "Try <suggestion>  *review* **now** ~~later~~  </suggestion>.",
+    "stripped": "Try   *review* **now** ~~later~~  .",
+    "extracted": [
+      "  *review* **now** ~~later~~  "
+    ]
+  },
+  {
+    "input": "Try <suggestion>one</suggestion> or <suggestion>two</suggestion>.",
+    "stripped": "Try one or two.",
+    "extracted": [
+      "one",
+      "two"
+    ]
+  },
+  {
+    "input": "Literal `  <suggestion>x</suggestion>  `.",
+    "stripped": "Literal `  <suggestion>x</suggestion>  `.",
+    "extracted": []
+  },
+  {
+    "input": "Literal `  <suggestion>x</suggestion>  `, then <suggestion>x</suggestion>.",
+    "stripped": "Literal `  <suggestion>x</suggestion>  `, then x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "Literal `` `<suggestion>x</suggestion>` ``.",
+    "stripped": "Literal `` `<suggestion>x</suggestion>` ``.",
+    "extracted": []
+  },
+  {
+    "input": "Literal `` `<suggestion>x</suggestion>` ``, then <suggestion>x</suggestion>.",
+    "stripped": "Literal `` `<suggestion>x</suggestion>` ``, then x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "~~~text\n<suggestion>x</suggestion>\n~~~",
+    "stripped": "~~~text\n<suggestion>x</suggestion>\n~~~",
+    "extracted": []
+  },
+  {
+    "input": "~~~text\n<suggestion>x</suggestion>\n~~~\n\nThen <suggestion>x</suggestion>.",
+    "stripped": "~~~text\n<suggestion>x</suggestion>\n~~~\n\nThen x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "<suggestion>\nx\n</suggestion>",
+    "stripped": "<suggestion>\nx\n</suggestion>",
+    "extracted": []
+  },
+  {
+    "input": "> Before\n> Then <suggestion>x</suggestion>.",
+    "stripped": "> Before\n> Then x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "> Before\nThen <suggestion>x</suggestion>.",
+    "stripped": "> Before\nThen x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "Before <suggestion>x</suggestion>\n===",
+    "stripped": "Before x\n===",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "Try <suggestion>do `x\r\ny`</suggestion>.",
+    "stripped": "Try <suggestion>do `x\r\ny`</suggestion>.",
+    "extracted": []
+  },
+  {
+    "input": "Try <suggestion>use a\\|b</suggestion>.",
+    "stripped": "Try use a\\|b.",
+    "extracted": [
+      "use a\\|b"
+    ]
+  },
+  {
+    "input": "- ```md\n  <suggestion>x</suggestion>\n  ```\n\n- Try <suggestion>x</suggestion>.",
+    "stripped": "- ```md\n  <suggestion>x</suggestion>\n  ```\n\n- Try x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "> ~~~~md\n> <suggestion>x</suggestion>\n> ~~~~~\n\nTry <suggestion>x</suggestion>.",
+    "stripped": "> ~~~~md\n> <suggestion>x</suggestion>\n> ~~~~~\n\nTry x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "Try `<suggestion>x</suggestion>` then <suggestion>use `x` here</suggestion>.",
+    "stripped": "Try `<suggestion>x</suggestion>` then use `x` here.",
+    "extracted": [
+      "use `x` here"
+    ]
+  },
+  {
+    "input": "Try <suggestion>send `<suggestion>literal</suggestion>`</suggestion>.",
+    "stripped": "Try send `<suggestion>literal</suggestion>`.",
+    "extracted": [
+      "send `<suggestion>literal</suggestion>`"
+    ]
+  },
+  {
+    "input": "``` <suggestion>x</suggestion> ``` then <suggestion>do it</suggestion>.",
+    "stripped": "``` <suggestion>x</suggestion> ``` then do it.",
+    "extracted": [
+      "do it"
+    ]
+  },
+  {
+    "input": "Try *<suggestion>unfinished* then <suggestion>do it</suggestion>.",
+    "stripped": "Try *<suggestion>unfinished* then do it.",
+    "extracted": [
+      "do it"
+    ]
+  },
+  {
+    "input": "Earlier <suggestion>unfinished\nNow <suggestion>do it</suggestion>.",
+    "stripped": "Earlier <suggestion>unfinished\nNow do it.",
+    "extracted": [
+      "do it"
+    ]
+  },
+  {
+    "input": "- > ~~~md\n  > <suggestion>literal</suggestion>\n  > ~~~\n\nTry <suggestion>x</suggestion>.",
+    "stripped": "- > ~~~md\n  > <suggestion>literal</suggestion>\n  > ~~~\n\nTry x.",
+    "extracted": [
+      "x"
+    ]
+  },
+  {
+    "input": "~~~text\u2028meta\n<suggestion>literal</suggestion>\n~~~\n\nAfter <suggestion>send this</suggestion>.",
+    "stripped": "~~~text\u2028meta\n<suggestion>literal</suggestion>\n~~~\n\nAfter send this.",
+    "extracted": [
+      "send this"
+    ]
+  },
+  {
+    "input": "```text\u2029meta\n<suggestion>literal</suggestion>\n```\n\nAfter <suggestion>send this</suggestion>.",
+    "stripped": "```text\u2029meta\n<suggestion>literal</suggestion>\n```\n\nAfter send this.",
+    "extracted": [
+      "send this"
+    ]
+  },
+  {
+    "input": "~~~text\n> ~~~\n<suggestion>literal</suggestion>\n~~~\n\nTry <suggestion>reply</suggestion>.",
+    "stripped": "~~~text\n> ~~~\n<suggestion>literal</suggestion>\n~~~\n\nTry reply.",
+    "extracted": [
+      "reply"
+    ]
+  },
+  {
+    "input": "```\n- ```\n<suggestion>literal</suggestion>\n```\n\nTry <suggestion>reply</suggestion>.",
+    "stripped": "```\n- ```\n<suggestion>literal</suggestion>\n```\n\nTry reply.",
+    "extracted": [
+      "reply"
+    ]
+  },
+  {
+    "input": "~~~\n1. ~~~\n<suggestion>literal</suggestion>\n~~~\n\nTry <suggestion>reply</suggestion>.",
+    "stripped": "~~~\n1. ~~~\n<suggestion>literal</suggestion>\n~~~\n\nTry reply.",
+    "extracted": [
+      "reply"
+    ]
+  },
+  {
+    "input": "> ~~~\n> - ~~~\n> <suggestion>literal</suggestion>\n> ~~~\n\nTry <suggestion>reply</suggestion>.",
+    "stripped": "> ~~~\n> - ~~~\n> <suggestion>literal</suggestion>\n> ~~~\n\nTry reply.",
+    "extracted": [
+      "reply"
+    ]
+  },
+  {
+    "input": "100. before\n\n     ```\n     <suggestion>literal</suggestion>\n     ```\n\n   Try <suggestion>reply</suggestion>.",
+    "stripped": "100. before\n\n     ```\n     <suggestion>literal</suggestion>\n     ```\n\n   Try reply.",
+    "extracted": [
+      "reply"
+    ]
+  }
+]

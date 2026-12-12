@@ -4,7 +4,10 @@ import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
 import type { BlockRange } from "../lib/rawHtml";
-import { CydoMarkedAstBuilder } from "../lib/markdownParser";
+import {
+  CydoMarkedAstBuilder,
+  SuggestionMarkedAstBuilder,
+} from "../lib/markdownParser";
 import {
   highlightClass,
   useHighlight,
@@ -22,6 +25,8 @@ interface Props {
   enableSourceToggle?: boolean;
   staticRendering?: boolean;
   documentMode?: boolean;
+  suggestions?: boolean;
+  streaming?: boolean;
   "data-testid"?: string;
   "data-block-type"?: string;
 }
@@ -33,6 +38,8 @@ export const Markdown: FunctionComponent<Props> = memo(
     enableSourceToggle = true,
     staticRendering = false,
     documentMode = false,
+    suggestions = false,
+    streaming = false,
     ...rest
   }: Props) => {
     const [showRaw, setShowRaw] = useState(false);
@@ -44,15 +51,18 @@ export const Markdown: FunctionComponent<Props> = memo(
       revision.current++;
       return createIncremarkParser({
         gfm: true,
-        astBuilder: CydoMarkedAstBuilder,
+        astBuilder:
+          suggestions && !documentMode
+            ? SuggestionMarkedAstBuilder
+            : CydoMarkedAstBuilder,
         breaks: !documentMode,
       } as Parameters<typeof createIncremarkParser>[0]);
-    }, [documentMode]);
+    }, [documentMode, suggestions]);
 
     // Incremark slices its input using offsets that Marked computes after
     // normalizing carriage returns.
     const source = text.replace(/\r\n?/g, "\n");
-    const { ast, blockRanges } = useMemo(() => {
+    const { ast, blockRanges, pendingBlocks } = useMemo(() => {
       if (!source.startsWith(prevTextRef.current)) {
         parser.reset();
         prevTextRef.current = "";
@@ -72,7 +82,11 @@ export const Markdown: FunctionComponent<Props> = memo(
           });
         }
       }
-      return { ast: update.ast, blockRanges };
+      return {
+        ast: update.ast,
+        blockRanges,
+        pendingBlocks: new Set(update.pending.map((block) => block.node)),
+      };
     }, [parser, source, staticRendering]);
     const { tokens, pending } = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
@@ -85,6 +99,8 @@ export const Markdown: FunctionComponent<Props> = memo(
             blockRanges={blockRanges}
             source={source}
             rawHtml={documentMode}
+            suggestions={suggestions && !documentMode}
+            pendingBlocks={streaming ? pendingBlocks : undefined}
           />
         </StaticMarkdownContext.Provider>
       );
@@ -101,6 +117,8 @@ export const Markdown: FunctionComponent<Props> = memo(
             blockRanges={blockRanges}
             source={source}
             rawHtml={documentMode}
+            suggestions={suggestions && !documentMode}
+            pendingBlocks={streaming ? pendingBlocks : undefined}
           />
         </div>
       );
@@ -137,6 +155,8 @@ export const Markdown: FunctionComponent<Props> = memo(
               blockRanges={blockRanges}
               source={source}
               rawHtml={documentMode}
+              suggestions={suggestions && !documentMode}
+              pendingBlocks={streaming ? pendingBlocks : undefined}
             />
           </div>
         )}

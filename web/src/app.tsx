@@ -328,6 +328,7 @@ function AppContent() {
     connectionStatus,
     signedOut,
     tasksLoaded,
+    canActivateSuggestion,
     send,
     interrupt,
     kill,
@@ -984,6 +985,7 @@ function AppContent() {
                           getHeicConversion={getHeicConversion}
                           connectionStatus={connectionStatus}
                           tasksLoading={tasksLoading}
+                          canActivateSuggestion={canActivateSuggestion}
                           onSend={send}
                           draftImageUploads={draftImageUploads}
                           outlineOpen={outlineOpen && isActive}

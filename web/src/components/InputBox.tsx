@@ -1,8 +1,10 @@
+import { SuggestionChipContext } from "./SuggestionChip";
 import closeIcon from "../icons/close.svg?raw";
 import type { RecoveredDraft } from "../types";
 import { debounce } from "../debounce";
 import { RefObject } from "preact";
 import {
+  useContext,
   useState,
   useRef,
   useEffect,
@@ -55,6 +57,8 @@ interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
   sendBlockedReason?: string;
   onSend: (text: string, images?: readonly DraftImage[]) => boolean;
+  suggestionSendAllowed?: boolean;
+  canActivateSuggestion?: (fill: boolean) => boolean;
   serverDraftImages?: DraftImageList;
   draftImageUploads: DraftImageUploads;
   sessionId: string;
@@ -565,6 +569,8 @@ function useComposerImages(
 function OrdinaryInputBox({
   onSend,
   sendBlockedReason,
+  suggestionSendAllowed = false,
+  canActivateSuggestion,
   onInterrupt,
   isProcessing,
   ending,
@@ -842,6 +848,41 @@ function OrdinaryInputBox({
     clearRefusals();
     return onSend(...args);
   };
+
+  const inlineSuggestions = useContext(SuggestionChipContext);
+  const emptyAvailableDraft = (
+    draft: string,
+    pending: readonly PendingImage[],
+  ) => !draft.trim() && !attachmentsBusy(pending);
+  const inlineEnabled =
+    suggestionSendAllowed && !disabled && emptyAvailableDraft(text, pending);
+  const activateInlineSuggestion = (suggestion: string, fill: boolean) => {
+    if (
+      !canActivateSuggestion?.(fill) ||
+      !emptyAvailableDraft(textRef.current, imageView().pending)
+    )
+      return;
+    if (fill) {
+      handleChange(suggestion);
+      textareaRef.current?.focus();
+    } else {
+      sendMessage(suggestion);
+    }
+  };
+  const inlineAction = useRef(activateInlineSuggestion);
+  inlineAction.current = activateInlineSuggestion;
+  useLayoutEffect(() => {
+    inlineSuggestions?.setActions({
+      enabled: inlineEnabled,
+      activate: (suggestion, fill) => {
+        inlineAction.current(suggestion, fill);
+      },
+    });
+  }, [inlineEnabled, inlineSuggestions]);
+  useLayoutEffect(
+    () => () => inlineSuggestions?.setActions(),
+    [inlineSuggestions],
+  );
 
   const send = () => {
     const { persisted: images, pending } = imageView();

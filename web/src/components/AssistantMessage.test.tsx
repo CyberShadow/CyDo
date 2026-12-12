@@ -1,3 +1,7 @@
+import {
+  createSuggestionChipStore,
+  SuggestionChipContext,
+} from "./SuggestionChip";
 /** @vitest-environment jsdom */
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -685,6 +689,80 @@ describe("backgrounding a foreground tool call", () => {
       root.querySelectorAll(`.sub-agent-messages ${selector}`),
     ).toHaveLength(1);
   });
+});
+
+it("renders formatted nested suggestions as prose under a live parent", () => {
+  const task = makeTaskState(1);
+  const tool: Block = {
+    itemId: "agent-call",
+    type: "tool_use",
+    name: "Agent",
+    driver: "claude",
+    text: "",
+    input: { description: "Run the checks" },
+    completed: true,
+    creationOrder: 1,
+  };
+  const top: Block = {
+    itemId: "parent-text",
+    type: "text",
+    text: "Try <suggestion>run tests</suggestion>.",
+    completed: true,
+    creationOrder: 0,
+  };
+  const child: Block = {
+    ...top,
+    itemId: "child-text",
+    text: "Try <suggestion>run `child tests`</suggestion>.",
+    creationOrder: 2,
+  };
+  task.blocks.set(child.itemId, child);
+  const store = createSuggestionChipStore();
+  const activate = vi.fn();
+  store.setActions({ enabled: true, activate });
+  const result = document.createElement("div");
+  result.innerHTML = renderToString(
+    withTaskLinks(
+      <SuggestionChipContext.Provider value={store}>
+        <AssistantMessage
+          topLevelSuggestionActions
+          message={{
+            id: "parent",
+            type: "assistant",
+            content: [],
+            blockIds: [top.itemId, tool.itemId],
+          }}
+          taskUuid={task.uuid}
+          resolvedBlocks={[top, tool]}
+          childrenByTool={
+            new Map([
+              [
+                tool.itemId,
+                [
+                  {
+                    id: "child",
+                    type: "assistant",
+                    content: [],
+                    blockIds: [child.itemId],
+                  },
+                ],
+              ],
+            ])
+          }
+        />
+      </SuggestionChipContext.Provider>,
+      { tasks: new Map([[task.uuid, task]]) },
+    ),
+  );
+
+  expect(result.querySelectorAll(".suggestion-chip")).toHaveLength(1);
+  const nested = result.querySelector(".sub-agent-messages .markdown")!;
+  expect(nested.textContent).toBe("Try run child tests.");
+  expect(nested.querySelector("code")?.textContent).toBe("child tests");
+  expect(nested.querySelector("p")?.getAttribute("data-markdown")).toBe(
+    "Try run `child tests`.",
+  );
+  expect(nested.querySelector('[role="button"], [draggable]')).toBeNull();
 });
 
 it.each([

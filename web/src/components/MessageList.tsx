@@ -727,6 +727,7 @@ const MessageView = memo(
         badgeRow = <MessageBadges message={msg} />;
         inner = (
           <AssistantMessage
+            topLevelSuggestionActions
             message={msg}
             resolvedBlocks={resolvedBlocks}
             taskUuid={taskUuid}

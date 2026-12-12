@@ -9590,7 +9590,10 @@ describe("submission acknowledgement routing", () => {
           expect(progress).toEqual({
             ...firstPublication,
             historyReceived: offset + chunk.length,
-            publishedReplay: { draftIndicatorPresent: false },
+            publishedReplay: {
+              draftIndicatorPresent: false,
+              suggestionSendAllowed: true,
+            },
           });
           expect(progress.messages).toBe(firstPublication.messages);
           expect(progress.blocks).toBe(firstPublication.blocks);

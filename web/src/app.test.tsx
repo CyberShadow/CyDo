@@ -212,6 +212,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
           state.connectionStatus ??
           (state.connected ? "connected" : "disconnected"),
         tasksLoaded: state.tasksLoaded,
+        canActivateSuggestion: () => false,
         send: vi.fn(),
         interrupt: vi.fn(),
         kill: vi.fn(),

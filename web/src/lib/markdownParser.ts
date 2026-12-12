@@ -1,5 +1,5 @@
 import { MarkedAstBuilder } from "@incremark/core";
-import type { Html } from "mdast";
+import type { Html, Nodes, PhrasingContent } from "mdast";
 
 interface BlockToken {
   raw: string;
@@ -53,6 +53,41 @@ export class CydoMarkedAstBuilder extends MarkedAstBuilder {
         }
       }
       return processed;
+    };
+  }
+}
+
+// Suggestion bodies contain only single-line inline tokens. Their raw
+// spellings preserve Markdown syntax without mapping container offsets.
+interface InlineToken {
+  raw: string;
+}
+
+const inlineSources = new WeakMap<Nodes, string>();
+
+export function inlineTokenSource(node: Nodes): string | undefined {
+  return inlineSources.get(node);
+}
+
+export class SuggestionMarkedAstBuilder extends CydoMarkedAstBuilder {
+  constructor(...args: ConstructorParameters<typeof MarkedAstBuilder>) {
+    super(...args);
+    const { transformContext } = this as unknown as {
+      transformContext: {
+        transformInline: (
+          tokens: InlineToken[] | undefined,
+        ) => PhrasingContent[];
+      };
+    };
+    const transformInline = transformContext.transformInline;
+    transformContext.transformInline = (tokens) => {
+      if (!tokens?.some((token) => token.raw === "<suggestion>"))
+        return transformInline(tokens);
+      return tokens.flatMap((token) => {
+        const nodes = transformInline([token]);
+        if (nodes.length === 1) inlineSources.set(nodes[0]!, token.raw);
+        return nodes;
+      });
     };
   }
 }

@@ -1,3 +1,4 @@
+import { canTaskActivateSuggestion } from "../taskProjections";
 // @vitest-environment jsdom
 
 import { serverEndpoints } from "../serverEndpoints";
@@ -98,6 +99,9 @@ function session(
         addToast={addToast}
         onBackgroundToolCall={onBackgroundToolCall}
         onSend={() => true}
+        canActivateSuggestion={(_uuid, fill) =>
+          canTaskActivateSuggestion(task, fill)
+        }
         onInterrupt={() => {}}
         onKill={() => {}}
         onCloseStdin={() => {}}
@@ -2815,5 +2819,182 @@ it.each([false, true])(
     const button = root.querySelector(".resume-bar button");
     expect(button?.textContent).toBe(interrupt ? "Interrupt" : undefined);
     expect(root.querySelector("textarea")).toBeNull();
+  },
+);
+
+describe("inline suggestions in the live transcript", () => {
+  const payload = "do `x`";
+
+  async function mount(isProcessing = false, paused = false) {
+    const root = roots.create();
+    const onSend = vi.fn<ComponentProps<typeof SessionView>["onSend"]>(
+      () => true,
+    );
+    await act(() => {
+      roots.render(
+        session(
+          {
+            alive: true,
+            historyLoaded: true,
+            isProcessing,
+            paused,
+            capabilities: { ...testTaskCapabilities, send: !paused },
+            messages: [
+              {
+                id: "reply",
+                type: "assistant",
+                content: [],
+                blockIds: ["text"],
+              },
+            ],
+            blocks: new Map([
+              [
+                "text",
+                {
+                  itemId: "text",
+                  type: "text",
+                  text: "Want me to <suggestion>do `x`</suggestion>?",
+                  completed: true,
+                  creationOrder: 0,
+                },
+              ],
+            ]),
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { onSend },
+        ),
+        root,
+      );
+    });
+    const chip = root.querySelector<HTMLElement>(
+      '.assistant-message .markdown [role="button"]',
+    )!;
+    const textarea = root.querySelector("textarea")!;
+    expect(chip).not.toBeNull();
+    expect(textarea).not.toBeNull();
+    return { chip, textarea, onSend };
+  }
+
+  it.each(["click", "Enter", " "])(
+    "sends the exact body on %j",
+    async (action) => {
+      const { chip, onSend } = await mount();
+      expect(chip.tabIndex).toBe(0);
+      expect(chip.getAttribute("aria-disabled")).toBe("false");
+
+      await act(() => {
+        if (action === "click") chip.click();
+        else
+          chip.dispatchEvent(
+            new KeyboardEvent("keydown", { key: action, bubbles: true }),
+          );
+      });
+
+      expect(onSend.mock.calls.map(([, text]) => text)).toEqual([payload]);
+    },
+  );
+
+  it.each([false, true])(
+    "fills and focuses the composer on shift-click with paused=%s",
+    async (paused) => {
+      const { chip, textarea, onSend } = await mount(false, paused);
+      await act(() => {
+        chip.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, shiftKey: true }),
+        );
+      });
+
+      expect(textarea.value).toBe(payload);
+      expect(document.activeElement).toBe(textarea);
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["idle", "draft", "busy", "paused"])(
+    "keeps the chip draggable when %s",
+    async (state) => {
+      const { chip, textarea, onSend } = await mount(
+        state === "busy",
+        state === "paused",
+      );
+      if (state === "draft") {
+        await act(() => {
+          textarea.value = "draft";
+          textarea.dispatchEvent(
+            new InputEvent("input", { bubbles: true, inputType: "insertText" }),
+          );
+        });
+      }
+
+      expect(chip.getAttribute("aria-disabled")).toBe(String(state !== "idle"));
+      if (state !== "idle") {
+        await act(() => {
+          chip.click();
+        });
+        expect(onSend).not.toHaveBeenCalled();
+      }
+
+      const transfer = { setData: vi.fn(), effectAllowed: "uninitialized" };
+      expect(chip.draggable).toBe(true);
+      chip.dispatchEvent(
+        Object.assign(new Event("dragstart", { bubbles: true }), {
+          dataTransfer: transfer,
+        }),
+      );
+      expect(transfer.setData.mock.calls).toEqual([["text/plain", payload]]);
+      expect(transfer.effectAllowed).toBe("copy");
+    },
+  );
+});
+
+it.each(["browse-only", "subagent", "failed"] as const)(
+  "shows a suggestion label as plain prose in a %s task",
+  async (kind) => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        session({
+          alive: false,
+          historyLoaded: true,
+          status: "failed",
+          browseOnly: kind === "browse-only",
+          error: kind === "failed" ? "Agent failed" : undefined,
+          ...(kind === "subagent"
+            ? {
+                resourceKind: "claude_subagent" as const,
+                parentTid: 1,
+                capabilities: {
+                  ...testTaskCapabilities,
+                  send: false,
+                  draft: false,
+                },
+              }
+            : {}),
+          messages: [
+            { id: "reply", type: "assistant", content: [], blockIds: ["text"] },
+          ],
+          blocks: new Map([
+            [
+              "text",
+              {
+                itemId: "text",
+                type: "text",
+                text: "Try <suggestion>do `x`</suggestion>.",
+                completed: true,
+                creationOrder: 0,
+              },
+            ],
+          ]),
+        }),
+        root,
+      );
+    });
+    const paragraph = root.querySelector(".assistant-message .markdown p");
+    expect(paragraph?.textContent).toBe("Try do x.");
+    expect(root.querySelector("textarea")).toBeNull();
+    expect(paragraph?.querySelector(".suggestion-chip")).toBeNull();
   },
 );

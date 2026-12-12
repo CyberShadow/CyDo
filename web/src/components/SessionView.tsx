@@ -1,3 +1,7 @@
+import {
+  SuggestionChipContext,
+  createSuggestionChipStore,
+} from "./SuggestionChip";
 import { PaneContext } from "../mountedPanes";
 import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
@@ -92,6 +96,7 @@ interface SessionViewProps {
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   isActive: boolean;
+  canActivateSuggestion?: (uuid: string, fill: boolean) => boolean;
   onSend: (
     uuid: string,
     text: string,
@@ -239,6 +244,7 @@ function SessionViewInner({
   tasksLoading,
   isActive,
   onSend,
+  canActivateSuggestion,
   draftImageUploads,
   onInterrupt,
   onKill,
@@ -781,6 +787,7 @@ function SessionViewInner({
       onExistingOverridesChange,
     ],
   );
+  const [inlineSuggestions] = useState(createSuggestionChipStore);
   const view = (
     <>
       <SystemBanner
@@ -968,6 +975,7 @@ function SessionViewInner({
         ordinaryDraftStore={ordinaryDraftStore}
         addToast={addToast}
         onSend={onSend}
+        canActivateSuggestion={canActivateSuggestion}
         onPromote={onPromote}
         importWorkspace={importWorkspace}
         importWorkspaceLinks={importWorkspaceLinks}
@@ -993,7 +1001,11 @@ function SessionViewInner({
     view
   ) : (
     <LocalFileContext.Provider value={fileAccess}>
-      {view}
+      <SuggestionChipContext.Provider
+        value={task.canCompose ? inlineSuggestions : null}
+      >
+        {view}
+      </SuggestionChipContext.Provider>
     </LocalFileContext.Provider>
   );
 }
@@ -1193,6 +1205,7 @@ type ComposerAreaProps = Pick<
   | "draftImageUploads"
   | "addToast"
   | "onSend"
+  | "canActivateSuggestion"
   | "onPromote"
   | "importWorkspace"
   | "importWorkspaceLinks"
@@ -1225,6 +1238,7 @@ const ComposerArea = memo(function ComposerArea({
   draftImageUploads,
   addToast,
   onSend,
+  canActivateSuggestion,
   onPromote,
   importWorkspace,
   importWorkspaceLinks,
@@ -1420,7 +1434,7 @@ const ComposerArea = memo(function ComposerArea({
         questions={task.askQuestions!}
         insertTextRef={insertTextRef}
       />
-    ) : exportMode || browseOnlyReason || !task.canCompose ? null : (
+    ) : exportMode || !task.canCompose ? null : (
       <>
         {task.resumable && task.error && (
           <div key="resumable-error" class="resume-bar">
@@ -1434,6 +1448,12 @@ const ComposerArea = memo(function ComposerArea({
           getHeicConversion={getHeicConversion}
           key="input-box"
           onSend={handleSend}
+          suggestionSendAllowed={isActive && task.suggestionSendAllowed}
+          canActivateSuggestion={
+            canActivateSuggestion
+              ? (fill) => canActivateSuggestion(uuid, fill)
+              : undefined
+          }
           onInterrupt={
             task.canInterrupt
               ? () => {

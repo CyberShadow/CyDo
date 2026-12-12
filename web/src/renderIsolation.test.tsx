@@ -77,6 +77,7 @@ function observeTranscriptRenders() {
   const build = hooks.vnode;
   let counts = { listTids: [] as number[], rowBuilds: 0, nested: 0 };
   let rowRenders = new Map<string, number>();
+  let chipRenders = 0;
   hooks.__r = (vnode) => {
     if (typeof vnode.type === "function") {
       if (
@@ -91,6 +92,7 @@ function observeTranscriptRenders() {
         rowRenders.set(id, (rowRenders.get(id) ?? 0) + 1);
       }
       if (/^NestedAssistantMessage2?$/.test(vnode.type.name)) counts.nested++;
+      if (/^InteractiveSuggestionChip2?$/.test(vnode.type.name)) chipRenders++;
     }
     render(vnode);
   };
@@ -115,6 +117,11 @@ function observeTranscriptRenders() {
     takeTranscriptRenders: () => {
       const result = counts;
       counts = { listTids: [], rowBuilds: 0, nested: 0 };
+      return result;
+    },
+    takeChipRenders: () => {
+      const result = chipRenders;
+      chipRenders = 0;
       return result;
     },
     takeRowRenders: () => {
@@ -425,10 +432,12 @@ async function mountTranscript(
     tasks,
     ask = true,
     streamLastAnswer = false,
+    historyWindowStart = 0,
   }: {
     tasks?: TaskListEntry[];
     ask?: boolean;
     streamLastAnswer?: boolean;
+    historyWindowStart?: number;
   } = {},
 ) {
   const app = await mountProjectTask(
@@ -457,8 +466,8 @@ async function mountTranscript(
       type: "task_history_start",
       tid,
       total: historyLength,
-      window_start: 0,
-      history_length: historyLength,
+      window_start: historyWindowStart,
+      history_length: historyLength + historyWindowStart,
       user_before_window: false,
     });
     for (let i = 0; i < 10; i++) {
@@ -473,7 +482,7 @@ async function mountTranscript(
           uuid: user,
           content: [{ type: "text", text: `Question ${i}` }],
         },
-        4 * i,
+        historyWindowStart + 4 * i,
       );
       deliver(
         tid,
@@ -483,7 +492,7 @@ async function mountTranscript(
           item_id: assistant,
           text: i === 9 ? lastAnswer : `Answer ${i}`,
         },
-        4 * i + 1,
+        historyWindowStart + 4 * i + 1,
       );
       if (streamLastAnswer && i === 9) break;
       deliver(
@@ -492,9 +501,9 @@ async function mountTranscript(
           type: "item/completed",
           item_id: assistant,
         },
-        4 * i + 2,
+        historyWindowStart + 4 * i + 2,
       );
-      deliver(tid, { type: "turn/stop" }, 4 * i + 3);
+      deliver(tid, { type: "turn/stop" }, historyWindowStart + 4 * i + 3);
     }
     connection.onControlMessage({ type: "task_history_end", tid });
     if (!importableTarget) {
@@ -1308,6 +1317,118 @@ it("renders no SidebarItem rows when typing in an already nonempty ordinary draf
   expect(indicator.title).toBe("ab");
 });
 
+it("updates only suggestion chips when composer eligibility changes", async () => {
+  const { takeTranscriptRenders, takeRowRenders, takeChipRenders } =
+    observeTranscriptRenders();
+  const { root, takeCounts } = await mountTranscript(
+    "Try <suggestion>run the tests</suggestion>.",
+    undefined,
+    false,
+    { ask: false },
+  );
+  expect(takeChipRenders()).toBeGreaterThan(0);
+  takeTranscriptRenders();
+  takeRowRenders();
+  takeCounts();
+
+  const textarea = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+  const chip = root.querySelector(".suggestion-chip")!;
+  expect(chip.getAttribute("aria-disabled")).toBe("false");
+
+  for (const [draft, disabled, renders] of [
+    ["one", "true", 1],
+    ["one more", "true", 0],
+    ["", "false", 1],
+  ] as const) {
+    await act(() => {
+      textarea.value = draft;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(chip.getAttribute("aria-disabled")).toBe(disabled);
+    expect(takeChipRenders()).toBe(renders);
+    expect(takeTranscriptRenders()).toEqual({
+      listTids: [],
+      rowBuilds: 0,
+      nested: 0,
+    });
+    expect(takeRowRenders().size).toBe(0);
+    expect(takeCounts()).toMatchObject({
+      SessionViewInner: 0,
+      TranscriptHost: 0,
+    });
+  }
+});
+
+it("disables a sent suggestion immediately while older history is replaying", async () => {
+  const { root, flushPublication } = await mountTranscript(
+    "Try <suggestion>run the tests</suggestion>.",
+    undefined,
+    false,
+    { ask: false, historyWindowStart: 4 },
+  );
+  onTestFinished(() => {
+    for (const { nonce } of outbox.byTid(tid)) outbox.remove(nonce);
+  });
+  const chip = root.querySelector<HTMLElement>(".suggestion-chip")!;
+  expect(chip.getAttribute("aria-disabled")).toBe("false");
+  const loadMore = Array.from(root.querySelectorAll("button")).find(
+    (button) => button.textContent === "Load more",
+  )!;
+  await act(() => {
+    loadMore.click();
+  });
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_start",
+      tid,
+      total: 44,
+      window_start: 0,
+      history_length: 44,
+      user_before_window: false,
+    });
+  });
+
+  await act(() => {
+    chip.click();
+  });
+  // Replay still owns transcript publication, while current task eligibility
+  // is already visible to the chip.
+  expect(store.getByTid(tid)?.isProcessing).toBe(false);
+  expect(chip.getAttribute("aria-disabled")).toBe("true");
+  await act(() => {
+    chip.click();
+  });
+  expect(outbox.byTid(tid).map((entry) => entry.content)).toEqual([
+    [{ type: "text", text: "run the tests" }],
+  ]);
+});
+
+it.each(["navigation", "disconnect"] as const)(
+  "rejects a stale suggestion activation before a render after %s",
+  async (change) => {
+    const { root } = await mountTranscript(
+      "Try <suggestion>run the tests</suggestion>.",
+      undefined,
+      false,
+      { ask: false },
+    );
+    const chip = root.querySelector<HTMLElement>(".suggestion-chip")!;
+    expect(chip.getAttribute("aria-disabled")).toBe("false");
+    await act(() => {
+      if (change === "navigation")
+        window.history.replaceState(
+          null,
+          "",
+          `/source/project/task/${backgroundTid}`,
+        );
+      else connection.onStatusChange("disconnected");
+      expect(chip.getAttribute("aria-disabled")).toBe("false");
+      chip.click();
+    });
+    expect(outbox.byTid(tid)).toEqual([]);
+  },
+);
+
 it("renders only the renamed sidebar row and its two transcript links", async () => {
   const tree = vi.mocked(buildTree);
   tree.mockClear();
@@ -1770,17 +1891,51 @@ it("renders only the permission form and its host on a deny-reason keystroke", a
   }
 });
 
-it("focuses the composer textarea after submitting an AskUserQuestion answer", async () => {
-  const { root, flushPublication, takeCounts } =
-    await mountTranscript("Answer");
-  // Keep the processing state stable so the answer only swaps the composer.
+it("keeps chips draggable across an AskUserQuestion and refocuses the restored composer", async () => {
+  const payload = "run `tests`";
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    `Try <suggestion>${payload}</suggestion>.`,
+    undefined,
+    false,
+    { ask: false },
+  );
+  const chip = root.querySelector<HTMLElement>(".suggestion-chip")!;
+  expect(chip.getAttribute("aria-disabled")).toBe("false");
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_updated",
       task: taskEntry(tid, { isProcessing: true }),
     });
+    connection.onControlMessage({
+      type: "ask_user_question",
+      tid,
+      tool_use_id: "ask",
+      draft: [{ selectedOptions: [], other: false, customText: "" }],
+      questions: [
+        {
+          header: "Scope",
+          question: "Which files?",
+          options: [{ label: "All", description: "Review every file" }],
+        },
+      ],
+    });
   });
   expect(root.querySelector(".input-textarea")).toBeNull();
+  expect(root.querySelector(".suggestion-chip")).toBe(chip);
+  expect(chip.getAttribute("aria-disabled")).toBe("true");
+  expect(chip.draggable).toBe(true);
+  const transfer = { setData: vi.fn(), effectAllowed: "uninitialized" };
+  chip.dispatchEvent(
+    Object.assign(new Event("dragstart", { bubbles: true }), {
+      dataTransfer: transfer,
+    }),
+  );
+  expect(transfer.setData).toHaveBeenCalledExactlyOnceWith(
+    "text/plain",
+    payload,
+  );
+  expect(transfer.effectAllowed).toBe("copy");
+
   const setup = takeCounts();
   await act(() => {
     root
@@ -1816,6 +1971,17 @@ it("focuses the composer textarea after submitting an AskUserQuestion answer", a
   expect(setup.SessionViewInner).toBeGreaterThan(0);
   expect(setup.ComposerArea).toBeGreaterThan(0);
   expect(setup.AskUserFormHost).toBeGreaterThan(0);
+  expect(root.querySelector(".suggestion-chip")).toBe(chip);
+  expect(chip.getAttribute("aria-disabled")).toBe("true");
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, { isProcessing: false }),
+    });
+  });
+  expect(root.querySelector(".suggestion-chip")).toBe(chip);
+  expect(chip.getAttribute("aria-disabled")).toBe("false");
 });
 
 async function mountTwoTranscripts() {

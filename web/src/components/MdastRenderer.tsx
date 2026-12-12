@@ -1,4 +1,9 @@
 import {
+  stripSuggestionTags,
+  suggestionsForBlock,
+} from "../lib/suggestionTags";
+import { SuggestionChip } from "./SuggestionChip";
+import {
   encodeHtmlElement,
   encodeImageMarkdown,
   encodeMarkdownDefinitionDestination,
@@ -80,6 +85,15 @@ const FlowMetadataContext = createContext<{
   keys?: ReadonlyMap<RootContent, string | number>;
 }>({ markdown: new Map(), suppressed: new Set() });
 
+interface SuggestionRenderOptions {
+  isPending: boolean;
+  decisions: ReturnType<typeof suggestionsForBlock>;
+}
+
+const SuggestionRenderContext = createContext<
+  SuggestionRenderOptions | undefined
+>(undefined);
+
 const ProvenanceContext = createContext(true);
 
 function useAnnotation(value: string | undefined): string | undefined {
@@ -93,11 +107,15 @@ export function MdastRenderer({
   blockRanges,
   source,
   rawHtml,
+  suggestions,
+  pendingBlocks,
 }: {
   ast: Root;
   blockRanges: ReadonlyMap<RootContent, BlockRange>;
   source: string;
   rawHtml: boolean;
+  suggestions?: boolean;
+  pendingBlocks?: ReadonlySet<RootContent>;
 }): VNode {
   const definitions = new Map<string, Definition>();
   for (const node of ast.children) collectDefinitions(node, definitions);
@@ -107,6 +125,20 @@ export function MdastRenderer({
   );
   const assembled = rawHtml ? assembleRawHtml(resolved) : undefined;
   const children = assembled?.children ?? resolved;
+  const suggestionBlocks = suggestions
+    ? new Map(
+        resolved.map((node, i): [RootContent, SuggestionRenderOptions] => {
+          const original = ast.children[i]!;
+          return [
+            node,
+            {
+              isPending: pendingBlocks?.has(original) ?? false,
+              decisions: suggestionsForBlock(original),
+            },
+          ];
+        }),
+      )
+    : undefined;
 
   if (assembled) {
     for (const [copy, original] of assembled.copies) {
@@ -120,6 +152,7 @@ export function MdastRenderer({
     ranges: blockRanges,
     source,
     assembly: assembled ?? { children: resolved },
+    transformBlockSource: suggestions ? stripSuggestionTags : undefined,
   });
 
   const access = useLocalFileAccess();
@@ -128,7 +161,7 @@ export function MdastRenderer({
       <FlowMetadataContext.Provider
         value={{ markdown: sources, suppressed, keys: assembled?.keys }}
       >
-        <FlowChildren items={children} />
+        <FlowChildren items={children} suggestionBlocks={suggestionBlocks} />
       </FlowMetadataContext.Provider>
     </ReferenceQuoteContext.Provider>
   );
@@ -148,9 +181,11 @@ type FlowParagraph = (
 function FlowChildren({
   items,
   paragraph,
+  suggestionBlocks,
 }: {
   items: RootContent[];
   paragraph?: FlowParagraph;
+  suggestionBlocks?: ReadonlyMap<RootContent, SuggestionRenderOptions>;
 }): VNode {
   const { keys, suppressed } = useContext(FlowMetadataContext);
   const rendered: VNode[] = [];
@@ -171,7 +206,7 @@ function FlowChildren({
         </LinkHost>,
       );
     } else {
-      rendered.push(
+      const block =
         paragraph && node.type === "paragraph" ? (
           paragraph(node, i, key)
         ) : suppressed.has(node) ? (
@@ -180,6 +215,17 @@ function FlowChildren({
           </ProvenanceContext.Provider>
         ) : (
           <BlockNode key={key} node={node} />
+        );
+      rendered.push(
+        suggestionBlocks ? (
+          <SuggestionRenderContext.Provider
+            key={key}
+            value={suggestionBlocks.get(node)}
+          >
+            {block}
+          </SuggestionRenderContext.Provider>
+        ) : (
+          block
         ),
       );
     }
@@ -266,7 +312,7 @@ function decodeCharacterReferences(value: string): string {
 // A27: Subtrees with overlapping top-level HTML extents, including foster
 //      parenting, carry no provenance and quote from rendered content.
 // A28: HTML regions are annotated only at the root and only when their HTML
-//      segments match the Incremark ranges. Directives can unanchor later blocks.
+//      segments match the Incremark ranges.
 //      Root placeholders can retain their annotations when nested.
 // A29: Source annotations use LF-normalized Markdown.
 // A30: A selection within one inline HTML text node quotes plain text, as for
@@ -397,6 +443,7 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
     useContext(FlowMetadataContext).markdown.get(node),
   );
   const staticRendering = useContext(StaticMarkdownContext);
+  const suggestions = useContext(SuggestionRenderContext);
   switch (node.type) {
     case "paragraph":
       return <ParagraphNode nodes={node.children} markdown={markdown} />;
@@ -457,6 +504,8 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
     case "table":
       return <TableNode node={node} markdown={markdown} />;
     case "html":
+      if (suggestions?.isPending && suggestions.decisions.pending.has(node))
+        return null;
       return (
         <p class="markdown-html-source" data-markdown={markdown}>
           {node.value.replace(/\n+$/, "")}
@@ -659,9 +708,26 @@ function TableNode({
 // Render inline/phrasing content children
 function InlineChildren({ nodes }: { nodes: PhrasingContent[] }): VNode {
   const { suppressed } = useContext(FlowMetadataContext);
-  return (
-    <>
-      {nodes.map((node, i) =>
+  const suggestions = useContext(SuggestionRenderContext);
+  const items: VNode[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    const tag = node.type === "html" ? node : undefined;
+    const pair = tag && suggestions?.decisions.pairs.get(tag);
+    if (pair) {
+      // Preview splits only occur at breaks. A valid body's sibling nodes
+      // occupy one line and contain no breaks, links or images.
+      const end = i + pair.labelLength + 1;
+      items.push(
+        <SuggestionChip key={i} body={pair.body}>
+          <InlineChildren nodes={nodes.slice(i + 1, end)} />
+        </SuggestionChip>,
+      );
+      i = end;
+    } else if (
+      !(tag && suggestions?.isPending && suggestions.decisions.pending.has(tag))
+    ) {
+      items.push(
         suppressed.has(node) ? (
           <ProvenanceContext.Provider key={i} value={false}>
             <InlineNode node={node} />
@@ -669,9 +735,10 @@ function InlineChildren({ nodes }: { nodes: PhrasingContent[] }): VNode {
         ) : (
           <InlineNode key={i} node={node} />
         ),
-      )}
-    </>
-  );
+      );
+    }
+  }
+  return <>{items}</>;
 }
 
 function referenceSuffix(node: LinkReference | ImageReference): string {

@@ -1,3 +1,4 @@
+import { stripSuggestionTags } from "./lib/suggestionTags";
 import { messageBadges } from "./components/MessageBadges";
 import { readAskUserQuestion } from "./askUserQuestion";
 import type { Block, TaskState } from "./types";
@@ -122,7 +123,7 @@ export function conversationOutline({
         if (block.type !== "text") continue;
         let preview = blockPreviews.get(block);
         if (preview === undefined) {
-          preview = outlinePreview(block.text);
+          preview = outlinePreview(stripSuggestionTags(block.text));
           blockPreviews.set(block, preview);
         }
         if (!preview) continue;

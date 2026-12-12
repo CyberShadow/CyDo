@@ -1,8 +1,9 @@
+import { SuggestionChipContext } from "./SuggestionChip";
 import { unknownBlockExtras } from "../toolResultFields";
 import { ExtraFields } from "./ExtraFields";
 import { Fragment, h } from "preact";
 import { memo } from "preact/compat";
-import { useState } from "preact/hooks";
+import { useContext, useState } from "preact/hooks";
 import type { DisplayMessage, Block, ItemEnrichment } from "../types";
 import { itemBlockKey } from "../types";
 import type { ItemDenier } from "../protocol";
@@ -82,6 +83,7 @@ type Props = {
   onApproveRetry?: (toolName: string, input: unknown) => void;
   sessionId?: number | null;
   semanticSelectors?: boolean;
+  topLevelSuggestionActions?: boolean;
   itemEnrichments?: Map<string, ItemEnrichment>;
 } & (
   | { taskUuid: string; childrenByTool?: TimelineChildren }
@@ -144,8 +146,10 @@ export const AssistantMessage = memo(
     retryDisabledReason,
     sessionId,
     semanticSelectors = true,
+    topLevelSuggestionActions = false,
     itemEnrichments,
   }: Props) {
+    const suggestionActions = useContext(SuggestionChipContext);
     const devMode = useDevMode();
     const isStreaming = message.streaming === true;
     const isSynthetic = isSyntheticAssistant(message);
@@ -228,11 +232,17 @@ export const AssistantMessage = memo(
                 data-outline-key={itemBlockKey(message.id, itemId)}
               >
                 {block.text ? (
-                  <Markdown
-                    text={block.text}
-                    class={`text-content${block.completed ? "" : " streaming-text"}`}
-                    {...assistantTextAttrs}
-                  />
+                  <SuggestionChipContext.Provider
+                    value={topLevelSuggestionActions ? suggestionActions : null}
+                  >
+                    <Markdown
+                      text={block.text}
+                      suggestions
+                      streaming={!block.completed}
+                      class={`text-content${block.completed ? "" : " streaming-text"}`}
+                      {...assistantTextAttrs}
+                    />
+                  </SuggestionChipContext.Provider>
                 ) : !block.completed ? (
                   <div
                     class="text-content streaming-text"
@@ -424,11 +434,15 @@ export const AssistantMessage = memo(
     prev.onApproveRetry === next.onApproveRetry &&
     prev.retryDisabledReason === next.retryDisabledReason &&
     prev.sessionId === next.sessionId &&
-    prev.semanticSelectors === next.semanticSelectors,
+    prev.semanticSelectors === next.semanticSelectors &&
+    prev.topLevelSuggestionActions === next.topLevelSuggestionActions,
 );
 
 const NestedAssistantMessage = memo(function NestedAssistantMessage(
-  props: Omit<Props, "resolvedBlocks" | "childrenByTool"> & {
+  props: Omit<
+    Props,
+    "resolvedBlocks" | "childrenByTool" | "topLevelSuggestionActions"
+  > & {
     taskUuid: string;
   },
 ) {

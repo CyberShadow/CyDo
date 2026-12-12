@@ -1,6 +1,9 @@
 import { serverEndpoints } from "./serverEndpoints";
 import { browserSubmissionMessageId } from "./messageId";
-import { ordinaryDraftIndicatorPresent } from "./taskProjections";
+import {
+  canTaskActivateSuggestion,
+  ordinaryDraftIndicatorPresent,
+} from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { useLayoutExternalStore } from "./useLayoutExternalStore";
@@ -345,6 +348,7 @@ export interface TaskManager {
   connectionStatus: ConnectionStatus;
   signedOut: boolean;
   tasksLoaded: boolean;
+  canActivateSuggestion: (uuid: string, fill: boolean) => boolean;
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   interrupt: (uuid: string) => void;
   kill: (uuid: string) => void;
@@ -704,12 +708,13 @@ function historyRequestBudget(task: TaskState): number | undefined {
     : Math.max(requested, task.historyLength - task.historyWindowStart);
 }
 
-function replayDraftFields(live: TaskState) {
+function replayComposerFields(live: TaskState) {
   return {
     ordinaryDraftPresent: live.ordinaryDraftPresent,
     serverDraft: live.serverDraft,
     publishedReplay: {
       draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
+      suggestionSendAllowed: canTaskActivateSuggestion(live),
     },
   };
 }
@@ -784,14 +789,17 @@ function useTaskPublication() {
       if (stagesHistoryReplay(next)) {
         stageReplay(uuid, next);
         const published = store.getTask(uuid)!;
-        const draft = replayDraftFields(next);
+        const draft = replayComposerFields(next);
         if (
           published.ordinaryDraftPresent !== draft.ordinaryDraftPresent ||
           published.serverDraft !== draft.serverDraft ||
           (published.publishedReplay
             ? published.publishedReplay.draftIndicatorPresent
             : ordinaryDraftIndicatorPresent(published)) !==
-            draft.publishedReplay.draftIndicatorPresent
+            draft.publishedReplay.draftIndicatorPresent ||
+          (published.publishedReplay?.suggestionSendAllowed ??
+            canTaskActivateSuggestion(published)) !==
+            draft.publishedReplay.suggestionSendAllowed
         ) {
           store.publish(
             [[uuid, publishState({ ...published, ...draft })]],
@@ -837,7 +845,7 @@ function useTaskPublication() {
           ) {
             state = {
               ...published,
-              ...replayDraftFields(live),
+              ...replayComposerFields(live),
               historyTotal: live.historyTotal,
               historyReceived: live.historyReceived,
             };
@@ -3992,6 +4000,20 @@ export function useTaskManager(
     [dispatchDraftIntent, draftStore],
   );
 
+  const canActivateSuggestion = useCallback(
+    (uuid: string, fill: boolean) => {
+      const task = liveStates.get(uuid);
+      return (
+        task !== undefined &&
+        task.tid !== null &&
+        getActiveTaskId() === String(task.tid) &&
+        isCurrentOpenEpoch(openConnectionEpochRef.current) &&
+        canTaskActivateSuggestion(task, fill)
+      );
+    },
+    [isCurrentOpenEpoch],
+  );
+
   const send = useCallback(
     (uuid: string, text: string, images?: readonly DraftImage[]) => {
       return sendRealTask(uuid, text, images);
@@ -4682,6 +4704,7 @@ export function useTaskManager(
     connectionStatus,
     signedOut,
     tasksLoaded,
+    canActivateSuggestion,
     send,
     interrupt,
     kill,

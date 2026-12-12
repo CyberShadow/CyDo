@@ -2181,6 +2181,7 @@ EOF
 
             buildPhase = ''
               runHook preBuild
+              install -Dm644 ${./tests/fixtures/suggestion-tags.json} ../tests/fixtures/suggestion-tags.json
               export CYDO_REFERENCE_STREAMS_OUT=$(mktemp -d)
               npx vitest run
               reference-parity "$CYDO_REFERENCE_STREAMS_OUT"

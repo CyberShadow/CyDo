@@ -438,11 +438,13 @@ export function rootProvenance({
   ranges,
   source,
   assembly,
+  transformBlockSource,
 }: {
   originals: RootContent[];
   ranges: ReadonlyMap<RootContent, BlockRange>;
   source: string;
   assembly?: Assembly;
+  transformBlockSource?: (source: string) => string;
 }) {
   const sources = new Map<RootContent, string>();
   const suppressed = new Set<RootContent>();
@@ -452,7 +454,11 @@ export function rootProvenance({
   function annotateBlock(node: RootContent, index: number) {
     const range = originalRanges[index];
     if (range) {
-      sources.set(node, blockMarkdown(source.slice(range.start, range.end)));
+      const blockSource = source.slice(range.start, range.end);
+      sources.set(
+        node,
+        blockMarkdown(transformBlockSource?.(blockSource) ?? blockSource),
+      );
     }
   }
 

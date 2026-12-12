@@ -476,13 +476,18 @@ export function extractFragment(
   const parent = startNode.parentNode;
 
   let fragment = range.cloneContents();
-  for (const ancestor of [
+  const partialAncestors = new Set([
     ...partialCloneAncestors(range, fragment, true),
     ...partialCloneAncestors(range, fragment, false),
-  ]) {
+  ]);
+  for (const ancestor of partialAncestors) {
     ancestor.removeAttribute(sourceAttribute);
     ancestor.removeAttribute(partAttribute);
     ancestor.removeAttribute(definitionAttribute);
+    // Keep a partial draggable label's content in the quote without the
+    // interactive wrapper that Chromium treats as a separate flex line.
+    if (ancestor.getAttribute("draggable") === "true")
+      ancestor.replaceWith(...ancestor.childNodes);
   }
   if (selector) {
     const contentElement = fragment.querySelector(selector);

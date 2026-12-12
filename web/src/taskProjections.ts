@@ -319,8 +319,37 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
   return tids;
 }
 
+function canCompose(task: TaskState): boolean {
+  const caps = task.capabilities;
+  return (
+    !!caps?.draft &&
+    (caps.send || (task.paused && !task.resourceKind)) &&
+    !task.browseOnly &&
+    task.status !== "importable" &&
+    !(task.error && !task.alive && !task.resumable)
+  );
+}
+
+export function canTaskActivateSuggestion(
+  task: TaskState,
+  fill = false,
+): boolean {
+  return (
+    canCompose(task) &&
+    (task.paused ? fill : !task.isProcessing) &&
+    !task.ending &&
+    !(
+      task.capabilities?.respond &&
+      (task.pendingAskUser ||
+        task.pendingPermission ||
+        permissionAwaitingAgent(task))
+    )
+  );
+}
+
 export function sessionChrome(task: TaskState) {
   return {
+    canCompose: canCompose(task),
     browseOnly: task.browseOnly,
     agentBound: task.agentBound,
     firstSubmissionAccepted: task.firstSubmissionAccepted,
@@ -418,8 +447,10 @@ export function composer(task: TaskState) {
     ? (task.pendingPermission ?? permissionAwaitingAgent(task))
     : undefined;
   return {
-    canCompose:
-      !!caps?.draft && (caps.send || (task.paused && !task.resourceKind)),
+    canCompose: canCompose(task),
+    suggestionSendAllowed:
+      task.publishedReplay?.suggestionSendAllowed ??
+      canTaskActivateSuggestion(task),
     canInterrupt: !!caps?.interrupt,
     canManage: !!caps?.manage,
     canPromote: !!caps?.promote,

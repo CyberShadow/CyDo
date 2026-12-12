@@ -489,7 +489,10 @@ export interface TaskState {
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;
   ordinaryDraftPresent?: boolean;
-  publishedReplay?: { draftIndicatorPresent: boolean };
+  publishedReplay?: {
+    draftIndicatorPresent: boolean;
+    suggestionSendAllowed: boolean;
+  };
   serverDraftImages: DraftImageList;
   overrides?: TaskOverrides;
   /** Pending AskUserQuestion from the agent, waiting for user response. */
