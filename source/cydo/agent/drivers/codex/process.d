@@ -689,6 +689,9 @@ class AppServerProcess : NativeRunHost
 		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
+		foreach (route; allSessions())
+			if (route.onServerRetiring)
+				route.onServerRetiring();
 		if (cause == Retirement.kill)
 			notifySharedKill();
 		if (onShutdown_)

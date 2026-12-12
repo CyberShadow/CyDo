@@ -108,7 +108,7 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 			final switch (path)
 			{
 				case PermissionTeardown.stop:
-					runner.killTask(1);
+					runner.killTask(1, true);
 					break;
 				case PermissionTeardown.closeStdin:
 					agent.session.exitOnClose = false;
@@ -1484,8 +1484,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				}
 				else if (staleMode == "stop" || staleMode == "stop-reject")
 				{
+					assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.settleDiskExit);
 					assert(runner.taskCanKill(1));
-					runner.killTask(1);
+					assert(runner.killTask(1, true) is null);
 					assert(!runner.taskCanKill(1));
 				}
 				else if (staleMode == "lineage" || staleMode == "lineage-reject")
@@ -1532,10 +1533,12 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (staleMode == "lineage" || staleMode == "lineage-reject"
 						|| staleMode == "consumer")
 					{
-						assert(!runner.taskCanKill(1));
-						runner.killTask(1);
-						assert(deliveries == 0 && retries == 0 && failedDeliveries == 0);
-						assert(tasks[1].status == beforeStatus);
+						assert(!runner.hasPendingDiskExit(1));
+						assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.failWithoutProcess);
+						assert(runner.taskCanKill(1));
+						assert(runner.killTask(1, true) is null);
+						assert(deliveries == 0 && retries == 0 && diskRetries == 0 && failedDeliveries == 1);
+						assert(tasks[1].status == TaskStatus.failed && tasks[1].resultText.canFind("Killed by the user"));
 					}
 					if (staleMode == "goal-alive")
 						assert(runner.taskCanKill(1));
@@ -2700,7 +2703,7 @@ unittest
 	assert(runner.sessionForTask(1) is original && !fixture.task.ending && runner.taskCanKill(1));
 	assert(fixture.heldReapSubjects == [heldReapNotice] && fixture.exitCodes.length == 0);
 
-	runner.killTask(1);
+	runner.killTask(1, true);
 	drainNextTicks();
 	assert(!fixture.task.paused && !original.frozen && persistedPause == [true, false]);
 	assert(fixture.task.wasKilledByUser && fixture.task.sessionKilled && fixture.task.status == TaskStatus.failed);
@@ -2710,16 +2713,18 @@ unittest
 	assert(fixture.terminalResults.length == 1 && fixture.exitCodes == [-9]);
 }
 
-@("Pause gates dormant delivery and refuses a batch wake already queued to launch")
+@("Pause gates batch delivery until Unpause or Kill and refuses an already queued wake")
 unittest
 {
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.mcp.payloads : TaskResult;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 	import std.algorithm : canFind;
 
-	foreach (admittedFirst; [false, true])
+	enum Release { unpause, admittedFirst, kill }
+	foreach (release; [Release.unpause, Release.admittedFirst, Release.kill])
 	{
 		auto parent = TaskData(1, "local", "");
 		parent.status = TaskStatus.waiting;
@@ -2728,8 +2733,18 @@ unittest
 		auto session = new YieldGateTestSession;
 		WorkflowToolsBackend backend;
 		bool[] persisted;
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => &parent,
+			persistStatus: (int tid, string status, string result) {},
+			publishSnapshot: (int tid) {},
+			onTaskTerminal: (int tid) { backend.onTaskTerminal(tid); },
+		);
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => &parent,
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+				lifecycle.transitionTask(tid, from, to, change);
+			},
+			recordChildTerminal: (int tid) => backend.recordChildTerminal(tid),
 			persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
 			pauseUnavailableReason: () => "systemd user service required",
 			publishTaskSnapshot: (int tid) {},
@@ -2778,11 +2793,11 @@ unittest
 				return resolve(SubmissionOutcome());
 			},
 		));
-		if (!admittedFirst)
+		if (release != Release.admittedFirst)
 			assert(runner.pauseTask(1) is null && parent.paused);
 		backend.rebuildWaits();
 		assert(backend.hasOutstandingWork(1));
-		if (admittedFirst)
+		if (release == Release.admittedFirst)
 		{
 			assert(backend.pump(1) && parent.processQueue.alivePending && starts == 0);
 			assert(runner.pauseTask(1) == "Task is starting" && !parent.paused && persisted.length == 0);
@@ -2795,11 +2810,19 @@ unittest
 		assert(parent.turns.quiescent && starts == 0 && diagnostics == 0 && removals == 0);
 
 		// Releasing the dormant gate must allow delivery without a new mailbox push.
-		assert(runner.unpauseTask(1) is null && !parent.paused);
+		if (release == Release.kill)
+		{
+			assert(runner.killTask(1, true) is null);
+			assert(parent.status == TaskStatus.failed && parent.resultText == "Killed by the user");
+			assert(runner.sessionForTask(1) is null && starts == 0 && deliveries == 0 && removals == 0);
+		}
+		else
+			assert(runner.unpauseTask(1) is null);
+		assert(!parent.paused);
 		assert(persisted == [true, false]);
 		drainNextTicks();
 		assert(starts == 1 && deliveries == 1 && diagnostics == 0 && removals == 1);
-		assert(!backend.hasOutstandingWork(1));
+		assert(!backend.hasOutstandingWork(1) && runner.sessionForTask(1) is session);
 	}
 }
 
@@ -2872,6 +2895,42 @@ unittest
 	assert(fixture.task.paused && persistedPause == [true]);
 	assert(fixture.task.status == TaskStatus.active && !fixture.task.hadTurnResult);
 	assert(fixture.terminalResults.length == 0 && runner.sessionForTask(1) is null);
+}
+
+@("Graceful shutdown publishes Kill as unavailable for a thawed session and preserves Pause")
+unittest
+{
+	auto scratch = TestDir("shutdown-paused-kill-offer");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	bool[] persistedPause;
+	runner.host_.persistTaskPaused = (int tid, bool paused) {
+		assert(tid == 1);
+		persistedPause ~= paused;
+	};
+	assert(runner.pauseTask(1) is null && session.frozen);
+
+	bool publishedBeforeUnmapping;
+	runner.host_.publishTaskSnapshot = (int tid) {
+		if (runner.sessionForTask(tid) is session && !session.frozen)
+		{
+			assert(fixture.task.ending && fixture.task.paused);
+			auto plan = runner.killPlan(tid, true);
+			assert(plan.action == TaskSessionRunner.KillAction.none && !plan.clearsPause);
+			assert(!runner.taskCanKill(tid));
+			publishedBeforeUnmapping = true;
+		}
+	};
+
+	fixture.shuttingDown = true;
+	runner.shutdownSessions();
+	drainNextTicks();
+	assert(session.endModes == [EndMode.terminate] && publishedBeforeUnmapping);
+	session.exit(-15);
+	drainNextTicks();
+	assert(runner.sessionForTask(1) is null);
+	assert(fixture.task.paused && persistedPause == [true]);
 }
 
 @("Unpause settles a local claim rejection before delivering held output")
@@ -3027,7 +3086,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 		break;
 	case IdleWaitScenario.kill:
 		session.killable = true;
-		runner.killTask(1);
+		runner.killTask(1, true);
 		assert(runner.sessionEnding(1) && runner.sessionForTask(1) is session);
 		assertRetired();
 		session.beginEnding(EndingCause.exited);
@@ -3154,3 +3213,128 @@ unittest { testIdleWaitLifecycle(IdleWaitScenario.progress); }
 
 @("An in-place history reset re-emits the idle wait once")
 unittest { testIdleWaitLifecycle(IdleWaitScenario.reset); }
+
+@("Kill cancels a queued Alive wake before it creates a session")
+unittest
+{
+	foreach (status; [TaskStatus.active, TaskStatus.waiting])
+	{
+		auto task = TaskData(1, "local", "");
+		task.status = status;
+		int terminalCalls;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => &task,
+			shuttingDown: delegate bool() { assert(false, "A superseded wake must never start a session"); },
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+				assert(from.canFind(task.status));
+				task.status = to;
+			},
+			publishTaskSnapshot: (int tid) {},
+			recordChildTerminal: (int tid) {
+				assert(tid == task.tid && task.status == TaskStatus.failed);
+				++terminalCalls;
+				return true;
+			},
+		));
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+		Exception rejected;
+		runner.wakeSession(task.tid, delegate Promise!void(AgentSession session) {
+			assert(false, "The killed wake must never write");
+		}).then(() { assert(false, "The killed wake must reject"); },
+			(Exception error) { rejected = error; }).ignoreResult();
+
+		assert(task.processQueue.alivePending && runner.sessionForTask(task.tid) is null);
+		assert(runner.killPlan(task.tid, true).action == TaskSessionRunner.KillAction.failWithoutProcess);
+		assert(runner.taskCanKill(task.tid));
+		assert(runner.killTask(task.tid, true) is null);
+		drainNextTicks();
+		assert(cast(SessionSubmissionCancelled) rejected);
+		assert(runner.sessionForTask(task.tid) is null && !task.processQueue.alivePending);
+		assert(task.status == TaskStatus.failed && terminalCalls == 1);
+		assert(!runner.taskCanKill(task.tid));
+	}
+}
+
+@("Kill fails a session-less waiting task")
+unittest
+{
+	auto task = TaskData(1, "local", "");
+	task.status = TaskStatus.waiting;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => &task,
+		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+			assert(from.canFind(task.status));
+			task.status = to;
+		},
+		recordChildTerminal: (int tid) => false,
+		publishTaskSnapshot: (int tid) {},
+	));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+
+	assert(runner.taskCanKill(task.tid));
+	assert(runner.killTask(task.tid, true) is null);
+	drainNextTicks();
+	assert(task.status == TaskStatus.failed && task.resultText == "Killed by the user");
+	assert(!runner.taskCanKill(task.tid));
+}
+
+@("Kill is unavailable for session-less drafts, terminal tasks and virtual rows")
+unittest
+{
+	import cydo.agent.contract : TaskResource;
+	import cydo.protocol : TaskResourceKind;
+
+	auto task = TaskData(1, "local", "");
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => &task));
+	foreach (status; [TaskStatus.pending, TaskStatus.completed, TaskStatus.failed, TaskStatus.importable])
+	{
+		task.status = status;
+		assert(runner.killPlan(task.tid, true).action == TaskSessionRunner.KillAction.none);
+		assert(!runner.taskCanKill(task.tid), status.to!string);
+	}
+	task.status = TaskStatus.pending;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+	runner.resumeTask(task.tid).ignoreResult();
+	assert(task.processQueue.alivePending && !runner.taskCanKill(task.tid));
+	assert(runner.killPlan(task.tid, true).action == TaskSessionRunner.KillAction.none);
+	runner.requestDead(task.tid).ignoreResult();
+	drainNextTicks();
+
+	task.status = TaskStatus.active;
+	task.resource = TaskResource(TaskResourceKind.codex_thread, "native-child");
+	assert(!runner.taskCanKill(task.tid));
+}
+
+@("Kill terminates a mapped startup and a zero exit still fails the task")
+unittest
+{
+	foreach (status; [TaskStatus.active, TaskStatus.completed])
+	foreach (hasBatchOwner; [false, true])
+	{
+		auto scratch = TestDir("kill-mapped-startup");
+		auto fixture = new MemoryExitFixture(scratch.path, status);
+		auto runner = fixture.runner;
+		auto task = fixture.task;
+		auto session = fixture.agent.sessions[0];
+		runner.host_.hasLiveBatchOwner = (int tid) => hasBatchOwner;
+		runner.host_.finalizeCompletedSubTask = delegate bool(int tid) {
+			assert(false, "A killed child must never finalize as completed");
+		};
+		bool[] publishedKillCapabilities;
+		runner.host_.publishTaskSnapshot = (int tid) { publishedKillCapabilities ~= runner.taskCanKill(tid); };
+
+		assert(task.status == status);
+		assert(!session.canKill && !session.inputClosed && runner.taskCanKill(task.tid));
+		assert(runner.killTask(task.tid, true) is null);
+		drainNextTicks();
+		assert(session.endModes == [EndMode.terminate]);
+		assert(runner.sessionForTask(task.tid) is session && !runner.taskCanKill(task.tid));
+		assert(publishedKillCapabilities.length > 0 && !publishedKillCapabilities[$ - 1]);
+
+		session.exit(0);
+		drainNextTicks();
+		assert(fixture.exitCodes == [0] && task.status == TaskStatus.failed);
+		assert(fixture.terminalResults.length == 1 && runner.sessionForTask(task.tid) is null);
+		assert(!runner.taskCanKill(task.tid));
+	}
+}

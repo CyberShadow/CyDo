@@ -929,7 +929,7 @@ it("keeps raw inspection when history mutations are unavailable", () => {
   }
 });
 
-it("hides the composer and stop actions when the task lacks capabilities", () => {
+it("hides the composer and stop actions when the server disables them", () => {
   const root = document.createElement("div");
   const state = { historyLoaded: true, alive: true, canKill: true };
   root.innerHTML = renderToString(session(state));
@@ -940,6 +940,7 @@ it("hides the composer and stop actions when the task lacks capabilities", () =>
   root.innerHTML = renderToString(
     session({
       ...state,
+      canKill: false,
       capabilities: { ...testTaskCapabilities, send: false, stop: false },
     }),
   );

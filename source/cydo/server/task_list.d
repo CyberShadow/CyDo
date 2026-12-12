@@ -69,7 +69,7 @@ struct TaskListHost
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
 	bool delegate(int tid) taskAlive;
-	bool delegate(int tid, out string killScope) taskCanKill;
+	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
 	string delegate(const TaskData* td) pauseUnavailable;
 	void delegate(int tid) onTaskUpdatePublished;
 	string delegate(const TaskData* td) tryEffectiveCwd;
@@ -135,10 +135,10 @@ final class TaskList
 			assert(td !is null, "Captured task disappeared while building task list");
 			auto alive = host.taskAlive(taskScope.tid);
 			string killScope;
-			auto canKill = host.taskCanKill(taskScope.tid, killScope);
 			Agent agent;
 			Agent runtimeAgent;
 			auto caps = host.capabilities(*td, &agent, &runtimeAgent);
+			auto canKill = host.taskCanKill(taskScope.tid, killScope, caps.stop);
 			auto availability = host.launchAvailability(*td, &owners);
 			if (td.status == TaskStatus.importable)
 			{
@@ -171,11 +171,6 @@ final class TaskList
 
 	void broadcastTaskUpdate(int tid)
 	{
-		if (collecting !is null)
-		{
-			(*collecting)[tid] = true;
-			return;
-		}
 		auto td = host.getTask(tid);
 		assert(td !is null, "Task update requested for missing task");
 		sendTaskUpdate(*td, host.launchAvailability(*td, null));
@@ -208,8 +203,13 @@ final class TaskList
 
 	void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null, size_t[int] childCounts = null)
 	{
-		auto effectiveCwd = host.tryEffectiveCwd(&td);
 		auto tid = td.tid;
+		if (collecting !is null)
+		{
+			(*collecting)[tid] = true;
+			return;
+		}
+		auto effectiveCwd = host.tryEffectiveCwd(&td);
 		if (td.status == TaskStatus.importable)
 			published[tid] = availability;
 		else
@@ -218,7 +218,7 @@ final class TaskList
 		Agent runtimeAgent;
 		auto caps = host.capabilities(td, &agent, &runtimeAgent);
 		string killScope;
-		auto canKill = host.taskCanKill(tid, killScope);
+		auto canKill = host.taskCanKill(tid, killScope, caps.stop);
 		auto pauseReason = host.pauseUnavailable(&td);
 		if (excluded is null)
 			host.onTaskUpdatePublished(tid);
@@ -307,7 +307,7 @@ version (unittest) private final class TaskListFixture
 					visit(task);
 			},
 			taskAlive: (int) => false,
-			taskCanKill: (int, out string) => false,
+			taskCanKill: (int, out string, bool) => false,
 			pauseUnavailable: (const TaskData*) => cast(string) null,
 			onTaskUpdatePublished: (int) {},
 			tryEffectiveCwd: (const TaskData* task) => task.projectPath,
@@ -378,7 +378,7 @@ unittest
 		assert(fixture.taskUpdate(index, tid)["child_count"].integer == expectedCounts[tid]);
 }
 
-@("Task list reload collects single updates and still sends batch updates")
+@("Task snapshot collection defers single and batch updates")
 unittest
 {
 	auto fixture = new TaskListFixture;
@@ -396,9 +396,10 @@ unittest
 		assert(fixture.frames.length == 0);
 
 		list.broadcastTaskUpdates([3, 4]);
-		assert(fixture.frames.length == 2);
+		assert(fixture.frames.length == 0);
 	});
-	assert(snapshots == [1: true, 2: true]);
+	assert(snapshots == [1: true, 2: true, 3: true, 4: true]);
+	list.broadcastTaskUpdates([3, 4]);
 	assert(fixture.frames.length == 2);
 	fixture.taskUpdate(0, 3);
 	fixture.taskUpdate(1, 4);

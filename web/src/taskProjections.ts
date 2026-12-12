@@ -357,7 +357,7 @@ export function sessionChrome(task: TaskState) {
     alive: task.alive,
     archived: task.archived,
     archiving: task.archiving,
-    canKill: task.canKill && (task.paused || !!task.capabilities?.stop),
+    canKill: task.canKill,
     canConfigure: !!task.capabilities?.configure,
     canEditOverrides: !task.paused && !task.capabilities?.actions_paused,
     canArchive: !task.paused && !task.capabilities?.actions_paused,

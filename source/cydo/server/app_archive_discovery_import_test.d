@@ -683,15 +683,15 @@ unittest
 		}
 	}
 
-	enum tid = 1;
-	auto scratch = TestDir("a");
-	auto app = new App(buildPath(scratch.path, "config"));
+	auto scratch = TestDir("task-capabilities");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
 	auto agent = new CapabilityTestAgent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: (int tid) => tid in app.tasks));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	registerTestWebSocket(app, socket);
 	AgentConfig testConfig;
 	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	app.runtimeState.testConfig.agents["test"] = testConfig;
@@ -759,7 +759,7 @@ unittest
 	assert(denied.correlation_id == nonce && denied.reason == "This task does not support message");
 	assert(denied.kind == "delivery_failed");
 	assertDenied!"interrupt"(["interrupt"]);
-	assertDenied!"stop"(["kill", "close_stdin"]);
+	assertDenied!"stop"(["close_stdin"]);
 	assertDenied!"resume"(["resume"]);
 	assertDenied!"fork"(["fork_task"]);
 	assertDenied!"undo"(["undo_task"]);
@@ -780,6 +780,21 @@ unittest
 	assert((tid in app.tasks) !is null);
 	assert(task.status == TaskStatus.active && task.needsAttention && !task.archived);
 	assert(task.title == "original title" && task.draft == "original draft");
+
+	auto runner = new GatedSubmissionRunner(app, fixture.session);
+	runner.binding.agent = agent;
+	app.taskSessionRunner = runner;
+	assert(fixture.session.canKill && !task.paused);
+	agent.caps = supported;
+	app.broadcastTaskUpdate(tid);
+	assert(jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task.canKill);
+
+	agent.caps.stop = false;
+	app.broadcastTaskUpdate(tid);
+	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
+	assert(!snapshot.capabilities.stop && !snapshot.canKill);
+	assertRefused("kill");
+	assert(fixture.session.stops == 0 && fixture.session.closes == 0);
 }
 
 @("An import offer cannot be promoted while another task owns its live or saved session")

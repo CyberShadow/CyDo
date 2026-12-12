@@ -637,6 +637,7 @@ private:
 	ProcessLaunch launch_;
 	bool released_;
 	void delegate() releasedHandler_;
+	void delegate() closingHandler_;
 
 public:
 	this(ProcessLaunch launch)
@@ -651,6 +652,7 @@ public:
 		enforce(owner !is null,
 			"Codex fork source operation requires an owner");
 		owner_ = owner;
+		owner_.onClosing = () { if (closingHandler_) closingHandler_(); };
 		owner_.onClosed = &release;
 	}
 
@@ -661,11 +663,14 @@ public:
 		return owner_.routeReady;
 	}
 
-	void activate(void delegate() releasedHandler)
+	@property bool acceptsClose() const { return !released_ && (owner_ is null || owner_.acceptsClose); }
+
+	void activate(void delegate() releasedHandler, void delegate() closingHandler)
 	{
 		enforce(releasedHandler_ is null,
 			"Codex fork source operation was activated more than once");
 		releasedHandler_ = releasedHandler;
+		closingHandler_ = closingHandler;
 	}
 
 	void closeStdin(EndMode mode = EndMode.finishTurn)
@@ -1025,19 +1030,15 @@ class TaskSessionRunner
 	{
 		auto current = host_.getTask(tid);
 		bool deliveredPendingSubTask = false;
-		bool statusWasAlreadyTarget;
-		if (exitKeepsStatus(current.status))
-		{
-			statusWasAlreadyTarget = true;
-			deliveredPendingSubTask = host_.recordChildTerminal(tid);
-		}
-		else if (exitCode == 0 && !current.turns.failed && host_.hasLiveBatchOwner(tid))
+		bool statusWasAlreadyTarget = false;
+		if (!exitKeepsStatus(current.status) && exitCode == 0 && !current.sessionKilled
+			&& !current.turns.failed && host_.hasLiveBatchOwner(tid))
 			deliveredPendingSubTask = host_.finalizeCompletedSubTask(tid);
 		else
 		{
 			statusWasAlreadyTarget = applyStoppedTaskStatus(tid, current, exitCode,
 				host_.transitionTaskFrom);
-			if (current.status != TaskStatus.completed)
+			if (statusWasAlreadyTarget || current.status != TaskStatus.completed)
 				deliveredPendingSubTask = host_.recordChildTerminal(tid);
 		}
 
@@ -1112,7 +1113,11 @@ class TaskSessionRunner
 	{
 		auto current = host_.getTask(tid);
 		if (sessionForTask(tid) is session)
+		{
 			current.sessionKilled = true;
+			if (!host_.shuttingDown())
+				pauseAvailabilityChanged(tid);
+		}
 	}
 
 	Promise!void requestDead(int tid, void delegate() granted = null,
@@ -1697,7 +1702,7 @@ class TaskSessionRunner
 				host_.broadcastHistoryOperations(tid);
 				completeSessionDrain();
 			}
-		});
+		}, () => pauseAvailabilityChanged(tid));
 		pauseAvailabilityChanged(tid);
 		host_.broadcastHistoryOperations(tid);
 	}
@@ -1747,22 +1752,70 @@ class TaskSessionRunner
 		}
 	}
 
-	bool taskCanKill(int tid)
+	enum KillAction { none, killProcess, terminateStartup, settleDiskExit, closeForkSource, failWithoutProcess }
+
+	struct KillPlan
 	{
-		string killScope;
-		return taskCanKill(tid, killScope);
+		KillAction action;
+		bool clearsPause;
+		@property bool any() const { return action != KillAction.none || clearsPause; }
 	}
 
-	bool taskCanKill(int tid, out string killScope)
+	KillPlan killPlan(int tid, bool stopSupported)
 	{
-		auto session = sessionForTask(tid);
-		if (session !is null && (session.canKill || session.frozen))
+		auto task = requireTask(tid, "Kill eligibility requires an existing task");
+		return killPlan(task, sessionForTask(tid), stopSupported);
+	}
+
+	private KillPlan killPlan(TaskData* task, AgentSession session, bool stopSupported)
+	{
+		if (task.resource.isVirtual)
+			return KillPlan.init;
+
+		const tid = task.tid;
+		if (session !is null)
 		{
-			killScope = session.killScope;
-			return true;
+			const held = session.frozen;
+			if (task.paused && !held)
+			{
+				// Shutdown thaws the session so it can exit, while Pause persists for restart.
+				assert(host_.shuttingDown(), "A mapped paused task must hold session reads");
+				return KillPlan.init;
+			}
+			if (held)
+				return KillPlan(KillAction.killProcess, task.paused);
+			if (task.sessionKilled || !stopSupported)
+				return KillPlan.init;
+			if (session.canKill)
+				return KillPlan(KillAction.killProcess);
+			if (canWrite(tid, session))
+				return KillPlan(KillAction.terminateStartup);
+			return KillPlan.init;
 		}
-		auto task = host_.getTask(tid);
-		return (task !is null && task.paused) || (tid in pendingDiskExits_) !is null;
+
+		if (tid in pendingDiskExits_)
+			return KillPlan(KillAction.settleDiskExit, task.paused);
+		if (auto operation = tid in forkSourceOperations_)
+			return KillPlan((*operation).acceptsClose ? KillAction.closeForkSource : KillAction.none, task.paused);
+		if (pauseStatus(task.status) && !task.processQueue.deadPending)
+			return KillPlan(KillAction.failWithoutProcess, task.paused);
+		return KillPlan(KillAction.none, task.paused);
+	}
+
+	version (unittest) bool taskCanKill(int tid)
+	{
+		string killScope;
+		return taskCanKill(tid, killScope, true);
+	}
+
+	bool taskCanKill(int tid, out string killScope, bool stopSupported)
+	{
+		auto task = requireTask(tid, "Kill eligibility requires an existing task");
+		auto session = sessionForTask(tid);
+		auto plan = killPlan(task, session, stopSupported);
+		if (plan.action == KillAction.killProcess)
+			killScope = session.killScope;
+		return plan.any;
 	}
 
 	TaskHistoryResolution resolveTaskHistory(int tid)
@@ -2237,45 +2290,55 @@ public:
 		return null;
 	}
 
-	string killTask(int tid)
+	string killTask(int tid, bool stopSupported)
 	{
-		auto target = requireTask(tid, "Task must exist to kill");
+		auto task = requireTask(tid, "Task must exist to kill");
 		auto session = sessionForTask(tid);
-		const wasPaused = target.paused;
-		const canKill = session !is null && session.canKill;
+		auto plan = killPlan(task, session, stopSupported);
+		assert(plan.any, "Kill requires an admitted Kill action");
 		const held = session !is null && session.frozen;
-		if (canKill || held)
+		if (plan.action == KillAction.killProcess)
 		{
 			try
 				session.signalScopeKill();
 			catch (Exception e)
 				return e.msg;
 		}
-		if (wasPaused)
+		if (plan.clearsPause)
+			setTaskPaused(task, false);
+		final switch (plan.action)
 		{
-			setTaskPaused(target, false);
-			publishPauseChange(tid);
-		}
-		if (tid in pendingDiskExits_)
-		{
-			settlePendingExit(tid);
-			return null;
-		}
-		if (auto operation = tid in forkSourceOperations_)
-			(*operation).closeStdin();
-		if (session !is null)
-		{
-			if (!canKill && !held && !wasPaused)
-				return null;
-			target.wasKilledByUser = true;
-			target.sessionKilled = true;
-			requestDead(tid).ignoreResult();
-			if (canKill || held)
+		case KillAction.killProcess, KillAction.terminateStartup:
+			const killProcess = plan.action == KillAction.killProcess;
+			task.wasKilledByUser = true;
+			task.sessionKilled = true;
+			requestDead(tid, null, killProcess ? EndMode.finishTurn : EndMode.terminate).ignoreResult();
+			if (killProcess)
 			{
 				auto effective = session.kill();
 				assert(effective || held);
 			}
 			endSessionToolCalls(tid, session);
+			break;
+		case KillAction.settleDiskExit:
+			settlePendingExit(tid);
+			break;
+		case KillAction.closeForkSource:
+			forkSourceOperations_[tid].closeStdin();
+			break;
+		case KillAction.failWithoutProcess:
+			requestDead(tid).ignoreResult();
+			settleFailedOutcome(tid, "Killed by the user", "Task killed");
+			break;
+		case KillAction.none:
+			break;
+		}
+		if (host_.getTask(tid) !is null)
+		{
+			if (plan.clearsPause)
+				publishPauseChange(tid);
+			else
+				host_.publishTaskSnapshot(tid);
 		}
 		return null;
 	}
@@ -3019,7 +3082,7 @@ public:
 		};
 		session.onReaped = {
 			auto task = host_.getTask(tid);
-			if (task !is null && task.ending && sessionForTask(tid) is session)
+			if (task !is null && sessionForTask(tid) is session)
 				host_.publishTaskSnapshot(tid);
 		};
 
@@ -3196,6 +3259,8 @@ public:
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
+					if (current.sessionKilled)
+						finishTaskExit(tid, exitCode);
 					settleProcessExit(tid, current);
 				}
 				return;
@@ -3329,7 +3394,9 @@ public:
 			if (current.undoStopInProgress)
 			{
 				current.setUndoStopInProgress(false, &pauseAvailabilityChanged);
-				if (cast(CodexSession) session !is null)
+				if (killed)
+					finishTaskExit(tid, exitCode);
+				else if (cast(CodexSession) session !is null)
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
 							exitCode, host_.applyTaskTransition);
@@ -3421,16 +3488,16 @@ public:
 	private bool applyStoppedTaskStatus(int tid, TaskData* task, int exitCode,
 		void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) transition)
 	{
-		if (exitKeepsStatus(task.status))
+		if (task.status == TaskStatus.failed || (task.status == TaskStatus.completed && !task.sessionKilled))
 			return true;
-		auto targetStatus = exitCode == 0 && !task.turns.failed
+		auto targetStatus = exitCode == 0 && !task.sessionKilled && !task.turns.failed
 			? TaskStatus.completed : TaskStatus.failed;
 		if (exitCode != 0 && !task.wasKilledByUser && inYieldGateWindow(task))
 			applyUnexpectedExit(task);
 		if (targetStatus == TaskStatus.completed)
 			host_.persistResultText(tid, task.resultText);
 		transition(tid,
-			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting],
+			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting, TaskStatus.completed],
 			targetStatus, TaskNotificationChange.preserve);
 		return false;
 	}
@@ -5199,7 +5266,12 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			assert(tasks[1].launch.sandbox.tempFiles.canFind(configPath));
 
 			if (stop)
-				runner.killTask(1);
+			{
+				if (runner.taskCanKill(1))
+					assert(runner.killTask(1, true) is null);
+				else
+					assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.none);
+			}
 			else
 				runner.endTask(1);
 			auto beforeExit = lifecycle;
@@ -5566,7 +5638,7 @@ unittest
 				observation = cause == EndingCause.exited && reason == "Claude exited"
 					&& original.alive && original.inputClosed && !runner.taskCanKill(1);
 				callbacks ~= "ending";
-				runner.killTask(1);
+				assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.none);
 				observation &= !task.wasKilledByUser && !task.sessionKilled;
 				originalEnding(cause, reason);
 				queueWake(true);
@@ -7300,6 +7372,13 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 {
 	bool running = true;
 	bool killable;
+	int scopeKills, processKills;
+	override void signalScopeKill() { ++scopeKills; }
+	override bool kill()
+	{
+		++processKills;
+		return super.kill();
+	}
 	string failureAtExit;
 	TranslatedEvent reportAtExit;
 	void delegate(string) nativeSessionStarted;
@@ -7508,7 +7587,7 @@ unittest
 	auto session = agent.sessions[0];
 	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
 
-	assert(publishedKillCapabilities.length > 0 && !publishedKillCapabilities[$ - 1]);
+	assert(publishedKillCapabilities.length > 0 && publishedKillCapabilities[$ - 1]);
 	publishedKillCapabilities.length = 0;
 	session.killable = true;
 	session.workerSpawned();
@@ -7657,6 +7736,7 @@ unittest
 {
 	import cydo.agent.drivers.pi : PiAgent;
 	import cydo.agent.drivers.pi.session : PiSession, checkTaskKillWithDrainingPiProbe;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.protocol : translatedEventHead;
 
 	enum tid = 1;
@@ -7673,6 +7753,12 @@ unittest
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", scratch.path, driver: AgentDriver.pi);
 	configureControllableSessionHost(runner.host_, agent);
+	auto lifecycle = TaskLifecycle(
+		getTask: runner.host_.getTask,
+		persistStatus: (int tid, string status, string result) {},
+		publishSnapshot: (int) {},
+	);
+	runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
 	runner.host_.hasPendingChildQuestion = (int) => false;
 	runner.host_.hasLiveBatchOwner = (int) => false;
 	runner.host_.recordChildTerminal = (int) => true;
@@ -7706,12 +7792,13 @@ unittest
 		assert(task.ending && runner.taskCanKill(tid) && !exitCodes.length);
 		assert(!task.wasKilledByUser && !task.sessionKilled);
 		killRequested = true;
-		runner.killTask(tid);
+		runner.killTask(tid, true);
 		assert(task.wasKilledByUser && task.sessionKilled);
 	});
 
 	assert(killRequested && killDisabledWhileMapped);
 	assert(exitCodes == [23]);
+	assert(task.status == TaskStatus.failed);
 	assert(runner.sessionForTask(tid) is null && !task.processQueue.deadPending);
 }
 
@@ -7827,7 +7914,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			runner.waitForTaskExit(tid, null)
 				.then(() { stopped = true; }, (Exception e) { assert(false, e.msg); })
 				.ignoreResult();
-			runner.killTask(tid);
+			runner.killTask(tid, true);
 			drainNextTicks();
 			assert(task.killPromise !is null && !stopped);
 		}
@@ -8529,7 +8616,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	string[] heldReapSubjects;
 	int[] exitCodes;
 
-	this(string root, TaskStatus status, string nativeId = "existing-session")
+	this(string root, TaskStatus status, string nativeId = "existing-session", bool startSession = true)
 	{
 		auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: root);
 		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  runner:\n    model_class: large\n");
@@ -8604,10 +8691,10 @@ version (unittest) package(cydo) final class MemoryExitFixture
 				return resolve(SubmissionOutcome());
 			};
 		}
-		addTask(1, status, nativeId);
+		addTask(1, status, nativeId, startSession);
 	}
 
-	void addTask(int tid, TaskStatus status, string nativeId = "existing-session")
+	void addTask(int tid, TaskStatus status, string nativeId = "existing-session", bool startSession = true)
 	{
 		tasks[tid] = TaskData(tid, "local", "");
 		auto task = &tasks[tid];
@@ -8616,9 +8703,12 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		task.agentSessionId = nativeId;
 		task.status = status;
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
-		runner.resumeTask(tid).ignoreResult();
-		drainNextTicks();
-		assert(runner.sessionForTask(tid) !is null);
+		if (startSession)
+		{
+			runner.resumeTask(tid).ignoreResult();
+			drainNextTicks();
+			assert(runner.sessionForTask(tid) !is null);
+		}
 	}
 
 	@property TaskData* task() { return 1 in tasks; }
@@ -9524,6 +9614,7 @@ unittest
 	task.paused = true;
 	bool persistedPaused = true;
 	int pauseWrites, pausePublications;
+	bool[] killOffers;
 
 	class PausedKillSession : YieldGateTestSession
 	{
@@ -9541,30 +9632,42 @@ unittest
 		{
 			assert(signalled && held && !task.paused && !persistedPaused);
 			assert(task.wasKilledByUser && task.sessionKilled && task.processQueue.deadPending);
-			assert(pauseWrites == 1 && pausePublications == 1);
+			assert(pauseWrites == 1 && pausePublications == 0);
 			held = false;
 			killed = true;
 			return true;
 		}
 	}
 
-	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+	TaskSessionRunner runner;
+	void observePublication(int tid) { killOffers ~= runner.taskCanKill(tid); }
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => &task,
 		persistTaskPaused: (int tid, bool paused) {
 			persistedPaused = paused;
 			++pauseWrites;
 		},
-		publishPauseChange: (int tid) { ++pausePublications; },
+		publishPauseChange: (int tid) {
+			assert(!task.paused && !persistedPaused);
+			++pausePublications;
+			observePublication(tid);
+		},
 		failPendingPermissionPromptOnExit: (int tid) {},
 		closeToolCalls: (int tid) {},
+		publishTaskSnapshot: &observePublication,
 	));
 	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
 	auto session = new PausedKillSession;
 	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
 
-	runner.killTask(1);
+	assertKillOffer(runner, 1, TaskSessionRunner.KillAction.killProcess, false, true);
+	assert(runner.killTask(1, false) is null);
 	drainNextTicks();
-	assert(session.killed && !session.frozen && pauseWrites == 1);
+	assertKillOffer(runner, 1, TaskSessionRunner.KillAction.none);
+	assert(session.killed && !session.frozen && pauseWrites == 1 && pausePublications == 1);
+	assert(killOffers.length);
+	foreach (offered; killOffers)
+		assert(!offered);
 }
 
 @("Paused task starts assert at the session and fork-source launch boundaries")
@@ -9585,50 +9688,77 @@ unittest
 	assertThrown!AssertError(runner.openCodexForkSourceOperation(1, source, CodexHistorySource.init));
 }
 
-@("A held private Codex fork owner publishes pause availability when it closes")
+@("Kill closes a private Codex fork owner and preserves the source task status")
 unittest
 {
-	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	enum tid = 1;
-	auto task = TaskData(tid, "local", "");
-	task.status = TaskStatus.active;
-	string[] snapshots;
-	TaskSessionRunner runner;
-	void publish(int id)
+	alias Action = TaskSessionRunner.KillAction;
+	enum Close { immediateKill, drainingKill, routeMismatch, retirement }
+	foreach (status; [TaskStatus.active, TaskStatus.waiting, TaskStatus.failed])
+	foreach (close; [Close.immediateKill, Close.drainingKill, Close.routeMismatch, Close.retirement])
 	{
-		assert(id == tid);
-		snapshots ~= runner.pauseUnavailable(&task, null);
+		enum tid = 1;
+		auto task = TaskData(tid, "local", "");
+		task.status = status;
+		bool[] snapshots;
+		TaskSessionRunner runner;
+		void publish(int id)
+		{
+			assert(id == tid);
+			snapshots ~= runner.taskCanKill(id);
+		}
+		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int id) => &task,
+			publishTaskSnapshot: &publish,
+			pauseAvailabilityChanged: &publish,
+			broadcastHistoryOperations: (int) {},
+		));
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+
+		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+		void delegate(int) confirmedExit;
+		auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+		__traits(getMember, session, "startupOutstanding_") = close != Close.immediateKill;
+		operation.attachOwner(new CodexForkSourceOwner(session, "source-thread"));
+		runner.registerForkSourceOperation(tid, operation);
+		int routeRefusals;
+		operation.routeReady.except((Exception error) {
+			++routeRefusals;
+			releaseLease();
+		}).ignoreResult();
+
+		assert(runner.sessionForTask(tid) is null && runner.forkSourceOperationInProgress(tid));
+		assertKillOffer(runner, tid, Action.closeForkSource);
+		assert(snapshots[$ - 1]);
+		snapshots = null;
+		final switch (close)
+		{
+			case Close.immediateKill, Close.drainingKill:
+				assert(runner.killTask(tid, true) is null);
+				assert(session.inputClosed);
+				break;
+			case Close.routeMismatch: readyCodexSessionForTest(session); break;
+			case Close.retirement: confirmedExit(0); break;
+		}
+		if (close != Close.immediateKill)
+		{
+			// Retirement marks the server dead before it delivers exit to the route.
+			assert(runner.forkSourceOperationInProgress(tid));
+			assertKillOffer(runner, tid, Action.none);
+			assert(snapshots.length && !snapshots[$ - 1]);
+			assert(task.status == status);
+			if (close != Close.retirement)
+				confirmedExit(0);
+		}
+		drainNextTicksAndDueTimers();
+		assert(routeRefusals == 1 && task.historyOperations == 0);
+		assert(!runner.forkSourceOperationInProgress(tid) && task.status == status);
+		assert(snapshots[$ - 1] == runner.taskCanKill(tid));
+		assertKillOffer(runner, tid, status == TaskStatus.failed ? Action.none : Action.failWithoutProcess);
 	}
-	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-		getTask: (int id) => &task,
-		publishTaskSnapshot: &publish,
-		pauseAvailabilityChanged: &publish,
-		broadcastHistoryOperations: (int) {},
-	));
-
-	auto releaseLease = runner.beginHistoryOperation(tid);
-	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
-	runner.registerForkSourceOperation(tid, operation);
-	void delegate(int) confirmedExit;
-	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
-	__traits(getMember, session, "startupOutstanding_") = true;
-	operation.attachOwner(new CodexForkSourceOwner(session, "source-thread"));
-	operation.routeReady.except((Exception error) {
-		assert(error.msg == "Codex fork source owner closed before its route was ready");
-		releaseLease();
-	}).ignoreResult();
-
-	runner.killTask(tid);
-	drainNextTicks();
-	assert(task.historyOperations == 0 && runner.forkSourceOperationInProgress(tid));
-	assert(snapshots[$ - 1] == "Fork source operation is in progress");
-
-	confirmedExit(0);
-	drainNextTicksAndDueTimers();
-	assert(!runner.forkSourceOperationInProgress(tid));
-	assert(snapshots[$ - 2 .. $] == ["Fork source operation is in progress", null]);
 }
 
 @("An owning task cannot pause while its virtual Codex fork holds a history lease")
@@ -9658,4 +9788,214 @@ unittest
 	release();
 	assert(resource.historyOperations == 0 && pauseUpdates == [owner.tid, owner.tid]);
 	assert(runner.pauseTask(owner.tid) is null && owner.paused);
+}
+
+version (unittest) private void assertKillOffer(TaskSessionRunner runner, int tid,
+	TaskSessionRunner.KillAction expected, bool stopSupported = true, bool clearsPause = false)
+{
+	auto plan = runner.killPlan(tid, stopSupported);
+	assert(plan.action == expected && plan.clearsPause == clearsPause);
+	string scopeName;
+	assert(runner.taskCanKill(tid, scopeName, stopSupported) == plan.any);
+	assert(scopeName == (expected == TaskSessionRunner.KillAction.killProcess ? "test process" : null));
+}
+
+@("Kill acts exactly when it is offered, in every lifecycle state")
+unittest
+{
+	alias Action = TaskSessionRunner.KillAction;
+	enum Ending { none, end, undo }
+	struct Row
+	{
+		bool killable;
+		bool stopSupported;
+		Ending ending;
+		Action action;
+	}
+	foreach (row; [
+		Row(false, true, Ending.none, Action.terminateStartup),
+		Row(false, false, Ending.none, Action.none),
+		Row(true, true, Ending.none, Action.killProcess),
+		Row(true, false, Ending.none, Action.none),
+		Row(true, true, Ending.end, Action.killProcess),
+		Row(false, true, Ending.end, Action.none),
+		Row(true, true, Ending.undo, Action.killProcess),
+	])
+	{
+		auto scratch = TestDir("mapped-kill-offer");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		auto runner = fixture.runner;
+		auto task = fixture.task;
+		auto session = fixture.agent.sessions[0];
+		session.killable = row.killable;
+		bool[] snapshots;
+		runner.host_.publishTaskSnapshot = (int tid) { snapshots ~= runner.taskCanKill(tid); };
+		runner.host_.pauseAvailabilityChanged = runner.host_.publishTaskSnapshot;
+
+		final switch (row.ending)
+		{
+			case Ending.none: break;
+			case Ending.end: runner.endTask(1); break;
+			case Ending.undo:
+				task.setUndoStopInProgress(true, &runner.pauseAvailabilityChanged);
+				runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
+				break;
+		}
+		drainNextTicks();
+		assertKillOffer(runner, 1, row.action, row.stopSupported);
+		if (row.action == Action.none)
+		{
+			import core.exception : AssertError;
+			import std.exception : assertThrown;
+			assertThrown!AssertError(runner.killTask(1, row.stopSupported));
+			assert(session.scopeKills == 0 && session.processKills == 0);
+			if (row.ending == Ending.none)
+				assert(session.endModes.length == 0);
+			continue;
+		}
+
+		snapshots = null;
+		assert(runner.killTask(1, row.stopSupported) is null);
+		drainNextTicks();
+		if (row.action == Action.terminateStartup)
+			assert(session.endModes == [EndMode.terminate]);
+		else
+			assert(session.scopeKills == 1 && session.processKills == 1 && session.canKill);
+		assertKillOffer(runner, 1, Action.none, row.stopSupported);
+		assert(snapshots.length && !snapshots[$ - 1]);
+		session.exit(0);
+		drainNextTicks();
+		assert(task.status == TaskStatus.failed && fixture.terminalResults.length == 1);
+		assertKillOffer(runner, 1, Action.none);
+	}
+}
+
+version (unittest) private struct KillPublication
+{
+	AgentSession session;
+	bool agentBound;
+	bool alivePending;
+	bool deadPending;
+	bool canKill;
+}
+
+version (unittest) private void observeKillPublications(MemoryExitFixture fixture,
+	ref KillPublication[] publications)
+{
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	// Capture the caller's array through a pointer so both host callbacks append to it.
+	auto observed = &publications;
+	runner.host_.publishTaskSnapshot = (int tid) {
+		*observed ~= KillPublication(runner.sessionForTask(tid), task.agentBound,
+			task.processQueue.alivePending, task.processQueue.deadPending, runner.taskCanKill(tid));
+	};
+	runner.host_.pauseAvailabilityChanged = runner.host_.publishTaskSnapshot;
+}
+
+@("Queued startup publishes Kill before mapping and clears it after Kill")
+unittest
+{
+	import std.algorithm : canFind;
+
+	alias Action = TaskSessionRunner.KillAction;
+	auto scratch = TestDir("queued-kill-publication");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "", false);
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	KillPublication[] snapshots;
+	observeKillPublications(fixture, snapshots);
+
+	runner.resumeTask(1).ignoreResult();
+	assert(task.processQueue.alivePending && runner.sessionForTask(1) is null);
+	assertKillOffer(runner, 1, Action.failWithoutProcess);
+	assert(snapshots == [KillPublication(null, false, true, false, true)]);
+
+	drainNextTicks();
+	auto session = fixture.agent.sessions[0];
+	assert(runner.sessionForTask(1) is session);
+	assertKillOffer(runner, 1, Action.terminateStartup);
+	assert(snapshots.canFind(KillPublication(session, true, true, false, true)));
+	assert(snapshots[$ - 1] == KillPublication(session, true, false, false, true));
+
+	snapshots = null;
+	assert(runner.killTask(1, true) is null);
+	drainNextTicks();
+	assert(snapshots.length && !snapshots[$ - 1].canKill);
+	assertKillOffer(runner, 1, Action.none);
+
+	snapshots = null;
+	session.exit(0);
+	drainNextTicks();
+	assert(task.status == TaskStatus.failed && runner.sessionForTask(1) is null);
+	assert(snapshots.length && !snapshots[$ - 1].canKill);
+	assertKillOffer(runner, 1, Action.none);
+}
+
+@("Kill stays unavailable while a deferred startup exit settles")
+unittest
+{
+	import std.algorithm : canFind;
+
+	alias Action = TaskSessionRunner.KillAction;
+	foreach (kill; [false, true])
+	{
+		auto scratch = TestDir("deferred-kill-settlement");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+		auto runner = fixture.runner;
+		runner.host_.hasLiveBatchOwner = (int) => false;
+		auto task = fixture.task;
+		auto session = fixture.agent.sessions[0];
+		assert(task.agentBound && !session.canKill && task.agentSessionId == "");
+		KillPublication[] snapshots;
+		observeKillPublications(fixture, snapshots);
+
+		if (kill)
+			assert(runner.killTask(1, true) is null);
+		else
+			runner.endTask(1);
+		drainNextTicks();
+		assert(session.endModes == [kill ? EndMode.terminate : EndMode.finishTurn]);
+		session.exit(0);
+		drainNextTicks();
+		assert(snapshots.canFind(KillPublication(null, true, false, true, false)));
+		assert(snapshots.canFind(KillPublication(null, false, false, true, false)));
+		assert(!task.agentBound);
+		foreach (snapshot; snapshots)
+			assert(!snapshot.canKill);
+		assert(fixture.exitCodes == [0] && task.status == (kill ? TaskStatus.failed : TaskStatus.completed));
+		assertKillOffer(runner, 1, Action.none);
+	}
+}
+
+@("Memory recovery becomes killable only when the pending exit clears")
+unittest
+{
+	import std.algorithm : canFind;
+
+	alias Action = TaskSessionRunner.KillAction;
+	auto scratch = TestDir("memory-kill-offer");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	auto session = fixture.agent.sessions[0];
+	KillPublication[] snapshots;
+	observeKillPublications(fixture, snapshots);
+	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.launch.types : AgentMemoryScope;
+	AgentMemoryScope scopeConfig;
+	scopeConfig.limits.max = MemorySize.fromString("1G");
+	task.launch.sandbox.memoryScope = scopeConfig;
+	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+
+	session.exit(-9);
+	assert(runner.sessionForTask(1) is null && task.processQueue.deadPending && task.processQueue.alivePending);
+	assertKillOffer(runner, 1, Action.none);
+	drainNextTicks();
+	assert(snapshots.canFind(KillPublication(null, true, false, true, false)));
+	assert(snapshots.canFind(KillPublication(null, true, true, false, true)));
+	foreach (snapshot; snapshots)
+		if (snapshot.session is null && snapshot.deadPending)
+			assert(!snapshot.canKill);
+	assert(fixture.nudges.length == 1 && fixture.agent.sessions.length == 2);
 }

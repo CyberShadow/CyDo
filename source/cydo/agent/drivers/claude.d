@@ -8814,6 +8814,14 @@ unittest
 	assert(report.ts.stdTime > 0);
 }
 
+version (unittest) package(cydo) ClaudeCodeSession claudeStartupRefusalAfterReapForTest(string release)
+{
+	// Hold stdout open and release the refusal only after the direct child reaps.
+	auto script = `(while ! test -f "$2"; do sleep 0.01; done; printf '%s\n' "$1") & exit 1`;
+	return new ClaudeCodeSession("claude", wrapperPrefix:
+		["sh", "-c", script, "startup-refusal", invalidConfigStartupResult, release]);
+}
+
 @("Claude classifies a pre-init refusal delivered after reap")
 unittest
 {
@@ -8826,10 +8834,7 @@ unittest
 
 	auto scratch = TestDir("cl");
 	auto release = buildPath(scratch.path, "release");
-	// Hold stdout open and release the refusal only after the direct child reaps.
-	auto script = `(while ! test -f "$2"; do sleep 0.01; done; printf '%s\n' "$1") & exit 1`;
-	auto session = new ClaudeCodeSession("claude", wrapperPrefix:
-		["sh", "-c", script, "startup-refusal", invalidConfigStartupResult, release]);
+	auto session = claudeStartupRefusalAfterReapForTest(release);
 	auto guard = HangGuard("Claude startup refusal after reap", { write(release, ""); });
 	session.onReaped = () { write(release, ""); };
 	scope (exit) guard.cancel();

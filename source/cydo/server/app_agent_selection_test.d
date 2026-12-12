@@ -2648,7 +2648,7 @@ unittest
 	alias K = TaskRefusal.Kind;
 
 	auto commands = [
-		"message": A.send, "interrupt": A.interrupt, "kill": A.stop, "close_stdin": A.stop,
+		"message": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
 		"resume": A.resume, "fork_task": A.fork, "undo_task": A.undo,
 		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
 		"set_draft": A.draft, "remove_draft_images": A.draft,
@@ -2664,6 +2664,8 @@ unittest
 	// Compact shares the live history operation between its projection and handler.
 	string[] globals = ["create_task", "request_history", "suggestion_outcome", "compact_task", "pause", "unpause",
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
+	// Kill uses the same dedicated predicate as the published Kill capability.
+	string[] separatelyAdmitted = ["kill"];
 	auto source = readText(repositoryTestPath("source/cydo/server/app.d"));
 	string[] commandCases(string signature, string switchHead)
 	{
@@ -2686,10 +2688,10 @@ unittest
 	assert(commandCases("static Nullable!TaskAction commandAction", "switch (command)")
 		== commands.keys.sort().release);
 	assert(commandCases("void handleWsMessage(", "switch (json.type)")
-		== (commands.keys ~ globals).sort().release);
+		== (commands.keys ~ globals ~ separatelyAdmitted).sort().release);
 	foreach (command, action; commands)
 		assert(App.commandAction(command).get == action, command);
-	foreach (command; globals)
+	foreach (command; globals ~ separatelyAdmitted)
 		assert(App.commandAction(command).isNull, command);
 
 	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend,

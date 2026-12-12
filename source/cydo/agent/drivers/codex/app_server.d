@@ -39,6 +39,7 @@ package struct CodexSessionRouteTarget
 	void delegate(string) planUsageRejected;
 	bool delegate(string) admitsDiagnostic;
 	bool delegate() turnInFlight;
+	void delegate() onServerRetiring;
 
 	@property bool valid() const
 	{

@@ -1266,7 +1266,7 @@ unittest // Draft model overrides persist in order without a live session.
 				visit(td);
 		},
 		taskAlive: (int) => false,
-		taskCanKill: (int, out string) => false,
+		taskCanKill: (int, out string, bool) => false,
 		pauseUnavailable: (const TaskData*) => string.init,
 		onTaskUpdatePublished: (int) {},
 		tryEffectiveCwd: (const TaskData* td) => td.projectPath,

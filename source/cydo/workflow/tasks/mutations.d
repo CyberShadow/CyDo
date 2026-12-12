@@ -1533,7 +1533,7 @@ private:
 				task.history.reset(Watermark.driverServed());
 				host_.unsubscribeTaskHistorySubscribers(tid);
 				host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
-				if (kind_ == CodexRevertKind.busy && failure is null)
+				if (kind_ == CodexRevertKind.busy && failure is null && !task.wasKilledByUser)
 					resumeAfterUndo(tid);
 				host_.broadcastTaskUpdate(tid);
 			}
@@ -3014,7 +3014,7 @@ unittest
 
 	alias Kind = TaskMutationService.CodexRevertKind;
 	enum Outcome { verified, rejected, exited, closed, dispatchFailure,
-		openFailure, routeFailure, stopFailure }
+		openFailure, routeFailure, stopFailure, killedThenVerified }
 
 	@JSONPartial struct ReplyType { string type; }
 	void replyInOrder(Data data)
@@ -3029,14 +3029,15 @@ unittest
 		Kind.stopped: [Outcome.verified, Outcome.rejected, Outcome.openFailure,
 			Outcome.routeFailure],
 		Kind.busy: [Outcome.verified, Outcome.rejected, Outcome.routeFailure,
-			Outcome.stopFailure],
+			Outcome.stopFailure, Outcome.killedThenVerified],
 	].byKeyValue)
 	foreach (outcome; row.value)
 	{
 		auto kind = row.key;
 		bool live = kind == Kind.live;
 		bool busy = kind == Kind.busy;
-		bool verified = outcome == Outcome.verified;
+		bool killed = outcome == Outcome.killedThenVerified;
+		bool verified = outcome == Outcome.verified || killed;
 		expectedUndoAnchor = verified ? "anchor" : null;
 		auto scenario = toJson(kind) ~ " " ~ toJson(outcome);
 		loadHistory();
@@ -3048,7 +3049,8 @@ unittest
 		operation = new CodexForkSourceOperation(ProcessLaunch.init);
 		operation.attachOwner(owner);
 		openFails = outcome == Outcome.openFailure;
-		expectResume = busy && verified;
+		expectResume = busy && verified && !killed;
+		task.wasKilledByUser = task.sessionKilled = false;
 		rejectStop = outcome == Outcome.stopFailure;
 		replies = null;
 		effects = null;
@@ -3094,10 +3096,16 @@ unittest
 			else
 			{
 				alive = false;
-				task.applyCodexUndoStopStatus = () {
+				if (killed)
+				{
+					task.wasKilledByUser = task.sessionKilled = true;
 					task.status = TaskStatus.failed;
-					effects ~= "status";
-				};
+				}
+				else
+					task.applyCodexUndoStopStatus = () {
+						task.status = TaskStatus.failed;
+						effects ~= "status";
+					};
 				stopped.fulfill(ProcessState.Dead);
 			}
 		}
@@ -3149,8 +3157,12 @@ unittest
 			&& task.historyOperations == 0);
 		assert(task.applyCodexUndoStopStatus is null);
 		if (busy)
-			assert(task.status == (verified || outcome == Outcome.stopFailure
+		{
+			assert(task.status == (expectResume || outcome == Outcome.stopFailure
 				? TaskStatus.active : TaskStatus.failed));
+			assert(!task.processQueue.alivePending);
+		}
+		task.wasKilledByUser = task.sessionKilled = false;
 		if (live)
 			assert(session.closed == !verified);
 		else if (outcome != Outcome.openFailure && outcome != Outcome.stopFailure)
@@ -3555,7 +3567,7 @@ unittest
 			assert(!task.paused, "A history callback must not open a paused fork source");
 			sourceSession = makeSession();
 			auto op = new CodexForkSourceOperation(ProcessLaunch.init);
-			op.activate(() {});
+			op.activate(() {}, () {});
 			op.attachOwner(new CodexForkSourceOwner(sourceSession, source.sessionId));
 			return op;
 		};
@@ -3624,7 +3636,7 @@ unittest
 			++opened;
 			privateSource = makeSession();
 			auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
-			operation.activate(() { ++closed; });
+			operation.activate(() { ++closed; }, () {});
 			operation.attachOwner(new CodexForkSourceOwner(privateSource, source.sessionId));
 			return operation;
 		};

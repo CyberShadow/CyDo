@@ -100,6 +100,18 @@ it("initializes task state from a snapshot entry", () => {
   });
 });
 
+it("projects published Kill for an unpaused task without stop capability", () => {
+  const snapshot = {
+    ...entry,
+    alive: false,
+    paused: false,
+    canKill: true,
+    capabilities: { ...testTaskCapabilities, stop: false },
+  };
+  const task = taskStateFromEntry(snapshot, undefined, undefined);
+  expect(sessionChrome(task).canKill).toBe(true);
+});
+
 const codexInit = {
   type: "session/init",
   agent: "codex",

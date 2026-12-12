@@ -234,7 +234,8 @@ class App
 					visit(td);
 			},
 			taskAlive: &taskAlive,
-			taskCanKill: (int tid, out string killScope) => taskSessionRunner.taskCanKill(tid, killScope),
+			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
+				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
 			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
 			onTaskUpdatePublished: (int tid) { pendingPauseAvailability_.remove(tid); },
 			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td),
@@ -1688,7 +1689,7 @@ class App
 			return Nullable!TaskAction(TaskAction.send);
 		case WsRequestType.interrupt:
 			return Nullable!TaskAction(TaskAction.interrupt);
-		case WsRequestType.kill, WsRequestType.close_stdin:
+		case WsRequestType.close_stdin:
 			return Nullable!TaskAction(TaskAction.stop);
 		case WsRequestType.resume:
 			return Nullable!TaskAction(TaskAction.resume);
@@ -1782,7 +1783,7 @@ class App
 		if (command == WsRequestType.set_archived || command == WsRequestType.set_task_overrides || command == WsRequestType.compact_task)
 			return true;
 		auto action = commandAction(command);
-		return command != WsRequestType.kill && !action.isNull && [PausedActions].canFind(action.get);
+		return !action.isNull && [PausedActions].canFind(action.get);
 	}
 
 	private bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json)
@@ -1864,9 +1865,21 @@ class App
 			&& rejectPausedTaskRequest(ws, json))
 			return;
 
+		if (task !is null && json.type == WsRequestType.kill)
+		{
+			string killScope;
+			if (!taskSessionRunner.taskCanKill(json.tid, killScope, currentTaskCapabilities(*task).stop))
+			{
+				auto decision = TaskActionDecision(TaskAction.stop, Nullable!TaskRefusal(
+					task.status == TaskStatus.importable
+						? TaskRefusal(TaskRefusal.Kind.importable, "Import this session before using task commands")
+						: TaskRefusal(TaskRefusal.Kind.unsupported)));
+				return reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)),
+					json.tid, decision, json.type);
+			}
+		}
 		// Browser submissions check send after nonce deduplication.
-		if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history
-			&& !(task.paused && json.type == WsRequestType.kill))
+		else if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history)
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -3152,7 +3165,14 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		if (auto reason = taskSessionRunner.killTask(tid))
+		string reason;
+		auto snapshots = taskList.collectTaskUpdates(() {
+			reason = taskSessionRunner.killTask(tid, currentTaskCapabilities(tasks[tid]).stop);
+		});
+		foreach (changedTid; snapshots.keys)
+			if (changedTid in tasks)
+				taskList.broadcastTaskUpdate(changedTid);
+		if (reason)
 			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 

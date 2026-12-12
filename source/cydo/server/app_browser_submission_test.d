@@ -2982,30 +2982,556 @@ unittest
 		frame => jsonParse!TestPublicationProbe(frame).type == "task_history_end"));
 }
 
-@("Kill clears a dormant Pause when its configured agent is unavailable")
+@("WebSocket Kill admission matches the published capability")
 unittest
 {
-	auto project = TestDir("paused-kill-removed-agent");
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.agent.drivers.codex : CodexAgent;
+
+	class NoStopAgent : CodexAgent
+	{
+		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		{
+			auto caps = super.capabilities(kind, state);
+			caps.stop = false;
+			return caps;
+		}
+	}
+
+	struct Row
+	{
+		TaskStatus status;
+		bool mapped;
+		bool stopSupported;
+		bool ending;
+	}
+	foreach (row; [
+		Row(TaskStatus.pending, false, true, false),
+		Row(TaskStatus.completed, false, true, false),
+		Row(TaskStatus.failed, false, true, false),
+		Row(TaskStatus.active, true, false, false),
+		Row(TaskStatus.active, true, true, false),
+		Row(TaskStatus.active, true, true, true),
+	])
+	{
+		auto project = TestDir("kill-admission");
+		auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "test";
+		task.status = row.status;
+		auto session = row.mapped ? fixture.session : null;
+		auto runner = new GatedSubmissionRunner(app, session, host: TaskSessionRunnerHost(
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+			failPendingPermissionPromptOnExit: (int) {},
+			closeToolCalls: (int) {},
+		));
+		if (!row.stopSupported)
+			runner.binding.agent = new NoStopAgent;
+		app.taskSessionRunner = runner;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid),
+			row.mapped ? ProcessState.Alive : ProcessState.Dead);
+		app.persistence.setLifecycleStatus(tid, row.status, "");
+		if (row.ending)
+			runner.endTask(tid);
+
+		app.taskList.broadcastTaskUpdate(tid);
+		auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+		assert(snapshot.tid == tid && snapshot.status == row.status && snapshot.alive == row.mapped);
+		assert(snapshot.capabilities.stop == row.stopSupported);
+		assert(snapshot.canKill == (row.mapped && row.stopSupported));
+
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		drainNextTicks();
+		if (snapshot.canKill)
+		{
+			assert(session.stops == 1 && task.wasKilledByUser);
+			assert(!fixture.socket.sent[before .. $].any!(
+				frame => jsonParse!TestPublicationProbe(frame).type == "error"));
+			assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+		}
+		else
+		{
+			assert(fixture.socket.sent.length == before + 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message == "This task does not support kill");
+			assert(!task.wasKilledByUser && !task.sessionKilled && fixture.session.stops == 0);
+		}
+		assert(task.status == row.status && app.persistence.loadTasks()[0].status == row.status);
+	}
+}
+
+@("WebSocket Kill defers synchronous queue updates until frozen reads are released")
+unittest
+{
+	auto project = TestDir("frozen-kill-publication");
 	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
-	task.status = TaskStatus.alive;
-	task.agentName = "removed-agent";
-	task.agentSessionId = "interrupted-session";
+	task.agentName = "test";
 	task.paused = true;
 	app.persistence.setTaskPaused(tid, true);
-	app.taskSessionRunner = new GatedSubmissionRunner(app, null,
-		host: TaskSessionRunnerHost(persistTaskPaused: &app.persistence.setTaskPaused));
-	assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
+	size_t queuedUpdates, framesBeforeRelease;
 
+	class FrozenSession : GatedSubmissionSession
+	{
+		bool held = true;
+		override @property bool frozen() const { return held; }
+		override bool kill()
+		{
+			assert(held && task.processQueue.deadPending);
+			framesBeforeRelease = fixture.socket.sent.length;
+			held = false;
+			return super.kill();
+		}
+	}
+
+	auto session = new FrozenSession;
+	auto runner = new GatedSubmissionRunner(app, session, host: TaskSessionRunnerHost(
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		persistTaskPaused: &app.persistence.setTaskPaused,
+		pauseAvailabilityChanged: (int id) {
+			++queuedUpdates;
+			// Exercise the batch publication path for an indirect update.
+			app.publishTaskConfigChanges(null, [id: true]);
+		},
+		failPendingPermissionPromptOnExit: (int) {},
+		closeToolCalls: (int) {},
+	));
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
 	app.taskList.broadcastTaskUpdate(tid);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
-	assert(snapshot.tid == tid && snapshot.paused && !snapshot.alive && snapshot.canKill);
+	assert(snapshot.tid == tid && snapshot.paused && snapshot.canKill);
 
 	auto before = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
-	assert(!task.paused && !app.persistence.loadTasks()[0].paused);
-	assert(fixture.socket.sent.length == before);
+	assert(queuedUpdates == 1 && session.stops == 1 && !session.frozen);
+	assert(framesBeforeRelease == before && fixture.socket.sent.length == before + 1);
+	snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && !snapshot.paused && !snapshot.canKill);
+
+	drainNextTicks();
+}
+
+@("WebSocket refuses Kill on a mapped Codex route once its shared server is killed")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	auto project = TestDir("shared-codex-kill");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	auto agent = app.taskAgent(task).require();
+	TaskSessionRunnerHost host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+		transitionTaskFrom: &app.taskLifecycle.transitionTask,
+		recordChildTerminal: (int) => false,
+	);
+	configureControllableSessionHost(host, agent);
+	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+	host.pauseAvailabilityChanged = &app.taskList.broadcastTaskUpdate;
+	host.shuttingDown = () => app.shuttingDown;
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	runner.installControllableSession(tid, session, agent,
+		NativeHistoryProfile(agent.driver, project.path), "");
+	auto server = __traits(getMember, session, "server");
+	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+
+	// Killing the owner directly exercises server fanout without marking the
+	// task killed through the WebSocket request handler.
+	assert(server.kill());
+	assert(runner.sessionForTask(tid) is session && session.canKill && !task.wasKilledByUser);
+	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	assert(fixture.socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+	assert(error.type == "error" && error.tid == tid && error.message == "This task does not support kill");
+	assert(session.canKill && !task.wasKilledByUser);
+
+	app.shuttingDown = true;
+	confirmedExit(-9);
+	drainNextTicksAndDueTimers();
+	assert(runner.sessionForTask(tid) is null);
+}
+
+@("WebSocket refuses Kill after Claude reaps while startup stdout is still held")
+unittest
+{
+	import cydo.agent.drivers.claude : claudeStartupRefusalAfterReapForTest;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto project = TestDir("startup-reap-kill");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	auto agent = app.taskAgent(task).require();
+	auto release = buildPath(project.path, "release");
+	auto session = claudeStartupRefusalAfterReapForTest(release);
+	void releaseStdout()
+	{
+		app.shuttingDown = true;
+		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		write(release, "");
+	}
+	auto guard = HangGuard("Claude startup reap before Kill admission", &releaseStdout);
+	scope (exit) guard.cancel();
+
+	TaskSessionRunnerHost host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+	);
+	configureControllableSessionHost(host, agent);
+	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+	host.shuttingDown = () => app.shuttingDown;
+	host.stopJsonlWatch = (int) { guard.cancel(); };
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, session, agent,
+		NativeHistoryProfile(agent.driver, project.path), "");
+	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+
+	bool reapedBeforeEnding;
+	string lastUpdate;
+	string[] replies;
+	auto process = __traits(getMember, session, "process");
+	auto publishReap = process.onReaped;
+	session.onReaped = {
+		publishReap();
+		onNextTick(socketManager, {
+			reapedBeforeEnding = !task.ending && !exists(release) && session.inputClosed && !session.canKill;
+			lastUpdate = fixture.socket.sent[$ - 1];
+			auto before = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+			replies = fixture.socket.sent[before .. $];
+			releaseStdout();
+		});
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(reapedBeforeEnding && runner.sessionForTask(tid) is null && !task.wasKilledByUser);
+	auto snapshot = jsonParse!TaskUpdatedMessage(lastUpdate).task;
+	assert(snapshot.tid == tid && snapshot.alive && !snapshot.ending && !snapshot.canKill);
+	assert(replies.length == 1);
+	auto error = jsonParse!ErrorMessage(replies[0]);
+	assert(error.type == "error" && error.tid == tid && error.message == "This task does not support kill");
+}
+
+@("Mapped Antigravity input is closed at ACP reap before ending")
+unittest
+{
+	import cydo.agent.drivers.agy : AgyAgent;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.sandbox : resolveExecutablePath;
+	import cydo.runtime.launch.types : NativeHistoryProfile, ProcessLaunch;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto project = TestDir("agy-startup-reap");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	auto agent = new AgyAgent;
+	auto peer = buildPath(project.path, "acp-peer");
+	auto release = buildPath(project.path, "release");
+	// Exit after receiving initialize while a descendant keeps the pipes open.
+	write(peer, "#!" ~ resolveExecutablePath("sh", null) ~ "\n" ~
+		`IFS= read -r line || exit 1
+exec 3<&0
+(
+  while [ ! -e release ]; do sleep 0.01; done
+) <&3 &
+exit 0
+`);
+	setAttributes(peer, octal!700);
+	void releasePipes()
+	{
+		app.shuttingDown = true;
+		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		write(release, "");
+	}
+	auto guard = HangGuard("Antigravity ACP reap before ending", &releasePipes);
+	scope (exit) guard.cancel();
+	auto profile = NativeHistoryProfile(AgentDriver.agy, project.path);
+	auto session = agent.createSession(tid, "", ProcessLaunch(
+		nativeHistoryProfile: profile, workDir: project.path, executablePath: peer));
+
+	TaskSessionRunnerHost host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+	);
+	configureControllableSessionHost(host, agent);
+	host.shuttingDown = () => app.shuttingDown;
+	host.stopJsonlWatch = (int) { guard.cancel(); };
+	bool wasWritable, observedReap, closedAtReap;
+	TaskSessionRunner runner;
+	host.publishTaskSnapshot = (int id) {
+		if (id != tid || runner.sessionForTask(tid) !is session || task.ending)
+			return;
+		if (session.canKill)
+			wasWritable = !session.inputClosed;
+		else if (wasWritable)
+		{
+			observedReap = !exists(release);
+			closedAtReap = session.inputClosed;
+			releasePipes();
+		}
+	};
+	runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, session, agent, profile, "");
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(observedReap && runner.sessionForTask(tid) is null);
+	assert(closedAtReap, "Mapped Antigravity input must be closed before ACP announces ending");
+}
+
+@("WebSocket Kill closes the private Codex fork source without settling its task")
+unittest
+{
+	import cydo.agent.drivers.codex : CodexForkSourceOwner, makeUnattachedCodexSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.sessions.task_runner : CodexForkSourceOperation;
+
+	auto project = TestDir("fork-source-kill");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.status = TaskStatus.waiting;
+	app.persistence.setLifecycleStatus(tid, task.status, "");
+	auto runner = new GatedSubmissionRunner(app, null, host: TaskSessionRunnerHost(
+		pauseAvailabilityChanged: &app.taskList.broadcastTaskUpdate,
+		broadcastHistoryOperations: (int) {},
+	));
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+
+	void delegate(int) confirmedExit;
+	auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	__traits(getMember, source, "startupOutstanding_") = true;
+	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+	operation.attachOwner(new CodexForkSourceOwner(source, "source-thread"));
+	string routeRefusal;
+	operation.routeReady.except((Exception error) { routeRefusal = error.msg; }).ignoreResult();
+	assert(source.alive && !source.inputClosed);
+	runner.registerForkSourceOperation(tid, operation);
+	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && snapshot.status == "waiting" && !snapshot.alive && snapshot.canKill);
+
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	drainNextTicks();
+	assert(!fixture.socket.sent[before .. $].any!(
+		frame => jsonParse!TestPublicationProbe(frame).type == "error"));
+	assert(source.inputClosed && source.alive && !__traits(getMember, source, "server").dead);
+	assert(routeRefusal == "Codex fork source owner closed before its route was ready");
+	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+	before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	drainNextTicks();
+	assert(fixture.socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+	assert(error.type == "error" && error.tid == tid
+		&& error.message == "This task does not support kill");
+	assert(source.alive && runner.forkSourceOperationInProgress(tid));
+
+	confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+	assert(snapshot.status == "waiting" && !source.alive);
+	assert(task.status == TaskStatus.waiting && app.persistence.loadTasks()[0].status == "waiting");
+}
+
+@("WebSocket Kill settles a dormant task whose configured agent is unavailable")
+unittest
+{
+	foreach (paused; [false, true])
+	{
+		auto project = TestDir("paused-kill-removed-agent");
+		auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.status = TaskStatus.active;
+		task.agentName = "removed-agent";
+		task.agentSessionId = "interrupted-session";
+		task.paused = paused;
+		app.persistence.setTaskPaused(tid, paused);
+		auto runner = new GatedSubmissionRunner(app, null, host: TaskSessionRunnerHost(
+			snapshotTaskIds: () => [tid],
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+			persistTaskPaused: &app.persistence.setTaskPaused,
+			transitionTaskFrom: &app.taskLifecycle.transitionTask,
+			recordChildTerminal: (int id) => false,
+		));
+		app.taskSessionRunner = runner;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		runner.onLaunch = (int id) { assert(false, "A killed task must never launch"); };
+		assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
+
+		app.taskList.broadcastTaskUpdate(tid);
+		auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+		assert(snapshot.tid == tid && snapshot.paused == paused && !snapshot.alive && snapshot.canKill
+			&& !snapshot.capabilities.stop);
+
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		// The lifecycle transition and the Kill handler both publish synchronously.
+		assert(fixture.socket.sent.length == before + 1);
+		auto persisted = app.persistence.loadTasks()[0];
+		assert(!task.paused && !persisted.paused);
+		assert(task.status == TaskStatus.failed && persisted.status == "failed");
+		assert(task.resultText == "Killed by the user" && persisted.resultText == task.resultText);
+		snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+		assert(snapshot.status == "failed" && !snapshot.paused && !snapshot.canKill);
+
+		runner.resumeInFlightTasks();
+		drainNextTicks();
+		assert(runner.sessionForTask(tid) is null && task.status == TaskStatus.failed);
+	}
+}
+
+@("WebSocket Kill during mapped startup remains terminal when shutdown reaps a zero exit")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	auto project = TestDir("startup-kill-shutdown");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	auto session = fixture.session;
+	session.reapedForTest = true; // Startup has a mapped session but no killable scope yet.
+	auto agent = app.taskAgent(task).require();
+	int[] terminalChildren;
+	int recoverySelections;
+	TaskSessionRunnerHost host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+		snapshotTaskIds: () => [tid],
+		transitionTaskFrom: &app.taskLifecycle.transitionTask,
+		recordChildTerminal: (int id) {
+			terminalChildren ~= id;
+			return true;
+		},
+		hasOutstandingWork: (int) { ++recoverySelections; return false; },
+	);
+	configureControllableSessionHost(host, agent);
+	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+	host.shuttingDown = () => app.shuttingDown;
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, session, agent,
+		NativeHistoryProfile(agent.driver, project.path), "");
+	assert(runner.sessionForTask(tid) is session && !session.canKill && !session.inputClosed);
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	drainNextTicks();
+	assert(session.endMode == EndMode.terminate && session.closes == 1);
+	assert(task.status == TaskStatus.active && terminalChildren.length == 0);
+	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+
+	app.shuttingDown = true;
+	task.processQueue.refuseWakesOnShutdown();
+	runner.shutdownSessions();
+	session.deliverServerExit(0);
+	drainNextTicks();
+	assert(task.status == TaskStatus.failed && app.persistence.loadTasks()[0].status == "failed");
+	assert(terminalChildren == [tid]);
+
+	app.shuttingDown = false;
+	app.taskList.broadcastTaskUpdate(tid);
+	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+	runner.resumeInFlightTasks();
+	drainNextTicks();
+	assert(recoverySelections == 0 && runner.sessionForTask(tid) is null
+		&& task.status == TaskStatus.failed);
+}
+
+@("WebSocket Kill cancels an admitted queued wake")
+unittest
+{
+	auto project = TestDir("queued-kill-admission");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.status = TaskStatus.active;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		taskAgent: &app.taskAgent,
+		shuttingDown: delegate bool() { assert(false, "Kill must cancel the wake before launch"); },
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		pauseAvailabilityChanged: &app.schedulePauseAvailability,
+		transitionTaskFrom: &app.taskLifecycle.transitionTask,
+		recordChildTerminal: (int id) => false,
+	));
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+	Exception rejection;
+	runner.resumeTask(tid).except((Exception e) { rejection = e; }).ignoreResult();
+	assert(task.processQueue.alivePending && runner.sessionForTask(tid) is null);
+	app.taskList.broadcastTaskUpdate(tid);
+	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
+
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) rejection);
+	assert(!fixture.socket.sent[before .. $].any!(
+		frame => jsonParse!TestPublicationProbe(frame).type == "error"));
+	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+	assert(snapshot.status == "failed" && !snapshot.canKill && !snapshot.alive);
 }

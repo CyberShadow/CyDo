@@ -1742,7 +1742,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			import core.stdc.errno : ENOENT;
 			exiting.execFailureForTest = Nullable!ExecFailure(ExecFailure("/missing/codex", ENOENT));
 		}
-		runner.killTask(createdTid);
+		assert(runner.killPlan(createdTid, true).action == TaskSessionRunner.KillAction.none);
 		assert(!exiting.canKill && exiting.stops == 0 && !task.wasKilledByUser && !task.sessionKilled);
 		exiting.deliverServerExit(7);
 		drainNextTicks();

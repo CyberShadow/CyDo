@@ -89,6 +89,7 @@ private:
 	bool closing_;
 	bool closed_;
 	void delegate() closedHandler_;
+	void delegate() closingHandler_;
 
 public:
 	this(CodexSession session, string sourceThreadId)
@@ -133,12 +134,16 @@ public:
 	}
 
 	@property Promise!CodexSession routeReady() { return routeReady_; }
+	@property bool acceptsClose() const { return !(closed_ || closing_ || session_.server.dead); }
 
 	void closeStdin(EndMode mode = EndMode.finishTurn)
 	{
-		if (mode != EndMode.terminate && (closed_ || closing_ || session_.server.dead))
+		if (mode != EndMode.terminate && !acceptsClose)
 			return;
+		const wasAcceptingClose = acceptsClose;
 		closing_ = true;
+		if (wasAcceptingClose && closingHandler_)
+			closingHandler_();
 		if (!routeReadySettled_)
 		{
 			routeReadySettled_ = true;
@@ -153,6 +158,12 @@ public:
 		closedHandler_ = handler;
 		if (closed_ && closedHandler_)
 			closedHandler_();
+	}
+
+	@property void onClosing(void delegate() handler)
+	{
+		closingHandler_ = handler;
+		session_.onServerRetiringForFork_ = handler;
 	}
 
 private:
@@ -1976,6 +1987,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			routeReadyHandler_();
 	}
 
+	private void delegate() onServerRetiringForFork_;
+
 	package CodexSessionRouteTarget asRouteTarget()
 	{
 		void delegate(TurnRef, string) started;
@@ -2026,6 +2039,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			},
 			(string turnId) => admitsTurnEvent(turnId, TurnScope.diagnostic),
 			&routeTurnInFlight,
+			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
 		);
 	}
 

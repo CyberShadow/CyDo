@@ -1915,6 +1915,7 @@ struct TaskListEntry
 	bool isProcessing;
 	bool ending;
 	bool end_requested;
+	@WireSemantics("Current Kill admission, including tasks that have not started a process. A task can be killable without a mapped session.")
 	bool canKill;
 	Nullable!string killScope;
 	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
