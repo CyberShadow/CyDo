@@ -129,7 +129,7 @@ private TaskMountPolicy taskMountPolicy(const TaskTypeDef inherited, const TaskO
 	return result;
 }
 
-TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentName,
+TaskSandboxPolicy resolveTaskSandboxPolicy(const ref CydoConfig config, string agentName,
 	string workspaceName, const TaskTypeDef inherited, const TaskOverrides overrides,
 	bool interactive, string* errorField = null)
 {
@@ -164,7 +164,7 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentNa
 	return result;
 }
 
-TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(ref CydoConfig config, const TaskData* task,
+TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(const ref CydoConfig config, const TaskData* task,
 	TaskAgentName taskAgent, const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
 	bool rendersDeveloperPrompt, string* errorField = null)
 {

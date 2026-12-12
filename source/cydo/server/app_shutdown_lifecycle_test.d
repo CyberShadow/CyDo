@@ -221,7 +221,7 @@ unittest
 	enum tid = 1;
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
-	app.config.system_keyword = "SYSTEM";
+	app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	auto td = &app.tasks[tid];
 	td.history.reset(Watermark.none());
@@ -534,8 +534,8 @@ unittest
 			if (scenario == "atomic create")
 			{
 				auto workspaceRoot = canonicalProjectPath(tempDir());
-				app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
-				app.config.agents["claude"] = app.config.agents["test"];
+				app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
+				app.runtimeState.testConfig.agents["claude"] = app.runtimeState.testConfig.agents["test"];
 				app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 					workspaces: () => app.config.workspaces,
 					taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
@@ -908,7 +908,7 @@ unittest
 			~ "task_dir: '" ~ app.taskDirTemplate.text ~ "'\n";
 	}
 	write(configFile, configWithWorkspace("main", defsScratch.path));
-	app.config = loadRuntimeConfig(app.configDir);
+	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid in app.tasks,
@@ -917,7 +917,7 @@ unittest
 	));
 	app.persistence = Persistence(":memory:", Durability.fast);
 	app.initializeDraftImageService();
-	app.agentsByName["claude"] = new TestClaudePromptAgent;
+	app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
@@ -1125,9 +1125,9 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	assert(session.threadIdle && app.currentTaskCapabilities(*task).undo);
 
-	app.config.agents.remove("test");
+	app.runtimeState.testConfig.agents.remove("test");
 	assert(!app.currentTaskCapabilities(*task).undo);
-	app.config.agents.pools["test"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+	app.runtimeState.testConfig.agents.pools["test"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
 	assert(!app.currentTaskCapabilities(*task).undo);
 }
 
@@ -1143,7 +1143,7 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(scratch.path);
 	auto app = fixture.app;
-	app.config.system_keyword = "SYSTEM";
+	app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
 	task.agentName = "test";

@@ -197,7 +197,7 @@ unittest
 		auto task = &app.tasks[tid];
 		task.agentName = "test";
 		task.agentSessionId = "submission-thread";
-		auto agent = cast(CodexAgent) app.agentsByName["test"];
+		auto agent = cast(CodexAgent) app.runtimeState.registeredAgent("test");
 		agent.setSystemKeyword("SYSTEM");
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
@@ -410,7 +410,7 @@ unittest
 		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(scratch.path);
 		auto app = fixture.app;
-		app.config.system_keyword = "SYSTEM";
+		app.runtimeState.testConfig.system_keyword = "SYSTEM";
 		auto tid = fixture.tid;
 		auto parent = &app.tasks[tid];
 		auto origin = scenario[0];
@@ -575,15 +575,15 @@ unittest
 	task.status = TaskStatus.alive;
 	task.agentName = "claude";
 	task.agentSessionId = sessionId;
-	auto agent = app.agentsByName["claude"];
+	auto agent = app.runtimeState.registeredAgent("claude");
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
 	auto transcript = buildPath(scratch.sub("projects"), sessionId ~ ".jsonl");
 	write(transcript, "");
 	agent.registerHistoryPath(sessionId, transcript, profile);
 	auto host = TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,
-		currentConfig: () => &app.config,
-		currentNativeHistoryEnv: () => &app.nativeHistoryEnv,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
 		taskTypeCatalog: app.taskTypeCatalog,
 	);
 	configureControllableSessionHost(host, agent);
@@ -730,17 +730,17 @@ unittest
 		auto td = &app.tasks[tid];
 		td.agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
+			fixture.app.runtimeState.registeredAgent("claude");
 		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 		bool boundClaude = mode != 2;
-		runner.binding.agent = boundClaude ? app.agentsByName["claude"] : app.agentsByName["test"];
+		runner.binding.agent = boundClaude ? app.runtimeState.registeredAgent("claude") : app.runtimeState.registeredAgent("test");
 		if (mode == 0)
 		{
-			app.agentsByName.remove("claude");
-			app.config.agents.remove("claude");
+			app.runtimeState.testAgentsByName.remove("claude");
+			app.runtimeState.testConfig.agents.remove("claude");
 		}
 		else if (mode == 1)
-			app.agentsByName["claude"] = app.agentsByName["test"];
+			app.runtimeState.testAgentsByName["claude"] = app.runtimeState.registeredAgent("test");
 
 		if (mode == 2)
 		{
@@ -779,7 +779,7 @@ unittest
 		if (mode == 0)
 		{
 			fixture.configureInitialSubmission(projectScratch.path);
-			app.config.suggestions = false;
+			app.runtimeState.testConfig.suggestions = false;
 			app.onTaskTurnCompletedAlive(tid);
 			drainNextTicks();
 			assert(td.needsAttention && td.notificationBody == "Awaiting input");
@@ -807,7 +807,7 @@ unittest
 			assert(typeDef !is null);
 			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template) is null,
 				"The live Claude session supplies the developer prompt after the driver swap");
-			runner.binding.agent = app.agentsByName["claude"];
+			runner.binding.agent = app.runtimeState.registeredAgent("claude");
 			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template).canFind("Role marker"),
 				"A live Codex session needs the same prompt in the message");
 		}
@@ -830,16 +830,16 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	task.agentSessionId = "undo-session";
-	auto claude = app.agentsByName["claude"];
+	auto claude = app.runtimeState.registeredAgent("claude");
 	fixture.configureInitialSubmission(workspace);
-	app.config.sandbox = SandboxConfig(
+	app.runtimeState.testConfig.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
 		isolate_environment: SetInfo!bool(false),
 	);
-	app.config.sandbox.env["HOME"] = workspace;
+	app.runtimeState.testConfig.sandbox.env["HOME"] = workspace;
 	auto profile = buildPath(workspace, "claude-profile");
-	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile;
+	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile;
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding.agent = claude;
 	runner.binding.profile = NativeHistoryProfile(AgentDriver.claude, profile);
@@ -879,15 +879,15 @@ unittest
 		}
 	}
 
-	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile ~ "-changed";
+	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile ~ "-changed";
 	assertUndoRefused("Undo failed: History children cannot move between native history profiles");
 
-	app.agentsByName.remove("claude");
-	app.config.agents.remove("claude");
+	app.runtimeState.testAgentsByName.remove("claude");
+	app.runtimeState.testConfig.agents.remove("claude");
 	assertUndoRefused("Unknown configured agent: claude", true);
 
-	app.config.agents["claude"] = app.config.agents["test"];
-	app.agentsByName["claude"] = app.agentsByName["test"];
+	app.runtimeState.testConfig.agents["claude"] = app.runtimeState.testConfig.agents["test"];
+	app.runtimeState.testAgentsByName["claude"] = app.runtimeState.registeredAgent("test");
 	assertUndoRefused("Undo failed: History children cannot convert between native history drivers");
 }
 
@@ -999,7 +999,7 @@ unittest
 	auto replacement = new GatedSubmissionSession;
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, replacement);
 	Exception failure;
 	void send(AgentSession target)
@@ -1328,10 +1328,10 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	td.history.reset(watermarkFromPath(path));
 	assert(!td.history.isLoaded);
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int tid) {
 		assert(tid == fixture.tid);
 		auto resolution = TaskHistoryResolution.access(
@@ -1777,8 +1777,8 @@ unittest // A privileged refusal during restart settles the restored batch.
 		app.persistence.setOverrides(f.deleted, toJson(child.overrides));
 		app.tasks[f.parent].status = TaskStatus.waiting;
 		app.tasks[f.parent].processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
-		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
-		app.config.workspaces = [WorkspaceConfig(name: "local")];
+		app.runtimeState.testConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local")];
 		auto defs = repositoryTestPath("defs");
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 			(string name) => [name]);
@@ -1796,7 +1796,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			publishTaskSnapshot: (int id) {},
 			agentForTask: (int id) => agent,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
-			currentConfig: () => &app.config,
+			currentConfig: () => &app.runtimeState.testConfig(),
 			shuttingDown: () => false,
 			taskTypeCatalog: app.taskTypeCatalog,
 			resetHistoryWatermarkOnly: (int id) => false,
@@ -1841,15 +1841,15 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	AgentConfig config;
 	config.driver = typeof(config.driver)(AgentDriver.claude, true);
-	fixture.app.config.agents["work-claude"] = config;
-	fixture.app.agentsByName["work-claude"] = new TestClaudePromptAgent;
+	fixture.app.runtimeState.testConfig.agents["work-claude"] = config;
+	fixture.app.runtimeState.testAgentsByName["work-claude"] = new TestClaudePromptAgent;
 	auto aliasTid = fixture.app.persistence.createTask();
 	fixture.app.tasks[aliasTid] = TaskData(aliasTid, "local", "/tmp/alias");
 	auto task = &fixture.app.tasks[aliasTid];
 	task.taskType = "test";
 	task.agentName = "work-claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName[task.agentName];
+		fixture.app.runtimeState.registeredAgent(task.agentName);
 	task.status = TaskStatus.active;
 	task.history.reset(Watermark.none());
 	task.processQueue = new TaskProcessQueue(
@@ -1879,9 +1879,9 @@ unittest
 	AgentConfig agentConfig;
 	agentConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	agentConfig.permissions.policy = SetInfo!string("ask");
-	app.config.agents[agentName] = agentConfig;
-	app.config.workspaces = [WorkspaceConfig(task.workspace, task.projectPath)];
-	app.agentsByName[agentName] = agent;
+	app.runtimeState.testConfig.agents[agentName] = agentConfig;
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(task.workspace, task.projectPath)];
+	app.runtimeState.testAgentsByName[agentName] = agent;
 	task.agentName = agentName;
 
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
@@ -1897,13 +1897,13 @@ unittest
 		permissionSettings: &app.permissionSettings,
 	));
 
-	app.config.agents[agentName].permissions.policy = SetInfo!string("allow");
+	app.runtimeState.testConfig.agents[agentName].permissions.policy = SetInfo!string("allow");
 	auto ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
 		JSONFragment(`{"command":"echo hello"}`));
 	assert(ruling.decision == ToolCallDecision.ask);
 
-	app.config.agents.remove(agentName);
-	app.agentsByName.remove(agentName);
+	app.runtimeState.testConfig.agents.remove(agentName);
+	app.runtimeState.testAgentsByName.remove(agentName);
 	ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
 		JSONFragment(`{"command":"echo hello"}`));
 	assert(ruling.decision == ToolCallDecision.deny);
@@ -1931,8 +1931,8 @@ unittest
 	app.tasks[tid].history.reset(Watermark.none());
 	AgentConfig testConfig;
 	testConfig.driver = typeof(testConfig.driver)(AgentDriver.codex, true);
-	app.config.agents["test"] = testConfig;
-	app.agentsByName["test"] = new TestCodexPromptAgent;
+	app.runtimeState.testConfig.agents["test"] = testConfig;
+	app.runtimeState.testAgentsByName["test"] = new TestCodexPromptAgent;
 	app.jsonlTracker.getTask = (int lookupTid) {
 		auto task = lookupTid in app.tasks;
 		return task is null ? null : task;
@@ -2034,7 +2034,7 @@ unittest
 		auto tid = fixture.tid;
 		app.tasks[tid].agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
+			fixture.app.runtimeState.registeredAgent("claude");
 		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -2197,7 +2197,7 @@ unittest
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 
 	bool accepted;
 	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
@@ -2232,7 +2232,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
 	assert(fixture.session.sendCalls == 1);
@@ -2264,7 +2264,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	foreach (nonce; ["not-a-uuid", "", "A32A27AF-7CC1-429D-888D-637C6CFCF9DD",
 		"00000000-0000-0000-0000-000000000000"])
 	{
@@ -2294,7 +2294,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto message = testBrowserSubmission(fixture.tid, "browser submission",
 		"00000000-0000-4000-8000-000000000002");
 	fixture.app.handleUserMessage(fixture.socket, message);
@@ -2685,7 +2685,7 @@ unittest
 		auto tid = fixture.tid;
 		void delegate() echo, reply;
 		auto session = makeCopilotSubmissionSessionForTest(tid, echo, reply);
-		app.agentsByName["test"] = new CopilotAgent;
+		app.runtimeState.testAgentsByName["test"] = new CopilotAgent;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.noLiveBinding();

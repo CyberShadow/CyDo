@@ -120,7 +120,7 @@ struct SandboxPaths
 	/// Apply one raw configuration layer after resolving spelling aliases inside
 	/// that layer. Later calls express layer precedence through normal `set`.
 	package(cydo.runtime.launch) void applyConfigLayer(
-		PathMode[string] configured, SandboxPathOrigin layerOrigin)
+		const(PathMode[string]) configured, SandboxPathOrigin layerOrigin)
 	{
 		NormalizedConfigPath[string] normalized;
 		string[] rawPaths;

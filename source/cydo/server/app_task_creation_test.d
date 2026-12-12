@@ -230,7 +230,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
-	app.config.system_keyword = "SYSTEM";
+	app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
 		definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
@@ -329,12 +329,12 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.config.system_keyword = "SYSTEM";
-	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
+	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
+	fixture.app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "create", root: root)];
 	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => (name == "claude") ? [name] : null);
-	fixture.app.agentsByName["claude"] = new TestClaudePromptAgent;
+	fixture.app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 	size_t taskDirReads;
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int lookupTid) {
@@ -854,7 +854,7 @@ unittest
 	}
 
 	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
-		currentConfig: () => &fixture.app.config,
+		currentConfig: () => &fixture.app.runtimeState.testConfig(),
 		getTask: (int tid) => tid in fixture.app.tasks,
 		taskAgent: &fixture.app.taskAgent,
 		shuttingDown: () => false,
@@ -915,8 +915,8 @@ unittest
 	assert(normalLaunchNonce !in fixture.app.tasks[normalTid].inFlightUiNonceLineage);
 
 	fixture.app.taskSessionRunner = runner;
-	fixture.app.config.default_agent = "test";
-	fixture.app.config.workspaces[0].default_agent = "claude";
+	fixture.app.runtimeState.testConfig.default_agent = "test";
+	fixture.app.runtimeState.testConfig.workspaces[0].default_agent = "claude";
 	fixture.app.tasks[fixture.tid].agentName = "test";
 
 	void assertUserTaskDraft()
@@ -1028,7 +1028,7 @@ unittest
 		assert(error !is null && error.msg.canFind("resolved to 'claude'"), error is null ? "" : error.msg);
 		assert(latestTid() == beforeRejected);
 	}
-	auto gate = &fixture.app.config.workspaces[0].sandbox.allow_privileged_task_overrides;
+	auto gate = &fixture.app.runtimeState.testConfig.workspaces[0].sandbox.allow_privileged_task_overrides;
 	enum gateKey = "sandbox.allow_privileged_task_overrides";
 	foreach (field, stored; [
 		"prompt_template": `{"prompt_template":"First message override"}`,
@@ -1363,7 +1363,7 @@ unittest
 	}
 	fixture.app.tasks[draftTid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 
 	fixture.app.clientHub.subscribe(fixture.socket, draftTid);
 	auto previewSendIndex = fixture.session.sendCalls;
@@ -1379,7 +1379,7 @@ unittest
 	*gate = SetInfo!bool.init;
 	// Settings requested by task ID match the entry-point snapshot on the same scope.
 	import cydo.runtime.config : ModelSpec, ModelSpecFields;
-	auto config = &fixture.app.config;
+	auto config = &fixture.app.runtimeState.testConfig();
 	auto settingsType = taskTypes.byName("direct_test");
 	auto entryPoints = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath);
 	auto dirs = fixture.app.taskTypeCatalog.promptSearchPath(projectPath);
@@ -1388,7 +1388,7 @@ unittest
 		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
 		return fixture.app.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
 			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
-			fixture.app.agentsByName.get(agentName, fixture.app.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
+			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
 	}
 	auto baseline = defaultsFor("claude");
 	assert(baseline.isolate_filesystem && baseline.isolate_processes && baseline.isolate_environment);
@@ -1400,7 +1400,7 @@ unittest
 	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("ask", true);
 	auto aliasSpec = ModelSpec(ModelSpecFields("fixture-model", "high"));
 	config.agents["claude"].model_aliases = ["large": aliasSpec, "special": aliasSpec];
-	fixture.app.agentsByName["claude"].setModelAliases(config.agents["claude"].model_aliases);
+	fixture.app.runtimeState.registeredAgent("claude").setModelAliases(config.agents["claude"].model_aliases);
 	config.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
 	settingsType.read_only = true;
 	settingsType.allow_native_subagents = true;
@@ -1571,13 +1571,13 @@ unittest
 	{
 		auto orphan = &fixture.app.tasks[switchTid];
 		auto claudeConfig = config.agents["claude"];
-		auto claude = fixture.app.agentsByName["claude"];
+		auto claude = fixture.app.runtimeState.registeredAgent("claude");
 		config.agents.remove("claude");
-		fixture.app.agentsByName.remove("claude");
+		fixture.app.runtimeState.testAgentsByName.remove("claude");
 		scope (exit)
 		{
 			config.agents["claude"] = claudeConfig;
-			fixture.app.agentsByName["claude"] = claude;
+			fixture.app.runtimeState.testAgentsByName["claude"] = claude;
 		}
 		switchOverrides.overrides.model_class = "medium";
 		foreach (request; [WsMessage(type: "request_task_settings", tid: orphan.tid), switchOverrides])
@@ -1831,8 +1831,8 @@ unittest
 			shuttingDown: () => false,
 		));
 		auto previousSuggestions = app.config.suggestions;
-		scope (exit) app.config.suggestions = previousSuggestions;
-		app.config.suggestions = false;
+		scope (exit) app.runtimeState.testConfig.suggestions = previousSuggestions;
+		app.runtimeState.testConfig.suggestions = false;
 		auto tid = app.createTask("create", projectPath, "claude");
 		auto task = &app.tasks[tid];
 		task.agentSessionId = "resumable-session";
@@ -1850,8 +1850,8 @@ unittest
 			taskAgent: &fixture.app.taskAgent,
 			getTask: (int tid) => tid in app.tasks,
 			taskTypeCatalog: app.taskTypeCatalog,
-			currentConfig: () => &app.config,
-			currentAgentScopeHost: () => app.agentScopeHost_,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 			shuttingDown: () => true,
 		));
 		auto stoppedTid = app.createTask("create", projectPath, "claude");
@@ -1872,7 +1872,7 @@ unittest
 		auto blockedLaunchRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => tid in app.tasks,
 			taskAgent: &app.taskAgent,
-			currentConfig: () => &app.config,
+			currentConfig: () => &app.runtimeState.testConfig(),
 			shuttingDown: () => false,
 			hasLiveBatchOwner: (int tid) => false,
 			pump: (int tid) => false,
@@ -2011,9 +2011,9 @@ unittest
 			void enrich(CydoItemEnrichedEvent event) {}
 		};
 		{
-			auto configured = app.config.workspaces;
-			scope (exit) app.config.workspaces = configured;
-			app.config.workspaces = [WorkspaceConfig(name: "create", root: home)];
+			auto configured = app.runtimeState.testConfig.workspaces;
+			scope (exit) app.runtimeState.testConfig.workspaces = configured;
+			app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "create", root: home)];
 			auto previousTid = latestTid();
 			auto reason = app.taskCreationRefusal("create", projectPath);
 			assert(reason.length > 0);

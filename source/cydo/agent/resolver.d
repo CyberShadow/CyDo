@@ -18,11 +18,11 @@ import cydo.runtime.launch.types : ResolvedSandbox;
 struct ResolvedAgent
 {
 	string name;
-	AgentConfig config;
+	const AgentConfig config;
 	AgentDriver driver;
 }
 
-ResolvedAgent resolveConfiguredAgent(ref CydoConfig config, string agentName)
+ResolvedAgent resolveConfiguredAgent(const ref CydoConfig config, string agentName)
 {
 	auto ac = agentName in config.agents;
 	if (!ac)
@@ -32,29 +32,29 @@ ResolvedAgent resolveConfiguredAgent(ref CydoConfig config, string agentName)
 	return ResolvedAgent(agentName, *ac, ac.driver.value);
 }
 
-bool isConfiguredAgentName(ref CydoConfig config, string agentName)
+bool isConfiguredAgentName(const ref CydoConfig config, string agentName)
 {
 	return (agentName in config.agents) !is null;
 }
 
-const(string)[] agentMembers(ref CydoConfig config, string name)
+const(string)[] agentMembers(const ref CydoConfig config, string name)
 {
 	if (auto pool = name in config.agents.pools)
 		return pool.pool.members;
 	return isConfiguredAgentName(config, name) ? [name] : null;
 }
 
-bool isSelectableAgentName(ref CydoConfig config, string name)
+bool isSelectableAgentName(const ref CydoConfig config, string name)
 {
 	return agentMembers(config, name) !is null;
 }
 
-bool isPoolName(ref CydoConfig config, string name)
+bool isPoolName(const ref CydoConfig config, string name)
 {
 	return (name in config.agents.pools) !is null;
 }
 
-string viewAgentName(ref CydoConfig config, string name)
+string viewAgentName(const ref CydoConfig config, string name)
 {
 	if (auto pool = name in config.agents.pools)
 		return pool.pool.members[0];
@@ -97,7 +97,7 @@ struct TaskAgentName
 	}
 }
 
-TaskAgentName resolveTaskAgentName(ref CydoConfig config, int tid, string stored, bool bound)
+TaskAgentName resolveTaskAgentName(const ref CydoConfig config, int tid, string stored, bool bound)
 {
 	import std.format : format;
 
@@ -144,7 +144,7 @@ Agent createAgentByDriver(AgentDriver driver)
 	throw new Exception("Unknown driver: " ~ driverName);
 }
 
-Agent createConfiguredAgent(ref CydoConfig config, string agentName)
+Agent createConfiguredAgent(const ref CydoConfig config, string agentName)
 {
 	auto resolved = resolveConfiguredAgent(config, agentName);
 	auto agent = createAgentByDriver(resolved.driver);
@@ -152,7 +152,7 @@ Agent createConfiguredAgent(ref CydoConfig config, string agentName)
 	return agent;
 }
 
-Agent tryCreateConfiguredAgent(ref CydoConfig config, string agentName)
+Agent tryCreateConfiguredAgent(const ref CydoConfig config, string agentName)
 {
 	if (!isConfiguredAgentName(config, agentName))
 		return null;
@@ -177,7 +177,7 @@ unittest
 /// `workspaceName` (empty = none) are decided: the `permissions` layers of
 /// the global config, the agent entry and the workspace, in that order, as
 /// `resolveSandbox` layers `sandbox`.
-PermissionSettings resolvePermissionSettings(ref CydoConfig config,
+PermissionSettings resolvePermissionSettings(const ref CydoConfig config,
 	string agentName, string workspaceName)
 {
 	import core.time : seconds;
@@ -214,9 +214,9 @@ PermissionSettings resolvePermissionSettings(ref CydoConfig config,
 	return result;
 }
 
-bool resolveAllowPrivilegedTaskOverrides(ref CydoConfig config, string agentName, string workspaceName)
+bool resolveAllowPrivilegedTaskOverrides(const ref CydoConfig config, string agentName, string workspaceName)
 {
-	auto result = config.sandbox.allow_privileged_task_overrides;
+	SetInfo!bool result = config.sandbox.allow_privileged_task_overrides;
 	auto agentSetting = resolveConfiguredAgent(config, agentName).config.sandbox.allow_privileged_task_overrides;
 	if (agentSetting.set)
 		result = agentSetting;
@@ -277,10 +277,10 @@ string privilegedTaskOverrideError(const TaskOverrides overrides, string agentNa
 		~ agentName ~ "' / workspace '" ~ workspaceName ~ "'. Reset the override or enable the setting.";
 }
 
-SetInfo!string resolveUnsandboxedCommandExecution(ref CydoConfig config,
+SetInfo!string resolveUnsandboxedCommandExecution(const ref CydoConfig config,
 	string agentName, string workspaceName, out string source)
 {
-	auto result = config.sandbox.unsandboxed_command_execution;
+	SetInfo!string result = config.sandbox.unsandboxed_command_execution;
 	source = "sandbox";
 	auto agentVerdict = resolveConfiguredAgent(config, agentName)
 		.config.sandbox.unsandboxed_command_execution;
@@ -306,7 +306,7 @@ SetInfo!string resolveUnsandboxedCommandExecution(ref CydoConfig config,
 		~ workspaceName);
 }
 
-string effectiveDefaultAgentName(ref CydoConfig config, string workspaceName = "")
+string effectiveDefaultAgentName(const ref CydoConfig config, string workspaceName = "")
 {
 	if (workspaceName.length > 0)
 	{
@@ -356,8 +356,8 @@ struct TaskAgentPolicy
 	string[] allowed;
 	private const(TaskTypeDef)* type;
 	private string workspace;
-	private string[] workspaceAgents;
-	private CydoConfig* config;
+	private const(string)[] workspaceAgents;
+	private const(CydoConfig)* config;
 
 	bool allows(string agent, TaskAgentCheck check = TaskAgentCheck.choice)
 	{
@@ -393,7 +393,7 @@ struct TaskAgentPolicy
 		return agent;
 	}
 
-	string entryDefault(ref CydoConfig config, string entryPoint)
+	string entryDefault(const ref CydoConfig config, string entryPoint)
 	{
 		enforce(allowed.length > 0, format(
 			"entry point '%s' cannot run in workspace '%s': task type allows [%s], workspace allows [%s]",
@@ -407,15 +407,15 @@ struct TaskAgentPolicy
 	}
 }
 
-string renderEntryDefaultAgent(ref CydoConfig config, const TaskTypeDef* type, string workspace)
+string renderEntryDefaultAgent(const ref CydoConfig config, const TaskTypeDef* type, string workspace)
 {
 	return resolveAgent(type.agent, effectiveDefaultAgentName(config, workspace), workspace);
 }
 
-TaskAgentPolicy resolveTaskAgentPolicy(ref CydoConfig config, const TaskTypeDef* type, string workspace)
+TaskAgentPolicy resolveTaskAgentPolicy(const ref CydoConfig config, const TaskTypeDef* type, string workspace)
 {
 	assert(type !is null);
-	string[] workspaceAgents;
+	const(string)[] workspaceAgents;
 	foreach (ref ws; config.workspaces)
 		if (ws.name == workspace)
 		{

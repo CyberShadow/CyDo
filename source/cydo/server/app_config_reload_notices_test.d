@@ -178,7 +178,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 	auto app = new App(buildPath(root.path, "config"));
 	auto local = buildPath(root.path, "local");
 	auto sharedRoot = buildPath(root.path, "shared");
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: local),
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: local),
 		WorkspaceConfig(name: "shared", root: sharedRoot)];
 	auto project = buildPath(local, "project");
 	auto otherProject = buildPath(sharedRoot, "project");
@@ -240,7 +240,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	enum configHeader = "default_agent: claude\nworkspaces:\n";
 	auto fullConfig = configHeader ~ workspaceA ~ workspaceB;
 	write(configFile, fullConfig);
-	app.config = loadRuntimeConfig(app.configDir);
+	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
@@ -325,7 +325,7 @@ import cydo.protocol : AuthMethod;
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  worker:\n    agent: work-claude\n");
 	auto app = new App(configDir);
-	app.config = loadRuntimeConfig(configDir);
+	app.runtimeState.testConfig = loadRuntimeConfig(configDir);
 	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	scope (exit) app.configWatcher.stop();
@@ -333,11 +333,11 @@ import cydo.protocol : AuthMethod;
 		name => agentMembers(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	foreach (agentName; app.config.agents.keys)
-		app.agentsByName[agentName] = app.createConfiguredAppAgent(app.config, agentName);
+		app.runtimeState.testAgentsByName[agentName] = app.createConfiguredAppAgent(app.runtimeState.testConfig, agentName);
 
 	auto acceptedConfig = app.config;
-	auto acceptedAgents = app.agentsByName.dup;
-	auto acceptedDefault = app.agentsByName[app.defaultAgentName("")];
+	auto acceptedAgents = app.runtimeState.testAgentsByName.dup;
+	auto acceptedDefault = app.runtimeState.registeredAgent(app.defaultAgentName(""));
 
 	auto nullRoot = original.replace("workspaces: {}", "workspaces: {home: {root: ~}}");
 	foreach (candidate; [
@@ -349,10 +349,10 @@ import cydo.protocol : AuthMethod;
 		write(configFile, candidate);
 		app.onConfigChanged();
 		assert(app.config == acceptedConfig, candidate);
-		assert(app.agentsByName.length == acceptedAgents.length, candidate);
+		assert(app.runtimeState.testAgentsByName.length == acceptedAgents.length, candidate);
 		foreach (name, originalAgent; acceptedAgents)
-			assert(app.agentsByName.get(name, null) is originalAgent, name);
-		assert(app.agentsByName[app.defaultAgentName("")] is acceptedDefault, candidate);
+			assert(app.runtimeState.testAgentsByName.get(name, null) is originalAgent, name);
+		assert(app.runtimeState.registeredAgent(app.defaultAgentName("")) is acceptedDefault, candidate);
 		auto notice = "config" in app.notices;
 		assert(notice !is null, "A rejected config reload should raise a notice");
 		assert(notice.level == NoticeLevel.alert);
@@ -368,7 +368,7 @@ import cydo.protocol : AuthMethod;
 		write(configFile, original ~ "sandbox: {memory: {max: 1G}}\n");
 		assert(!app.tryApplyRuntimeConfig());
 		assert(app.config == acceptedConfig);
-		assert(app.agentScopeHost_.isNull);
+		assert(app.runtimeState.agentScopeHost.isNull);
 		auto notice = "config" in app.notices;
 		assert(notice !is null);
 		assert(notice.description == "config.yaml was not reloaded");
@@ -401,10 +401,10 @@ import cydo.protocol : AuthMethod;
 	else
 		assert(app.tryApplyRuntimeConfig());
 	assert("config" !in app.notices, "An accepted config reload should clear the notice");
-	assert(app.agentsByName["work-claude"] is acceptedDefault);
+	assert(app.runtimeState.registeredAgent("work-claude") is acceptedDefault);
 	assert(acceptedDefault.resolveModelSpec("large").model == "after-reload");
-	assert(app.agentsByName["other"] !is acceptedAgents["other"]);
-	assert(app.agentsByName["other"].driver == AgentDriver.codex);
+	assert(app.runtimeState.registeredAgent("other") !is acceptedAgents["other"]);
+	assert(app.runtimeState.registeredAgent("other").driver == AgentDriver.codex);
 	assert(app.defaultAgentName("") == "other");
 
 	// Register a live socket before aging its session past the new lifetime.
@@ -534,7 +534,7 @@ unittest
 	write(configFile, remaining);
 	app.onConfigChanged();
 	drainNextTicks();
-	assert("retired" !in app.config.agents && "retired" !in app.agentsByName,
+	assert("retired" !in app.config.agents && "retired" !in app.runtimeState.testAgentsByName,
 		"The global config reload should remove retired");
 	assert("config" !in app.notices);
 	auto error = catalog.loadError(project);
@@ -683,7 +683,7 @@ YAML";
 	assert("config" !in app.notices, "The global config reload should accept review-q as a runnable agent");
 	assert(app.config.agents["review-q"].driver.value == AgentDriver.claude);
 	assert(!isPoolName(app.config, "review-q"));
-	assert("review-q" in app.agentsByName);
+	assert("review-q" in app.runtimeState.testAgentsByName);
 	assert(agentMembers(app.config, "review-p") == ["review-member"]);
 
 	error = catalog.loadError(fixture.project);
@@ -903,7 +903,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].taskType = "worker";
 	app.tasks[tid].entryPoint = "start";
 	app.tasks[tid].draft = "Start work";
-	app.agentsByName["claude"] = new ClaudeCodeAgent;
+	app.runtimeState.testAgentsByName["claude"] = new ClaudeCodeAgent;
 	app.tasks[tid].processQueue = new TaskProcessQueue(
 		delegate Promise!ProcessState(ProcessState state) {
 			assert(false, "A refused draft must not start the task");
@@ -958,13 +958,13 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		isolate_environment: SetInfo!bool(false),
 		unsandboxed_command_execution: SetInfo!string("ask"),
 	);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: tmp, sandbox: sandbox)];
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: tmp, sandbox: sandbox)];
 	AgentConfig codexConfig;
 	codexConfig.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
 	codexConfig.sandbox.env["HOME"] = tmp;
 	codexConfig.sandbox.env["CYDO_CODEX_BIN"] = buildPath(tmp, "codex");
 	codexConfig.sandbox.env["CODEX_HOME"] = buildPath(tmp, "codex-profile");
-	app.config.agents["codex"] = codexConfig;
+	app.runtimeState.testConfig.agents["codex"] = codexConfig;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"), &isKnownPromptParityAgent);
 
@@ -987,7 +987,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		outputPath: (const TaskData* td) => buildPath(tmp, "task", "output"),
 		effectiveCwd: (const TaskData* td) => projectPath,
 		worktreePath: (const TaskData* td) => "",
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
 		permissionSettings: &permissionSettings,
 		reportMcpToolDescriptionLimit: (string project, string taskType,
@@ -1063,34 +1063,34 @@ unittest
 
 	auto configScratch = TestDir("a");
 	App app = new App(configScratch.path);
-	app.config.sandbox = SandboxConfig(
+	app.runtimeState.testConfig.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
 		isolate_environment: SetInfo!bool(false),
 	);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot,
-		sandbox: app.config.sandbox)];
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot,
+		sandbox: app.runtimeState.testConfig.sandbox)];
 	AgentConfig codexConfig;
 	codexConfig.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
-	codexConfig.sandbox = app.config.sandbox;
+	codexConfig.sandbox = app.runtimeState.testConfig.sandbox;
 	codexConfig.sandbox.env["HOME"] = tmp;
 	codexConfig.sandbox.env["CYDO_CODEX_BIN"] = buildPath(tmp, "codex");
 	codexConfig.sandbox.env["CODEX_HOME"] = buildPath(tmp, "codex-profile");
-	app.config.agents["codex"] = codexConfig;
+	app.runtimeState.testConfig.agents["codex"] = codexConfig;
 	AgentConfig claudeConfig;
 	claudeConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
-	claudeConfig.sandbox = app.config.sandbox;
+	claudeConfig.sandbox = app.runtimeState.testConfig.sandbox;
 	claudeConfig.sandbox.env["HOME"] = tmp;
 	claudeConfig.sandbox.env["CYDO_CLAUDE_BIN"] = buildPath(tmp, "claude");
 	claudeConfig.sandbox.env["CLAUDE_CONFIG_DIR"] = buildPath(tmp, "claude-profile");
-	app.config.agents["claude"] = claudeConfig;
+	app.runtimeState.testConfig.agents["claude"] = claudeConfig;
 	AgentConfig copilotConfig;
 	copilotConfig.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
-	copilotConfig.sandbox = app.config.sandbox;
+	copilotConfig.sandbox = app.runtimeState.testConfig.sandbox;
 	copilotConfig.sandbox.env["HOME"] = tmp;
 	copilotConfig.sandbox.env["CYDO_COPILOT_BIN"] = buildPath(tmp, "copilot");
 	copilotConfig.sandbox.env["COPILOT_HOME"] = buildPath(tmp, "copilot-profile");
-	app.config.agents["copilot"] = copilotConfig;
+	app.runtimeState.testConfig.agents["copilot"] = copilotConfig;
 	app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/.cydo/tasks/{{ tid }}");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"),
@@ -1106,7 +1106,7 @@ unittest
 		workspaces: () => [WorkspaceConfig(name: "local", root: workspaceRoot)],
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
-	app.agentsByName["codex"] = new TestCodexPromptAgent();
+	app.runtimeState.testAgentsByName["codex"] = new TestCodexPromptAgent();
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskAgent: &app.taskAgent,
 	));
@@ -1116,7 +1116,7 @@ unittest
 		return app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("parent");
 	}
 
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	auto codexPrompt = app.taskSystemPromptForMessage(&app.tasks[41], currentTypeDef(), app.tasks[41].overrides.system_prompt_template);
 	assert(codexPrompt.canFind("ROLE MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE TASK MARKER"), codexPrompt);
@@ -1174,7 +1174,7 @@ unittest
 		auto original = task.overrides;
 		store.setTaskType(tid, task.taskType);
 		store.setOverrides(tid, toJson(original));
-		app.agentsByName["claude"] = new TestClaudePromptAgent;
+		app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 		assert(app.taskAgent(tid).agent.supportsDeveloperPrompt);
 		assert(app.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
 
@@ -1205,7 +1205,7 @@ unittest
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
 		));
-		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+		app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto refusal = workflow.handleSwitchMode(tid.to!string, "review");
 		assert(refusal.isError && refusal.text.canFind("System prompt template")
 			&& refusal.text.canFind("sandbox.allow_privileged_task_overrides"));
@@ -1216,7 +1216,7 @@ unittest
 		assert(refusal.isError && refusal.text.canFind("Environment isolation"));
 		assert(task.pendingContinuation is null && task.status == TaskStatus.active && task.taskType == "parent");
 		task.overrides = original;
-		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		assert(!workflow.handleSwitchMode(tid.to!string, "review").isError);
 		workflow.spawnContinuation(tid);
 		auto saved = store.loadTasks()[0];
@@ -1237,7 +1237,7 @@ unittest
 		outputPath: (const TaskData* td) => app.taskPathResolver.outputPath(td),
 		effectiveCwd: (const TaskData* td) => app.taskPathResolver.effectiveCwd(td),
 		worktreePath: (const TaskData* td) => app.taskPathResolver.worktreePath(td),
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
 		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		reportMcpToolDescriptionLimit: (string projectPath, string taskType,

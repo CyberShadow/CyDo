@@ -251,7 +251,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	td.reserveNativeSubmission("local-echo", true, td.history.generation);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
@@ -267,11 +267,11 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.config.system_keyword = "SYSTEM";
+	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto reminder = systemMessagePrefix(fixture.app.config.system_keyword,
 		KnownSystemMessageKind.postCompactionTaskModeReminder) ~ "\n\nTask mode reminder";
 	foreach (parentToolUseId; [null, "parent-tool"])
@@ -410,9 +410,9 @@ unittest
 	// Use the fixture's Codex agent, which receives task instructions as user messages.
 	td.agentName = "test";
 	td.projectPath = root;
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
-	app.config.system_keyword = "SYSTEM";
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
+	app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		workspaces: () => [WorkspaceConfig(name: "local", root: root)],
@@ -536,8 +536,8 @@ unittest
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	auto task = &app.tasks[tid];
 	task.agentName = "codex";
-	app.config.agents[task.agentName] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex, true));
-	app.agentsByName[task.agentName] = agent;
+	app.runtimeState.testConfig.agents[task.agentName] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex, true));
+	app.runtimeState.testAgentsByName[task.agentName] = agent;
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, ws);
@@ -626,8 +626,8 @@ unittest
 		NativeHistoryProfile(agent.driver, tempDir()), "copilot-session", path);
 	AgentConfig config;
 	config.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
-	app.config.agents["copilot"] = config;
-	app.agentsByName["copilot"] = agent;
+	app.runtimeState.testConfig.agents["copilot"] = config;
+	app.runtimeState.testAgentsByName["copilot"] = agent;
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
 	task.agentName = "copilot";
@@ -692,8 +692,8 @@ unittest
 	registerTestWebSocket(app, socket);
 	AgentConfig testConfig;
 	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
-	app.config.agents["test"] = testConfig;
-	app.agentsByName["test"] = agent;
+	app.runtimeState.testConfig.agents["test"] = testConfig;
+	app.runtimeState.testAgentsByName["test"] = agent;
 	app.tasks[tid] = TaskData(tid, "local", scratch.path);
 	auto task = tid in app.tasks;
 	task.agentName = "test";
@@ -1061,7 +1061,7 @@ unittest
 	auto spec = fixture.specFor(2);
 	spec.scanRecord.discovered.mtime++;
 	spec.scanRecord.producingContexts = [ConfiguredNativeHistoryContext("test", "remaining", "", false)];
-	app.config.workspaces[0].name = "remaining";
+	app.runtimeState.testConfig.workspaces[0].name = "remaining";
 	app.discoveryService.workspacesInfo[0].name = "remaining";
 	fixture.reconcile(2, [spec]);
 	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
@@ -1174,7 +1174,7 @@ unittest
 	spec.scanRecord.key.profileRoot = profileRoot;
 	spec.scanRecord.discovered.exactHistoryPath = buildPath(sessions, "rollout.jsonl");
 	write(spec.scanRecord.discovered.exactHistoryPath, "{}\n");
-	app.config.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
+	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
 
 	fixture.reconcile(2, [spec]);
 
@@ -1668,33 +1668,33 @@ unittest
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
-	auto other = app.config.workspaces[0];
+	auto other = app.runtimeState.testConfig.workspaces[0];
 	other.name = "other";
 	other.sandbox.env["CODEX_HOME"] = buildPath(root, "other-profile");
-	app.config.workspaces = [other, app.config.workspaces[0]];
+	app.runtimeState.testConfig.workspaces = [other, app.runtimeState.testConfig.workspaces[0]];
 	auto projects = app.discoveryService.workspacesInfo[0].projects;
 	app.discoveryService.workspacesInfo = [WorkspaceInfo("other", projects),
 		app.discoveryService.workspacesInfo[0]];
 
 	assert(app.taskLaunchAvailability(*task).importDestinations.get == ["local"]);
 	{
-		auto workspaces = app.config.workspaces;
+		auto workspaces = app.runtimeState.testConfig.workspaces;
 		auto record = fixture.tid in app.importableScanRecords_;
 		auto producingContexts = record.producingContexts;
 		scope (exit)
 		{
-			app.config.workspaces = workspaces;
+			app.runtimeState.testConfig.workspaces = workspaces;
 			record.producingContexts = producingContexts;
 		}
 		record.producingContexts ~= ConfiguredNativeHistoryContext("test", "", "", false);
-		app.config.workspaces = [other];
+		app.runtimeState.testConfig.workspaces = [other];
 		auto availability = app.taskLaunchAvailability(*task);
 		assert(availability.importDestinations.get.length == 0);
 		assert(availability.importUnavailableReason == "profile_mismatch_only");
 
 		auto undiscovered = workspaces[1];
 		undiscovered.name = "undiscovered";
-		app.config.workspaces ~= undiscovered;
+		app.runtimeState.testConfig.workspaces ~= undiscovered;
 		availability = app.taskLaunchAvailability(*task);
 		assert(availability.importDestinations.get.length == 0);
 		assert(availability.importUnavailableReason == "other");
@@ -1740,12 +1740,12 @@ unittest
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	auto project = ProjectInfo("project", task.projectPath, false, true);
-	auto retained = app.config.workspaces[0];
+	auto retained = app.runtimeState.testConfig.workspaces[0];
 	retained.name = "retained";
 	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
 	fixture.assertTaskFrames([]);
 	socket.sent = null;
-	app.config.workspaces ~= retained;
+	app.runtimeState.testConfig.workspaces ~= retained;
 	app.importableScanRecords_[tid].producingContexts ~=
 		ConfiguredNativeHistoryContext("test", "retained", "", false);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(

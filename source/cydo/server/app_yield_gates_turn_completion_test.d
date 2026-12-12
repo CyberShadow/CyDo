@@ -247,13 +247,13 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
-	app.config.default_agent = "claude";
+	app.runtimeState.testConfig.default_agent = "claude";
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, configPath, &isKnownPromptParityAgent);
 	auto caller = fixture.tid;
 	app.tasks[caller] = TaskData(caller, "local", project);
 	app.tasks[caller].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	app.tasks[caller].status = TaskStatus.active;
 	(cast(GatedSubmissionRunner) app.taskSessionRunner).onLaunch = (int tid) {
 		app.tasks[tid].status = TaskStatus.active;
@@ -347,7 +347,7 @@ unittest
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
+			fixture.app.runtimeState.registeredAgent("claude");
 		auto error = new Exception("injected submission failure");
 		SubmissionOutcome[] outcomes;
 		Exception[] failures;
@@ -797,7 +797,7 @@ unittest
 
 	app.tasks[tid].agentName = "claude";
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
-	runner.binding.agent = app.agentsByName["claude"];
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
 	assert(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template) is null);
 	write(rolePath, `{{ read_file("relative.md") }}`);
 	auto error = collectException(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template));
@@ -805,7 +805,7 @@ unittest
 
 	write(rolePath, "Role marker");
 	app.tasks[tid].agentName = "test";
-	runner.binding.agent = app.agentsByName["test"];
+	runner.binding.agent = app.runtimeState.registeredAgent("test");
 	auto callerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template);
 	assert(callerPrompt.canFind("Role marker"));
 	assert(callerPrompt.canFind("Singleton guidance marker"));
@@ -892,7 +892,7 @@ unittest
 		if (taskDirTemplate.length)
 			app.taskDirTemplate = parsePromptTemplateText(taskDirTemplate);
 		if (renameWorkspace)
-			app.config.workspaces[0].name = "renamed";
+			app.runtimeState.testConfig.workspaces[0].name = "renamed";
 		size_t stops;
 		if (unexpected)
 		{
@@ -1024,8 +1024,8 @@ unittest
 	])[0];
 	AgentConfig claudeConfig;
 	claudeConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
-	app.config.agents["claude"] = claudeConfig;
-	app.agentsByName["claude"] = claude;
+	app.runtimeState.testConfig.agents["claude"] = claudeConfig;
+	app.runtimeState.testAgentsByName["claude"] = claude;
 	auto runner = new GatedSubmissionRunner(app, new YieldGateTestSession);
 	runner.binding.agent = claude;
 	app.taskSessionRunner = runner;
@@ -1065,9 +1065,9 @@ unittest
 	assert(!app.persistence.loadDraftImage(tid, existing).isNull);
 	assert(app.persistence.loadDraftImage(tid, uploaded).isNull);
 
-	app.config.agents.remove("claude");
+	app.runtimeState.testConfig.agents.remove("claude");
 	assert(!app.currentTaskCapabilities(*task).fork);
-	app.config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["other"], PoolStrategy.round_robin));
+	app.runtimeState.testConfig.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["other"], PoolStrategy.round_robin));
 	assert(!app.currentTaskCapabilities(*task).fork);
 }
 
@@ -1563,7 +1563,7 @@ unittest
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
 	auto agent = new ResourceSnapshotPathTestAgent;
-	app.agentsByName["claude"] = agent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
@@ -1670,7 +1670,7 @@ unittest
 		app.tasks[owner].agentName = "claude";
 		app.tasks[owner].agentSessionId = start.session_id;
 		auto agent = new ResourceSnapshotPathTestAgent;
-		app.agentsByName["claude"] = agent;
+		app.runtimeState.testAgentsByName["claude"] = agent;
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
 			taskAgent: &app.taskAgent,
@@ -1752,25 +1752,25 @@ unittest
 	app.tasks[owner].taskType = "blank";
 	app.tasks[owner].taskType = "blank";
 	app.tasks[owner].agentSessionId = "owner-session";
-	app.agentsByName["claude"] = new ResourceSnapshotAgentChangeTestAgent;
-	app.config.sandbox = SandboxConfig(
+	app.runtimeState.testAgentsByName["claude"] = new ResourceSnapshotAgentChangeTestAgent;
+	app.runtimeState.testConfig.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
 		isolate_environment: SetInfo!bool(false),
 	);
-	app.config.sandbox.env["HOME"] = root;
-	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
-	app.config.agents["alternate"] = app.config.agents["claude"];
+	app.runtimeState.testConfig.sandbox.env["HOME"] = root;
+	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
+	app.runtimeState.testConfig.agents["alternate"] = app.runtimeState.testConfig.agents["claude"];
 	auto alternate = new ResourceSnapshotAgentChangeTestAgent;
 	alternate.omitResourceHistory = true;
-	app.agentsByName["alternate"] = alternate;
+	app.runtimeState.testAgentsByName["alternate"] = alternate;
 	mkdirRecurse(buildPath(root, "projects"));
 	write(buildPath(root, "projects", "owner-session.jsonl"), "");
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
-		currentConfig: () => &app.config,
-		currentAgentScopeHost: () => app.agentScopeHost_,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	auto tid = app.persistence.createTask();
@@ -1916,22 +1916,22 @@ unittest
 		if (scenario == "unavailable")
 			app.tasks[owner].workspace = "workspace-removed";
 		app.tasks[owner].agentSessionId = "owner-session";
-		app.agentsByName["claude"] = agent;
-		app.config.sandbox = SandboxConfig(
+		app.runtimeState.testAgentsByName["claude"] = agent;
+		app.runtimeState.testConfig.sandbox = SandboxConfig(
 			isolate_filesystem: SetInfo!bool(false),
 			isolate_processes: SetInfo!bool(false),
 			isolate_environment: SetInfo!bool(false),
 		);
-		app.config.sandbox.env["HOME"] = root;
+		app.runtimeState.testConfig.sandbox.env["HOME"] = root;
 		auto configuredProfile = changedProfile ? buildPath(root, "configured") : root;
 		mkdirRecurse(configuredProfile);
-		app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = configuredProfile;
+		app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = configuredProfile;
 		if (scenario == "unavailable" || scenario == "unopened")
 		{
-			app.config.agents["alternate"] = app.config.agents["claude"];
+			app.runtimeState.testConfig.agents["alternate"] = app.runtimeState.testConfig.agents["claude"];
 			auto alternate = new ResourceSnapshotAgentChangeTestAgent;
 			alternate.omitResourceHistory = true;
-			app.agentsByName["alternate"] = alternate;
+			app.runtimeState.testAgentsByName["alternate"] = alternate;
 			mkdirRecurse(buildPath(root, "projects"));
 			write(buildPath(root, "projects", "owner-session.jsonl"), "");
 		}
@@ -1941,8 +1941,8 @@ unittest
 			startJsonlWatch: (int) {},
 			setAgentSessionId: &app.persistence.setAgentSessionId,
 			taskAgent: &app.taskAgent,
-			currentConfig: () => &app.config,
-			currentAgentScopeHost: () => app.agentScopeHost_,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 			taskTypeCatalog: app.taskTypeCatalog,
 			closeToolCalls: (int) {},
 			shuttingDown: () => false,
@@ -2770,15 +2770,15 @@ unittest
 	owner.taskType = "owner-task-type";
 	owner.agentName = "owner-agent";
 	owner.worktreeTid = owner.tid;
-	app.agentsByName[owner.agentName] = app.agentsByName["claude"];
-	app.config.sandbox = SandboxConfig(
+	app.runtimeState.testAgentsByName[owner.agentName] = app.runtimeState.registeredAgent("claude");
+	app.runtimeState.testConfig.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
 		isolate_environment: SetInfo!bool(false),
 	);
-	app.config.sandbox.env["HOME"] = root;
-	app.config.agents[owner.agentName] = app.config.agents["claude"];
-	app.config.agents[owner.agentName].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
+	app.runtimeState.testConfig.sandbox.env["HOME"] = root;
+	app.runtimeState.testConfig.agents[owner.agentName] = app.runtimeState.testConfig.agents["claude"];
+	app.runtimeState.testConfig.agents[owner.agentName].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
 	owner.overrides.effort = "high";
 	app.persistence.setOverrides(owner.tid, toJson(owner.overrides));
 	auto access = app.resolveTaskHistory(owner.tid).requireAccess();
@@ -3014,7 +3014,7 @@ unittest
 	app.tasks[owner].agentName = "test";
 	app.tasks[owner].agentSessionId = "owner-thread";
 	auto agent = new ColdCodexDiscoveryTestAgent;
-	app.agentsByName["test"] = agent;
+	app.runtimeState.testAgentsByName["test"] = agent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
@@ -3092,7 +3092,7 @@ unittest
 	task.agentSessionId = "owner";
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding = typeof(runner.binding).init;
-	auto agent = app.agentsByName["claude"];
+	auto agent = app.runtimeState.registeredAgent("claude");
 	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
 	auto path = buildPath(scratch.path, "owner.jsonl");
 	enum capture = import("claude-virtual/rewind-repeat.jsonl");
@@ -3159,7 +3159,7 @@ unittest
 	auto task = &app.tasks[owner];
 	task.agentName = "claude";
 	task.agentSessionId = "owner";
-	auto agent = app.agentsByName["claude"];
+	auto agent = app.runtimeState.registeredAgent("claude");
 	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
 	auto path = buildPath(scratch.path, "owner.jsonl");
 	write(path, "");

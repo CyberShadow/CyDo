@@ -422,7 +422,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 
 	foreach (index, nonce; ["queue-one-nonce", "queue-two-nonce",
 		"queue-three-nonce"])
@@ -493,7 +493,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "first local prompt")], null, null,
 		"first-local-nonce").ignoreResult();
@@ -642,7 +642,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	enum localOne = "20000000-0000-4000-8000-000000000001";
 	enum localTwo = "20000000-0000-4000-8000-000000000002";
@@ -705,7 +705,7 @@ unittest
 	write(path, "");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, projectScratch.path), "attachment-session", path)));
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
@@ -757,13 +757,13 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"Run the hook"}}`;
 	enum mirrored = `{"type":"attachment","uuid":"hook","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_additional_context","content":"hook output"}}`;
 	enum unmirrored = `{"type":"attachment","uuid":"exit-hook","parentUuid":"hook","timestamp":"2026-11-25T15:44:37.686Z","attachment":{"type":"hook_success","stdout":"exit output"}}`;
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int lookupTid) {
 		assert(lookupTid == tid);
 		return TaskHistoryResolution.access(HistoryAccess(agent,
@@ -828,12 +828,12 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 
@@ -887,7 +887,7 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum unread = `{"type":"attachment","uuid":"deferred","parentUuid":null,"timestamp":"2026-11-25T15:44:37.684Z","attachment":{"type":"hook_success"}}`;
@@ -896,7 +896,7 @@ unittest
 	write(path, "");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
@@ -930,7 +930,7 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum malformed = `{"type":"attachment","uuid":{},"timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -940,7 +940,7 @@ unittest
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	publishClaudeFixtureOwners(fixture, [prompt]);
-	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	auto replay = fixture.app.runtimeState.registeredAgent("claude").createHistoryReplay();
 	assert(td.history.length == 2);
 	auto envelope = cast(string) td.history[0].toGC();
 	assert(extractEventFromEnvelope(envelope) == replay.translateHistoryLine(malformed, 1)[0].translated);
@@ -967,7 +967,7 @@ unittest
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
+			fixture.app.runtimeState.registeredAgent("claude");
 		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -996,9 +996,9 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto tracker = &fixture.app.jsonlTracker;
-	auto agent = fixture.app.agentsByName["claude"];
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"baseline"}}`;
@@ -1060,7 +1060,7 @@ unittest
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -1104,7 +1104,7 @@ unittest
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
+			fixture.app.runtimeState.registeredAgent("claude");
 		enum nativeOne = "20000000-0000-4000-8000-000000000004";
 		enum nativeTwo = "20000000-0000-4000-8000-000000000005";
 		td.reserveNativeSubmission(nativeOne, true, td.history.generation);
@@ -1216,7 +1216,7 @@ unittest
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "old echoed prompt")], null, null,
 		"old-echo-nonce").ignoreResult();
@@ -1434,7 +1434,7 @@ unittest
 	enum childTid = 2;
 	auto app = new App(buildPath(scratch.path, "config"));
 	app.sharedTmpBase = scratch.path;
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
 	app.tasks[rootTid] = TaskData(rootTid, "local", project);
 	app.tasks[childTid] = TaskData(childTid, "local", project);
 	app.tasks[childTid].parentTid = rootTid;

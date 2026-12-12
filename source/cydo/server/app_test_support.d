@@ -423,7 +423,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 		if (host.shuttingDown is null)
 			host.shuttingDown = () => false;
 		if (host.pauseUnavailableReason is null)
-			host.pauseUnavailableReason = &app.pauseUnavailableReason;
+			host.pauseUnavailableReason = &app.runtimeState.pauseUnavailableReason;
 		if (host.pump is null)
 			host.pump = (int tid) => false;
 		if (host.publishTaskSnapshot is null)
@@ -431,11 +431,11 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 		if (host.taskAgent is null)
 			host.taskAgent = &app.taskAgent;
 		if (host.currentConfig is null)
-			host.currentConfig = () => &app.config;
+			host.currentConfig = () => &app.runtimeState.testConfig();
 		if (host.currentNativeHistoryEnv is null)
-			host.currentNativeHistoryEnv = () => &app.nativeHistoryEnv;
+			host.currentNativeHistoryEnv = () => &app.runtimeState.nativeHistoryEnv;
 		if (host.currentAgentScopeHost is null)
-			host.currentAgentScopeHost = () => app.agentScopeHost_;
+			host.currentAgentScopeHost = () => app.runtimeState.agentScopeHost;
 		super(withTestAdmissionDefaults(host));
 		binding = SessionBinding(session, new TestCodexPromptAgent);
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
@@ -579,7 +579,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 		import cydo.agent.contract : LiveHistoryContext;
 
-		auto agent = app.agentsByName["claude"];
+		auto agent = app.runtimeState.registeredAgent("claude");
 		auto scratch = TestDir("a");
 		auto context = LiveHistoryContext(agent,
 			NativeHistoryProfile(agent.driver, scratch.path),
@@ -629,7 +629,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			entryPointsForProject: (string path) => app.taskTypeCatalog.getEntryPointsForProject(path),
 		));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.persistence = Persistence(dbPath, Durability.fast);
 		app.initializeDraftImageService();
 		app.taskLifecycle = TaskLifecycle(
@@ -649,12 +649,12 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		app.tasks[tid].history.reset(Watermark.none());
 		AgentConfig testConfig;
 		testConfig.driver = typeof(testConfig.driver)(AgentDriver.codex, true);
-		app.config.agents["test"] = testConfig;
-		app.agentsByName["test"] = new TestCodexPromptAgent;
+		app.runtimeState.testConfig.agents["test"] = testConfig;
+		app.runtimeState.testAgentsByName["test"] = new TestCodexPromptAgent;
 		AgentConfig claudeConfig;
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
-		app.config.agents["claude"] = claudeConfig;
-		app.agentsByName["claude"] = new TestClaudePromptAgent;
+		app.runtimeState.testConfig.agents["claude"] = claudeConfig;
+		app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 		{
 			auto defsScratch = TestDir("a");
 			auto defs = buildPath(defsScratch.path, "cydo-app-submission-task-types");
@@ -807,7 +807,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 	}
 	void configureInitialSubmission(string workspaceRoot)
 	{
-		app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
 		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
@@ -858,7 +858,7 @@ JSONL";
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = agentName;
 		td.agentSessionId = "browser-session";
-		auto agent = fixture.app.agentsByName[agentName];
+		auto agent = fixture.app.runtimeState.registeredAgent(agentName);
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent = agent;
 		fixture.resolveHistoryWith((int tid) {
 			assert(tid == fixture.tid);
@@ -967,7 +967,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	{
 		auto host = TaskSessionRunnerHost(
 			persistTaskPaused: &app.persistence.setTaskPaused,
-			pauseUnavailableReason: &app.pauseUnavailableReason,
+			pauseUnavailableReason: &app.runtimeState.pauseUnavailableReason,
 		);
 		auto runner = new GatedSubmissionRunner(app, fixture.session, true, host);
 		runner.onLaunch = (int) { ++wakes; };
@@ -1199,7 +1199,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture deferredClaudeHis
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	td.history.reset(Watermark.unreadable());
 	fixture.resolveHistoryWith((int) =>
 		TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -1351,10 +1351,10 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope (exit)
 		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.config.system_keyword = "SYSTEM";
+	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
 	if (endDiskProbe)
-		fixture.app.config.disk_cleanup_threshold_bytes = 1;
-	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
+		fixture.app.runtimeState.testConfig.disk_cleanup_threshold_bytes = 1;
+	fixture.app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => (name == "codex" || name == "copilot") ? [name] : null);
@@ -1485,12 +1485,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	{
 		return copilotAsk ? copilotAgent.session : codexAgent.session;
 	}
-	fixture.app.agentsByName[agentName] = agent;
-	fixture.app.config.agents[agentName] = fixture.app.config.agents["test"];
+	fixture.app.runtimeState.testAgentsByName[agentName] = agent;
+	fixture.app.runtimeState.testConfig.agents[agentName] = fixture.app.runtimeState.testConfig.agents["test"];
 	string[] launchDiagnostics;
 	string launchDiagnosticBody;
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
-		currentConfig: () => &fixture.app.config,
+		currentConfig: () => &fixture.app.runtimeState.testConfig(),
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
 			return task is null ? null : task;
@@ -1500,7 +1500,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		setAgentSessionId: (int tid, string sessionId) {},
 		startJsonlWatch: (int tid) {},
 		broadcastHistoryOperations: (int tid) {},
-		currentAgentScopeHost: () => fixture.app.agentScopeHost_,
+		currentAgentScopeHost: () => fixture.app.runtimeState.agentScopeHost,
 		broadcastTask: (int tid, TranslatedEvent event) {
 			if (noticeOnly)
 				fixture.app.clientHub.sendTo(fixture.socket, Data(event.translated.representation));
@@ -3221,7 +3221,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			old.alive_ = false;
 			task.agentSessionId = "retired-owner-session";
-			fixture.app.config.suggestions = false;
+			fixture.app.runtimeState.testConfig.suggestions = false;
 			fixture.app.handleResumeMsg(fixture.socket, request);
 			assert(task.processQueue.alivePending);
 		}
@@ -3243,7 +3243,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			task.agentSessionId = "finished-child";
 			if (manual)
 			{
-				fixture.app.config.suggestions = false;
+				fixture.app.runtimeState.testConfig.suggestions = false;
 				fixture.app.handleResumeMsg(fixture.socket, request);
 				drainNextTicks();
 				assert(task.turns.userOwned, "Resume must take ownership of a finished child");
@@ -3385,7 +3385,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			resume();
 			assert(task.processQueue.deadPending && task.processQueue.alivePending);
-			fixture.app.config.workspaces = [];
+			fixture.app.runtimeState.testConfig.workspaces = [];
 			assert(fixture.app.taskLaunchRefusal(*task) !is null);
 			auto replyStart = fixture.socket.sent.length;
 			old.deliverServerExit(0);
@@ -3682,8 +3682,8 @@ version (unittest) package(cydo.server) void verifyClaudeAttachmentDiagnostics(b
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+		fixture.app.runtimeState.registeredAgent("claude");
+	auto replay = fixture.app.runtimeState.registeredAgent("claude").createHistoryReplay();
 	ClaudeContextChains chains;
 	string[] replayReasons;
 	foreach (i, row; rows)
@@ -3743,7 +3743,7 @@ version (unittest) package(cydo.server) void publishClaudeFixtureOwners(GatedSub
 		string type;
 		@JSONOptional string item_type, item_id, uuid;
 	}
-	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	auto replay = fixture.app.runtimeState.registeredAgent("claude").createHistoryReplay();
 	void publish(TranslatedEvent[] events)
 	{
 		foreach (event; events)
@@ -3818,7 +3818,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 	td.agentSessionId = sessionId;
-	auto agent = app.agentsByName["claude"];
+	auto agent = app.runtimeState.registeredAgent("claude");
 	runner.binding.agent = agent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), sessionId, path);
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
@@ -4072,8 +4072,8 @@ version (unittest) package(cydo.server) void verifyClaudeRewindCatchUp(bool with
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-	auto agent = fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
+	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 	if (withPrefix)
@@ -4160,14 +4160,14 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 	import cydo.runtime.image.converter : UnavailableHeicConverter;
 
 	auto app = new App(configDir);
-	app.config = loadRuntimeConfig(configDir);
+	app.runtimeState.testConfig = loadRuntimeConfig(configDir);
 	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
 		name => agentMembers(app.config, name), &app.notices.reportProjectTaskTypeLoad,
 		&app.configWatcher.ensureProjectWatch);
 	foreach (name; app.config.agents.keys)
-		app.agentsByName[name] = app.createConfiguredAppAgent(app.config, name);
+		app.runtimeState.testAgentsByName[name] = app.createConfiguredAppAgent(app.runtimeState.testConfig, name);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
@@ -4268,11 +4268,11 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App(configDir);
 		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
-		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
-		app.config.default_agent = "claude";
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
+		app.runtimeState.testConfig.default_agent = "claude";
 		AgentConfig claudeConfig;
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
-		app.config.agents["claude"] = claudeConfig;
+		app.runtimeState.testConfig.agents["claude"] = claudeConfig;
 		auto fixture = &this;
 		app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost(
 			onProjectConfigChanged: (string path) {
@@ -4442,7 +4442,7 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 		base = new GatedSubmissionFixture(":memory:", root);
 		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		auto app = base.app;
-		app.config.suggestions = false;
+		app.runtimeState.testConfig.suggestions = false;
 		auto agent = new DriverHistoryTestAgent;
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
@@ -4503,12 +4503,12 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			isolate_processes: SetInfo!bool(false),
 			isolate_environment: SetInfo!bool(false),
 		);
-		app.config.sandbox = sandbox;
-		app.config.agents["test"].sandbox = sandbox;
-		app.config.agents["test"].sandbox.env["HOME"] = root;
-		app.config.agents["test"].sandbox.env["CYDO_CODEX_BIN"] = buildPath(root, "codex");
-		app.config.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
-		app.config.workspaces = [WorkspaceConfig(name: "local", root: root, sandbox: sandbox)];
+		app.runtimeState.testConfig.sandbox = sandbox;
+		app.runtimeState.testConfig.agents["test"].sandbox = sandbox;
+		app.runtimeState.testConfig.agents["test"].sandbox.env["HOME"] = root;
+		app.runtimeState.testConfig.agents["test"].sandbox.env["CYDO_CODEX_BIN"] = buildPath(root, "codex");
+		app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root, sandbox: sandbox)];
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.discoveryService.workspacesInfo = [
 			WorkspaceInfo("local", [ProjectInfo("project", projectPath, false, true)])
@@ -4516,7 +4516,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			runtimeBase: app.runtimeBase,
 			getTask: (int taskId) => taskId in app.tasks,
-			currentConfig: () => &app.config,
+			currentConfig: () => &app.runtimeState.testConfig(),
 			currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
 			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
@@ -4716,7 +4716,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	auto host = TaskSessionRunnerHost(
 		taskAgent: &fixture.app.taskAgent,
 		getTask: (int tid) => tid in app.tasks,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
 		shuttingDown: () => false,
 		pump: &app.workflowTools.pump,
@@ -4738,7 +4738,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	auto agent = new YieldGateTestAgent;
 	if (holdDuringLaunch)
 	{
-		app.agentsByName["claude"] = agent;
+		app.runtimeState.testAgentsByName["claude"] = agent;
 		task.agentName = "claude";
 	}
 	if (heldReceipt)
@@ -4983,7 +4983,7 @@ version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bo
 	auto tid = fixture.tid;
 	auto task = tid in app.tasks;
 	task.agentName = "claude";
-	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent = app.agentsByName["claude"];
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent = app.runtimeState.registeredAgent("claude");
 	auto lastActive = task.lastActive;
 	enum nonce = "00000000-0000-4000-8000-000000000057";
 	if (exits)
@@ -5123,7 +5123,7 @@ version (unittest) package(cydo.server) ResourceDiscovery claudeResourceDiscover
 version (unittest) package(cydo.server) App makeResourceTestApp(string configDir)
 {
 	auto app = new App(configDir);
-	app.config.workspaces = [WorkspaceConfig("local", "/repo")];
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig("local", "/repo")];
 	auto definitions = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, definitions,
 		buildPath(definitions, "task-types.yaml"), (string name) => [name]);
@@ -5144,7 +5144,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
@@ -5220,14 +5220,14 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 	write(path, import("claude-virtual/rewind-repeat.jsonl"));
 	agent.registerHistoryPath(sessionId, path, profile);
 	app.tasks[owner].projectPath = root;
-	app.agentsByName["claude"] = agent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
-		currentConfig: () => &app.config,
-		currentAgentScopeHost: () => app.agentScopeHost_,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -5313,21 +5313,21 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 		task.agentSessionId = sessionId;
 		task.status = TaskStatus.completed;
 		app.persistence.setAgentName(tid, task.agentName);
-		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
-		app.config.sandbox.isolate_filesystem = SetInfo!bool(false);
-		app.config.sandbox.isolate_processes = SetInfo!bool(false);
-		app.config.sandbox.isolate_environment = SetInfo!bool(false);
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
+		app.runtimeState.testConfig.sandbox.isolate_filesystem = SetInfo!bool(false);
+		app.runtimeState.testConfig.sandbox.isolate_processes = SetInfo!bool(false);
+		app.runtimeState.testConfig.sandbox.isolate_environment = SetInfo!bool(false);
 		profileRoot = buildPath(root, "profile");
 		transcript = buildPath(profileRoot, "projects", "checkout", sessionId ~ ".jsonl");
-		app.config.agents["claude"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": profileRoot];
-		app.config.agents["target"] = app.config.agents["claude"];
-		app.agentsByName["claude"] = new ClaudeCodeAgent;
+		app.runtimeState.testConfig.agents["claude"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": profileRoot];
+		app.runtimeState.testConfig.agents["target"] = app.runtimeState.testConfig.agents["claude"];
+		app.runtimeState.testAgentsByName["claude"] = new ClaudeCodeAgent;
 		target = new ClaudeCodeAgent;
-		app.agentsByName["target"] = target;
+		app.runtimeState.testAgentsByName["target"] = target;
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
-			currentConfig: () => &app.config,
-			currentAgentScopeHost: () => app.agentScopeHost_,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
@@ -5368,9 +5368,9 @@ version (unittest) package(cydo.server) void configureTestPool(AgentChangeFixtur
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 
 	auto app = fixture.app;
-	app.config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude", "target"], strategy));
-	auto prepared = app.preparePools(app.config);
-	app.poolAllocator.commit(prepared);
+	app.runtimeState.testConfig.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude", "target"], strategy));
+	auto prepared = app.preparePools(app.runtimeState.testConfig);
+	app.runtimeState.poolAllocator.commit(prepared);
 }
 
 version (unittest) package(cydo.server) enum removedTestAgentReason = "Unknown configured agent: removed";
@@ -5517,10 +5517,10 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
-	app.config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
-	auto prepared = app.preparePools(app.config);
-	app.poolAllocator.commit(prepared);
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.runtimeState.testConfig.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+	auto prepared = app.preparePools(app.runtimeState.testConfig);
+	app.runtimeState.poolAllocator.commit(prepared);
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => agentMembers(app.config, name));

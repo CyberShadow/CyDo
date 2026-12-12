@@ -453,7 +453,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto socket = fixture.socket;
-	fixture.app.config.dev_mode = false;
+	fixture.app.runtimeState.testConfig.dev_mode = false;
 	fixture.app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		devMode: () => fixture.app.config.dev_mode,
 	));
@@ -516,10 +516,10 @@ unittest
 	auto clicked = trace(tid, 1);
 	auto wrongTask = trace(tid + 1, 1);
 	auto clickPath = buildPath(root, clicked, "outcome.json");
-	app.config.dev_mode = false;
+	app.runtimeState.testConfig.dev_mode = false;
 	reject(clicked, "Suggestion outcome requires dev_mode");
 	assert(!exists(clickPath));
-	app.config.dev_mode = true;
+	app.runtimeState.testConfig.dev_mode = true;
 	reject("../x", "Invalid suggestion trace ID");
 	reject(wrongTask, "Suggestion trace belongs to a different task");
 	assert(!exists(buildPath(root, wrongTask, "outcome.json")));

@@ -63,6 +63,7 @@ import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
 	HistoryEventPipelineHost, LocalUserProvenance;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : NativeSessionState;
@@ -171,7 +172,7 @@ package(cydo.server) string validateLiveOverrideChange(string[] changed, bool su
 	return null;
 }
 
-package(cydo.server) string validateTaskOverrides(ref CydoConfig config, const TaskData* td, TaskAgentName selected,
+package(cydo.server) string validateTaskOverrides(const ref CydoConfig config, const TaskData* td, TaskAgentName selected,
 	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
 	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
 {
@@ -285,19 +286,8 @@ class App
 	package(cydo.server) int[TaskResource][int] resourceTasks;
 	package(cydo.server) Persistence persistence;
 	package(cydo.server) TaskLifecycle taskLifecycle;
-	package(cydo.server) CydoConfig config;
-	package(cydo.server) PreparedNativeHistoryEnv nativeHistoryEnv;
-	package(cydo.server) Nullable!AgentScopeHost agentScopeHost_;
-	version (linux)
-		private string pauseUnavailableReason_;
-	else
-		private enum pauseUnavailableReason_ =
-			"Pausing a running agent needs Linux and CyDo running as a systemd user service";
-
-	string pauseUnavailableReason() const
-	{
-		return pauseUnavailableReason_;
-	}
+	package(cydo.server) RuntimeState runtimeState;
+	package(cydo.server) ref const(CydoConfig) config() const return => runtimeState.config;
 
 	package(cydo.server) PromptTemplate taskDirTemplate;
 	package(cydo.server) DiscoveryService discoveryService;
@@ -306,7 +296,6 @@ class App
 	private bool[int] pendingPauseAvailability_;
 	package(cydo.server) ulong importableScanGeneration_;
 	package(cydo.server) ConfigWatcher configWatcher;
-	package(cydo.server) Agent[string] agentsByName;
 	package(cydo.server) TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
 	package(cydo.server) HeicConverter heicConverter;
@@ -318,7 +307,6 @@ class App
 	// Active notices keyed by notice ID
 	package(cydo.server) NoticeBoard notices;
 	private PlanUsageService planUsageService;
-	package(cydo.server) PoolAllocator poolAllocator;
 	package(cydo.server) ArchiveManager archiveManager;
 	private TreeTurns treeTurns;
 	package(cydo.server) TaskPathResolver taskPathResolver;
@@ -338,6 +326,7 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
+		runtimeState = new RuntimeState(configDir, RuntimeStateHost(agent => wireAgentTools(agent)));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
 			forEachTask: (scope void delegate(ref TaskData) visit) {
@@ -346,7 +335,7 @@ class App
 			},
 			taskAlive: &taskAlive,
 			taskCanKill: (int tid, out string killScope) => taskSessionRunner.taskCanKill(tid, killScope),
-			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, pauseUnavailableReason),
+			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
 			onTaskUpdatePublished: (int tid) { pendingPauseAvailability_.remove(tid); },
 			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td),
 			capabilities: &currentTaskCapabilities,
@@ -445,11 +434,11 @@ class App
 					NoticePart(NoticePartKind.text, " to enable authentication."),
 				])));
 
-		config = loadRuntimeConfig(configDir);
+		runtimeState.config = loadRuntimeConfig(configDir);
 		// Parse the template at startup. read_file runs on every render.
 		taskDirTemplate = parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
-		auto pools = preparePools(config);
-		poolAllocator.commit(pools);
+		auto pools = preparePools(runtimeState.config);
+		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = tempDir();
 		configureHeicConverter();
@@ -459,8 +448,8 @@ class App
 
 			const requireHost = memoryLimitingInUse(config);
 			auto probe = probeAgentScopeHost(configDir, config, requireHost);
-			agentScopeHost_ = probe.host;
-			pauseUnavailableReason_ = probe.reason;
+			runtimeState.agentScopeHost = probe.host;
+			runtimeState.pauseUnavailableReason_ = probe.reason;
 			if (probe.host.isNull)
 				infof("Agent scopes unavailable: %s", probe.reason);
 			else if (!requireHost)
@@ -510,8 +499,8 @@ class App
 			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
 		));
 		foreach (name, ref ac; config.agents)
-			agentsByName[name] = createConfiguredAppAgent(config, name);
-		nativeHistoryEnv = PreparedNativeHistoryEnv(config, agentsByName);
+			runtimeState.adoptAgent(name, createConfiguredAppAgent(runtimeState.config, name));
+		runtimeState.prepareNativeHistoryEnv();
 		initializeDraftImageService();
 		transport = new TransportAdapter(
 			webDistDir,
@@ -572,7 +561,7 @@ class App
 			tryConfiguredAgent: &tryCreateConfiguredAppAgent,
 			resolveCurrentNativeHistoryContext: (Agent configured,
 				const ref ConfiguredNativeHistoryContext context) {
-				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
+				return resolveNativeHistoryContext(config, configured, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 			},
 			loadSessionMetaCache: () => persistence.loadSessionMetaCache(),
 			withMutationTransaction: &withTaskMutationTransaction,
@@ -915,10 +904,10 @@ class App
 			outputPath: &taskPathResolver.outputPath,
 			effectiveCwd: &taskPathResolver.effectiveCwd,
 			worktreePath: &taskPathResolver.worktreePath,
-			currentConfig: () => &config,
-			currentNativeHistoryEnv: () => &nativeHistoryEnv,
-			currentAgentScopeHost: () => agentScopeHost_,
-			pauseUnavailableReason: &pauseUnavailableReason,
+			currentConfig: () => &runtimeState.config,
+			currentNativeHistoryEnv: () => &runtimeState.nativeHistoryEnv,
+			currentAgentScopeHost: () => runtimeState.agentScopeHost,
+			pauseUnavailableReason: &runtimeState.pauseUnavailableReason,
 			persistTaskPaused: (int tid, bool paused) { persistence.setTaskPaused(tid, paused); },
 			permissionSettings: &permissionSettings,
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
@@ -1200,7 +1189,7 @@ class App
 		taskSessionRunner.shutdownSessions();
 		{
 			import cydo.agent.drivers.codex : CodexAgent;
-			foreach (a; agentsByName)
+			foreach (a; runtimeState.registeredAgents())
 				if (auto ca = cast(CodexAgent) a)
 					ca.shutdownAllServers(EndMode.terminate);
 		}
@@ -2568,7 +2557,7 @@ class App
 		return agreed;
 	}
 
-	private static TaskSettingsDefaults taskSettingsDefaults(ref CydoConfig config, string workspace,
+	private static TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, string workspace,
 		string agentName, const TaskTypeDef def, bool interactive, string modelClass, ModelSpec spec,
 		string prompt, string role)
 	{
@@ -2589,16 +2578,17 @@ class App
 		result.unsandboxed_command_execution = to!string(policy.verdict);
 		result.allow_privileged_overrides = resolveAllowPrivilegedTaskOverrides(config, agentName, workspace);
 
-		SandboxConfig workspaceSandbox;
+		const SandboxConfig defaultWorkspaceSandbox;
+		const(SandboxConfig)* workspaceSandbox = &defaultWorkspaceSandbox;
 		foreach (ref candidate; config.workspaces)
 			if (candidate.name == workspace)
 			{
-				workspaceSandbox = candidate.sandbox;
+				workspaceSandbox = &candidate.sandbox;
 				break;
 			}
 		ResolvedSandbox isolation;
 		resolveIsolationFlags(isolation, config.sandbox, configured.config.sandbox,
-			workspaceSandbox, TaskIsolationOverrides.init);
+			*workspaceSandbox, TaskIsolationOverrides.init);
 		result.isolate_filesystem = isolation.isolate_filesystem;
 		result.isolate_processes = isolation.isolate_processes;
 		result.isolate_environment = isolation.isolate_environment;
@@ -2797,7 +2787,7 @@ class App
 		auto access = resolution.requireAccess();
 		auto candidate = tryAgentByName(context.agentName);
 		assert(candidate !is null);
-		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
+		auto resolved = resolveNativeHistoryContext(config, candidate, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		if (!resolved.profile.sameHistory(access.profile))
 		{
 			string explanation;
@@ -4983,14 +4973,16 @@ class App
 
 		auto agentNames = config.agents.byKey.array;
 		agentNames.sort();
-		auto workspaceNames = config.workspaces.dup;
-		workspaceNames.sort!((a, b) => a.name < b.name);
+		string[] workspaceNames;
+		foreach (ref workspace; config.workspaces)
+			workspaceNames ~= workspace.name;
+		workspaceNames.sort();
 		ConfiguredNativeHistoryContext[] contexts;
 		foreach (agentName; agentNames)
 		{
 			contexts ~= ConfiguredNativeHistoryContext(agentName, "", "", false);
 			foreach (ref workspace; workspaceNames)
-				contexts ~= ConfiguredNativeHistoryContext(agentName, workspace.name,
+				contexts ~= ConfiguredNativeHistoryContext(agentName, workspace,
 					"", false);
 		}
 		return contexts;
@@ -5736,7 +5728,7 @@ class App
 		auto access = resolution.requireAccess();
 		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
 			TaskIsolationOverrides(task.overrides));
-		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
+		auto resolved = resolveNativeHistoryContext(config, access.agent, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		enforce(resolved.profile.sameHistory(access.profile) && task.agentSessionId == access.sessionId,
 			"Import preview for session " ~ access.sessionId ~ " belongs to " ~ access.profile.root
 				~ " but the selected checkout resolves to " ~ resolved.profile.root);
@@ -5755,7 +5747,7 @@ class App
 				continue;
 			ResolvedNativeHistoryContext resolved;
 			try
-				resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
+				resolved = resolveNativeHistoryContext(config, agent, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 			catch (Exception e)
 			{
 				failure = e.msg;
@@ -5893,7 +5885,7 @@ class App
 				if (previous.isNull || previous.get < task.lastActive)
 					*previous = task.lastActive;
 			}
-		auto member = poolAllocator.allocate(td.agentName, (string name) {
+		auto member = runtimeState.poolAllocator.allocate(td.agentName, (string name) {
 			MemberFacts facts;
 			facts.member = name;
 			facts.lastUsedStdTime = lastUsedStdTime.get(name, Nullable!long.init);
@@ -5922,12 +5914,12 @@ class App
 
 	package(cydo.server) Agent tryAgentByName(string name)
 	{
-		if (auto p = name in agentsByName)
-			return *p;
+		if (auto agent = runtimeState.registeredAgent(name))
+			return agent;
 		auto a = tryCreateConfiguredAppAgent(name);
 		if (!a)
 			return null;
-		agentsByName[name] = a;
+		runtimeState.adoptAgent(name, a);
 		return a;
 	}
 
@@ -5943,19 +5935,22 @@ class App
 	private Agent decorateConfiguredAgent(Agent a, ref AgentConfig ac)
 	{
 		a.setModelAliases(ac.model_aliases);
-		{
-			import cydo.agent.drivers.copilot : CopilotAgent;
-			if (auto ca = cast(CopilotAgent) a)
-			{
-				ca.toolDispatch_ = (string tool, string callerTid, string itemId, JSONFragment args, ToolCallCancellation cancellation) =>
-					dispatchTool(tool, callerTid, itemId, args, cancellation);
-				ca.onToolResultDelivered_ = (string callerTid, McpResult result) =>
-					workflowTools.onToolCallDelivered(callerTid, result);
-				ca.onToolResultDeliveryFailed_ = (string callerTid, McpResult result) =>
-					workflowTools.onMcpDeliveryFailed(callerTid, result);
-			}
-		}
+		wireAgentTools(a);
 		return a;
+	}
+
+	private void wireAgentTools(Agent a)
+	{
+		import cydo.agent.drivers.copilot : CopilotAgent;
+		if (auto ca = cast(CopilotAgent) a)
+		{
+			ca.toolDispatch_ = (string tool, string callerTid, string itemId, JSONFragment args, ToolCallCancellation cancellation) =>
+				dispatchTool(tool, callerTid, itemId, args, cancellation);
+			ca.onToolResultDelivered_ = (string callerTid, McpResult result) =>
+				workflowTools.onToolCallDelivered(callerTid, result);
+			ca.onToolResultDeliveryFailed_ = (string callerTid, McpResult result) =>
+				workflowTools.onMcpDeliveryFailed(callerTid, result);
+		}
 	}
 
 	package(cydo.server) Agent createConfiguredAppAgent(ref CydoConfig config, string agentName)
@@ -5969,10 +5964,10 @@ class App
 	/// Returns null if the name isn't in config.agents.
 	package(cydo.server) Agent tryCreateConfiguredAppAgent(string agentName)
 	{
-		auto ac = agentName in config.agents;
+		auto ac = agentName in runtimeState.config.agents;
 		if (!ac)
 			return null;
-		return decorateConfiguredAgent(tryCreateConfiguredAgent(config, agentName), *ac);
+		return decorateConfiguredAgent(tryCreateConfiguredAgent(runtimeState.config, agentName), *ac);
 	}
 
 	/// Finalize pending task runtime state right before the first message starts it.
@@ -6799,7 +6794,7 @@ class App
 		{
 			auto context = ConfiguredNativeHistoryContext(record.agentName,
 				workspace, task.repoPath, false, TaskIsolationOverrides(task.overrides));
-			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
+			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		}
 		catch (Exception e)
 			return e.msg;
@@ -6825,7 +6820,7 @@ class App
 				? "This importable session offer is no longer produced by current configuration"
 				: "The imported session history is no longer available";
 		}
-		auto taskAgent = agentsByName.get(task.agentName, null);
+		auto taskAgent = runtimeState.registeredAgent(task.agentName);
 		if (taskAgent is null)
 			taskAgent = tryCreateConfiguredAppAgent(task.agentName);
 		if (taskAgent is null)
@@ -6859,7 +6854,7 @@ class App
 			taskList.publishAvailabilityChange(*td, taskLaunchAvailability(*td));
 			return;
 		}
-		agentsByName[td.agentName] = prepared.taskAgent;
+		runtimeState.adoptAgent(td.agentName, prepared.taskAgent);
 		auto access = prepared.access;
 		if (!access.isDriverServed)
 		{
@@ -6900,10 +6895,10 @@ class App
 	{
 		import std.datetime : Clock;
 
-		if (poolAllocator is null)
-			poolAllocator = new PoolAllocator;
+		if (runtimeState.poolAllocator is null)
+			runtimeState.poolAllocator = new PoolAllocator;
 		try
-			return poolAllocator.prepare(candidate.agents, Clock.currTime.toUnixTime);
+			return runtimeState.poolAllocator.prepare(candidate.agents, Clock.currTime.toUnixTime);
 		catch (Exception e)
 			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 	}
@@ -6926,12 +6921,12 @@ class App
 			pools = preparePools(candidate);
 			foreach (name, ref ac; candidate.agents)
 			{
-				auto existing = name in agentsByName;
+				auto existing = runtimeState.registeredAgent(name);
 				auto old = name in config.agents;
 				if (existing && old && old.driver.value == ac.driver.value
-					&& old.sandbox.env == ac.sandbox.env)
+					&& old.sandbox.env == cast(const(string[string])) ac.sandbox.env)
 				{
-					planned[name] = *existing;
+					planned[name] = existing;
 					reused ~= name;
 				}
 				else
@@ -6961,19 +6956,19 @@ class App
 		auto jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		const authLifetimeChanged = candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds();
 		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
-		config = candidate;
-		nativeHistoryEnv = historyEnv;
-		poolAllocator.commit(pools);
+		runtimeState.config = candidate;
+		runtimeState.nativeHistoryEnv = historyEnv;
+		runtimeState.poolAllocator.commit(pools);
 		if (jailChanged)
 			configureHeicConverter();
-		agentScopeHost_ = candidateHost;
+		runtimeState.agentScopeHost = candidateHost;
 		version (linux)
 		{
-			if (candidatePauseUnavailableReason != pauseUnavailableReason_)
+			if (candidatePauseUnavailableReason != runtimeState.pauseUnavailableReason_)
 			{
-				pauseUnavailableReason_ = candidatePauseUnavailableReason;
-				if (pauseUnavailableReason_.length)
-					infof("Agent scopes unavailable: %s", pauseUnavailableReason_);
+				runtimeState.pauseUnavailableReason_ = candidatePauseUnavailableReason;
+				if (runtimeState.pauseUnavailableReason_.length)
+					infof("Agent scopes unavailable: %s", runtimeState.pauseUnavailableReason_);
 				foreach (tid; tasks.byKey)
 					if (taskSessionRunner.sessionForTask(tid) !is null)
 						schedulePauseAvailability(tid);
@@ -6990,10 +6985,10 @@ class App
 
 		foreach (name; reused)
 		{
-			planned[name].setModelAliases(config.agents[name].model_aliases);
+			planned[name].setModelAliases(runtimeState.config.agents[name].model_aliases);
 			planned[name].setSystemKeyword(config.system_keyword);
 		}
-		agentsByName = planned;
+		runtimeState.replaceAgents(planned);
 		foreach (ref task; tasks)
 			configureHistoryDriver(task);
 		notices.set("config", Nullable!Notice.init);
@@ -7478,9 +7473,9 @@ class App
 				sandbox.env[k] = v;
 
 			auto driver = ac.driver.value;  // SetInfo: post-overlay always set
-			auto a = agentsByName.get(name, null);
+			auto a = runtimeState.registeredAgent(name);
 			if (a is null)
-				a = createConfiguredAppAgent(config, name);
+				a = createConfiguredAppAgent(runtimeState.config, name);
 
 			auto availability = AgentAvailability.unavailable;
 			string reason;
@@ -7566,7 +7561,7 @@ class App
 				driverSupportsEffort(agent.driver),
 				agent.supportsLiveModelChange,
 				models,
-				members,
+				members.dup,
 				Nullable!PoolStrategy(pool.pool.strategy),
 			);
 		}
@@ -7643,7 +7638,7 @@ version (unittest)
 
 			task.agentName = "claude";
 			task.agentSessionId = "idle-history";
-			fileAgent = app.agentsByName["claude"];
+			fileAgent = app.runtimeState.registeredAgent("claude");
 			fileProfile = NativeHistoryProfile(fileAgent.driver, root);
 			path = buildPath(root, "history.jsonl");
 			write(path, `{"type":"user","uuid":"prompt","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hello"}}` ~ "\n");

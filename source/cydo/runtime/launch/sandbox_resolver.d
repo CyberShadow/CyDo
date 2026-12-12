@@ -46,8 +46,8 @@ string cydoBinaryDir()
 
 /// Resolve declarations in built-in, global, configured-agent, and workspace
 /// order before applying task read-only and agent requirements.
-ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConfig,
-	SandboxConfig workspace, AgentSandboxConfig agent, string projectDir,
+ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig agentTypeConfig,
+	const SandboxConfig workspace, AgentSandboxConfig agent, string projectDir,
 	string wsRoot = "",
 	bool readOnly = false, TaskIsolationOverrides isolation = TaskIsolationOverrides.init,
 	const string[string] preparedEnv = null)
@@ -99,7 +99,7 @@ ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConf
 }
 
 /// Resolve sandbox for project discovery without an agent layer.
-ResolvedSandbox resolveSandboxForDiscovery(SandboxConfig global, SandboxConfig workspace,
+ResolvedSandbox resolveSandboxForDiscovery(const SandboxConfig global, const SandboxConfig workspace,
 	string wsRoot, string workspaceName)
 {
 	ResolvedSandbox result;
@@ -155,7 +155,7 @@ void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess ac
 }
 
 /// Resolve the namespace policy for server helpers, which have no workspace or agent.
-bool globalUsesBwrap(SandboxConfig global)
+bool globalUsesBwrap(const SandboxConfig global)
 {
 	ResolvedSandbox resolved;
 	resolveIsolationFlags(resolved, global, SandboxConfig.init);
@@ -554,8 +554,8 @@ void resolveGitIdentity(ref ResolvedSandbox result, string agentGitName, string 
 		result.gitEmail = workspaceGit.email;
 }
 
-package(cydo) void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConfig global,
-	SandboxConfig agentTypeConfig, SandboxConfig workspace, TaskIsolationOverrides isolation)
+package(cydo) void resolveIsolationFlags(ref ResolvedSandbox result, const SandboxConfig global,
+	const SandboxConfig agentTypeConfig, const SandboxConfig workspace, TaskIsolationOverrides isolation)
 {
 	static foreach (field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
 	{
@@ -568,8 +568,8 @@ package(cydo) void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConf
 	}
 }
 
-void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConfig global,
-	SandboxConfig workspace)
+void resolveIsolationFlags(ref ResolvedSandbox result, const SandboxConfig global,
+	const SandboxConfig workspace)
 {
 	result.isolate_filesystem = true;
 	result.isolate_processes = true;
@@ -639,7 +639,7 @@ package(cydo) string renderSandboxEnvValue(string raw, const string[string] host
 }
 
 /// Merge source env into destination (source wins on conflicts).
-void mergeEnv(ref string[string] dest, string[string] source)
+void mergeEnv(ref string[string] dest, const(string[string]) source)
 {
 	if (source is null)
 		return;

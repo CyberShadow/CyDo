@@ -206,7 +206,7 @@ unittest
 	app.taskSessionRunner.host_.usageAgentForSession = (int) => string.init;
 	app.taskSessionRunner.host_.agentForTask = &app.agentForTask;
 
-	app.agentsByName["target"] = app.agentsByName["claude"];
+	app.runtimeState.testAgentsByName["target"] = app.runtimeState.registeredAgent("claude");
 	auto before = app.capturePublishedTaskConfig();
 	assert(before[fixture.tid].usageAgent == "claude");
 	fixture.task.agentName = "target";
@@ -238,7 +238,7 @@ unittest
 		{
 		case "profile":
 			auto otherRoot = buildPath(root, "other-profile");
-			fixture.app.config.agents["target"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": otherRoot];
+			fixture.app.runtimeState.testConfig.agents["target"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": otherRoot];
 			details = ["Agent 'target' keeps native history in a different location."
 				~ "\nProposed location: " ~ otherRoot ~ "\nSession location: " ~ fixture.profileRoot];
 			break;
@@ -247,11 +247,11 @@ unittest
 			details = ["same driver", "claude", "codex"];
 			break;
 		case "policy":
-			fixture.app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
+			fixture.app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
 			details = ["cannot use agent 'target'", "allowed agents: [claude]"];
 			break;
 		case "orphan":
-			fixture.app.config.agents.remove("claude");
+			fixture.app.runtimeState.testConfig.agents.remove("claude");
 			details = ["'claude' is no longer configured"];
 			break;
 		case "missing":
@@ -281,8 +281,8 @@ unittest
 	fixture.task.firstSubmissionAccepted = false;
 	fixture.task.overrides.effort = "high";
 	fixture.app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
-	fixture.app.config.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
-	fixture.app.agentsByName["test"] = new TestCopilotPromptAgent;
+	fixture.app.runtimeState.testConfig.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
+	fixture.app.runtimeState.testAgentsByName["test"] = new TestCopilotPromptAgent;
 	auto request = fixture.changeAgent("test");
 	fixture.send(request);
 	assert(fixture.base.socket.sent.length == 2);
@@ -304,8 +304,8 @@ unittest
 	auto fixture = new AgentChangeFixture(root);
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": fixture.profileRoot]);
-	fixture.app.config.agents["claude"].sandbox.env = ["HOME": root];
-	fixture.app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	fixture.app.runtimeState.testConfig.agents["claude"].sandbox.env = ["HOME": root];
+	fixture.app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	fixture.writeTranscript();
 	assert(fixture.app.resolveTaskHistory(fixture.tid).requireAccess().path == fixture.transcript);
 
@@ -355,7 +355,7 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	task.agentSessionId = "source";
-	auto agent = app.agentsByName["claude"];
+	auto agent = app.runtimeState.registeredAgent("claude");
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "source", path);
 	auto resolveHistory = (int) => TaskHistoryResolution.access(access);
 	fixture.resolveHistoryWith(resolveHistory);
@@ -385,7 +385,7 @@ unittest
 		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
-	app.config.workspaces = [];
+	app.runtimeState.testConfig.workspaces = [];
 	auto beforeFork = app.persistence.loadTasks().length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
 	auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
@@ -423,7 +423,7 @@ unittest
 	task.needsAttention = true;
 	app.persistence.setStatus(tid, "completed");
 	app.persistence.setNeedsAttention(tid, true);
-	app.config.workspaces = [];
+	app.runtimeState.testConfig.workspaces = [];
 	app.taskSessionRunner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
 		taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
 	));
@@ -560,7 +560,7 @@ unittest
 	auto sharedBody = render(MemoryKiller.kernelSharedLimit);
 	assert(sharedBody.canFind(sharedLimit ~ " or the machine's memory"));
 	assert(sharedBody.canFind("killed for memory 1 time(s)"));
-	auto total = &app.config.total_agent_memory.max;
+	auto total = &app.runtimeState.testConfig.total_agent_memory.max;
 	*total = typeof(*total)(MemorySize.fromString("2G"), true);
 	auto base = render(MemoryKiller.kernelSharedLimit);
 	assert(base.canFind(sharedLimit ~ " (2G)"));
@@ -738,10 +738,10 @@ user_entry_points:
   no_effort: {task_type: no_effort, description: No effort, prompt_template: prompts/blank.md}
   different_prompt: {task_type: no_effort, description: Different prompt, prompt_template: prompts/isolated.md}
 YAML");
-	app.config.default_agent = "claude";
-	app.config.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
-	app.agentsByName["copilot"] = new TestCopilotPromptAgent;
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path,
+	app.runtimeState.testConfig.default_agent = "claude";
+	app.runtimeState.testConfig.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	app.runtimeState.testAgentsByName["copilot"] = new TestCopilotPromptAgent;
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path,
 		allowed_agents: SetInfo!(string[])(["claude"], true))];
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
 		definitions, name => agentMembers(app.config, name));
@@ -797,14 +797,14 @@ YAML");
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.agentName == "claude" && task.entryPoint == "empty_default");
 
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["claude", "test"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude", "test"], true);
 	request.entry_point = "empty_intersection";
 	request.correlation_id = "redefault-disallowed-agent";
 	app.handleWsMessage(fixture.socket, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.agentName == "test" && task.entryPoint == "empty_intersection");
 
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
 	request = WsMessage(type: "set_agent_name", tid: task.tid, agent_name: "test",
 		correlation_id: "reject-disallowed-noop");
 	app.handleWsMessage(fixture.socket, toJson(request));
@@ -822,10 +822,10 @@ YAML");
 
 	task.overrides.effort = "high";
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
 	request = WsMessage(type: "set_entry_point", tid: task.tid, entry_point: "no_effort",
 		correlation_id: "redefault-and-drop-effort");
-	app.config.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	task.overrides.prompt_template = "Stored prompt";
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	app.handleWsMessage(fixture.socket, toJson(request));
@@ -848,7 +848,7 @@ YAML");
 	assert(stored.agentName == "copilot" && stored.entryPoint == "no_effort" && stored.taskType == "no_effort");
 	assert(jsonParse!TaskOverrides(stored.overrides).effort.isNull && task.overrides.effort.isNull);
 	auto destination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("no_effort");
-	assert(TaskSessionRunner.resolveTaskModel(task.workspace, task.agentName, app.agentsByName["copilot"], *destination, task.overrides).effort.length == 0);
+	assert(TaskSessionRunner.resolveTaskModel(task.workspace, task.agentName, app.runtimeState.registeredAgent("copilot"), *destination, task.overrides).effort.length == 0);
 	fixture.socket.sent = null;
 	auto draftDestination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default");
 	auto previousDefault = draftDestination.agent;
@@ -870,7 +870,7 @@ YAML");
 	assert(omitted.selection_overrides.isNull && !reset.selection_overrides.isNull
 		&& reset.selection_overrides.get == TaskOverrides.init
 		&& effort.selection_overrides.get.effort.get == "high");
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
 
 	WsMessage select(string entry, string agent = null,
 		Nullable!TaskOverrides overrides = Nullable!TaskOverrides.init)
@@ -924,7 +924,7 @@ YAML");
 	task.overrides.isolate_environment = false;
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select("empty_intersection", "test"), "test", "high", publishes: false);
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
 	checkSelection(select("empty_intersection", "test"), null, null, "cannot use agent", "agent");
 
 	checkSelection(select("no_effort"), null, null, "sandbox.allow_privileged_task_overrides", "isolate_environment");
@@ -959,7 +959,7 @@ YAML");
 
 	// The catalog can retarget the saved entry without changing its name.
 	app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort").task_type = "empty_intersection";
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
 	checkSelection(select(null, null, effort.selection_overrides), "copilot", null,
 		noticePart: "Reset overrides: Effort", publishes: false);
 	checkSelection(select(null, "copilot"), "copilot", null, publishes: false);
@@ -993,9 +993,9 @@ YAML");
 	checkSelection(select("empty_intersection", "test"), "test", null);
 
 	// Same-driver stopped switches validate the candidate against the saved prompt.
-	app.config.agents["limited"] = app.config.agents["test"];
-	app.config.agents["limited"].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
-	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "limited"], true);
+	app.runtimeState.testConfig.agents["limited"] = app.runtimeState.testConfig.agents["test"];
+	app.runtimeState.testConfig.agents["limited"].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "limited"], true);
 	app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_intersection").allowed_agents = SetInfo!(string[])(["test", "limited"], true);
 	task.overrides.system_prompt_template = "Stored system prompt";
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
@@ -1241,7 +1241,7 @@ unittest
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	configureTestPool(fixture, PoolStrategy.round_robin);
-	app.agentsByName["claude"].setModelAliases([
+	app.runtimeState.registeredAgent("claude").setModelAliases([
 		"small": ModelSpec(ModelSpecFields("haiku", "low")),
 		"pool-preview": ModelSpec(ModelSpecFields("opus", "high")),
 	]);
@@ -1304,7 +1304,7 @@ unittest // Pool model defaults and browser creation validate every member witho
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	configureTestPool(fixture, PoolStrategy.round_robin);
-	app.agentsByName["claude"].setModelAliases([
+	app.runtimeState.registeredAgent("claude").setModelAliases([
 		"large": ModelSpec(ModelSpecFields("opus")),
 		"invalid-for-target": ModelSpec(ModelSpecFields("sonnet", "high")),
 	]);
@@ -1454,8 +1454,8 @@ unittest
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	fixture.task.agentName = "pool";
 	fixture.task.agentSessionId = null;
-	fixture.app.config.agents["claude"].permissions.policy = SetInfo!string("deny");
-	fixture.app.config.agents["target"].permissions.policy = SetInfo!string("allow");
+	fixture.app.runtimeState.testConfig.agents["claude"].permissions.policy = SetInfo!string("deny");
+	fixture.app.runtimeState.testConfig.agents["target"].permissions.policy = SetInfo!string("allow");
 
 	auto selected = fixture.app.taskAgent(fixture.task);
 	assert(selected.name.state == TaskAgentState.unallocatedPool && selected.name.configured == "claude");
@@ -1468,8 +1468,8 @@ unittest
 		taskTypeCatalog: app.taskTypeCatalog,
 		getTask: (int tid) => tid in app.tasks,
 		taskAgent: &app.taskAgent,
-		currentConfig: () => &app.config,
-		currentAgentScopeHost: () => app.agentScopeHost_,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 		usageAgentForSession: (int tid) => string.init,
 	));
 	assert(usageRunner.usageAgentForTask(fixture.tid) is null);
@@ -1480,10 +1480,10 @@ unittest
 
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.agent.drivers.pi : PiAgent;
-	app.config.agents["copilot"] = app.config.agents["claude"];
-	app.config.agents["pi"] = app.config.agents["claude"];
-	app.agentsByName["copilot"] = new CopilotAgent;
-	app.agentsByName["pi"] = new PiAgent;
+	app.runtimeState.testConfig.agents["copilot"] = app.runtimeState.testConfig.agents["claude"];
+	app.runtimeState.testConfig.agents["pi"] = app.runtimeState.testConfig.agents["claude"];
+	app.runtimeState.testAgentsByName["copilot"] = new CopilotAgent;
+	app.runtimeState.testAgentsByName["pi"] = new PiAgent;
 	foreach (name; ["copilot", "pi"])
 	{
 		fixture.task.agentName = name;
@@ -1519,7 +1519,7 @@ unittest
 	fixture.task.agentSessionId = null;
 	fixture.task.firstSubmissionAccepted = true;
 	fixture.task.status = TaskStatus.failed;
-	fixture.app.config.agents.pools.remove("pool");
+	fixture.app.runtimeState.testConfig.agents.pools.remove("pool");
 
 	auto request = fixture.changeAgent("target");
 	fixture.base.socket.sent = null;
@@ -1619,7 +1619,7 @@ unittest
 	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
 	assert(app.taskAlive(fixture.tid));
 
-	app.config.agents.remove("test");
+	app.runtimeState.testConfig.agents.remove("test");
 	auto second = testBrowserSubmission(fixture.tid, "send before the first receipt",
 		"00000000-0000-4000-8000-00000000007a");
 	app.handleUserMessage(fixture.socket, second);
@@ -1854,7 +1854,7 @@ unittest
 	auto f = new CodexChildRouteFixture(ownerThread);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
@@ -1939,7 +1939,7 @@ unittest
 	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
@@ -2130,17 +2130,17 @@ unittest
 	ownerTask.overrides.effort = "high";
 	const ownerOverrides = toJson(ownerTask.overrides);
 	app.persistence.setOverrides(owner, ownerOverrides);
-	app.agentsByName["test"] = f.agent;
+	app.runtimeState.testAgentsByName["test"] = f.agent;
 	auto root = buildPath(scratch.path, "codex-profile");
-	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root;
+	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root;
 	auto profile = NativeHistoryProfile(AgentDriver.codex, root);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
 		taskAgent: &app.taskAgent,
-		currentConfig: () => &app.config,
-		currentAgentScopeHost: () => app.agentScopeHost_,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 		taskTypeCatalog: app.taskTypeCatalog,
 		publishTaskSnapshot: (int) {},
 	));
@@ -2215,7 +2215,7 @@ unittest
 	auto before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
 	assert(historyReady !is null && fixture.socket.sent.length == before);
-	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
+	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
 	assert(!app.currentTaskCapabilities(*task).fork);
 	historyReady();
 	assert(fixture.socket.sent.length == before + 1);
@@ -2225,7 +2225,7 @@ unittest
 	assert(!refusal.isNull && refusal.get == TaskRefusal.Kind.destination);
 	assert(forkTid == 0 && f.connection.sentMessages.length == 0);
 
-	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root;
+	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root;
 	historyReady = null;
 	before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
@@ -2267,7 +2267,7 @@ unittest
 	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
@@ -2525,15 +2525,15 @@ unittest
 		task.agentName = "claude";
 		task.agentSessionId = "native";
 		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
-		runner.binding.agent = app.agentsByName["claude"];
+		runner.binding.agent = app.runtimeState.registeredAgent("claude");
 		auto permissions = new PermissionQueueTest(3600.seconds, false);
 		assert(fixture.tid == permissions.tid);
 		permissions.request("pending-permission");
 		app.workflowTools = permissions.backend;
 
-		app.config.agents.remove("claude");
+		app.runtimeState.testConfig.agents.remove("claude");
 		if (pool)
-			app.config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["test"], PoolStrategy.round_robin));
+			app.runtimeState.testConfig.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["test"], PoolStrategy.round_robin));
 		auto reason = app.taskAgent(task).name.unavailable;
 		assert(reason.length > 0);
 		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
@@ -2567,13 +2567,13 @@ unittest
 	auto task = &app.tasks[tid];
 	auto runner = app.taskSessionRunner;
 	runner.sessions_.remove(tid);
-	app.config.workspaces = [WorkspaceConfig("local", scratch.path)];
-	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
-	app.config.sandbox = SandboxConfig(
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig("local", scratch.path)];
+	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
+	app.runtimeState.testConfig.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
 		isolate_environment: SetInfo!bool(false));
-	app.config.sandbox.env["HOME"] = scratch.path;
+	app.runtimeState.testConfig.sandbox.env["HOME"] = scratch.path;
 	auto access = app.resolveTaskHistory(tid).requireAccess();
 	assert(access.profile.root == scratch.path);
 	auto cap = app.currentTaskCapabilities(*task);
@@ -2600,8 +2600,8 @@ unittest
 		if (allowsOperation(entry.boundary, entry.opensConversation, operations, HistoryOperation.fork))
 			anchor = entry.boundary.anchor;
 	assert(anchor.length > 0);
-	auto workspaces = app.config.workspaces;
-	app.config.workspaces = [];
+	auto workspaces = app.runtimeState.testConfig.workspaces;
+	app.runtimeState.testConfig.workspaces = [];
 	cap = app.currentTaskCapabilities(*task);
 	assert(!cap.fork && !cap.undo);
 	foreach (command; ["fork_task", "undo_task"])
@@ -2613,7 +2613,7 @@ unittest
 		assert(error.message == prefix ~ "Configured native history workspace was deleted or is unknown: local");
 	}
 	assert(child == 0);
-	app.config.workspaces = workspaces;
+	app.runtimeState.testConfig.workspaces = workspaces;
 	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "fork_task", tid: tid, anchor: anchor)));
 	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
@@ -2723,8 +2723,8 @@ unittest
 		{
 			final switch (chosen)
 			{
-			case AgentDriver.claude: return app.agentsByName["claude"];
-			case AgentDriver.codex: return app.agentsByName["test"];
+			case AgentDriver.claude: return app.runtimeState.registeredAgent("claude");
+			case AgentDriver.codex: return app.runtimeState.registeredAgent("test");
 			case AgentDriver.copilot: return new CopilotAgent;
 			case AgentDriver.agy:
 			case AgentDriver.pi: assert(false);
@@ -2736,11 +2736,11 @@ unittest
 		config.sandbox.env[configured.nativeHistoryRule.profileEnvName] = configuredRoot;
 		const removed = change == Alias.removed || change == Alias.unboundRemoved;
 		if (change == Alias.pool)
-			app.config.agents.pools["matrix"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+			app.runtimeState.testConfig.agents.pools["matrix"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
 		else if (!removed)
 		{
-			app.config.agents["matrix"] = config;
-			app.agentsByName["matrix"] = configured;
+			app.runtimeState.testConfig.agents["matrix"] = config;
+			app.runtimeState.testAgentsByName["matrix"] = configured;
 		}
 
 		auto mapped = mapping != Mapping.unmapped;
@@ -2767,14 +2767,14 @@ unittest
 		task.status = change == Alias.unboundRemoved ? TaskStatus.pending
 			: mapping == Mapping.busy ? TaskStatus.active : TaskStatus.completed;
 		if (change == Alias.workspaceRemoved)
-			app.config.workspaces = [];
+			app.runtimeState.testConfig.workspaces = [];
 		if (change == Alias.worktreeConflict)
 		{
 			task.worktreeTid = tid;
 			task.overrides.read_only = false;
 		}
 		if (change == Alias.workspaceIneligible)
-			app.config.workspaces[0].root = scratch.sub("new-root");
+			app.runtimeState.testConfig.workspaces[0].root = scratch.sub("new-root");
 		if (change == Alias.projectIneligible)
 			task.projectPath = dirName(scratch.path);
 		auto runner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(

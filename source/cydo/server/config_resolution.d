@@ -297,7 +297,7 @@ unittest
 
 	auto resolved = resolveConfiguredAgent(config, "claude");
 	auto agent = createAgentByDriver(resolved.driver);
-	agent.setModelAliases(resolved.config.model_aliases);
+	agent.setModelAliases(config.agents[resolved.name].model_aliases);
 
 	auto configured = agent.resolveModelSpec("large");
 	assert(configured.model == "custom-model");

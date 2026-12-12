@@ -222,8 +222,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: projectScratch.path)];
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: projectScratch.path)];
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => [name]);
@@ -360,12 +360,12 @@ unittest
 	auto saved = task.overrides;
 	task.overrides.isolate_environment = false;
 	app.persistence.setOverrides(tid, toJson(task.overrides));
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 	auto refusal = privilegedTaskOverrideError(task.overrides, task.agentName, task.workspace, false,
 		usesPromptTemplate: false);
 	assert(refusal.length > 0);
 	unchanged(request, refusal);
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	task.overrides = saved;
 	app.persistence.setOverrides(tid, toJson(saved));
 
@@ -374,7 +374,7 @@ unittest
 
 	auto destinationType = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath)
 		.byName(request.task_type);
-	auto workspaceConfig = &app.config.workspaces[0];
+	auto workspaceConfig = &app.runtimeState.testConfig.workspaces[0];
 	destinationType.allowed_agents = SetInfo!(string[])(["test"], true);
 	workspaceConfig.allowed_agents = SetInfo!(string[])(["claude"], true);
 	unchanged(request,
@@ -415,7 +415,7 @@ unittest
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto defs = repositoryTestPath("defs");
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
@@ -503,8 +503,8 @@ unittest // A deferred first submission uses the override after its type and ent
 	task.description = "";
 	task.firstSubmissionAccepted = false;
 	auto app = fixture.app;
-	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/cydo-prompt-override/{{ tid }}"),
@@ -562,17 +562,17 @@ unittest // A read-only task can yield after its workspace is removed.
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskAgent: &app.taskAgent,
 		taskTypeCatalog: app.taskTypeCatalog,
-		currentConfig: () => &app.config,
+		currentConfig: () => &app.runtimeState.testConfig(),
 	));
-	app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
+	app.runtimeState.testConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 	enum tid = 41;
 	app.tasks[tid] = TaskData(tid, "local", root);
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	task.taskType = "reader";
 	task.worktreeTid = 42;
-	app.config.workspaces = [];
+	app.runtimeState.testConfig.workspaces = [];
 
 	auto inherited = app.taskTypeCatalog.getTaskTypesForProject(root).byName("reader");
 	assert(inherited && inherited.read_only);
@@ -968,7 +968,7 @@ unittest
 
 	auto scratch = TestDir("pi-picker");
 	auto app = new App(scratch.path);
-	resolveConfig(app.config);
+	resolveConfig(app.runtimeState.testConfig);
 	foreach (overridePath; [null, buildPath(scratch.path, "missing-pi")])
 	{
 		auto missing = ScopedEnv(["CYDO_PI_BIN": overridePath, "PATH": scratch.path]);
@@ -1060,13 +1060,13 @@ unittest
 	enum reason = "This agent is disabled by configuration";
 	auto scratch = TestDir("agent-availability");
 	auto app = new App(scratch.path);
-	resolveConfig(app.config);
-	app.config.agents["blocked"] = app.config.agents["claude"];
-	app.config.agents["blocked"].sandbox.env = [
+	resolveConfig(app.runtimeState.testConfig);
+	app.runtimeState.testConfig.agents["blocked"] = app.runtimeState.testConfig.agents["claude"];
+	app.runtimeState.testConfig.agents["blocked"].sandbox.env = [
 		"CYDO_TEST_AGENT_UNAVAILABLE_REASON": "{{ env.CYDO_TEST_AVAILABILITY_MESSAGE }}",
 	];
-	app.agentsByName["blocked"] = new AvailabilityTestAgent;
-	app.config.agents.pools["rotation"] = AgentPoolConfig(null,
+	app.runtimeState.testAgentsByName["blocked"] = new AvailabilityTestAgent;
+	app.runtimeState.testConfig.agents.pools["rotation"] = AgentPoolConfig(null,
 		PoolSpec(["blocked", "claude"], PoolStrategy.round_robin));
 	auto env = ScopedEnv([
 		"CYDO_TEST_AVAILABILITY_MESSAGE": reason,
@@ -1224,8 +1224,8 @@ unittest
 			agent.registerHistoryPath("session", journal, profile);
 			app.tasks[tid].agentSessionId = "session";
 			app.tasks[tid].agentName = "pi";
-			app.config.agents["pi"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.pi, true));
-			app.agentsByName["pi"] = agent;
+			app.runtimeState.testConfig.agents["pi"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.pi, true));
+			app.runtimeState.testAgentsByName["pi"] = agent;
 			auto host = TaskSessionRunnerHost(
 				getTask: (int lookupTid) => lookupTid in app.tasks,
 				taskTypeCatalog: app.taskTypeCatalog,
@@ -1434,7 +1434,7 @@ unittest
 		auto task = &app.tasks[tid];
 		task.agentName = supported ? "claude" : "copilot";
 		if (!supported)
-			app.config.agents["copilot"] = AgentConfig(
+			app.runtimeState.testConfig.agents["copilot"] = AgentConfig(
 				driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
 
 		auto session = new GatedModelChangeSession;
@@ -1539,7 +1539,7 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	task.taskType = "source-mode";
 	assert(runner.resolveTaskModel(task).model == "model-a");
 
@@ -1584,7 +1584,7 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	task.taskType = "current-mode";
 	assert(runner.resolveTaskModel(task).model == "model-a");
 
@@ -1636,7 +1636,7 @@ unittest
 		~ "  destination-mode:\n    model_class: alias-high\n");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
-	app.agentsByName["claude"].setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
+	app.runtimeState.registeredAgent("claude").setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
 	auto session = new GatedModelChangeSession;
 	auto runner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
@@ -1645,7 +1645,7 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
+		fixture.app.runtimeState.registeredAgent("claude");
 	task.taskType = "destination-mode";
 	assert(runner.resolveTaskModel(task).effort == "high");
 
@@ -1700,7 +1700,7 @@ unittest
 			taskTypeCatalog: app.taskTypeCatalog));
 	task.agentName = "test";
 	task.taskType = "fallback-mode";
-	app.agentsByName["test"].setModelAliases(["with-effort": ModelSpec(ModelSpecFields("resolved", "high"))]);
+	app.runtimeState.registeredAgent("test").setModelAliases(["with-effort": ModelSpec(ModelSpecFields("resolved", "high"))]);
 	assert(app.taskSessionRunner.resolveTaskModel(task).model is null);
 
 	void apply(string id, TaskOverrides overrides, ModelChange expected)
@@ -1751,8 +1751,8 @@ unittest
 		auto task = &app.tasks[tid];
 		task.agentName = "claude";
 		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
-		app.agentsByName["claude"].setModelAliases([
+			fixture.app.runtimeState.registeredAgent("claude");
+		app.runtimeState.registeredAgent("claude").setModelAliases([
 			"bad-alias": ModelSpec(ModelSpecFields("some-model", "invalid-effort-probe")),
 		]);
 		auto session = new GatedModelChangeSession;
@@ -1795,8 +1795,8 @@ unittest
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-	app.agentsByName["claude"].setModelAliases([
+		fixture.app.runtimeState.registeredAgent("claude");
+	app.runtimeState.registeredAgent("claude").setModelAliases([
 		"padded-effort": ModelSpec(ModelSpecFields("some-model", " low ")),
 	]);
 	auto session = new GatedModelChangeSession;

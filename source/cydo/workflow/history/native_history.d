@@ -96,13 +96,13 @@ unittest
 
 private struct NativeHistoryConfigLayers
 {
-	SandboxConfig agent;
-	SandboxConfig workspace;
+	const SandboxConfig agent;
+	const SandboxConfig workspace;
 	string workspaceRoot;
 	NativeHistoryRule rule;
 }
 
-private NativeHistoryConfigLayers nativeHistoryConfigLayers(ref CydoConfig config, Agent agent,
+private NativeHistoryConfigLayers nativeHistoryConfigLayers(const ref CydoConfig config, Agent agent,
 	const ref ConfiguredNativeHistoryContext context)
 {
 	enforce(agent !is null,
@@ -112,28 +112,26 @@ private NativeHistoryConfigLayers nativeHistoryConfigLayers(ref CydoConfig confi
 		"Configured native history agent driver does not match supplied Agent: "
 		~ context.agentName);
 
-	NativeHistoryConfigLayers layers;
-	layers.agent = configured.config.sandbox;
+	const SandboxConfig defaultWorkspaceSandbox;
+	const(SandboxConfig)* workspaceSandbox = &defaultWorkspaceSandbox;
+	string workspaceRoot;
 	if (context.workspaceName.length > 0)
 	{
-		bool foundWorkspace;
 		foreach (ref workspace; config.workspaces)
 			if (workspace.name == context.workspaceName)
 			{
-				layers.workspace = workspace.sandbox;
-				layers.workspaceRoot = workspace.root;
-				foundWorkspace = true;
+				workspaceSandbox = &workspace.sandbox;
+				workspaceRoot = workspace.root;
 				break;
 			}
-		enforce(foundWorkspace,
-			"Configured native history workspace was deleted or is unknown: "
-			~ context.workspaceName);
+		enforce(workspaceSandbox != &defaultWorkspaceSandbox,
+			"Configured native history workspace was deleted or is unknown: " ~ context.workspaceName);
 	}
 
-	layers.rule = agent.nativeHistoryRule;
-	enforce(layers.rule.driver == configured.driver,
+	auto rule = agent.nativeHistoryRule;
+	enforce(rule.driver == configured.driver,
 		"Configured native history rule driver does not match the configured Agent: " ~ context.agentName);
-	return layers;
+	return NativeHistoryConfigLayers(configured.config.sandbox, *workspaceSandbox, workspaceRoot, rule);
 }
 
 /// Render only profile inputs when a runtime config is accepted. Templates
@@ -157,7 +155,7 @@ private:
 	immutable(Value)[Key] values;
 
 public:
-	this(ref CydoConfig config, Agent[string] agents)
+	this(const ref CydoConfig config, Agent[string] agents)
 	{
 		bool[string] keys = ["HOME": true];
 		foreach (agent; agents)
@@ -187,7 +185,7 @@ public:
 		values = cast(typeof(values)) rendered;
 	}
 
-	NativeHistoryProfile resolve(ref CydoConfig config, Agent agent,
+	NativeHistoryProfile resolve(const ref CydoConfig config, Agent agent,
 		const ref ConfiguredNativeHistoryContext context) const
 	{
 		auto layers = nativeHistoryConfigLayers(config, agent, context);
@@ -198,7 +196,7 @@ public:
 	}
 
 private:
-	string[string] effectiveValues(ref CydoConfig config, const ref NativeHistoryConfigLayers layers,
+	string[string] effectiveValues(const ref CydoConfig config, const ref NativeHistoryConfigLayers layers,
 		const ref ConfiguredNativeHistoryContext context) const
 	{
 		string[string] result;
@@ -229,7 +227,7 @@ private:
 }
 
 ResolvedNativeHistoryContext resolveNativeHistoryContext(
-	ref CydoConfig config,
+	const ref CydoConfig config,
 	Agent agent,
 	const ref ConfiguredNativeHistoryContext context, Nullable!AgentScopeHost scopeHost,
 	RuntimeDirBase runtimeBase, const(PreparedNativeHistoryEnv)* prepared = null)

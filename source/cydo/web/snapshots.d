@@ -233,7 +233,7 @@ string buildTaskTypesList(
 	UserEntryPointDef[] entryPoints,
 	string defaultTaskType,
 	string workspace,
-	ref CydoConfig config,
+	const ref CydoConfig config,
 	out string[] agentErrors,
 	TaskSettingsDefaultsScope settingsDefaults = null,
 )
@@ -254,7 +254,7 @@ string buildTaskTypesListForProject(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
 	string workspace,
-	ref CydoConfig config,
+	const ref CydoConfig config,
 	out string[] agentErrors,
 	TaskSettingsDefaultsScope settingsDefaults = null,
 )
@@ -409,7 +409,7 @@ private EntryPointEntry[] buildEntryPointEntries(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
 	string workspace,
-	ref CydoConfig config,
+	const ref CydoConfig config,
 	TaskSettingsDefaultsScope settingsDefaults,
 	out TypeInfoEntry[] typeInfo,
 	out string[] agentErrors,

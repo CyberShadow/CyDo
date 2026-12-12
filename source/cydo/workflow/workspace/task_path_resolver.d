@@ -15,7 +15,7 @@ package(cydo):
 struct TaskPathResolverHost
 {
 	TaskData* delegate(int tid) getTask;
-	WorkspaceConfig[] delegate() workspaces;
+	const(WorkspaceConfig)[] delegate() workspaces;
 	PromptTemplate delegate() taskDirTemplate;
 	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 }
