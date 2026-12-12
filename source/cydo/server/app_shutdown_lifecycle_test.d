@@ -190,7 +190,7 @@ unittest
 unittest
 {
 	assert(App.isCompactionReminderTriggerRaw(
-		`{"params":{"item":{"type":"contextCompaction"}},"method":"item\/started"}`));
+		`{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a24512-06b9-7391-9af3-f4e3cbe00cad","startedAtMs":1796455139001,"completedAtMs":null},"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turnId":"01a24512-06b2-7453-a457-14cf5b60f71d","startedAtMs":1796455139001},"emittedAtMs":1796455139001}`));
 	assert(!App.isCompactionReminderTriggerRaw(
 		`{"method":"item/started","params":{"item":{"type":"commandExecution","input":{"type":"contextCompaction"}}}}`));
 	assert(!App.isCompactionReminderTriggerRaw(

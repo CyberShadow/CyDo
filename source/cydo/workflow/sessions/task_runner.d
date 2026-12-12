@@ -9187,7 +9187,7 @@ unittest
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
 	import cydo.agent.contract : DriverHistory, HistoryTarget, RawHistorySource;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture, SO;
-	import cydo.agent.drivers.codex.rpc : Turn, TurnCompletedParams, TurnRef, TurnStartedParams;
+	import cydo.agent.drivers.codex.rpc : TurnCompletedParams;
 	import cydo.domain.tasks.model : TaskData;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.agent.contract : TaskHistoryResolution;
@@ -9251,9 +9251,11 @@ unittest
 	assert(reads == 1 && opens == 1 && f.connection.sentMessages.length == 0);
 	assert(task.history.isLoaded && !task.history.needsResourceRecheck && task.history.length == 0);
 
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("next"))).ignoreResult();
+	f.connection.receiveNotification(
+		`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"next","rootTurnId":"next","items":[],"itemsView":"notLoaded","status":"inProgress"}}}`);
 	f.connection.receiveNotification(`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"idle"}}}`);
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("next", "completed"))).ignoreResult();
+	f.connection.receiveNotification(
+		`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"next","rootTurnId":"next","items":[],"itemsView":"summary","status":"completed"}}}`);
 	pipeline.whenHistoryLoaded(tid, () { ++opens; });
 	drainNextTicks();
 	assert(reads == 1 && opens == 2 && f.connection.sentMessages.length == 0);

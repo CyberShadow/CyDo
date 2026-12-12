@@ -8,6 +8,7 @@ import std.typecons : Nullable;
 import ae.net.jsonrpc.binding : RPCFlatten;
 import ae.utils.json : JSONExtras, JSONFragment, JSONOptional, JSONPartial, JSONRequired,
 	jsonParse, toJson;
+import ae.utils.jsonrpc : JsonRpcRequest;
 import ae.utils.serialization.json : JSONName;
 import ae.utils.serialization.store : SerializedObject;
 
@@ -805,4 +806,11 @@ unittest
 struct AccountRateLimitsUpdatedParams
 {
 	@JSONRequired CodexRateLimitSnapshot rateLimits;
+}
+
+version (unittest) package JsonRpcRequest codexWireRequest(string line)
+{
+	auto request = jsonParse!JsonRpcRequest(line);
+	request.source = line;
+	return request;
 }

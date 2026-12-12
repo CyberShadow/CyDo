@@ -10,7 +10,6 @@ import std.exception : enforce;
 import std.logger : tracef, warningf;
 import std.typecons : Nullable;
 
-import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -41,7 +40,7 @@ class AppServerProcess : NativeRunHost
 	private SandboxInitLaunch launch;
 	private AgentProcess process;
 	private AgentRpcCodec codec;
-	private JsonRpcDispatcher!ICodexServer serverDispatcher;
+	private CodexServerRouter router;
 	private enum Retirement { transport, startupFailure, shutdown, kill }
 	private Retirement retirement_;
 	private bool exitQueued_;
@@ -380,7 +379,7 @@ class AppServerProcess : NativeRunHost
 	private void installDispatcher()
 	{
 		// Dispatcher for incoming notifications/requests from Codex.
-		serverDispatcher = jsonRpcDispatcher!ICodexServer(makeRouter());
+		router = makeRouter();
 		codec.handleRequest = &handleServerRequest;
 	}
 
@@ -395,14 +394,14 @@ class AppServerProcess : NativeRunHost
 	{
 		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
 			return resolve(JsonRpcResponse.init);
-		return serverDispatcher.dispatch(request).then((JsonRpcResponse resp) {
+		return router.dispatch(request).then((JsonRpcResponse resp) {
 			if (resp.isError)
 			{
 				auto error = resp.error.get;
 				if (error.code == JsonRpcErrorCode.methodNotFound)
 				{
 					auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method),
-						serializeRequest(request));
+						request.source);
 					emitForRequest(request, tev);
 				}
 				else
@@ -450,15 +449,6 @@ class AppServerProcess : NativeRunHost
 		}
 	}
 
-	private static string serializeRequest(JsonRpcRequest request)
-	{
-		auto raw = `{"jsonrpc":` ~ toJson(request.jsonrpc) ~ `,"method":` ~ toJson(request.method)
-			~ `,"params":` ~ (request.params ? request.params.toJson() : "null");
-		if (!request.isNotification)
-			raw ~= `,"id":` ~ request.id.toJson();
-		return raw ~ "}";
-	}
-
 	private static TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpcError error)
 	{
 		TaskDiagnosticEvent event;
@@ -470,7 +460,7 @@ class AppServerProcess : NativeRunHost
 			~ "): " ~ markdownLiteral(error.message);
 		if (!request.isNotification)
 			event.body ~= "\n\nCyDo returned this error to Codex.";
-		return TranslatedEvent(toJson(event), serializeRequest(request));
+		return TranslatedEvent(toJson(event), request.source);
 	}
 
 	package(cydo) void confirmedExit(int status)
@@ -1149,8 +1139,8 @@ unittest
 	{
 		mineEvents = null;
 		otherEvents = null;
-		auto request = jsonParse!JsonRpcRequest(
-			`{"jsonrpc":"2.0","method":` ~ toJson(method) ~ `,"params":` ~ params ~ `}`);
+		auto line = `{"method":` ~ toJson(method) ~ `,"params":` ~ params ~ `,"emittedAtMs":1}`;
+		auto request = codexWireRequest(line);
 		bool handled;
 		server.handleServerRequest(request).then((JsonRpcResponse response) {
 			assert(response.isError && response.error.get.code == JsonRpcErrorCode.methodNotFound);
@@ -1161,7 +1151,7 @@ unittest
 		assert(handled, params);
 		assert(mineEvents.length == 1 && otherEvents.length == otherCount, params);
 		assert(jsonParse!SO(mineEvents[0].translated)["type"].deserializeTo!string == "agent/unrecognized");
-		assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).method == method);
+		assert(mineEvents[0].raw == line);
 		foreach (event; otherEvents)
 			assert(jsonParse!SO(event.translated)["type"].deserializeTo!string == "agent/unrecognized");
 	}
@@ -1219,8 +1209,8 @@ unittest
 	}
 
 	enum returnedToCodex = "returned this error to Codex";
-	auto malformed = jsonParse!JsonRpcRequest(
-		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"mine","item":"x"}}`);
+	enum malformedLine = `{"method":"item/completed","params":{"threadId":"mine","item":"x"},"emittedAtMs":1}`;
+	auto malformed = codexWireRequest(malformedLine);
 	auto response = dispatch(malformed);
 	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
 	auto body = diagnostic(mineEvents).body;
@@ -1229,11 +1219,10 @@ unittest
 	assert(body.canFind("invalidParams") && body.canFind("-32602"));
 	assert(body.canFind(markdownLiteral(response.error.get.message)));
 	assert(!body.canFind(returnedToCodex));
-	auto raw = jsonParse!JsonRpcRequest(mineEvents[0].raw);
-	assert(raw.method == malformed.method && raw.params == malformed.params && raw.isNotification);
+	assert(mineEvents[0].raw == malformedLine);
 
-	auto valid = jsonParse!JsonRpcRequest(
-		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"mine","item":{"type":"agentMessage","id":"message","text":"Done"}}}`);
+	auto valid = codexWireRequest(
+		`{"method":"item/completed","params":{"threadId":"mine","item":{"type":"agentMessage","id":"message","text":"Done"}}}`);
 	assert(!dispatch(valid).isError);
 	assert(completedItems == 1);
 	assert(mineEvents.length == 0 && otherEvents.length == 0);
@@ -1245,28 +1234,28 @@ unittest
 
 	// Approval params only require threadId. Use an item method so the request
 	// can carry a usable route and still fail parameter deserialization.
-	auto request = malformed;
-	request.id = SO.from(42);
+	enum requestLine = `{"id":42,"method":"item/completed","params":{"threadId":"mine","item":"x"},"emittedAtMs":1}`;
+	auto request = codexWireRequest(requestLine);
 	response = dispatch(request);
 	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
 	assert(response.id == request.id);
 	assert(diagnostic(mineEvents).body.canFind(returnedToCodex));
 	assert(otherEvents.length == 0);
-	assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).id == request.id);
+	assert(mineEvents[0].raw == requestLine);
 
-	malformed.params = jsonParse!SO(`{"threadId":"","conversationId":42,"item":"x"}`);
+	malformed = codexWireRequest(`{"method":"item/completed","params":{"threadId":"","conversationId":42,"item":"x"},"emittedAtMs":1}`);
 	response = dispatch(malformed);
 	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
 	diagnostic(mineEvents);
 	diagnostic(otherEvents);
 
-	malformed.params = jsonParse!SO(`{"threadId":"unregistered","item":"x"}`);
+	malformed = codexWireRequest(`{"method":"item/completed","params":{"threadId":"unregistered","item":"x"},"emittedAtMs":1}`);
 	response = dispatch(malformed);
 	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
 	assert(mineEvents.length == 0 && otherEvents.length == 0);
 
-	auto ignored = jsonParse!JsonRpcRequest(
-		`{"jsonrpc":"2.0","method":"codex/event/item.started","params":{"threadId":"mine"}}`);
+	auto ignored = codexWireRequest(
+		`{"method":"codex/event/item.started","params":{"threadId":"mine"}}`);
 	assert(!dispatch(ignored).isError);
 	assert(mineEvents.length == 0 && otherEvents.length == 0);
 }
@@ -1481,8 +1470,16 @@ unittest
 	assert(retained[$ - 1] == NativeRunView(false, NativeRunOutcome.completed, true));
 	assert(cancelled == [NativeRunView.init]);
 	assertThrown!Exception(nativeThreadStatus("unknown"));
-	assertThrown!Exception(server.makeRouter().turnStarted(
-		jsonParse!TurnStartedParams(`{"threadId":"child","turn":{"id":"turn"}}`)));
+	bool handled;
+	server.makeRouter().dispatch(codexWireRequest(
+		`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"turn"}}}`))
+		.then((JsonRpcResponse response) {
+			assert(response.isError && response.error.get.code == JsonRpcErrorCode.internalError);
+			assert(response.error.get.message == "Codex turn/started has no rootTurnId");
+			handled = true;
+		}).ignoreResult();
+	drainNextTicksAndDueTimers();
+	assert(handled);
 }
 
 @("Interrupting a native thread uses an empty turn ID and propagates the RPC failure")

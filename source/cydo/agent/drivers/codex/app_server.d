@@ -3,8 +3,9 @@ module cydo.agent.drivers.codex.app_server;
 import std.exception : enforce;
 import std.logger : warningf;
 
-import ae.net.jsonrpc.binding : RPCName, RPCNamedParams;
+import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
 import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause;
@@ -147,11 +148,6 @@ package interface ICodexServer
 // CodexServerRouter — routes incoming Codex notifications to sessions.
 // ---------------------------------------------------------------------------
 
-private string buildRawNotification(string method, string paramsJson)
-{
-	return `{"jsonrpc":"2.0","method":"` ~ method ~ `","params":` ~ paramsJson ~ `}`;
-}
-
 package string extractCodexErrorMessage(SO error)
 {
 	string message;
@@ -164,7 +160,7 @@ package string extractCodexErrorMessage(SO error)
 	return message;
 }
 
-private TranslatedEvent makeAgentErrorTranslatedEvent(ErrorParams params)
+private TranslatedEvent makeAgentErrorTranslatedEvent(ErrorParams params, string source)
 {
 	TaskDiagnosticEvent ev;
 	ev.severity = params.willRetry ? TaskDiagnosticSeverity.warning : TaskDiagnosticSeverity.error;
@@ -172,20 +168,19 @@ private TranslatedEvent makeAgentErrorTranslatedEvent(ErrorParams params)
 	ev.body = extractCodexErrorMessage(params.error);
 	if (ev.body.length == 0)
 		ev.body = "Unknown error";
-	return TranslatedEvent(toJson(ev), buildRawNotification("error", toJson(params)));
+	return TranslatedEvent(toJson(ev), source);
 }
 
-private TranslatedEvent makeAgentWarningTranslatedEvent(WarningParams params)
+private TranslatedEvent makeAgentWarningTranslatedEvent(WarningParams params, string source)
 {
 	TaskDiagnosticEvent ev;
 	ev.severity = TaskDiagnosticSeverity.warning;
 	ev.subject = "Agent warning";
 	ev.body = params.message;
-	return TranslatedEvent(toJson(ev), buildRawNotification("warning", toJson(params)));
+	return TranslatedEvent(toJson(ev), source);
 }
 
-private TranslatedEvent makeAgentNoticeTranslatedEvent(string method, string subject,
-	NoticeParams params)
+private TranslatedEvent makeAgentNoticeTranslatedEvent(string subject, NoticeParams params, string source)
 {
 	TaskDiagnosticEvent ev;
 	ev.severity = TaskDiagnosticSeverity.warning;
@@ -195,135 +190,105 @@ private TranslatedEvent makeAgentNoticeTranslatedEvent(string method, string sub
 		ev.body ~= "\n\n" ~ params.details;
 	if (params.path.length > 0)
 		ev.body ~= "\n\nIn `" ~ params.path ~ "`.";
-	return TranslatedEvent(toJson(ev), buildRawNotification(method, toJson(params)));
+	return TranslatedEvent(toJson(ev), source);
 }
 
 unittest
 {
-	auto params = jsonParse!NoticeParams(
-		`{"summary":"thread/rollback is deprecated and will be removed soon","details":null}`);
-	auto translated = makeAgentNoticeTranslatedEvent("deprecationNotice", "Agent deprecation notice", params);
-	assert(translated.translated == `{"type":"cydo/task_diagnostic","severity":"warning",`
-		~ `"subject":"Agent deprecation notice","body":"thread/rollback is deprecated and will be removed soon"}`,
-		translated.translated);
-	assert(translated.raw == `{"jsonrpc":"2.0","method":"deprecationNotice","params":`
-		~ `{"summary":"thread/rollback is deprecated and will be removed soon"}}`, translated.raw);
-}
+	import std.conv : to;
 
-unittest
-{
-	@JSONPartial
-	struct EmittedWarningEvent
-	{
-		string type;
-		string severity;
-		string subject;
-		string body;
-	}
-
-	WarningParams params;
-	params.threadId = "thread-warning";
-	params.turnId = "turn-warning";
-	params.message =
-		"Heads up: Long threads and multiple compactions can cause the model to be less accurate.";
-
-	auto translated = makeAgentWarningTranslatedEvent(params);
-	auto ev = jsonParse!EmittedWarningEvent(translated.translated);
-
-	assert(ev.type == "cydo/task_diagnostic");
-	assert(ev.severity == "warning");
-	assert(ev.subject == "Agent warning");
-	assert(ev.body
-		== "Heads up: Long threads and multiple compactions can cause the model to be less accurate.");
-	assert(translated.raw
-		== `{"jsonrpc":"2.0","method":"warning","params":{"threadId":"thread-warning","turnId":"turn-warning","message":"Heads up: Long threads and multiple compactions can cause the model to be less accurate."}}`);
-}
-
-unittest
-{
-	@JSONPartial struct EmittedErrorEvent
-	{
-		string type;
-		string severity;
-		string subject;
-		string body;
-	}
-
-	auto retrying = jsonParse!ErrorParams(
-		`{"threadId":"thread-retrying","willRetry":true,"error":{"message":"try again"}}`);
-	auto retryingEvent = makeAgentErrorTranslatedEvent(retrying);
-	auto ev = jsonParse!EmittedErrorEvent(retryingEvent.translated);
-	assert(ev.type == "cydo/task_diagnostic");
-	assert(ev.severity == "warning");
-	assert(ev.subject == "Agent error (retrying)");
-	assert(ev.body == "try again");
-	assert(retryingEvent.raw
-		== `{"jsonrpc":"2.0","method":"error","params":{"threadId":"thread-retrying","willRetry":true,"error":{"message":"try again"}}}`);
-
-	auto terminal = jsonParse!ErrorParams(
-		`{"threadId":"thread-terminal","willRetry":false,"error":{"message":"do not retry"}}`);
-	auto terminalEvent = makeAgentErrorTranslatedEvent(terminal);
-	ev = jsonParse!EmittedErrorEvent(terminalEvent.translated);
-	assert(ev.severity == "error");
-	assert(ev.subject == "Agent error");
-	assert(ev.body == "do not retry");
-	assert(terminalEvent.raw
-		== `{"jsonrpc":"2.0","method":"error","params":{"threadId":"thread-terminal","error":{"message":"do not retry"}}}`);
-
-	auto unspecified = jsonParse!ErrorParams(
-		`{"threadId":"thread-unspecified","error":{"message":"still terminal"}}`);
-	ev = jsonParse!EmittedErrorEvent(makeAgentErrorTranslatedEvent(unspecified).translated);
-	assert(ev.severity == "error");
-	assert(ev.subject == "Agent error");
-	assert(ev.body == "still terminal");
-
-	auto missingMessage = jsonParse!ErrorParams(
-		`{"threadId":"thread-missing","willRetry":false,"error":{}}`);
-	ev = jsonParse!EmittedErrorEvent(makeAgentErrorTranslatedEvent(missingMessage).translated);
-	assert(ev.severity == "error");
-	assert(ev.subject == "Agent error");
-	assert(ev.body == "Unknown error");
-
-	TranslatedEvent[] threadEvents;
-	TranslatedEvent[] allEvents;
-	CodexSessionRouteTarget threadTarget;
+	TranslatedEvent[] threadEvents, allEvents;
+	CodexSessionRouteTarget threadTarget, allTarget;
 	threadTarget.admitsDiagnostic = (string) => true;
-	threadTarget.emitTranslatedEvent = (TranslatedEvent event) {
-		threadEvents ~= event;
-	};
-	CodexSessionRouteTarget allTarget;
-	allTarget.emitTranslatedEvent = (TranslatedEvent event) {
-		allEvents ~= event;
-	};
+	threadTarget.emitTranslatedEvent = (TranslatedEvent event) { threadEvents ~= event; };
+	allTarget.emitTranslatedEvent = (TranslatedEvent event) { allEvents ~= event; };
 	CodexServerOwner owner;
-	owner.sessionForThread = (string threadId) {
-		assert(threadId == "thread-terminal");
+	owner.sessionForThread = (string id) {
+		assert(id == "thread");
 		return threadTarget;
 	};
 	owner.allSessions = () => [threadTarget, allTarget];
 	auto router = new CodexServerRouter(owner);
-	router.error(terminal);
-	assert(threadEvents.length == 1);
-	assert(allEvents.length == 0);
-	assert(threadEvents[0].raw == terminalEvent.raw);
 
-	auto broadcast = jsonParse!ErrorParams(
-		`{"error":{"message":"broadcast error"}}`);
-	router.error(broadcast);
-	assert(threadEvents.length == 2);
-	assert(allEvents.length == 1);
-	assert(threadEvents[1].raw
-		== `{"jsonrpc":"2.0","method":"error","params":{"error":{"message":"broadcast error"}}}`);
-	assert(allEvents[0].raw == threadEvents[1].raw);
+	foreach (i, test; [
+		[ `{"method":"error", "params":{"threadId":"thread","willRetry":true,"error":{"message":"try again"}},"emittedAtMs":1}`,
+			"warning", "Agent error (retrying)", "try again" ],
+		[ `{"method":"error", "params":{"threadId":"thread","willRetry":false,"error":{"message":"do not retry"}},"emittedAtMs":2}`,
+			"error", "Agent error", "do not retry" ],
+		[ `{"method":"error","params":{"threadId":"thread","error":{"message":"still terminal"}}}`,
+			"error", "Agent error", "still terminal" ],
+		[ `{"method":"error","params":{"threadId":"thread","error":{}}}`,
+			"error", "Agent error", "Unknown error" ],
+		[ `{"method":"warning","params":{"threadId":"thread","turnId":"turn","message":"Heads up"},"emittedAtMs":3}`,
+			"warning", "Agent warning", "Heads up" ],
+		[ `{"method":"deprecationNotice","params":{"summary":"Deprecated","details":null},"emittedAtMs":4}`,
+			"warning", "Agent deprecation notice", "Deprecated" ],
+		[ `{"method":"configWarning","params":{"summary":"Invalid configuration","details":null},"emittedAtMs":5}`,
+			"warning", "Agent configuration warning", "Invalid configuration" ],
+		[ `{"method":"error","params":{"error":{"message":"broadcast error"}}}`,
+			"error", "Agent error", "broadcast error" ],
+	])
+	{
+		router.dispatch(codexWireRequest(test[0])).ignoreResult();
+		assert(threadEvents.length == 1 && threadEvents[0].raw is test[0]);
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(threadEvents[0].translated);
+		assert(diagnostic.type == "cydo/task_diagnostic");
+		assert(diagnostic.severity.to!string == test[1]);
+		assert(diagnostic.subject == test[2] && diagnostic.body == test[3]);
+		// The final three diagnostics are broadcast to both routes.
+		if (i >= 5)
+		{
+			assert(allEvents.length == 1 && allEvents[0].raw == test[0]);
+			assert(jsonParse!TaskDiagnosticEvent(allEvents[0].translated).type == "cydo/task_diagnostic");
+		}
+		else
+			assert(allEvents.length == 0);
+		threadEvents = null;
+		allEvents = null;
+	}
+}
+
+@("Codex turn callbacks require a received source before updating bookkeeping")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	size_t starts, completions;
+	CodexServerOwner owner;
+	owner.noteTurnStarted = (params) { ++starts; };
+	owner.noteTurnCompleted = (params) { ++completions; return false; };
+	auto router = new CodexServerRouter(owner);
+	assertThrown!AssertError(router.itemStarted(ItemStartedParams.init));
+	assertThrown!AssertError(router.turnStarted(TurnStartedParams("thread", TurnRef("turn"))));
+	assertThrown!AssertError(router.turnCompleted(TurnCompletedParams("thread", Turn("turn", "completed"))));
+	assert(starts == 0 && completions == 0);
 }
 
 package class CodexServerRouter : ICodexServer
 {
 	private CodexServerOwner owner;
+	private JsonRpcDispatcher!ICodexServer dispatcher;
+	private string dispatchSource;
 
 	this(CodexServerOwner owner)
 	{
 		this.owner = owner;
+		dispatcher = jsonRpcDispatcher!ICodexServer(this);
+	}
+
+	Promise!JsonRpcResponse dispatch(JsonRpcRequest request)
+	{
+		assert(dispatchSource is null && request.source !is null);
+		dispatchSource = request.source;
+		scope (exit) dispatchSource = null;
+		return dispatcher.dispatch(request);
+	}
+
+	private string source()
+	{
+		assert(dispatchSource !is null);
+		return dispatchSource;
 	}
 
 	private void routeToSession(string threadId,
@@ -348,14 +313,14 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemStarted(ItemStartedParams params)
 	{
-		auto raw = buildRawNotification("item/started", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId, (session) => session.handleItemStarted(params, raw));
 		return resolve();
 	}
 
 	Promise!void itemAgentMessageDelta(DeltaParams params)
 	{
-		auto raw = buildRawNotification("item/agentMessage/delta", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleDelta(params, "text_delta", raw));
 		return resolve();
@@ -363,7 +328,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemReasoningTextDelta(DeltaParams params)
 	{
-		auto raw = buildRawNotification("item/reasoning/textDelta", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleDelta(params, "thinking_delta", raw));
 		return resolve();
@@ -371,7 +336,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemReasoningSummaryTextDelta(DeltaParams params)
 	{
-		auto raw = buildRawNotification("item/reasoning/summaryTextDelta", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleDelta(params, "thinking_delta", raw));
 		return resolve();
@@ -379,7 +344,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemCommandExecutionOutputDelta(DeltaParams params)
 	{
-		auto raw = buildRawNotification("item/commandExecution/outputDelta", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleDelta(params, "output_delta", raw));
 		return resolve();
@@ -387,7 +352,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemFileChangeOutputDelta(DeltaParams params)
 	{
-		auto raw = buildRawNotification("item/fileChange/outputDelta", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleDelta(params, "output_delta", raw));
 		return resolve();
@@ -395,7 +360,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemCommandExecutionTerminalInteraction(TerminalInteractionParams params)
 	{
-		auto raw = buildRawNotification("item/commandExecution/terminalInteraction", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleTerminalInteraction(params, raw));
 		return resolve();
@@ -403,7 +368,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemCompleted(ItemCompletedParams params)
 	{
-		auto raw = buildRawNotification("item/completed", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleItemCompleted(params, raw));
 		return resolve();
@@ -411,9 +376,9 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void turnCompleted(TurnCompletedParams params)
 	{
+		auto raw = source();
 		if (!owner.noteTurnCompleted(params))
 			return resolve();
-		auto raw = buildRawNotification("turn/completed", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTurnCompleted(params, raw));
 		owner.settleStoppedTrees();
@@ -429,9 +394,9 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void turnStarted(TurnStartedParams params)
 	{
+		auto raw = source();
 		enforce(params.turn.rootTurnId.length, "Codex turn/started has no rootTurnId");
 		owner.noteTurnStarted(params);
-		auto raw = buildRawNotification("turn/started", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw));
 		owner.settleStoppedTrees();
@@ -442,7 +407,7 @@ package class CodexServerRouter : ICodexServer
 	{
 		if (params.summaryIndex > 0)
 		{
-			auto raw = buildRawNotification("item/reasoning/summaryPartAdded", toJson(params));
+			auto raw = source();
 			auto delta = DeltaParams(params.threadId, params.itemId, params.turnId, "\n\n");
 			routeToSession(params.threadId,
 				(session) => session.handleDelta(delta, "thinking_delta", raw));
@@ -453,7 +418,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void threadTokenUsageUpdated(TokenUsageUpdatedParams params)
 	{
-		auto raw = buildRawNotification("thread/tokenUsage/updated", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId,
 			(session) => session.handleTokenUsageUpdated(params, raw));
 		return resolve();
@@ -461,7 +426,7 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void modelRerouted(ModelReroutedParams params)
 	{
-		auto raw = buildRawNotification("model/rerouted", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId, (session) {
 			if (session.handleModelRerouted)
 				session.handleModelRerouted(params, raw);
@@ -491,33 +456,31 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void error(ErrorParams params)
 	{
-		emitToThreadOrAll(params.threadId, makeAgentErrorTranslatedEvent(params), params.turnId);
+		emitToThreadOrAll(params.threadId, makeAgentErrorTranslatedEvent(params, source()), params.turnId);
 		return resolve();
 	}
 
 	Promise!void warning(WarningParams params)
 	{
-		emitToThreadOrAll(params.threadId, makeAgentWarningTranslatedEvent(params), params.turnId);
+		emitToThreadOrAll(params.threadId, makeAgentWarningTranslatedEvent(params, source()), params.turnId);
 		return resolve();
 	}
 
 	Promise!void deprecationNotice(NoticeParams params)
 	{
-		emitToThreadOrAll(null, makeAgentNoticeTranslatedEvent("deprecationNotice",
-			"Agent deprecation notice", params));
+		emitToThreadOrAll(null, makeAgentNoticeTranslatedEvent("Agent deprecation notice", params, source()));
 		return resolve();
 	}
 
 	Promise!void configWarning(NoticeParams params)
 	{
-		emitToThreadOrAll(null, makeAgentNoticeTranslatedEvent("configWarning",
-			"Agent configuration warning", params));
+		emitToThreadOrAll(null, makeAgentNoticeTranslatedEvent("Agent configuration warning", params, source()));
 		return resolve();
 	}
 
 	Promise!void threadCompacted(ThreadIdParams params)
 	{
-		auto raw = buildRawNotification("thread/compacted", toJson(params));
+		auto raw = source();
 		routeToSession(params.threadId, (session) {
 			session.emitTranslatedEvent(TranslatedEvent(toJson(SessionCompactedEvent()), raw));
 		});

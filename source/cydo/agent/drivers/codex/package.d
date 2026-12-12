@@ -9815,7 +9815,9 @@ version (unittest) package(cydo) final class CodexChildRouteFixture
 		{
 			if (line.startsWith(">>> "))
 				continue;
-			auto rpc = jsonParse!Notification(line.startsWith("<<< ") ? line[4 .. $] : line);
+			if (line.startsWith("<<< "))
+				line = line[4 .. $];
+			auto rpc = jsonParse!Notification(line);
 			auto params = rpc.params.json;
 			switch (rpc.method)
 			{
@@ -9830,7 +9832,7 @@ version (unittest) package(cydo) final class CodexChildRouteFixture
 					else
 						assert(server.hasThreadRouteForTest(started.threadId)
 							|| started.threadId == grandchildId);
-					router.turnStarted(started).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					break;
 				case "item/started":
 					auto started = jsonParse!ItemStartedParams(params);
@@ -9844,20 +9846,20 @@ version (unittest) package(cydo) final class CodexChildRouteFixture
 						owner.fulfillSubmission(submission);
 						owner.expectedEchoMessages_ ~= submission;
 					}
-					router.itemStarted(started).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					break;
 				case "item/agentMessage/delta":
-					router.itemAgentMessageDelta(jsonParse!DeltaParams(params)).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					break;
 				case "item/completed":
-					router.itemCompleted(jsonParse!ItemCompletedParams(params)).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					break;
 				case "thread/tokenUsage/updated":
-					router.threadTokenUsageUpdated(jsonParse!TokenUsageUpdatedParams(params)).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					break;
 				case "turn/completed":
 					auto completed = jsonParse!TurnCompletedParams(params);
-					router.turnCompleted(completed).ignoreResult();
+					router.dispatch(codexWireRequest(line)).ignoreResult();
 					if (completed.threadId == grandchildId)
 					{
 						drainNextTicks();
@@ -9890,15 +9892,72 @@ version (unittest) package(cydo) final class CodexChildRouteFixture
 	}
 }
 
+@("Codex owner publishes the original wire line for every derived event")
+unittest
+{
+	import cydo.protocol : ItemDeltaEvent;
+
+	auto f = new CodexChildRouteFixture("owner");
+	f.status("owner", "active");
+
+	void expect(string line, string[] types...)
+	{
+		auto before = f.output.get("owner", null).length;
+		f.connection.receiveNotification(line);
+		auto events = f.output["owner"][before .. $];
+		assert(events.length == types.length, line);
+		foreach (i, ref event; events)
+		{
+			assert(translatedEventHead(event.translated).type == types[i], event.translated);
+			assert(event.raw == line, event.translated);
+		}
+	}
+
+	expect(`{"method":"turn/started","params":{"threadId":"owner","turn":{"id":"a","rootTurnId":"a","itemsView":"notLoaded"}},"emittedAtMs":1}`,
+		"turn/working");
+	expect(`{"method":"item/started","params":{"threadId":"owner","turnId":"a","item":{ "type":"reasoning", "id":"th\u0069nking", "summary":[ ] }},"emittedAtMs":2}`,
+		"item/started");
+	expect(`{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"owner","turnId":"a","itemId":"thinking","summaryIndex":1},"emittedAtMs":3}`,
+		"item/delta");
+	auto separator = jsonParse!ItemDeltaEvent(f.output["owner"][$ - 1].translated);
+	assert(separator.item_id == "thinking" && separator.delta_type == "thinking_delta" && separator.content == "\n\n");
+	expect(`{"method":"item/reasoning/textDelta","params":{"threadId":"owner","turnId":"a","itemId":"thinking","delta":"thought"},"emittedAtMs":4}`,
+		"item/delta");
+	expect(`{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"owner","turnId":"a","itemId":"thinking","delta":"summary"},"emittedAtMs":5}`,
+		"item/delta");
+	expect(`{"method":"item/commandExecution/outputDelta","params":{"threadId":"owner","turnId":"a","itemId":"command","delta":"output"},"emittedAtMs":6}`,
+		"item/delta");
+	expect(`{"method":"item/fileChange/outputDelta","params":{"threadId":"owner","turnId":"a","itemId":"change","delta":"output"},"emittedAtMs":7}`,
+		"item/delta");
+	expect(`{"method":"item/started","params":{"threadId":"owner","turnId":"a","item":{"type":"agentMessage","id":"reply","text":""}},"emittedAtMs":8}`,
+		"item/started");
+	expect(`{"method":"item/agentMessage/delta","params":{"threadId":"owner","turnId":"a","itemId":"reply","delta":"Done"},"emittedAtMs":9}`,
+		"item/delta");
+	expect(`{"method":"item/completed","params":{"threadId":"owner","turnId":"a","item":{"type":"agentMessage","id":"reply","text":"Done"},"contentTokenCount":1},"emittedAtMs":10}`,
+		"item/completed");
+	expect(`{"method":"thread/compacted","params":{"threadId":"owner","turnId":"a"},"emittedAtMs":11}`,
+		"session/compacted");
+	expect(`{"method":"error","params":{"threadId":"owner","turnId":"a","willRetry":true,"error":{"message":"retry"}},"emittedAtMs":12}`,
+		"cydo/task_diagnostic");
+	expect(`{"method":"warning","params":{"threadId":"owner","turnId":"a","message":"warning"},"emittedAtMs":13}`,
+		"cydo/task_diagnostic");
+	expect(`{"method":"configWarning","params":{"summary":"warning","details":null},"emittedAtMs":14}`,
+		"cydo/task_diagnostic");
+	expect(`{"method":"turn/completed","params":{"threadId":"owner","turn":{"id":"a","items":[],"itemsView":"summary","status":"completed"}},"emittedAtMs":15}`,
+		"turn/stop", "turn/result");
+}
+
 @("The V2 child route receives its own turns, including interruption")
 unittest
 {
-	import std.algorithm : canFind;
+	import std.algorithm : canFind, startsWith;
+	import cydo.foundation.text.jsonl : jsonlRows;
 
 	enum owner = "01a22d90-2e6d-7ea2-9ee1-b3c5847cf777";
 	enum child = "01a22d90-2ed2-7dc2-bc9b-79149dde99b8";
 	auto f = new CodexChildRouteFixture(owner);
-	f.play(import("codex-child/v2.jsonl"), owner);
+	enum capture = import("codex-child/v2.jsonl");
+	f.play(capture, owner);
 
 	assert(f.discoveries.length == 1 && f.discoveries[0].resource.id == child);
 	assert(f.results(owner) == ["SPIKE_PARENT reply", "SPIKE_FOLLOW released",
@@ -9913,6 +9972,18 @@ unittest
 		@JSONPartial static struct Params { string threadId; TurnRef turn; }
 		Params params;
 	}
+	string[string][string] nativeTurns;
+	foreach (line; capture.jsonlRows)
+	{
+		if (line.startsWith("<<< "))
+			line = line[4 .. $];
+		if (line.startsWith(`{"method":"turn/started"`) || line.startsWith(`{"method":"turn/completed"`))
+		{
+			auto turn = jsonParse!NativeTurn(line);
+			if (turn.params.threadId == child)
+				nativeTurns[turn.params.turn.id][turn.method] = line;
+		}
+	}
 	size_t sourceCount;
 	foreach (event; f.output[child])
 		if (jsonParse!EventType(event.translated).type == "turn/result")
@@ -9924,10 +9995,33 @@ unittest
 			assert(started.method == "turn/started" && completed.method == "turn/completed");
 			assert(started.params.threadId == child && completed.params.threadId == child);
 			assert(started.params.turn.id == completed.params.turn.id);
+			assert(source.cydo_primary.json == nativeTurns[completed.params.turn.id][completed.method]);
+			assert(source.cydo_attached[0].json == nativeTurns[started.params.turn.id][started.method]);
 			++sourceCount;
 		}
 	assert(sourceCount == 2);
 	assert(f.connection.sentMessages.length == 0);
+
+	auto completionStops = new CodexChildRouteFixture(owner);
+	string withoutUsage;
+	foreach (line; capture.jsonlRows)
+		if (!line.startsWith(`{"method":"thread/tokenUsage/updated"`))
+			withoutUsage ~= line ~ "\n";
+	completionStops.play(withoutUsage, owner);
+	auto events = completionStops.output[child];
+	bool sawCompletionStop;
+	foreach (i, event; events[0 .. $ - 1])
+		if (jsonParse!EventType(event.translated).type == "turn/stop"
+			&& jsonParse!EventType(events[i + 1].translated).type == "turn/result")
+		{
+			assert(event.raw == events[i + 1].raw);
+			auto source = jsonParse!RawHistorySource(event.raw);
+			auto completed = jsonParse!NativeTurn(source.cydo_primary.json);
+			assert(source.cydo_primary.json == nativeTurns[completed.params.turn.id]["turn/completed"]);
+			assert(source.cydo_attached[0].json == nativeTurns[completed.params.turn.id]["turn/started"]);
+			sawCompletionStop = true;
+		}
+	assert(sawCompletionStop);
 }
 
 @("A V1 delegated prompt is published on the child route without correlation")
@@ -9980,38 +10074,47 @@ unittest
 	import cydo.agent.contract : TaskResource;
 
 	auto f = new CodexChildRouteFixture("owner");
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("missed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("missed"))) ~ "}")).ignoreResult();
 	f.attach(ResourceDiscovery(resource: TaskResource(TaskResourceKind.codex_thread, "child"),
 		title: "Child"));
 
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"missed","item":{"type":"agentMessage","id":"reply","text":""}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"missed","item":{"type":"agentMessage","id":"reply","text":""}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemAgentMessageDelta(DeltaParams("child", "reply", "missed", "partial"))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("child", "reply", "missed", "partial")) ~ "}"))
 		.ignoreResult();
-	f.router.itemCompleted(jsonParse!ItemCompletedParams(
-		`{"threadId":"child","turnId":"missed","item":{"type":"agentMessage","id":"reply","text":"partial"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ `{"threadId":"child","turnId":"missed","item":{"type":"agentMessage","id":"reply","text":"partial"}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"missed","item":{"type":"subAgentActivity","id":"spawn",`
-		~ `"kind":"started","agentThreadId":"grandchild","agentPath":"/root/grandchild"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"missed","item":{"type":"subAgentActivity","id":"spawn",`
+		~ `"kind":"started","agentThreadId":"grandchild","agentPath":"/root/grandchild"}}` ~ "}"))
 		.ignoreResult();
-	f.router.warning(WarningParams("child", "missed", "unseen warning")).ignoreResult();
-	f.router.error(ErrorParams("child", "missed", false,
-		jsonParse!SO(`{"message":"unseen error"}`))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("missed", "failed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"warning","params":` ~ toJson(WarningParams("child", "missed", "unseen warning")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"error","params":` ~ toJson(ErrorParams("child", "missed", false,
+		jsonParse!SO(`{"message":"unseen error"}`))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("missed", "failed"))) ~ "}")).ignoreResult();
 
 	assert(f.output.get("child", null).length == 0);
 	assert(f.discoveries.length == 1 && f.discoveries[0].resource.id == "grandchild");
 	assert(f.discoveries[0].parentId == "child");
 	assert(f.staleHistory["child"] == 1);
 
-	f.router.warning(WarningParams("child", null, "thread warning")).ignoreResult();
-	f.router.error(ErrorParams("child", null, false,
-		jsonParse!SO(`{"message":"thread error"}`))).ignoreResult();
-	f.router.warning(WarningParams("owner", "untracked", "owner warning")).ignoreResult();
-	f.router.error(ErrorParams("owner", "untracked", false,
-		jsonParse!SO(`{"message":"owner error"}`))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"warning","params":` ~ toJson(WarningParams("child", null, "thread warning")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"error","params":` ~ toJson(ErrorParams("child", null, false,
+		jsonParse!SO(`{"message":"thread error"}`))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"warning","params":` ~ toJson(WarningParams("owner", "untracked", "owner warning")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"error","params":` ~ toJson(ErrorParams("owner", "untracked", false,
+		jsonParse!SO(`{"message":"owner error"}`))) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == 2 && f.output["owner"].length == 2);
 }
 
@@ -10022,16 +10125,22 @@ unittest
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
 
 	auto firstEnd = TurnCompletedParams("child", Turn("first", "completed"));
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("first"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("unseen", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("first"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("unseen", "completed"))) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 0);
-	f.router.turnCompleted(firstEnd).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(firstEnd) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 1);
 
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("second"))).ignoreResult();
-	f.router.turnCompleted(firstEnd).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("second"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(firstEnd) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 1);
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("second", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("second", "completed"))) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 2);
 }
 
@@ -10041,19 +10150,23 @@ unittest
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
 	f.status("child", "active");
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("old"))).ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"old","item":{"type":"agentMessage","id":"old-answer","text":"Old reply"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("old"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"old","item":{"type":"agentMessage","id":"old-answer","text":"Old reply"}}` ~ "}"))
 		.ignoreResult();
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("current"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("old", "failed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("current"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("old", "failed"))) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 0);
 
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"current","item":{"type":"agentMessage","id":"answer","text":"Current reply"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"current","item":{"type":"agentMessage","id":"answer","text":"Current reply"}}` ~ "}"))
 		.ignoreResult();
 	f.status("child", "idle");
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("current", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("current", "completed"))) ~ "}")).ignoreResult();
 	assert(f.results("child") == ["Current reply"]);
 
 	string[] anchors;
@@ -10072,14 +10185,18 @@ unittest
 	NativeRunView view;
 	f.server.watch("child", (NativeRunView next) { view = next; });
 	f.status("child", "active");
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("old"))).ignoreResult();
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("current"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("old"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("current"))) ~ "}")).ignoreResult();
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("old", "failed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("old", "failed"))) ~ "}")).ignoreResult();
 	assert(view == NativeRunView(true) && f.staleHistory.get("child", 0) == 0);
 
 	f.status("child", "idle");
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("current", "failed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("current", "failed"))) ~ "}")).ignoreResult();
 	assert(view == NativeRunView(false, NativeRunOutcome.failed));
 	assert(f.staleHistory["child"] == 1);
 }
@@ -10092,20 +10209,25 @@ unittest
 
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("t"))).ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"reply","text":""}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("t"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"reply","text":""}}` ~ "}"))
 		.ignoreResult();
 	auto completed = jsonParse!ItemCompletedParams(
 		`{"threadId":"child","item":{"type":"agentMessage","id":"reply","text":"complete"}}`);
-	assertThrown!AssertError(f.router.itemCompleted(completed));
-	assertThrown!AssertError(f.router.itemAgentMessageDelta(DeltaParams("child", null, null, "wrong")));
-	assertThrown!AssertError(f.router.itemCommandExecutionTerminalInteraction(
-		TerminalInteractionParams("child", "reply", "process", "wrong", "")));
-	assertThrown!AssertError(f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("child")));
+	assertThrown!AssertError(f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ toJson(completed) ~ "}")));
+	assertThrown!AssertError(f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("child", null, null, "wrong")) ~ "}")));
+	assertThrown!AssertError(f.router.dispatch(codexWireRequest(
+		`{"method":"item/commandExecution/terminalInteraction","params":` ~ toJson(TerminalInteractionParams("child", "reply", "process", "wrong", "")) ~ "}")));
+	assertThrown!AssertError(f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams("child")) ~ "}")));
 	assert(f.output["child"].length == 1);
 	completed.turnId = "t";
-	f.router.itemCompleted(completed).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ toJson(completed) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == 2);
 	auto published = jsonParse!ItemCompletedEvent(f.output["child"][$ - 1].translated);
 	assert(published.type == "item/completed" && published.item_id == "reply");
@@ -10118,43 +10240,53 @@ unittest
 
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("s"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("s", "completed"))).ignoreResult();
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("t"))).ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":""}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("s"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("s", "completed"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("t"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":""}}` ~ "}"))
 		.ignoreResult();
 	auto length = f.output["child"].length;
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"unseen","item":{"type":"agentMessage","id":"unseen","text":""}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"unseen","item":{"type":"agentMessage","id":"unseen","text":""}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemAgentMessageDelta(DeltaParams("child", "current", "unseen", "unseen")).ignoreResult();
-	f.router.itemCompleted(jsonParse!ItemCompletedParams(
-		`{"threadId":"child","turnId":"unseen","item":{"type":"agentMessage","id":"current","text":"unseen"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("child", "current", "unseen", "unseen")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ `{"threadId":"child","turnId":"unseen","item":{"type":"agentMessage","id":"current","text":"unseen"}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemCommandExecutionTerminalInteraction(
-		TerminalInteractionParams("child", "current", "process", "unseen", "unseen")).ignoreResult();
-	f.router.warning(WarningParams("child", "unseen", "unseen warning")).ignoreResult();
-	f.router.error(ErrorParams("child", "unseen", false,
-		jsonParse!SO(`{"message":"unseen error"}`))).ignoreResult();
-	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("child", "s")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/commandExecution/terminalInteraction","params":` ~ toJson(TerminalInteractionParams("child", "current", "process", "unseen", "unseen")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"warning","params":` ~ toJson(WarningParams("child", "unseen", "unseen warning")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"error","params":` ~ toJson(ErrorParams("child", "unseen", false,
+		jsonParse!SO(`{"message":"unseen error"}`))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams("child", "s")) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == length);
 
-	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("child", "t")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams("child", "t")) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == length + 1);
 	assert(jsonParse!SO(f.output["child"][$ - 1].translated)["type"].toJson() == `"turn/stop"`);
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":""}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":""}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemCompleted(jsonParse!ItemCompletedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"late"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ `{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"late"}}` ~ "}"))
 		.ignoreResult();
 	assert(f.output["child"].length == length + 3);
 	auto published = jsonParse!ItemCompletedEvent(f.output["child"][$ - 1].translated);
 	assert(published.type == "item/completed" && published.item_id == "late");
-	f.router.warning(WarningParams("child", null, "thread warning")).ignoreResult();
-	f.router.error(ErrorParams("child", null, false,
-		jsonParse!SO(`{"message":"thread error"}`))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"warning","params":` ~ toJson(WarningParams("child", null, "thread warning")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"error","params":` ~ toJson(ErrorParams("child", null, false,
+		jsonParse!SO(`{"message":"thread error"}`))) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == length + 5);
 }
 
@@ -10165,20 +10297,27 @@ unittest
 
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("s"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("s", "completed"))).ignoreResult();
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("t"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("s"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("s", "completed"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("t"))) ~ "}")).ignoreResult();
 
 	auto start = jsonParse!ItemStartedParams(
 		`{"threadId":"child","turnId":"s","item":{"type":"subAgentActivity","id":"subagent-completed-grandchild-turn","kind":"completed","agentThreadId":"grandchild","agentPath":"/root/child/grandchild","startedAtMs":1,"completedAtMs":null}}`);
 	auto end = jsonParse!ItemCompletedParams(
 		`{"threadId":"child","turnId":"s","item":{"type":"subAgentActivity","id":"subagent-completed-grandchild-turn","kind":"completed","agentThreadId":"grandchild","agentPath":"/root/child/grandchild","startedAtMs":1,"completedAtMs":2}}`);
-	f.router.itemStarted(start).ignoreResult();
-	f.router.itemCompleted(end).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ toJson(start) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ toJson(end) ~ "}")).ignoreResult();
 	auto before = f.output["child"].length;
-	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("child", "s")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams("child", "s")) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == before, "historical usage must not stop the running turn");
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("t", "interrupted"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("t", "interrupted"))) ~ "}")).ignoreResult();
 	string[] emitted;
 	foreach (event; f.output["child"][before .. $])
 		emitted ~= jsonParse!EventType(event.translated).type;
@@ -10194,38 +10333,44 @@ unittest
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
 
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("before", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("before", "completed"))) ~ "}")).ignoreResult();
 	assert(f.results("child").length == 0);
 
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("s"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("s", "completed"))).ignoreResult();
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("t"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("s"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("s", "completed"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("t"))) ~ "}")).ignoreResult();
 
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"userMessage","id":"late-user","content":[{"type":"text","text":"old prompt"}]}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"s","item":{"type":"userMessage","id":"late-user","content":[{"type":"text","text":"old prompt"}]}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"t","item":{"type":"userMessage","id":"current-user","content":[{"type":"text","text":"new prompt"}]}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"t","item":{"type":"userMessage","id":"current-user","content":[{"type":"text","text":"new prompt"}]}}` ~ "}"))
 		.ignoreResult();
 	auto user = jsonParse!ItemStartedEvent(f.output["child"][$ - 1].translated);
 	assert(user.item_id == "current-user" && user.history_boundary.anchor == "before:t");
 
 	auto before = f.output["child"].length;
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn"}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"previous turn"}}`))
+	enum lateStart = `{"method":"item/started","params":{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"previous turn"}}}`;
+	f.router.dispatch(codexWireRequest(lateStart)).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("child", "late", "s", " late delta")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("child", "current", "t", " current delta")) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ `{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"previous turn late delta"}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemAgentMessageDelta(DeltaParams("child", "late", "s", " late delta")).ignoreResult();
-	f.router.itemAgentMessageDelta(DeltaParams("child", "current", "t", " current delta")).ignoreResult();
-	f.router.itemCompleted(jsonParse!ItemCompletedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"previous turn late delta"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/completed","params":` ~ `{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn current delta"}}` ~ "}"))
 		.ignoreResult();
-	f.router.itemCompleted(jsonParse!ItemCompletedParams(
-		`{"threadId":"child","turnId":"t","item":{"type":"agentMessage","id":"current","text":"current turn current delta"}}`))
-		.ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("t", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("t", "completed"))) ~ "}")).ignoreResult();
 	string[] emitted;
 	auto events = f.output["child"][before .. $];
 	foreach (event; events)
@@ -10236,7 +10381,7 @@ unittest
 	assert(emitted == ["item/started current", "turn/stop", "item/started late",
 		"item/delta late", "item/delta current", "item/completed late", "item/completed current",
 		"turn/result"], to!string(emitted));
-	assert(events[1].raw == events[2].raw);
+	assert(events[1].raw == lateStart && events[2].raw == lateStart);
 	assert(events[$ - 1].turnBoundary.anchor == "through:t");
 	assert(assistantRows(events) == [["current"], ["late"]]);
 	assert(f.results("child") == ["", "current turn current delta"]);
@@ -10248,14 +10393,18 @@ unittest
 {
 	auto f = new CodexChildRouteFixture("owner");
 	f.attach(ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("s"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("s", "completed"))).ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"late"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("s"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("s", "completed"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"child","turnId":"s","item":{"type":"agentMessage","id":"late","text":"late"}}` ~ "}"))
 		.ignoreResult();
 	auto length = f.output["child"].length;
-	f.router.turnStarted(TurnStartedParams("child", TurnRef("t"))).ignoreResult();
-	f.router.turnCompleted(TurnCompletedParams("child", Turn("t", "completed"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("child", TurnRef("t"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("child", Turn("t", "completed"))) ~ "}")).ignoreResult();
 	assert(f.output["child"].length == length + 1 && f.results("child") == ["", ""]);
 }
 
@@ -10299,7 +10448,8 @@ version (unittest) package(cydo) void startCodexResourceTurnForTest(CodexSession
 	auto params = TurnStartedParams(session.currentThreadId, TurnRef(turnId));
 	session.server.makeRouter().threadStatusChanged(ThreadStatusChangedParams(session.currentThreadId,
 		CodexThreadStatus("active"))).ignoreResult();
-	session.server.makeRouter().turnStarted(params).ignoreResult();
+	session.server.makeRouter().dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(params) ~ "}")).ignoreResult();
 }
 
 version (unittest) package(cydo) void completeCodexResourceTurnForTest(CodexSession session, string turnId)
@@ -10310,7 +10460,8 @@ version (unittest) package(cydo) void completeCodexResourceTurnForTest(CodexSess
 	complete.turn.status = "completed";
 	session.server.makeRouter().threadStatusChanged(ThreadStatusChangedParams(session.currentThreadId,
 		CodexThreadStatus("idle"))).ignoreResult();
-	session.server.makeRouter().turnCompleted(complete).ignoreResult();
+	session.server.makeRouter().dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(complete) ~ "}")).ignoreResult();
 }
 
 @("End closes a quiescent Codex tree synchronously")
@@ -10335,12 +10486,14 @@ unittest
 	scope (exit) keepAlive();
 	f.owner.turnInProgress = true;
 	f.status("owner", "active");
-	f.router.turnStarted(TurnStartedParams("owner", TurnRef("root"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("owner", TurnRef("root"))) ~ "}")).ignoreResult();
 	f.status("owner", "idle");
-	f.router.turnCompleted(TurnCompletedParams("owner", Turn("root", "completed"))).ignoreResult();
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"owner","turnId":"root","item":{"type":"subAgentActivity","id":"finished",`
-		~ `"kind":"completed","agentThreadId":"child","agentPath":"/root/child"}}`)).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("owner", Turn("root", "completed"))) ~ "}")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"root","item":{"type":"subAgentActivity","id":"finished",`
+		~ `"kind":"completed","agentThreadId":"child","agentPath":"/root/child"}}` ~ "}")).ignoreResult();
 	assert(!f.owner.observedTurn_.id.length && !f.owner.turnInProgress);
 
 	f.owner.end(EndMode.finishTurn);
@@ -10423,7 +10576,8 @@ unittest
 		drainNextTicks();
 		assert(f.owner.alive && !exited && f.hasThreadRoute(member));
 		auto turn = member == "child" ? "child-turn" : "root";
-		f.router.turnCompleted(TurnCompletedParams(member, Turn(turn, "interrupted"))).ignoreResult();
+		f.router.dispatch(codexWireRequest(
+			`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams(member, Turn(turn, "interrupted"))) ~ "}")).ignoreResult();
 		drainNextTicks();
 		assert(exited && !f.owner.alive && !f.hasThreadRoute("owner"));
 		assert(jsonParse!TurnResultEvent(f.output[member][$ - 1].translated).end_reason == "interrupted");
@@ -10615,10 +10769,13 @@ unittest
 	completeCodexResourceTurnForTest(f.owner, "root");
 	auto invalid = TurnStartedParams("unclaimed", TurnRef("child"));
 	invalid.turn.rootTurnId = "unknown";
-	assertThrown!AssertError(f.router.turnStarted(invalid));
-	f.router.turnStarted(TurnStartedParams("one-shot", TurnRef("title"))).ignoreResult();
+	assertThrown!AssertError(f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(invalid) ~ "}")));
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("one-shot", TurnRef("title"))) ~ "}")).ignoreResult();
 	f.status("one-shot", "active");
-	f.router.turnStarted(TurnStartedParams("other", TurnRef("other-root"))).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":` ~ toJson(TurnStartedParams("other", TurnRef("other-root"))) ~ "}")).ignoreResult();
 	f.status("other", "active");
 	f.status("child", "active");
 	f.owner.end(EndMode.finishTurn);
@@ -10721,11 +10878,13 @@ version (unittest) private string[][] assistantRows(const TranslatedEvent[] even
 	return transcriptRows(events).filter!(row => !row[0].startsWith("user:")).array;
 }
 
-version (unittest) private void replayCodexStart(CodexChildRouteFixture f,
+version (unittest) private string replayCodexStart(CodexChildRouteFixture f,
 	string thread, string turn, string rootTurn)
 {
-	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"`
-		~ thread ~ `","turn":{"id":"` ~ turn ~ `","rootTurnId":"` ~ rootTurn ~ `"}}}`);
+	auto line = `{"method":"turn/started","params":{"threadId":"`
+		~ thread ~ `","turn":{"id":"` ~ turn ~ `","rootTurnId":"` ~ rootTurn ~ `"}}}`;
+	f.connection.receiveNotification(line);
+	return line;
 }
 
 version (unittest) private void replayCodexCompletion(CodexChildRouteFixture f,
@@ -10742,12 +10901,14 @@ version (unittest) private void acceptReplayInterrupt(CodexChildRouteFixture f, 
 	f.connection.respond(request, oneShotPoolResult("{}"));
 }
 
-version (unittest) private void replayCodexEcho(CodexChildRouteFixture f, string turn,
+version (unittest) private string replayCodexEcho(CodexChildRouteFixture f, string turn,
 	string item, string nonce, string text)
 {
-	f.connection.receiveNotification(`{"method":"item/started","params":{"threadId":"owner",`
+	auto line = `{"method":"item/started","params":{"threadId":"owner",`
 		~ `"turnId":"` ~ turn ~ `","item":{"id":"` ~ item ~ `","type":"userMessage","clientId":"`
-		~ nonce ~ `","content":[{"type":"text","text":"` ~ text ~ `"}]}}}`);
+		~ nonce ~ `","content":[{"type":"text","text":"` ~ text ~ `"}]}}}`;
+	f.connection.receiveNotification(line);
+	return line;
 }
 
 @("End drains an accepted Codex steer discarded by interruption")
@@ -10898,21 +11059,21 @@ unittest
 	drainNextTicks();
 	assert(jsonParse!ItemStartedEvent(f.output["owner"][$ - 1].translated).history_boundary.anchor
 		== "before:A");
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}` ~ "}"))
 		.ignoreResult();
 
 	auto beforeSuccessor = f.output["owner"].length;
 	assert(translatedEventHead(f.output["owner"][$ - 1].translated).item_id == "first-reply");
-	replayCodexStart(f, "owner", "B", "B");
+	auto successorLine = replayCodexStart(f, "owner", "B", "B");
 	auto successor = f.output["owner"][beforeSuccessor .. $];
 	assert(successor.length == 2);
 	assert(translatedEventHead(successor[0].translated).type == "turn/stop");
 	assert(translatedEventHead(successor[1].translated).type == "turn/working");
-	assert(successor[0].raw == successor[1].raw);
+	assert(successor[0].raw == successorLine && successor[1].raw == successorLine);
 	assert(jsonParse!TurnStartedParams(jsonParse!SO(successor[0].raw)["params"].toJson()).turn.id == "B");
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"owner","turnId":"A","item":{"id":"late-reply","type":"agentMessage","text":"Stale text"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"A","item":{"id":"late-reply","type":"agentMessage","text":"Stale text"}}` ~ "}"))
 		.ignoreResult();
 	f.owner.sendMessage([ContentBlock("text", "next prompt")], "next-nonce").ignoreResult();
 	auto steer = f.connection.takeRequest("turn/steer");
@@ -10923,19 +11084,22 @@ unittest
 	auto opener = jsonParse!ItemStartedEvent(f.output["owner"][$ - 1].translated);
 	assert(opener.item_id == "next-user" && opener.history_boundary.anchor == "before:B");
 
-	f.router.itemStarted(jsonParse!ItemStartedParams(
-		`{"threadId":"owner","turnId":"B","item":{"id":"next-reply","type":"agentMessage","text":"Next"}}`))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"B","item":{"id":"next-reply","type":"agentMessage","text":"Next"}}` ~ "}"))
 		.ignoreResult();
 	auto beforeLateDelta = f.output["owner"].length;
-	f.router.itemAgentMessageDelta(DeltaParams("owner", "late-reply", "A", " stale delta"))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("owner", "late-reply", "A", " stale delta")) ~ "}"))
 		.ignoreResult();
 	assert(f.output["owner"].length == beforeLateDelta + 1);
 	auto delta = translatedEventHead(f.output["owner"][$ - 1].translated);
 	assert(delta.type == "item/delta" && delta.item_id == "late-reply");
-	f.router.itemAgentMessageDelta(DeltaParams("owner", null, "A", " stale fallback"))
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("owner", null, "A", " stale fallback")) ~ "}"))
 		.ignoreResult();
 	assert(f.output["owner"].length == beforeLateDelta + 1);
-	f.router.itemAgentMessageDelta(DeltaParams("owner", null, "B", " reply")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams("owner", null, "B", " reply")) ~ "}")).ignoreResult();
 	replayCodexCompletion(f, "owner", "A");
 	f.status("owner", "idle");
 	replayCodexCompletion(f, "owner", "B", "completed");
@@ -10945,11 +11109,13 @@ unittest
 	assert(assistantRows(f.output["owner"]) == [["first-reply"], ["late-reply"], ["next-reply"]]);
 }
 
-version (unittest) private void replayCodexItem(CodexChildRouteFixture f,
+version (unittest) private string replayCodexItem(CodexChildRouteFixture f,
 	string thread, string turn, string kind, string item)
 {
-	f.connection.receiveNotification(`{"method":"item/` ~ kind ~ `","params":{"threadId":"`
-		~ thread ~ `","turnId":"` ~ turn ~ `","item":` ~ item ~ `}}`);
+	auto line = `{"method":"item/` ~ kind ~ `","params":{"threadId":"`
+		~ thread ~ `","turnId":"` ~ turn ~ `","item":` ~ item ~ `}}`;
+	f.connection.receiveNotification(line);
+	return line;
 }
 
 version (unittest) private JsonRpcRequest submitCodexSuccessor(CodexChildRouteFixture f)
@@ -10982,24 +11148,23 @@ version (unittest) private void checkCodexEchoAfterLateRow(string thread, bool e
 	if (thread == "owner")
 		request = submitCodexSuccessor(f);
 
-	void echo()
+	string echo()
 	{
 		if (thread == "owner")
-			replayCodexEcho(f, "B", "b-user", "next-nonce", "next prompt");
-		else
-			replayCodexItem(f, thread, "B", "started",
-				`{"id":"b-user","type":"userMessage","content":[{"type":"text","text":"next prompt"}]}`);
+			return replayCodexEcho(f, "B", "b-user", "next-nonce", "next prompt");
+		return replayCodexItem(f, thread, "B", "started",
+			`{"id":"b-user","type":"userMessage","content":[{"type":"text","text":"next prompt"}]}`);
 	}
-	if (echoFirst)
-		echo();
+	auto echoLine = echoFirst ? echo() : null;
 	replayCodexStart(f, thread, "B", rootTurn is null ? "B" : rootTurn);
 	if (!echoFirst)
-		echo();
+		echoLine = echo();
 	replayCodexItem(f, thread, "B", "started", `{"id":"b1","type":"agentMessage","text":"Next"}`);
 	if (thread == "owner")
 		f.connection.respond(request, TestCodexEchoOrder.success("B"));
 	drainNextTicks();
-	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams(thread, "B")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams(thread, "B")) ~ "}")).ignoreResult();
 	f.status(thread, "idle");
 	replayCodexCompletion(f, thread, "B", "completed");
 	drainNextTicks();
@@ -11012,7 +11177,7 @@ version (unittest) private void checkCodexEchoAfterLateRow(string thread, bool e
 		if (translatedEventHead(event.translated).item_id == "b-user")
 		{
 			assert(i > 0 && translatedEventHead(events[i - 1].translated).type == "turn/stop");
-			assert(events[i - 1].raw == event.raw);
+			assert(events[i - 1].raw == echoLine && event.raw == echoLine);
 		}
 	assert(translatedEventHead(events[$ - 2].translated).type == "turn/stop");
 	assert(jsonParse!SO(events[$ - 2].raw)["method"].toJson() == `"thread/tokenUsage/updated"`);
@@ -11113,11 +11278,10 @@ version (unittest) private void checkLateCodexStartSplitsSuccessor(string thread
 		f.status("owner", "active");
 		replayCodexStart(f, "owner", rootTurn, rootTurn);
 	}
-	void item(string turn, string id, string content)
+	string item(string turn, string id, string content)
 	{
-		f.router.itemStarted(jsonParse!ItemStartedParams(
-			`{"threadId":"` ~ thread ~ `","turnId":"` ~ turn ~ `","item":{"id":"` ~ id
-			~ `","type":"agentMessage","text":"` ~ content ~ `"}}`)).ignoreResult();
+		return replayCodexItem(f, thread, turn, "started",
+			`{"id":"` ~ id ~ `","type":"agentMessage","text":"` ~ content ~ `"}`);
 	}
 
 	f.status(thread, "active");
@@ -11125,10 +11289,12 @@ version (unittest) private void checkLateCodexStartSplitsSuccessor(string thread
 	item("A", "a1", "First");
 	replayCodexStart(f, thread, "B", rootTurn is null ? "B" : rootTurn);
 	item("B", "b1", "Successor");
-	item("A", "a2", "Late");
-	f.router.itemAgentMessageDelta(DeltaParams(thread, "a2", "A", " update")).ignoreResult();
+	auto lateLine = item("A", "a2", "Late");
+	f.router.dispatch(codexWireRequest(
+		`{"method":"item/agentMessage/delta","params":` ~ toJson(DeltaParams(thread, "a2", "A", " update")) ~ "}")).ignoreResult();
 	item("B", "b2", "B text");
-	f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams(thread, "B")).ignoreResult();
+	f.router.dispatch(codexWireRequest(
+		`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams(thread, "B")) ~ "}")).ignoreResult();
 	f.status(thread, "idle");
 	replayCodexCompletion(f, thread, "B", "completed");
 	drainNextTicks();
@@ -11145,7 +11311,7 @@ version (unittest) private void checkLateCodexStartSplitsSuccessor(string thread
 		"item/started b1", "turn/stop", "item/started a2", "item/delta a2",
 		"turn/stop", "item/started b2", "turn/stop", "turn/result",
 	], to!string(order));
-	assert(events[$ - 7].raw == events[$ - 6].raw);
+	assert(events[$ - 7].raw == lateLine && events[$ - 6].raw == lateLine);
 	assert(jsonParse!SO(events[$ - 2].raw)["method"].toJson() == `"thread/tokenUsage/updated"`);
 	// The history pipeline attaches the result's boundary to the preceding stop.
 	assert(events[$ - 1].turnBoundary.anchor == "through:B");
@@ -11175,9 +11341,9 @@ unittest
 		auto f = new CodexChildRouteFixture("owner");
 		void item(string turn, string id)
 		{
-			f.router.itemStarted(jsonParse!ItemStartedParams(
-				`{"threadId":"owner","turnId":"` ~ turn ~ `","item":{"id":"` ~ id
-				~ `","type":"agentMessage","text":"Reply"}}`)).ignoreResult();
+			f.router.dispatch(codexWireRequest(
+				`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"` ~ turn ~ `","item":{"id":"` ~ id
+				~ `","type":"agentMessage","text":"Reply"}}` ~ "}")).ignoreResult();
 		}
 		f.status("owner", "active");
 		replayCodexStart(f, "owner", "A", "A");
@@ -11187,7 +11353,8 @@ unittest
 		{
 			item("B", "b1");
 			item("A", "a2");
-			f.router.threadTokenUsageUpdated(TokenUsageUpdatedParams("owner", "A")).ignoreResult();
+			f.router.dispatch(codexWireRequest(
+				`{"method":"thread/tokenUsage/updated","params":` ~ toJson(TokenUsageUpdatedParams("owner", "A")) ~ "}")).ignoreResult();
 		}
 		f.status("owner", "idle");
 		replayCodexCompletion(f, "owner", "B", "completed");
@@ -11284,8 +11451,8 @@ unittest
 		assert(outcome.acceptedCount == (scenario.replyAfterCompletion ? 0 : 1));
 
 		if (scenario.echoInSuccessor)
-			f.router.itemStarted(jsonParse!ItemStartedParams(
-				`{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}`))
+			f.router.dispatch(codexWireRequest(
+				`{"method":"item/started","params":` ~ `{"threadId":"owner","turnId":"A","item":{"id":"first-reply","type":"agentMessage","text":"First reply"}}` ~ "}"))
 				.ignoreResult();
 		auto beforeSuccessor = f.output.get("owner", null).length;
 		replayCodexStart(f, "owner", "B", "B");
