@@ -266,6 +266,25 @@ it("shows a paused status band during an in-flight turn", () => {
   );
 });
 
+it.each([
+  [{ alive: true, endRequested: true, ending: false }, "end-requested"],
+  [{ alive: false, paused: true }, "paused-no-process"],
+] as const)("shows the task state %j as a %s status band", (state, status) => {
+  const root = roots.create();
+  roots.render(
+    session({
+      ...state,
+      historyLoaded: true,
+      messages: [{ id: "prompt", type: "user", content: [], seq: 1 }],
+    }),
+    root,
+  );
+
+  expect(root.querySelector(".status-band")?.getAttribute("data-status")).toBe(
+    status,
+  );
+});
+
 it("hides stale overview entries during replacement replay", ({
   onTestFinished,
 }) => {

@@ -163,6 +163,8 @@ describe("turn activity band", () => {
       state.turnWorking,
       state.ending,
       state.alive,
+      state.paused,
+      state.endRequested,
     );
   }
 

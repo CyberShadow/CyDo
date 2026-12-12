@@ -71,7 +71,7 @@ test("End during a running turn lets it finish", async ({
     await end.click();
     await expect(end).toHaveAttribute("aria-pressed", "true");
     await expect(end).toHaveAttribute("aria-label", "End now");
-    await expect(activeStatusBand(page)).not.toHaveAttribute("data-status", "ending");
+    await expect(activeStatusBand(page)).toHaveAttribute("data-status", "end-requested");
     await expect(archive).not.toBeVisible();
     await expect(page.locator(".sidebar-item.active .task-type-icon.ending")).toBeVisible();
 

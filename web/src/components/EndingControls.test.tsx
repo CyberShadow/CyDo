@@ -141,21 +141,55 @@ describe("ending status band", () => {
     const root = roots.create();
     roots.render(
       <StatusBand
-        status={deriveBandStatus(null, false, false, ending, alive)}
+        status={deriveBandStatus(
+          null,
+          false,
+          false,
+          ending,
+          alive,
+          false,
+          false,
+        )}
       />,
       root,
     );
     const band = root.querySelector(".status-band");
     expect(band?.getAttribute("data-status")).toBe(status);
-    expect(band?.textContent).toBe("");
+    expect(band!.textContent).toBe("");
   });
 
   it.each([null, "Compacting context...", "requesting"])(
     "prioritizes ending over processing and session status %s",
     (sessionStatus) => {
-      expect(deriveBandStatus(sessionStatus, true, true, true, true)).toBe(
-        "ending",
-      );
+      expect(
+        deriveBandStatus(sessionStatus, true, true, true, true, false, false),
+      ).toBe("ending");
+    },
+  );
+
+  it.each([
+    [true, false, "end-requested"],
+    [true, true, "ending"],
+    [false, false, "idle"],
+  ] as const)(
+    "shows an outstanding End request as %s/%s → %s (alive/ending)",
+    (alive, ending, status) => {
+      expect(
+        deriveBandStatus(null, false, false, ending, alive, false, true),
+      ).toBe(status);
+    },
+  );
+
+  it.each([
+    [true, false, "paused"],
+    [false, false, "paused-no-process"],
+    [true, true, "paused"],
+  ] as const)(
+    "shows a pause as %s/%s → %s (alive/end requested)",
+    (alive, endRequested, status) => {
+      expect(
+        deriveBandStatus(null, false, false, false, alive, true, endRequested),
+      ).toBe(status);
     },
   );
 });

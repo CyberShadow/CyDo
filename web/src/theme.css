@@ -20,6 +20,7 @@
   --assistant-bg: #1a1a1a;
   --tool-bg: #141414;
   --border: #333;
+  --status-end-requested: orange;
   --processing: #f0d050;
   --success: hsl(122, 40%, 50%);
   --error: #f44336;

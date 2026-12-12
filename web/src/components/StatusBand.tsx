@@ -162,10 +162,12 @@ export function deriveBandStatus(
   turnWorking: boolean,
   ending: boolean,
   alive: boolean,
-  paused?: boolean,
+  paused: boolean,
+  endRequested: boolean,
 ): string {
-  if (paused) return "paused";
+  if (paused) return alive ? "paused" : "paused-no-process";
   if (alive && ending) return "ending";
+  if (alive && endRequested) return "end-requested";
   if (sessionStatus && isCompactingStatus(sessionStatus)) return "compacting";
   if (isProcessing) return turnWorking ? "working" : "starting";
   return "idle";

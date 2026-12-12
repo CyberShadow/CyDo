@@ -456,7 +456,7 @@
 }
 
 .task-type-icon.ending {
-  background-color: orange;
+  background-color: var(--status-end-requested);
   opacity: 0.8;
 }
 
@@ -4977,6 +4977,12 @@ div.task-panel-title .task-panel-title-control {
   contain: strict;
   --status-color: rgb(255, 200, 40);
   transition: --status-color 2s ease;
+  mask-image: linear-gradient(
+    to right,
+    transparent 2px,
+    black 5% 95%,
+    transparent calc(100% - 2px)
+  );
 }
 
 .status-band[data-status="idle"],
@@ -4999,12 +5005,30 @@ div.task-panel-title .task-panel-title-control {
   --status-color: rgb(244, 67, 54);
 }
 
-.status-band[data-status="paused"] {
-  background: var(--text-dim);
+.status-band[data-status="end-requested"] {
+  --status-color: var(--status-end-requested);
+}
+
+.status-band:is([data-status="paused"], [data-status="paused-no-process"]) {
+  --paused-band-color: var(--text-dim);
+
+  background: linear-gradient(
+    to right,
+    transparent 0%,
+    var(--paused-band-color) 14% 29%,
+    transparent 43% 57%,
+    var(--paused-band-color) 71% 86%,
+    transparent 100%
+  );
   transition: none;
 }
 
-.status-band[data-status="paused"] > .sb-layer {
+.status-band[data-status="paused-no-process"] {
+  --paused-band-color: var(--border);
+}
+
+.status-band:is([data-status="paused"], [data-status="paused-no-process"])
+  > .sb-layer {
   transition: none;
 }
 
@@ -5024,7 +5048,8 @@ div.task-panel-title .task-panel-title-control {
 .status-band:not([data-status="starting"], [data-status="working"])
   > .sb-layer-working,
 .status-band:not([data-status="compacting"]) > .sb-layer-compacting,
-.status-band:not([data-status="ending"]) > .sb-layer-ending {
+.status-band:not([data-status="ending"], [data-status="end-requested"])
+  > .sb-layer-ending {
   display: none;
 }
 
@@ -5051,7 +5076,8 @@ div.task-panel-title .task-panel-title-control {
 .status-band[data-status="starting"] .sb-layer-working,
 .status-band[data-status="working"] .sb-layer-working,
 .status-band[data-status="compacting"] .sb-layer-compacting,
-.status-band[data-status="ending"] .sb-layer-ending {
+.status-band[data-status="ending"] .sb-layer-ending,
+.status-band[data-status="end-requested"] .sb-layer-ending {
   opacity: 1;
 
   @starting-style {

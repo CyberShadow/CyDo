@@ -416,6 +416,7 @@ export function transcriptFrame(task: TaskState) {
     compactOutputChars: task.compactOutputChars,
     driver: task.driver,
     ending: task.ending,
+    endRequested: task.endRequested,
     historyOperations: task.historyOperations,
     historyReceived: task.historyReceived,
     historyTotal: task.historyTotal,

@@ -1168,6 +1168,7 @@ const TranscriptHost = memo(function TranscriptHost({
         task.ending,
         task.alive,
         task.paused,
+        task.endRequested,
       )}
       browseOnlyReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
       onFork={task.canFork ? onFork : undefined}
