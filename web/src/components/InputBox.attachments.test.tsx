@@ -82,6 +82,7 @@ function mount(
   mode: "ordinary" | "controlled",
   options: {
     disabled?: boolean;
+    isProcessing?: boolean;
     ending?: boolean;
     composerResetToken?: number;
     imageKey?: string;
@@ -365,6 +366,23 @@ function removePreview() {
       .click();
   });
 }
+
+it.each(["ordinary", "controlled"] as const)(
+  "labels the %s composer interrupt button Interrupt",
+  (mode) => {
+    mount(mode, { isProcessing: true });
+
+    const interrupt = container.querySelector<HTMLButtonElement>(".btn-stop")!;
+    expect(interrupt.textContent).toBe("Interrupt");
+  },
+);
+
+it("shows the connecting placeholder in a disconnected ordinary composer", () => {
+  mount("ordinary", { disabled: true });
+
+  const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+  expect(textarea.placeholder).toBe("Connecting...");
+});
 
 it("keeps an upload pending across composer remount until the image is published", async () => {
   const uploader = holdUpload();

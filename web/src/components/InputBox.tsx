@@ -55,7 +55,7 @@ interface CommonProps {
 
 interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
-  sendBlockedReason?: string;
+  sendBlocked?: { reason: string; label: string };
   onSend: (text: string, images?: readonly DraftImage[]) => boolean;
   suggestionSendAllowed?: boolean;
   canActivateSuggestion?: (fill: boolean) => boolean;
@@ -484,7 +484,10 @@ function inputPlaceholder({
   ending,
   disabled,
   isProcessing,
-}: Pick<CommonProps, "ending" | "disabled" | "isProcessing">) {
+  sendBlocked,
+}: Pick<CommonProps, "ending" | "disabled" | "isProcessing"> &
+  Pick<OrdinaryProps, "sendBlocked">) {
+  if (sendBlocked) return sendBlocked.reason;
   return ending
     ? "Session ending..."
     : disabled
@@ -568,7 +571,7 @@ function useComposerImages(
 
 function OrdinaryInputBox({
   onSend,
-  sendBlockedReason,
+  sendBlocked,
   suggestionSendAllowed = false,
   canActivateSuggestion,
   onInterrupt,
@@ -841,8 +844,8 @@ function OrdinaryInputBox({
 
   const composerBlocked = (pending: readonly PendingImage[]) =>
     disabled || !!ending || attachmentsBusy(pending);
-  const sendBlocked = (pending: readonly PendingImage[]) =>
-    composerBlocked(pending) || sendBlockedReason !== undefined;
+  const cannotSend = (pending: readonly PendingImage[]) =>
+    composerBlocked(pending) || sendBlocked !== undefined;
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
     clearRefusals();
@@ -886,7 +889,7 @@ function OrdinaryInputBox({
 
   const send = () => {
     const { persisted: images, pending } = imageView();
-    if (!draftActive.current || sendBlocked(pending)) return;
+    if (!draftActive.current || cannotSend(pending)) return;
     const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
     const origin = ordinaryDraftStore.readSuggestionOrigin(sessionId);
@@ -958,7 +961,7 @@ function OrdinaryInputBox({
                       : undefined,
                   );
                   textareaRef.current?.focus();
-                } else if (!sendBlocked(imageView().pending)) {
+                } else if (!cannotSend(imageView().pending)) {
                   const accepted = sendMessage(suggestion);
                   if (accepted && devMode && suggestionsTraceId)
                     onSuggestionOutcome?.(
@@ -970,7 +973,7 @@ function OrdinaryInputBox({
                 }
               }}
               title={
-                sendBlockedReason === undefined
+                sendBlocked === undefined
                   ? "Click to send, drag and drop to edit"
                   : "Shift-click or drag and drop to edit"
               }
@@ -1024,7 +1027,7 @@ function OrdinaryInputBox({
       <textarea
         key="textarea"
         ref={textareaRef}
-        class="text-input input-textarea"
+        class={`text-input input-textarea${sendBlocked ? " input-textarea-blocked" : ""}`}
         value={text}
         aria-busy={recoveredDrafts.length > 0}
         onInput={(event) => {
@@ -1039,7 +1042,12 @@ function OrdinaryInputBox({
         }}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
-        placeholder={inputPlaceholder({ ending, disabled, isProcessing })}
+        placeholder={inputPlaceholder({
+          ending,
+          disabled,
+          isProcessing,
+          sendBlocked,
+        })}
         disabled={disabled}
         rows={1}
       />
@@ -1051,17 +1059,17 @@ function OrdinaryInputBox({
       />
       {isProcessing && onInterrupt && (
         <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
-          Stop
+          Interrupt
         </button>
       )}
       <button
         key="send"
         class="btn btn-send"
         onClick={send}
-        title={sendBlockedReason}
-        disabled={sendBlocked(pending) || (!text.trim() && images.length === 0)}
+        title={sendBlocked?.reason}
+        disabled={cannotSend(pending) || (!text.trim() && images.length === 0)}
       >
-        Send
+        {sendBlocked?.label ?? "Send"}
       </button>
     </div>
   );
@@ -1273,7 +1281,7 @@ function ControlledInputBox({
       />
       {isProcessing && onInterrupt && (
         <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
-          Stop
+          Interrupt
         </button>
       )}
       <button

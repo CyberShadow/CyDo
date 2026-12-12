@@ -1469,7 +1469,7 @@ const ComposerArea = memo(function ComposerArea({
           isProcessing={task.isProcessing}
           ending={task.ending}
           disabled={connectionStatus !== "connected"}
-          sendBlockedReason={task.sendBlockedReason}
+          sendBlocked={task.sendBlocked}
           sessionId={task.uuid}
           tid={tid}
           recoveredDrafts={task.recoveredDrafts}

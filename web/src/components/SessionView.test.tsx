@@ -175,6 +175,7 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
   expect(draft.disabled).toBe(false);
   expect(draft.readOnly).toBe(false);
+  expect(draft.placeholder).toBe("Task is paused. Resume it to send messages.");
   await act(() => {
     draft.value = "Draft written during pause";
     draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -183,6 +184,7 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
   expect(send.disabled).toBe(true);
   expect(send.title).toBe("Task is paused. Resume it to send messages.");
+  expect(send.textContent).toBe("Paused");
   const pressEnter = () =>
     act(() => {
       draft.dispatchEvent(

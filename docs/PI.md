@@ -81,7 +81,7 @@ sandboxed Pi agents.
 | Feature | Supported |
 | --- | :---: |
 | Text prompts, images and steering during a response | ✔ |
-| Stop and resume, including after a CyDo restart | ✔ |
+| Interrupt and resume, including after a CyDo restart | ✔ |
 | One-shot titles and suggestions | ✔ |
 | Model and effort selection at launch | ✔ |
 | CyDo MCP workflow tools, including SwitchMode and Handoff | ✔ |
@@ -91,10 +91,10 @@ sandboxed Pi agents.
 | Live model and effort switching | ✔ Between turns. End the task before clearing an explicitly set model or effort. On resume, Pi applies the profile default for each cleared setting. |
 | Pi-native subagents and background commands | ✘ |
 
-## Stop and queued messages
+## Interrupt and queued messages
 
-**Stop** interrupts the current response. Pi immediately starts work on
-messages queued before Stop, in send order and with their attachments.
+**Interrupt** interrupts the current response. Pi immediately starts work on
+messages queued before Interrupt, in send order and with their attachments.
 A graceful **End** waits for that work to finish. Killing the session or
 cancelling the turn returns undelivered text to the composer.
 

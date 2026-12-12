@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { composer } from "./taskProjections";
 import { TaskStore } from "./taskStore";
 import { makeTaskState, type TaskState } from "./types";
 
@@ -335,4 +336,17 @@ it("reuses a TID subscription across removal and channel recreation", () => {
   expect(later).toHaveBeenCalledTimes(1);
   stopAgain();
   stopLater();
+});
+
+it("reuses a paused composer projection after a transcript update", () => {
+  const store = new TaskStore();
+  const task = { ...makeTaskState(1), paused: true };
+  store.publish([entry(task)], "always");
+  const previous = store.project(task.uuid, composer)!;
+  expect(previous.sendBlocked).toBeDefined();
+
+  store.publish([entry({ ...task, historyLoaded: true })], "always");
+  const next = store.project(task.uuid, composer)!;
+  expect(next.sendBlocked).toBe(previous.sendBlocked);
+  expect(next).toBe(previous);
 });

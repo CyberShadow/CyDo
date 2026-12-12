@@ -109,7 +109,7 @@ workspaces:
   );
   // Antigravity runs a native command after receiving ACP permission.
   test(
-    "Stop cancels a running native command after Allow",
+    "Interrupt cancels a running native command after Allow",
     { tag: "@agy-only" },
     async ({ page, agentType, backend }) => {
       const { events } = observeTaskEvents(page);
@@ -135,9 +135,12 @@ workspaces:
         await allow.click();
         await expect.poll(() => existsSync(started), { timeout }).toBe(true);
 
-        const stop = page.getByRole("button", { name: "Stop", exact: true });
-        await expect(stop).toBeVisible({ timeout });
-        await stop.click();
+        const interrupt = page.getByRole("button", {
+          name: "Interrupt",
+          exact: true,
+        });
+        await expect(interrupt).toBeVisible({ timeout });
+        await interrupt.click();
         await expect
           .poll(() => events(tid).find((event) => event.type === "turn/result"), {
             timeout,

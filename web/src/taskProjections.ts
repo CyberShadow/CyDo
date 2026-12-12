@@ -441,6 +441,11 @@ export function transcriptFrame(task: TaskState) {
   };
 }
 
+const pausedSendBlocked = Object.freeze({
+  reason: "Task is paused. Resume it to send messages.",
+  label: "Paused",
+});
+
 export function composer(task: TaskState) {
   const caps = task.capabilities;
   const ask = caps?.respond ? task.pendingAskUser : undefined;
@@ -465,9 +470,7 @@ export function composer(task: TaskState) {
     importWorkspaces: task.importWorkspaces,
     importUnavailableReason: task.importUnavailableReason,
     recoveredDrafts: task.recoveredDrafts,
-    sendBlockedReason: task.paused
-      ? "Task is paused. Resume it to send messages."
-      : undefined,
+    sendBlocked: task.paused ? pausedSendBlocked : undefined,
     isProcessing: task.isProcessing,
     resumable: task.resumable,
     serverDraft: task.serverDraft,
