@@ -2788,6 +2788,13 @@ struct TaskData
 		appServerAcceptedSubmissions[correlationId] = AppServerAcceptedSubmission(generation, browserOriginated);
 	}
 
+	version (unittest) const(NativeSendTrace)[] nativeSendTraceForTest() const
+	{
+		auto count = nativeSendTraceCount < nativeSendTraceCapacity
+			? nativeSendTraceCount : nativeSendTraceCapacity;
+		return nativeSendTrace[0 .. count];
+	}
+
 	version (unittest) bool hasAppServerAcceptedCorrelationForTest(string correlationId)
 	{
 		return (correlationId in appServerAcceptedSubmissions) !is null;
@@ -3233,14 +3240,14 @@ package(cydo) struct RawTaskEnvelope
 package(cydo) RawTaskEnvelope parseRawTaskEnvelope(C)(scope C[] envelope)
 {
 	auto view = parseTaskEnvelope!JSONFragment(envelope);
-	return RawTaskEnvelope(view.tid, view.ts, view.isUnconfirmed, view.eventValue.json);
+	return RawTaskEnvelope(view.tid, view.ts, view.isUnconfirmed, view.eventValue.json.idup);
 }
 
 /// Read an optional event from replay input, which may come from outside CyDo.
 string extractEventFromEnvelope(string envelope)
 {
 	@JSONPartial static struct Envelope { JSONFragment event; }
-	return jsonParse!Envelope(envelope).event.json;
+	return jsonParse!Envelope(envelope).event.json.idup;
 }
 
 unittest

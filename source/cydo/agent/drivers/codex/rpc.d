@@ -545,9 +545,9 @@ struct Sourced(T)
 	string source;
 	enum isSerializationSink = true;
 
-	void putRawJson(string raw)
+	void putRawJson(const(char)[] raw)
 	{
-		source = raw;
+		source = raw.idup;
 		value = jsonParse!T(raw);
 	}
 
@@ -557,20 +557,23 @@ struct Sourced(T)
 	}
 }
 
-alias RpcResult(T) = Sourced!(RpcResultFields!T);
-
 @JSONPartial
-private struct RpcResultFields(T)
+private struct RpcResult(T)
 {
 	T result;
 }
 
 T rpcResult(T)(JsonRpcResponse response)
 {
+	import cydo.foundation.json : JsonParser;
+	import std.traits : Parameters;
+
+	static assert(is(typeof(JsonParser.init.slice(0, 0)) == Parameters!(Sourced!T.putRawJson)[0]),
+		"Codex RPC results require raw JSON with a matching character qualifier");
 	if (response.isError)
 		throw new JsonRpcException(response.error.get);
 	assert(response.source !is null);
-	return jsonParse!(RpcResult!T)(response.source).value.result;
+	return jsonParse!(RpcResult!T)(response.source).result;
 }
 
 /// The thread object of a thread/read result with includeTurns false.
@@ -588,10 +591,8 @@ struct ThreadMetadata
 	@JSONOptional string forkedFromId;
 }
 
-alias ThreadMetadataResult = Sourced!(ThreadMetadataResultFields);
-
 @JSONPartial
-private struct ThreadMetadataResultFields
+struct ThreadMetadataResult
 {
 	Sourced!ThreadMetadata thread;
 }
@@ -626,10 +627,8 @@ struct ThreadListResult
 }
 
 /// One page of thread/turns/list.
-alias ThreadTurnsListResult = Sourced!(ThreadTurnsListResultFields);
-
 @JSONPartial
-private struct ThreadTurnsListResultFields
+struct ThreadTurnsListResult
 {
 	Sourced!Turn[] data;
 	@JSONOptional string nextCursor; // null on the last page
@@ -643,10 +642,8 @@ struct ThreadItemEntry
 }
 
 /// One page of thread/items/list.
-alias ThreadItemsListResult = Sourced!(ThreadItemsListResultFields);
-
 @JSONPartial
-private struct ThreadItemsListResultFields
+struct ThreadItemsListResult
 {
 	Sourced!ThreadItemEntry[] data;
 	@JSONOptional string nextCursor; // null on the last page
@@ -802,7 +799,7 @@ unittest
 	import cydo.agent.drivers.codex.thread_items_fixtures;
 
 	// thread/read {includeTurns: false}
-	auto thread = codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.value.thread.value;
+	auto thread = codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.thread.value;
 	assert(thread.id == "01a1feae-9e4c-7d83-a43c-dbd595e0221d" && thread.historyMode == "paginated"
 		&& thread.path == "/mnt/local/moved/home/vladimir/work/.cydo/tasks/39247/rerun-e8"
 			~ "/home/sessions/2026/11/21/rollout-2026-11-21T15-17-02-"
@@ -813,7 +810,7 @@ unittest
 		&& thread.forkedFromId is null);
 
 	// thread/turns/list
-	auto turns = codexWireResponse(nineTurnTurnsPage).rpcResult!ThreadTurnsListResult.value;
+	auto turns = codexWireResponse(nineTurnTurnsPage).rpcResult!ThreadTurnsListResult;
 	assert(turns.data.length == 9 && turns.nextCursor is null);
 	auto compaction = turns.data[0].value;
 	assert(compaction.id == "01a1feae-aa3e-70c1-b080-0d550c0682cf" && compaction.status == "completed"
@@ -824,7 +821,7 @@ unittest
 	assert(failed.status == "failed" && failed.error["codexErrorInfo"].toJson() == `"usageLimitExceeded"`);
 
 	// thread/items/list
-	auto items = codexWireResponse(nineTurnItemsPage).rpcResult!ThreadItemsListResult.value;
+	auto items = codexWireResponse(nineTurnItemsPage).rpcResult!ThreadItemsListResult;
 	assert(items.data.length == 22 && items.nextCursor is null);
 	assert(items.data[0].value.turnId == "01a1feae-9e5b-7430-b501-883bafb074dd"
 		&& items.data[0].value.item.type == "userMessage"
@@ -838,9 +835,9 @@ unittest
 	// A page that is not the last one names the next. Schema-derived: every
 	// captured page of the nine-turn thread is its last.
 	assert(jsonParse!ThreadItemsListResult(`{"data":[],"nextCursor":"cursor-2","backwardsCursor":null}`)
-		.value.nextCursor == "cursor-2");
+		.nextCursor == "cursor-2");
 	assert(jsonParse!ThreadTurnsListResult(`{"data":[],"nextCursor":"cursor-2","backwardsCursor":null}`)
-		.value.nextCursor == "cursor-2");
+		.nextCursor == "cursor-2");
 }
 
 @RPCFlatten @JSONPartial
@@ -872,8 +869,8 @@ unittest
 	auto response = codexWireResponse(`{"id":7,"result":{"data":[{"id":"turn","status":"completed"}]}}`);
 	assertThrown!AssertError(response.getResult!ThreadTurnsListResult());
 	auto empty = codexWireResponse(`{"id":8,"result":{"data":[]}}`);
-	assertThrown!AssertError(empty.getResult!ThreadTurnsListResult());
-	assertThrown!AssertError(empty.getResult!ThreadItemsListResult());
+	assert(empty.getResult!ThreadTurnsListResult().data.length == 0);
+	assert(empty.getResult!ThreadItemsListResult().data.length == 0);
 	auto metadata = codexWireResponse(
 		`{"id":9,"result":{"thread":{"id":"thread","historyMode":"paginated","cwd":"/work","cliVersion":"0.171.0","modelProvider":"openai","preview":""}}}`);
 	assertThrown!AssertError(metadata.getResult!ThreadMetadataResult());

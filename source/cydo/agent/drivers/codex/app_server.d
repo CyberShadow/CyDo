@@ -196,6 +196,7 @@ private TranslatedEvent makeAgentNoticeTranslatedEvent(string subject, NoticePar
 
 unittest
 {
+	import core.memory : GC;
 	import std.conv : to;
 
 	TranslatedEvent[] threadEvents, allEvents;
@@ -230,8 +231,12 @@ unittest
 			"error", "Agent error", "broadcast error" ],
 	])
 	{
-		router.dispatch(codexWireRequest(test[0])).ignoreResult();
-		assert(threadEvents.length == 1 && threadEvents[0].raw is test[0]);
+		auto frame = test[0].idup;
+		auto frameBlock = GC.addrOf(frame.ptr);
+		assert(frameBlock !is null);
+		router.dispatch(codexWireRequest(frame)).ignoreResult();
+		assert(threadEvents.length == 1 && threadEvents[0].raw == frame);
+		assert(GC.addrOf(threadEvents[0].raw.ptr) !is frameBlock);
 		auto diagnostic = jsonParse!TaskDiagnosticEvent(threadEvents[0].translated);
 		assert(diagnostic.type == "cydo/task_diagnostic");
 		assert(diagnostic.severity.to!string == test[1]);
@@ -239,7 +244,8 @@ unittest
 		// The final three diagnostics are broadcast to both routes.
 		if (i >= 5)
 		{
-			assert(allEvents.length == 1 && allEvents[0].raw == test[0]);
+			assert(allEvents.length == 1 && allEvents[0].raw == frame);
+			assert(GC.addrOf(allEvents[0].raw.ptr) !is frameBlock);
 			assert(jsonParse!TaskDiagnosticEvent(allEvents[0].translated).type == "cydo/task_diagnostic");
 		}
 		else
@@ -289,7 +295,7 @@ package class CodexServerRouter : ICodexServer
 	private string source()
 	{
 		assert(dispatchSource !is null);
-		return dispatchSource;
+		return dispatchSource.idup;
 	}
 
 	private void routeToSession(string threadId,

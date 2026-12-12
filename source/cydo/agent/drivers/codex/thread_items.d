@@ -800,21 +800,21 @@ version (unittest)
 	{
 		import std.algorithm.mutation : reverse;
 
-		auto page = codexWireResponse(turnsPage).rpcResult!ThreadTurnsListResult.value;
+		auto page = codexWireResponse(turnsPage).rpcResult!ThreadTurnsListResult;
 		assert(page.nextCursor is null);
 		return page.data.reverse;
 	}
 
 	package Sourced!ThreadItemEntry[] pageItems(string itemsPage)
 	{
-		auto page = codexWireResponse(itemsPage).rpcResult!ThreadItemsListResult.value;
+		auto page = codexWireResponse(itemsPage).rpcResult!ThreadItemsListResult;
 		assert(page.nextCursor is null);
 		return page.data;
 	}
 
 	package Sourced!ThreadMetadata fixtureThread()
 	{
-		return codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.value.thread;
+		return codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.thread;
 	}
 
 	/// One line per event, naming what the tests assert on. Turn ids in
@@ -1430,7 +1430,7 @@ unittest
 
 	enum childV2 = "01a22d90-2ed2-7dc2-bc9b-79149dde99b8";
 	enum ownerV2 = "01a22d90-2e6d-7ea2-9ee1-b3c5847cf777";
-	string[] v2;
+	const(char)[][] v2;
 	foreach (line; collaborationV2.jsonlRows)
 		v2 ~= jsonParse!Notification(line).params.json;
 
@@ -1443,7 +1443,7 @@ unittest
 
 	enum childV1 = "01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd";
 	enum ownerV1 = "01a22d90-2e4f-7621-a32f-6eb1365cec20";
-	string[] v1;
+	const(char)[][] v1;
 	foreach (line; collaborationV1.jsonlRows)
 		v1 ~= jsonParse!Notification(line).params.json;
 

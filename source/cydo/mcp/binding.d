@@ -360,3 +360,37 @@ unittest
 	assert(noArgsFailure is failure);
 	assert(withArgFailure is failure);
 }
+
+@("JSON ingress 6: MCP dispatch owns the title passed to a tool")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	interface TestTools
+	{
+		McpResult capture(string title, string payload);
+	}
+
+	final class CapturingTools : TestTools
+	{
+		string retainedTitle;
+
+		McpResult capture(string title, string payload)
+		{
+			assert(payload.length == 1024 * 1024);
+			retainedTitle = title;
+			return McpResult("captured");
+		}
+	}
+
+	auto tools = new CapturingTools;
+	auto dispatcher = mcpToolDispatcher!TestTools(tools);
+	auto args = `{"title":"short title","payload":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	auto argsBlock = GC.addrOf(args.ptr);
+	assert(argsBlock !is null);
+	auto result = dispatcher.dispatch("capture", JSONFragment(args));
+	assert(!result.isError && tools.retainedTitle == "short title");
+	assert(GC.addrOf(tools.retainedTitle.ptr) !is argsBlock, "MCP title aliases the argument object");
+}

@@ -30,7 +30,7 @@ unittest
         assert(askTool(test.name, test.server, test.driver) == test.expected);
 }
 
-private Value parseAskJson(string text)
+private Value parseAskJson(const(char)[] text)
 {
     try return jsonParse!Value(text);
     catch (Exception) return Value.init;

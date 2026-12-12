@@ -2774,7 +2774,7 @@ public:
 				case MailboxEvent.Kind.batch:
 					kind = KnownSystemMessageKind.subTaskResults;
 					subject = systemMessageSubject(kind);
-					string[] resultJsons;
+					const(char)[][] resultJsons;
 					foreach (result; batchRegistry_.envelope(BatchHandle(tid, event.batchId)))
 						resultJsons ~= result.structuredContent
 							? result.structuredContent.json : toJson(result.text);

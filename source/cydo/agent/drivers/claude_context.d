@@ -341,7 +341,7 @@ struct ClaudeContextChains
 		return field.json.length && field.json[0] == 't';
 	}
 
-	private static string strictInt(JSONFragment field, string name)
+	private static const(char)[] strictInt(JSONFragment field, string name)
 	{
 		auto token = field.json;
 		if (!token.length)

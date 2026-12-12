@@ -455,7 +455,7 @@ struct SessionInfo
 		try
 		{
 			auto source = jsonParse!RawHistorySource(raw);
-			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
+			return source.cydo_primary.json.length ? source.cydo_primary.json.idup : raw;
 		}
 		catch (Exception)
 			return raw;
@@ -2428,11 +2428,11 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 
 	auto reference = Base.wire(base.primary);
 	auto row = Base.wire(base.row);
-	return stored[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string
+	return (stored[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string
 		~ (reference.json.length ? `,"base":` ~ reference.json : "")
 		~ (row.json.length ? `,"row_base":` ~ row.json : "")
 		~ (base.echoPending ? `,"echo_pending":true` : "")
-		~ (base.confirmed.length ? `,"confirmed_bases":` ~ Base.wire(base.confirmed).json : "") ~ "}";
+		~ (base.confirmed.length ? `,"confirmed_bases":` ~ Base.wire(base.confirmed).json : "") ~ "}").idup;
 }
 
 @WireSemantics(`History-boundary enrichment of a canonical sequenced event after persistence correlation.`)

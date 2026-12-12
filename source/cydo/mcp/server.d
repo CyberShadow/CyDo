@@ -80,7 +80,7 @@ final class McpStdioConnection : ConnectionAdapter
 
 		bool batch;
 		data.enter((scope const(ubyte)[] bytes) {
-			auto parser = JsonParser!(const char)(bytes.as!(const(char)[]), 0);
+			auto parser = JsonParser(bytes.as!(const(char)[]), 0);
 			RootKind root;
 			try
 			{

@@ -690,7 +690,7 @@ package string[] translateNonUserRolloutResponseItem(string line, int lineNum, s
 /// Translate a message response_item payload → item/started [+ item/completed].
 /// A developer or system message is always meta; `metaKinds` are its badges.
 /// Assistant messages ignore them.
-private string[] translateRolloutMessage(string role, string contentJson, string forkId = null,
+private string[] translateRolloutMessage(string role, const(char)[] contentJson, string forkId = null,
 	string[] metaKinds = null)
 {
 	if (role == "assistant")
@@ -1104,7 +1104,7 @@ string[] translateRolloutToolUse(string callId, string toolName, string inputJso
 }
 
 /// Translate a tool_result response_item → item/result.
-Nullable!string tryExtractRolloutOutputJson(string outputJson)
+Nullable!string tryExtractRolloutOutputJson(const(char)[] outputJson)
 {
 	import std.json : parseJSON;
 	import std.string : indexOf, strip;
@@ -1141,7 +1141,7 @@ Nullable!string tryExtractRolloutOutputJson(string outputJson)
 	return Nullable!string(extracted);
 }
 
-string translateRolloutToolResult(string callId, string outputJson)
+string translateRolloutToolResult(string callId, const(char)[] outputJson)
 {
 	import cydo.protocol : ItemResultEvent;
 
@@ -1288,7 +1288,7 @@ unittest
 }
 
 /// Translate a reasoning response_item → item/started (thinking) + item/completed.
-private string[] translateRolloutReasoning(string itemId, string summaryJson, string contentJson)
+private string[] translateRolloutReasoning(string itemId, const(char)[] summaryJson, const(char)[] contentJson)
 {
 	string thinkingText;
 	if (contentJson !is null && contentJson.length > 2)

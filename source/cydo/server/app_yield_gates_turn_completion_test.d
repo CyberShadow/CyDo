@@ -3191,7 +3191,7 @@ unittest
 	auto discovery = ResourceDiscovery(
 		TaskResource(TaskResourceKind.claude_subagent, start.task_id),
 		start.parent_task_id, "Subagent", ResourceRunState.running,
-		runId: start.run_id, discoverySource: source);
+		runId: start.run_id, discoverySource: source.idup);
 	auto watermark = watermarkFromPath(path);
 	task.history.reset(watermark);
 	app.historyPipeline.ensureHistoryLoaded(owner);

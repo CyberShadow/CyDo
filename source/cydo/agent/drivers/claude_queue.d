@@ -830,7 +830,7 @@ struct Row
 
 		auto content = data.message.json.length && data.message.json[0] != 'n'
 			? claudeQueueObject!Message(data.message, lineNum, "message").content.json : null;
-		row.promptContent = content;
+		row.promptContent = content.idup;
 		ClaudeHistoryUser.Item[] items;
 		if (content.length && content[0] == '[')
 		{
@@ -894,7 +894,7 @@ struct Row
 }
 
 /// Validate the complete payload once a row is selected as a queue prompt.
-private PromptKind validateClaudeQueuePrompt(string content, int line, bool allowEmptyText = false,
+private PromptKind validateClaudeQueuePrompt(const(char)[] content, int line, bool allowEmptyText = false,
 	string field = "message.content")
 {
 	import std.format : format;

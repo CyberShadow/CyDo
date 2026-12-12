@@ -3562,8 +3562,8 @@ unittest
 	auto data = jsonParse!(string[string])(imported["data"].json);
 	assert(data == ["content": framed]);
 
-	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"imported","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":`
-		~ imported["data"].json ~ `}}}`);
+	connection.receive((`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"correction","event":{"id":"imported","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":`
+		~ imported["data"].json ~ `}}}`).idup);
 	drainNextTicksAndDueTimers();
 	assert(rows.length == 0);
 	assert(fulfilled == 0 && queued.acceptedCount == 0 && queued.rejectedCount == 0);
@@ -7510,7 +7510,7 @@ enum pathCap = 45_000;
 				assert(events.length == 1, where());
 				auto imported = jsonParse!(JSONFragment[string])(events[0].json);
 				assert(jsonParse!string(imported["type"].json) == "user.message", where());
-				importData = imported["data"].json;
+				importData = imported["data"].json.idup;
 				assert(jsonParse!(string[string])(importData) == ["content": framed], where());
 			}
 			assert(observed == model.effects,

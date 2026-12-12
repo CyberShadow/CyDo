@@ -4551,7 +4551,7 @@ unittest
 	assert(startedEvent.tool_server == "cydo");
 
 	bool inputOk = false;
-	string actualInput = "<missing>";
+	const(char)[] actualInput = "<missing>";
 	if (startedEvent.input.json !is null)
 	{
 		actualInput = startedEvent.input.json;
@@ -11564,4 +11564,33 @@ unittest
 		f.connection.takeRequest("thread/unsubscribe");
 		assert(f.connection.sentMessages.length == 0);
 	}
+}
+
+@("Codex codec regression guard: the JSON-RPC turn ID owns its bytes")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+	import cydo.agent.drivers.codex.process : observeCodexRequestSourceForTest;
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum threadId = "ownership-thread";
+	auto fixture = new CodexChildRouteFixture(threadId);
+	auto frame = `{"method":"turn/started","params":{"threadId":"ownership-thread",`
+		~ `"turn":{"id":"turn-id","rootTurnId":"turn-id","items":[{"type":"agentMessage","id":"item-id","text":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}]}}}`;
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	string dispatchedSource;
+	observeCodexRequestSourceForTest(fixture.server, (source) { dispatchedSource = source; });
+	fixture.connection.receiveNotification(frame);
+	drainNextTicks();
+	assert(dispatchedSource == frame);
+	auto dispatchedBlock = GC.addrOf(dispatchedSource.ptr);
+	assert(dispatchedBlock !is null);
+	auto turnId = fixture.owner.observedTurn_.id;
+	assert(turnId == "turn-id");
+	assert(GC.addrOf(turnId.ptr) !is dispatchedBlock, "Codex turn ID aliases the codec parse buffer");
+	assert(GC.addrOf(turnId.ptr) !is frameBlock, "Codex turn ID aliases the JSON-RPC frame");
 }

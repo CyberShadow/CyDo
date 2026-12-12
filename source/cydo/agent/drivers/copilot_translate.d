@@ -322,7 +322,7 @@ struct CopilotHistoryCore
 		auto id = tool.toolCallId;
 		assert(id.length && !findItem(id));
 		auto name = tool.mcpToolName.length ? tool.mcpToolName : tool.toolName;
-		auto input = tool.arguments.json.length ? tool.arguments.json : "{}";
+		auto input = tool.arguments.json.length ? tool.arguments.json.idup : "{}";
 		items ~= Item(id: id, parent: tool.parentToolCallId, input: input);
 		auto start = ItemStartedEvent(item_id: id, item_type: "tool_use", name: name,
 			parent_tool_use_id: tool.parentToolCallId, input: JSONFragment(input));

@@ -1073,7 +1073,7 @@ unittest
         {
             auto probe = jsonParse!Probe(event.json);
             auto actual = index.commit(seq, `{"event":` ~ event.json ~ "}").base.ask;
-            string expected;
+            const(char)[] expected;
             if ((probe.type == "item/started" || probe.type == "item/completed")
                 && probe.input.json.length && vector.expected.questions.json.length)
                 expected = `{"questions":` ~ vector.expected.questions.json ~ "}";

@@ -43,7 +43,7 @@ import cydo.protocol : RateLimitInfo;
 	Nullable!ClaudeRateLimits rate_limits;
 }
 
-ClaudeUsageReport parseClaudeUsageReport(string json)
+ClaudeUsageReport parseClaudeUsageReport(const(char)[] json)
 {
 	auto report = parseJSON(json);
 	requireMembers(report, "rate_limits_available", "rate_limits");

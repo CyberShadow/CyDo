@@ -401,7 +401,7 @@ class AppServerProcess : NativeRunHost
 				if (error.code == JsonRpcErrorCode.methodNotFound)
 				{
 					auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method),
-						request.source);
+						request.source.idup);
 					emitForRequest(request, tev);
 				}
 				else
@@ -460,7 +460,7 @@ class AppServerProcess : NativeRunHost
 			~ "): " ~ markdownLiteral(error.message);
 		if (!request.isNotification)
 			event.body ~= "\n\nCyDo returned this error to Codex.";
-		return TranslatedEvent(toJson(event), request.source);
+		return TranslatedEvent(toJson(event), request.source.idup);
 	}
 
 	package(cydo) void confirmedExit(int status)
@@ -954,6 +954,15 @@ private InitializeParams makeInitializeParams()
 		InitializeParams.ClientInfo("cydo", cydoVersion()),
 		JSONFragment(toJson(capabilities))
 	);
+}
+
+version (unittest) package(cydo) void observeCodexRequestSourceForTest(
+	AppServerProcess server, void delegate(string) observe)
+{
+	server.codec.handleRequest = (JsonRpcRequest request) {
+		observe(request.source);
+		return server.handleServerRequest(request);
+	};
 }
 
 version (unittest) package(cydo) AppServerProcess makeTestAppServerProcess(

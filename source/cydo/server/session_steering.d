@@ -130,7 +130,7 @@ final class SessionSteering
 		auto text = host.taskPrompts.readPromptFile("prompts/approve_and_retry.md", td.projectPath, [
 			"tool_name": call.tool_name,
 			"noun": command.length > 0 ? "command" : "call",
-			"quoted": command.length > 0 ? toJson(command) : call.input.json,
+			"quoted": command.length > 0 ? toJson(command) : call.input.json.idup,
 		]);
 		// The person's decision, worded by CyDo.
 		auto target = host.taskSessionRunner().writableSession(tid);

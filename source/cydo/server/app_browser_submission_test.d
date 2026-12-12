@@ -1240,6 +1240,49 @@ unittest
 	});
 }
 
+@("JSON ingress 1: browser image submission IDs own their bytes")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.session.acceptsImages = true;
+		auto image = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+		auto text = 'x'.repeat(1024 * 1024).array.idup;
+		auto message = testBrowserSubmission(fixture.tid, text, freshBrowserNonce);
+		message.content = JSONFragment(toJson([ContentBlock("text", text),
+			ContentBlock(type: "draft_image", id: image.id)]));
+		auto frame = toJson(message);
+		auto frameBlock = GC.addrOf(frame.ptr);
+		assert(frameBlock !is null);
+		fixture.app.handleWsMessage(fixture.socket, frame);
+		drainNextTicks();
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+
+		auto task = &fixture.app.tasks[fixture.tid];
+		auto uuid = fixture.session.nativeSubmissionUuids[0];
+		auto submission = task.nativeSubmission(uuid);
+		assert(submission.correlationId == freshBrowserNonce);
+		assert(freshBrowserNonce in task.recentNonces);
+		auto trace = task.nativeSendTraceForTest();
+		assert(trace.length > 0);
+		foreach (ref entry; trace)
+		{
+			assert(entry.uuid == uuid && entry.correlationId == freshBrowserNonce);
+			assert(GC.addrOf(entry.uuid.ptr) !is frameBlock, "trace UUID aliases the frame");
+			assert(GC.addrOf(entry.correlationId.ptr) !is frameBlock, "trace correlation ID aliases the frame");
+		}
+		assert(GC.addrOf(submission.correlationId.ptr) !is frameBlock, "submission correlation ID aliases the frame");
+		foreach (nonce, accepted; task.recentNonces)
+		{
+			assert(nonce == freshBrowserNonce && accepted);
+			assert(GC.addrOf(nonce.ptr) !is frameBlock, "recent nonce key aliases the frame");
+		}
+	});
+}
+
 @("A same-process browser resend receives a duplicate receipt after acceptance")
 unittest
 {

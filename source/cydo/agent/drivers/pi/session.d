@@ -493,17 +493,17 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		auto reply = jsonParse!Reply(record.data.json);
 		if (reply.extras.length)
-			unknown("Unknown fields in Pi " ~ record.command ~ " reply", record.data.json);
+			unknown("Unknown fields in Pi " ~ record.command ~ " reply", record.data.json.idup);
 		static if (is(Reply == SessionState))
 			if (reply.model.extras.length)
-				unknown("Unknown fields in Pi model descriptor", record.data.json);
+				unknown("Unknown fields in Pi model descriptor", record.data.json.idup);
 		static if (is(Reply == AvailableModels))
 			foreach (model; reply.models)
 				if (model.extras.length)
-					unknown("Unknown fields in Pi model descriptor", record.data.json);
+					unknown("Unknown fields in Pi model descriptor", record.data.json.idup);
 		static if (is(Reply == EntriesReply))
 			if (reply.entries.any!entryHasExtras)
-				unknown("Unknown fields in Pi history entries", record.data.json);
+				unknown("Unknown fields in Pi history entries", record.data.json.idup);
 		return reply;
 	}
 
@@ -1395,20 +1395,20 @@ version (unittest)
 		Input command() { return jsonParse!Input(writes[$ - 1]); }
 		Input[] commands() { return writes.map!(line => jsonParse!Input(line)).array; }
 
-		void reply(string expectedCommand, string data = null, string error = null)
+		void reply(string expectedCommand, const(char)[] data = null, string error = null)
 		{
 			auto cmd = command();
 			assert(cmd.type == expectedCommand);
 			replyTo(cmd, data, error);
 		}
 
-		void replyTo(Input cmd, string data = null, string error = null)
+		void replyTo(Input cmd, const(char)[] data = null, string error = null)
 		{
 			session.receive(replyLine(cmd, data, error));
 			drainNextTicks();
 		}
 
-		static string replyLine(Input cmd, string data, string error = null)
+		static string replyLine(Input cmd, const(char)[] data, string error = null)
 		{
 			static struct Reply
 			{
@@ -2345,7 +2345,7 @@ version (unittest)
 
 		// Pi 1.8.0 uses the same successful result and journal shapes for
 		// threshold and manual compaction. Manual has no agent turn events.
-		string result, entries;
+		const(char)[] result, entries;
 		foreach (line; jsonlRows(import("pi/rpc-auto-compaction.ndjson")))
 		{
 			auto record = classify(line).record;
@@ -2371,7 +2371,7 @@ version (unittest)
 
 		test.event(`{"type":"compaction_start","reason":"manual"}`);
 		assert(accepted && test.writes.length == writes);
-		test.event(`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}");
+		test.event((`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}").idup);
 		assert(test.command.type == "get_entries");
 		test.replyTo(compact, result);
 		assert(test.command.type == "get_entries" && !sent && !test.session.idle);
@@ -2393,7 +2393,7 @@ version (unittest)
 	{
 		import cydo.foundation.text.jsonl : jsonlRows;
 
-		string result;
+		const(char)[] result;
 		foreach (line; jsonlRows(import("pi/rpc-auto-compaction.ndjson")))
 		{
 			auto record = classify(line).record;
@@ -2408,7 +2408,7 @@ version (unittest)
 		test.session.compact("").then(() { accepted = true; }).ignoreResult();
 		auto compact = test.command;
 		test.event(`{"type":"compaction_start","reason":"manual"}`);
-		test.event(`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}");
+		test.event((`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}").idup);
 		assert(test.command.type == "get_entries");
 		test.replyTo(compact, result);
 		assert(accepted && !test.session.idle && test.countEvents("turn/result") == 0);

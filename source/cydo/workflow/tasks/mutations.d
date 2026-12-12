@@ -1928,7 +1928,7 @@ private:
 		import cydo.foundation.json : JsonParser;
 
 		string[] compactLines;
-		auto parser = JsonParser!(immutable char)(input, 0);
+		auto parser = JsonParser(input, 0);
 		while (true)
 		{
 			while (!parser.eof && isWhite(parser.peek()))

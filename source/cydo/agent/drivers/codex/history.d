@@ -88,6 +88,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 			auto params = ThreadListParams(threadId, 100, cursor);
 			step!ThreadListResult(request("thread/list", toJson(params)),
 				(ThreadListResult page, JsonRpcResponse raw) {
+					auto source = page.data.length ? raw.source.idup : null;
 					foreach (entry; page.data)
 					{
 						resources ~= ResourceDiscovery(
@@ -96,7 +97,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 							title: codexChildTitle(entry.source.subAgent.thread_spawn.agent_path,
 								entry.preview, entry.agentNickname),
 							directInput: entry.canAcceptDirectInput,
-							discoverySource: raw.source);
+							discoverySource: source);
 					}
 					if (page.nextCursor.length > 0)
 						return readDescendants(page.nextCursor);
@@ -123,9 +124,9 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		params.cursor = cursor;
 		step!ThreadItemsListResult(request("thread/items/list", toJson(params)),
 			(ThreadItemsListResult page, JsonRpcResponse) {
-				items ~= page.value.data;
-				if (page.value.nextCursor.length > 0)
-					return readItems(page.value.nextCursor);
+				items ~= page.data;
+				if (page.nextCursor.length > 0)
+					return readItems(page.nextCursor);
 				completeHistory(() {
 					auto live = liveTurnIds();
 					string[] nativeTurns;
@@ -148,16 +149,16 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		params.cursor = cursor;
 		step!ThreadTurnsListResult(request("thread/turns/list", toJson(params)),
 			(ThreadTurnsListResult page, JsonRpcResponse) {
-				turns ~= page.value.data;
-				if (page.value.nextCursor.length > 0)
-					return readTurns(page.value.nextCursor);
+				turns ~= page.data;
+				if (page.nextCursor.length > 0)
+					return readTurns(page.nextCursor);
 				readItems(null);
 			}, true);
 	}
 
 	step!ThreadMetadataResult(request("thread/read", toJson(ThreadReadParams(threadId, false))),
 		(ThreadMetadataResult metadata, JsonRpcResponse) {
-			thread = metadata.value.thread;
+			thread = metadata.thread;
 			enforce(thread.value.id == threadId, "thread/read returned a different thread");
 			switch (thread.value.historyMode)
 			{
@@ -499,9 +500,9 @@ unittest
 	assertThrown!Exception(decodeLegacy(legacyRollout, [legacyRolloutFirstTurn: true]));
 }
 
-version (unittest) private string historyResponse(string result)
+version (unittest) private string historyResponse(const(char)[] result)
 {
-	return `{"id":1,"result":` ~ result ~ "}";
+	return (`{"id":1,"result":` ~ result ~ "}").idup;
 }
 
 version (unittest) private string metadataResponse(ThreadMetadata thread)
@@ -619,10 +620,10 @@ unittest
 	import cydo.agent.drivers.codex.thread_items_fixtures : nineTurnItemsPage,
 		nineTurnThreadRead, nineTurnTurnsPage;
 
-	auto thread = codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.value.thread;
-	auto turns = codexWireResponse(nineTurnTurnsPage).rpcResult!ThreadTurnsListResult.value.data;
+	auto thread = codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.thread;
+	auto turns = codexWireResponse(nineTurnTurnsPage).rpcResult!ThreadTurnsListResult.data;
 	turns.reverse();
-	auto items = codexWireResponse(nineTurnItemsPage).rpcResult!ThreadItemsListResult.value.data;
+	auto items = codexWireResponse(nineTurnItemsPage).rpcResult!ThreadItemsListResult.data;
 	assert(turns.length == 9 && items.length > 4);
 	string pageResponse(T)(Sourced!T[] page, string next)
 	{
@@ -935,4 +936,31 @@ unittest
 		&& failed.title == "path_title");
 	assert(active.runState == ResourceRunState.unknown && active.directInput.isNull
 		&& active.title == "Busy");
+}
+
+@("JSON ingress 7: Codex history owns descendant thread IDs")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto thread = metadataResponse(ThreadMetadata("root", "paginated", null,
+		"/work", "0.171.0", null, "openai", ""));
+	enum emptyPage = historyResponse(`{"data":[],"nextCursor":null}`);
+	auto payload = 'x'.repeat(1024 * 1024).array.idup;
+	auto frame = historyResponse(`{"data":[{"id":"child","parentThreadId":"root","preview":"`
+		~ payload ~ `"}],"nextCursor":null}`);
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	auto server = new FakeAppServer;
+	server.results = [thread, emptyPage, emptyPage, frame];
+	auto read = readWith(server, null, null, null, true, "root");
+	assert(read.failure is null, read.failure);
+	assert(read.history.resources.length == 1);
+	auto discovery = read.history.resources[0];
+	assert(discovery.resource.id == "child" && discovery.discoverySource == frame);
+	assert(GC.addrOf(discovery.discoverySource.ptr) !is frameBlock,
+		"Codex discovery source aliases the JSON-RPC frame");
+	assert(GC.addrOf(discovery.resource.id.ptr) !is frameBlock, "Codex descendant ID aliases the JSON-RPC frame");
 }

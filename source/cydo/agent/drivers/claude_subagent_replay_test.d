@@ -133,7 +133,7 @@ unittest
 				case "transcript_mirror":
 					assert(baseName(frame.filePath) == "agent-" ~ id ~ ".jsonl", fixture);
 					foreach (entry; frame.entries)
-						streamed ~= replay.translateHistoryLine(entry.json, 0);
+						streamed ~= replay.translateHistoryLine(entry.json.idup, 0);
 					break;
 				case "system":
 					assert(frame.subtype == "task_notification" && frame.task_id == id

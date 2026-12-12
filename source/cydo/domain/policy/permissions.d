@@ -9,7 +9,7 @@ import cydo.protocol : PermissionAllow, PermissionDeny;
 
 import uninode.node : UniNode;
 
-string makePermissionAllowJson(string inputJson)
+string makePermissionAllowJson(const(char)[] inputJson)
 {
 	return toJson(PermissionAllow("allow", JSONFragment(inputJson)));
 }
@@ -20,7 +20,7 @@ string makePermissionDenyJson(string message)
 }
 
 /// Convert a JSON string to a UniNode for use as a Djinja template context variable.
-UniNode jsonToUniNode(string json)
+UniNode jsonToUniNode(const(char)[] json)
 {
 	import std.json : parseJSON, JSONValue, JSONType;
 
@@ -124,7 +124,7 @@ enum defaultPermissionPolicy =
 /// a system directory) and want it confirmed. `interactive`: the task is of
 /// an interactive type, one a person works in.
 string evaluatePermissionPolicy(string policy, bool autoMode, string toolName,
-	string inputJson, bool dangerous, bool interactive)
+	const(char)[] inputJson, bool dangerous, bool interactive)
 {
 	if (policy.length == 0)
 		policy = defaultPermissionPolicy;

@@ -5448,7 +5448,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 		if (browser)
 		{
 			assert(submissionRejectionCount(fixture.socket.sent) == 1);
-			auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+			auto receipt = fixture.socket.sent.map!(line => jsonParse!SubmissionRejectionProbe(line))
 				.find!(frame => frame.type == "cydo/submission_rejected").front;
 			assert(receipt.tid == fixture.tid && receipt.correlation_id == nonce
 				&& receipt.reason.canFind(removedTestAgentReason));
@@ -5486,7 +5486,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid, "blocked", nonce));
 	drainNextTicks();
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+	auto receipt = fixture.socket.sent.map!(line => jsonParse!SubmissionRejectionProbe(line))
 		.find!(frame => frame.type == "cydo/submission_rejected").front;
 	assert(receipt.tid == fixture.tid && receipt.correlation_id == nonce && receipt.reason.canFind(reason));
 	assert(task.status == TaskStatus.active && app.taskAlive(fixture.tid) && task.turns.quiescent);

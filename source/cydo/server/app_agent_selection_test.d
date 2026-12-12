@@ -1633,7 +1633,7 @@ unittest
 	app.handleUserMessage(fixture.socket, second);
 	drainNextTicks();
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+	auto receipt = fixture.socket.sent.map!(line => jsonParse!SubmissionRejectionProbe(line))
 		.find!(frame => frame.type == "cydo/submission_rejected").front;
 	assert(receipt.tid == fixture.tid && receipt.correlation_id == second.correlation_id);
 	assert(receipt.reason.canFind("Unknown configured agent: test"));

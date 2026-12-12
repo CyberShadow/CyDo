@@ -101,7 +101,7 @@ private string legacyCommandInvocation(string text)
 	// collapse repeated keys. Borrow each element's original bytes instead.
 	private static struct ContentSplit
 	{
-		string[] fragments;
+		const(char)[][] fragments;
 
 		void handle(V)(V value)
 		{
@@ -111,12 +111,16 @@ private string legacyCommandInvocation(string text)
 			{
 				static struct BlockSliceSink
 				{
-					string[]* fragments;
+					const(char)[][]* fragments;
 
-					void putRawJson(string raw) { *fragments ~= raw; }
-					void handle(V)(V value) { assert(0, "Expected a raw Claude content block"); }
+					void putRawJson(const(char)[] raw) { *fragments ~= raw; }
+					void handle(V)(V) { assert(false, "Claude content blocks require raw JSON"); }
 				}
 
+				import std.traits : Parameters;
+
+				static assert(is(typeof(value.reader.parser.slice(0, 0)) == Parameters!(BlockSliceSink.putRawJson)[0]),
+					"Claude content blocks require raw JSON with a matching character qualifier");
 				value.reader(BlockSliceSink(&fragments));
 			}
 			else
@@ -174,10 +178,12 @@ private string legacyCommandInvocation(string text)
 		string displayDecodeError;
 	}
 
+	version (unittest) private static void delegate(const(char)[]) observeContentForTest;
+
 	static Decoded parse(string line, JSONFragment message)
 	{
 		Decoded decoded;
-		string content;
+		const(char)[] content;
 		if (message.json.length && message.json[0] == '{')
 		{
 			@JSONPartial static struct MessageHeader { @JSONOptional JSONFragment content; }
@@ -187,6 +193,9 @@ private string legacyCommandInvocation(string text)
 		ContentSplit split;
 		if (content.length && content[0] == '[')
 		{
+			version (unittest)
+				if (observeContentForTest !is null)
+					observeContentForTest(content);
 			JSONFragment(content).read(&split);
 			decoded.blocks = new BlockHeader[split.fragments.length];
 			bool allTypesDecoded = true;
@@ -382,7 +391,7 @@ private ClaudeHistoryError queueTypeError(string message, int line, string field
 }
 
 /// Decode only the fields named by a typed queue probe.
-T claudeQueueProbe(T)(string json, int line, string field)
+T claudeQueueProbe(T)(const(char)[] json, int line, string field)
 {
 	try return jsonParse!T(json);
 	catch (Exception error)
@@ -687,4 +696,44 @@ unittest
 	assertThrown!ClaudeHistoryError(reservations.check(uuid, null, 2));
 	assertThrown!ClaudeHistoryError(reservations.check(member, null, 2));
 	assertDetachedSlices(reservations, cast(const(void)[]) buffer);
+}
+
+@("JSON ingress 5: Claude history user block headers own their bytes")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto message = `{"content":[{"type":"tool_result","tool_use_id":"tool-id","content":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}]}`;
+	auto line = `{"type":"user","uuid":"record-id","message":` ~ message ~ "}";
+	auto messageBlock = GC.addrOf(message.ptr);
+	auto lineBlock = GC.addrOf(line.ptr);
+	assert(messageBlock !is null && lineBlock !is null);
+	const(char)[] splitContent;
+	ClaudeHistoryUser.observeContentForTest = (content) { splitContent = content; };
+	scope (exit) ClaudeHistoryUser.observeContentForTest = null;
+	auto user = ClaudeHistoryUser.parse(line, JSONFragment(message));
+	auto splitBlock = GC.addrOf(splitContent.ptr);
+	assert(splitBlock !is null);
+	assert(user.userDecoded && user.toolResultCount == 1 && user.blocks.length == 1);
+	assert(user.items.length == 1 && user.items[0].tool_use_id == "tool-id");
+	assert(user.items[0].content.json.length == 1024 * 1024 + 2);
+	auto header = user.blocks[0];
+	assert(header.type.json == `"tool_result"` && header.tool_use_id.json == `"tool-id"`);
+	auto itemContentBlock = GC.addrOf(user.items[0].content.json.ptr);
+	assert(itemContentBlock !is lineBlock, "tool result content aliases the row");
+	assert(itemContentBlock !is splitBlock, "tool result content aliases the split input");
+	assert(itemContentBlock !is messageBlock, "tool result content aliases the message");
+	auto toolIdBlock = GC.addrOf(user.items[0].tool_use_id.ptr);
+	assert(toolIdBlock !is lineBlock, "decoded tool ID aliases the row");
+	assert(toolIdBlock !is splitBlock, "decoded tool ID aliases the split input");
+	assert(toolIdBlock !is messageBlock, "decoded tool ID aliases the message");
+	auto typeBlock = GC.addrOf(header.type.json.ptr);
+	assert(typeBlock !is splitBlock, "block type aliases the split input");
+	assert(typeBlock !is messageBlock, "block type aliases the message");
+	auto headerIdBlock = GC.addrOf(header.tool_use_id.json.ptr);
+	assert(headerIdBlock !is splitBlock, "block tool ID aliases the split input");
+	assert(headerIdBlock !is messageBlock, "block tool ID aliases the message");
 }

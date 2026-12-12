@@ -742,7 +742,7 @@ unittest
 	assert(jsonParse!Frame(requester.sent[0]).type == "task_history_start");
 	assert(jsonParse!Frame(requester.sent[$ - 1]).type == "task_history_end");
 	assert(other.sent.length == expected.length);
-	string[] replayRows;
+	const(char)[][] replayRows;
 	foreach (payload; requester.sent)
 		if (jsonParse!Frame(payload).event.json.length)
 		{

@@ -176,7 +176,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 	TranslatedEvent[] translate(JSONFragment rawUpdate)
 	{
 		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
-		return translate(upd, rawUpdate.json);
+		return translate(upd, rawUpdate.json.idup);
 	}
 
 	TranslatedEvent[] translate(const ref AcpSessionUpdate upd, string rawJson)

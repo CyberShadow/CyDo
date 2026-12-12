@@ -3120,6 +3120,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		idleOperationsChangedHandler_ = dg;
 	}
 
+	version (unittest) private void delegate(const(char)[]) observeMirrorEntriesForTest;
+
 	@property void onTranscriptRows(void delegate(const(string)[]) dg)
 	{
 		transcriptRowsHandler_ = dg;
@@ -3884,7 +3886,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			static struct RawRow
 			{
 				string[]* rows;
-				void putRawJson(string json) { *rows ~= json; }
+				void putRawJson(const(char)[] json) { *rows ~= json.idup; }
 				void handle(V)(V) { assert(false, "Claude mirror entries require raw JSON"); }
 			}
 
@@ -3893,6 +3895,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				static if (isProtocolArray!V)
 				{
 					auto row = RawRow(&rows);
+					import std.traits : Parameters;
+
+					static assert(is(typeof(value.reader.parser.slice(0, 0)) == Parameters!(RawRow.putRawJson)[0]),
+						"Claude mirror entries require raw JSON with a matching character qualifier");
 					value.reader(&row);
 				}
 				else
@@ -3912,6 +3918,9 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		// decoding serializes each element again and escapes HTML characters.
 		// Capture raw elements so disk and mirror delivery share an identity.
 		Entries entries;
+		version (unittest)
+			if (observeMirrorEntriesForTest !is null)
+				observeMirrorEntriesForTest(frame.entries.json);
 		frame.entries.read(&entries);
 		auto rows = entries.rows;
 		auto fileName = baseName(filePath);
@@ -4927,6 +4936,77 @@ unittest
 	string delivered;
 	lateSession.onNativeSessionStarted = (string sessionId) { delivered = sessionId; };
 	assert(delivered == "claude-late-id");
+}
+
+@("JSON ingress 2: Claude keeps the assistant message ID in its own allocation")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) killAndAwaitExit(session);
+	auto line = `{"type":"assistant","message":{"id":"message-id","content":[{"type":"text","text":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}]}}`;
+	auto lineBlock = GC.addrOf(line.ptr);
+	assert(lineBlock !is null);
+	session.translateLiveLine(line);
+	assert(session.completeMessage_.id == "message-id");
+	assert(GC.addrOf(session.completeMessage_.id.ptr) !is lineBlock, "assistant message ID aliases stdout");
+}
+
+@("JSON ingress 3: Claude transcript mirror retains exact bytes in a row-sized allocation")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) killAndAwaitExit(session);
+	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
+	session.translateLiveLine(
+		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
+
+	const(char)[] entries;
+	session.observeMirrorEntriesForTest = (json) { entries = json; };
+	const(string)[] received;
+	session.onTranscriptRows = (rows) { received = rows; };
+	enum small = `{"type":"queue-operation","content":"<literal>\u003c" }`;
+	auto large = `{"type":"user","uuid":"user-row","message":{"content":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}}`;
+	auto frame = `{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`
+		~ large ~ "," ~ small ~ "]}";
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	session.translateLiveLine(frame);
+	assert(received == [large, small]);
+	auto entriesBlock = GC.addrOf(entries.ptr);
+	assert(entriesBlock !is null);
+	foreach (row; received)
+	{
+		auto rowBlock = GC.addrOf(row.ptr);
+		assert(rowBlock !is entriesBlock, "mirror row aliases the entries fragment");
+		assert(rowBlock !is frameBlock, "mirror row aliases stdout");
+	}
+}
+
+@("JSON ingress 4: Claude history replay owns the decoded row UUID")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto line = `{"type":"assistant","uuid":"record-id","message":{"id":"message-id",`
+		~ `"content":[{"type":"text","text":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}]}}`;
+	auto lineBlock = GC.addrOf(line.ptr);
+	assert(lineBlock !is null);
+	auto row = ClaudeCodeAgent.parseHistoryRow(line);
+	assert(row.kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.uuid == "record-id");
+	assert(GC.addrOf(row.uuid.ptr) !is lineBlock, "decoded history UUID aliases the row");
+	assert(GC.addrOf(row.uuid.ptr) !is GC.addrOf(row.wire.uuid.json.ptr), "decoded UUID aliases its JSON fragment");
 }
 
 // Main transcript rows are delivered in the order they appeared in the frame.

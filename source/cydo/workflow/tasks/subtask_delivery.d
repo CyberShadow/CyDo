@@ -26,12 +26,12 @@ import cydo.workflow.workspace.worktree : worktreeBranchName, worktreeBranchTip;
 
 package(cydo):
 
-string renderBatchResults(string[] resultJsons)
+string renderBatchResults(const(char)[][] resultJsons)
 {
 	auto resultsArray = "[" ~ resultJsons.join(",") ~ "]";
-	return "A Task batch completed. Its results are below.\n\n"
+	return ("A Task batch completed. Its results are below.\n\n"
 		~ "<task_results>\n" ~ resultsArray ~ "\n</task_results>\n\n"
-		~ "Continue your work using these results, as you would with a Task tool result.";
+		~ "Continue your work using these results, as you would with a Task tool result.").idup;
 }
 
 version (unittest) TaskResult[] parseRecoveredBatchResults(string message)

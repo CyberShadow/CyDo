@@ -48,7 +48,8 @@ private struct RolloutValueSink
 		else static if (isProtocolString!V)
 		{
 			output.type = RolloutValueType.string_;
-			output.text = value.text.to!string;
+			auto text = value.text;
+			output.text = text.length ? text.idup : "";
 		}
 		else static if (isProtocolArray!V)
 		{
@@ -105,7 +106,10 @@ private struct RolloutKeySink
 	void handle(V)(V value)
 	{
 		static if (isProtocolString!V)
-			*output = value.text.to!string;
+		{
+			auto text = value.text;
+			*output = text.length ? text.idup : "";
+		}
 		else
 			static assert(false, "Rollout JSON object key must be a string");
 	}
@@ -115,7 +119,7 @@ private bool parseRolloutValue(string line, out RolloutValue result)
 {
 	try
 	{
-		auto parser = JsonParser!(immutable char)(cast(immutable char[]) line, 0);
+		auto parser = JsonParser(line, 0);
 		parser.read(RolloutValueSink(&result));
 		parser.skipWhitespace();
 		return parser.eof;
@@ -453,4 +457,54 @@ package RolloutLineEvidence[] scanRollout(string content)
 package RolloutLineProbe parseRolloutLineProbe(string line)
 {
 	return parseRolloutLineEvidence(line, 0).probe;
+}
+
+@("JSON ingress 8: Codex rollout owns parsed object keys and string values")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto line = `{"id":"turn-id","payload":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	auto lineBlock = GC.addrOf(line.ptr);
+	assert(lineBlock !is null);
+	RolloutValue value;
+	assert(parseRolloutValue(line, value));
+	assert(value.keys == ["id", "payload"] && value.values[0].text == "turn-id");
+	foreach (key; value.keys)
+		assert(GC.addrOf(key.ptr) !is lineBlock, "rollout key aliases the line");
+	assert(value.values[1].text.length == 1024 * 1024);
+	foreach (ref member; value.values)
+		assert(GC.addrOf(member.text.ptr) !is lineBlock, "rollout string aliases the line");
+}
+
+@("Codex rollout preserves present empty strings and replay wire shape")
+unittest
+{
+	import cydo.agent.drivers.codex.rollout : translateRolloutUserItem;
+	import cydo.foundation.json : jsonParse;
+	import cydo.protocol : ItemStartedEvent;
+
+	auto message = parseRolloutLineEvidence(`{"type":"event_msg","payload":{"type":"user_message","message":""}}`, 1);
+	auto nil = parseRolloutLineEvidence(`{"type":"event_msg","payload":{"type":"user_message","message":null}}`, 1);
+	enum line = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":""},{"type":"input_image","image_url":""}]}}`;
+	auto evidence = parseRolloutLineEvidence(line, 2);
+	assert(message.parsed && message.eventMessageValid);
+	assert(nil.parsed && !nil.eventMessageValid && nil.eventMessage is null);
+	assert(evidence.parsed && evidence.user.isTurnBoundary && evidence.user.inputs.length == 2);
+	auto events = translateRolloutUserItem(line, evidence.user, null, false);
+	assert(events.length == 1);
+	auto event = jsonParse!ItemStartedEvent(events[0]);
+	assert(event.content.length == 2);
+	assert(evidence.user.inputs[0].text !is null && !evidence.user.inputs[0].text.length);
+	assert(evidence.user.inputs[1].mediaUrl !is null && !evidence.user.inputs[1].mediaUrl.length);
+	assert(message.eventMessage !is null && !message.eventMessage.length, "present empty event message failed");
+	assert(event.content[0].text !is null && !event.content[0].text.length, "empty text omitted from replay");
+	assert(event.content[1].text == "[image: ]", "empty image URL changed replay fallback");
+
+	RolloutValue object;
+	assert(parseRolloutValue(`{"":""}`, object));
+	assert(object.keys.length == 1 && object.keys[0] !is null && !object.keys[0].length);
+	assert(object.values.length == 1 && object.values[0].text !is null && !object.values[0].text.length);
 }
