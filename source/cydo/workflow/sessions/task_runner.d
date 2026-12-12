@@ -9057,7 +9057,7 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 	import ae.utils.jsonrpc : JsonRpcResponse;
 	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, HistoryTarget;
 	import cydo.agent.drivers.codex : RouteOwnerKind, SO, TestCodexConnection, startCodexResourceTurnForTest;
-	import cydo.agent.drivers.codex.rpc : SessionThreadStartResult;
+	import cydo.agent.drivers.codex.rpc : SessionThreadStartResult, Sourced;
 
 	enum ownerId = "owner";
 	enum childId = "child";
@@ -9075,7 +9075,7 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 	SessionThreadStartResult opened;
 	opened.thread.id = ownerId;
 	opened.model = "model";
-	owner.onThreadStarted(opened, ownerId, "/work", "");
+	owner.onThreadStarted(Sourced!SessionThreadStartResult(opened, ""), ownerId, "/work");
 	startCodexResourceTurnForTest(owner, "historical");
 
 	auto readerConnection = ownerConnection;
@@ -9103,7 +9103,7 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 			auto childServer = makeTestAppServerProcess(readerConnection);
 			auto route = agent.makeSession(childServer, childTid, SessionConfig.init, RouteOwnerKind.task);
 			opened.thread.id = childId;
-			route.onThreadStarted(opened, childId, "/work", "");
+			route.onThreadStarted(Sourced!SessionThreadStartResult(opened, ""), childId, "/work");
 			runner.registerResourceSession(ownerTid, childTid, route);
 			startCodexResourceTurnForTest(route, "latest");
 			goto case ChildHistoryServer.liveOwner;

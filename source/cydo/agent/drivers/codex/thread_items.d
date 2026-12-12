@@ -15,7 +15,7 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.drivers.codex.app_server : extractCodexErrorMessage;
 import cydo.agent.drivers.codex.rollout : extractCommandInput;
 import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCodexPermissionsInstructionsText;
-import cydo.agent.drivers.codex.rpc : ItemCompletedParams, ItemStartedParams, SO, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
+import cydo.agent.drivers.codex.rpc : ItemCompletedParams, ItemStartedParams, SO, Sourced, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol : ContentBlock, HistoryBoundary, HistoryBoundaryKind,
@@ -575,13 +575,14 @@ TurnResultEvent turnResultEvent(Turn turn, string lastAgentText)
 /// other turn is historical. An unowned in-progress turn with a known
 /// successor is an interrupted historical turn. A turn that follows
 /// a live turn without being one belongs to neither side and is an error.
-TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
-	ThreadItemEntry[] items, string systemKeyword, const bool[string] liveTurnIds = null)
+TranslatedEvent[] translateThreadHistory(Sourced!ThreadMetadata thread, Sourced!Turn[] turns,
+	Sourced!ThreadItemEntry[] items, string systemKeyword, const bool[string] liveTurnIds = null)
 {
-	ThreadItem[][string] itemsByTurn;
+	Sourced!ThreadItemEntry[][string] itemsByTurn;
 	bool seenLiveTurn;
-	foreach (i, ref turn; turns)
+	foreach (i, ref row; turns)
 	{
+		auto turn = row.value;
 		if (turn.id in liveTurnIds)
 		{
 			seenLiveTurn = true;
@@ -595,7 +596,7 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 
 			// Only the final listed turn needs to check for an unlisted successor.
 			auto hasSuccessor = i + 1 < turns.length || liveTurnIds.byKey.any!(
-				id => !turns.any!(listed => listed.id == id));
+				id => !turns.any!(listed => listed.value.id == id));
 			enforce(hasSuccessor,
 				"Codex turn " ~ turn.id ~ " is inProgress but no live session runs it"
 				~ " and no later turn is known");
@@ -608,31 +609,32 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 	}
 	foreach (ref entry; items)
 	{
-		if (entry.turnId in liveTurnIds)
+		if (entry.value.turnId in liveTurnIds)
 			continue;
-		auto turnItems = entry.turnId in itemsByTurn;
-		enforce(turnItems !is null, "Codex item " ~ entry.item.id
-			~ " belongs to turn " ~ entry.turnId ~ ", which the thread does not list");
-		*turnItems ~= entry.item;
+		auto turnItems = entry.value.turnId in itemsByTurn;
+		enforce(turnItems !is null, "Codex item " ~ entry.value.item.id
+			~ " belongs to turn " ~ entry.value.turnId ~ ", which the thread does not list");
+		*turnItems ~= entry;
 	}
 
 	SessionInitEvent init;
-	init.session_id = thread.id;
-	init.model = thread.model;
-	init.cwd = thread.cwd;
+	init.session_id = thread.value.id;
+	init.model = thread.value.model;
+	init.cwd = thread.value.cwd;
 	init.tools = [];
-	init.agent_version = thread.cliVersion;
+	init.agent_version = thread.value.cliVersion;
 	init.permission_mode = "dangerously-skip-permissions";
 	init.agent = "codex";
-	auto events = [TranslatedEvent(toJson(init), toJson(thread))];
+	auto events = [TranslatedEvent(toJson(init), thread.source)];
 
-	foreach (turn; turns)
+	foreach (ref row; turns)
 	{
+		auto turn = row.value;
 		auto turnItems = turn.id in itemsByTurn;
 		if (turnItems is null)
 			continue; // a live turn
 
-		auto rawTurn = toJson(turn);
+		auto rawTurn = row.source;
 		if (turn.status == "inProgress")
 			turn.status = "interrupted";
 		auto ts = turn.startedAt.isNull ? AbsTime.init : unixTime(turn.startedAt.get * 1000);
@@ -646,7 +648,7 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 		void stop()
 		{
 			lastStop = TurnStopEvent.init;
-			lastStop.model = thread.model;
+			lastStop.model = thread.value.model;
 			lastStop.usage = UsageInfo(0, 0);
 			lastStopIndex = events.length;
 			stopped = true;
@@ -654,9 +656,10 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 			events ~= TranslatedEvent(toJson(lastStop), rawTurn, ts);
 		}
 
-		foreach (ref item; *turnItems)
+		foreach (ref entry; *turnItems)
 		{
-			auto rawItem = toJson(item);
+			auto item = entry.value.item;
+			auto rawItem = entry.source;
 			if (!item.completedAtMs.isNull)
 				ts = unixTime(item.completedAtMs.get);
 			else if (!item.startedAtMs.isNull)
@@ -787,36 +790,36 @@ string extractCommandActionsCommand(JSONFragment commandActions, out string acti
 
 version (unittest)
 {
-	import cydo.agent.drivers.codex.rpc : ThreadItemsListResult, ThreadMetadataResult,
-		ThreadTurnsListResult;
+	import cydo.agent.drivers.codex.rpc : codexWireResponse, rpcResult, ThreadItemsListResult,
+		ThreadMetadataResult, ThreadTurnsListResult;
 	import cydo.agent.drivers.codex.thread_items_fixtures;
 
 	/// The turns of a captured thread/turns/list page, oldest first. The
 	/// captures asked for no order and got Codex's default, newest first.
-	package Turn[] ascendingTurns(string turnsPage)
+	package Sourced!Turn[] ascendingTurns(string turnsPage)
 	{
 		import std.algorithm.mutation : reverse;
 
-		auto page = jsonParse!ThreadTurnsListResult(turnsPage);
+		auto page = codexWireResponse(turnsPage).rpcResult!ThreadTurnsListResult.value;
 		assert(page.nextCursor is null);
 		return page.data.reverse;
 	}
 
-	package ThreadItemEntry[] pageItems(string itemsPage)
+	package Sourced!ThreadItemEntry[] pageItems(string itemsPage)
 	{
-		auto page = jsonParse!ThreadItemsListResult(itemsPage);
+		auto page = codexWireResponse(itemsPage).rpcResult!ThreadItemsListResult.value;
 		assert(page.nextCursor is null);
 		return page.data;
 	}
 
-	package ThreadMetadata fixtureThread()
+	package Sourced!ThreadMetadata fixtureThread()
 	{
-		return jsonParse!ThreadMetadataResult(nineTurnThreadRead).thread;
+		return codexWireResponse(nineTurnThreadRead).rpcResult!ThreadMetadataResult.value.thread;
 	}
 
 	/// One line per event, naming what the tests assert on. Turn ids in
 	/// anchors are replaced by the turn's position: T1 is the oldest of `turns`.
-	package string[] outline(TranslatedEvent[] events, Turn[] turns)
+	package string[] outline(TranslatedEvent[] events, Sourced!Turn[] turns)
 	{
 		import std.array : replace;
 
@@ -876,7 +879,7 @@ version (unittest)
 			if (probe.history_boundary.anchor.length > 0)
 				line ~= " " ~ probe.history_boundary.kind ~ "=" ~ probe.history_boundary.anchor;
 			foreach (i, ref turn; turns)
-				line = line.replace(turn.id, "T" ~ to!string(i + 1));
+				line = line.replace(turn.value.id, "T" ~ to!string(i + 1));
 			lines ~= line;
 		}
 		return lines;
@@ -990,11 +993,11 @@ unittest
 	// none) and the object it was translated from. The turn completed at
 	// second 219, by Codex's whole-second count: its result is not dated
 	// before its last item.
-	import std.algorithm.searching : canFind, startsWith;
+	import std.algorithm.searching : canFind;
 	assert(events[1].ts == unixTime(1_795_274_219_154) && events[4].ts == unixTime(1_795_274_219_214)
 		&& events[6].ts == events[4].ts && events[7].ts == events[4].ts);
-	assert(events[4].raw.canFind(`"type":"agentMessage"`) && events[4].raw.canFind(`"id":"msg_mock_00001"`));
-	assert(events[7].raw.startsWith(`{"id":"01a1feae-9e5b-7430-b501-883bafb074dd","status":"completed"`));
+	assert(events[4].raw == nineTurnFirstReplySource);
+	assert(events[7].raw == nineTurnFirstTurnSource && events[7].raw.canFind(`"itemsView":"summary"`));
 }
 
 // Tool items carry the same input and result as the live events do.
@@ -1014,10 +1017,10 @@ unittest
 	Event[] itemEvents(string id)
 	{
 		foreach (ref entry; pageItems(nineTurnItemsPage))
-			if (entry.item.id == id)
+			if (entry.value.item.id == id)
 			{
-				auto events = [jsonParse!Event(toJson(itemStartedEvent(entry.item)))];
-				foreach (event; itemCompletedEvents(entry.item))
+				auto events = [jsonParse!Event(toJson(itemStartedEvent(entry.value.item)))];
+				foreach (event; itemCompletedEvents(entry.value.item))
 					events ~= jsonParse!Event(event);
 				return events;
 			}
@@ -1161,7 +1164,7 @@ unittest
 	// So it is in a history: the event follows the message.
 	auto turns = ascendingTurns(nineTurnTurnsPage)[0 .. 1];
 	auto items = pageItems(nineTurnItemsPage)[0 .. 1];
-	items[0].item.content = unknown.content;
+	items[0].value.item.content = unknown.content;
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, items, "SYSTEM"), turns), [
 		"session/init",
 		"user [look] user=before:T1",
@@ -1180,7 +1183,7 @@ unittest
 {
 	auto turns = ascendingTurns(nineTurnTurnsPage)[0 .. 1];
 	auto items = pageItems(nineTurnItemsPage)[0 .. 1];
-	items[0].item.content = jsonParse!ThreadItem(`{"type":"userMessage","id":"user-1",`
+	items[0].value.item.content = jsonParse!ThreadItem(`{"type":"userMessage","id":"user-1",`
 		~ `"content":[{"type":"text","text":"Ordinary text","text_elements":[]},`
 		~ `{"type":"text","text":"<environment_context>cwd</environment_context>","text_elements":[]}]}`).content;
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, items, "SYSTEM"), turns), [
@@ -1197,8 +1200,8 @@ unittest
 	auto openers = [page[0], page[3]];
 	enum modeSwitch = "[CYDO: Mode switch: a -> b]\n\nx\n\n[/CYDO]";
 	enum ordinary = "[SYSTEM: not ours]";
-	openers[0].item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(modeSwitch) ~ `}]`);
-	openers[1].item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(ordinary) ~ `}]`);
+	openers[0].value.item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(modeSwitch) ~ `}]`);
+	openers[1].value.item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(ordinary) ~ `}]`);
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, openers, "CYDO"), turns), [
 		"session/init",
 		"user [" ~ modeSwitch ~ "]",
@@ -1213,7 +1216,7 @@ unittest
 	auto turns = ascendingTurns(nineTurnTurnsPage)[0 .. 1];
 	auto items = pageItems(nineTurnItemsPage)[0 .. 1];
 	enum taskPrompt = "[SYSTEM: Task prompt: x]\n\nbody\n\n[/SYSTEM]";
-	items[0].item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(taskPrompt) ~ `}]`);
+	items[0].value.item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(taskPrompt) ~ `}]`);
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, items, "SYSTEM"), turns), [
 		"session/init",
 		"user [" ~ taskPrompt ~ "]",
@@ -1258,7 +1261,7 @@ unittest
 	auto items = pageItems(nineTurnItemsPage)[0 .. 6];
 
 	// A turn whose agent ran a tool and said nothing still ends in a turn/stop.
-	assert(items[5].item.type == "agentMessage");
+	assert(items[5].value.item.type == "agentMessage");
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, items[0 .. 5], "SYSTEM"), turns)[8 .. $], [
 		`user [run command printf success-marker] user=before:T2`,
 		"start tool_use call_mock_00001 commandExecution",
@@ -1270,9 +1273,9 @@ unittest
 
 	// Bootstrap context occupies the opener position. A later steer cannot anchor it.
 	auto context = items.dup;
-	context[3].item.content = jsonParse!SO(
+	context[3].value.item.content = jsonParse!SO(
 		`[{"type":"text","text":"[SYSTEM: Session start]\n\nrun it","text_elements":[]}]`);
-	context[5].item = context[0].item;
+	context[5].value.item = context[0].value.item;
 	assertOutline(outline(translateThreadHistory(fixtureThread(), turns, context, "SYSTEM"), turns)[8 .. $], [
 		"user [[SYSTEM: Session start]\n\nrun it]",
 		"start tool_use call_mock_00001 commandExecution",
@@ -1283,7 +1286,7 @@ unittest
 		"turn success",
 	]);
 
-	context[3].item.content = jsonParse!SO(
+	context[3].value.item.content = jsonParse!SO(
 		`[{"type":"text","text":"<environment_context>context</environment_context>"}]`);
 	auto replayed = outline(translateThreadHistory(fixtureThread(), turns, context, "SYSTEM"), turns);
 	assert(replayed[8] == "user [<environment_context>context</environment_context>] meta");
@@ -1334,7 +1337,7 @@ unittest
 			if (anchor.length == 0)
 				continue;
 			foreach (i, ref turn; ascendingTurns(nineTurnTurnsPage))
-				anchor = anchor.replace(turn.id, "T" ~ to!string(i + 1));
+				anchor = anchor.replace(turn.value.id, "T" ~ to!string(i + 1));
 			result ~= anchor;
 		}
 		return result;
@@ -1344,21 +1347,22 @@ unittest
 	assert(anchors(forkChildTurnsPage, forkChildItemsPage) == [
 		"before:T1", "through:T1", "before:T2", "through:T2",
 		"before:T3", "through:T3", "before:T4", "through:T4"]);
-	assert(pageItems(forkChildItemsPage).map!(entry => entry.item.id).array
-		== pageItems(nineTurnItemsPage)[0 .. 12].map!(entry => entry.item.id).array);
+	assert(pageItems(forkChildItemsPage).map!(entry => entry.value.item.id).array
+		== pageItems(nineTurnItemsPage)[0 .. 12].map!(entry => entry.value.item.id).array);
 
 	// Reverted to before the eighth turn: the eighth and ninth are gone.
 	assert(anchors(revertedTurnsPage, revertedItemsPage) == [
 		"before:T1", "through:T1", "before:T2", "through:T2",
 		"before:T3", "through:T3", "before:T4", "through:T4",
 		"before:T5", "through:T5", "before:T6", "before:T7", "through:T7"]);
-	assert(pageItems(revertedItemsPage).map!(entry => entry.item.id).array
-		== pageItems(nineTurnItemsPage)[0 .. 20].map!(entry => entry.item.id).array);
+	assert(pageItems(revertedItemsPage).map!(entry => entry.value.item.id).array
+		== pageItems(nineTurnItemsPage)[0 .. 20].map!(entry => entry.value.item.id).array);
 }
 
 // The turns a live session started are its own to report.
 unittest
 {
+	import std.array : replace;
 	import std.exception : collectExceptionMsg;
 
 	auto turns = ascendingTurns(nineTurnTurnsPage)[0 .. 3];
@@ -1367,33 +1371,36 @@ unittest
 
 	auto durable = outline(translateThreadHistory(thread, turns[0 .. 2], items[0 .. 6], "SYSTEM"), turns);
 	assert(durable.length == 16 && durable[$ - 2] == "turn/stop agent_turn=through:T2");
-	assert(outline(translateThreadHistory(thread, turns, items, "SYSTEM", [turns[2].id: true]), turns) == durable);
+	assert(outline(translateThreadHistory(thread, turns, items, "SYSTEM", [turns[2].value.id: true]), turns) == durable);
 
 	// A turn after a live one that the session did not start.
-	assert(collectExceptionMsg(translateThreadHistory(thread, turns, items, "SYSTEM", [turns[1].id: true]))
-		== "Codex turn " ~ turns[2].id ~ " follows a turn of the live session, which did not start it");
+	assert(collectExceptionMsg(translateThreadHistory(thread, turns, items, "SYSTEM", [turns[1].value.id: true]))
+		== "Codex turn " ~ turns[2].value.id ~ " follows a turn of the live session, which did not start it");
 	// A turn still running without a live session to run it.
 	auto running = turns.dup;
-	running[2].status = "inProgress";
+	running[2].value.status = "inProgress";
 	assert(collectExceptionMsg(translateThreadHistory(thread, running, items, "SYSTEM"))
-		== "Codex turn " ~ turns[2].id
+		== "Codex turn " ~ turns[2].value.id
 		~ " is inProgress but no live session runs it and no later turn is known");
 	assert(outline(translateThreadHistory(thread, running, items, "SYSTEM",
-		[turns[2].id: true]), turns) == durable);
+		[turns[2].value.id: true]), turns) == durable);
 
 	// Compare with native interruption, including the recorded items.
-	void checkStale(size_t index, const bool[string] live)
+	void checkStale(size_t index, string original, const bool[string] live)
 	{
 		auto states = turns.dup;
-		if (turns[2].id in live)
-			states[2].status = "inProgress";
-		states[index].status = "interrupted";
-		auto interruptedRaw = toJson(states[index]);
+		if (turns[2].value.id in live)
+			states[2].value.status = "inProgress";
+		string rawStatus(string status) =>
+			original.replace(`"itemsView":"summary","status":"completed"`,
+				`"itemsView":"summary","status":` ~ toJson(status));
+		auto interruptedRaw = rawStatus("interrupted");
+		states[index] = jsonParse!(Sourced!Turn)(interruptedRaw);
 		auto interrupted = translateThreadHistory(thread, states, items, "SYSTEM", live);
-		states[index].status = "inProgress";
+		auto staleRaw = rawStatus("inProgress");
+		states[index] = jsonParse!(Sourced!Turn)(staleRaw);
 		auto stale = translateThreadHistory(thread, states, items, "SYSTEM", live);
 		assert(stale.length == interrupted.length);
-		auto staleRaw = toJson(states[index]);
 		bool foundNativeStatus;
 		foreach (i, ref event; stale)
 		{
@@ -1406,11 +1413,11 @@ unittest
 		}
 		assert(foundNativeStatus);
 	}
-	checkStale(0, [turns[2].id: true]);
-	checkStale(2, ["unlisted-live-turn": true]);
+	checkStale(0, nineTurnFirstTurnSource, [turns[2].value.id: true]);
+	checkStale(2, nineTurnThirdTurnSource, ["unlisted-live-turn": true]);
 	// An item of a turn the thread does not list.
 	assert(collectExceptionMsg(translateThreadHistory(thread, turns[0 .. 2], items, "SYSTEM"))
-		== "Codex item " ~ items[6].item.id ~ " belongs to turn " ~ turns[2].id
+		== "Codex item " ~ items[6].value.item.id ~ " belongs to turn " ~ turns[2].value.id
 			~ ", which the thread does not list");
 }
 

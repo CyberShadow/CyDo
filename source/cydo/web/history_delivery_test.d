@@ -256,7 +256,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
-	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
+	import cydo.agent.drivers.codex.rpc : Sourced, ThreadMetadata, Turn;
 	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
 	import cydo.protocol : SessionInitEvent, SessionMetadataEvent;
 	import cydo.web.client_hub : ClientHub, addTestClient;
@@ -315,7 +315,8 @@ unittest
 		try
 		{
 			fixture.reads[0].fulfill(
-				DriverHistory(translateThreadHistory(thread, [turn], [], "SYSTEM"), 1));
+				DriverHistory(translateThreadHistory(jsonParse!(Sourced!ThreadMetadata)(toJson(thread)),
+					[jsonParse!(Sourced!Turn)(toJson(turn))], [], "SYSTEM"), 1));
 		}
 		catch (Exception failure)
 		{
@@ -1072,8 +1073,7 @@ unittest
 unittest
 {
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
-	import ae.utils.serialization.store : SerializedObject;
-	alias SO = SerializedObject!(immutable(char));
+	import cydo.agent.drivers.codex.rpc : codexWireResponse;
 	import cydo.agent.drivers.codex.history : readThreadHistory;
 	import ae.utils.promise : resolve;
 	import ae.net.asockets : DisconnectType;
@@ -1089,17 +1089,16 @@ unittest
 			switch (method)
 			{
 				case "thread/read":
-					response.result = jsonParse!SO(
-						`{"thread":{"id":"child","historyMode":"paginated","cwd":"/work","cliVersion":"0.171.0","modelProvider":"openai","preview":""}}`);
+					response = codexWireResponse(`{"id":1,"result":{"thread":{"id":"child","historyMode":"paginated","cwd":"/work","cliVersion":"0.171.0","modelProvider":"openai","preview":""}}}`);
 					break;
 				case "thread/turns/list":
 					if (!indexReady)
 						response.error = JsonRpcError.fromCode(JsonRpcErrorCode.methodNotFound, "index not ready");
 					else
-						response.result = jsonParse!SO(`{"data":[{"id":"turn","status":"completed"}],"nextCursor":null}`);
+						response = codexWireResponse(`{"id":1,"result":{"data":[{"id":"turn","status":"completed"}],"nextCursor":null}}`);
 					break;
 				case "thread/items/list":
-					response.result = jsonParse!SO(`{"data":[{"turnId":"turn","item":{"type":"agentMessage","id":"reply","text":"ready"}}],"nextCursor":null}`);
+					response = codexWireResponse(`{"id":1,"result":{"data":[{"turnId":"turn","item":{"type":"agentMessage","id":"reply","text":"ready"}}],"nextCursor":null}}`);
 					break;
 				default: assert(0, method);
 			}

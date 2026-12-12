@@ -176,7 +176,7 @@ unittest
 	import ae.utils.array : as;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
 	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, RouteOwnerKind, SO, SessionThreadStartResult, TestCodexConnection;
-	import cydo.agent.drivers.codex.rpc : ThreadRevertParams;
+	import cydo.agent.drivers.codex.rpc : Sourced, ThreadRevertParams;
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -202,7 +202,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = task.agentSessionId;
 		started.model = "model";
-		session.onThreadStarted(started, null, scratch.path, "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, scratch.path);
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);

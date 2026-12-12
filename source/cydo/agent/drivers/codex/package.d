@@ -73,7 +73,6 @@ struct ThreadForkOutcome
 {
 	bool ok;
 	string threadId;
-	string rawResultJson;
 	string error;
 }
 
@@ -515,18 +514,18 @@ class CodexAgent : DriverServedHistoryAgent
 						result = resp.getResult!ThreadStartResult();
 					catch (Exception e)
 					{
-						outcome.fulfill(ThreadForkOutcome(false, "", "", e.msg));
+						outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
 						return;
 					}
 					if (result.thread.id.length == 0)
 					{
-						outcome.fulfill(ThreadForkOutcome(false, "", resp.result.toJson(),
+						outcome.fulfill(ThreadForkOutcome(false, "",
 							"thread/fork returned empty thread id"));
 						return;
 					}
 					void failRelease(string detail)
 					{
-						outcome.fulfill(ThreadForkOutcome(false, "", resp.result.toJson(),
+						outcome.fulfill(ThreadForkOutcome(false, "",
 							"Could not release fork child subscription " ~ result.thread.id ~ detail));
 					}
 					// A fork is publishable only after unsubscribe succeeds. A
@@ -546,24 +545,22 @@ class CodexAgent : DriverServedHistoryAgent
 						}, (Exception releaseError) {
 							warningf("thread/unsubscribe failed: %s", releaseError.msg);
 						}).ignoreResult();
-						outcome.fulfill(ThreadForkOutcome(false, "",
-							resp.result.toJson(), e.msg));
+						outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
 						return;
 					}
 					release
 						.then((JsonRpcResponse unsubscribed) {
 							if (unsubscribed.isError)
 								return failRelease(": " ~ unsubscribed.error.get.message);
-							outcome.fulfill(ThreadForkOutcome(true, result.thread.id,
-								resp.result.toJson(), ""));
+							outcome.fulfill(ThreadForkOutcome(true, result.thread.id, ""));
 						}, (Exception e) {
 							failRelease(": " ~ e.msg);
 						}).ignoreResult();
 				}, (Exception e) {
-					outcome.fulfill(ThreadForkOutcome(false, "", "", e.msg));
+					outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
 				}).ignoreResult();
 		}, (Exception e) {
-			outcome.fulfill(ThreadForkOutcome(false, "", "", e.msg));
+			outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
 		});
 
 		return outcome;
@@ -1439,8 +1436,7 @@ unittest
 	SessionThreadStartResult started;
 	started.thread.id = "codex-native-id";
 	started.model = "test-model";
-	session.onThreadStarted(started, null, "/test/workdir",
-		`{"thread":{"id":"codex-native-id"}}`);
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"codex-native-id"}}`), null, "/test/workdir");
 	assert(order.length >= 3
 		&& order[0] == "native:codex-native-id"
 		&& order[1] == "route"
@@ -1459,8 +1455,9 @@ unittest
 	SessionThreadStartResult lateStarted;
 	lateStarted.thread.id = "codex-late-id";
 	lateStarted.model = "test-model";
-	lateSession.onThreadStarted(lateStarted, "codex-late-id",
-		"/test/workdir", `{"thread":{"id":"codex-late-id"}}`);
+	lateSession.onThreadStarted(
+		Sourced!SessionThreadStartResult(lateStarted, `{"thread":{"id":"codex-late-id"}}`),
+		"codex-late-id", "/test/workdir");
 	assert(resumeEvents == ["session/init", "session/metadata"]);
 	string delivered;
 	lateSession.onNativeSessionStarted = (string sessionId) { delivered = sessionId; };
@@ -2068,7 +2065,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 				return;
 			try
 			{
-				auto result = response.getResult!SessionThreadStartResult();
+				auto opened = response.rpcResult!(Sourced!SessionThreadStartResult);
+				auto result = opened.value;
 				// A retiring owner will settle this tid route at confirmed exit.
 				if (server.dead)
 					return;
@@ -2079,7 +2077,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 				enforce(resumeId.length == 0 || result.thread.id == resumeId,
 					"thread/resume returned a different thread id");
 				if (!closing_)
-					onThreadStarted(result, resumeId, workDir, response.result.toJson());
+					onThreadStarted(opened, resumeId, workDir);
 			}
 			catch (Exception e)
 				return failed(e);
@@ -2089,9 +2087,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	}
 
 	/// Called when thread/start or thread/resume response arrives.
-	package(cydo) void onThreadStarted(SessionThreadStartResult result, string resumeId,
-		string workDir, string rawResultJson)
+	package(cydo) void onThreadStarted(Sourced!SessionThreadStartResult opened, string resumeId, string workDir)
 	{
+		auto result = opened.value;
 		enforce(result.model.length > 0, "Codex returned an empty thread model");
 		if (launchedWithoutModel)
 			attachmentDefaultModel = result.model;
@@ -2134,7 +2132,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 
 		// The history generation keeps the first init (see the pipeline);
 		// a resumed session bootstraps its own events if the history supplies none.
-		output_.publish(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
+		output_.publish(TranslatedEvent(toJson(initEv), opened.source));
 
 		output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(model: currentModel)), null));
 
@@ -3576,7 +3574,7 @@ version (unittest) package(cydo) void readyCodexSessionForTest(CodexSession sess
 	SessionThreadStartResult started;
 	started.thread.id = "test-thread";
 	started.model = "model";
-	session.onThreadStarted(started, null, "/work", "");
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 }
 
 version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
@@ -3591,7 +3589,7 @@ version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
 	SessionThreadStartResult started;
 	started.thread.id = "submission-thread";
 	started.model = "model";
-	session.onThreadStarted(started, null, "/work", "");
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 	replyThenExit = (int status) {
 		JsonRpcResponse response;
 		response.result = jsonParse!SO(`{"turn":{"id":"started"}}`);
@@ -3622,7 +3620,7 @@ version (unittest) package(cydo) CodexSession makeCodexCompactSessionForTest(int
 	SessionThreadStartResult started;
 	started.thread.id = "01a24615-ad38-7930-940f-e99d1383f8da";
 	started.model = "model";
-	session.onThreadStarted(started, null, "/work", "");
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 	receive = (string[] lines, bool acknowledge) {
 		auto request = connection.takeRequest("thread/compact/start");
 		if (acknowledge)
@@ -4352,7 +4350,7 @@ unittest
 	SessionThreadStartResult queuedStartResult;
 	queuedStartResult.thread.id = "thread-queued-start";
 	queuedStartResult.model = "model";
-	queuedStartDrain.onThreadStarted(queuedStartResult, null, "/workspace", "");
+	queuedStartDrain.onThreadStarted(Sourced!SessionThreadStartResult(queuedStartResult, ""), null, "/workspace");
 	assert(queuedStartDrain.methods == ["turn/start"]);
 	assert(queuedStartDrain.sentParams[0]
 		== "{\"threadId\":\"thread-queued-start\",\"model\":\"model\",\"clientUserMessageId\":\"uuid-queued-start-drain\",\"input\":[{\"type\":\"text\",\"text\":\"queued start\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
@@ -4673,7 +4671,7 @@ version (unittest) private final class TestCodexEchoOrder
 		SessionThreadStartResult started;
 		started.thread.id = "echo-order";
 		started.model = model;
-		session.onThreadStarted(started, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		if (method == "turn/steer")
 		{
 			session.onOutput = (TranslatedEvent) {};
@@ -5610,8 +5608,7 @@ unittest
 		SessionThreadStartResult ready;
 		ready.thread.id = "thread";
 		ready.model = "test-model";
-		session.onThreadStarted(ready, null, "/test/workdir",
-			`{"thread":{"id":"thread"}}`);
+		session.onThreadStarted(Sourced!SessionThreadStartResult(ready, `{"thread":{"id":"thread"}}`), null, "/test/workdir");
 		auto firstRequest = connection.takeRequest!TurnStartParams(
 			"turn/start", "first");
 		auto firstParams = jsonParse!TurnStartParams(toJson(firstRequest.params));
@@ -6095,17 +6092,17 @@ unittest
 
 	auto thread = fixtureThread();
 	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
-	session.currentModel = thread.model;
+	session.currentModel = thread.value.model;
 	TranslatedEvent[] live;
 	session.onOutput((TranslatedEvent event) { live ~= event; });
 	auto turns = ascendingTurns(nineTurnTurnsPage);
 	auto items = pageItems(nineTurnItemsPage);
-	assert(items[0].turnId == turns[0].id && items[0].item.type == "userMessage");
+	assert(items[0].value.turnId == turns[0].value.id && items[0].value.item.type == "userMessage");
 	auto bootstrap = items[0];
-	bootstrap.item.clientId = null;
-	bootstrap.item.id = "bootstrap";
+	bootstrap.value.item.clientId = null;
+	bootstrap.value.item.id = "bootstrap";
 	enum bootstrapText = "[SYSTEM: Session start: test]\n\nfirst prompt\n\n[/SYSTEM]";
-	bootstrap.item.content = jsonParse!SO(toJson([ContentBlock("text", bootstrapText)]));
+	bootstrap.value.item.content = jsonParse!SO(toJson([ContentBlock("text", bootstrapText)]));
 	foreach (line; nineTurnLiveNotifications.jsonlRows)
 	{
 		auto notification = jsonParse!Notification(line);
@@ -6122,11 +6119,11 @@ unittest
 				if (started.item.type == "userMessage")
 				{
 					// The submission this message echoes, already accepted.
-					if (started.item.id == items[0].item.id)
+					if (started.item.id == items[0].value.item.id)
 					{
 						// The first captured prompt is now a steer into this bootstrap turn.
 						auto bootstrapStarted = started;
-						bootstrapStarted.item = bootstrap.item;
+						bootstrapStarted.item = bootstrap.value.item;
 						auto context = new CodexSession.PendingMessage(
 							[ContentBlock("text", bootstrapText)], bootstrapText, null, true);
 						context.promise.ignoreResult();
@@ -6200,8 +6197,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = "thread";
 		started.model = "model";
-		session.onThreadStarted(started, "thread", "/work",
-			`{"thread":{"id":"thread"}}`);
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"thread"}}`), "thread", "/work");
 		return session;
 	}
 	JsonRpcResponse result(string json)
@@ -6229,7 +6225,7 @@ unittest
 	SessionThreadStartResult started;
 	started.thread.id = "thread";
 	started.model = "model";
-	session.onThreadStarted(started, "thread", "/work", `{"thread":{"id":"thread"}}`);
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"thread"}}`), "thread", "/work");
 	auto inject = connection.takeRequest("thread/inject_items");
 	auto injected = jsonParse!ThreadInjectItemsParams(toJson(inject.params));
 	assert(injected.threadId == "thread" && injected.items.length == 1
@@ -6448,7 +6444,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = "thread";
 		started.model = "model";
-		session.onThreadStarted(started, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
 		auto submitted = new TestSubmissionOutcome(
@@ -6488,8 +6484,7 @@ unittest
 	SessionThreadStartResult started;
 	started.thread.id = "source";
 	started.model = "model";
-	owner.onThreadStarted(started, "source", "/work",
-		`{"thread":{"id":"source"}}`);
+	owner.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"source"}}`), "source", "/work");
 
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
@@ -6555,17 +6550,14 @@ unittest
 			: " because the Codex app-server exited";
 		assert(outcome.error == "Could not release fork child subscription " ~ childId
 			~ detail, outcome.error);
-		assert(jsonParse!ThreadStartResult(outcome.rawResultJson).thread.id == childId);
 	}
 	assert(!outcomes[3].ok && outcomes[3].threadId.length == 0
-		&& outcomes[3].rawResultJson.length == 0
 		&& outcomes[3].error == "JSON-RPC connection closed: test EOF");
 	assert(outcomes[4].ok && outcomes[4].threadId == "released-child");
 	assert(!outcomes[5].ok && outcomes[5].threadId.length == 0);
 	assert(outcomes[5].error ==
 		"Could not release fork child subscription refused-child: unsubscribe refused by peer",
 		outcomes[5].error);
-	assert(jsonParse!ThreadStartResult(outcomes[5].rawResultJson).thread.id == "refused-child");
 	assert(connection.sentMessages.length == 0, "retiring fork must not send unsubscribe");
 }
 
@@ -7490,6 +7482,27 @@ unittest
 	}
 }
 
+@("Codex session init retains the original thread/start result")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionInitEvent;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+	TranslatedEvent[] events;
+	session.onOutput = (event) { events ~= event; };
+	session.startThread("thread/start", "{}", null, "/work");
+	auto request = connection.takeRequest("thread/start");
+	enum result = `{ "thread":{"id":"thread","historyMode":"paginated","turns":[]}, "model":"test-model" }`;
+	connection.receive(`{"id":` ~ request.id.toJson() ~ `,"result":` ~ result ~ "}");
+	drainNextTicks();
+	assert(jsonParse!SessionInitEvent(events[0].translated).session_id == "thread");
+	assert(events[0].raw == result);
+}
+
 unittest
 {
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
@@ -7608,7 +7621,7 @@ version (unittest) private void checkPooledCodexCloseOnHeldResult(string method,
 	SessionThreadStartResult started;
 	started.thread.id = "echo-order-operation";
 	started.model = "model";
-	operation.onThreadStarted(started, null, "/work", "");
+	operation.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
 	test.echo();
 	test.submit("B");
@@ -7879,7 +7892,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = "thread";
 		started.model = "model";
-		session.onThreadStarted(started, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		int echoes;
 		session.onOutput = (TranslatedEvent event) {
 			if (jsonParse!EventType(event.translated).type == "item/started")
@@ -7940,7 +7953,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = threadId;
 		started.model = "model";
-		session.onThreadStarted(started, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		session.onEnding = (EndingCause cause, string reason) { endings[index] ~= reason; };
 		session.onExit = (int status) { exits[index] ~= status; };
 		session.onSharedKill = { ++sharedKills; };
@@ -8243,7 +8256,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = id;
 		started.model = "model";
-		session.onThreadStarted(started, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		return session;
 	}
 
@@ -9081,7 +9094,7 @@ unittest
 		SessionThreadStartResult threadStart;
 		threadStart.thread.id = thread;
 		threadStart.model = "codex-mini-latest";
-		session.onThreadStarted(threadStart, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(threadStart, ""), null, "/work");
 		bool[] availability;
 		session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
 
@@ -9193,7 +9206,7 @@ unittest
 				~ threadId ~ `","status":{"type":"` ~ type ~ `"}}}`);
 		}
 		threadStart.model = "model";
-		session.onThreadStarted(threadStart, null, "/work", "");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(threadStart, ""), null, "/work");
 
 		string[] order, rejections;
 		bool[] availability;
@@ -9744,7 +9757,7 @@ version (unittest) package(cydo) final class CodexChildRouteFixture
 		SessionThreadStartResult opened;
 		opened.thread.id = ownerId;
 		opened.model = "model";
-		owner.onThreadStarted(opened, ownerId, "/work", "");
+		owner.onThreadStarted(Sourced!SessionThreadStartResult(opened, ""), ownerId, "/work");
 		owner.onOutput = (TranslatedEvent event) { output[ownerId] ~= event; };
 		owner.onResourceDiscovered = (ref ResourceDiscovery report) {
 			assert(report.parentId is null);
@@ -10439,7 +10452,7 @@ version (unittest) package(cydo) CodexSession makeCodexResourceOwnerForTest(Sess
 	SessionThreadStartResult started;
 	started.thread.id = threadId;
 	started.model = "model";
-	(cast(CodexSession) session).onThreadStarted(started, threadId, "/work", "");
+	(cast(CodexSession) session).onThreadStarted(Sourced!SessionThreadStartResult(started, ""), threadId, "/work");
 	return session;
 }
 

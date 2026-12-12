@@ -9,7 +9,7 @@ import ae.utils.jsonrpc : JsonRpcResponse;
 import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, SessionConfig;
 import cydo.agent.drivers.codex : CodexAgent, RouteOwnerKind, SO, TestCodexConnection, makeCodexSessionForTest;
 import cydo.agent.drivers.codex.history : decodeLegacy, taggedLegacyUser;
-import cydo.agent.drivers.codex.rpc : SessionThreadStartResult, TurnStartedParams;
+import cydo.agent.drivers.codex.rpc : SessionThreadStartResult, Sourced, TurnStartedParams;
 import cydo.agent.session : AgentSession, EndMode;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
@@ -109,7 +109,7 @@ unittest
 		SessionThreadStartResult started;
 		started.thread.id = "thread";
 		started.model = "gpt-6.2-sol";
-		owner.onThreadStarted(started, "thread", "/work", "");
+		owner.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), "thread", "/work");
 		owner.sendMessage([ContentBlock("text", "start")], "nonce").ignoreResult();
 		auto start = connection.takeRequest("turn/start");
 

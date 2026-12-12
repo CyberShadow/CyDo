@@ -3817,7 +3817,7 @@ unittest
 {
 	import cydo.agent.contract : SessionConfig;
 	import cydo.agent.drivers.codex : CodexSession, makeUnattachedCodexSessionForTest;
-	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
+	import cydo.agent.drivers.codex.rpc : Sourced, ThreadMetadata, Turn;
 	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
 
 	auto fixture = new DriverHistoryPipelineFixture;
@@ -3851,7 +3851,8 @@ unittest
 	Turn second;
 	second.id = "turn-2";
 	second.status = "inProgress";
-	auto events = translateThreadHistory(thread, [first, second], [], "SYSTEM",
+	auto events = translateThreadHistory(jsonParse!(Sourced!ThreadMetadata)(toJson(thread)),
+		[jsonParse!(Sourced!Turn)(toJson(first)), jsonParse!(Sourced!Turn)(toJson(second))], [], "SYSTEM",
 		fixture.task.history.liveNativeTurnIds);
 	fixture.reads[0].fulfill(DriverHistory(events, 1));
 	drainNextTicks();
