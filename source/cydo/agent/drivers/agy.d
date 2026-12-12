@@ -1411,6 +1411,21 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		translator_.resetTurnText();
 
+		AcpPromptContentBlock[] blocks;
+		foreach (ref block; prompt.content)
+		{
+			if (block.type == "text")
+				blocks ~= AcpPromptContentBlock("text", block.text);
+			else if (block.type == "image" && block.data.length > 0)
+				blocks ~= AcpPromptContentBlock("image", null, block.data, block.media_type);
+		}
+		if (blocks.length == 0)
+			blocks ~= AcpPromptContentBlock("text", "");
+
+		lifecycle_.begin(AgyOp.prompt);
+		auto sent = server_.request("session/prompt", toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
+			&completePrompt);
+
 		// Hold the user echo and turn/working behind a barrier until the App's
 		// submission-acceptance continuation runs on the next tick.
 		auto barrier = new SessionOutput.Barrier;
@@ -1430,29 +1445,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
 		output_.hold(barrier);
-		auto echo = TranslatedEvent(toJson(userEv), null, AbsTime.init, 0);
+		auto echo = TranslatedEvent(toJson(userEv), sent.raw, AbsTime.init, 0);
 		if (resumeSessionId_.length == 0)
 		{
 			userEv.is_replay = true;
-			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), null, AbsTime.init, 0)]);
+			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), sent.raw, AbsTime.init, 0)]);
 		}
 		output_.publish(echo);
 		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
-
-		AcpPromptContentBlock[] blocks;
-		foreach (ref block; prompt.content)
-		{
-			if (block.type == "text")
-				blocks ~= AcpPromptContentBlock("text", block.text);
-			else if (block.type == "image" && block.data.length > 0)
-				blocks ~= AcpPromptContentBlock("image", null, block.data, block.media_type);
-		}
-		if (blocks.length == 0)
-			blocks ~= AcpPromptContentBlock("text", "");
-
-		lifecycle_.begin(AgyOp.prompt);
-		server_.request("session/prompt", toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
-			&completePrompt);
 	}
 
 	private void completePrompt(AcpReply reply)
@@ -4519,6 +4519,7 @@ unittest
 	}).ignoreResult();
 	socketManager.loop();
 	assert(accepted && readAfter && f.published("turn/working").length == 1);
+	assert(f.published("item/started")[0].raw == f.conn.sent[$ - 1]);
 	f.reply(`{"stopReason":"end_turn"}`);
 	session.end(EndMode.finishTurn);
 	f.finish();
