@@ -15,6 +15,10 @@
 #      available (locally or via substituter)
 #
 # If any check output needs to be built, the ref update is rejected.
+#
+# Commits already on the branch's upstream (e.g. origin/next) are exempt:
+# they were verified by whoever landed them, so pulling or resetting to
+# published history is not gated. Only new, unpublished work is.
 
 set -euo pipefail
 
@@ -24,6 +28,11 @@ COMMITS=()
 while read -r _old new ref; do
   # Deleting a branch (all-zero new value) is not gated.
   if [[ ($ref == refs/heads/next || $ref == refs/heads/master) && ! $new =~ ^0+$ ]]; then
+    # Already published on the branch's upstream: nothing new to verify.
+    upstream=$(git rev-parse --symbolic-full-name "${ref#refs/heads/}@{upstream}" 2>/dev/null) || upstream=
+    if [[ -n $upstream ]] && git merge-base --is-ancestor "$new" "$upstream" 2>/dev/null; then
+      continue
+    fi
     COMMITS+=("$new")
   fi
 done
