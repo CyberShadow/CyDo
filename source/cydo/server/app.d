@@ -6168,11 +6168,11 @@ class App
 				// Only the text waits for history. It belongs to the notification
 				// this turn raises, on the history lineage the turn ran on.
 				td.notificationBody = "";
-				auto lineage = td.history.generation;
+				auto lineage = td.history.lineage;
 				bool announced;
 				historyPipeline.whenHistoryLoaded(tid, () {
 					auto current = tid in tasks;
-					if (current is null || current.history.generation != lineage
+					if (current is null || current.history.lineage != lineage
 						|| !current.needsAttention || current.notificationBody.length > 0)
 						return;
 					current.notificationBody = extractLastAssistantText(tid);

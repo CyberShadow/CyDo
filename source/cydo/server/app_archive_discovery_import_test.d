@@ -541,8 +541,32 @@ unittest
 	assert(!row.needsAttention);
 }
 
-// The session exits while the text is being read: the stale read and its
-// replacement settle without touching the failed task.
+@("A notification awaiting history survives a same-lineage exit reload")
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.base.app;
+	auto td = fixture.td;
+	app.onTaskTurnCompletedAlive(fixture.base.tid);
+	assert(td.needsAttention && td.notificationBody.length == 0 && fixture.reads.length == 1);
+
+	td.history.reload(Watermark.driverServed());
+	fixture.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(fixture.reads.length == 2);
+
+	auto updates = fixture.base.publicationOrder.length;
+	fixture.reads[1].fulfill(DriverHistory([TranslatedEvent(
+		`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`, null)], 0));
+	drainNextTicks();
+	assert(td.notificationBody == "last words");
+	assert(fixture.base.publicationOrder[updates .. $] == ["task_update"]);
+}
+
+// A new lineage makes both the pending read and its replacement stale for the
+// earlier notification.
 unittest
 {
 	auto projectScratch = TestDir("a");
