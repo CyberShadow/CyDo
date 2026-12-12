@@ -171,6 +171,7 @@
 
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
+        "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
         "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
         "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
         "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
