@@ -58,7 +58,12 @@ function sseEvent(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function streamTextResponse(res, text, model = "claude-sonnet-4-20250514") {
+function streamTextResponse(
+  res,
+  text,
+  model = "claude-sonnet-4-20250514",
+  stopReason = "end_turn",
+) {
   const msgId = nextMsgId();
   sseEvent(res, "message_start", {
     type: "message_start",
@@ -89,7 +94,7 @@ function streamTextResponse(res, text, model = "claude-sonnet-4-20250514") {
   });
   sseEvent(res, "message_delta", {
     type: "message_delta",
-    delta: { stop_reason: "end_turn", stop_sequence: null },
+    delta: { stop_reason: stopReason, stop_sequence: null },
     usage: { output_tokens: text.length },
   });
   sseEvent(res, "message_stop", { type: "message_stop" });
@@ -1925,6 +1930,27 @@ function handleMessages(req, res) {
       Connection: "keep-alive",
       ...usageTestHeaders,
     });
+
+    if (parsed.tools?.length) {
+      const currentTurn = messages
+        .slice(messages.findLastIndex((message) => message.role === "assistant") + 1)
+        .filter((message) => message.role === "user")
+        .flatMap((message) => textBlocks(message.content));
+      const trigger = currentTurn
+        .map((text) => /^Reply text-only with tool_use stop \((short|long)\)$/.exec(text.trim()))
+        .find(Boolean);
+      if (trigger) {
+        const retryNotice =
+          "The previous response failed to produce a valid tool call. Please retry the tool call now.";
+        if (currentTurn.some((text) => text.includes(retryNotice))) {
+          streamTextResponse(res, "Malformed tool call retry succeeded", model);
+        } else {
+          const withdrawn = "Withdrawn".repeat(trigger[1] === "long" ? 8192 : 1);
+          streamTextResponse(res, withdrawn, model, "tool_use");
+        }
+        return;
+      }
+    }
 
     if (fixturePrompt === "Claude joined Undo fixture" && parsed.tools?.length) {
       streamMultiTextResponse(
