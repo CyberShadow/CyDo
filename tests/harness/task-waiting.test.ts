@@ -429,6 +429,10 @@ harnessTest(
         }
       );
       if (agentType === "claude") assert.equal(block.nativeTask, undefined);
+      const buttons = taskView(client, parent).locator(
+        `.tool-call[id=${JSON.stringify(`tool-${block.itemId}`)}] button.btn-background`
+      );
+      await expect(buttons).toHaveCount(1);
 
       client.backgroundToolCall(parent, block.itemId);
       const result = await client.waitFor(
@@ -457,6 +461,7 @@ harnessTest(
       const raw = extractResultText(result.content);
       assert.ok(raw);
       assert.doesNotMatch(raw, /"incoming_event"/);
+      await expect(buttons).toHaveCount(0);
 
       await client.waitFor(
         "parent turn finishes before the child is released",

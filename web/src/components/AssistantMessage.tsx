@@ -77,6 +77,7 @@ type Props = {
   message: DisplayMessage;
   resolvedBlocks: Block[];
   onViewFile?: (filePath: string) => void;
+  taskEnding?: boolean;
   onBackgroundToolCall?: (toolUseId: string) => void;
   /** Overrule an auto mode classifier denial; absent when not possible. */
   retryDisabledReason?: string;
@@ -141,6 +142,7 @@ export const AssistantMessage = memo(
     taskUuid,
     childrenByTool,
     onViewFile,
+    taskEnding,
     onBackgroundToolCall,
     onApproveRetry,
     retryDisabledReason,
@@ -269,6 +271,18 @@ export const AssistantMessage = memo(
             }
             if (block.name) {
               const nested = childrenByTool?.get(block.itemId);
+              const enrichment = itemEnrichments?.get(
+                itemBlockKey(message.id, block.itemId),
+              );
+              const nativeForeground =
+                block.nativeTask?.foreground === true &&
+                block.nativeTask.status === "running";
+              const cydoBlocked =
+                !taskEnding && enrichment?.waiting !== undefined;
+              const onBackground =
+                block.result === undefined && (nativeForeground || cydoBlocked)
+                  ? onBackgroundToolCall
+                  : undefined;
               return (
                 <Fragment key={itemId}>
                   <ToolCall
@@ -284,18 +298,10 @@ export const AssistantMessage = memo(
                     contextRecords={block.contextRecords}
                     nativeTask={block.nativeTask}
                     taskTid={sessionId ?? undefined}
-                    onBackground={
-                      block.nativeTask?.foreground === true &&
-                      block.nativeTask.status === "running" &&
-                      block.result === undefined
-                        ? onBackgroundToolCall
-                        : undefined
-                    }
+                    onBackground={onBackground}
                     permission={block.permission}
                     onViewFile={onViewFile}
-                    enrichment={itemEnrichments?.get(
-                      itemBlockKey(message.id, block.itemId),
-                    )}
+                    enrichment={enrichment}
                   >
                     {block.denial !== undefined && (
                       <ToolDenial
@@ -347,6 +353,7 @@ export const AssistantMessage = memo(
                                   message={child}
                                   taskUuid={taskUuid}
                                   onViewFile={onViewFile}
+                                  taskEnding={taskEnding}
                                   onBackgroundToolCall={onBackgroundToolCall}
                                   onApproveRetry={onApproveRetry}
                                   retryDisabledReason={retryDisabledReason}
@@ -430,6 +437,7 @@ export const AssistantMessage = memo(
     prev.itemEnrichments === next.itemEnrichments &&
     prev.taskUuid === next.taskUuid &&
     prev.onViewFile === next.onViewFile &&
+    prev.taskEnding === next.taskEnding &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.retryDisabledReason === next.retryDisabledReason &&

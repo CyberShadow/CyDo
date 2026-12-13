@@ -1176,6 +1176,7 @@ const TranscriptHost = memo(function TranscriptHost({
       onUndoConfirm={onUndoConfirm}
       onUndoDismiss={onUndoDismiss}
       onUnsend={task.alive && task.canUnsend ? onUnsend : undefined}
+      taskEnding={task.ending}
       onBackgroundToolCall={
         task.alive && task.supportsToolCallBackgrounding
           ? onBackgroundToolCall

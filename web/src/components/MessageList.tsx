@@ -77,6 +77,7 @@ interface Props {
   onUndoDismiss?: (tid: number) => void;
   /** Withdraw a queued, not yet consumed message (by its send nonce). */
   onUnsend?: (tid: number, nonce: string) => void;
+  taskEnding?: boolean;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   /** Overrule an auto mode classifier denial (live tasks only). */
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
@@ -625,6 +626,7 @@ const MessageView = memo(
     onUndoSelect,
     onUndoDismiss,
     onUnsend,
+    taskEnding,
     onBackgroundToolCall,
     onApproveRetry,
     onEdit,
@@ -645,6 +647,7 @@ const MessageView = memo(
     onUndoSelect?: UndoSelection;
     onUndoDismiss?: () => void;
     onUnsend?: (nonce: string) => void;
+    taskEnding?: boolean;
     onBackgroundToolCall?: (toolUseId: string) => void;
     onApproveRetry?: (toolName: string, input: unknown) => void;
     onEdit?: (uuid: string, content: string) => void;
@@ -738,6 +741,7 @@ const MessageView = memo(
             taskUuid={taskUuid}
             childrenByTool={childrenByTool}
             onViewFile={onViewFile}
+            taskEnding={taskEnding}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
             retryDisabledReason={browseOnlyReason}
@@ -1021,6 +1025,7 @@ const MessageView = memo(
     prev.onUndoSelect === next.onUndoSelect &&
     prev.onUndoDismiss === next.onUndoDismiss &&
     prev.onUnsend === next.onUnsend &&
+    prev.taskEnding === next.taskEnding &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.onEdit === next.onEdit &&
@@ -1085,6 +1090,7 @@ export function MessageList({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  taskEnding,
   onBackgroundToolCall,
   onApproveRetry,
   onEditMessage,
@@ -1330,6 +1336,7 @@ export function MessageList({
                     onUndoSelect={handleUndoSelect}
                     onUndoDismiss={handleUndoDismiss}
                     onUnsend={isUnsendable ? handleUnsend : undefined}
+                    taskEnding={taskEnding}
                     onBackgroundToolCall={handleBackgroundToolCall}
                     onApproveRetry={handleApproveRetry}
                     onEdit={msg.type === "user" ? handleEditMessage : undefined}

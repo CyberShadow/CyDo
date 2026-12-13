@@ -691,6 +691,124 @@ describe("backgrounding a foreground tool call", () => {
   });
 });
 
+describe("backgrounding a blocked CyDo Task call", () => {
+  const block: Block = {
+    itemId: "task-call",
+    type: "tool_use",
+    name: "Task",
+    toolServer: "cydo",
+    driver: "claude",
+    text: "",
+    input: {
+      tasks: [
+        { task_type: "research", description: "Investigate", prompt: "Review" },
+      ],
+    },
+    completed: true,
+    creationOrder: 0,
+  };
+  const message: DisplayMessage = {
+    id: "task-message",
+    type: "assistant",
+    content: [],
+    blockIds: [block.itemId],
+    streaming: true,
+  };
+  const props = {
+    message,
+    resolvedBlocks: [block],
+    onViewFile: () => {},
+    semanticSelectors: false,
+    itemEnrichments: new Map([
+      [
+        `${message.id}:${block.itemId}`,
+        {
+          waiting: {
+            batches: [{ running: [2], finished: 0, batch_id: 1 }],
+            questions: [],
+            queued_events: 0,
+          },
+        },
+      ],
+    ]),
+  };
+  const selector = "button.btn-background";
+
+  it("requests backgrounding with the blocked call's item ID", async () => {
+    const root = roots.create();
+    const onBackgroundToolCall = vi.fn();
+    roots.render(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        onBackgroundToolCall={onBackgroundToolCall}
+      />,
+      root,
+    );
+
+    expect(root.querySelectorAll(selector)).toHaveLength(1);
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(selector)!.click();
+    });
+    expect(onBackgroundToolCall).toHaveBeenCalledExactlyOnceWith(block.itemId);
+  });
+
+  it.each([
+    {
+      reason: "the tool has returned a result",
+      overrides: {
+        resolvedBlocks: [
+          { ...block, result: { toolUseId: block.itemId, content: "done" } },
+        ],
+      },
+    },
+    {
+      reason: "the call has no waiting enrichment",
+      overrides: { itemEnrichments: undefined },
+    },
+    {
+      reason: "the task is ending",
+      overrides: { taskEnding: true },
+    },
+    {
+      reason: "there is no callback",
+      overrides: { onBackgroundToolCall: undefined },
+    },
+  ])("hides the control when $reason", ({ overrides }) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        onBackgroundToolCall={vi.fn()}
+        {...overrides}
+      />,
+    );
+
+    expect(root.querySelector(selector)).toBeNull();
+  });
+
+  it("renders one control when both CyDo and native backgrounding are available", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        resolvedBlocks={[
+          {
+            ...block,
+            nativeTask: {
+              taskId: "native-task",
+              foreground: true,
+              status: "running",
+            },
+          },
+        ]}
+        onBackgroundToolCall={vi.fn()}
+      />,
+    );
+
+    expect(root.querySelectorAll(selector)).toHaveLength(1);
+  });
+});
+
 it("renders formatted nested suggestions as prose under a live parent", () => {
   const task = makeTaskState(1);
   const tool: Block = {
