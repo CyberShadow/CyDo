@@ -1,4 +1,4 @@
-import { test, type BrowserContext } from '@playwright/test';
+import { expect, test, type BrowserContext } from '@playwright/test';
 
 const OUTPUT_DIR = process.env.SCREENSHOT_OUTPUT || '/tmp/screenshots';
 
@@ -58,6 +58,13 @@ for (const theme of ['dark', 'light'] as const) {
       // Wait for conversation messages to load
       await page.locator('.message.assistant-message').first()
         .waitFor({ state: 'visible', timeout: 30_000 });
+
+      // Wait for inline suggestion chips in assistant prose
+      const chip = page.locator('.assistant-message .suggestion-chip')
+        .getByText('review the updated plan');
+      await chip.waitFor({ state: 'visible', timeout: 60_000 });
+      await chip.scrollIntoViewIfNeeded();
+      await expect(page.locator('.btn-suggestion:visible')).toHaveCount(0);
 
       await page.screenshot({ path: `${OUTPUT_DIR}/conversation-${theme}.png` });
     });
@@ -124,17 +131,18 @@ for (const theme of ['dark', 'light'] as const) {
       // Navigate to the cydo project and open the implement task with tool calls
       await page.goto('/open-source/cydo');
 
-      // Wait for the implement task (tid 1700) to appear — becomes processing after resume
+      await page.locator('.sidebar-item[data-tid="1658"]').click();
+      // Wait for the implement task (tid 1700) in the selected parent's expanded tree
       await page.locator('.sidebar-item[data-tid="1700"]')
         .waitFor({ state: 'visible', timeout: 60_000 });
       await page.locator('.sidebar-item[data-tid="1700"]').click();
 
       // Wait for tool call elements to render (Edit, Bash, etc.)
-      await page.locator('.tool-call').first()
+      await page.locator('.tool-call:visible').first()
         .waitFor({ state: 'visible', timeout: 30_000 });
 
       // Scroll down to show a mix of tool calls (edits and bash commands)
-      const toolCalls = page.locator('.tool-call');
+      const toolCalls = page.locator('.tool-call:visible');
       const count = await toolCalls.count();
       if (count > 4) {
         // Scroll to show tool calls in the middle of the session

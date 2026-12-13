@@ -722,7 +722,6 @@ EOF
               claude-code
               git
               sqlite
-              websocat
             ];
 
             FONTCONFIG_FILE = browserFontConfig pkgs;
@@ -753,7 +752,11 @@ EOF
             HTTPS_PROXY = "";
             NODE_TLS_REJECT_UNAUTHORIZED = "";
 
-            MOCK_SUGGESTIONS = ''["investigate the write latency regression", "add rate limiting to the websocket handler", "run the full test suite"]'';
+            CLAUDE_CODE_BASH_EDIT_DIFF = "1";
+            CYDO_CAPTURE_DIR = "";
+            DBUS_SESSION_BUS_ADDRESS = "unix:path=/tmp/screenshot-no-dbus";
+            CLOUD_CODE_URL = "http://127.0.0.1:9100";
+            ANTIGRAVITY_APP_DATA_DIR = "/tmp/screenshot-agy-home";
 
             buildPhase = let
               fake-bwrap-local = pkgs.writeShellScript "bwrap" ''
@@ -840,6 +843,15 @@ EOF
               cp $fixtures/sessions/-tmp-ws-cydo/ee043871-4594-412d-ae25-c41bc3774a02.jsonl \
                  $CLAUDE_CONFIG_DIR/projects/-tmp-ws-open-source-cydo/f8a23c01-7b9e-4d12-b5a4-c2e7d3f16890.jsonl
               chmod u+w $CLAUDE_CONFIG_DIR/projects/-tmp-ws-open-source-cydo/*.jsonl
+              ${pkgs.nodejs_22}/bin/node - "$CLAUDE_CONFIG_DIR/projects/-tmp-ws-open-source-cydo/f8a23c01-7b9e-4d12-b5a4-c2e7d3f16890.jsonl" <<'JS'
+              const fs = require("node:fs");
+              const path = process.argv[2];
+              const records = fs.readFileSync(path, "utf8").trimEnd().split("\n");
+              const last = JSON.parse(records.at(-1));
+              last.message.content[0].text += "\n\nNext, we can <suggestion>review the updated plan</suggestion> or <suggestion>run the full test suite</suggestion>.";
+              records[records.length - 1] = JSON.stringify(last);
+              fs.writeFileSync(path, records.join("\n") + "\n");
+              JS
               mkdir -p $CLAUDE_CONFIG_DIR/projects/-tmp-ws-open-source-ae
               cp $fixtures/sessions/-tmp-ws-ae/*.jsonl $CLAUDE_CONFIG_DIR/projects/-tmp-ws-open-source-ae/
 
@@ -853,6 +865,7 @@ EOF
               cat ${./tests/lib/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<'CYDO_CFG'
               default_agent: claude
+              suggestions: false
               workspaces:
                 personal:
                   root: /tmp/ws/personal
@@ -868,7 +881,7 @@ EOF
               cp ${mockApiSrc}/patterns.mjs /tmp/mock-api/
               cp ${mockApiSrc}/loop-monitor.mjs /tmp/mock-api/
 
-              MOCK_API_PORT=9100 MOCK_SUGGESTIONS="$MOCK_SUGGESTIONS" MOCK_STALL_SYSTEM=1 ${pkgs.nodejs_22}/bin/node /tmp/mock-api/server.mjs &
+              MOCK_API_PORT=9100 MOCK_STALL_SYSTEM=1 ${pkgs.nodejs_22}/bin/node /tmp/mock-api/server.mjs &
               MOCK_PID=$!
               for i in $(seq 1 15); do
                 if curl -sf http://127.0.0.1:9100/api/hello >/dev/null 2>&1; then break; fi
@@ -900,24 +913,6 @@ EOF
               done
               # Give time for alive/waiting/active tasks to resume
               sleep 5
-
-              curl -fsS -c /tmp/cydo-screenshot-cookies \
-                -H 'Origin: http://127.0.0.1:3950' --data 'password=screenshot' \
-                http://127.0.0.1:3950/_/auth/login
-              CYDO_SCREENSHOT_COOKIE=$(awk '$6 ~ /^cydo-session-/ { print $6 "=" $7 }' /tmp/cydo-screenshot-cookies)
-              test -n "$CYDO_SCREENSHOT_COOKIE"
-
-              # Send "stall session" to waiting chain tasks via WebSocket.
-              # This makes their claude processes call the mock API, which stalls,
-              # setting isProcessing=true — required for the "waiting" sidebar icon.
-              for tid in 1658 1676 1677 1700; do
-                nonce=$(${pkgs.util-linux}/bin/uuidgen --random)
-                printf '{"type":"message","tid":%s,"correlation_id":"%s","content":[{"type":"text","text":"stall session"}]}\n' "$tid" "$nonce"
-              done | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/_/ws &
-              WSCAT_PID=$!
-              # Wait for the stall to take effect (API calls reach mock, isProcessing=true)
-              sleep 3
-              kill $WSCAT_PID 2>/dev/null || true
 
               # ── Capture screenshots ────────────────────────────────────
               mkdir -p /tmp/screenshots

@@ -17,7 +17,7 @@ trees:
 
 # Status overrides (applied after export)
 status_overrides:
-  1658: alive      # conversation root — viewed, gets suggestions
+  1658: alive      # conversation root
   1676: waiting    # triage — chain root (dimmed golden)
   1677: waiting    # implement — chain intermediate (dimmed golden)
   1689: active     # verify — chain leaf (actively processing)
@@ -50,6 +50,3 @@ sessions:
     project: cydo
     synthetic_from: ee043871-4594-412d-ae25-c41bc3774a02
     truncate_line: 19
-
-# Suggestions text for MOCK_SUGGESTIONS env var
-suggestions: '["investigate the write latency regression", "add rate limiting to the websocket handler", "run the full test suite"]'
