@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { TaskState } from "../../web/src/types";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
-
-const backendLog = "/tmp/cydo-history-release-backend.log";
+import { taskFrames } from "./history-actions";
 
 function historyTexts(task: TaskState) {
   return [...task.blocks.values()]
@@ -15,10 +13,9 @@ function historyTexts(task: TaskState) {
 }
 
 harnessTest(
-  "releases idle history after disconnect",
-  { backendLogPath: backendLog },
+  "keeps the settled history generation on reconnect",
+  {},
   async ({ client, agentType }) => {
-    writeFileSync(backendLog, "");
     const tid = await client.createTask(
       agentType,
       'Please reply with "release-ready"',
@@ -46,16 +43,24 @@ harnessTest(
     });
     const expected = historyTexts(stopped);
     await expect(assistantText(view, "release-ready")).toBeVisible();
-    writeFileSync(backendLog, "");
-    client.disconnect();
-    const released = new RegExp(`Released history for task ${tid}\\b`);
-    await client.waitFor("idle history release", () =>
-      released.test(readFileSync(backendLog, "utf8")),
-    );
+    const settledHeader = taskFrames(client, tid)
+      .filter((frame) => "type" in frame && frame.type === "task_history_start")
+      .at(-1);
+    assert.ok(settledHeader);
 
+    client.disconnect();
     await client.reconnect();
     assert.equal(client.tasks.get(tid)?.blocks.size, 0);
+    const cursor = client.frames.length;
     assert.deepEqual(historyTexts(await client.reloadHistory(tid)), expected);
+    const [replayHeader, ...extraHeaders] = taskFrames(
+      client,
+      tid,
+      cursor,
+    ).filter((frame) => "type" in frame && frame.type === "task_history_start");
+    assert.ok(replayHeader);
+    assert.equal(extraHeaders.length, 0);
+    assert.equal(replayHeader.generation, settledHeader.generation);
     await expect(assistantText(view, "release-ready")).toBeVisible();
   },
 );

@@ -36,6 +36,7 @@ class ClientHub
 	}
 	private Subscription[int][WebSocketAdapter] clientSubscriptions;
 	void delegate(int tid) onSubscriptionsEnded;
+	void delegate(int tid) onSubscriptionStarted;
 
 	void add(WebSocketAdapter ws)
 	{
@@ -68,7 +69,10 @@ class ClientHub
 		auto entry = &clientSubscriptions.require(ws).require(tid);
 		entry.operations = operations;
 		entry.generation = generation;
+		const starting = !entry.active;
 		entry.active = true;
+		if (starting && onSubscriptionStarted !is null)
+			onSubscriptionStarted(tid);
 	}
 
 	void recordHistoryDelivery(WebSocketAdapter ws, int tid, ulong generation, size_t length)

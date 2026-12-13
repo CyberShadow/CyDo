@@ -41,6 +41,7 @@ import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorksp
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
+import cydo.server.idle_history_release : IdleHistoryRelease;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
@@ -166,6 +167,7 @@ class App
 	package(cydo.server) RuntimeDirBase runtimeBase;
 	package(cydo.server) string sharedTmpBase;
 	package(cydo.server) ClientHub clientHub;
+	package(cydo.server) IdleHistoryRelease idleHistoryRelease;
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
 	package(cydo.server) TaskPrompts taskPrompts;
@@ -217,6 +219,7 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
+		idleHistoryRelease = new IdleHistoryRelease(&clientHub.hasSubscribers, &releaseIdleHistory);
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
@@ -796,7 +799,7 @@ class App
 			},
 			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
-			onHistoryQueueDrained: &scheduleIdleHistoryRelease,
+			onHistoryQueueDrained: &idleHistoryRelease.schedule,
 			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
 			sendToSubscribed: (int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 				clientHub.sendToSubscribed(tid, data, generation, onEnqueued);
@@ -975,7 +978,8 @@ class App
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
-		clientHub.onSubscriptionsEnded = &scheduleIdleHistoryRelease;
+		clientHub.onSubscriptionsEnded = &idleHistoryRelease.schedule;
+		clientHub.onSubscriptionStarted = &idleHistoryRelease.cancel;
 		taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
@@ -1122,6 +1126,7 @@ class App
 	{
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
+		idleHistoryRelease.close();
 		discoveryService.close();
 		derivedTextJobs.close();
 		foreach (ref task; tasks)
@@ -2868,6 +2873,7 @@ class App
 				queue.markTaskDeleted();
 			clientHub.forgetTask(tid);
 			jsonlTracker.forgetClaudePromptVerdict(tid);
+			idleHistoryRelease.cancel(tid);
 			tasks.remove(tid);
 			if (sessionId.length > 0)
 				publishImportOwnershipChange(sessionId);
@@ -2875,7 +2881,7 @@ class App
 		workflowTools.removeDeletedBatchChild(tid);
 	}
 
-	private void publishTaskDeletion(int tid)
+	package(cydo.server) void publishTaskDeletion(int tid)
 	{
 		pendingPauseAvailability_.remove(tid);
 		taskList.publishTaskDeleted(tid);
@@ -3437,6 +3443,7 @@ class App
 				taskSessionRunner.discardPendingExit(tid);
 				clientHub.forgetTask(tid);
 				jsonlTracker.forgetClaudePromptVerdict(tid);
+				idleHistoryRelease.cancel(tid);
 				tasks.remove(tid);
 			}
 			foreach (tid, ref td; stagedTasks)
@@ -3938,11 +3945,6 @@ class App
 	{
 		resetSubmissionLineage(tid, wm);
 		emitTaskReload(tid, reason, undoAnchor);
-	}
-
-	package(cydo.server) void scheduleIdleHistoryRelease(int tid)
-	{
-		onNextTick(socketManager, () { releaseIdleHistory(tid); });
 	}
 
 	private void releaseIdleHistory(int tid)

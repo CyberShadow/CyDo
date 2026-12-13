@@ -1,3 +1,3 @@
-CyDo frees the memory of a stopped task's conversation when no browser tab is viewing it
+Idle task history is released after five minutes without a subscriber
 
-The conversation reloads from disk or from the agent the next time you open it, just as it does after a session ends.
+CyDo keeps an idle task’s history in memory for five minutes after the last viewer leaves, so a brief reconnect can keep the same history generation. After release, opening the task loads its transcript from the durable source again.

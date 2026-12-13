@@ -427,11 +427,13 @@ class HistoryEventPipeline
 			queue.draining = false;
 			if (queue.pending.length == 0)
 			{
-				if (auto td = host_.getTask(tid))
-					td.history.onReset = null;
 				historyQueues_.remove(tid);
-				if (host_.onHistoryQueueDrained !is null)
-					host_.onHistoryQueueDrained(tid);
+				if (auto td = host_.getTask(tid))
+				{
+					td.history.onReset = null;
+					if (host_.onHistoryQueueDrained !is null)
+						host_.onHistoryQueueDrained(tid);
+				}
 			}
 		}
 

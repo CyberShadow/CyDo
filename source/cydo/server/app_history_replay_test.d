@@ -6,7 +6,7 @@ version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessi
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
-import core.time : MonoTime, seconds;
+import core.time : MonoTime, minutes, seconds;
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
@@ -23,7 +23,7 @@ import ae.net.ssl.openssl;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
-import ae.sys.timing : setInterval, TimerTask;
+import ae.sys.timing : setInterval, Timer, TimerTask;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
@@ -1433,9 +1433,9 @@ version (unittest)
 
 	private final class IdleHistoryTest
 	{
-		import cydo.protocol : TaskStateMessage;
 		GatedSubmissionFixture fixture;
 		App app;
+		Timer timer;
 		int tid;
 		TaskData* task;
 		TestWebSocket socket;
@@ -1452,6 +1452,7 @@ version (unittest)
 
 			fixture = new GatedSubmissionFixture(":memory:", root);
 			app = fixture.app;
+			app.idleHistoryRelease.testTimer = timer = new Timer;
 			tid = fixture.tid;
 			task = tid in app.tasks;
 			socket = fixture.socket;
@@ -1484,20 +1485,35 @@ version (unittest)
 				subscribe: &app.clientHub.subscribe,
 				onHistorySubscribed: (int) {},
 				taskState: (int tid) => TaskStateMessage(tid: tid),
+
 				loadDriverHistory: (int, HistoryAccess) => read,
-				onHistoryQueueDrained: &app.scheduleIdleHistoryRelease,
+				onHistoryQueueDrained: &app.idleHistoryRelease.schedule,
 			));
-			app.clientHub.onSubscriptionsEnded = &app.scheduleIdleHistoryRelease;
+			app.clientHub.onSubscriptionsEnded = &app.idleHistoryRelease.schedule;
+			app.clientHub.onSubscriptionStarted = &app.idleHistoryRelease.cancel;
 		}
 
-		void request(TestWebSocket requester)
+		void request(TestWebSocket requester, Nullable!ResumePoint resume = Nullable!ResumePoint.init)
 		{
-			app.handleRequestHistory(requester, RequestHistory(tid: tid));
+			app.handleRequestHistory(requester, RequestHistory(tid: tid, resume: resume));
 		}
 
 		void disconnect(TestWebSocket requester)
 		{
 			requester.disconnect("test complete", DisconnectType.requested);
+		}
+
+		TimerTask scheduledRelease()
+		{
+			auto release = app.idleHistoryRelease.pendingTimer(tid);
+			assert(release !is null && release.isWaiting());
+			return release;
+		}
+
+		void expireRelease()
+		{
+			assert(timer.prod(scheduledRelease().when));
+			assert(app.idleHistoryRelease.pendingTimer(tid) is null);
 		}
 
 		void loadFile()
@@ -1510,36 +1526,68 @@ version (unittest)
 	}
 }
 
-@("The last disconnect defers file history and a new socket replays it on demand")
+@("Reconnecting during the idle grace period resumes the same history generation")
+unittest
+{
+	import core.time : msecs;
+
+	auto scratch = TestDir("idle-history");
+	auto test = new IdleHistoryTest(scratch.path);
+	test.loadFile();
+	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
+	auto disconnectedAt = MonoTime.currTime;
+	test.disconnect(test.socket);
+	auto release = test.scheduledRelease();
+	auto deadline = release.when;
+	assert(disconnectedAt + 5.minutes <= deadline);
+	assert(deadline <= MonoTime.currTime + 5.minutes);
+	assert(!test.timer.prod(deadline - 1.msecs));
+	assert(test.task.history.isLoaded);
+
+	auto fresh = new TestWebSocket;
+	registerTestWebSocket(test.app, fresh);
+	scope (exit) test.disconnect(fresh);
+	test.request(fresh, Nullable!ResumePoint(point));
+	drainNextTicks();
+	assert(fresh.sent.length == 3);
+	assert(jsonParse!TaskHistoryResumeMessage(fresh.sent[0]) ==
+		TaskHistoryResumeMessage("task_history_resume", test.tid, point.epoch,
+			point.generation, point.length, point.length));
+	assert(jsonParse!TaskHistoryEndMessage(fresh.sent[$ - 1]).type == "task_history_end");
+	assert(test.app.clientHub.isSubscribed(fresh, test.tid));
+	assert(!release.isWaiting() && test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(!test.timer.prod(deadline));
+}
+
+@("Reconnecting after the idle grace period replays history for an old checkpoint")
 unittest
 {
 	auto scratch = TestDir("idle-history");
 	auto test = new IdleHistoryTest(scratch.path);
 	test.loadFile();
-	auto generation = test.task.history.generation;
 	auto lineage = test.task.history.lineage;
 	auto replay = test.socket.sent.dup;
-	assert(replay.length > 2);
+	assert(replay.length > 3);
+	auto header = jsonParse!TaskHistoryStartMessage(replay[0]);
+	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
 
 	test.disconnect(test.socket);
-	assert(test.task.history.isLoaded, "release must wait until the next tick");
-	drainNextTicks();
+	test.expireRelease();
 	assert(!test.task.history.isLoaded && !test.task.history.isLoading);
-	assert(test.task.history.generation != generation);
 	assert(test.task.history.lineage == lineage);
 
 	auto fresh = new TestWebSocket;
 	registerTestWebSocket(test.app, fresh);
-	test.request(fresh);
+	scope (exit) test.disconnect(fresh);
+	test.request(fresh, Nullable!ResumePoint(point));
 	drainNextTicks();
 	assert(test.task.history.isLoaded);
-	auto original = jsonParse!TaskHistoryStartMessage(replay[0]);
-	auto reloaded = jsonParse!TaskHistoryStartMessage(fresh.sent[0]);
-	assert(reloaded.generation != original.generation);
-	original.generation = reloaded.generation;
-	assert(reloaded == original && fresh.sent[1 .. $] == replay[1 .. $]);
-	test.disconnect(fresh);
-	drainNextTicks();
+	auto freshHeader = jsonParse!TaskHistoryStartMessage(fresh.sent[0]);
+	assert(freshHeader.generation != header.generation);
+	header.generation = freshHeader.generation;
+	assert(freshHeader == header && freshHeader.type == "task_history_start");
+	assert(fresh.sent[1 .. $] == replay[1 .. $]);
 }
 
 @("A title generation failure is replayed once after idle history release")
@@ -1555,7 +1603,7 @@ unittest
 	test.app.emitTitleGenerationFailure(test.tid, message);
 
 	test.disconnect(test.socket);
-	drainNextTicks();
+	test.expireRelease();
 	assert(!test.task.history.isLoaded && !test.task.history.isLoading);
 
 	auto fresh = new TestWebSocket;
@@ -1591,11 +1639,12 @@ unittest
 	assert(test.app.clientHub.isSubscribed(remaining, test.tid));
 
 	test.disconnect(test.socket);
-	drainNextTicks();
+	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
 	assert(test.task.history.isLoaded);
 
 	test.disconnect(remaining);
-	drainNextTicks();
+	test.expireRelease();
+	assert(!test.task.history.isLoaded);
 }
 
 @("A mapped session keeps file history loaded after the last disconnect")
@@ -1609,7 +1658,7 @@ unittest
 	assert(runner.historyOwner(test.tid) == HistoryOwner.unbound);
 
 	test.disconnect(test.socket);
-	drainNextTicks();
+	test.expireRelease();
 	assert(test.task.history.isLoaded);
 }
 
@@ -1630,12 +1679,68 @@ unittest
 	assert(test.task.history.isLoading);
 
 	test.disconnect(test.socket);
-	drainNextTicks();
+	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
 	assert(test.task.history.isLoading && test.task.history.generation == generation);
 
 	test.read.fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop"}`, null)], 0));
 	drainNextTicks();
+	assert(test.task.history.isLoaded && test.task.history.generation == generation);
+	test.expireRelease();
 	assert(!test.task.history.isLoaded && !test.task.history.isLoading && test.task.history.generation != generation);
+}
+
+@("Deleting a task with a queued history request leaves no idle release timer")
+unittest
+{
+	import cydo.protocol : ErrorOperation;
+	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
+
+	auto scratch = TestDir("idle-history");
+	auto test = new IdleHistoryTest(scratch.path);
+	test.loadFile();
+	test.disconnect(test.socket);
+	auto release = test.scheduledRelease();
+	const deadline = release.when;
+
+	auto agent = new DriverHistoryTestAgent;
+	test.resolution = TaskHistoryResolution.access(HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(agent.driver, scratch.path), test.task.agentSessionId));
+	test.task.history.reset(Watermark.driverServed());
+	test.read = new Promise!DriverHistory;
+	auto requester = new TestWebSocket;
+	registerTestWebSocket(test.app, requester);
+	scope (exit) test.disconnect(requester);
+	test.request(requester);
+	assert(test.task.history.isLoading && release.isWaiting());
+
+	test.app.deleteWorkflowTask(test.tid);
+	test.app.publishTaskDeletion(test.tid);
+	assert(test.tid !in test.app.tasks && !release.isWaiting());
+	assert(jsonParse!ErrorMessage(requester.sent[$ - 1]).operation == ErrorOperation.request_history);
+	const rearmed = test.app.idleHistoryRelease.pendingTimer(test.tid) !is null;
+
+	test.read.fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(!rearmed, "Deleting a task rearmed its timer while failing a queued history request");
+	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(!test.timer.prod(deadline));
+}
+
+@("Internal fork cleanup cancels the idle history release without publishing deletion")
+unittest
+{
+	auto scratch = TestDir("idle-history");
+	auto test = new IdleHistoryTest(scratch.path);
+	scope (exit) test.disconnect(test.socket);
+	test.loadFile();
+	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+
+	// Native Codex fork failure calls this deletion callback directly.
+	test.app.deleteWorkflowTask(test.tid);
+	assert(test.tid !in test.app.tasks);
+	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
+	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(!test.timer.prod(MonoTime.currTime + 5.minutes));
 }
 
 @("A vanished history file leaves live events in the loaded store")
@@ -1652,7 +1757,7 @@ unittest
 	remove(test.path);
 
 	test.disconnect(test.socket);
-	drainNextTicks();
+	test.expireRelease();
 	assert(test.task.history.isLoaded && test.task.history.length == length);
 	assert(jsonParse!TaskEventEnvelope(test.task.history.lastEventContents()).event.json == event);
 }
@@ -1685,12 +1790,12 @@ unittest
 		auto generation = test.task.history.generation;
 
 		test.disconnect(test.socket);
-		drainNextTicks();
+		test.expireRelease();
 		assert(test.task.history.isLoaded && test.task.history.generation == generation);
 	}
 }
 
-@("A task reload finishes before the scheduled release inspects the exit watermark")
+@("An exit reload defers history before its idle release timer fires")
 unittest
 {
 	auto scratch = TestDir("idle-history");
@@ -1699,18 +1804,18 @@ unittest
 	test.socket.sent.length = 0;
 	auto generation = test.task.history.generation;
 
-	test.app.emitTaskReload(test.tid);
+	test.app.resetHistoryWatermarkAfterExit(test.tid);
 	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
-	assert(test.task.history.isLoaded && test.task.history.generation == generation);
+	assert(!test.task.history.isLoaded && test.task.history.generation != generation);
 	assert(test.socket.sent.length == 1);
 	auto message = jsonParse!TaskReloadMessage(test.socket.sent[0]);
 	assert(message.type == "task_reload" && message.tid == test.tid);
 
-	test.app.resetHistoryWatermarkAfterExit(test.tid);
-	drainNextTicks();
+	test.expireRelease();
 	assert(!test.task.history.isLoaded && !test.task.history.isLoading && test.task.history.generation != generation);
 	test.disconnect(test.socket);
 }
+
 
 version (unittest) private final class ResumeFixture
 {
