@@ -377,6 +377,8 @@ test("recovers a replayed outbox prompt when initial history fails", async ({
   let phase: "normal" | "withhold" | "fail-history" = "normal";
   let withheldNonce: string | undefined;
   let rejectedNonce: string | undefined;
+  let releaseCatalog: (() => void) | undefined;
+  let releaseRejection: (() => void) | undefined;
   const replayWrites: string[] = [];
 
   await page.routeWebSocket(
@@ -385,11 +387,21 @@ test("recovers a replayed outbox prompt when initial history fails", async ({
       const server = socket.connectToServer();
       server.onMessage((data) => {
         const frame = JSON.parse(data.toString());
-        if (
-          frame.type === "cydo/submission_rejected" &&
-          frame.kind === "validation"
-        )
-          rejectedNonce = frame.correlation_id;
+        if (phase === "fail-history") {
+          if (frame.type === "tasks_list" && frame.complete === true) {
+            releaseCatalog = () => socket.send(data);
+            return;
+          }
+          if (
+            frame.type === "cydo/submission_rejected" &&
+            frame.kind === "validation" &&
+            frame.correlation_id === withheldNonce
+          ) {
+            rejectedNonce = frame.correlation_id;
+            releaseRejection = () => socket.send(data);
+            return;
+          }
+        }
         socket.send(data);
       });
       socket.onMessage((data) => {
@@ -426,8 +438,35 @@ test("recovers a replayed outbox prompt when initial history fails", async ({
   await expect.poll(() => withheldNonce).toBeTruthy();
 
   phase = "fail-history";
+  const historyError = page.waitForEvent("console", {
+    predicate: (message) =>
+      message.type() === "error" &&
+      message.text().includes("History start_before exceeds history length"),
+  });
   await page.reload();
+  await historyError;
   await expect.poll(() => rejectedNonce).toBe(withheldNonce);
+  await expect.poll(() => releaseCatalog !== undefined).toBe(true);
+  expect((await pendingOutbox(page)).map(({ nonce }) => nonce)).toContain(
+    withheldNonce,
+  );
+
+  // The earlier catalog packets make the active task available. Deliver the
+  // final packet only after its history request has failed and while its
+  // submission rejection is still held.
+  const loadingCatalog = page.getByLabel("Loading task list");
+  await expect(loadingCatalog).toBeVisible();
+  releaseCatalog!();
+  await expect(loadingCatalog).toHaveCount(0);
+  // Let the catalog render's passive replay effect run before settling the
+  // outbox entry.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => setTimeout(resolve, 0)),
+      ),
+  );
+  releaseRejection!();
   await page.getByRole("button", { name: "Dismiss" }).click();
   await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
     prompt,

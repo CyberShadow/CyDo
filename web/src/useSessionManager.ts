@@ -1526,15 +1526,17 @@ export function useTaskManager(
       const pending = entries.filter(isPendingSend);
       if (inHand && !entries.some(({ nonce }) => nonce === inHand.nonce))
         pending.push(inHand);
+      const eligible = pending.filter(
+        (entry) => !outboxAttemptedNoncesRef.current.has(entry.nonce),
+      );
       if (
-        !pending.length ||
+        !eligible.length ||
         !historyConfigRef.current ||
         !requestTaskHistory(tid)
       )
         return;
 
-      for (const entry of pending) {
-        if (outboxAttemptedNoncesRef.current.has(entry.nonce)) continue;
+      for (const entry of eligible) {
         if (
           !connRef.current?.sendMessage(
             tid,
