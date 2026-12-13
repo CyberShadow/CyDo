@@ -37,8 +37,7 @@ mixin SSLUseLib;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
-import cydo.server.task_settings : TaskSettings, TaskSettingsHost, changedTaskOverrides,
-	validateLiveOverrideChange, validateTemplateOverrides, validateUserTitle;
+import cydo.server.task_settings : TaskSettings, TaskSettingsHost, validateTemplateOverrides, validateUserTitle;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -93,25 +92,24 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : displayNameForDriver,
-	TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
-import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
+	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, WorkspaceConfig, driverSupportsEffort;
+import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, WorkspaceConfig, driverSupportsEffort;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
@@ -122,7 +120,7 @@ import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeH
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	PromptTemplate, parsePromptTemplateText,
-	isInteractive, isUserFacingTask, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
+	isInteractive, isUserFacingTask, taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
@@ -172,7 +170,6 @@ class App
 	package(cydo.server) TaskSettings taskSettings;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private bool[int] pendingHistoryOperations;
-	package(cydo.server) bool[int] liveModelWrites;
 	package(cydo.server) TaskData[int] tasks;
 	package(cydo.server) int[TaskResource][int] resourceTasks;
 	package(cydo.server) Persistence persistence;
@@ -258,12 +255,24 @@ class App
 		));
 		taskSettings = new TaskSettings(TaskSettingsHost(
 			runtimeState: runtimeState,
+			taskList: taskList,
 			taskAgent: td => taskAgent(td),
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
 			entryPointsForProject: path => taskTypeCatalog.getEntryPointsForProject(path),
 			promptSearchPath: path => taskTypeCatalog.promptSearchPath(path),
 			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
 			outputPath: td => taskPathResolver.outputPath(td),
+			getTask: tid => tid in tasks,
+			agentForTask: tid => agentForTask(tid),
+			sessionForTask: tid => sessionForTask(tid),
+			taskNativeHistoryContext: td => taskSessionRunner.taskNativeHistoryContext(td),
+			validateHistoryProfile: (tid, context, fields) => validateHistoryProfile(tid, context, fields),
+			persistTaskOverrides: (tid, overrides) => persistence.setOverrides(tid, toJson(overrides)),
+			cancelTitleGeneration: tid => derivedTextJobs.cancelTitleGeneration(tid),
+			persistTitle: (tid, title) => persistence.setTitle(tid, title),
+			broadcastTitleUpdate: (tid, title) => broadcastTitleUpdate(tid, title),
+			finishTaskWrite: (ws, json, error, field, notice) => finishTaskWrite(ws, json, error, field, notice),
+			failFast: e => failFast(e),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
@@ -1855,11 +1864,11 @@ class App
 			case WsRequestType.edit_message:      handleEditMessage(ws, json); break;
 			case WsRequestType.edit_raw_event:    handleEditRawEvent(ws, json); break;
 			case WsRequestType.set_archived:      handleSetArchivedMsg(ws, json); break;
-			case WsRequestType.set_task_title:    handleSetTaskTitleMsg(ws, json); break;
+			case WsRequestType.set_task_title:    taskSettings.setTaskTitle(ws, json); break;
 			case WsRequestType.suggestion_feedback: handleSuggestionFeedbackMsg(ws, json); break;
 			case WsRequestType.suggestion_outcome: handleSuggestionOutcomeMsg(ws, json); break;
-			case WsRequestType.set_task_overrides: handleSetTaskOverridesMsg(ws, json); break;
-			case WsRequestType.request_task_settings: handleRequestTaskSettingsMsg(ws, json); break;
+			case WsRequestType.set_task_overrides: taskSettings.setTaskOverrides(ws, json); break;
+			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
 			case WsRequestType.request_task_prompts: handleRequestTaskPromptsMsg(ws, json); break;
 			case WsRequestType.set_draft:         draftSync.setDraft(ws, json); break;
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
@@ -1948,34 +1957,6 @@ class App
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
-	private TaskTypeChangeChoice taskTypeChangeChoice(const TaskData* td)
-	{
-		TaskTypeChangeChoice choice;
-		if (!td.firstSubmissionAccepted)
-			return choice;
-		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-		auto entries = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree);
-		choice.refusal = taskTypeChangeAgentRefusal(td);
-		return choice;
-	}
-
-	private string taskTypeChangeAgentRefusal(const TaskData* td)
-	{
-		auto members = agentMembers(config, td.agentName);
-		if (members is null)
-			return "Agent '" ~ td.agentName
-				~ "' is no longer configured; CyDo can't tell whether it can take a new system prompt";
-		auto selected = taskAgent(td);
-		if (selected.name.state == TaskAgentState.boundPool)
-			return selected.name.unavailable;
-		foreach (member; members)
-			if (!runtimeState.tryAgentByName(member).supportsDeveloperPrompt)
-				return "Agent '" ~ member
-					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
-		return null;
-	}
-
 	private void handleSetTaskTypeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -1996,7 +1977,7 @@ class App
 		if (auto refusal = taskTypeLoadRefusal(td.projectPath))
 			return reject(refusal);
 
-		if (auto refusal = taskTypeChangeAgentRefusal(td))
+		if (auto refusal = taskSettings.taskTypeChangeAgentRefusal(td))
 			return reject(refusal);
 
 		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
@@ -2213,123 +2194,6 @@ class App
 		auto entry = json.entry_point is null ? Nullable!string.init : Nullable!string(json.entry_point);
 		auto result = applyDraftSelection(json.tid in tasks, entry, json.agent_name, json.selection_overrides);
 		finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
-	}
-
-	private void handleSetTaskOverridesMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		auto td = tid in tasks;
-		if (td is null)
-			return finishTaskWrite(ws, json, "Task does not exist");
-
-		auto changed = changedTaskOverrides(td.overrides, json.overrides);
-		if (tid in liveModelWrites)
-			return finishTaskWrite(ws, json, "A model change is already in progress",
-				changed.length == 1 ? changed[0] : null);
-		if (changed.length == 0)
-			return finishTaskWrite(ws, json);
-
-		void persist()
-		{
-			tasks[tid].overrides = json.overrides;
-			persistence.setOverrides(tid, toJson(json.overrides));
-			taskList.broadcastTaskUpdate(tid);
-			finishTaskWrite(ws, json);
-		}
-
-		auto session = sessionForTask(tid);
-		auto alive = session !is null && session.alive;
-		string errorField;
-		ModelChange change;
-		try
-		{
-			if (alive)
-			{
-				auto agent = agentForTask(tid);
-				auto error = validateLiveOverrideChange(changed, agent.supportsLiveModelChange,
-					td.browserSubmissionInFlight,
-					displayNameForDriver(agent.driver), &errorField);
-				if (error.length > 0)
-					return finishTaskWrite(ws, json, error, errorField);
-			}
-
-			ModelSpec next;
-			auto error = taskSettings.validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
-			if (error.length > 0)
-				return finishTaskWrite(ws, json, error, errorField);
-			if (td.agentSessionId.length)
-			{
-				import std.algorithm : filter, startsWith;
-				import std.array : array;
-
-				auto isolationFields = changed.filter!(field => field.startsWith("isolate_")).array;
-				if (isolationFields.length)
-				{
-					// The isolation controls render their field errors together.
-					errorField = isolationFields[0];
-					auto context = taskSessionRunner.taskNativeHistoryContext(td);
-					context.isolation = TaskIsolationOverrides(json.overrides);
-					error = validateHistoryProfile(tid, context, isolationFields);
-					if (error.length)
-						return finishTaskWrite(ws, json, error, errorField);
-				}
-			}
-			if (alive)
-			{
-				import std.algorithm : canFind;
-
-				auto modelChanged = changed.canFind("model_class");
-				if (modelChanged)
-					change.model = next.model;
-				if (modelChanged || changed.canFind("effort"))
-					change.effort = next.effort;
-				assert(!change.model.isNull || !change.effort.isNull);
-			}
-		}
-		catch (Exception e)
-			return finishTaskWrite(ws, json, e.msg, errorField);
-
-		if (!alive)
-			return persist();
-
-		liveModelWrites[tid] = true;
-		void rejectSwitch(Exception e)
-		{
-			liveModelWrites.remove(tid);
-			finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null);
-		}
-		Promise!void switched;
-		try
-			switched = session.setModel(change);
-		catch (Exception e)
-			return rejectSwitch(e);
-		switched.then(() {
-			liveModelWrites.remove(tid);
-			persist();
-		}, &rejectSwitch).except(&failFast).ignoreResult();
-	}
-
-	private void handleRequestTaskSettingsMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		try
-		{
-			auto td = json.tid in tasks;
-			enforce(td !is null, "Task does not exist");
-			auto agent = taskAgent(td).require();
-			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-			auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-			auto typeDef = types.byName(td.taskType);
-			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
-			auto ep = entryPoints.byName(td.entryPoint);
-			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
-			auto defaults = taskSettings.resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
-				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
-				taskTypeCatalog.promptSearchPath(td.projectPath));
-			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
-				task_types: taskTypeChangeChoice(td), defaults: defaults, overrides: td.overrides)).representation));
-		}
-		catch (Exception e)
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
 	}
 
 	private void handleRequestTaskPromptsMsg(WebSocketAdapter ws, WsMessage json)
@@ -3913,30 +3777,6 @@ class App
 		auto content = json.content.json;
 		bool archived = content.length && content[0] == '"' && jsonParse!string(content) == "true";
 		archiveManager.handleSetArchived(ws, json.tid, archived);
-	}
-
-	package(cydo.server) void handleSetTaskTitleMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		auto td = tid in tasks;
-		if (td is null)
-			return finishTaskWrite(ws, json, "Task does not exist");
-
-		const isDraft = td.status == TaskStatus.pending;
-		string title;
-		if (auto error = validateUserTitle(json.title, isDraft, title))
-			return finishTaskWrite(ws, json, error, "title");
-
-		if (title == td.title)
-			return finishTaskWrite(ws, json);
-
-		derivedTextJobs.cancelTitleGeneration(tid);
-		if (isDraft && title.length == 0)
-			td.titleGenDone = false;
-		td.title = title;
-		persistence.setTitle(tid, title);
-		broadcastTitleUpdate(tid, title);
-		finishTaskWrite(ws, json);
 	}
 
 	private void handleSuggestionFeedbackMsg(WebSocketAdapter ws, WsMessage json)

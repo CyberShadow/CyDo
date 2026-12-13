@@ -183,7 +183,7 @@ import cydo.server.app_test_support;
 		auto request = WsMessage(type: "set_task_title", tid: fixture.tid,
 			title: " Provisional title ", correlation_id: "same-title");
 		fixture.socket.sent = null;
-		fixture.app.handleSetTaskTitleMsg(fixture.socket, request);
+		fixture.app.taskSettings.setTaskTitle(fixture.socket, request);
 		assert(fixture.socket.sent.length == 1);
 		assertTaskWriteResult(fixture.socket.sent[0], request);
 		assert(td.titleGenHandle is pending && !td.titleGenDone);
@@ -1152,7 +1152,7 @@ unittest
 			session.gate.reject(new Exception("model denied by CLI"));
 		drainNextTicks();
 
-		assert(tid !in app.liveModelWrites);
+		assert(!app.taskSettings.modelChangeInProgress(tid));
 
 		if (success)
 		{
@@ -1613,11 +1613,11 @@ unittest
 			model_class: Nullable!string("live-model")));
 
 	app.handleWsMessage(fixture.socket, toJson(request));
-	assert(tid in app.liveModelWrites);
+	assert(app.taskSettings.modelChangeInProgress(tid));
 	session.deliverServerExit(1);
 	session.gate.reject(new Exception("Claude exited before answering"));
 	drainNextTicks();
-	assert(tid !in app.liveModelWrites && fixture.socket.sent.length == 1);
+	assert(!app.taskSettings.modelChangeInProgress(tid) && fixture.socket.sent.length == 1);
 	assertTaskWriteResult(fixture.socket.sent[0], request, "Claude exited before answering");
 	assert(app.tasks[tid].overrides == TaskOverrides.init);
 	request.correlation_id = "dead-model";

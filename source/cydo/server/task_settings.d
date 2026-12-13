@@ -2,24 +2,32 @@ module cydo.server.task_settings;
 
 import std.array : join;
 import std.exception : enforce;
-import std.string : strip;
+import std.string : representation, strip;
+
+import ae.net.http.websocket : WebSocketAdapter;
+import ae.sys.data : Data;
+import ae.utils.json : toJson;
+import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : normalizeClaudeEffort;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, agentMembers, isPoolName,
 	viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
-	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent;
-import cydo.agent.session : betweenTurnsRejection;
+	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, displayNameForDriver;
+import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
 	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
-	resolveSystemPromptSource, singletonsOfferedTo;
+	resolveSystemPromptSource, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : TaskOverrides, TaskSettingsDefaults;
+import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
+	TaskStatus, TaskTypeChangeChoice, WsMessage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort;
 import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
 import cydo.runtime.launch.types : ResolvedSandbox, TaskIsolationOverrides;
 import cydo.server.runtime_state : RuntimeState;
+import cydo.server.task_list : TaskList;
 import cydo.web.snapshots : TaskSettingsDefaultsScope;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, resolveCheckedTaskSandboxPolicy,
 	resolveTaskSandboxPolicy, validateTaskReadOnly;
 
@@ -28,7 +36,6 @@ version (unittest)
 	import ae.utils.json : jsonParse;
 	import cydo.agent.resolver : resolveTaskAgentName;
 	import cydo.domain.task_types.definition : WorktreeMode;
-	import cydo.protocol : TaskStatus;
 	import cydo.runtime.config : AgentConfig;
 }
 
@@ -37,17 +44,30 @@ package(cydo):
 struct TaskSettingsHost
 {
 	RuntimeState runtimeState;
+	TaskList taskList;
 	TaskAgent delegate(const TaskData* task) taskAgent;
 	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
 	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 	string[] delegate(string projectPath) promptSearchPath;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) outputPath;
+	TaskData* delegate(int tid) getTask;
+	Agent delegate(int tid) agentForTask;
+	AgentSession delegate(int tid) sessionForTask;
+	ConfiguredNativeHistoryContext delegate(const TaskData* td) taskNativeHistoryContext;
+	string delegate(int tid, ConfiguredNativeHistoryContext context, string[] isolationFields) validateHistoryProfile;
+	void delegate(int tid, TaskOverrides overrides) persistTaskOverrides;
+	void delegate(int tid) cancelTitleGeneration;
+	void delegate(int tid, string title) persistTitle;
+	void delegate(int tid, string title) broadcastTitleUpdate;
+	void delegate(WebSocketAdapter ws, WsMessage json, string error, string errorField, string notice) finishTaskWrite;
+	void delegate(Exception e) failFast;
 }
 
 final class TaskSettings
 {
 	private TaskSettingsHost host;
+	private bool[int] liveModelWrites;
 
 	this(TaskSettingsHost host)
 	{
@@ -210,9 +230,181 @@ final class TaskSettings
 		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
 			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace), errorField);
 	}
+
+	void setTaskOverrides(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = host.getTask(tid);
+		if (td is null)
+			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
+
+		auto changed = changedTaskOverrides(td.overrides, json.overrides);
+		if (tid in liveModelWrites)
+			return host.finishTaskWrite(ws, json, "A model change is already in progress",
+				changed.length == 1 ? changed[0] : null, null);
+		if (changed.length == 0)
+			return host.finishTaskWrite(ws, json, null, null, null);
+
+		void persist()
+		{
+			host.getTask(tid).overrides = json.overrides;
+			host.persistTaskOverrides(tid, json.overrides);
+			host.taskList.broadcastTaskUpdate(tid);
+			host.finishTaskWrite(ws, json, null, null, null);
+		}
+
+		auto session = host.sessionForTask(tid);
+		auto alive = session !is null && session.alive;
+		string errorField;
+		ModelChange change;
+		try
+		{
+			if (alive)
+			{
+				auto agent = host.agentForTask(tid);
+				auto error = validateLiveOverrideChange(changed, agent.supportsLiveModelChange,
+					td.browserSubmissionInFlight,
+					displayNameForDriver(agent.driver), &errorField);
+				if (error.length > 0)
+					return host.finishTaskWrite(ws, json, error, errorField, null);
+			}
+
+			ModelSpec next;
+			auto error = validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
+			if (error.length > 0)
+				return host.finishTaskWrite(ws, json, error, errorField, null);
+			if (td.agentSessionId.length)
+			{
+				import std.algorithm : filter, startsWith;
+				import std.array : array;
+
+				auto isolationFields = changed.filter!(field => field.startsWith("isolate_")).array;
+				if (isolationFields.length)
+				{
+					// The isolation controls render their field errors together.
+					errorField = isolationFields[0];
+					auto context = host.taskNativeHistoryContext(td);
+					context.isolation = TaskIsolationOverrides(json.overrides);
+					error = host.validateHistoryProfile(tid, context, isolationFields);
+					if (error.length)
+						return host.finishTaskWrite(ws, json, error, errorField, null);
+				}
+			}
+			if (alive)
+			{
+				import std.algorithm : canFind;
+
+				auto modelChanged = changed.canFind("model_class");
+				if (modelChanged)
+					change.model = next.model;
+				if (modelChanged || changed.canFind("effort"))
+					change.effort = next.effort;
+				assert(!change.model.isNull || !change.effort.isNull);
+			}
+		}
+		catch (Exception e)
+			return host.finishTaskWrite(ws, json, e.msg, errorField, null);
+
+		if (!alive)
+			return persist();
+
+		liveModelWrites[tid] = true;
+		void rejectSwitch(Exception e)
+		{
+			liveModelWrites.remove(tid);
+			host.finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
+		}
+		Promise!void switched;
+		try
+			switched = session.setModel(change);
+		catch (Exception e)
+			return rejectSwitch(e);
+		switched.then(() {
+			liveModelWrites.remove(tid);
+			persist();
+		}, &rejectSwitch).except(host.failFast).ignoreResult();
+	}
+
+	void setTaskTitle(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = host.getTask(tid);
+		if (td is null)
+			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
+
+		const isDraft = td.status == TaskStatus.pending;
+		string title;
+		if (auto error = validateUserTitle(json.title, isDraft, title))
+			return host.finishTaskWrite(ws, json, error, "title", null);
+
+		if (title == td.title)
+			return host.finishTaskWrite(ws, json, null, null, null);
+
+		host.cancelTitleGeneration(tid);
+		if (isDraft && title.length == 0)
+			td.titleGenDone = false;
+		td.title = title;
+		host.persistTitle(tid, title);
+		host.broadcastTitleUpdate(tid, title);
+		host.finishTaskWrite(ws, json, null, null, null);
+	}
+
+	void requestTaskSettings(WebSocketAdapter ws, WsMessage json)
+	{
+		try
+		{
+			auto td = host.getTask(json.tid);
+			enforce(td !is null, "Task does not exist");
+			auto agent = host.taskAgent(td).require();
+			auto entryPoints = host.entryPointsForProject(td.projectPath);
+			auto types = host.taskTypesForProject(td.projectPath);
+			auto typeDef = types.byName(td.taskType);
+			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
+			auto ep = entryPoints.byName(td.entryPoint);
+			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
+			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
+				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
+				host.promptSearchPath(td.projectPath));
+			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
+				task_types: taskTypeChangeChoice(td), defaults: defaults, overrides: td.overrides)).representation));
+		}
+		catch (Exception e)
+			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
+	}
+
+	private TaskTypeChangeChoice taskTypeChangeChoice(const TaskData* td)
+	{
+		TaskTypeChangeChoice choice;
+		if (!td.firstSubmissionAccepted)
+			return choice;
+		auto types = host.taskTypesForProject(td.projectPath);
+		auto entries = host.entryPointsForProject(td.projectPath);
+		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree);
+		choice.refusal = taskTypeChangeAgentRefusal(td);
+		return choice;
+	}
+
+	// Sub-unit B privatizes this once the remaining App callers move.
+	package(cydo.server) string taskTypeChangeAgentRefusal(const TaskData* td)
+	{
+		auto members = agentMembers(config, td.agentName);
+		if (members is null)
+			return "Agent '" ~ td.agentName
+				~ "' is no longer configured; CyDo can't tell whether it can take a new system prompt";
+		auto selected = host.taskAgent(td);
+		if (selected.name.state == TaskAgentState.boundPool)
+			return selected.name.unavailable;
+		foreach (member; members)
+			if (!host.runtimeState.tryAgentByName(member).supportsDeveloperPrompt)
+				return "Agent '" ~ member
+					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
+		return null;
+	}
+
+	version (unittest) bool modelChangeInProgress(int tid) const => (tid in liveModelWrites) !is null;
 }
 
-package(cydo.server) string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
+private string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
 {
 	import std.traits : FieldNameTuple;
 
@@ -663,4 +855,177 @@ unittest
 	assert(validateLiveOverrideChange(["effort"], true, true,
 		"Claude", &field).canFind("Model can be switched between turns"));
 	assert(field == "effort");
+}
+
+unittest // Title writes validate, skip unchanged titles, and publish changes in order.
+{
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	enum tid = 1;
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, null, null);
+	auto task = tid in tasks;
+	task.title = "Original";
+	task.titleGenDone = true;
+
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected();
+	string[] calls;
+	string expectedError, expectedField, expectedTitle;
+	WsMessage request;
+	auto settings = new TaskSettings(TaskSettingsHost(
+		getTask: id => id in tasks,
+		cancelTitleGeneration: (id) {
+			assert(id == tid);
+			calls ~= "cancel";
+		},
+		persistTitle: (id, title) {
+			assert(id == tid && title == expectedTitle && task.title == title);
+			calls ~= "persist";
+		},
+		broadcastTitleUpdate: (id, title) {
+			assert(id == tid && title == expectedTitle && task.title == title);
+			calls ~= "broadcast";
+		},
+		finishTaskWrite: (ws, json, error, field, notice) {
+			assert(ws is socket && json.tid == request.tid);
+			assert(json.type == request.type && json.correlation_id == request.correlation_id);
+			assert(error == expectedError && field == expectedField && notice.length == 0);
+			calls ~= "finish";
+		},
+	));
+
+	void setTitle(int id, string title, string result, string[] expectedCalls,
+		string error = null, string field = null)
+	{
+		request = WsMessage(type: "set_task_title", tid: id, title: title, correlation_id: "title-write");
+		expectedTitle = result;
+		expectedError = error;
+		expectedField = field;
+		calls = null;
+		settings.setTaskTitle(socket, request);
+		assert(calls == expectedCalls);
+		assert(task.title == result);
+	}
+
+	setTitle(tid + 1, "Other", "Original", ["finish"], "Task does not exist");
+	setTitle(tid, " Original ", "Original", ["finish"]);
+	assert(task.titleGenDone);
+	setTitle(tid, " Updated ", "Updated", ["cancel", "persist", "broadcast", "finish"]);
+	setTitle(tid, "two\nlines", "Updated", ["finish"],
+		"Title must be a single line without control characters", "title");
+	assert(task.titleGenDone);
+	setTitle(tid, "", "", ["cancel", "persist", "broadcast", "finish"]);
+	assert(!task.titleGenDone);
+}
+
+unittest // Draft model overrides persist in order without a live session.
+{
+	import std.file : write;
+	import std.json : parseJSON;
+
+	import cydo.agent.resolver : testTaskAgent;
+	import cydo.foundation.testing : TestDir;
+	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.protocol : TaskCapabilities;
+	import cydo.runtime.config : configPath;
+	import cydo.server.config_resolution : loadRuntimeConfig;
+	import cydo.server.runtime_state : RuntimeStateHost;
+	import cydo.server.task_list : TaskLaunchAvailability, TaskListHost;
+	import cydo.workflow.discovery.service : NativeSessionOwners;
+
+	auto scratch = TestDir("task-settings-overrides");
+	write(configPath(scratch.path), "workspaces: {}\n"
+		~ "agents: {claude: {driver: claude}}\n");
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost(wireAgentTools: (Agent) {}));
+	state.testConfig = loadRuntimeConfig(scratch.path);
+	auto agent = state.tryAgentByName("claude");
+	assert(agent !is null);
+
+	enum tid = 1;
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, null, scratch.path);
+	auto task = tid in tasks;
+	task.taskType = "blank";
+	task.agentName = "claude";
+	auto replacement = jsonParse!TaskOverrides(`{"model_class":"small"}`);
+
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected();
+	string[] calls;
+	size_t taskLookups, sessionLookups, validationCalls;
+	TaskSettings settings;
+	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "override-write");
+	auto taskList = new TaskList(TaskListHost(
+		getTask: id => id in tasks,
+		forEachTask: (scope void delegate(ref TaskData) visit) {
+			foreach (ref td; tasks)
+				visit(td);
+		},
+		taskAlive: (int) => false,
+		taskCanKill: (int, out string) => false,
+		pauseUnavailable: (const TaskData*) => string.init,
+		onTaskUpdatePublished: (int) {},
+		tryEffectiveCwd: (const TaskData* td) => td.projectPath,
+		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
+		usageAgent: (int) => string.init,
+		usageModel: (int) => string.init,
+		draftImageSequence: () => 0L,
+		launchAvailability: (ref const TaskData, scope const(NativeSessionOwners)*) =>
+			TaskLaunchAvailability.init,
+		broadcastExcept: (excluded, payload) {
+			auto frame = parseJSON(cast(string) payload.toGC());
+			assert(excluded is null && frame["type"].str == "task_updated");
+			assert(frame["task"]["tid"].integer == tid && task.overrides == replacement);
+			assert(!settings.modelChangeInProgress(tid));
+			calls ~= "broadcast";
+		},
+	));
+	settings = new TaskSettings(TaskSettingsHost(
+		runtimeState: state,
+		taskList: taskList,
+		getTask: (id) {
+			++taskLookups;
+			return id in tasks;
+		},
+		taskAgent: (td) {
+			assert(td is task);
+			assert(!settings.modelChangeInProgress(tid));
+			++validationCalls;
+			return testTaskAgent(td.agentName, agent);
+		},
+		taskTypesForProject: path => [TaskTypeDef(name: "blank")],
+		entryPointsForProject: path => (UserEntryPointDef[]).init,
+		promptSearchPath: path => (string[]).init,
+		sessionForTask: (id) {
+			assert(id == tid && !settings.modelChangeInProgress(tid));
+			++sessionLookups;
+			return AgentSession.init;
+		},
+		persistTaskOverrides: (id, overrides) {
+			assert(id == tid && overrides == replacement && task.overrides == replacement);
+			assert(!settings.modelChangeInProgress(tid));
+			calls ~= "persist";
+		},
+		finishTaskWrite: (ws, json, error, field, notice) {
+			assert(ws is socket && json.tid == tid);
+			assert(json.type == request.type && json.correlation_id == request.correlation_id);
+			assert(error.length == 0 && field.length == 0 && notice.length == 0, error);
+			assert(!settings.modelChangeInProgress(tid));
+			calls ~= "finish";
+		},
+	));
+
+	assert(!settings.modelChangeInProgress(tid));
+	settings.setTaskOverrides(socket, request);
+	assert(calls == ["finish"] && task.overrides == request.overrides);
+	assert(taskLookups == 1 && sessionLookups == 0);
+	assert(validationCalls == 0 && !settings.modelChangeInProgress(tid));
+
+	calls = null;
+	request.overrides = replacement;
+	settings.setTaskOverrides(socket, request);
+	assert(calls == ["persist", "broadcast", "finish"]);
+	assert(task.overrides == replacement);
+	assert(validationCalls == 1 && !settings.modelChangeInProgress(tid));
 }
