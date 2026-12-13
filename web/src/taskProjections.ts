@@ -476,7 +476,6 @@ export function composer(task: TaskState) {
     serverDraft: task.serverDraft,
     serverDraftImages: task.serverDraftImages,
     status: task.status,
-    suggestions: task.suggestions,
     uuid: task.uuid,
     askToolUseId: ask?.toolUseId,
     askQuestions: ask?.questions,

@@ -15,7 +15,11 @@ import {
   type DraftImageUploads,
 } from "../draftImageUploads";
 import { DraftImageUploadRefused } from "../draftImages";
-import { DevModeContext } from "../devMode";
+import {
+  createSuggestionChipStore,
+  SuggestionChip,
+  SuggestionChipContext,
+} from "./SuggestionChip";
 import * as imageSniff from "../imageSniff";
 import { outbox } from "../outbox";
 import type {
@@ -750,25 +754,29 @@ it("names every refused file in a mixed selection after the valid image loads", 
 });
 
 it("clears a refusal when sending a text-only suggestion", async () => {
-  const onSend = vi.fn();
+  const onSend = vi.fn(() => true);
+  const chipStore = createSuggestionChipStore();
   const suggestion = "Describe the project";
   void act(() => {
     render(
-      <InputBox
-        heicConversion={unavailable}
-        getHeicConversion={() => unavailable}
-        disabled={false}
-        isProcessing={false}
-        onInterrupt={() => {}}
-        sessionId="session"
-        recoveredDrafts={[]}
-        ordinaryDraftStore={createOrdinaryDraftStore()}
-        draftImageUploads={draftImageUploads}
-        tid={tid}
-        serverDraftImages={{ images: [draftImage], seq: 1 }}
-        onSend={onSend}
-        suggestions={[suggestion]}
-      />,
+      <SuggestionChipContext.Provider value={chipStore}>
+        <SuggestionChip body={suggestion}>{suggestion}</SuggestionChip>
+        <InputBox
+          heicConversion={unavailable}
+          getHeicConversion={() => unavailable}
+          disabled={false}
+          isProcessing={false}
+          onInterrupt={() => {}}
+          sessionId="session"
+          recoveredDrafts={[]}
+          ordinaryDraftStore={createOrdinaryDraftStore()}
+          draftImageUploads={draftImageUploads}
+          tid={tid}
+          serverDraftImages={{ images: [draftImage], seq: 1 }}
+          onSend={onSend}
+          canActivateSuggestion={() => true}
+        />
+      </SuggestionChipContext.Provider>,
       container,
     );
   });
@@ -779,7 +787,7 @@ it("clears a refusal when sending a text-only suggestion", async () => {
   expect(previews()).toHaveLength(1);
 
   void act(() => {
-    container.querySelector<HTMLButtonElement>(".btn-suggestion")!.click();
+    container.querySelector<HTMLElement>(".suggestion-chip")!.click();
   });
 
   expect(onSend.mock.calls).toEqual([[suggestion]]);
@@ -1360,90 +1368,6 @@ it("keeps a published refusal when returning to its editor with a different rese
   expect(status()).toBeNull();
   mount("controlled", a);
   expect(status()?.textContent).toContain("photo.heic");
-});
-
-function mountSuggestionFlag(
-  devMode: boolean,
-  traceId: string | undefined,
-  onSuggestionFeedback = vi.fn(),
-) {
-  void act(() => {
-    render(
-      <DevModeContext.Provider value={devMode}>
-        <InputBox
-          heicConversion={unavailable}
-          getHeicConversion={() => unavailable}
-          disabled={false}
-          isProcessing={false}
-          onInterrupt={() => {}}
-          sessionId="session"
-          recoveredDrafts={[]}
-          ordinaryDraftStore={createOrdinaryDraftStore()}
-          draftImageUploads={draftImageUploads}
-          onSend={() => true}
-          suggestions={["Describe the project", "Review the changes"]}
-          suggestionsTraceId={traceId}
-          onSuggestionFeedback={onSuggestionFeedback}
-        />
-      </DevModeContext.Provider>,
-      container,
-    );
-  });
-}
-
-const suggestionFlag = () =>
-  container.querySelector<HTMLButtonElement>(".btn-suggestion-flag")!;
-
-it.each([
-  { devMode: false, traceId: "trace-1", reason: "dev mode is off" },
-  { devMode: true, traceId: undefined, reason: "the trace ID is absent" },
-])("hides suggestion feedback when $reason", ({ devMode, traceId }) => {
-  mountSuggestionFlag(devMode, traceId);
-  expect(suggestionFlag()).toBeNull();
-  expect(container.querySelectorAll(".btn-suggestion")).toHaveLength(2);
-});
-
-it("renders one feedback button alongside the suggestions", () => {
-  mountSuggestionFlag(true, "trace-1");
-  expect(container.querySelectorAll(".btn-suggestion-flag")).toHaveLength(1);
-  expect(container.querySelectorAll(".btn-suggestion")).toHaveLength(2);
-  expect(suggestionFlag().disabled).toBe(false);
-});
-
-it("leaves the feedback button enabled when the prompt is cancelled", async () => {
-  const prompt = vi.spyOn(window, "prompt").mockReturnValue(null);
-  const onFeedback = vi.fn();
-  mountSuggestionFlag(true, "trace-1", onFeedback);
-  await act(() => {
-    suggestionFlag().click();
-  });
-  expect(prompt).toHaveBeenCalledOnce();
-  expect(onFeedback).not.toHaveBeenCalled();
-  expect(suggestionFlag().disabled).toBe(false);
-});
-
-it.each(["note", ""])("submits a feedback note of %j once", async (note) => {
-  vi.spyOn(window, "prompt").mockReturnValue(note);
-  const onFeedback = vi.fn();
-  mountSuggestionFlag(true, "trace-1", onFeedback);
-  await act(() => {
-    suggestionFlag().click();
-  });
-  expect(onFeedback).toHaveBeenCalledExactlyOnceWith("trace-1", note);
-  expect(suggestionFlag().disabled).toBe(true);
-});
-
-it("enables feedback again when a new suggestion trace is shown", async () => {
-  vi.spyOn(window, "prompt").mockReturnValue("note");
-  const onFeedback = vi.fn();
-  mountSuggestionFlag(true, "trace-1", onFeedback);
-  await act(() => {
-    suggestionFlag().click();
-  });
-  expect(suggestionFlag().disabled).toBe(true);
-
-  mountSuggestionFlag(true, "trace-2", onFeedback);
-  expect(suggestionFlag().disabled).toBe(false);
 });
 
 it("keeps a peer's accepted image hidden before the local server list catches up", async () => {

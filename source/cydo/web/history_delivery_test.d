@@ -404,6 +404,8 @@ unittest
 		hub.unsubscribeAll(fixture.tid);
 		hub.broadcast(toJson(TaskReloadMessage(tid: fixture.tid, reason: TaskReloadReason.exit)));
 	};
+	fixture.pipeline.host_.lastHistoryDelivery = &hub.lastHistoryDelivery;
+	fixture.pipeline.host_.recordHistoryDelivery = &hub.recordHistoryDelivery;
 	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
 
 	auto oldEvents = new TranslatedEvent[140];

@@ -3967,6 +3967,35 @@ unittest
 	assert(ws.sent.length == 4 && fixture.task.history.rawAt(0) == "fresh");
 }
 
+@("History replay subscribes before notifying the host of the subscription")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
+	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	string[] calls;
+	fixture.pipeline.host_.subscribe = (WebSocketAdapter socket, int tid, Nullable!HistoryOperations) {
+		assert(socket is ws && tid == fixture.tid);
+		calls ~= "subscribe";
+	};
+	fixture.pipeline.host_.onHistorySubscribed = (int tid) {
+		assert(tid == fixture.tid);
+		calls ~= "onHistorySubscribed";
+	};
+
+	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
+	assert(fixture.reads.length == 1);
+	fixture.reads[0].fulfill(DriverHistory(
+		[TranslatedEvent(`{"type":"turn/stop"}`, "replayed")], 1));
+	drainNextTicks();
+	assert(calls == ["subscribe", "onHistorySubscribed"]);
+}
+
 // A continuation that resets the store leaves the next one waiting for the
 // next load.
 unittest

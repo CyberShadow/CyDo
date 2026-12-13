@@ -229,7 +229,7 @@ unittest
 			setRelationType: &db.setRelationType,
 			setTitle: &db.setTitle,
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus, TaskNotificationChange) {},
-			generateSuggestions: (int) { ++resumes; },
+			generatePostUndoSuggestions: (int) { ++resumes; },
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 			nativeSessionState: (int) => runner.writableSession(tid) is null
 				? NativeSessionState.dead : ordering == Ordering.endBeforeUndo

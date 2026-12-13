@@ -1568,7 +1568,7 @@ enum WsRequestType : string
 	set_archived = "set_archived",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
-	suggestion_feedback = "suggestion_feedback",
+	@WireSemantics("Records an accepted send against a dev-mode suggestion trace. note is the sent text. chip_text is the exact Markdown body, required and nonblank for click, fill and drag, and absent for typed.")
 	suggestion_outcome = "suggestion_outcome",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
@@ -1654,7 +1654,7 @@ struct WsMessage
 	string correlation_id;
 	string tool_use_id;
 	string trace_id;
-	int chip_index = -1;
+	@JSONOptional Nullable!string chip_text;
 	@JSONOptional Nullable!SuggestionOutcomeAction action;
 	string note;
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
@@ -2051,12 +2051,12 @@ struct TitleUpdateMessage
 	string title;
 }
 
-struct SuggestionsUpdateMessage
+@WireSemantics("Dev-mode trace ID emitted when the input files are ready, before the one-shot starts. Replayed on history subscription.")
+struct SuggestionTraceMessage
 {
-	string type = "suggestions_update";
+	string type = "suggestion_trace";
 	int tid;
-	string[] suggestions;
-	@JSONOptional string trace_id;
+	string trace_id;
 }
 
 struct HistoryOperationsMessage

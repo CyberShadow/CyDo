@@ -837,7 +837,7 @@ it("renders formatted nested suggestions as prose under a live parent", () => {
   task.blocks.set(child.itemId, child);
   const store = createSuggestionChipStore();
   const activate = vi.fn();
-  store.setActions({ enabled: true, activate });
+  store.setActions({ enabled: true, activate, drag: () => {} });
   const result = document.createElement("div");
   result.innerHTML = renderToString(
     withTaskLinks(

@@ -219,11 +219,11 @@ it("maps browse-only status on the first snapshot and on later updates", () => {
   expect(restricted.browseOnly).toBe(true);
 });
 
-it("invalidates empty loaded history when a task becomes resumable and clears suggestions when processing starts", () => {
+it("invalidates empty loaded history when a task becomes resumable and clears the suggestion trace when processing starts", () => {
   const previous = {
     ...makeTaskState(tid),
     historyLoaded: true,
-    suggestions: { items: ["Continue"] },
+    suggestionTraceId: "trace-1",
   };
   expect(
     taskStateFromEntry(
@@ -237,7 +237,7 @@ it("invalidates empty loaded history when a task becomes resumable and clears su
     resumable: true,
     historyLoaded: false,
     isProcessing: true,
-    suggestions: undefined,
+    suggestionTraceId: undefined,
   });
 });
 
@@ -289,8 +289,8 @@ it.each<{ frame: TaskFrame; expected: Partial<TaskState> }>([
     expected: { title: "New title" },
   },
   {
-    frame: { type: "suggestions_update", tid, suggestions: ["Continue"] },
-    expected: { suggestions: { items: ["Continue"] } },
+    frame: { type: "suggestion_trace", tid, trace_id: "trace-1" },
+    expected: { suggestionTraceId: "trace-1" },
   },
   {
     frame: {

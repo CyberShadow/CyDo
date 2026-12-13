@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { waitForShadowOutput } from "../lib/suggestion-trace";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { killTask } from "../lib/session-lifecycle";
@@ -63,6 +64,7 @@ async function runSessionCycle(
   client: HarnessClient,
   agentType: string,
   backendPid: number,
+  dataHome: string,
   reply: string,
 ) {
   const previousChildren = new Set(backendChildren(backendPid));
@@ -74,9 +76,7 @@ async function runSessionCycle(
   // master fd-leak.spec.ts:74
   // master fd-leak.spec.ts:118
   await expect(assistantText(view, reply)).toBeVisible();
-  // master fd-leak.spec.ts:77
-  // master fd-leak.spec.ts:121
-  await expect(view.locator(".suggestions")).toBeVisible();
+  await waitForShadowOutput(client, tid, dataHome);
   const beforeKill = client.frames.length;
   // master fd-leak.spec.ts:81
   // master fd-leak.spec.ts:124
@@ -108,7 +108,7 @@ harnessTest(
     const fdBefore = getFdCount(backend.pid);
     const fdDetailsBefore = getFdDetails(backend.pid);
 
-    await runSessionCycle(client, agentType, backend.pid, "fd-leak-test");
+    await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, "fd-leak-test");
     await waitForFdStabilization(backend.pid);
 
     const fdAfter = getFdCount(backend.pid);
@@ -141,7 +141,7 @@ harnessTest(
     const fdCounts: number[] = [fdBaseline];
 
     for (let i = 0; i < cycles; i++) {
-      await runSessionCycle(client, agentType, backend.pid, `cycle-${i}`);
+      await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, `cycle-${i}`);
       await waitForFdStabilization(backend.pid);
 
       const fdNow = getFdCount(backend.pid);

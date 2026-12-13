@@ -2996,16 +2996,26 @@ it.each([false, true])(
     const traceId = "2026-11-28T12:00:00-7-1234abcd";
     await flushPublication(() => {
       publishServerStatus({}, true);
-      connection.onControlMessage({
-        type: "suggestions_update",
+      deliver(
         tid,
-        suggestions: [text],
+        {
+          type: "item/started",
+          item_type: "text",
+          item_id: "suggested-reply",
+          text: `Try <suggestion>${text}</suggestion>.`,
+        },
+        1,
+      );
+      deliver(tid, { type: "item/completed", item_id: "suggested-reply" }, 2);
+      connection.onControlMessage({
+        type: "suggestion_trace",
+        tid,
         trace_id: traceId,
       });
     });
     await act(() => {
       pane(tid)!
-        .querySelector(".btn-suggestion")!
+        .querySelector(".suggestion-chip")!
         .dispatchEvent(
           new MouseEvent("click", { bubbles: true, shiftKey: true }),
         );
@@ -3047,9 +3057,7 @@ it.each([false, true])(
     } else {
       expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
         tid,
-        traceId,
-        0,
-        "fill",
+        { traceId, action: "fill", chipText: text },
         text,
       );
     }

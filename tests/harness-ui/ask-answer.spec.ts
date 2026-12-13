@@ -58,8 +58,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
 
   // Wait for the parent's turn to complete (mock responds "Done." after seeing
   // the Task tool result). This ensures the session is in "alive" state before
-  // sending the follow-up, avoiding a race where suggestions render mid-turn
-  // and destabilize the send button layout.
+  // sending the follow-up.
   await expect(
     page
       .locator('[style*="display: contents"] .message-list')

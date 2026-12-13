@@ -1107,12 +1107,13 @@ private SuggestionContext buildSuggestionContext(bool separateFinalReply = true)
 		pendingAssistant = null;
 		static if (separateFinalReply)
 		{
+			auto tags = scanSuggestionTags(text);
+			text = tags.stripped;
 			if (awaitingFinalAssistant)
 			{
 				awaitingFinalAssistant = false;
-				auto tags = scanSuggestionTags(text);
 				result.inlineSuggestions = tags.extracted;
-				result.lastMessage = abbreviateFinalAssistant(tags.stripped, limits.finalAssistantLimit);
+				result.lastMessage = abbreviateFinalAssistant(text, limits.finalAssistantLimit);
 				return !budgetExhausted;
 			}
 		}

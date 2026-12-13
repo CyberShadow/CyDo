@@ -268,7 +268,8 @@ test("keeps the visible reply stationary while loading earlier history", async (
 test("keeps visible overview entries stationary while loading earlier history", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1000, height: 440 });
+  // Leave room to scroll 54 px with only the initial overview entries.
+  await page.setViewportSize({ width: 1000, height: 350 });
   const historyRequests = await holdHistoryRequests(page);
   await openWindow(page);
   const overview = page.getByRole("complementary", {

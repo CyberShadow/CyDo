@@ -485,7 +485,7 @@ export interface TaskState {
   /** Undo result output to display as a transient banner (null when not showing). */
   undoResult?: string | null;
   /** Auto-generated replies and the trace for the generation shown to the user. */
-  suggestions?: { items: string[]; traceId?: string };
+  suggestionTraceId?: string;
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;

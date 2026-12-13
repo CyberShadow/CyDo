@@ -288,7 +288,6 @@ export function useExportedTaskManager(): TaskManager {
     sendPermissionPromptResponse: noop,
     sendPermissionPromptCancelTimeout: noop,
     editMessage: noop,
-    sendSuggestionFeedback: noop,
     sendSuggestionOutcome: noop,
     editRawEvent: noop,
     draftRoute: null,

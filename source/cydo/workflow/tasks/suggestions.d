@@ -12,6 +12,7 @@ package(cydo) struct SuggestionPrompt
 {
 	string history;
 	string prompt;
+	string[] inlineSuggestions;
 }
 
 package(cydo) SuggestionPrompt buildSuggestionPrompt(string[] envelopes,
@@ -34,7 +35,7 @@ package(cydo) SuggestionPrompt buildSuggestionPrompt(string[] envelopes,
 	auto source = templateText;
 	enforce(source !is null, "Prompt file not found: " ~ suggestionTemplatePath);
 	return SuggestionPrompt(context.conversation, substituteVars(source,
-		["conversation": context.conversation, "last_message": context.lastMessage]));
+		["conversation": context.conversation, "last_message": context.lastMessage]), context.inlineSuggestions);
 }
 
 package(cydo) string[] parseSuggestionOutput(string result)
@@ -63,4 +64,24 @@ unittest
 	auto contextIndex = prompt.prompt.indexOf(prompt.history);
 	auto headingIndex = prompt.prompt.indexOf("Final assistant message:\n");
 	assert(contextIndex >= 0 && headingIndex > contextIndex && prompt.prompt.indexOf(body) > headingIndex);
+}
+
+@("Suggestion prompts strip assistant tags and collect options from the final reply")
+unittest
+{
+	import std.algorithm : canFind;
+
+	auto history = [
+		`{"event":{"type":"item/started","item_type":"user_message","text":"Quote <suggestion>user example</suggestion>."}}`,
+		`{"event":{"type":"turn/result","result":"Earlier: <suggestion>inspect logs</suggestion>."}}`,
+		`{"event":{"type":"item/started","item_type":"user_message","text":"What comes next?"}}`,
+		`{"event":{"type":"turn/result","result":"Now <suggestion>run tests</suggestion> or <suggestion>review results</suggestion>."}}`,
+	];
+	auto built = buildSuggestionPrompt(history, "{{conversation}}\nFinal assistant message:\n{{last_message}}");
+	assert(built.history.canFind("USER: Quote <suggestion>user example</suggestion>."), built.history);
+	assert(built.history.canFind("A: Earlier: inspect logs."), built.history);
+	assert(built.prompt.canFind("A: Earlier: inspect logs."), built.prompt);
+	assert(built.prompt.canFind("Final assistant message:\nNow run tests or review results."), built.prompt);
+	assert(!built.prompt.canFind("<suggestion>inspect logs", "<suggestion>run tests", "<suggestion>review results"), built.prompt);
+	assert(built.inlineSuggestions == ["run tests", "review results"]);
 }

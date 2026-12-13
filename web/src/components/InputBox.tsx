@@ -12,7 +12,7 @@ import {
   useMemo,
   useCallback,
 } from "preact/hooks";
-import type { DraftSaveTrigger, SuggestionOutcomeAction } from "../connection";
+import type { DraftSaveTrigger } from "../connection";
 import { useDevMode } from "../devMode";
 import { draftImageUrl, type PendingImage } from "../draftImages";
 import type { DraftImageUploads } from "../draftImageUploads";
@@ -35,6 +35,7 @@ import {
 import {
   normalizeTextareaValue,
   type DraftSuggestionOrigin,
+  type SuggestionOutcome,
   type OrdinaryDraftStore,
 } from "../ordinaryDraftStore";
 
@@ -68,15 +69,8 @@ interface OrdinaryProps extends CommonProps {
   serverDraft?: string;
   ordinaryDraftStore: OrdinaryDraftStore;
   onSaveDraft?: (text: string, trigger: DraftSaveTrigger) => boolean;
-  suggestions?: string[];
-  suggestionsTraceId?: string;
-  onSuggestionOutcome?: (
-    traceId: string,
-    chipIndex: number,
-    action: SuggestionOutcomeAction,
-    sentText: string,
-  ) => void;
-  onSuggestionFeedback?: (traceId: string, note: string) => void;
+  readSuggestionTraceId?: () => string | undefined;
+  onSuggestionOutcome?: (outcome: SuggestionOutcome, sentText: string) => void;
 }
 
 interface ControlledProps extends CommonProps {
@@ -593,13 +587,10 @@ function OrdinaryInputBox({
   insertTextRef,
   pasteTextRef,
   onEscape,
-  suggestions,
-  suggestionsTraceId,
-  onSuggestionFeedback,
+  readSuggestionTraceId,
   onSuggestionOutcome,
 }: OrdinaryProps) {
   const devMode = useDevMode();
-  const [flaggedTraceId, setFlaggedTraceId] = useState<string | null>(null);
   const [text, setText] = useState(
     () => ordinaryDraftStore.read(sessionId) ?? serverDraft ?? "",
   );
@@ -611,12 +602,7 @@ function OrdinaryInputBox({
     end: number;
     direction: HTMLTextAreaElement["selectionDirection"];
   } | null>(null);
-  const showingSuggestions =
-    !isProcessing && !text.trim() && !!suggestions?.length;
-  const visibleTraceId = useRef<string>();
-  visibleTraceId.current =
-    devMode && showingSuggestions ? suggestionsTraceId : undefined;
-  const pendingChipDrag = useRef<DraftSuggestionOrigin>();
+  const pendingChipDragText = useRef<string>();
   const draftActive = useRef(false);
 
   const saveDraftDebounced = useMemo(
@@ -715,7 +701,7 @@ function OrdinaryInputBox({
 
   useEffect(() => {
     const clearPendingChipDrag = () => {
-      pendingChipDrag.current = undefined;
+      pendingChipDragText.current = undefined;
     };
     // The browser can retarget dragend after inserting text removes the chip.
     window.addEventListener("dragend", clearPendingChipDrag, true);
@@ -726,29 +712,27 @@ function OrdinaryInputBox({
     };
   }, []);
 
-  const handleChange = (next: string, origin?: DraftSuggestionOrigin) => {
+  type ChipEdit = { chipText: string; action: "fill" | "drag" };
+  const draftStart = (chip?: ChipEdit): DraftSuggestionOrigin | undefined => {
+    const traceId = devMode ? readSuggestionTraceId?.() : undefined;
+    if (!traceId) return undefined;
+    return chip ? { traceId, ...chip } : { traceId, action: "typed" };
+  };
+  const handleChange = (next: string, chip?: ChipEdit) => {
     if (!draftActive.current || next === textRef.current) return;
-    let nextOrigin =
-      origin ?? ordinaryDraftStore.readSuggestionOrigin(sessionId);
-    if (!origin && !textRef.current.trim()) {
-      const traceId = visibleTraceId.current;
-      nextOrigin = traceId
-        ? { traceId, index: -1, action: "typed" }
-        : undefined;
-    }
-    ordinaryDraftStore.write(
-      sessionId,
-      next,
-      next.trim() ? nextOrigin : undefined,
-    );
+    ordinaryDraftStore.edit(sessionId, next, draftStart(chip));
     saveDraftDebounced("edit");
   };
+  const changeDraft = useRef(handleChange);
+  changeDraft.current = handleChange;
 
   useEffect(() => {
     if (!insertTextRef) return;
     insertTextRef.current = (quoted: string) => {
       const previous = textRef.current;
-      handleChange(previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted);
+      changeDraft.current(
+        previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted,
+      );
       textareaRef.current?.focus();
       requestAnimationFrame(() => {
         if (textareaRef.current)
@@ -767,7 +751,9 @@ function OrdinaryInputBox({
       const start = textarea?.selectionStart ?? 0;
       const end = textarea?.selectionEnd ?? 0;
       const previous = textRef.current;
-      handleChange(previous.slice(0, start) + pasted + previous.slice(end));
+      changeDraft.current(
+        previous.slice(0, start) + pasted + previous.slice(end),
+      );
       requestAnimationFrame(() => {
         if (textarea) {
           const position = start + pasted.length;
@@ -866,10 +852,15 @@ function OrdinaryInputBox({
     )
       return;
     if (fill) {
-      handleChange(suggestion);
+      changeDraft.current(suggestion, { chipText: suggestion, action: "fill" });
       textareaRef.current?.focus();
     } else {
-      sendMessage(suggestion);
+      const traceId = devMode ? readSuggestionTraceId?.() : undefined;
+      if (sendMessage(suggestion) && traceId)
+        onSuggestionOutcome?.(
+          { traceId, chipText: suggestion, action: "click" },
+          suggestion,
+        );
     }
   };
   const inlineAction = useRef(activateInlineSuggestion);
@@ -879,6 +870,9 @@ function OrdinaryInputBox({
       enabled: inlineEnabled,
       activate: (suggestion, fill) => {
         inlineAction.current(suggestion, fill);
+      },
+      drag: (chipText) => {
+        pendingChipDragText.current = chipText;
       },
     });
   }, [inlineEnabled, inlineSuggestions]);
@@ -905,14 +899,8 @@ function OrdinaryInputBox({
       images.length > 0 ? images : undefined,
     );
     if (!accepted && origin)
-      ordinaryDraftStore.write(sessionId, textRef.current, origin);
-    if (accepted && devMode && origin)
-      onSuggestionOutcome?.(
-        origin.traceId,
-        origin.index,
-        origin.action,
-        trimmed,
-      );
+      ordinaryDraftStore.restoreSuggestionOrigin(sessionId, origin);
+    if (accepted && devMode && origin) onSuggestionOutcome?.(origin, trimmed);
     textareaRef.current?.focus();
   };
 
@@ -934,76 +922,6 @@ function OrdinaryInputBox({
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
-      {showingSuggestions && (
-        <div key="suggestions" class="suggestions">
-          {suggestions.map((suggestion, index) => (
-            <button
-              key={suggestion}
-              class="btn btn-suggestion"
-              disabled={composerBlocked(pending)}
-              draggable
-              onDragStart={(event) => {
-                event.dataTransfer!.setData("text/plain", suggestion);
-                event.dataTransfer!.effectAllowed = "copy";
-                if (devMode && suggestionsTraceId)
-                  pendingChipDrag.current = {
-                    traceId: suggestionsTraceId,
-                    index,
-                    action: "drag",
-                  };
-              }}
-              onClick={(event) => {
-                if (event.shiftKey) {
-                  handleChange(
-                    suggestion,
-                    devMode && suggestionsTraceId
-                      ? { traceId: suggestionsTraceId, index, action: "fill" }
-                      : undefined,
-                  );
-                  textareaRef.current?.focus();
-                } else if (!cannotSend(imageView().pending)) {
-                  const accepted = sendMessage(suggestion);
-                  if (accepted && devMode && suggestionsTraceId)
-                    onSuggestionOutcome?.(
-                      suggestionsTraceId,
-                      index,
-                      "click",
-                      suggestion,
-                    );
-                }
-              }}
-              title={
-                sendBlocked === undefined
-                  ? "Click to send, drag and drop to edit"
-                  : "Shift-click or drag and drop to edit"
-              }
-            >
-              {suggestion}
-            </button>
-          ))}
-          {devMode && suggestionsTraceId && onSuggestionFeedback && (
-            <button
-              class="btn btn-suggestion-flag"
-              disabled={flaggedTraceId === suggestionsTraceId}
-              title={
-                flaggedTraceId === suggestionsTraceId
-                  ? "Flagged"
-                  : "Flag these suggestions as bad (dev mode)"
-              }
-              onClick={() => {
-                const note = window.prompt(
-                  "What was wrong with these suggestions? (optional)",
-                );
-                if (note === null) return;
-                onSuggestionFeedback(suggestionsTraceId, note);
-                setFlaggedTraceId(suggestionsTraceId);
-              }}
-            >
-              👎
-            </button>
-          )}
-        </div>
-      )}
       <ImagePreviews
         images={[
           ...images.map(({ id, name, media_type }) => ({
@@ -1031,11 +949,12 @@ function OrdinaryInputBox({
         value={text}
         aria-busy={recoveredDrafts.length > 0}
         onInput={(event) => {
-          const origin =
-            event.inputType === "insertFromDrop"
-              ? pendingChipDrag.current
+          const chipText = pendingChipDragText.current;
+          const chip =
+            event.inputType === "insertFromDrop" && chipText !== undefined
+              ? { chipText, action: "drag" as const }
               : undefined;
-          handleChange(event.currentTarget.value, origin);
+          handleChange(event.currentTarget.value, chip);
         }}
         onBlur={() => {
           saveDraftDebounced.flush("blur");

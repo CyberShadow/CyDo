@@ -11,9 +11,9 @@ export function withTaskLinks(
     getTaskHref = (id: string) => taskPath(null, null, id),
     tasks = new Map<string, TaskState>(),
     taskTypes = [] as import("../useSessionManager").TypeInfo[],
+    store = new TaskStore(),
   } = {},
 ) {
-  const store = new TaskStore();
   store.publish(
     Array.from(tasks.values(), (task) => [task.uuid, task]),
     "always",

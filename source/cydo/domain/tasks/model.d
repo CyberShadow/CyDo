@@ -22,7 +22,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionsUpdateMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
@@ -1782,12 +1782,6 @@ struct PendingSubmission
 	string nativeUuid;
 }
 
-struct GeneratedSuggestions
-{
-	string[] items;
-	string traceId;
-}
-
 struct BrowserSubmissionRejection
 {
 	BrowserSubmissionRejectionKind kind;
@@ -2510,9 +2504,12 @@ struct TaskData
 	bool titleGenDone; // true after LLM title generation completed
 	Promise!string titleGenHandle;   // prevent GC while running
 	Promise!string suggestGenHandle; // prevent GC while running
-	bool suggestPending;
+	void delegate(TaskData*) pendingSuggestionRun;
 	uint suggestGeneration;  // incremented each time generateSuggestions is called
-	GeneratedSuggestions lastSuggestions; // most recent suggestions, sent on subscribe
+	string suggestionTraceId;
+	// Without a resubscription after undo, this stays owed until the next
+	// invalidation. The next history subscription creates the trace.
+	bool postUndoSuggestionOwed;
 	VisibleTurnAnchors visibleTurnAnchors;
 	bool compactionReminderInFlight;
 
@@ -2960,10 +2957,11 @@ unittest
 	import ae.utils.json : toJson;
 	import std.json : parseJSON;
 
-	auto message = SuggestionsUpdateMessage("suggestions_update", 7, ["Next step"]);
-	assert("trace_id" !in parseJSON(toJson(message)).object);
-	message.trace_id = "2026-11-28T12:00:00-7-1234abcd";
-	assert(parseJSON(toJson(message))["trace_id"].str == message.trace_id);
+	auto message = SuggestionTraceMessage("suggestion_trace", 7, "2026-11-28T12:00:00-7-1234abcd");
+	auto json = parseJSON(toJson(message));
+	assert(json["type"].str == "suggestion_trace");
+	assert(json["tid"].integer == 7);
+	assert(json["trace_id"].str == message.trace_id);
 }
 
 /// A tool call put to a person, waiting on their decision.

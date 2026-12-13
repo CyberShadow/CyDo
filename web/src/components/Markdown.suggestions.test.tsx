@@ -53,7 +53,7 @@ function show(
 ) {
   const { block, message } = assistant(text, streaming);
   const store = createSuggestionChipStore();
-  store.setActions({ enabled: true, activate });
+  store.setActions({ enabled: true, activate, drag: () => {} });
   return act(() => {
     roots.render(
       <HighlightGateContext.Provider value={false}>
@@ -520,7 +520,7 @@ it.each([
     const text = `Try <suggestion>outer ![guide](/w/guide.png)\n${tail}`;
     const root = roots.create();
     const store = createSuggestionChipStore();
-    store.setActions({ enabled: true, activate: () => {} });
+    store.setActions({ enabled: true, activate: () => {}, drag: () => {} });
     await act(() => {
       roots.render(
         <LocalFileContext.Provider

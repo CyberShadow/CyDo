@@ -1957,6 +1957,7 @@ unittest
 			return task is null ? null : task;
 		},
 		suggestionsEnabled: () => app.config.suggestions,
+		devMode: () => app.config.dev_mode,
 	));
 	auto session = new GatedSubmissionSession;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
@@ -2463,7 +2464,7 @@ unittest
 	td.title = "";
 	td.draft = "saved retry draft";
 	fixture.app.persistence.setDraft(fixture.tid, td.draft);
-	td.lastSuggestions = GeneratedSuggestions(["pending suggestion"]);
+	td.suggestionTraceId = "pending-trace";
 	auto suggestionHandle = new Promise!string;
 	td.suggestGenHandle = suggestionHandle;
 	td.suggestGeneration = 41;
@@ -2489,7 +2490,7 @@ unittest
 		&& td.pendingSubmissions.length == 0);
 	assert(fixture.submissionMessages.length == 0 && fixture.socket.sent.length == 0
 		&& fixture.titlePromptReads == 0);
-	assert(td.lastSuggestions.items == ["pending suggestion"]
+	assert(td.suggestionTraceId == "pending-trace"
 		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 
@@ -2512,7 +2513,7 @@ unittest
 		&& ("00000000-0000-4000-8000-000000000003" in td.inFlightUiNonceLineage) is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 0);
-	assert(td.lastSuggestions.items == ["pending suggestion"]
+	assert(td.suggestionTraceId == "pending-trace"
 		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 	assert(fixture.socket.sent.length == 3);
@@ -2559,7 +2560,7 @@ unittest
 	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) !is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 1);
-	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is suggestionHandle
+	assert(td.suggestionTraceId.length == 0 && td.suggestGenHandle is suggestionHandle
 		&& td.suggestGeneration == 42);
 	assert(readPersistedTask().draft.length == 0);
 	assert(fixture.publicationOrder == ["title_update", "draft_updated",

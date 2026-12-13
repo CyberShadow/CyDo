@@ -2658,7 +2658,7 @@ unittest
 		"ask_user_response": A.respond, "set_ask_user_draft": A.respond,
 		"set_permission_draft": A.respond, "approve_retry": A.approve_retry,
 		"set_archived": A.manage, "set_task_title": A.manage, "dismiss_attention": A.manage,
-		"suggestion_feedback": A.manage, "delete_task": A.manage, "promote_task": A.promote,
+		"delete_task": A.manage, "promote_task": A.promote,
 		"background_tool_call": A.background_tool_call,
 	];
 	// Compact shares the live history operation between its projection and handler.

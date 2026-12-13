@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { waitForShadowOutput } from "../lib/suggestion-trace";
 import { harnessTest } from "../lib/harness";
 
 // Codex-only: exercises Codex ChatGPT credentials stored in auth.json.
 harnessTest(
   "one-shot completions with ChatGPT file auth",
   { only: ["codex"], because: "Uses the Codex auth.json credential store" },
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
     const title = "File Auth Title";
     const tid = await client.createTask(agentType, `Please reply with "${title}"`);
 
@@ -33,9 +34,8 @@ harnessTest(
     });
     assert.equal(outcome, title);
 
-    await client.waitFor("generated suggestions", () =>
-      client.tasks.get(tid)?.suggestions?.items.includes("run the tests"),
-    );
+    const suggestions = await waitForShadowOutput(client, tid, backend.env.XDG_DATA_HOME!);
+    assert.ok(suggestions.includes("run the tests"));
 
     const codexHome = process.env.CODEX_HOME;
     assert.ok(codexHome, "the harness must share the backend's CODEX_HOME");

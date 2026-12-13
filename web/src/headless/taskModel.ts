@@ -139,7 +139,7 @@ export class TaskModel {
       case "task_reload":
       case "task_history_start":
       case "task_history_end":
-      case "suggestions_update":
+      case "suggestion_trace":
       case "history_operations":
       case "undo_preview":
       case "undo_result":

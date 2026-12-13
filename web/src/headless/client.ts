@@ -63,6 +63,7 @@ export class HarnessClient {
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
+  private readonly heldHistoryReloads = new Map<number, boolean>();
   private readonly atomicCreates = new Set<string>();
   private readonly createdTasks = new Map<
     string,
@@ -225,10 +226,23 @@ export class HarnessClient {
         this.historyRequests.removeTask(msg.tid);
         break;
       case "task_reload":
-        if (this.tasks.has(msg.tid))
-          this.historyRequests.reloadSubscribed(msg.tid);
+        if (!this.tasks.has(msg.tid)) break;
+        if (this.heldHistoryReloads.has(msg.tid))
+          this.heldHistoryReloads.set(msg.tid, true);
+        else this.historyRequests.reloadSubscribed(msg.tid);
         break;
     }
+  }
+
+  holdHistoryReloads(tid: number): () => void {
+    if (this.heldHistoryReloads.has(tid))
+      throw new Error(`History reloads are already held for task ${tid}`);
+    this.heldHistoryReloads.set(tid, false);
+    return () => {
+      const queued = this.heldHistoryReloads.get(tid);
+      this.heldHistoryReloads.delete(tid);
+      if (queued) this.historyRequests.reloadSubscribed(tid);
+    };
   }
 
   async waitFor<T>(

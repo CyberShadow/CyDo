@@ -7,11 +7,13 @@ export type OrdinaryDraftUpdate = Pick<
 >;
 
 export type OrdinaryDraftListener = (text: string) => void;
-export type DraftSuggestionOrigin = {
-  traceId: string;
-  index: number;
-  action: "typed" | "fill" | "drag";
-};
+export type DraftSuggestionOrigin =
+  | { traceId: string; action: "typed" }
+  | { traceId: string; action: "fill" | "drag"; chipText: string };
+
+export type SuggestionOutcome =
+  | DraftSuggestionOrigin
+  | { traceId: string; action: "click"; chipText: string };
 
 type SaveDraft = (text: string) => boolean;
 
@@ -20,7 +22,16 @@ export interface OrdinaryDraftStore {
   read(taskUuid: string): string | undefined;
   readSuggestionOrigin(taskUuid: string): DraftSuggestionOrigin | undefined;
   presence(taskUuid: string): boolean | undefined;
-  write(taskUuid: string, text: string, origin?: DraftSuggestionOrigin): void;
+  edit(
+    taskUuid: string,
+    text: string,
+    start: DraftSuggestionOrigin | undefined,
+  ): void;
+  write(taskUuid: string, text: string): void;
+  restoreSuggestionOrigin(
+    taskUuid: string,
+    origin: DraftSuggestionOrigin,
+  ): void;
   discard(taskUuid: string): void;
   save(taskUuid: string, save: SaveDraft): void;
   recover(taskUuid: string, drafts: readonly RecoveredDraft[]): boolean;
@@ -92,6 +103,14 @@ export function createOrdinaryDraftStore(
     return entry;
   };
 
+  const updateText = (taskUuid: string, entry: Entry, text: string) => {
+    const present = hasDraftText(text);
+    const presenceChanged = hasDraftText(entry.text) !== present;
+    entry.text = text;
+    entry.listener?.(text);
+    if (presenceChanged) onPresenceChange?.(taskUuid, present);
+  };
+
   const saveEntry = (entry: Entry, save: SaveDraft) => {
     if (save(entry.text)) entry.recoveryPending = false;
   };
@@ -124,13 +143,26 @@ export function createOrdinaryDraftStore(
       return entry && hasDraftText(entry.text);
     },
 
-    write(taskUuid, text, origin) {
+    edit(taskUuid, text, start) {
       const entry = entryFor(taskUuid);
-      const presenceChanged = hasDraftText(entry.text) !== hasDraftText(text);
-      if (text !== entry.text || origin) entry.suggestionOrigin = origin;
-      entry.text = text;
-      entry.listener?.(text);
-      if (presenceChanged) onPresenceChange?.(taskUuid, hasDraftText(text));
+      if (!hasDraftText(text)) entry.suggestionOrigin = undefined;
+      else if (!hasDraftText(entry.text)) entry.suggestionOrigin = start;
+      updateText(taskUuid, entry, text);
+    },
+
+    write(taskUuid, text) {
+      const entry = entryFor(taskUuid);
+      if (text !== entry.text) entry.suggestionOrigin = undefined;
+      updateText(taskUuid, entry, text);
+    },
+
+    restoreSuggestionOrigin(taskUuid, origin) {
+      const entry = entryFor(taskUuid);
+      if (!hasDraftText(entry.text) || entry.suggestionOrigin)
+        throw new Error(
+          `Cannot restore suggestion origin for draft: ${taskUuid}`,
+        );
+      entry.suggestionOrigin = origin;
     },
 
     discard(taskUuid) {

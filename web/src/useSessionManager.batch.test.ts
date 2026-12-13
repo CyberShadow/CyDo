@@ -2299,31 +2299,17 @@ describe("task event batches", () => {
     expect(currentTask()).toEqual(expected);
   });
 
-  it("keeps the trace ID paired with the current suggestions", async () => {
-    await flush(() => {
-      connection.onControlMessage({
-        type: "suggestions_update",
-        tid,
-        suggestions: ["First suggestion"],
-        trace_id: "id-1",
+  it("replaces the trace ID when a new suggestion trace arrives", async () => {
+    for (const traceId of ["id-1", "id-2"]) {
+      await flush(() => {
+        connection.onControlMessage({
+          type: "suggestion_trace",
+          tid,
+          trace_id: traceId,
+        });
       });
-    });
-    expect(currentTask().suggestions).toStrictEqual({
-      items: ["First suggestion"],
-      traceId: "id-1",
-    });
-
-    await flush(() => {
-      connection.onControlMessage({
-        type: "suggestions_update",
-        tid,
-        suggestions: ["Replacement suggestion"],
-      });
-    });
-    expect(currentTask().suggestions).toStrictEqual({
-      items: ["Replacement suggestion"],
-      traceId: undefined,
-    });
+      expect(currentTask().suggestionTraceId).toBe(traceId);
+    }
   });
 
   it("publishes a mid-replay title update immediately and resumes replay", async () => {

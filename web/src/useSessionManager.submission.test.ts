@@ -7,6 +7,7 @@ import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import {
   deliverFixtureEvent,
+  fixtureEventStream,
   reduceFixtureTaskEvent as reduceTaskEvent,
 } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
@@ -7015,6 +7016,7 @@ describe("submission acknowledgement routing", () => {
               ordinaryDraftStore: published.ordinaryDraftStore,
               onSend: published.send,
               onSuggestionOutcome: published.sendSuggestionOutcome,
+              canActivateSuggestion: published.canActivateSuggestion,
               onSaveDraft: published.saveDraft,
               onInterrupt: noop,
               onKill: noop,
@@ -7174,20 +7176,40 @@ describe("submission acknowledgement routing", () => {
     });
 
     it("records only the successful suggestion retry after an image outbox write fails", async () => {
+      testState.route.tid = String(tid);
       const connection = await openComposer(taskWithImage, suggestionSession);
+      await subscribeToOrdinaryHistory(connection, tid);
       const prompt = "retry this photo";
       const traceId = "2026-11-28T12:00:00-7-1234abcd";
+      const stream = fixtureEventStream();
       await act(() => {
-        connection.onControlMessage?.({
-          type: "suggestions_update",
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
-          suggestions: [prompt],
+          ...stream({
+            type: "item/started",
+            item_id: "suggested-reply",
+            item_type: "text",
+            text: `Try <suggestion>${prompt}</suggestion>.`,
+          }),
+        );
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          ...stream({
+            type: "item/completed",
+            item_id: "suggested-reply",
+          }),
+        );
+        connection.onControlMessage?.({
+          type: "suggestion_trace",
+          tid,
           trace_id: traceId,
         });
       });
       await act(() => {
         root
-          .querySelector(".btn-suggestion")!
+          .querySelector(".suggestion-chip")!
           .dispatchEvent(
             new MouseEvent("click", { bubbles: true, shiftKey: true }),
           );
@@ -7233,9 +7255,7 @@ describe("submission acknowledgement routing", () => {
       );
       expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
         tid,
-        traceId,
-        0,
-        "fill",
+        { traceId, action: "fill", chipText: prompt },
         retryPrompt,
       );
       const nonce: unknown = connection.sendMessage.mock.calls[0]![2];

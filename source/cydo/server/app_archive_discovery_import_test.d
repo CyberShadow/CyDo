@@ -773,7 +773,7 @@ unittest
 	assertDenied!"respond"(["permission_prompt_response", "permission_prompt_cancel_timeout",
 		"ask_user_response", "approve_retry"]);
 	assertDenied!"manage"(["set_archived", "set_task_title", "dismiss_attention",
-		"suggestion_feedback", "delete_task"]);
+		"delete_task"]);
 	assertDenied!"promote"(["promote_task"]);
 	assertDenied!"background_tool_call"(["background_tool_call"]);
 

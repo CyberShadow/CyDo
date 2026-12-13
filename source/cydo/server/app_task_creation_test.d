@@ -605,7 +605,7 @@ unittest
 	assert(rejected.status == TaskStatus.active && rejected.history.length == 0
 		&& rejected.nativeSubmissionCount == 1
 		&& rejected.pendingSubmissions.length == 0 && rejected.recentNonces.length == 0
-		&& !rejected.turns.turnOpen && rejected.lastSuggestions.items.length == 0
+		&& !rejected.turns.turnOpen && rejected.suggestionTraceId.length == 0
 		&& fixture.titlePromptReads == 0 && fixture.socket.sent.length == 0
 		&& fixture.submissionMessages.length == 0 && fixture.publicationOrder.length == 0);
 
@@ -691,7 +691,7 @@ unittest
 	assert(accepted.history.length == 0 && accepted.nativeSubmissionCount == 1
 		&& accepted.recentNonces.length == 0
 		&& accepted.pendingSubmissions.length == 0 && !accepted.turns.turnOpen
-		&& accepted.lastSuggestions.items.length == 0 && fixture.titlePromptReads == 0
+		&& accepted.suggestionTraceId.length == 0 && fixture.titlePromptReads == 0
 		&& fixture.socket.sent.length == 0 && fixture.submissionMessages.length == 0
 		&& fixture.publicationOrder.length == 0);
 	enum atomicNonce = "00000000-0000-4000-8000-000000000032";

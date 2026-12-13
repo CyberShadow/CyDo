@@ -447,25 +447,6 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	assert(fixture.titlePromptReads == 1);
 }
 
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto socket = fixture.socket;
-	fixture.app.runtimeState.testConfig.dev_mode = false;
-	fixture.app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-		devMode: () => fixture.app.config.dev_mode,
-	));
-	auto before = socket.sent.length;
-	fixture.app.handleWsMessage(socket, toJson(WsMessage(
-		type: "suggestion_feedback", tid: fixture.tid, trace_id: "../x", note: "bad")));
-	assert(socket.sent.length == before + 1);
-	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
-	assert(error.type == "error" && error.tid == fixture.tid);
-	assert(error.message == "Suggestion feedback requires dev_mode");
-}
-
 @("Suggestion outcome requests validate the trace and record sent text")
 unittest
 {
@@ -492,21 +473,21 @@ unittest
 		auto dir = buildPath(root, id);
 		mkdir(dir);
 		write(buildPath(dir, "output.txt"), `["Run tests","Run lint"]`);
-		write(buildPath(dir, "suggestions.json"), `["Run tests","Run lint"]`);
+		write(buildPath(dir, "inline.json"), `["Run tests","Run lint"]`);
 		return id;
 	}
 
-	void send(string id, int index, SuggestionOutcomeAction action, string sentText)
+	void send(string id, Nullable!string chip, SuggestionOutcomeAction action, string sentText)
 	{
 		app.handleWsMessage(socket, toJson(WsMessage(
 			type: "suggestion_outcome", tid: tid, trace_id: id,
-			chip_index: index, action: Nullable!SuggestionOutcomeAction(action), note: sentText)));
+			chip_text: chip, action: Nullable!SuggestionOutcomeAction(action), note: sentText)));
 	}
 
 	void reject(string id, string message, string sentText = "Run lint")
 	{
 		auto before = socket.sent.length;
-		send(id, 1, SuggestionOutcomeAction.click, sentText);
+		send(id, Nullable!string("Run lint"), SuggestionOutcomeAction.click, sentText);
 		assert(socket.sent.length == before + 1);
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == tid);
@@ -520,11 +501,27 @@ unittest
 	reject(clicked, "Suggestion outcome requires dev_mode");
 	assert(!exists(clickPath));
 	app.runtimeState.testConfig.dev_mode = true;
+	auto beforeFeedback = socket.sent.length;
+	app.handleWsMessage(socket, format(
+		`{"type":"suggestion_feedback","tid":%d,"trace_id":"%s","note":"bad"}`,
+		tid, clicked));
+	assert(socket.sent.length == beforeFeedback);
+	assert(!exists(buildPath(root, clicked, "feedback.json")));
 	reject("../x", "Invalid suggestion trace ID");
 	reject(wrongTask, "Suggestion trace belongs to a different task");
 	assert(!exists(buildPath(root, wrongTask, "outcome.json")));
 
-	send(clicked, 1, SuggestionOutcomeAction.click, "Run lint");
+	auto beforeMissingChip = socket.sent.length;
+	app.handleWsMessage(socket, format(
+		`{"type":"suggestion_outcome","tid":%d,"trace_id":"%s","action":"click","note":"Run lint"}`,
+		tid, clicked));
+	assert(socket.sent.length == beforeMissingChip + 1);
+	auto missingChip = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(missingChip.type == "error" && missingChip.tid == tid);
+	assert(missingChip.message == "Chip suggestion outcome requires chip text", missingChip.message);
+	assert(!exists(clickPath));
+
+	send(clicked, Nullable!string("Run lint"), SuggestionOutcomeAction.click, "Run lint");
 	auto original = readText(clickPath);
 	auto click = parseJSON(original);
 	assert(click["action"].str == "click");
@@ -535,7 +532,7 @@ unittest
 	assert(readText(clickPath) == original);
 
 	auto filled = trace(tid, 2);
-	send(filled, 1, SuggestionOutcomeAction.fill, "Run lints");
+	send(filled, Nullable!string("Run lint"), SuggestionOutcomeAction.fill, "Run lints");
 	auto fill = parseJSON(readText(buildPath(root, filled, "outcome.json")));
 	assert(fill["action"].str == "fill");
 	assert(fill["chip_text"].str == "Run lint");
@@ -543,10 +540,10 @@ unittest
 	assert(fill["edit_distance"].integer == 1);
 
 	auto typed = trace(tid, 3);
-	send(typed, -1, SuggestionOutcomeAction.typed, "Run test");
+	send(typed, Nullable!string.init, SuggestionOutcomeAction.typed, "Run test");
 	auto outcome = parseJSON(readText(buildPath(root, typed, "outcome.json")));
 	assert(outcome["action"].str == "typed");
 	assert(outcome["chip_index"].integer == -1);
-	assert(outcome["nearest_chip_index"].integer == 0);
-	assert(outcome["nearest_edit_distance"].integer == 1);
+	assert(outcome["nearest_inline_index"].integer == 0);
+	assert(outcome["nearest_inline_distance"].integer == 1);
 }

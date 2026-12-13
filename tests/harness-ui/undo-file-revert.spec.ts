@@ -9,7 +9,8 @@ import {
   assistantText,
 } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
 async function undoMenuState(message: Locator) {
   return message.evaluate((wrapper) => {
@@ -117,11 +118,31 @@ test(
       .last();
     const earlyUndo = earlyCheckpointUser.locator(".undo-btn");
     const earlyMenu = await openUndoMenu(earlyCheckpointUser);
-    const secondTurnSuggestion = page.getByRole("button", {
-      name: "[Session: 2 user messages, 2 tool uses]",
-      exact: true,
-    });
-    await expect(secondTurnSuggestion).toHaveCount(0);
+    const traceRoot = join(
+      backend.env.XDG_DATA_HOME!,
+      "cydo",
+      "suggestion-debug"
+    );
+    let heldTrace: string | undefined;
+    await expect
+      .poll(() => {
+        if (!existsSync(traceRoot)) return false;
+        heldTrace = readdirSync(traceRoot)
+          .map((id) => join(traceRoot, id))
+          .find((dir) => {
+            const input = join(dir, "input.txt");
+            return (
+              existsSync(input) &&
+              readFileSync(input, "utf8").includes(
+                "[Session: 2 user messages, 2 tool uses]"
+              )
+            );
+          });
+        return heldTrace !== undefined;
+      })
+      .toBe(true);
+    const shadowOutput = join(heldTrace!, "suggestions.json");
+    expect(existsSync(shadowOutput)).toBe(false);
     await expect(earlyMenu.locator(".undo-menu-files")).toContainText(
       "Restores 1 file",
     );
@@ -134,7 +155,7 @@ test(
         ).status(),
       )
       .toBe(204);
-    await expect(secondTurnSuggestion).toBeVisible();
+    await expect.poll(() => existsSync(shadowOutput)).toBe(true);
     await expectMenuInvariant(earlyCheckpointUser, "Initial undo menu");
     await expect(earlyMenu).toHaveCount(1);
     await earlyMenu

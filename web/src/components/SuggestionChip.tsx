@@ -6,6 +6,7 @@ import { useLayoutExternalStore } from "../useLayoutExternalStore";
 interface SuggestionActions {
   enabled: boolean;
   activate: (text: string, fill: boolean) => void;
+  drag: (text: string) => void;
 }
 
 export function createSuggestionChipStore() {
@@ -22,6 +23,9 @@ export function createSuggestionChipStore() {
     getEnabled,
     activate(text: string, fill: boolean) {
       actions?.activate(text, fill);
+    },
+    drag(text: string) {
+      actions?.drag(text);
     },
     setActions(next?: SuggestionActions) {
       const wasEnabled = getEnabled();
@@ -84,6 +88,7 @@ function InteractiveSuggestionChip({
       onDragStart={(event) => {
         event.dataTransfer!.setData("text/plain", body);
         event.dataTransfer!.effectAllowed = "copy";
+        store.drag(body);
       }}
     >
       <span class="local-file-link-label">{children}</span>

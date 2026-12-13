@@ -27,7 +27,7 @@ const controlMessageTypes = {
   error: true,
   undo_preview: true,
   undo_result: true,
-  suggestions_update: true,
+  suggestion_trace: true,
   ask_user_question: true,
   ask_user_draft_updated: true,
   permission_prompt: true,

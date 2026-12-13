@@ -49,7 +49,6 @@ import {
   Connection,
   type ConnectionStatus,
   type DraftSaveTrigger,
-  type SuggestionOutcomeAction,
 } from "./connection";
 import {
   classifyProtocolMismatch,
@@ -83,6 +82,7 @@ import {
 import {
   createOrdinaryDraftStore,
   type OrdinaryDraftStore,
+  type SuggestionOutcome,
 } from "./ordinaryDraftStore";
 import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
@@ -423,12 +423,9 @@ export interface TaskManager {
   editMessage: (tid: number, uuid: string, content: string) => void;
   sendSuggestionOutcome: (
     tid: number,
-    traceId: string,
-    chipIndex: number,
-    action: SuggestionOutcomeAction,
+    outcome: SuggestionOutcome,
     sentText: string,
   ) => void;
-  sendSuggestionFeedback: (tid: number, traceId: string, note: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftRoute: DraftRoute | null;
   draftComposer: DraftComposer | null;
@@ -1702,7 +1699,7 @@ export function useTaskManager(
         {
           ...current,
           isProcessing: true,
-          suggestions: undefined,
+          suggestionTraceId: undefined,
         },
         {
           id: browserSubmissionMessageId(nonce),
@@ -2943,7 +2940,7 @@ export function useTaskManager(
             );
           break;
         }
-        case "suggestions_update": {
+        case "suggestion_trace": {
           const { tid } = msg;
           const t = findByTid(tid);
           if (!t) break;
@@ -4439,27 +4436,8 @@ export function useTaskManager(
   );
 
   const sendSuggestionOutcome = useCallback(
-    (
-      tid: number,
-      traceId: string,
-      chipIndex: number,
-      action: SuggestionOutcomeAction,
-      sentText: string,
-    ) => {
-      connRef.current?.sendSuggestionOutcome(
-        tid,
-        traceId,
-        chipIndex,
-        action,
-        sentText,
-      );
-    },
-    [],
-  );
-
-  const sendSuggestionFeedback = useCallback(
-    (tid: number, traceId: string, note: string) => {
-      connRef.current?.sendSuggestionFeedback(tid, traceId, note);
+    (tid: number, outcome: SuggestionOutcome, sentText: string) => {
+      connRef.current?.sendSuggestionOutcome(tid, outcome, sentText);
     },
     [],
   );
@@ -4754,7 +4732,6 @@ export function useTaskManager(
     savePermissionDraft,
     sendPermissionPromptCancelTimeout,
     editMessage,
-    sendSuggestionFeedback,
     sendSuggestionOutcome,
     editRawEvent,
     draftRoute,

@@ -145,6 +145,70 @@ describe("OrdinaryDraftStore", () => {
   });
 });
 
+describe("ordinary draft suggestion origin", () => {
+  const typed = { traceId: "first", action: "typed" } as const;
+  const fill = { traceId: "second", action: "fill", chipText: "chip" } as const;
+
+  it.each(["", " \t"])("records the first nonblank edit from %j", (initial) => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", initial);
+    store.edit("task", "first draft", typed);
+    expect(store.readSuggestionOrigin("task")).toEqual(typed);
+  });
+
+  it.each([typed, undefined])(
+    "keeps the original attribution %j during edits",
+    (origin) => {
+      const store = createOrdinaryDraftStore();
+      store.ensure("task", "");
+      store.edit("task", "first draft", origin);
+      store.edit("task", "edited draft", fill);
+      expect(store.readSuggestionOrigin("task")).toEqual(origin);
+    },
+  );
+
+  it.each(["", " \t"])("clears the origin when edited to %j", (blank) => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", "");
+    store.edit("task", "first draft", typed);
+    store.edit("task", blank, fill);
+    expect(store.readSuggestionOrigin("task")).toBeUndefined();
+  });
+
+  it("clears the origin when an external write replaces the draft", () => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", "");
+    store.edit("task", "first draft", typed);
+    store.write("task", "replacement");
+    expect(store.readSuggestionOrigin("task")).toBeUndefined();
+  });
+
+  it("restores the origin after a failed send repopulates the draft", () => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", "unsent draft");
+    store.restoreSuggestionOrigin("task", typed);
+    expect(store.readSuggestionOrigin("task")).toEqual(typed);
+  });
+
+  it("rejects restoring onto a blank draft", () => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", " \t");
+    expect(() => {
+      store.restoreSuggestionOrigin("task", typed);
+    }).toThrow();
+  });
+
+  it("rejects replacing an existing origin during restore", () => {
+    const store = createOrdinaryDraftStore();
+    store.ensure("task", "");
+    store.edit("task", "draft", typed);
+    expect(() => {
+      store.restoreSuggestionOrigin("task", fill);
+    }).toThrow();
+    expect(store.readSuggestionOrigin("task")).toEqual(typed);
+  });
+});
+
 describe("ordinary draft presence", () => {
   function observe() {
     const notify = vi.fn();

@@ -154,7 +154,7 @@ struct TaskMutationServiceHost
 	void delegate(int tid, Watermark wm) resetSubmissionLineage;
 	void delegate(int tid) stopJsonlWatch;
 
-	void delegate(int tid) generateSuggestions;
+	void delegate(int tid) generatePostUndoSuggestions;
 	void delegate(int tid) unsubscribeTaskHistorySubscribers;
 	void delegate(int tid, TaskReloadReason reason, string undoAnchor) emitTaskReload;
 	void delegate(TaskCreatedMessage message) broadcastTaskCreated;
@@ -1611,7 +1611,7 @@ private:
 						TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
 					TaskNotificationChange.preserve);
 			try
-				host_.generateSuggestions(tid);
+				host_.generatePostUndoSuggestions(tid);
 			catch (Exception e)
 				warningf("Error generating suggestions: %s", e.msg);
 			return resolve();
@@ -2112,7 +2112,10 @@ unittest
 				transitions++;
 				throw failure;
 			};
-			host.generateSuggestions = (int id) { suggestions++; };
+			host.generatePostUndoSuggestions = (int id) {
+				assert(id == tid);
+				suggestions++;
+			};
 
 			(makeTestTaskMutationService(host)).resumeAfterUndo(tid);
 			auto escaped = collectException(drainNextTicks());
@@ -2371,7 +2374,7 @@ unittest
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {
 		sideEffects++; assert(false);
 	};
-	host.generateSuggestions = (int) { sideEffects++; assert(false); };
+	host.generatePostUndoSuggestions = (int) { sideEffects++; assert(false); };
 
 	host.requestTaskDead = (int, void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
 	host.readHistorySnapshot = (int, HistoryAccess) {
@@ -2608,7 +2611,7 @@ unittest
 		host.invalidateJsonlLineage = (int) {};
 		host.unsubscribeTaskHistorySubscribers = (int) {};
 		host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
-		host.generateSuggestions = (int) {};
+		host.generatePostUndoSuggestions = (int) {};
 
 		string[] anchors;
 		host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
@@ -2896,7 +2899,7 @@ unittest
 		effects ~= "update";
 	};
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
-	host.generateSuggestions = (int) {};
+	host.generatePostUndoSuggestions = (int) {};
 
 	auto privateSession = makeSession();
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
@@ -3416,7 +3419,7 @@ unittest
 		return privateOperation;
 	};
 	int resumes;
-	host.generateSuggestions = (int) { ++resumes; };
+	host.generatePostUndoSuggestions = (int) { ++resumes; };
 	host.broadcastTaskUpdate = (int) {};
 	service = makeTestTaskMutationService(host);
 
@@ -4816,7 +4819,7 @@ unittest
 			makeProcessQueueSF: (int) => delegate(ProcessState goal) { return resolve(goal); },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			wakeSession: (int, TaskWakeWrite) => resolve(),
-			generateSuggestions: (int) {},
+			generatePostUndoSuggestions: (int) {},
 			broadcastTaskUpdate: (int) {},
 		));
 		auto access = HistoryAccess(agent, NativeHistoryProfile(AgentDriver.claude, dir), sessionId, path);

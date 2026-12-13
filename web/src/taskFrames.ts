@@ -60,7 +60,7 @@ export const controlDisposition = {
   task_reload: "task",
   task_history_start: "task",
   task_history_end: "task",
-  suggestions_update: "task",
+  suggestion_trace: "task",
   draft_updated: "task",
   draft_images_updated: "task",
   history_operations: "task",
@@ -260,10 +260,10 @@ export function taskStateFromEntry(
     configuredDriver: entry.driver ?? undefined,
     usageAgent,
     usageModel,
-    suggestions:
+    suggestionTraceId:
       entry.isProcessing && !existing.isProcessing
         ? undefined
-        : existing.suggestions,
+        : existing.suggestionTraceId,
     archived: entry.archived || false,
     archiving: entry.archiving || false,
     error: entry.error || undefined,
@@ -361,10 +361,10 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
     case "title_update":
       return { ...task, title: msg.title };
-    case "suggestions_update":
+    case "suggestion_trace":
       return {
         ...task,
-        suggestions: { items: msg.suggestions, traceId: msg.trace_id },
+        suggestionTraceId: msg.trace_id,
       };
     case "draft_images_updated":
       if (msg.draft_images.seq < task.serverDraftImages.seq)

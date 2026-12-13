@@ -59,13 +59,12 @@ import type {
   TaskOverrides,
   TaskPromptsMessage,
 } from "../protocol";
-import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
-import { NoticeBar } from "./NoticeBar";
 import type {
-  ConnectionStatus,
-  DraftSaveTrigger,
-  SuggestionOutcomeAction,
-} from "../connection";
+  OrdinaryDraftStore,
+  SuggestionOutcome,
+} from "../ordinaryDraftStore";
+import { NoticeBar } from "./NoticeBar";
+import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import {
@@ -190,12 +189,9 @@ interface SessionViewProps {
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
   onSuggestionOutcome?: (
     tid: number,
-    traceId: string,
-    chipIndex: number,
-    action: SuggestionOutcomeAction,
+    outcome: SuggestionOutcome,
     sentText: string,
   ) => void;
-  onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   initiallyOpenSettings?: boolean;
   agentDisplayName?: string;
@@ -300,7 +296,6 @@ function SessionViewInner({
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
-  onSuggestionFeedback,
   onSuggestionOutcome,
   onEditRawEvent,
   agentDisplayName,
@@ -984,7 +979,6 @@ function SessionViewInner({
         onInterrupt={onInterrupt}
         onSaveDraft={onSaveDraft}
         onAcknowledgeRecoveredDrafts={onAcknowledgeRecoveredDrafts}
-        onSuggestionFeedback={onSuggestionFeedback}
         onSuggestionOutcome={onSuggestionOutcome}
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
@@ -1216,7 +1210,6 @@ type ComposerAreaProps = Pick<
   | "onInterrupt"
   | "onSaveDraft"
   | "onAcknowledgeRecoveredDrafts"
-  | "onSuggestionFeedback"
   | "onSuggestionOutcome"
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
@@ -1249,7 +1242,6 @@ const ComposerArea = memo(function ComposerArea({
   onInterrupt,
   onSaveDraft,
   onAcknowledgeRecoveredDrafts,
-  onSuggestionFeedback,
   onSuggestionOutcome,
   onAskUserDraftEdit,
   onAskUserDraftSave,
@@ -1263,6 +1255,11 @@ const ComposerArea = memo(function ComposerArea({
   quoteSelection,
 }: ComposerAreaProps) {
   const task = useTaskProjection(uuid, composer)!;
+  const store = useTaskStore();
+  const readSuggestionTraceId = useCallback(
+    () => store.getTask(uuid)?.suggestionTraceId,
+    [store, uuid],
+  );
   const browseOnlyReason = task.browseOnly ? BROWSE_ONLY_REASON : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const resumeRef = useRef<HTMLButtonElement>(null);
@@ -1481,20 +1478,12 @@ const ComposerArea = memo(function ComposerArea({
           inputRef={inputRef}
           insertTextRef={insertTextRef}
           pasteTextRef={pasteTextRef}
-          suggestions={task.suggestions?.items}
-          suggestionsTraceId={task.suggestions?.traceId}
+          readSuggestionTraceId={readSuggestionTraceId}
           onSuggestionOutcome={
             onSuggestionOutcome &&
-            ((traceId, chipIndex, action, sentText) => {
-              onSuggestionOutcome(tid, traceId, chipIndex, action, sentText);
+            ((outcome, sentText) => {
+              onSuggestionOutcome(tid, outcome, sentText);
             })
-          }
-          onSuggestionFeedback={
-            task.canManage && onSuggestionFeedback
-              ? (traceId, note) => {
-                  onSuggestionFeedback(tid, traceId, note);
-                }
-              : undefined
           }
         />
       </>

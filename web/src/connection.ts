@@ -1,3 +1,4 @@
+import type { SuggestionOutcome } from "./ordinaryDraftStore";
 import { serverEndpoints } from "./serverEndpoints";
 import type {
   RemoveDraftImagesRequest,
@@ -12,7 +13,6 @@ import type {
   ControlMessage,
   DeniedCall,
   DraftSaveTrigger,
-  SuggestionOutcomeAction,
   WsRequest,
   WsMessage,
   ContentBlock,
@@ -31,7 +31,7 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
-export type { DraftSaveTrigger, SuggestionOutcomeAction } from "./protocol";
+export type { DraftSaveTrigger } from "./protocol";
 
 export class Connection {
   constructor(private readonly frontendBuildId = "") {}
@@ -549,28 +549,17 @@ export class Connection {
     this.send({ type: "edit_message", tid, anchor, content });
   }
 
-  sendSuggestionFeedback(tid: number, traceId: string, note: string) {
-    this.send({
-      type: "suggestion_feedback",
-      tid,
-      trace_id: traceId,
-      note,
-    });
-  }
-
   sendSuggestionOutcome(
     tid: number,
-    traceId: string,
-    chipIndex: number,
-    action: SuggestionOutcomeAction,
+    outcome: SuggestionOutcome,
     sentText: string,
   ) {
     this.send({
       type: "suggestion_outcome",
       tid,
-      trace_id: traceId,
-      chip_index: chipIndex,
-      action,
+      trace_id: outcome.traceId,
+      ...(outcome.action === "typed" ? {} : { chip_text: outcome.chipText }),
+      action: outcome.action,
       note: sentText,
     });
   }

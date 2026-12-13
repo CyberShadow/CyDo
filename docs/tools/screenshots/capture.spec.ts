@@ -59,10 +59,6 @@ for (const theme of ['dark', 'light'] as const) {
       await page.locator('.message.assistant-message').first()
         .waitFor({ state: 'visible', timeout: 30_000 });
 
-      // Wait for suggestion buttons (generated after subscribe, once task is alive)
-      await page.locator('.btn-suggestion').first()
-        .waitFor({ state: 'visible', timeout: 60_000 });
-
       await page.screenshot({ path: `${OUTPUT_DIR}/conversation-${theme}.png` });
     });
 

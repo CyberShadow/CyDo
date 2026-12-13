@@ -78,17 +78,6 @@ describe("taskView", () => {
     expect(await resume.count()).toBe(1);
   });
 
-  it("uses the ordinary draft store when rendering suggestions", async () => {
-    const { client, task } = fixture();
-    task.suggestions = { items: ["Continue"] };
-    const view = taskView(client, 1);
-    expect(await view.locator(".suggestions").count()).toBe(1);
-    client.draftStore.ensure(task.uuid, "");
-    client.draftStore.write(task.uuid, "Draft");
-    expect(await view.locator(".suggestions").count()).toBe(0);
-    expect(await view.locator(".input-textarea").textContent()).toBe("Draft");
-  });
-
   it("queries Task results and nested user rows only under completed tools", async () => {
     const { client, task } = fixture();
     const block: Block = {

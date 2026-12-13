@@ -792,6 +792,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			},
 			snapshotTaskIds: () => app.tasks.keys,
 			suggestionsEnabled: () => app.config.suggestions,
+			devMode: () => true,
+			isUserFacingTask: (int tid) => true,
 			hasSubscribers: (int tid) { ++suggestionChecks; return false; },
 			loadPromptTemplate: (int lookupTid, string relativePath) {
 				assert(relativePath == "prompts/generate-title.md");

@@ -48,7 +48,7 @@ export type {
   PermissionPromptMessage,
   ProjectTaskTypesListMessage,
   ScanStatusMessage,
-  SuggestionsUpdateMessage,
+  SuggestionTraceMessage,
   TaskCreatedMessage,
   TaskDeletedMessage,
   TaskHistoryEndMessage,

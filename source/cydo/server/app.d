@@ -98,7 +98,7 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
@@ -813,6 +813,11 @@ class App
 		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			suggestionsEnabled: () => config.suggestions,
+			isUserFacingTask: (int tid) {
+				auto td = tid in tasks;
+				return isUserFacingTask(taskTypeCatalog.getTaskTypesForProject(td.projectPath),
+					taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType, td.parentTid);
+			},
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			taskAgent: &agentForTask,
 			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
@@ -827,7 +832,7 @@ class App
 				persistence.setTitle(tid, title);
 			},
 			broadcastTitleUpdate: &broadcastTitleUpdate,
-			broadcastSuggestionsUpdate: &broadcastSuggestionsUpdate,
+			broadcastSuggestionTrace: &broadcastSuggestionTrace,
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			emitTitleGenerationFailure: &emitTitleGenerationFailure,
 			devMode: () => config.dev_mode,
@@ -1045,8 +1050,8 @@ class App
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
 			},
-			generateSuggestions: (int tid) {
-				derivedTextJobs.generateSuggestions(tid);
+			generatePostUndoSuggestions: (int tid) {
+				derivedTextJobs.requestPostUndoSuggestions(tid);
 			},
 			unsubscribeTaskHistorySubscribers: (int tid) {
 				clientHub.unsubscribeAll(tid);
@@ -1707,7 +1712,7 @@ class App
 		case WsRequestType.approve_retry:
 			return Nullable!TaskAction(TaskAction.approve_retry);
 		case WsRequestType.set_archived, WsRequestType.set_task_title, WsRequestType.dismiss_attention,
-			WsRequestType.suggestion_feedback, WsRequestType.delete_task:
+			WsRequestType.delete_task:
 			return Nullable!TaskAction(TaskAction.manage);
 		case WsRequestType.promote_task:
 			return Nullable!TaskAction(TaskAction.promote);
@@ -1917,7 +1922,6 @@ class App
 			case WsRequestType.edit_raw_event:    handleEditRawEvent(ws, json); break;
 			case WsRequestType.set_archived:      handleSetArchivedMsg(ws, json); break;
 			case WsRequestType.set_task_title:    taskSettings.setTaskTitle(ws, json); break;
-			case WsRequestType.suggestion_feedback: handleSuggestionFeedbackMsg(ws, json); break;
 			case WsRequestType.suggestion_outcome: handleSuggestionOutcomeMsg(ws, json); break;
 			case WsRequestType.set_task_overrides: taskSettings.setTaskOverrides(ws, json); break;
 			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
@@ -2304,9 +2308,9 @@ class App
 				JSONFragment(toJson(TurnWorkingEvent())))).representation));
 		}
 
-		if (td.lastSuggestions.items.length > 0)
-			ws.send(Data(toJson(SuggestionsUpdateMessage("suggestions_update", tid,
-				td.lastSuggestions.items, td.lastSuggestions.traceId)).representation));
+		if (config.dev_mode && td.suggestionTraceId.length)
+			ws.send(Data(toJson(SuggestionTraceMessage("suggestion_trace", tid,
+				td.suggestionTraceId)).representation));
 
 		workflowTools.replayPendingClientPrompts(tid, (string payload) {
 			ws.send(Data(payload.representation));
@@ -3176,12 +3180,6 @@ class App
 		archiveManager.handleSetArchived(ws, json.tid, archived);
 	}
 
-	private void handleSuggestionFeedbackMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		if (auto error = derivedTextJobs.recordSuggestionFeedback(json.tid, json.trace_id, json.note))
-			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
-	}
-
 	package(cydo.server) void initializeDraftImageService()
 	{
 		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
@@ -3213,7 +3211,7 @@ class App
 	private void handleSuggestionOutcomeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		if (auto error = derivedTextJobs.recordSuggestionOutcome(
-			json.tid, json.trace_id, json.chip_index,
+			json.tid, json.trace_id, json.chip_text,
 			json.action.isNull ? "" : cast(string) json.action.get, json.note))
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
@@ -3477,8 +3475,7 @@ class App
 			accepted.needsAttention = false;
 			persistence.setNeedsAttention(tid, false);
 			accepted.notificationBody = "";
-			derivedTextJobs.clearSuggestions(tid);
-			derivedTextJobs.discardInFlightSuggestions(tid);
+			derivedTextJobs.invalidateSuggestions(tid);
 			taskList.broadcastTaskUpdate(tid);
 			return SubmissionOutcome();
 		}, (Exception e) {
@@ -5539,12 +5536,11 @@ class App
 		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
 	}
 
-	private void broadcastSuggestionsUpdate(int tid, GeneratedSuggestions suggestions)
+	private void broadcastSuggestionTrace(int tid, string traceId)
 	{
 		import ae.utils.json : toJson;
 		clientHub.sendToSubscribed(tid, Data(toJson(
-			SuggestionsUpdateMessage("suggestions_update", tid, suggestions.items,
-				suggestions.traceId)).representation));
+			SuggestionTraceMessage("suggestion_trace", tid, traceId)).representation));
 	}
 
 	private struct ImportPreparation
