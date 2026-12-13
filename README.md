@@ -242,7 +242,7 @@ Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
 ## Project Status
 
-CyDo is under active development. The current implementation covers phases 1-9 of the [roadmap](docs/VISION.md):
+CyDo is under active development. Phases 1–9 and 11 of the [roadmap](docs/VISION.md) are implemented. Phase 10 is in progress.
 
 - [x] Web UI with real-time streaming
 - [x] Multi-session management
@@ -253,8 +253,8 @@ CyDo is under active development. The current implementation covers phases 1-9 o
 - [x] Git worktree isolation
 - [x] Continuations (automatic successor task spawning)
 - [x] Inter-task communication (child-parent clarification)
-- [ ] Steward review agents
-- [ ] Merge train (CI queue with conflict handling)
+- [ ] Steward review agents (in progress, with singletons in place)
+- [x] Merge train (an integrator singleton queues, checks and lands work)
 
 ## License
 
