@@ -653,22 +653,40 @@ export function historyUserIdentity(row: DisplayMessage): HistoryUserIdentity {
   };
 }
 
+function indexUserRows(
+  messages: readonly DisplayMessage[],
+): Map<number, number> {
+  const origins = new Map<number, number>();
+  messages.forEach((row, index) => {
+    if (row.type === "user" && row.storedUser && row.originSeq !== undefined)
+      origins.set(row.originSeq, index);
+  });
+  return origins;
+}
+
 export function resolveUserRow(
   s: SessionState,
   base: number | null,
   check: (row: DisplayMessage) => boolean,
   target: string,
+  origins?: ReadonlyMap<number, number>,
 ): { index: number; row: DisplayMessage } | undefined {
   if (classifyBase(s, base) !== "inside") return undefined;
-  const index = s.messages.findIndex(
-    (row) =>
-      row.type === "user" &&
-      row.storedUser &&
-      row.originSeq === base &&
-      check(row),
-  );
+  const index = origins
+    ? (origins.get(base!) ?? -1)
+    : s.messages.findIndex(
+        (row) =>
+          row.type === "user" &&
+          row.storedUser &&
+          row.originSeq === base &&
+          check(row),
+      );
   const row = s.messages[index];
-  assertOrigin(row?.originSeq, base, target);
+  assertOrigin(
+    row && (!origins || check(row)) ? row.originSeq : undefined,
+    base,
+    target,
+  );
   return { index, row: row! };
 }
 
@@ -1506,6 +1524,7 @@ function reduceItemStartedUserMessage(
   ts: number | undefined,
   base: number | null,
   rowBase: number | undefined,
+  echoPending: true | undefined,
 ): SessionState {
   const { local_command_recovery: localCommandRecovery, ...displayEvent } =
     event;
@@ -1539,7 +1558,9 @@ function reduceItemStartedUserMessage(
   const target = resolveUserRow(
     s,
     base,
-    (row) => sameUserScope(historyUserIdentity(row), scope),
+    (row) =>
+      sameUserScope(historyUserIdentity(row), scope) &&
+      (!echoPending || row.pending === true),
     "user message for echo",
   );
   if (target) {
@@ -1618,7 +1639,7 @@ function reduceItemStartedUserMessage(
     removed: displacedPlaceholder?.removed,
     ts,
   });
-  if (displacedPlaceholder?.pending) {
+  if (echoPending) {
     // The agent echoes a replayed user message as soon as it consumes it —
     // that only proves submission to the harness, not that the LLM has seen
     // it. Keep the "submitted" presentation; assistant output promotes it
@@ -1626,7 +1647,6 @@ function reduceItemStartedUserMessage(
     echoMsg.ackState = 3;
     echoMsg.pending = true;
     echoMsg.echoPending = true;
-    state.mayHaveEchoPending = true;
   }
 
   if (event.is_meta) {
@@ -1729,33 +1749,29 @@ function reduceItemStarted(
       ts,
       base ?? null,
       refs?.rowBase as number | undefined,
+      refs?.echoPending,
     );
   }
   const rowBase = refs!.rowBase as number;
 
-  // Top-level assistant output proves the request containing the previously
-  // echoed user messages reached the model — promote them from "submitted to
-  // the harness" to the confirmed in-context presentation.
-  if (
-    !event.parent_tool_use_id &&
-    !event.is_sidechain &&
-    (event.item_type === "text" ||
-      event.item_type === "thinking" ||
-      event.item_type === "tool_use") &&
-    s.mayHaveEchoPending
-  ) {
+  const confirmedBases = refs?.confirmedBases;
+  const origins = confirmedBases && indexUserRows(s.messages);
+  for (const origin of confirmedBases ?? []) {
+    const target = resolveUserRow(
+      s,
+      origin,
+      (row) => row.pending === true && row.echoPending === true,
+      "pending user echo",
+      origins,
+    );
+    if (!target) continue;
     s = b.object(s);
     s.messages = b.array(s.messages);
-    for (let i = 0; i < s.messages.length; i++) {
-      const message = s.messages[i]!;
-      if (!message.echoPending) continue;
-      const promoted = b.object(message);
-      s.messages[i] = promoted;
-      promoted.echoPending = undefined;
-      promoted.pending = undefined;
-      promoted.ackState = undefined;
-    }
-    s.mayHaveEchoPending = false;
+    const promoted = b.object(target.row);
+    s.messages[target.index] = promoted;
+    promoted.echoPending = undefined;
+    promoted.pending = undefined;
+    promoted.ackState = undefined;
   }
 
   const state = b.object(s);

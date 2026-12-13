@@ -394,7 +394,6 @@ export interface TaskState {
   messages: DisplayMessage[];
   streamingMessageCount: number;
   lastStderrRowId: string | undefined;
-  mayHaveEchoPending: boolean;
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
   sessionStatus?: string | null;
@@ -554,7 +553,6 @@ export function makeTaskState(
     messages: [],
     streamingMessageCount: 0,
     lastStderrRowId: undefined,
-    mayHaveEchoPending: false,
     replacementEvents: new Map(),
     sessionInfo: null,
     sessionStatus: null,

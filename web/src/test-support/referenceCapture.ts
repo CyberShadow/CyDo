@@ -18,6 +18,8 @@ if (directory) {
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
         row_base: references?.rowBase,
+        echo_pending: references?.echoPending,
+        confirmed_bases: references?.confirmedBases,
       };
       appendFileSync(file, JSON.stringify(frame) + "\n");
     };

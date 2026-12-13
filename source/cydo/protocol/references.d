@@ -3,7 +3,7 @@ module cydo.protocol.references;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse;
 import cydo.protocol : Base;
 import cydo.protocol.context_order : ContextTarget;
-import std.algorithm : canFind, startsWith;
+import std.algorithm : canFind, sort, startsWith;
 import std.container.rbtree : RedBlackTree;
 import std.exception : enforce;
 import std.typecons : Nullable, nullable;
@@ -362,17 +362,21 @@ struct ReferenceIndex
             best = candidate;
     }
 
-    private void promoteReplayUsers()
+    private int[] promoteReplayUsers()
     {
         // Every visited row changes state and leaves this set.
         auto pending = replayPending;
         replayPending = null;
+        int[] confirmed;
         foreach (id, _; pending)
         {
             auto row = users[id];
+            confirmed ~= cast(int) row.seq;
             row.echoPending = row.pending = false;
             updateUser(users[id], row);
         }
+        sort(confirmed);
+        return confirmed;
     }
 
     private Base commitReceipt(size_t seq, Envelope receipt)
@@ -439,6 +443,7 @@ struct ReferenceIndex
             auto row = users[previous];
             echo.echoPending = e.is_replay && row.pending;
             echo.pending = echo.echoPending;
+            base.echoPending = echo.echoPending;
             echo.id = row.id;
             updateUser(users[previous], echo);
             base.primary = cast(int) row.seq;
@@ -514,7 +519,7 @@ struct ReferenceIndex
         if (event.type == "item/started" && event.item_type == "user_message")
             return commitUser(seq, event);
         Base base;
-        base.primary = commitEvent(seq, event, base.row);
+        base.primary = commitEvent(seq, event, base);
         return base;
     }
 
@@ -535,9 +540,8 @@ struct ReferenceIndex
         return missing;
     }
 
-    private int commitEvent(size_t seq, Probe e, out int rowBase)
+    private int commitEvent(size_t seq, Probe e, ref Base base)
     {
-        rowBase = absent;
         auto key = RunKey(e.task_id, e.run_id);
         auto parent = e.parentScope;
         switch (e.type)
@@ -546,14 +550,14 @@ struct ReferenceIndex
                 if (e.agent.length) sessionDriver = e.agent;
                 return absent;
             case "turn/delta":
-                if (auto row = parent in streams) rowBase = cast(int) *row;
-                else rowBase = missing;
+                if (auto row = parent in streams) base.row = cast(int) *row;
+                else base.row = missing;
                 return absent;
             case "turn/stop":
-                rowBase = missing;
+                base.row = missing;
                 if (auto row = parent in streams)
                 {
-                    rowBase = cast(int) *row;
+                    base.row = cast(int) *row;
                     if (e.uuid.length)
                     {
                         // The stop names a row that was created by its opener.
@@ -566,8 +570,8 @@ struct ReferenceIndex
                 }
                 return absent;
             case "turn/result":
-                if (auto row = null in streams) rowBase = cast(int) *row;
-                else rowBase = missing;
+                if (auto row = null in streams) base.row = cast(int) *row;
+                else base.row = missing;
                 closeStream(null);
                 return absent;
             case "agent/command_output":
@@ -575,19 +579,19 @@ struct ReferenceIndex
                 addMessageIdentity(e.uuid, DisplayOrder(seq), seq);
                 return absent;
             case "agent/notice":
-                rowBase = commitNotice(seq, e.uuid);
+                base.row = commitNotice(seq, e.uuid);
                 return absent;
             case "turn/retracted":
-                rowBase = commitNotice(seq, e.notice.type == "agent/notice" ? e.notice.uuid : null);
+                base.row = commitNotice(seq, e.notice.type == "agent/notice" ? e.notice.uuid : null);
                 return absent;
             case "agent/unrecognized":
             case "cydo/task_diagnostic":
-                rowBase = commitNotice(seq, null);
+                base.row = commitNotice(seq, null);
                 return absent;
             case "item/started":
                 if (!parent.length && !e.is_sidechain &&
                     (e.item_type == "text" || e.item_type == "thinking" || e.item_type == "tool_use"))
-                    promoteReplayUsers();
+                    base.confirmed = promoteReplayUsers();
                 auto stream = parent in streams;
                 auto row = stream ? *stream : (streams[parent] = seq);
                 if (!stream) assistantRows[row] = AssistantRow(scopeId: parent);
@@ -595,7 +599,7 @@ struct ReferenceIndex
                 auto prior = e.item_id in *blocks;
                 items[e.item_id] = prior ? *prior
                     : ((*blocks)[e.item_id] = Item(seq, row, e.item_type == "tool_use"));
-                rowBase = cast(int) row;
+                base.row = cast(int) row;
                 return prior ? cast(int) prior.seq : absent;
             case "item/abandoned":
                 if (auto current = e.item_id in items)
@@ -646,13 +650,13 @@ struct ReferenceIndex
                 findFirst(id, Identity.nonce, Match.global, e.correlation_id);
                 if (id == missing) return missing;
                 auto row = users[id];
-                auto base = cast(int) row.seq;
+                auto target = cast(int) row.seq;
                 if (e.consumed_as == "cancelled" ||
                     (e.consumed_as == "turn_start" && e.native_uuid.length &&
                      e.native_uuid != e.uuid && row.uuid.startsWith("enqueue-")))
                 {
                     removeUser(id);
-                    return base;
+                    return target;
                 }
 
                 row.pending = row.echoPending = false;
@@ -663,7 +667,7 @@ struct ReferenceIndex
                 }
                 if (e.consumed_as == "steering") row.nativeSubmission = e.native_uuid;
                 updateUser(users[id], row);
-                return base;
+                return target;
             default:
                 return absent;
         }
@@ -1013,7 +1017,7 @@ unittest
     {
         size_t seq;
         JSONFragment base;
-        JSONFragment row_base;
+        JSONFragment row_base, echo_pending, confirmed_bases;
     }
 
     @JSONPartial static struct Stream
@@ -1031,6 +1035,8 @@ unittest
             auto actual = index.commit(frame.seq, envelope.json).base;
             assert(Base.wire(actual.primary).json == frame.base.json, stream.name);
             assert(Base.wire(actual.row).json == frame.row_base.json, stream.name);
+            assert(Base.wire(actual.echoPending).json == frame.echo_pending.json, stream.name);
+            assert(Base.wire(actual.confirmed).json == frame.confirmed_bases.json, stream.name);
         }
     }
 }
@@ -1177,4 +1183,33 @@ unittest
     assert(users[2].uuid == "nested" && users[3].uuid == "meta");
     assert(users[4].uuid == "next");
     assert(users[4].order == ReferenceIndex.DisplayOrder(7));
+}
+
+@("Replay echoes publish pending state only for a pending predecessor")
+unittest
+{
+    ReferenceIndex index;
+    index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","pending":true}}`);
+    auto replay = index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","native_submission_uuid":"pending","is_replay":true}}`).base;
+    assert(replay.primary == 0 && replay.echoPending);
+    assert(!index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"unmatched","native_submission_uuid":"unmatched","is_replay":true}}`).base.echoPending);
+    assert(!index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"unmatched","native_submission_uuid":"unmatched","is_replay":true}}`).base.echoPending);
+    assert(!index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","native_submission_uuid":"pending"}}`).base.echoPending);
+}
+
+@("Root assistant starts publish ascending confirmations even for duplicate blocks")
+unittest
+{
+    ReferenceIndex index;
+    enum start = `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`;
+    assert(index.commit(0, start).base.confirmed.length == 0);
+    index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","pending":true}}`);
+    index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"second","pending":true}}`);
+    index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"second","native_submission_uuid":"second","is_replay":true}}`);
+    index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","native_submission_uuid":"first","is_replay":true}}`);
+    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"text","item_id":"nested","parent_tool_use_id":"tool"}}`).base.confirmed.length == 0);
+    assert(index.commit(6, `{"event":{"type":"item/started","item_type":"text","item_id":"side","is_sidechain":true}}`).base.confirmed.length == 0);
+    auto repeat = index.commit(7, start).base;
+    assert(repeat.primary == 0 && repeat.confirmed == [3, 4]);
+    assert(index.commit(8, start).base.confirmed.length == 0);
 }

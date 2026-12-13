@@ -61,9 +61,6 @@ function fullTranscriptAtCut(
         ...row,
         nativeSubmissionUuid: echo.native_submission_uuid,
         correlationId: echo.correlation_id,
-        ackState: echo.pending ? 3 : undefined,
-        pending: echo.pending || undefined,
-        echoPending: undefined,
       };
     }),
   };
@@ -346,7 +343,7 @@ it("Load all closes Copilot's historically outstanding nested tools", () => {
 
 type UserReferenceFrame = Omit<
   WireReferenceFrame,
-  "event" | "unconfirmedUserEvent"
+  "event" | "unconfirmedUserEvent" | "echo_pending"
 > &
   Partial<
     Record<
@@ -354,7 +351,7 @@ type UserReferenceFrame = Omit<
       object
     >
   > &
-  Pick<SequencedUserReceipt, "agent_acked">;
+  Pick<SequencedUserReceipt, "agent_acked"> & { echo_pending?: boolean };
 
 const receiptStreams: {
   name: string;

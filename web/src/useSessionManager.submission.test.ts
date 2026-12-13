@@ -1145,7 +1145,7 @@ describe("submission acknowledgement routing", () => {
         },
         2,
         undefined,
-        { base: 1 },
+        { base: 1, echoPending: true },
       );
     });
     const echoed = manager!.getByTid(42)!.messages.map((message) => ({

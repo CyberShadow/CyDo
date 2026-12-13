@@ -2276,6 +2276,18 @@ struct Base
     int anchor = absent;
     int launcher = absent;
     int row = absent;
+    bool echoPending;
+    const(int)[] confirmed;
+
+    static JSONFragment wire(bool flag)
+    {
+        return flag ? JSONFragment("true") : JSONFragment.init;
+    }
+
+    static JSONFragment wire(const(int)[] origins)
+    {
+        return origins.length ? JSONFragment(toJson(origins)) : JSONFragment.init;
+    }
 
     static JSONFragment wire(int seq)
     {
@@ -2307,11 +2319,15 @@ turn/delta, turn/stop: row_base      streaming assistant row in event scope   no
 turn/result: row_base                streaming root assistant row to close    no streaming row
 agent/notice, turn/retracted, agent/unrecognized, cydo/task_diagnostic: row_base
                                     streaming root assistant row to embed in standalone
+user echo: echo_pending             true when a replay echo remains pending     no
+root text/thinking/tool start: confirmed_bases  confirmed echo origins           no
 user echo: base                     user row in the same parent scope           new row
 receipt with identity: base         root user row                               new row
 user_message/consumed: base         user row by uuid or correlation nonce       unknown row
 agent/context: base                 tool or message identified by owner         no
 agent/context: anchor_base          context message identified by setup_anchor  no
+
+Confirmation lists contain strictly ascending origins and are absent when empty.
 
 A block starts at its first item start in a row and ends at abandonment or
 a start with the same id in another row. Launcher ownership ends at
@@ -2331,12 +2347,16 @@ struct TaskEventSeqEnvelope
 	@JSONOptional @TSType("number | null") JSONFragment anchor_base;
 	@JSONOptional @TSType("number | null") JSONFragment launcher_base;
 	@JSONOptional @TSType("number | null") JSONFragment row_base;
+	@JSONOptional @TSType("true") JSONFragment echo_pending;
+	@JSONOptional @TSType("readonly number[]") JSONFragment confirmed_bases;
 }
 
 TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
 {
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
-		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher), Base.wire(base.row));
+		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
+		Base.wire(base.row), Base.wire(base.echoPending),
+		Base.wire(base.confirmed));
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
@@ -2347,7 +2367,9 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 	auto row = Base.wire(base.row);
 	return stored[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string
 		~ (reference.json.length ? `,"base":` ~ reference.json : "")
-		~ (row.json.length ? `,"row_base":` ~ row.json : "") ~ "}";
+		~ (row.json.length ? `,"row_base":` ~ row.json : "")
+		~ (base.echoPending ? `,"echo_pending":true` : "")
+		~ (base.confirmed.length ? `,"confirmed_bases":` ~ Base.wire(base.confirmed).json : "") ~ "}";
 }
 
 @WireSemantics(`History-boundary enrichment of a canonical sequenced event after persistence correlation.`)

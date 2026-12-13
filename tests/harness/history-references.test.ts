@@ -478,6 +478,19 @@ harnessTest(
         );
         assert.ok(!opener.event.is_steering);
         expectBase(opener, queue.receipt, "live queued turn opener");
+        assert.equal(opener.event.is_replay, true, "queued replay opener");
+        assert.equal(opener.echo_pending, true, "queued replay echo");
+        const assistant = await client.waitFor("queued turn assistant start", () =>
+          queue.frames().find(
+            ({ event, seq }) =>
+              seq > opener.seq &&
+              event?.type === "item/started" &&
+              !event.parent_tool_use_id &&
+              !event.is_sidechain &&
+              ["text", "thinking", "tool_use"].includes(event.item_type),
+          ),
+        );
+        assert.deepEqual(assistant.confirmed_bases, [opener.seq]);
         await client.waitFor("queued turn result", () =>
           queue
             .frames()

@@ -3318,7 +3318,10 @@ describe("task event batches", () => {
         ]);
         snapshots.push(userRows().map((row) => ({ ...row })));
         await flush(() => {
-          connection.onTaskMessage(tid, echo, 12, 12, { base: 10 });
+          connection.onTaskMessage(tid, echo, 12, 12, {
+            base: 10,
+            echoPending: true,
+          });
         });
         expect(userRows()).toEqual([
           expect.objectContaining({

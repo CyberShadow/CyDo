@@ -294,3 +294,40 @@ it("rejects a receipt targeting a sidechain row with the same native identity", 
   }).toThrow(/invalid user target/);
   check([opening, { ...receipt, base: null }]);
 });
+
+it.each([
+  ["echo_pending", 1],
+  ["confirmed_bases", 2],
+] as const)("requires the simulated %s value", (field, origin) => {
+  const member = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "member",
+    uuid: "member",
+  } as const;
+  const frames: WireReferenceFrame[] = [
+    { seq: 0, event: { ...member, pending: true } },
+    {
+      seq: 1,
+      event: { ...member, native_submission_uuid: "member", is_replay: true },
+      base: 0,
+      echo_pending: true,
+    },
+    {
+      seq: 2,
+      event: { type: "item/started", item_type: "text", item_id: "answer" },
+      row_base: 2,
+      confirmed_bases: [1],
+    },
+  ];
+  expect(() => {
+    check(frames);
+  }).not.toThrow();
+  expect(() => {
+    check(
+      frames.map((frame) =>
+        frame.seq === origin ? { ...frame, [field]: undefined } : frame,
+      ),
+    );
+  }).toThrow(field);
+});

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   replay,
   reducerStarts,
+  stampHistoryOperations,
   transcript,
   type HistoryOperation,
 } from "../historyWindowTestHelpers";
@@ -126,3 +127,37 @@ it.each(["claude", "codex", "pi"] as const)(
     );
   },
 );
+
+it("keeps a replay echo pending at every cut before assistant output", () => {
+  const user = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "queued",
+    uuid: "queued",
+  } as const;
+  const operations = stampHistoryOperations(
+    [
+      { kind: "event", seq: 0, ts: 0, event: { ...user, pending: true } },
+      {
+        kind: "event",
+        seq: 1,
+        ts: 1,
+        event: {
+          ...user,
+          is_replay: true,
+          native_submission_uuid: user.uuid,
+        },
+      },
+    ],
+    "claude",
+  );
+  const initial = { ...makeTaskState(1), driver: "claude" as const };
+  const full = replay(initial, operations, 0);
+  expect(full.messages).toMatchObject([{ originSeq: 1, pending: true }]);
+  for (const { seq: cut } of operations) {
+    expect(
+      transcript(replay(initial, operations, cut), cut),
+      `cut ${cut}`,
+    ).toEqual(transcript(full, cut));
+  }
+});

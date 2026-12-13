@@ -17,14 +17,17 @@ import { makeTaskState, type TaskState } from "../types";
 import { replayReferenceRecorder } from "./replayReferences";
 import streams from "./user-reference-streams.json";
 
-type FixtureFrame = Omit<WireReferenceFrame, "event" | "unconfirmedUserEvent"> &
+type FixtureFrame = Omit<
+  WireReferenceFrame,
+  "event" | "unconfirmedUserEvent" | "echo_pending"
+> &
   Partial<
     Record<
       Extract<keyof WireReferenceFrame, "event" | "unconfirmedUserEvent">,
       object
     >
   > &
-  Pick<SequencedUserReceipt, "agent_acked">;
+  Pick<SequencedUserReceipt, "agent_acked"> & { echo_pending?: boolean };
 
 const fixtures: {
   name: string;
@@ -68,14 +71,11 @@ it.each(fixtures)(
         };
       }
       const event = frame.event as AgnosticEvent;
-      const refs =
-        frame.base === undefined && frame.row_base === undefined
-          ? undefined
-          : {
-              base: frame.base,
-              rowBase: frame.row_base,
-            };
-      expect(recorder.emit(event, seq)).toEqual(refs);
+      const refs = recorder.emit(event, seq);
+      expect(refs?.base).toBe(frame.base);
+      expect(refs?.rowBase).toBe(frame.row_base);
+      expect(refs?.echoPending).toBe(frame.echo_pending);
+      expect(refs?.confirmedBases).toEqual(frame.confirmed_bases);
       return {
         kind: "event",
         seq,

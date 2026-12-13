@@ -1030,7 +1030,7 @@ describe("live user echo reconciliation", () => {
       { ...replayUserEvent, browser_nonce: correlationId },
       replaySeq,
       undefined,
-      { base: 40 },
+      { base: 40, echoPending: true },
     );
     expectPendingUser(state);
     expect(userMessages(state)[0]).toMatchObject({ echoPending: true });
@@ -1321,6 +1321,7 @@ describe("live user echo reconciliation", () => {
 
     state = reduceMessage(state, secondReplay, secondSeq, undefined, {
       base: 42,
+      echoPending: true,
     });
     state = reduceMessage(
       state,

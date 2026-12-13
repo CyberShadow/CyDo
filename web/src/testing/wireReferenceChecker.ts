@@ -322,6 +322,8 @@ export function createWireReferenceChecker(configuredDriver = "") {
       }
       prior.set(seq, frame);
       const base = frame.base;
+      let expectedEchoPending: true | undefined;
+      const confirmed: number[] = [];
       if (frame.unconfirmedUserEvent && base === null)
         users.set(seq, {
           position: seq,
@@ -341,6 +343,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
               typeof base === "number" &&
               !!event.is_replay &&
               !!users.get(base)?.pending;
+            if (echoPending) expectedEchoPending = true;
             if (typeof base === "number") users.delete(base);
             users.set(seq, {
               position: event.is_meta
@@ -363,8 +366,10 @@ export function createWireReferenceChecker(configuredDriver = "") {
             !event.is_sidechain &&
             ["text", "thinking", "tool_use"].includes(event.item_type)
           ) {
-            for (const row of users.values()) {
-              if (row.echoPending) row.echoPending = row.pending = false;
+            for (const [origin, row] of users) {
+              if (!row.echoPending) continue;
+              confirmed.push(origin);
+              row.echoPending = row.pending = false;
             }
           }
           const row = streams.get(scope) ?? {
@@ -446,6 +451,16 @@ export function createWireReferenceChecker(configuredDriver = "") {
           break;
         }
       }
+      assert.equal(
+        frame.echo_pending,
+        expectedEchoPending,
+        `${label}: echo_pending`,
+      );
+      assert.deepEqual(
+        frame.confirmed_bases,
+        confirmed.length ? confirmed.sort((a, b) => a - b) : undefined,
+        `${label}: confirmed_bases`,
+      );
     },
   };
 }

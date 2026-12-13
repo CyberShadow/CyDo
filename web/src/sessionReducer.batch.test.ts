@@ -63,13 +63,6 @@ function checkStateInvariants(state: TaskState, context: string) {
       (message) => message.type === "assistant" && message.streaming === true,
     ).length,
   );
-  if (!state.mayHaveEchoPending) {
-    expect(
-      state.messages.some((message) => message.echoPending),
-      `${context}: echoPending message with a cleared flag`,
-    ).toBe(false);
-  }
-
   const expectedPaths = new Map<string, Map<string, true>>();
   for (const [path, file] of state.trackedFiles) {
     for (const { toolUseId } of file.edits) {
@@ -300,7 +293,7 @@ const readA = {
 } as const;
 const readB = { ...readA, item_id: "read-b" };
 
-it("promotes every replayed pending user message on assistant output", () => {
+it("promotes pending echoes named by assistant output", () => {
   const initial: TaskState = {
     ...makeTaskState(1),
     messages: ["first", "second"].map((prompt, originSeq) => ({
@@ -331,12 +324,11 @@ it("promotes every replayed pending user message on assistant output", () => {
         },
         index + 2,
         undefined,
-        { base: index },
+        { base: index, echoPending: true },
       ),
     initial,
   );
 
-  expect(echoes.mayHaveEchoPending).toBe(true);
   expect(echoes.messages.map((message) => message.echoPending)).toEqual([
     true,
     true,
@@ -344,6 +336,7 @@ it("promotes every replayed pending user message on assistant output", () => {
 
   const promoted = reduceMessage(deepFreeze(echoes), readA, 4, undefined, {
     rowBase: 4,
+    confirmedBases: [2, 3],
   });
   const users = promoted.messages.filter((message) => message.type === "user");
   expect(users.map((message) => message.uuid)).toEqual([
@@ -355,7 +348,6 @@ it("promotes every replayed pending user message on assistant output", () => {
     expect(message.pending).toBeUndefined();
     expect(message.ackState).toBeUndefined();
   }
-  expect(promoted.mayHaveEchoPending).toBe(false);
 });
 
 const resultA = {

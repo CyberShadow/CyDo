@@ -26,7 +26,8 @@
           "browser_nonce": "M",
           "is_replay": true
         },
-        "base": 1
+        "base": 1,
+        "echo_pending": true
       },
       {
         "seq": 3,

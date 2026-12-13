@@ -119,16 +119,25 @@ export function replayReferenceRecorder(configuredDriver = "") {
         case "item/started": {
           const parent = event.parent_tool_use_id || "";
           if (event.item_type !== "user_message") {
+            const confirmedBases: number[] = [];
             if (
               !parent &&
               !event.is_sidechain &&
               ["text", "thinking", "tool_use"].includes(event.item_type)
             ) {
               for (const row of users.values()) {
-                if (row.echoPending) row.echoPending = row.pending = false;
+                if (!row.echoPending) continue;
+                confirmedBases.push(row.seq);
+                row.echoPending = row.pending = false;
               }
             }
-            return items.emit(event, seq);
+            const refs = items.emit(event, seq);
+            return confirmedBases.length
+              ? {
+                  ...refs,
+                  confirmedBases: confirmedBases.sort((a, b) => a - b),
+                }
+              : refs;
           }
           const dependent = isUserEcho(event);
           const rowBase = event.is_meta ? undefined : items.activeRow(parent);
@@ -162,7 +171,11 @@ export function replayReferenceRecorder(configuredDriver = "") {
           };
           users.set(id, row);
           return dependent || rowBase !== undefined
-            ? { base: dependent ? base : undefined, rowBase }
+            ? {
+                base: dependent ? base : undefined,
+                rowBase,
+                ...(echoPending && { echoPending: true as const }),
+              }
             : undefined;
         }
         case "user_message/consumed": {
@@ -206,6 +219,8 @@ export function replayReferenceRecorder(configuredDriver = "") {
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
         row_base: references?.rowBase,
+        echo_pending: references?.echoPending,
+        confirmed_bases: references?.confirmedBases,
       });
       capture?.(seq, { event }, references);
       return references;
