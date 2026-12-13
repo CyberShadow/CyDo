@@ -198,12 +198,19 @@ Rejections feed back to the originating agent, which can rework and retry.
 
 ### 11. Merge train
 
-Worktree commits land via a merge queue that runs CI and handles conflicts.
+Worktree commits land through the `integrator` singleton, built within the
+task system rather than as a dedicated facility.
 
-Deliverable: agents produce commits; the system lands them via a serialized
-queue with CI validation, without agents running CI directly.
+Deliverable: a task submits its finished branch and gets back either a landed
+result or what it needs to fix; only the integrator advances the main branch,
+and only with trees that passed the project's checks.
 
-- Investigate whether implementable within the task system (as task types
-  and continuations) or requires a dedicated facility
-- Rebase and retry on conflict or CI failure
-- May require a task queue as prerequisite
+- Tasks submit their `cydo/<tid>` branch and worktree with Request
+- The integrator queues requests, bringing each up to date with the main
+  branch and running the project's checks on the exact tree before
+  fast-forwarding the branch
+- Work that fails the checks, or conflicts in a non-mechanical way, is sent
+  back with the failure and the main branch commit to rebase onto
+- Projects can add their own singletons alongside it; CyDo's own
+  `.cydo/task-types.yaml` adds `flaky_tests`, which investigates check
+  failures unrelated to the work
