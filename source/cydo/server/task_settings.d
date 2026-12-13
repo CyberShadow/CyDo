@@ -2,6 +2,9 @@ module cydo.server.task_settings;
 
 import std.array : join;
 import std.exception : enforce;
+import std.format : format;
+import std.logger : infof;
+import std.typecons : Nullable;
 import std.string : representation, strip;
 
 import ae.net.http.websocket : WebSocketAdapter;
@@ -13,11 +16,14 @@ import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : normalizeClaudeEffort;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, agentMembers, isPoolName,
 	viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
-	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, displayNameForDriver;
+	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, displayNameForDriver,
+	TaskAgentCheck, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
 import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
 	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
-	resolveSystemPromptSource, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations;
+	resolveSystemPromptSource, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations,
+	taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, TaskOverrideCarry, TaskOverrideDrop;
+import cydo.domain.tasks.lifecycle : TaskTypeChange;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
 	TaskStatus, TaskTypeChangeChoice, WsMessage;
@@ -30,6 +36,7 @@ import cydo.web.snapshots : TaskSettingsDefaultsScope;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, resolveCheckedTaskSandboxPolicy,
 	resolveTaskSandboxPolicy, validateTaskReadOnly;
+import cydo.workflow.tools.backend : taskTypeChangeResetReasons;
 
 version (unittest)
 {
@@ -40,6 +47,16 @@ version (unittest)
 }
 
 package(cydo):
+
+private string taskSelectionNotice(string agentNotice, const TaskOverrideDrop[] drops)
+{
+	import std.algorithm : map;
+	if (!drops.length)
+		return agentNotice;
+	auto reset = "Reset overrides: " ~ drops.map!(drop =>
+		taskOverrideLabel(drop.field) ~ " (" ~ drop.reason ~ ")").join(", ");
+	return agentNotice.length ? agentNotice ~ ". " ~ reset : reset;
+}
 
 struct TaskSettingsHost
 {
@@ -62,6 +79,14 @@ struct TaskSettingsHost
 	void delegate(int tid, string title) broadcastTitleUpdate;
 	void delegate(WebSocketAdapter ws, WsMessage json, string error, string errorField, string notice) finishTaskWrite;
 	void delegate(Exception e) failFast;
+	bool delegate(ref const TaskData td) taskRunning;
+	bool delegate(TaskData* task) isUnstartedDraft;
+	string delegate(string projectPath) taskTypeLoadRefusal;
+	TaskTypeChange delegate(const TaskData* task, TaskTypeDef previous, TaskTypeDef destination,
+		string[] dirs) prepareContinuationChange;
+	void delegate(int tid, string taskType) persistTaskType;
+	void delegate(TaskData* task, string taskType, string entryPoint, string agentName,
+		TaskOverrides overrides) commitTaskSelection;
 }
 
 final class TaskSettings
@@ -125,8 +150,7 @@ final class TaskSettings
 			effortChanged, errorField, resolvedModel);
 	}
 
-	// Sub-unit B privatizes this once the remaining App callers move.
-	package(cydo.server) string validateModelOverrides(string workspace, string agentName, const TaskTypeDef def,
+	private string validateModelOverrides(string workspace, string agentName, const TaskTypeDef def,
 		const TaskOverrides overrides, bool effortChanged,
 		string* errorField, ModelSpec* resolvedModel = null)
 	{
@@ -223,8 +247,7 @@ final class TaskSettings
 		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, host.taskAgent(td).name.require());
 	}
 
-	// Sub-unit B privatizes this once the remaining App callers move.
-	package(cydo.server) void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
+	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
 		bool usesPromptTemplate, string candidate, string* errorField = null)
 	{
 		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
@@ -372,6 +395,287 @@ final class TaskSettings
 			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
 	}
 
+	void setTaskType(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = host.getTask(tid);
+		auto destination = json.task_type;
+		void reject(string error) { host.finishTaskWrite(ws, json, error, "task_type", null); }
+
+		if (tid < 0 || td is null)
+			return reject("Task does not exist");
+		if (destination.length == 0)
+			return reject("Unknown task type: ");
+		if (destination == td.taskType)
+			return host.finishTaskWrite(ws, json, null, null, null);
+		if (host.taskRunning(*td))
+			return reject("End the task to change type");
+		if (!td.firstSubmissionAccepted)
+			return reject("Choose an entry point to change a draft's type");
+		if (auto refusal = host.taskTypeLoadRefusal(td.projectPath))
+			return reject(refusal);
+
+		if (auto refusal = taskTypeChangeAgentRefusal(td))
+			return reject(refusal);
+
+		auto types = host.taskTypesForProject(td.projectPath);
+		auto entries = host.entryPointsForProject(td.projectPath);
+		auto interactive = taskTypeChangeInteractiveSet(types, entries);
+		auto source = td.taskType;
+		auto previous = types.byName(source);
+		if (source !in interactive || previous is null)
+			return reject("Only interactive tasks can change type; '" ~ source ~ "' is not one");
+
+		if (auto refusal = taskTypeChangeDestinationRefusal(types, entries, interactive,
+			destination, td.hasWorktree))
+			return reject(refusal);
+
+		TaskTypeChange change;
+		try
+		{
+			auto nextType = types.byName(destination);
+			resolveTaskAgentPolicy(config, nextType, td.workspace).requireAllowed(td.agentName, TaskAgentCheck.keep);
+			change = host.prepareContinuationChange(td, *previous,
+				*nextType, host.promptSearchPath(td.projectPath));
+		}
+		catch (Exception e)
+			return reject(e.msg);
+
+		change.commit(td, tid, host.persistTaskType, host.persistTaskOverrides,
+			&host.taskList.broadcastTaskUpdate);
+		auto reasons = taskTypeChangeResetReasons(change);
+		infof("Type change: tid=%d %s → %s (user)%s", tid, source, destination,
+			reasons.length ? " reset overrides: " ~ reasons : "");
+		host.finishTaskWrite(ws, json, null, null, null);
+	}
+
+	void setEntryPoint(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = host.getTask(tid);
+		if (tid < 0 || td is null)
+			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
+		if (!host.isUnstartedDraft(td))
+		{
+			if (json.entry_point.length == 0)
+				return host.finishTaskWrite(ws, json, "Unknown entry point: ", null, null);
+			if (td.entryPoint == json.entry_point)
+				return host.finishTaskWrite(ws, json, null, null, null);
+			if (td.firstSubmissionAccepted)
+				return host.finishTaskWrite(ws, json,
+					"The entry point is fixed once the task has started; change its type instead", null, null);
+			if (host.taskRunning(*td))
+				return host.finishTaskWrite(ws, json, "End the task to change entry point", null, null);
+		}
+		auto result = applyDraftSelection(td, Nullable!string(json.entry_point), null, Nullable!TaskOverrides.init);
+		host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
+	}
+
+	void setAgentName(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = host.getTask(tid);
+		if (tid < 0 || td is null)
+			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
+		if (json.agent_name.length == 0)
+			return host.finishTaskWrite(ws, json, "Unknown agent: ", null, null);
+		const pool = isPoolName(config, json.agent_name);
+		if (pool && td.agentBound)
+			return host.finishTaskWrite(ws, json,
+				"Pick a concrete agent; this task's history lives in one profile.", "agent", null);
+		if (td.agentName != json.agent_name && host.taskRunning(*td))
+			return host.finishTaskWrite(ws, json, "End the task to change agent", null, null);
+		if (!isSelectableAgentName(config, json.agent_name))
+			return host.finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name, "agent", null);
+		if (host.isUnstartedDraft(td))
+		{
+			auto result = applyDraftSelection(td, Nullable!string.init, json.agent_name, Nullable!TaskOverrides.init);
+			return host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
+		}
+		try
+		{
+			auto type = host.taskTypesForProject(td.projectPath).byName(td.taskType);
+			enforce(type !is null, "Unknown task type: " ~ td.taskType);
+			resolveTaskAgentPolicy(config, type, td.workspace).requireAllowed(json.agent_name);
+			if (td.agentName == json.agent_name)
+				return host.finishTaskWrite(ws, json, null, null, null);
+			auto error = validateAgentChange(td, json.agent_name);
+			if (error.length)
+				return host.finishTaskWrite(ws, json, error, "agent", null);
+			validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
+			if (pool)
+			{
+				string errorField;
+				error = validateModelOverrides(td.workspace, json.agent_name, *type, td.overrides, false, &errorField);
+				if (error.length)
+					return host.finishTaskWrite(ws, json, error, errorField, null);
+			}
+		}
+		catch (Exception e)
+			return host.finishTaskWrite(ws, json, e.msg, "agent", null);
+		host.commitTaskSelection(td, td.taskType, td.entryPoint, json.agent_name, td.overrides);
+		host.finishTaskWrite(ws, json, null, null, null);
+	}
+
+	void setDraftSelection(WebSocketAdapter ws, WsMessage json)
+	{
+		if (json.agent_name !is null && !json.agent_name.length)
+			return host.finishTaskWrite(ws, json, "Unknown agent: ", "agent", null);
+		if (json.entry_point !is null && !json.entry_point.length)
+			return host.finishTaskWrite(ws, json, "Unknown entry point: ", "entry_point", null);
+		if (json.entry_point is null && !json.agent_name.length && json.selection_overrides.isNull)
+			return host.finishTaskWrite(ws, json, "set_draft_selection requires a selection change", null, null);
+		auto entry = json.entry_point is null ? Nullable!string.init : Nullable!string(json.entry_point);
+		auto result = applyDraftSelection(host.getTask(json.tid), entry, json.agent_name, json.selection_overrides);
+		host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
+	}
+
+	private void reconcileDraftAgentOverrides(string agentName, ref TaskOverrideCarry carry)
+	{
+		if (!carry.kept.effort.isNull
+			&& !driverSupportsEffort(resolveConfiguredAgent(config, viewAgentName(config, agentName)).driver))
+		{
+			carry.kept.effort.nullify();
+			carry.dropped ~= TaskOverrideDrop("effort", "agent '" ~ agentName ~ "' does not support effort");
+		}
+	}
+
+	private struct DraftSelectionResult
+	{
+		string error;
+		string errorField;
+		string notice;
+	}
+
+	private DraftSelectionResult applyDraftSelection(TaskData* task, Nullable!string requestedEntry,
+		string explicitAgent, Nullable!TaskOverrides overrides)
+	{
+		if (!host.isUnstartedDraft(task))
+			return DraftSelectionResult("set_draft_selection requires an unstarted draft");
+
+		string errorField;
+		try
+		{
+			auto types = host.taskTypesForProject(task.projectPath);
+			auto entries = host.entryPointsForProject(task.projectPath);
+			auto entryPoint = requestedEntry.isNull ? task.entryPoint : requestedEntry.get;
+			auto entry = requestedEntry.isNull ? null : entries.byName(entryPoint);
+			if (!requestedEntry.isNull && entry is null)
+				return DraftSelectionResult("Unknown entry point: " ~ entryPoint, "entry_point");
+
+			auto typeName = entry is null ? task.taskType : entry.resolvedType;
+			auto changesEntryOrType = entryPoint != task.entryPoint || typeName != task.taskType;
+			auto type = types.byName(typeName);
+			if (type is null)
+				return DraftSelectionResult("Unknown task type: " ~ typeName, "entry_point");
+
+			auto policy = resolveTaskAgentPolicy(config, type, task.workspace);
+			auto nextAgent = task.agentName;
+			string switchNotice;
+			errorField = "agent";
+			if (explicitAgent.length)
+			{
+				policy.requireAllowed(explicitAgent);
+				nextAgent = explicitAgent;
+			}
+			else if (changesEntryOrType)
+			{
+				auto disallowed = !policy.allows(task.agentName);
+				bool usedPreviousDefault;
+				if (!disallowed)
+				{
+					if (auto previous = types.byName(task.taskType))
+					{
+						try
+							usedPreviousDefault = renderEntryDefaultAgent(config, previous, task.workspace) == task.agentName;
+						catch (Exception)
+						{
+							// A broken source default does not establish that the saved agent was defaulted.
+						}
+					}
+				}
+				if (disallowed || usedPreviousDefault)
+				{
+					nextAgent = policy.entryDefault(config, entryPoint);
+					switchNotice = disallowed
+						? format("Agent switched to %s: %s allows [%s]", nextAgent, entryPoint, policy.allowed.join(", "))
+						: format("Agent switched to %s: %s is the default for %s", nextAgent, nextAgent, entryPoint);
+				}
+			}
+
+			if (!changesEntryOrType
+				&& nextAgent == task.agentName && overrides.isNull)
+				return DraftSelectionResult.init;
+
+			auto base = overrides.isNull ? task.overrides : overrides.get;
+			auto usesPromptTemplate = !task.firstSubmissionAccepted;
+			errorField = null;
+			auto proposed = TaskData(task.tid, task.workspace, task.projectPath);
+			proposed.worktreeTid = task.worktreeTid;
+			proposed.overrides = task.overrides;
+			proposed.firstSubmissionAccepted = task.firstSubmissionAccepted;
+			proposed.taskType = typeName;
+			proposed.entryPoint = entryPoint;
+			proposed.agentName = nextAgent;
+			auto carry = TaskOverrideCarry(base);
+			if (changesEntryOrType)
+			{
+				auto previous = types.byName(task.taskType);
+				auto previousEntry = entries.byName(task.entryPoint);
+				carry = TaskTypeChange(base, previous is null ? TaskTypeDef.init : *previous,
+					*type, host.promptSearchPath(task.projectPath),
+					previousEntry is null ? null : previousEntry.prompt_template,
+					entry is null ? null : entry.prompt_template, usesPromptTemplate).carry;
+			}
+			reconcileDraftAgentOverrides(nextAgent, carry);
+
+			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
+			resolveCheckedTaskSandboxPolicy(config, &proposed, host.taskAgent(&proposed).name, *type, carry.kept,
+				types.isInteractive(entries, typeName), false, &errorField);
+			if (overrides.isNull && isPoolName(config, nextAgent))
+			{
+				auto error = validateModelOverrides(proposed.workspace, nextAgent, *type, carry.kept, false, &errorField);
+				if (error.length)
+					return DraftSelectionResult(error, errorField);
+			}
+			if (!overrides.isNull)
+			{
+				auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
+				if (error.length)
+					return DraftSelectionResult(error, errorField);
+			}
+
+			auto notice = taskSelectionNotice(task.agentName != nextAgent ? switchNotice : null, carry.dropped);
+			if (task.taskType != typeName || task.entryPoint != entryPoint
+				|| task.agentName != nextAgent || task.overrides != carry.kept)
+				host.commitTaskSelection(task, typeName, entryPoint, nextAgent, carry.kept);
+			return DraftSelectionResult(null, null, notice);
+		}
+		catch (Exception e)
+			return DraftSelectionResult(e.msg, errorField);
+	}
+
+	private string validateAgentChange(const TaskData* td, string newName)
+	{
+		auto selected = host.taskAgent(td);
+		if (!td.agentBound && (td.status == TaskStatus.pending
+			|| selected.name.state == TaskAgentState.unconfigured))
+			return null;
+		if (selected.agent is null)
+			return "Agent '" ~ td.agentName
+				~ "' is no longer configured; CyDo can't tell which driver this task's history needs";
+		auto current = selected.require().driver;
+		auto candidate = resolveConfiguredAgent(config, viewAgentName(config, newName)).driver;
+		if (current != candidate)
+			return format!"This task uses the %s driver; agent '%s' uses %s. A started task can only move to an agent with the same driver."(
+				current, newName, candidate);
+		if (td.agentSessionId.length == 0)
+			return null;
+		auto context = host.taskNativeHistoryContext(td);
+		context.agentName = newName;
+		return host.validateHistoryProfile(td.tid, context, null);
+	}
+
 	private TaskTypeChangeChoice taskTypeChangeChoice(const TaskData* td)
 	{
 		TaskTypeChangeChoice choice;
@@ -384,8 +688,7 @@ final class TaskSettings
 		return choice;
 	}
 
-	// Sub-unit B privatizes this once the remaining App callers move.
-	package(cydo.server) string taskTypeChangeAgentRefusal(const TaskData* td)
+	private string taskTypeChangeAgentRefusal(const TaskData* td)
 	{
 		auto members = agentMembers(config, td.agentName);
 		if (members is null)
@@ -1028,4 +1331,93 @@ unittest // Draft model overrides persist in order without a live session.
 	assert(calls == ["persist", "broadcast", "finish"]);
 	assert(task.overrides == replacement);
 	assert(validationCalls == 1 && !settings.modelChangeInProgress(tid));
+}
+
+unittest // Draft selection rejects started tasks and explicitly empty agent names.
+{
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	enum tid = 1;
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, null, null);
+	auto task = tid in tasks;
+	task.firstSubmissionAccepted = true;
+	task.entryPoint = "original";
+
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected();
+	WsMessage request;
+	string expectedError, expectedField;
+	size_t replies;
+	auto settings = new TaskSettings(TaskSettingsHost(
+		getTask: id => id in tasks,
+		isUnstartedDraft: td => !td.firstSubmissionAccepted,
+		commitTaskSelection: (td, taskType, entryPoint, agentName, overrides) {
+			assert(0, "Refused draft selection must not commit");
+		},
+		finishTaskWrite: (ws, json, error, field, notice) {
+			assert(ws is socket && json.tid == tid);
+			assert(json.type == request.type && json.correlation_id == request.correlation_id);
+			assert(error == expectedError, error);
+			assert(field == expectedField && notice.length == 0);
+			++replies;
+		},
+	));
+
+	request = WsMessage(type: "set_draft_selection", tid: tid, entry_point: "replacement",
+		correlation_id: "draft-entry");
+	expectedError = "set_draft_selection requires an unstarted draft";
+	settings.setDraftSelection(socket, request);
+	assert(replies == 1 && task.entryPoint == "original");
+
+	task.firstSubmissionAccepted = false;
+	request = WsMessage(type: "set_draft_selection", tid: tid, agent_name: "",
+		correlation_id: "draft-agent");
+	expectedError = "Unknown agent: ";
+	expectedField = "agent";
+	settings.setDraftSelection(socket, request);
+	assert(replies == 2);
+}
+
+unittest // Running tasks and unsubmitted drafts refuse type changes without persisting.
+{
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	enum tid = 1;
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, null, null);
+	auto task = tid in tasks;
+	task.taskType = "original";
+	task.firstSubmissionAccepted = true;
+
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected();
+	auto request = WsMessage(type: "set_task_type", tid: tid, task_type: "replacement",
+		correlation_id: "type-write");
+	bool running = true;
+	string expectedError = "End the task to change type";
+	size_t replies;
+	auto settings = new TaskSettings(TaskSettingsHost(
+		getTask: id => id in tasks,
+		taskRunning: (ref const TaskData td) => running,
+		persistTaskType: (id, taskType) {
+			assert(0, "Refused type change must not persist");
+		},
+		finishTaskWrite: (ws, json, error, field, notice) {
+			assert(ws is socket && json.tid == tid);
+			assert(json.type == request.type && json.correlation_id == request.correlation_id);
+			assert(error == expectedError, error);
+			assert(field == "task_type" && notice.length == 0);
+			++replies;
+		},
+	));
+
+	settings.setTaskType(socket, request);
+	assert(replies == 1 && task.taskType == "original");
+
+	running = false;
+	task.firstSubmissionAccepted = false;
+	expectedError = "Choose an entry point to change a draft's type";
+	settings.setTaskType(socket, request);
+	assert(replies == 2 && task.taskType == "original");
 }

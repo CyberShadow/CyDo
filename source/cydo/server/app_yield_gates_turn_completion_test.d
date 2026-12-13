@@ -1803,7 +1803,7 @@ unittest
 	assert(update.task.tid == tid && !update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
-	app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "alternate",
+	app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate",
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
@@ -1811,7 +1811,7 @@ unittest
 	assert(update.task.tid == tid && update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
-	app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "claude",
+	app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "claude",
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
@@ -2035,7 +2035,7 @@ unittest
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			auto start = fixture.socket.sent.length;
 			app.tasks[owner].workspace = workspace;
-			app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
@@ -2178,11 +2178,11 @@ unittest
 		else if (scenario == "unopened")
 		{
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
-			app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 			assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing);
 			write(path, prefix ~ "\n");
-			app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "claude", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "claude", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
 			assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing);
 			assert(!app.tasks[tid].history.isLoaded);
