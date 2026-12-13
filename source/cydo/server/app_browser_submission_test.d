@@ -543,7 +543,7 @@ unittest
 	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
 	assert(!operations.compact.ready);
 
-	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	app.sessionSteering.compactTask(fixture.socket, WsMessage(type: "compact_task", tid: tid));
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.type == "error" && error.tid == tid);
 	assert(error.message == "Context can only be compacted while the agent is running and idle");
@@ -627,7 +627,7 @@ unittest
 	assert(unavailable.type == "history_operations" && unavailable.tid == tid);
 	assert(unavailable.history_operations.compact == CompactOperation.init);
 
-	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	app.sessionSteering.compactTask(fixture.socket, WsMessage(type: "compact_task", tid: tid));
 	assert(fixture.socket.sent.length == sent + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[sent]);
 	assert(error.type == "error" && error.tid == tid);
@@ -672,7 +672,7 @@ unittest
 			results ~= translatedEventAs!TurnResultEvent(event.translated);
 		};
 		auto claim = app.taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
-		app.startCodexCompaction(tid, session, claim, (string message) {
+		app.sessionSteering.startCodexCompaction(tid, session, claim, (string message) {
 			WebSocketAdapter ws = fixture.socket;
 			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 		});

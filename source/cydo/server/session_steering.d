@@ -9,7 +9,7 @@ import ae.sys.data : Data;
 import ae.utils.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
-import cydo.agent.contract : Agent;
+import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
@@ -17,7 +17,8 @@ import cydo.agent.session : AgentSession, MessageSource, SubmissionHistoryCancel
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessagePrefix, wrapKnownSystemMessage;
-import cydo.protocol : ContentBlock, DeniedCall, ErrorMessage, RetryCommandInput, TranslatedEvent,
+import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage,
+	HistoryOperations, RetryCommandInput, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -45,7 +46,12 @@ struct SessionSteeringHost
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		const(ContentBlock)[] content, string cydoMeta, Agent compactAgent,
-		bool manualCodexReminder) sendPreparedTaskMessage;
+		bool manualCodexReminder, void delegate(TaskData*) acceptedSubmissionMutation,
+		MessageSource source, bool manualClaudeCompact) sendPreparedTaskMessage;
+	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
+	HistoryOperations delegate(int tid, const ref TaskHistoryResolution resolution) resolvedHistoryOperationsForTask;
+	void delegate(int tid) scheduleHistoryOperations;
+	void delegate(int tid) activateRunningTurn;
 	void delegate(int tid, string subject, string reason) reportUnavailableAgent;
 	void delegate(Exception e) failFast;
 }
@@ -142,6 +148,86 @@ final class SessionSteering
 		}).except(host.failFast).ignoreResult();
 	}
 
+	void compactTask(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		void refuse(string reason)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+		}
+		if (host.getTask(tid) is null)
+			return refuse("Task is no longer available");
+		auto target = host.taskSessionRunner().sessionForTask(tid);
+		auto binding = host.taskSessionRunner().liveHistoryBinding(tid, target);
+		// Compact resolves only the live session's history. A startup or stopped
+		// task can still have history resolved through its configured agent.
+		auto resolution = binding is null ? TaskHistoryResolution.noSession() : host.resolveTaskHistory(tid);
+		auto operation = host.resolvedHistoryOperationsForTask(tid, resolution).compact;
+		if (!operation.ready)
+		{
+			if (resolution.kind == TaskHistoryResolutionKind.access
+				&& operation == CompactOperation.init)
+				return refuse("This agent can't compact its context");
+			return refuse("Context can only be compacted while the agent is running and idle");
+		}
+		if (json.instructions.length > 0 && !operation.instructions)
+			return refuse("This agent can't compact with focus instructions");
+
+		auto claim = host.taskSessionRunner().claimTurn(tid, TurnPurpose.aside);
+		if (auto claude = cast(ClaudeCodeSession) target)
+		{
+			assert(operation.mechanism == CompactionMechanism.claude_command);
+			binding.manualClaudeCompaction = true;
+			auto text = ClaudeCodeSession.compactCommand(json.instructions);
+			host.sendPreparedTaskMessage(tid, claude, claim, [ContentBlock("text", text)],
+				null, binding.agent, false, (TaskData*) { host.activateRunningTurn(tid); },
+				MessageSource.user, true)
+				.then((SubmissionOutcome outcome) {
+					host.taskSessionRunner().settleClaim(tid, claim, outcome);
+					if (outcome.rejection !is null)
+					{
+						if (auto current = host.taskSessionRunner().liveHistoryBinding(tid, claude))
+							current.manualClaudeCompaction = false;
+						host.scheduleHistoryOperations(tid);
+						refuse(outcome.rejection.msg);
+					}
+				}).except(host.failFast).ignoreResult();
+		}
+		else if (auto pi = cast(PiSession) target)
+		{
+			assert(operation.mechanism == CompactionMechanism.pi_native);
+			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), &refuse);
+		}
+		else
+		{
+			auto codex = cast(CodexSession) target;
+			assert(codex !is null && operation.mechanism == CompactionMechanism.codex_native);
+			startCodexCompaction(tid, codex, claim, &refuse);
+		}
+	}
+
+	void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
+		void delegate(string) refuse)
+	{
+		acceptNativeCompaction(tid, codex, claim, codex.compactThread(), refuse);
+	}
+
+	private void acceptNativeCompaction(int tid, AgentSession session, TurnClaim claim,
+		Promise!void acceptance, void delegate(string) refuse)
+	{
+		acceptance.then(() {
+			// The output barrier keeps exit and unmapping behind acceptance.
+			assert(host.taskSessionRunner().sessionForTask(tid) is session, "Compact acceptance lost its mapped session");
+			host.getTask(tid).turns.accept(claim);
+			if (!host.taskSessionRunner().sessionEnding(tid))
+				host.activateRunningTurn(tid);
+			host.taskList.broadcastTaskUpdate(tid);
+		}, (Exception error) {
+			host.taskSessionRunner().settleClaim(tid, claim, SubmissionOutcome(error));
+			refuse(error.msg);
+		}).except(host.failFast).ignoreResult();
+	}
+
 	string buildPostCompactionReminder(string taskType, string systemPrompt)
 	{
 		auto body = "[CYDO TASK MODE REMINDER]\n\n"
@@ -228,7 +314,7 @@ final class SessionSteering
 		auto reminderMeta = host.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
 		auto submission = host.sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			reminderMeta, compactAgent, manual && codex !is null);
+			reminderMeta, compactAgent, manual && codex !is null, null, MessageSource.harness, false);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) host.taskSessionRunner().settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
@@ -491,4 +577,24 @@ unittest
 		assert(tasks[1].compactionReminderInFlight);
 		assert(!tasks[2].compactionReminderInFlight);
 	}
+}
+
+@("manual compaction refuses an unknown task")
+unittest
+{
+	TaskData[int] tasks;
+	auto steering = new SessionSteering(SessionSteeringHost(
+		getTask: tid => tid in tasks,
+		taskSessionRunner: delegate TaskSessionRunner() {
+			assert(false, "Manual compaction inspected the session for a missing task");
+		},
+	));
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected();
+
+	steering.compactTask(socket, WsMessage(type: "compact_task", tid: 1));
+	assert(socket.sent.length == 1);
+	auto error = jsonParse!ErrorMessage(socket.sent[0]);
+	assert(error.type == "error" && error.tid == 1);
+	assert(error.message == "Task is no longer available");
 }

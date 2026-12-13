@@ -342,9 +342,15 @@ class App
 			sendToSubscribed: &clientHub.sendToSubscribed,
 			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body, source),
-			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manual) =>
+			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manualCodexReminder,
+				accepted, source, manualClaudeCompact) =>
 				sendPreparedTaskMessage(tid, target, claim, content, null, meta,
-					compactAgent: compactAgent, manualCodexReminder: manual),
+					acceptedSubmissionMutation: accepted, source: source, compactAgent: compactAgent,
+					manualClaudeCompact: manualClaudeCompact, manualCodexReminder: manualCodexReminder),
+			resolveTaskHistory: &resolveTaskHistory,
+			resolvedHistoryOperationsForTask: &resolvedHistoryOperationsForTask,
+			scheduleHistoryOperations: &scheduleHistoryOperations,
+			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			failFast: e => failFast(e),
 		));
@@ -1950,7 +1956,7 @@ class App
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
-			case WsRequestType.compact_task:      handleCompactTaskMsg(ws, json); break;
+			case WsRequestType.compact_task:      sessionSteering.compactTask(ws, json); break;
 			case WsRequestType.close_stdin:       handleCloseStdinMsg(json); break;
 			case WsRequestType.kill:              handleKillMsg(ws, json); break;
 			case WsRequestType.dismiss_attention: handleDismissAttention(json); break;
@@ -3017,86 +3023,6 @@ class App
 		}, (Exception e) {
 			refuse("Could not move the tool call to the background: " ~ e.msg);
 		}).ignoreResult();
-	}
-
-	package(cydo.server) void handleCompactTaskMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		void refuse(string reason)
-		{
-			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
-		}
-		if (tid !in tasks)
-			return refuse("Task is no longer available");
-		auto target = sessionForTask(tid);
-		auto binding = taskSessionRunner.liveHistoryBinding(tid, target);
-		// Compact resolves only the live session's history. A startup or stopped
-		// task can still have history resolved through its configured agent.
-		auto resolution = binding is null ? TaskHistoryResolution.noSession() : resolveTaskHistory(tid);
-		auto operation = resolvedHistoryOperationsForTask(tid, resolution).compact;
-		if (!operation.ready)
-		{
-			if (resolution.kind == TaskHistoryResolutionKind.access
-				&& operation == CompactOperation.init)
-				return refuse("This agent can't compact its context");
-			return refuse("Context can only be compacted while the agent is running and idle");
-		}
-		if (json.instructions.length > 0 && !operation.instructions)
-			return refuse("This agent can't compact with focus instructions");
-
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
-		if (auto claude = cast(ClaudeCodeSession) target)
-		{
-			assert(operation.mechanism == CompactionMechanism.claude_command);
-			binding.manualClaudeCompaction = true;
-			auto text = ClaudeCodeSession.compactCommand(json.instructions);
-			sendPreparedTaskMessage(tid, claude, claim, [ContentBlock("text", text)],
-				acceptedSubmissionMutation: (TaskData*) { activateRunningTurn(tid, false); },
-				source: MessageSource.user, compactAgent: binding.agent, manualClaudeCompact: true)
-				.then((SubmissionOutcome outcome) {
-					taskSessionRunner.settleClaim(tid, claim, outcome);
-					if (outcome.rejection !is null)
-					{
-						if (auto current = taskSessionRunner.liveHistoryBinding(tid, claude))
-							current.manualClaudeCompaction = false;
-						scheduleHistoryOperations(tid);
-						refuse(outcome.rejection.msg);
-					}
-				}).except(&failFast).ignoreResult();
-		}
-		else if (auto pi = cast(PiSession) target)
-		{
-			assert(operation.mechanism == CompactionMechanism.pi_native);
-			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), &refuse);
-		}
-		else
-		{
-			auto codex = cast(CodexSession) target;
-			assert(codex !is null && operation.mechanism == CompactionMechanism.codex_native);
-			startCodexCompaction(tid, codex, claim, &refuse);
-		}
-	}
-
-	package(cydo.server) void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
-		void delegate(string) refuse)
-	{
-		acceptNativeCompaction(tid, codex, claim, codex.compactThread(), refuse);
-	}
-
-	private void acceptNativeCompaction(int tid, AgentSession session, TurnClaim claim,
-		Promise!void acceptance, void delegate(string) refuse)
-	{
-		acceptance.then(() {
-			// The output barrier keeps exit and unmapping behind acceptance.
-			assert(sessionForTask(tid) is session, "Compact acceptance lost its mapped session");
-			tasks[tid].turns.accept(claim);
-			if (!taskSessionRunner.sessionEnding(tid))
-				activateRunningTurn(tid, false);
-			taskList.broadcastTaskUpdate(tid);
-		}, (Exception error) {
-			taskSessionRunner.settleClaim(tid, claim, SubmissionOutcome(error));
-			refuse(error.msg);
-		}).except(&failFast).ignoreResult();
 	}
 
 	package(cydo.server) void handleCloseStdinMsg(WsMessage json)
