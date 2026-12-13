@@ -2268,6 +2268,12 @@ class App
 		// Broadcast updated task state so all other clients see the new task.
 		taskList.broadcastTaskUpdate(tid);
 
+		submitCreatedTaskMessage(ws, tid, blocks, nonce, lineage);
+	}
+
+	private void submitCreatedTaskMessage(WebSocketAdapter ws, int tid, ContentBlock[] blocks,
+		string nonce, ulong lineage)
+	{
 		// The initial replay subscribes the origin before the atomic send.
 		if (blocks.length > 0)
 		{
