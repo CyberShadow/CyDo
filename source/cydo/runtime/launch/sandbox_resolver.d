@@ -6,11 +6,13 @@ import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
 import core.sys.posix.sys.stat : S_ISBLK, S_ISCHR, S_ISDIR;
-import std.file : getAttributes, isSymlink, readLink;
+import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse, readLink;
 import std.format : format;
 import std.logger : warningf;
-import std.path : buildNormalizedPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
+import std.path : buildNormalizedPath, buildPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
 import std.process : environment;
+import std.stdio : File;
+import std.typecons : Tuple;
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.process : executeDetached;
 import std.string : lastIndexOf, strip;
@@ -136,11 +138,14 @@ private void requireCydoBinary(ref SandboxPaths paths)
 			"CyDo binary directory"));
 }
 
-/// Grant both real Git metadata directories with joined exact access.
+/// Grant both Git metadata directories with joined exact access and guard
+/// the config, hooks and pointers that can affect host Git execution.
+/// checkoutPath must be the top level of a checkout.
 void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess access,
 	SandboxPathOrigin baseOrigin)
 {
-	foreach (flag; ["--git-dir", "--git-common-dir"])
+	string[2] metadataPaths;
+	foreach (i, flag; ["--git-dir", "--git-common-dir"])
 	{
 		auto result = executeDetached(["git", "-C", checkoutPath, "rev-parse",
 			"--path-format=absolute", flag]);
@@ -151,7 +156,49 @@ void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess ac
 		auto origin = baseOrigin;
 		origin.detail = origin.detail.length > 0 ? origin.detail ~ " " ~ flag : flag;
 		paths.require(metadataPath, access, origin);
+		metadataPaths[i] = metadataPath;
 	}
+	auto gitDir = metadataPaths[0];
+	auto commonDir = metadataPaths[1];
+
+	auto config = buildPath(commonDir, "config");
+	enforce(exists(config), "Missing Git config: " ~ config);
+	auto hooks = buildPath(commonDir, "hooks");
+	mkdirRecurse(hooks);
+	alias Guard = Tuple!(string, "path", string, "detail");
+	auto guards = [Guard(config, "config"), Guard(hooks, "hooks")];
+	auto gitfile = buildPath(checkoutPath, ".git");
+	// A gitfile redirects Git. A .git directory is already mounted by the grant.
+	if (isFile(gitfile))
+		guards ~= Guard(gitfile, "gitfile");
+	if (gitDir != commonDir)
+	{
+		auto commondir = buildPath(gitDir, "commondir");
+		getAttributes(commondir);
+		guards ~= Guard(commondir, "commondir");
+	}
+	if (worktreeConfigEnabled(checkoutPath))
+	{
+		foreach (dir; gitDir == commonDir ? [commonDir] : [commonDir, gitDir])
+		{
+			auto worktreeConfig = buildPath(dir, "config.worktree");
+			if (!exists(worktreeConfig))
+				File(worktreeConfig, "a").close();
+			guards ~= Guard(worktreeConfig, "worktree config");
+		}
+	}
+	foreach (guard; guards)
+		paths.guardExactReadOnly(guard.path, SandboxPathOrigin(
+			SandboxPathOriginKind.exactReadOnly, baseOrigin.scope_, "Git " ~ guard.detail));
+}
+
+private bool worktreeConfigEnabled(string checkoutPath)
+{
+	auto result = executeDetached(["git", "-C", checkoutPath, "config", "--local",
+		"--type=bool", "--default=false", "--get", "extensions.worktreeConfig"]);
+	enforce(result.status == 0,
+		"Failed to read Git worktree config setting for " ~ checkoutPath ~ ": " ~ result.output);
+	return result.output.strip == "true";
 }
 
 /// Resolve the namespace policy for server helpers, which have no workspace or agent.

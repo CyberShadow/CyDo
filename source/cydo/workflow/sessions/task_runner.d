@@ -5994,6 +5994,15 @@ unittest
 			assert(writablePaths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.rw);
 			assert(writablePaths.exact(fixture.linkedGitDir).get.effectiveMode == PathMode.rw);
 			assert(writablePaths.exact(fixture.commonGitDir).get.effectiveMode == PathMode.rw);
+			foreach (path; [
+				buildPath(fixture.commonGitDir, "config"),
+				buildPath(fixture.commonGitDir, "hooks"),
+				buildPath(fixture.linkedCheckout, ".git"),
+				buildPath(fixture.linkedGitDir, "commondir"),
+			])
+				assert(writablePaths.exact(path).get.effectiveMode == PathMode.ro, path);
+			foreach (dir; [fixture.commonGitDir, fixture.linkedGitDir])
+				assert(writablePaths.exact(buildPath(dir, "config.worktree")).isNull);
 			assert(writablePaths.exact(taskDir).get.effectiveMode == PathMode.rw);
 			assert(writablePaths.exact(taskRoot).get.effectiveMode == PathMode.ro);
 			assert(writablePaths.exact(mcpSocket).get.effectiveMode == PathMode.ro);
@@ -6024,11 +6033,103 @@ unittest
 			assert(readonlyPaths.exact(fixture.linkedGitDir).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(managedCheckout).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(managedGitDir.strip).get.effectiveMode == PathMode.ro);
+			assert(readonlyPaths.exact(buildPath(managedCheckout, ".git")).get.effectiveMode == PathMode.ro);
+			assert(readonlyPaths.exact(buildPath(managedGitDir.strip, "commondir"))
+				.get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(fixture.commonGitDir).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(taskDir).get.effectiveMode == PathMode.rw);
 			assert(readonlyPaths.exact(taskRoot).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(mcpSocket).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(memory).get.effectiveMode == PathMode.always_rw);
+		});
+}
+
+unittest
+{
+	import std.algorithm : canFind;
+	import std.file : exists, isDir, readText, rename, write;
+
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-git-metadata-guards",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n"
+				~ "  writable:\n"
+				~ "    model_class: large\n");
+			SandboxPaths prepare(string checkout, SandboxConfig workspaceSandbox)
+			{
+				TaskData[int] tasks;
+				tasks[1] = TaskData(1, "local", checkout);
+				tasks[1].taskType = "writable";
+				tasks[1].agentName = "claude";
+				auto typeDef = catalog.getTaskTypesForProject(checkout).byName("writable");
+				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+					workspaceSandbox, "", checkout);
+				return runner.prepareTaskSessionLaunch(1, new LinkedWorktreeSandboxTestAgent(),
+					typeDef).processLaunch.sandbox.paths;
+			}
+
+			auto config = buildPath(fixture.commonGitDir, "config");
+			auto hooks = buildPath(fixture.commonGitDir, "hooks");
+			auto workspaceSandbox = unrestrictedLaunchTestSandbox();
+			assert(!exists(hooks));
+			auto main = prepare(fixture.primaryRepo, workspaceSandbox);
+			assert(isDir(hooks));
+			assert(main.exact(buildPath(fixture.primaryRepo, ".git")).get.effectiveMode == PathMode.rw);
+			assert(main.exact(config).get.effectiveMode == PathMode.ro);
+			assert(main.exact(hooks).get.effectiveMode == PathMode.ro);
+			assert(main.exact(buildPath(fixture.commonGitDir, "commondir")).isNull);
+
+			auto configured = unrestrictedLaunchTestSandbox();
+			configured.paths[fixture.commonGitDir] = PathMode.always_rw;
+			configured.paths[config] = PathMode.always_rw;
+			configured.paths[hooks] = PathMode.empty_dir;
+			auto declared = prepare(fixture.linkedCheckout, configured);
+			assert(declared.exact(fixture.commonGitDir).get.effectiveMode == PathMode.always_rw);
+			assert(declared.exact(config).get.declaration.get.mode == PathMode.always_rw);
+			assert(declared.exact(config).get.effectiveMode == PathMode.always_rw);
+			assert(declared.exact(config).get.finalReadOnlyBy.isNull);
+			assert(declared.exact(hooks).get.effectiveMode == PathMode.empty_dir);
+			assert(declared.exact(buildPath(fixture.linkedGitDir, "commondir"))
+				.get.effectiveMode == PathMode.ro);
+			foreach (mode; [PathMode.rw, PathMode.dev])
+			{
+				configured.paths[config] = mode;
+				auto capped = prepare(fixture.linkedCheckout, configured);
+				assert(capped.exact(config).get.declaration.get.mode == mode);
+				assert(capped.exact(config).get.effectiveMode == PathMode.ro);
+			}
+			configured.paths.remove(config);
+			auto inherited = prepare(fixture.linkedCheckout, configured);
+			assert(inherited.exact(fixture.commonGitDir).get.effectiveMode == PathMode.always_rw);
+			assert(inherited.exact(config).get.effectiveMode == PathMode.ro);
+
+			checkedTestGit(["-C", fixture.primaryRepo, "config", "extensions.worktreeConfig", "true"]);
+			auto commonConfig = buildPath(fixture.commonGitDir, "config.worktree");
+			auto linkedConfig = buildPath(fixture.linkedGitDir, "config.worktree");
+			auto enabled = prepare(fixture.linkedCheckout, workspaceSandbox);
+			foreach (path; [commonConfig, linkedConfig])
+			{
+				assert(readText(path) == "", path);
+				assert(enabled.exact(path).get.effectiveMode == PathMode.ro, path);
+			}
+			auto contents = "[user]\n\tname = Worktree User\n";
+			write(linkedConfig, contents);
+			auto existing = prepare(fixture.linkedCheckout, workspaceSandbox);
+			assert(readText(linkedConfig) == contents);
+			assert(existing.exact(linkedConfig).get.effectiveMode == PathMode.ro);
+
+			rename(config, config ~ ".saved");
+			bool thrown;
+			try
+				prepare(fixture.linkedCheckout, workspaceSandbox);
+			catch (Exception e)
+			{
+				thrown = true;
+				assert(e.msg.canFind(config), e.msg);
+			}
+			assert(thrown, "launch preparation accepted missing Git config");
 		});
 }
 
@@ -6123,6 +6224,8 @@ unittest
 				PathAccess.alwaysRw, reachability);
 			assert(forward.exact(fixture.commonGitDir).get.effectiveMode
 				== PathMode.always_rw);
+			assert(forward.exact(buildPath(fixture.commonGitDir, "config")).get.effectiveMode
+				== PathMode.ro);
 
 			SandboxPaths reverse;
 			launchSandbox.grantGitMetadata(reverse, fixture.linkedCheckout,
@@ -6131,6 +6234,8 @@ unittest
 			launchSandbox.grantGitMetadata(reverse, fixture.linkedCheckout, PathAccess.ro, base);
 			assert(reverse.exact(fixture.commonGitDir).get.effectiveMode
 				== PathMode.always_rw);
+			assert(reverse.exact(buildPath(fixture.commonGitDir, "config")).get.effectiveMode
+				== PathMode.ro);
 
 			SandboxConfig configured;
 			configured.paths[fixture.commonGitDir] = PathMode.always_rw;
@@ -6517,6 +6622,13 @@ unittest
 			assert(workDirMode.get.effectiveMode == PathMode.ro);
 			assert(gitDirMode.get.effectiveMode == PathMode.always_rw);
 			assert(commonGitMode.get.effectiveMode == PathMode.always_rw);
+			foreach (path; [
+				buildPath(fixture.commonGitDir, "config"),
+				buildPath(fixture.commonGitDir, "hooks"),
+				buildPath(fixture.linkedCheckout, ".git"),
+				buildPath(fixture.linkedGitDir, "commondir"),
+			])
+				assert(launch.processLaunch.sandbox.paths.exact(path).get.effectiveMode == PathMode.ro, path);
 		});
 }
 

@@ -232,6 +232,26 @@ struct SandboxPaths
 				(*entry).finalReadOnlyBy = Nullable!SandboxPathOrigin(origin);
 	}
 
+	/// Keep an exact path read-only for the rest of launch preparation.
+	/// An absent entry gains a read-only requirement. Existing masks and
+	/// exact user always_rw declarations keep their modes.
+	void guardExactReadOnly(string rawPath, SandboxPathOrigin origin)
+	{
+		auto path = normalizeSandboxPath(rawPath, describeOrigin(origin));
+		if (path !in entries_)
+		{
+			SandboxPathEntry entry;
+			entry.requirement = Nullable!RequiredSandboxPath(
+				RequiredSandboxPath(PathAccess.ro, origin));
+			entries_[path] = entry;
+		}
+		auto declaration = entries_[path].declaration;
+		if (!declaration.isNull && declaration.get.mode == PathMode.always_rw
+			&& isExplicitUserDeclaration(declaration.get.origin.kind))
+			return;
+		restrictExactToReadOnly(path, origin);
+	}
+
 	/// Look up one logical entry through the same namespace normalization used
 	/// by all writes. The returned view is detached from registry storage.
 	Nullable!SandboxPathView exact(string rawPath) const
@@ -943,6 +963,61 @@ version (unittest)
 		discoveryCapped.require("/discovery-cap", PathAccess.alwaysRw, writer);
 		assert(discoveryCapped.exact("/discovery-cap").get.effectiveMode
 			== PathMode.ro);
+	}
+
+	unittest
+	{
+		auto guard = testOrigin(SandboxPathOriginKind.exactReadOnly,
+			"checkout", "Git config");
+		auto writer = testOrigin(SandboxPathOriginKind.launchRequirement,
+			"checkout", "Git metadata");
+
+		SandboxPaths paths;
+		paths.require("/git", PathAccess.alwaysRw, writer);
+		paths.guardExactReadOnly("/git/config", guard);
+		auto guarded = paths.exact("/git/config").get;
+		assert(guarded.effectiveMode == PathMode.ro);
+		assert(!guarded.requirement.isNull);
+		assert(!guarded.finalReadOnlyBy.isNull);
+		assert(paths.exact("/git").get.effectiveMode == PathMode.always_rw);
+
+		auto once = paths.snapshot;
+		paths.guardExactReadOnly("/git/config", guard);
+		assertViewsEqual(paths.snapshot, once);
+		paths.require("/git/config", PathAccess.alwaysRw, writer);
+		assert(paths.exact("/git/config").get.effectiveMode == PathMode.ro);
+	}
+
+	unittest
+	{
+		auto guard = testOrigin(SandboxPathOriginKind.exactReadOnly,
+			"checkout", "Git metadata");
+		foreach (kind; [SandboxPathOriginKind.globalConfig, SandboxPathOriginKind.workspaceConfig])
+		{
+			auto declaration = testOrigin(kind, "configured", "sandbox.paths");
+			foreach (mode; [PathMode.rw, PathMode.dev])
+			{
+				SandboxPaths paths;
+				paths.set("/git/config", mode, declaration);
+				paths.guardExactReadOnly("/git/config", guard);
+				assert(paths.exact("/git/config").get.effectiveMode == PathMode.ro);
+			}
+			SandboxPaths writable;
+			writable.set("/git/config", PathMode.always_rw, declaration);
+			writable.guardExactReadOnly("/git/config", guard);
+			auto allowed = writable.exact("/git/config").get;
+			assert(allowed.effectiveMode == PathMode.always_rw);
+			assert(allowed.finalReadOnlyBy.isNull);
+			foreach (mode; [PathMode.tmpfs, PathMode.empty_dir, PathMode.empty_file])
+			{
+				SandboxPaths paths;
+				paths.set("/git/hooks", mode, declaration);
+				paths.guardExactReadOnly("/git/hooks", guard);
+				auto masked = paths.exact("/git/hooks").get;
+				assert(masked.effectiveMode == mode);
+				assert(masked.requirement.isNull);
+			}
+		}
 	}
 
 	unittest

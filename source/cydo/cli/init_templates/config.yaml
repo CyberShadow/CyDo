@@ -365,6 +365,16 @@ workspaces: {}
 ##   empty_file: an empty file.
 ## Notes: Discovery and exact checkout/worktree caps can make always_rw
 ##   and dev read-only. The ro mode disables opening device nodes.
+##   Under filesystem isolation, tasks with writable Git metadata see the
+##   repository config, hooks directory, worktree configs, and Git pointer
+##   files as read-only by default. An exact always_rw entry keeps that path
+##   writable. Masks stay, and exact rw and dev entries are capped at ro.
+##   With read-only config, worktree operations that update it fail. This
+##   includes a first git worktree add with worktree.useRelativePaths=true
+##   when Git needs to upgrade the repository format. Change repository
+##   config, add remotes, and install hooks outside the sandbox.
+##   A symlink at a guarded path in a writable directory can still be
+##   replaced even though its target is read-only.
 ##   Use nonempty absolute paths after tilde expansion. A leading
 ##   "//", a trailing slash on a path other than "/", and any ".." component
 ##   are invalid. Interior repeated separators and "." normalize away.

@@ -1746,6 +1746,93 @@ unittest // Real Git resolves symlinked global configs and reads the overlay thr
 	}
 }
 
+unittest // Real bwrap keeps Git config and hooks read-only while Git writes succeed.
+{
+	import std.file : readText, write;
+	import std.process : execute;
+	import std.string : strip;
+
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+	import cydo.runtime.launch.sandbox_resolver : grantGitMetadata;
+
+	if (!externalTestsEnabled("real bwrap Git metadata guards"))
+		return;
+	findBwrap();
+	auto shell = resolveTestExecutable("bash");
+	auto git = requiredPin("CYDO_TEST_GIT_BIN");
+	auto scratch = TestDir("sr");
+	auto home = scratch.sub("home");
+	auto gitEnv = rendererTestGitEnv(home);
+
+	string hostGit(string[] args)
+	{
+		auto result = execute([git] ~ args);
+		assert(result.status == 0, result.output);
+		return result.output.strip;
+	}
+
+	auto repo = scratch.sub("repo");
+	auto worktree = buildPath(scratch.path, "wt");
+	auto integration = buildPath(scratch.path, "int");
+	hostGit(["-C", repo, "init", "--quiet", "--template="]);
+	write(buildPath(repo, "tracked"), "initial\n");
+	hostGit(["-C", repo, "add", "tracked"]);
+	hostGit(["-C", repo, "-c", "user.name=Host Test", "-c", "user.email=host@example.invalid",
+		"commit", "-qm", "initial"]);
+	hostGit(["-C", repo, "worktree", "add", "--detach", worktree]);
+	auto head = hostGit(["-C", worktree, "rev-parse", "HEAD"]);
+	auto metadata = buildPath(repo, ".git");
+	auto config = buildPath(metadata, "config");
+	auto hook = buildPath(metadata, "hooks", "post-commit");
+	auto gitfile = buildPath(worktree, ".git");
+	auto commondir = buildPath(hostGit(["-C", worktree, "rev-parse", "--absolute-git-dir"]), "commondir");
+	auto originalConfig = readText(config);
+	auto originalGitfile = readText(gitfile);
+	auto originalCommondir = readText(commondir);
+
+	ResolvedSandbox sandbox;
+	sandbox.isolate_filesystem = true;
+	sandbox.isolate_environment = true;
+	sandbox.runtimeBase = RuntimeDirBase(scratch.sub("runtime"), "cydo");
+	sandbox.accountDir = scratch.sub("etc");
+	sandbox.gitName = "Sandbox Test";
+	sandbox.gitEmail = "sandbox@example.invalid";
+	sandbox.env = ["HOME": home, "GIT_CONFIG_NOSYSTEM": "1"];
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+		worktree, "Git metadata guard test");
+	sandbox.paths.set(scratch.path, PathMode.rw, origin);
+	grantGitMetadata(sandbox.paths, worktree, PathAccess.rw, origin);
+	registerTestExecutable(sandbox, cydoBinaryPath, origin);
+	registerTestExecutable(sandbox, shell, origin);
+	registerTestExecutable(sandbox, git, origin);
+	scope (exit) cleanup(sandbox);
+
+	auto args = buildCommandPrefix(sandbox, worktree);
+	auto result = execute(args ~ [shell, "-exc", `
+		git=$1
+		"$git" config core.bare true && exit 1
+		[[ $("$git" config --local --get core.bare) == false ]]
+		[[ -d ${2%/*} ]]
+		: > "$2" && exit 1
+		printf '\n' >> "$3" && exit 1
+		printf '\n' >> "$4" && exit 1
+		"$git" commit --allow-empty -m sandbox
+		"$git" worktree add --detach "$5" HEAD
+		"$git" worktree remove "$5"
+		printf 'modified\n' > tracked
+		"$git" stash push
+		[[ $(<tracked) == initial ]]
+		"$git" stash pop
+		[[ $(<tracked) == modified ]]
+	`, "git-metadata-probe", git, hook, gitfile, commondir, integration]);
+	assert(result.status == 0, result.output);
+	assert(readText(config) == originalConfig);
+	assert(!exists(hook));
+	assert(readText(gitfile) == originalGitfile);
+	assert(readText(commondir) == originalCommondir);
+	assert(hostGit(["-C", worktree, "rev-parse", "HEAD^"]) == head);
+}
+
 unittest // An empty_dir can contain child binds while its own filesystem is read-only.
 {
 	import cydo.foundation.testing : externalTestsEnabled;
