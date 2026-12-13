@@ -805,10 +805,10 @@ unittest
 			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 			auto typeDef = app.taskTypeCatalog.getTaskTypesForProject(root).byName("test");
 			assert(typeDef !is null);
-			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template) is null,
+			assert(app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template) is null,
 				"The live Claude session supplies the developer prompt after the driver swap");
 			runner.binding.agent = app.runtimeState.registeredAgent("claude");
-			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template).canFind("Role marker"),
+			assert(app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template).canFind("Role marker"),
 				"A live Codex session needs the same prompt in the message");
 		}
 	}

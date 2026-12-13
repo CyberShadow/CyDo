@@ -1988,7 +1988,7 @@ unittest
 			},
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData* task) => app.taskPathResolver.outputPath(task),
-			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
+			taskSystemPromptForMessage: &app.taskPrompts.taskSystemPromptForMessage,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			systemKeyword: () => "SYSTEM",
 			broadcastTaskCreated: (TaskCreatedMessage message) {},
@@ -2107,7 +2107,7 @@ unittest
 		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
 		taskTypesForProject: &fixture.app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
-		readPromptFile: &fixture.app.readPromptFile,
+		readPromptFile: &fixture.app.taskPrompts.readPromptFile,
 		createUserTask: &fixture.app.createUserTask,
 		startUserTask: &fixture.app.startUserTask,
 	));

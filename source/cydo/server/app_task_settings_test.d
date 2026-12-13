@@ -490,10 +490,10 @@ unittest // A deferred first submission uses the override after its type and ent
 	string metadata;
 	auto blocks = [ContentBlock("text", "first request")];
 	task.overrides.prompt_template = "{{ default }}";
-	assertThrown!ConfigFileException(app.renderSessionStartMessage(task, blocks,
+	assertThrown!ConfigFileException(app.taskPrompts.renderSessionStartMessage(task, blocks,
 		"first request", null, rendered, metadata));
 	task.overrides.prompt_template.nullify();
-	app.renderSessionStartMessage(task, blocks, "first request", null, rendered, metadata);
+	app.taskPrompts.renderSessionStartMessage(task, blocks, "first request", null, rendered, metadata);
 	assert(rendered is blocks && metadata is null);
 	task.overrides.prompt_template = "{{ default }}";
 	app.handleWsMessage(fixture.socket,

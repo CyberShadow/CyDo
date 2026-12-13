@@ -4,7 +4,7 @@ version (unittest):
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
 import std.algorithm : sort, uniq;
@@ -73,7 +73,6 @@ import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, W
 import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
-import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
@@ -121,9 +120,6 @@ import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateTe
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
-import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	sessionStartSubject, systemMessagePrefix, wrapKnownSystemMessage,
-	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
@@ -143,7 +139,7 @@ version (unittest)
 	import std.algorithm : canFind, count, countUntil;
 	import std.conv : to;
 	import std.exception : assertThrown;
-	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
+	import std.file : exists, mkdirRecurse, remove, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
 	import ae.net.asockets : ConnectionState, IConnection;
@@ -1345,76 +1341,6 @@ unittest
 	assert(td.history.length == 0 && fixture.socket.sent.length == frames);
 }
 
-unittest
-{
-	auto tmpScratch = TestDir("a");
-	auto tmp = buildPath(tmpScratch.path, "cydo-app-empty-prompt");
-	scope (exit)
-	{
-		if (exists(tmp))
-			rmdirRecurse(tmp);
-	}
-	mkdirRecurse(buildPath(tmp, "prompts"));
-	write(buildPath(tmp, "prompts", "blank.md"), "Blank prompt\n");
-	write(buildPath(tmp, "prompts", "empty.md"), " \n\t");
-
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, tmp,
-		buildPath(tmp, "task-types.yaml"), &isKnownPromptParityAgent);
-	assert(app.readPromptFile("prompts/empty.md", "", null) == "");
-}
-
-unittest
-{
-	import std.path : dirName;
-
-	auto rootScratch = TestDir("a");
-	auto root = buildPath(rootScratch.path, "cydo-app-missing-output-template");
-	scope (exit) if (exists(root)) rmdirRecurse(root);
-
-	auto configDir = buildPath(root, "config");
-
-	auto bundled = repositoryTestPath("defs");
-	assert(exists(buildPath(bundled, "gates", "missing_outputs.md")),
-		"bundled missing-output template is required");
-	auto app = new App(configDir);
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
-		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
-	auto project = buildPath(root, "project");
-	mkdirRecurse(project);
-	string details = "- /output/report.md\n- {{another_placeholder}}";
-	auto body = app.readPromptFile("gates/missing_outputs.md", project,
-		["missing_outputs": details]);
-	assert(body == "Your task type declares outputs that were not produced:\n"
-		~ details ~ "\n\n"
-		~ "Please produce the missing output(s) before finishing. "
-		~ "Write your report to your output file if you haven't already.\n\n"
-		~ "Your earlier final message stays your result. End this turn with a one-line\n"
-		~ "note about what you did in response to this check.\n");
-	auto message = wrapKnownSystemMessage("SYSTEM",
-		KnownSystemMessageKind.missingRequiredOutputs, body);
-	assert(message == "[SYSTEM: Missing required outputs]\n\n" ~ body ~ "\n\n[/SYSTEM]");
-	KnownSystemMessageMatch match;
-	assert(tryKnownSystemMessageMatch("Missing required outputs", match));
-	assert(match.kind == KnownSystemMessageKind.missingRequiredOutputs);
-
-	auto userTemplate = buildPath(configDir, "defs", "gates", "missing_outputs.md");
-	mkdirRecurse(dirName(userTemplate));
-	write(userTemplate, "user {{missing_outputs}}");
-	assert(app.readPromptFile("gates/missing_outputs.md", project,
-		["missing_outputs": details]) == "user " ~ details);
-	auto projectTemplate = buildPath(project, ".cydo", "defs", "gates", "missing_outputs.md");
-	mkdirRecurse(dirName(projectTemplate));
-	write(projectTemplate, "project one {{missing_outputs}}");
-	assert(app.readPromptFile("gates/missing_outputs.md", project,
-		["missing_outputs": details]) == "project one " ~ details);
-	write(projectTemplate, "project two {{missing_outputs}}");
-	assert(app.readPromptFile("gates/missing_outputs.md", project,
-		["missing_outputs": details]) == "project two " ~ details);
-	assertThrown!Exception(app.readPromptFile("gates/absent.md", project, null));
-}
-
 @("The disk scan uses fork accounting for a root hosting its child's worktree")
 unittest
 {
@@ -1465,188 +1391,4 @@ unittest
 	assert(childScan.forkWorktree.length == 0);
 	assert(childScan.forkBaseSha.length == 0);
 	assert(childScan.forkRepository.length == 0);
-}
-
-unittest
-{
-	import std.algorithm : canFind;
-	import std.format : format;
-	import std.path : dirName;
-	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
-	import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
-	import cydo.workflow.sessions.yield_gates : checkDiskCleanupGate;
-	import cydo.runtime.storage.disk_usage : DiskCategory, DiskSymlink, DiskTopPath, DiskUnmeasured;
-	import cydo.runtime.storage.nix_roots : NixClosureEntry, nixClosureLabel;
-	import std.array : replace;
-
-	auto rootScratch = TestDir("a");
-	auto root = buildPath(rootScratch.path, "cydo-app-disk-cleanup-template");
-	if (exists(root)) rmdirRecurse(root);
-	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto configDir = buildPath(root, "config");
-	auto bundled = repositoryTestPath("defs");
-	assert(exists(buildPath(bundled, "gates", "disk_cleanup.md")));
-	auto app = new App(configDir);
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
-		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
-	auto project = buildPath(root, "project");
-	mkdirRecurse(project);
-	DiskEvaluation minimal;
-	minimal.usage.taskBytes = 12;
-	minimal.usage.totalBytes = 12;
-	auto minimalVars = checkDiskCleanupGate(minimal, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto minimalBody = app.readPromptFile("gates/disk_cleanup.md", project, minimalVars);
-	enum managedWorktreeSentence = "CyDo manages this worktree directory, so leave it in place and clean up only stray files inside it.";
-	assert(!minimalBody.replace("\n", " ").canFind(managedWorktreeSentence), minimalBody);
-	assert(minimalBody.canFind("Task directory /task: 12 bytes"));
-	assert(minimalBody.canFind("Signed total: 12 bytes"));
-	assert(minimalBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
-	enum remainderLine = "Smaller untracked files elsewhere: 4, holding 9 apparent bytes in total.";
-	foreach (optional; ["Temporary directory", "Shared temporary directory",
-		"Largest paths to review for cleanup", "Paths whose size could not be measured",
-		"Smaller untracked files",
-		"chmod", "shared temporary total", nixClosureLabel,
-		"does not guarantee reclamation", "fork-base blob size", "Deleted tracked files",
-		"(none)", "{{", "{%", "\n\n\n"])
-		assert(!minimalBody.canFind(optional), minimalBody);
-
-	auto remainderOnly = minimal;
-	remainderOnly.usage.remainingFileCount = 4;
-	remainderOnly.usage.remainingFileBytes = 9;
-	auto remainderVars = checkDiskCleanupGate(remainderOnly, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto remainderBody = app.readPromptFile("gates/disk_cleanup.md", project, remainderVars);
-	assert(remainderBody.canFind("Largest paths to review for cleanup:\n" ~ remainderLine),
-		remainderBody);
-
-	DiskEvaluation sharedTemporary;
-	sharedTemporary.usage.sharedTemporaryBytes = 12;
-	sharedTemporary.usage.totalBytes = 12;
-	enum own = "These entries appeared in the shared temporary directory while this task";
-	enum ownAndSubtasks = "These entries appeared in the shared temporary directory while only this";
-	enum sharedWording = "Other tasks in this tree may have created some of them, so remove only files";
-	auto wording = [
-		SharedTmpExclusivity.alone: own,
-		SharedTmpExclusivity.withDescendants: ownAndSubtasks,
-		SharedTmpExclusivity.withOthers: sharedWording,
-	];
-	foreach (exclusivity, expected; wording)
-	{
-		auto attributionVars = checkDiskCleanupGate(sharedTemporary, 10,
-			"/task", "/tmp/task", "/tmp", "/host-tmp/task", exclusivity).vars;
-		auto body = app.readPromptFile("gates/disk_cleanup.md", project, attributionVars);
-		assert(body.canFind("Shared temporary directory /tmp: 12 bytes"), body);
-		foreach (candidate; wording.byValue)
-			assert(body.canFind(candidate) == (candidate == expected), body);
-		foreach (artifact; ["{{", "{%", "\n\n\n"])
-			assert(!body.canFind(artifact), body);
-	}
-
-	DiskEvaluation zeroByteTemporary;
-	zeroByteTemporary.usage.taskBytes = 12;
-	zeroByteTemporary.usage.totalBytes = 12;
-	zeroByteTemporary.usage.topPaths = [
-		DiskTopPath(DiskCategory.temporary, "scratch", 15),
-	];
-	zeroByteTemporary.usage.unmeasured = [
-		DiskUnmeasured(DiskCategory.sharedTemporary, "blocked", "Permission denied"),
-	];
-	auto zeroByteVars = checkDiskCleanupGate(zeroByteTemporary, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto zeroByteBody = app.readPromptFile("gates/disk_cleanup.md", project, zeroByteVars);
-	assert(zeroByteBody.canFind("Temporary directory /tmp/task: 0 bytes"));
-	assert(zeroByteBody.canFind("15 temporary scratch"));
-	assert(!zeroByteBody.canFind("Smaller untracked files"));
-	assert(zeroByteBody.canFind("Shared temporary directory /tmp: 0 bytes"));
-	assert(zeroByteBody.canFind("sharedTemporary /tmp/blocked"));
-	assert(zeroByteBody.canFind("shared temporary total"));
-
-	DiskEvaluation truncatedUnmeasured;
-	foreach (index; 0 .. 10)
-		truncatedUnmeasured.usage.unmeasured ~= DiskUnmeasured(
-			DiskCategory.sharedTemporary, format("blocked-%d", index), "Permission denied");
-	truncatedUnmeasured.usage.unmeasured ~= DiskUnmeasured(
-		DiskCategory.temporary, "omitted-scratch", "Permission denied");
-	auto truncatedVars = checkDiskCleanupGate(truncatedUnmeasured, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto truncatedBody = app.readPromptFile("gates/disk_cleanup.md", project, truncatedVars);
-	assert(truncatedBody.canFind("Shared temporary directory /tmp: 0 bytes"), truncatedBody);
-	assert(truncatedBody.canFind("shared temporary total"), truncatedBody);
-	assert(truncatedBody.canFind("sharedTemporary /tmp/blocked-9\n... and 1 more"), truncatedBody);
-	assert(!truncatedBody.canFind("omitted-scratch"), truncatedBody);
-	assert(!truncatedBody.canFind("Temporary directory /tmp/task"), truncatedBody);
-
-	DiskEvaluation temporaryClosure;
-	temporaryClosure.usage.symlinks = [
-		DiskSymlink("/host-tmp/task/result", "/nix/store/example", ""),
-	];
-	temporaryClosure.nix.entries = [
-		NixClosureEntry(["/host-tmp/task/result"], "/nix/store/example", 100),
-	];
-	auto closureVars = checkDiskCleanupGate(temporaryClosure, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto closureBody = app.readPromptFile("gates/disk_cleanup.md", project, closureVars);
-	assert(closureBody.canFind("100 /nix/store/example /tmp/task/result"), closureBody);
-	assert(closureBody.canFind("Temporary directory /tmp/task: 0 bytes"), closureBody);
-
-	DiskEvaluation evaluation;
-	evaluation.hasForkWorktree = true;
-	evaluation.usage.taskBytes = -10;
-	evaluation.usage.temporaryBytes = 15;
-	evaluation.usage.sharedTemporaryBytes = 7;
-	evaluation.usage.totalBytes = 12;
-	evaluation.usage.topPaths = [DiskTopPath(DiskCategory.temporary, "build{{x}}", 15)];
-	evaluation.usage.remainingFileCount = 4;
-	evaluation.usage.remainingFileBytes = 9;
-	evaluation.usage.unmeasured = [
-		DiskUnmeasured(DiskCategory.task, "blocked", "Permission denied"),
-	];
-	evaluation.usage.symlinks = [
-		DiskSymlink("/host-tmp/nested/result", "../target", "nested/result"),
-	];
-	evaluation.nix.entries = [
-		NixClosureEntry(["/task/result", "/host-tmp/nested/result"], "/nix/store/example", 100),
-	];
-	auto vars = checkDiskCleanupGate(evaluation, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	vars["x"] = "must-not-expand";
-	auto bundledBody = app.readPromptFile("gates/disk_cleanup.md", project, vars);
-	assert(bundledBody.canFind("Task directory /task: -10 bytes"));
-	assert(bundledBody.canFind("Temporary directory /tmp/task: 15 bytes"));
-	assert(bundledBody.canFind("Shared temporary directory /tmp: 7 bytes"));
-	assert(bundledBody.canFind("Signed total: 12 bytes"));
-	assert(bundledBody.canFind("Largest paths to review for cleanup"));
-	assert(bundledBody.canFind("15 temporary build{{x}}\n" ~ remainderLine), bundledBody);
-	assert(!bundledBody.canFind("must-not-expand"));
-	assert(!bundledBody.replace("build{{x}}", "").canFind("{{"));
-	assert(bundledBody.canFind("Paths whose size could not be measured"));
-	assert(bundledBody.canFind("task blocked"));
-	assert(bundledBody.canFind("chmod -R u+rwx"));
-	assert(bundledBody.canFind("shared temporary total"));
-	assert(bundledBody.canFind("fork-base blob size"));
-	assert(bundledBody.replace("\n", " ").canFind(managedWorktreeSentence), bundledBody);
-	assert(bundledBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
-	assert(bundledBody.canFind(nixClosureLabel));
-	assert(bundledBody.canFind("100 /nix/store/example /task/result, /tmp/nested/result"));
-	assert(!bundledBody.canFind("/host-tmp/nested/result"));
-	auto nonIsolatedVars = checkDiskCleanupGate(evaluation, 10,
-		"/task", "/host-tmp/task", "/host-tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
-	auto nonIsolatedBody = app.readPromptFile("gates/disk_cleanup.md", project, nonIsolatedVars);
-	assert(nonIsolatedBody.canFind("100 /nix/store/example /host-tmp/nested/result, /task/result"));
-	assert(bundledBody.canFind("Retain required outputs, shared inputs, and needed build"));
-	assert(!bundledBody.canFind("will not be repeated"));
-	assert(bundledBody.canFind("Other independent requirements"));
-	assert(bundledBody.canFind("does not guarantee reclamation"));
-	auto userTemplate = buildPath(configDir, "defs", "gates", "disk_cleanup.md");
-	mkdirRecurse(dirName(userTemplate));
-	write(userTemplate, "user {{total_bytes}}");
-	assert(app.readPromptFile("gates/disk_cleanup.md", project, vars) == "user 12");
-	auto projectTemplate = buildPath(project, ".cydo", "defs", "gates", "disk_cleanup.md");
-	mkdirRecurse(dirName(projectTemplate));
-	write(projectTemplate, "project {{total_bytes}}");
-	assert(app.readPromptFile("gates/disk_cleanup.md", project, vars) == "project 12");
-	write(projectTemplate, "updated {{total_bytes}}");
-	assert(app.readPromptFile("gates/disk_cleanup.md", project, vars) == "updated 12");
-	assertThrown!Exception(app.readPromptFile("gates/missing-required-disk.md", project, vars));
 }

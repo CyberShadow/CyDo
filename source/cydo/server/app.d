@@ -37,7 +37,8 @@ mixin SSLUseLib;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
-import cydo.server.task_settings : TaskSettings, TaskSettingsHost, validateTemplateOverrides, validateUserTitle;
+import cydo.server.task_settings : TaskSettings, TaskSettingsHost, validateUserTitle;
+import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -101,7 +102,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -117,15 +118,15 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
-	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
+import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+	formatCompactSingletonToolSummary,
 	PromptTemplate, parsePromptTemplateText,
-	isInteractive, isUserFacingTask, loadProjectMemory, readProjectMemory,
+	isInteractive, isUserFacingTask,
 	resolveAgent, resolveModelClass;
 import cydo.foundation.text.template_functions : PromptConfigException;
-import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
+import cydo.foundation.system.framing : isSystemFramed, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	sessionStartSubject, systemMessagePrefix, wrapKnownSystemMessage,
+	systemMessagePrefix, wrapKnownSystemMessage,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
@@ -168,6 +169,7 @@ class App
 	package(cydo.server) ClientHub clientHub;
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
+	package(cydo.server) TaskPrompts taskPrompts;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) TaskData[int] tasks;
@@ -281,6 +283,20 @@ class App
 			persistTaskType: (tid, type) => persistence.setTaskType(tid, type),
 			commitTaskSelection: (task, type, entry, agent, overrides) =>
 				commitTaskSelection(task, type, entry, agent, overrides),
+		));
+		taskPrompts = new TaskPrompts(TaskPromptsHost(
+			runtimeState: runtimeState,
+			taskSettings: taskSettings,
+			getTask: tid => tid in tasks,
+			taskAgent: td => taskAgent(td),
+			sessionBinding: tid => taskSessionRunner.sessionBinding(tid),
+			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
+			entryPointsForProject: path => taskTypeCatalog.getEntryPointsForProject(path),
+			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
+			promptSearchPath: path => taskTypeCatalog.promptSearchPath(path),
+			outputPath: td => taskPathResolver.outputPath(td),
+			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
+				systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
@@ -513,7 +529,7 @@ class App
 				entryPointsForProject: (string projectPath) {
 					return taskTypeCatalog.getEntryPointsForProject(projectPath);
 				},
-				loadTemplateText: &loadTemplateText,
+				loadTemplateText: &taskPrompts.loadTemplateText,
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
@@ -592,8 +608,8 @@ class App
 				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 			},
 			canReceiveAsk: (int tid) => currentTaskCapabilities(tasks[tid]).ask_target,
-			taskSystemPromptForMessage: &taskSystemPromptForMessage,
-			readPromptFile: &readPromptFile,
+			taskSystemPromptForMessage: &taskPrompts.taskSystemPromptForMessage,
+			readPromptFile: &taskPrompts.readPromptFile,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 				string subject, string[string] vars, string bodyVar) {
 				return systemMessageNormalizer.buildKnownSystemMessageMeta(
@@ -777,7 +793,7 @@ class App
 				auto td = tid in tasks;
 				assert(td !is null,
 					format!"Prompt read requested for missing task %d"(tid));
-				return loadTemplateText(relativePath, td.projectPath);
+				return taskPrompts.loadTemplateText(relativePath, td.projectPath);
 			},
 			persistTitle: (int tid, string title) {
 				persistence.setTitle(tid, title);
@@ -1877,7 +1893,7 @@ class App
 			case WsRequestType.suggestion_outcome: handleSuggestionOutcomeMsg(ws, json); break;
 			case WsRequestType.set_task_overrides: taskSettings.setTaskOverrides(ws, json); break;
 			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
-			case WsRequestType.request_task_prompts: handleRequestTaskPromptsMsg(ws, json); break;
+			case WsRequestType.request_task_prompts: taskPrompts.requestTaskPrompts(ws, json); break;
 			case WsRequestType.set_draft:         draftSync.setDraft(ws, json); break;
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
@@ -1997,67 +2013,6 @@ class App
 	{
 		return task !is null && !task.resource.isVirtual && !task.firstSubmissionAccepted
 			&& task.status == TaskStatus.pending && !task.agentBound && !taskRunning(*task);
-	}
-
-	private void handleRequestTaskPromptsMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		TaskPromptsMessage result;
-		result.tid = json.tid;
-		try
-		{
-			auto td = json.tid in tasks;
-			enforce(td !is null, "Task does not exist");
-			taskSettings.validateSettingsWorkspace(td.workspace);
-			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-			auto ep = entryPoints.byName(td.entryPoint);
-			auto description = jsonParse!string(json.content.json);
-			auto agent = taskAgent(td).require();
-			auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-			string role;
-			try
-			{
-				TaskTemplateSource roleSource;
-				role = renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, &roleSource);
-				if (roleSource.text !is null || roleSource.overrideField.length > 0)
-					result.system_prompt_template = roleSource.text;
-				if (role !is null)
-					result.system_prompt = TaskPromptPreview.rendered(role);
-			}
-			catch (PrivilegedTaskOverrideRefusal)
-				result.system_prompt = TaskPromptPreview.refused();
-			catch (Exception e)
-				result.system_prompt = TaskPromptPreview.diagnostic(e.msg);
-
-			try
-			{
-				auto rendered = renderFirstMessageTemplate(td, typeDef, description,
-					ep is null ? null : ep.prompt_template, &result.first_message_template);
-				const embedsRole = !agent.supportsDeveloperPrompt;
-				if (embedsRole && (result.system_prompt.outcome == TaskPromptOutcome.refused
-					|| result.system_prompt.outcome == TaskPromptOutcome.diagnostic))
-					result.first_message = TaskPromptPreview.diagnostic("The embedded role is unavailable. See the System prompt tab.");
-				else
-				{
-					ContentBlock[] firstMessage;
-					string metadata;
-					frameSessionStartMessage(td, typeDef, [ContentBlock("text", description)],
-						description, rendered, embedsRole ? role : null, firstMessage, metadata, true);
-					auto first = extractContentText(firstMessage);
-					result.first_message = TaskPromptPreview.rendered(first is null ? "" : first);
-				}
-			}
-			catch (PrivilegedTaskOverrideRefusal)
-				result.first_message = TaskPromptPreview.refused();
-			catch (Exception e)
-				result.first_message = TaskPromptPreview.diagnostic(e.msg);
-		}
-		catch (Exception e)
-		{
-			auto failure = TaskPromptPreview.diagnostic(e.msg);
-			result.first_message = failure;
-			result.system_prompt = failure;
-		}
-		ws.send(Data(toJson(result).representation));
 	}
 
 	private void finishTaskWrite(WebSocketAdapter ws, WsMessage json, string error = null,
@@ -2417,7 +2372,7 @@ class App
 		{
 			agentName = resolveTaskAgentPolicy(config, typeDef, workspace).entryDefault(config, ep.name);
 			taskSettings.validateNewTaskPoolModel(workspace, agentName, *typeDef);
-			prompt = readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
+			prompt = taskPrompts.readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
 		}
 		catch (Exception e)
 			return reject!int(e);
@@ -2486,7 +2441,7 @@ class App
 					taskSessionRunner.preflightRetryableTaskLaunch(tid);
 				auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
 				auto epTemplate = ep is null ? null : ep.prompt_template;
-				renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
+				taskPrompts.renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
 			});
 		catch (Exception e)
 		{
@@ -2536,56 +2491,6 @@ class App
 			failFast(e);
 			return new Promise!SubmissionOutcome;
 		});
-	}
-
-	private string renderFirstMessageTemplate(TaskData* td, TaskTypeDef* typeDef,
-		string textContent, string epTemplate, string* templateText = null)
-	{
-		taskSettings.validateStoredTemplateOverrides(td, TaskOverrides(prompt_template: td.overrides.prompt_template), true);
-		if (typeDef is null && td.overrides.prompt_template.isNull)
-			return textContent;
-		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
-		auto source = resolvePromptSource(def, taskTypeCatalog.promptSearchPath(td.projectPath),
-			epTemplate, td.overrides.prompt_template);
-		if (templateText !is null && source.text !is null)
-			*templateText = source.text;
-		return renderPromptSource(def, textContent, source, taskPathResolver.outputPath(td));
-	}
-
-	package(cydo.server) void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
-		string textContent, string epTemplate, out ContentBlock[] messageToSend,
-		out string msgMeta)
-	{
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-		auto rendered = renderFirstMessageTemplate(td, typeDef, textContent, epTemplate);
-		auto role = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
-		frameSessionStartMessage(td, typeDef, blocks, textContent, rendered, role, messageToSend, msgMeta);
-	}
-
-	private void frameSessionStartMessage(TaskData* td, TaskTypeDef* typeDef,
-		ContentBlock[] blocks, string textContent, string rendered, string rolePrompt,
-		out ContentBlock[] messageToSend, out string msgMeta, bool preview = false)
-	{
-		import std.algorithm : filter;
-		import std.array : array;
-
-		messageToSend = blocks;
-		if (typeDef is null && td.overrides.prompt_template.isNull && rolePrompt.length == 0)
-			return;
-
-		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
-		auto memory = preview ? readProjectMemory(typeDef, td.repoPath, dirs)
-			: loadProjectMemory(typeDef, td.repoPath, dirs);
-		rendered = prependTaskFraming(rendered, rolePrompt, memory);
-		auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
-		auto subject = sessionStartSubject(sessionStartMsgName);
-		// Preserve image blocks alongside the rendered text prompt.
-		messageToSend = ContentBlock("text", wrapKnownSystemMessage(config.system_keyword,
-			KnownSystemMessageKind.sessionStart, rendered, subject))
-			~ blocks.filter!(b => b.type == "image").array;
-		msgMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-			KnownSystemMessageKind.sessionStart, subject,
-			["task_description": textContent], "task_description");
 	}
 
 	package(cydo.server) void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
@@ -2763,7 +2668,7 @@ class App
 			return;
 		auto call = jsonParse!DeniedCall(json.content.json);
 		auto command = jsonParse!RetryCommandInput(call.input.json).command;
-		auto text = readPromptFile("prompts/approve_and_retry.md", tasks[tid].projectPath, [
+		auto text = taskPrompts.readPromptFile("prompts/approve_and_retry.md", tasks[tid].projectPath, [
 			"tool_name": call.tool_name,
 			"noun": command.length > 0 ? "command" : "call",
 			"quoted": command.length > 0 ? toJson(command) : call.input.json,
@@ -3183,7 +3088,7 @@ class App
 						if (ep !is null)
 							entryPointTemplate = ep.prompt_template;
 					}
-					renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
+					taskPrompts.renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
 						messageToSend, userMsgMeta);
 				});
 			catch (Exception e)
@@ -3829,46 +3734,6 @@ class App
 			taskSessionRunner.reportLaunchFailure(tid, failure);
 	}
 
-	package(cydo.server) string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
-		Nullable!string sourceOverride)
-	{
-		if (typeDef is null && sourceOverride.isNull)
-			return null;
-		auto selected = taskAgent(td);
-		auto configured = selected.require();
-		auto binding = taskSessionRunner.sessionBinding(td.tid);
-		auto agent = binding is null ? configured : cast(Agent) binding.agent;
-		auto embedsRole = !agent.supportsDeveloperPrompt;
-		auto role = renderTaskRolePrompt(td, typeDef, sourceOverride);
-		return embedsRole ? role : null;
-	}
-
-	package(cydo.server) string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
-		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null,
-		const(LiveHistoryBinding)* live = null)
-	{
-		if (typeDef is null && sourceOverride.isNull)
-			return null;
-
-		auto overrides = TaskOverrides(system_prompt_template: sourceOverride);
-		if (live is null)
-			taskSettings.validateStoredTemplateOverrides(td, overrides, false);
-		else
-			validateTemplateOverrides(overrides, false, live.agentName, td.workspace,
-				live.allowPrivilegedTaskOverrides);
-		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
-		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
-			taskTypeCatalog.singletonsForProject(td.projectPath), def.name);
-		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
-			taskTypeCatalog.promptSearchPath(td.projectPath),
-			isUserFacingTask(taskTypes, entryPoints, def.name, td.parentTid),
-			config.suggestions, taskPathResolver.outputPath(*td),
-			singletons: singletons, sourceOverride: sourceOverride,
-			sourceUsed: sourceUsed);
-	}
-
 	/// Run a prompt preparation step, which persists and publishes nothing.
 	/// Broken prompt configuration and file errors refuse the submission.
 	private static SubmissionOutcome preparePrompt(scope void delegate() prepare)
@@ -4005,9 +3870,9 @@ class App
 			preparation = preparePrompt({
 				auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
 				if (compactAgent is null)
-					systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
+					systemPrompt = taskPrompts.taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
 				else
-					systemPrompt = renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, live: binding);
+					systemPrompt = taskPrompts.renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, live: binding);
 			});
 		catch (Exception e)
 		{
@@ -5360,7 +5225,7 @@ class App
 		import std.algorithm : map;
 		import std.array : join;
 
-		auto text = readPromptFile("prompts/background_work_reminder.md", tasks[tid].projectPath, [
+		auto text = taskPrompts.readPromptFile("prompts/background_work_reminder.md", tasks[tid].projectPath, [
 			"background_work": running
 				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
 				.join("\n"),
@@ -5385,7 +5250,7 @@ class App
 		return workflowTools.sendMemoryKillResume(tid, target, claim, () {
 			auto totalMax = config.total_agent_memory.max;
 			auto killer = notice.attribution.killer;
-			return readPromptFile("prompts/memory_kill_resume.md", tasks[tid].projectPath, [
+			return taskPrompts.readPromptFile("prompts/memory_kill_resume.md", tasks[tid].projectPath, [
 				"killer": killer == MemoryKiller.oomd ? "oomd" : "kernel",
 				"limit": killer == MemoryKiller.kernelTaskLimit ? "task" : "shared",
 				"task_memory_max": notice.taskMemoryMax,
@@ -5557,7 +5422,7 @@ class App
 			tid, (AgentSession target) {
 			string body;
 			try
-				body = readPromptFile(templatePath, tasks[tid].projectPath, vars);
+				body = taskPrompts.readPromptFile(templatePath, tasks[tid].projectPath, vars);
 			catch (Exception e)
 				return resolve(SubmissionOutcome(e));
 			auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
@@ -6224,21 +6089,6 @@ class App
 		discoveryService.refresh(config);
 		publishTaskConfigChanges(before);
 		broadcastTaskTypeLists();
-	}
-
-	/// Read a prompt template file from the prompt search path and substitute variables.
-	package(cydo.server) string readPromptFile(string relativePath, string projectPath, string[string] vars)
-	{
-		auto source = loadTemplateText(relativePath, projectPath);
-		enforce(source !is null, "Prompt file not found: " ~ relativePath);
-		auto prompt = substituteVars(source, vars);
-		return prompt.strip.length == 0 ? "" : prompt;
-	}
-
-	/// Read a prompt template file from the search path without variable substitution.
-	private string loadTemplateText(string templateName, string projectPath)
-	{
-		return promptTemplateSource(taskTypeCatalog.promptSearchPath(projectPath), templateName);
 	}
 
 	private void touchTask(int tid)

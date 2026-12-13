@@ -166,6 +166,7 @@ version (unittest) private import cydo.foundation.testing : drainNextTicks;
 version (unittest) import cydo.protocol : PoolStrategy;
 
 import cydo.server.app;
+import cydo.server.task_prompts : isKnownPromptParityAgent;
 
 version (unittest) package(cydo.server) final class ShutdownTestMcpServer : HttpServer
 {
@@ -4102,11 +4103,6 @@ version (unittest) package(cydo.server) void verifyClaudeRewindCatchUp(bool with
 	}
 	assert(survivingOwners == [nextPrompt], format("catch-up owner with watermark prefix=%s: %s",
 		withPrefix, survivingOwners));
-}
-
-version (unittest) package(cydo.server) const(string)[] isKnownPromptParityAgent(string name)
-{
-	return ["claude", "codex", "copilot", "pi"].canFind(name) ? [name] : null;
 }
 
 version (unittest) package(cydo.server) void writePromptParityFixture(string root)

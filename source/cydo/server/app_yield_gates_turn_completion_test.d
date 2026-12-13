@@ -169,6 +169,7 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
 import cydo.server.app_test_support;
+import cydo.server.task_prompts : isKnownPromptParityAgent;
 
 @("Claude mirror catch-up diagnoses malformed rows at their physical file lines")
 unittest
@@ -266,12 +267,12 @@ unittest
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
 		workDirectory: (const TaskData* task) => task.projectPath,
-		readPromptFile: &app.readPromptFile,
+		readPromptFile: &app.taskPrompts.readPromptFile,
 		findExistingSingleton: &app.findExistingSingleton,
 		singletonForTask: &app.singletonForTask,
 	));
 
-	auto templateError = collectException(app.readPromptFile(startupPrompt, project, null));
+	auto templateError = collectException(app.taskPrompts.readPromptFile(startupPrompt, project, null));
 	assert(templateError !is null && templateError.msg.canFind("relative.md"));
 	Exception rejection;
 	auto thrown = collectException(app.singletonForTask(caller, "integrator").then(
@@ -798,18 +799,18 @@ unittest
 	app.tasks[tid].agentName = "claude";
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding.agent = app.runtimeState.registeredAgent("claude");
-	assert(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template) is null);
+	assert(app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template) is null);
 	write(rolePath, `{{ read_file("relative.md") }}`);
-	auto error = collectException(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template));
+	auto error = collectException(app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template));
 	assert(error !is null && error.msg.canFind("relative.md"));
 
 	write(rolePath, "Role marker");
 	app.tasks[tid].agentName = "test";
 	runner.binding.agent = app.runtimeState.registeredAgent("test");
-	auto callerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template);
+	auto callerPrompt = app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template);
 	assert(callerPrompt.canFind("Role marker"));
 	assert(callerPrompt.canFind("Singleton guidance marker"));
-	auto workerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], worker, app.tasks[tid].overrides.system_prompt_template);
+	auto workerPrompt = app.taskPrompts.taskSystemPromptForMessage(&app.tasks[tid], worker, app.tasks[tid].overrides.system_prompt_template);
 	assert(workerPrompt.canFind("Role marker"));
 	assert(!workerPrompt.canFind("Singleton guidance marker"));
 	assert(app.tasks[tid].taskType == "caller");

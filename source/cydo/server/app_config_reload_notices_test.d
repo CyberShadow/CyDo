@@ -169,6 +169,7 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 import cydo.server.app;
 import cydo.server.app_test_support;
 import cydo.server.notices : encodeNoticeKey;
+import cydo.server.task_prompts : isKnownPromptParityAgent;
 
 unittest // Launch eligibility and task snapshots agree on the stored workspace.
 {
@@ -1117,7 +1118,7 @@ unittest
 	}
 
 	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	auto codexPrompt = app.taskSystemPromptForMessage(&app.tasks[41], currentTypeDef(), app.tasks[41].overrides.system_prompt_template);
+	auto codexPrompt = app.taskPrompts.taskSystemPromptForMessage(&app.tasks[41], currentTypeDef(), app.tasks[41].overrides.system_prompt_template);
 	assert(codexPrompt.canFind("ROLE MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE TASK MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE SWITCH MARKER"), codexPrompt);
@@ -1133,17 +1134,17 @@ unittest
 			td.overrides.system_prompt_template.nullify();
 		}
 
-		assert(app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template) is null);
+		assert(app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template) is null);
 		td.overrides.system_prompt_template = "{{default}}";
-		assertThrown!ConfigFileException(app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template));
+		assertThrown!ConfigFileException(app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template));
 		td.overrides.system_prompt_template = "REPLACEMENT ROLE";
-		auto role = app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template);
+		auto role = app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template);
 		assert(app.buildPostCompactionReminder(td.taskType, role).canFind("REPLACEMENT ROLE"));
 
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		ContentBlock[] firstMessage;
 		string metadata;
-		app.renderSessionStartMessage(td, [ContentBlock("text", "original first message")],
+		app.taskPrompts.renderSessionStartMessage(td, [ContentBlock("text", "original first message")],
 			"original first message", null, firstMessage, metadata);
 		auto text = extractContentText(firstMessage);
 		assert(text.canFind("REPLACEMENT ROLE") && text.canFind("original first message"));
@@ -1176,7 +1177,7 @@ unittest
 		store.setOverrides(tid, toJson(original));
 		app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 		assert(app.taskAgent(tid).agent.supportsDeveloperPrompt);
-		assert(app.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
+		assert(app.taskPrompts.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
 
 		string diagnostic;
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -1200,7 +1201,7 @@ unittest
 			taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 			entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
-			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
+			taskSystemPromptForMessage: &app.taskPrompts.taskSystemPromptForMessage,
 			taskDir: &app.taskPathResolver.resolveTaskDirForTask,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
