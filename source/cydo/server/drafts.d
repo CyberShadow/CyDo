@@ -11,7 +11,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
-import cydo.domain.storage.persistence : draftHash, logDraftWrite;
+import cydo.domain.storage.persistence : draftHash;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
@@ -22,7 +22,6 @@ struct DraftSyncHost
 {
 	TaskData* delegate(int tid) lookupTask;
 	void delegate(int tid, string draft) persistDraft;
-	void delegate(WebSocketAdapter except, Data payload) broadcastExcept;
 	void delegate(string payload) broadcast;
 	void delegate(int tid, WebSocketAdapter except, Data payload) sendToSubscribedExcept;
 	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
@@ -73,9 +72,9 @@ final class DraftSync
 		TaskData* td;
 		if (tid < 0 || (td = host.lookupTask(tid)) is null)
 			return host.finishTaskWrite(senderWs, json, "Task does not exist");
+		if (!json.base_rev.isNull && json.base_rev.get != td.draftRev)
+			return host.finishTaskWrite(senderWs, json, "draft_conflict");
 		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
-		auto oldDraft = td.draft;
-		td.draft = draft;
 		host.persistDraft(tid, draft);
 		auto connection = connections.get(senderWs, Connection(0, "-"));
 		// Diagnostic metadata never prevents saving the draft.
@@ -92,14 +91,12 @@ final class DraftSync
 			default: break;
 		}
 		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
-		logDraftWrite(tid, td.status, "browser", oldDraft, draft, browser);
+		td.updateComposer(draft, "browser", browser);
 		if (auto clearedHash = tid in acceptanceCleared)
 			if (td.status != TaskStatus.pending && *clearedHash == draftHash(draft))
 				warningf("draft-writeback tid=%d status=%s%s", tid, td.status, browser);
-		// Broadcast to every other client (not the sender): draft text is task metadata,
-		// not history-subscription-only state.
-		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
-		host.broadcastExcept(senderWs, data);
+		host.broadcast(toJson(DraftUpdatedMessage(tid: tid, rev: td.draftRev,
+			text: draft, correlation_id: json.correlation_id)));
 		host.finishTaskWrite(senderWs, json, null);
 	}
 
@@ -131,11 +128,10 @@ final class DraftSync
 		if (draftAtSubmission.length > 0 && accepted.draft == draftAtSubmission)
 		{
 			auto oldDraft = accepted.draft;
-			accepted.draft = "";
 			host.persistDraft(tid, "");
 			acceptanceCleared[tid] = draftHash(oldDraft);
-			logDraftWrite(tid, accepted.status, "acceptance-clear", oldDraft, "");
-			host.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")));
+			accepted.updateComposer("", "acceptance-clear");
+			host.broadcast(toJson(DraftUpdatedMessage(tid: tid, rev: accepted.draftRev, text: "")));
 		}
 	}
 
@@ -361,13 +357,12 @@ unittest
 			return tid == task.tid ? &task : null;
 		},
 		persistDraft: (int tid, string draft) {
-			assert(tid == task.tid && draft == "new" && task.draft == draft);
+			assert(tid == task.tid && draft == "new" && task.draft == "old");
 			events ~= "persist";
 		},
-		broadcastExcept: (WebSocketAdapter except, Data payload) {
-			assert(except is sender);
-			assert(jsonParse!DraftUpdatedMessage(cast(string) payload.toGC())
-				== DraftUpdatedMessage("draft_updated", 42, "old", "new"));
+		broadcast: (string payload) {
+			assert(jsonParse!DraftUpdatedMessage(payload)
+				== DraftUpdatedMessage(tid: 42, rev: 1, text: "new", correlation_id: "saved"));
 			events ~= "broadcast";
 		},
 		finishTaskWrite: (WebSocketAdapter ws, WsMessage request, string error) {
@@ -416,15 +411,14 @@ unittest
 	auto sync = new DraftSync(DraftSyncHost(
 		lookupTask: (int tid) => &task,
 		persistDraft: (int tid, string draft) {
-			assert(tid == task.tid && task.draft == draft);
+			assert(tid == task.tid);
 			events ~= "persist " ~ draft;
 		},
 		broadcast: (string payload) {
-			assert(jsonParse!DraftUpdatedMessage(payload)
-				== DraftUpdatedMessage("draft_updated", 42, "seed", ""));
-			events ~= "broadcast clear";
+			auto update = jsonParse!DraftUpdatedMessage(payload);
+			assert(update.rev == task.draftRev && update.text == task.draft);
+			events ~= update.text.length ? "broadcast write" : "broadcast clear";
 		},
-		broadcastExcept: (WebSocketAdapter, Data) { events ~= "broadcast write"; },
 		finishTaskWrite: (WebSocketAdapter, WsMessage, string error) {
 			assert(error is null);
 			events ~= "receipt";

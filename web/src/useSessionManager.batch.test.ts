@@ -1523,8 +1523,9 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "draft_updated",
         tid,
-        old_draft: "",
-        new_draft: prompt,
+        rev: 1,
+        op: "set",
+        text: prompt,
       });
     });
     expect(currentTask().serverDraft).toBe(prompt);

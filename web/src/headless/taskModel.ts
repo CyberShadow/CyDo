@@ -201,7 +201,10 @@ export class TaskModel {
         const task = this.tasks.get(msg.tid);
         if (task) {
           this.set(msg.tid, applyTaskControl(task, msg));
-          this.draftStore.applyRemote(task.uuid, msg);
+          this.draftStore.applyRemote(task.uuid, {
+            old_draft: task.serverDraft ?? "",
+            new_draft: msg.text,
+          });
         }
         break;
       }

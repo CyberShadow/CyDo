@@ -80,6 +80,8 @@ const entry: TaskListEntry = taskListEntry({
   hasPendingQuestion: true,
   canKill: false,
   draft: "Server draft",
+  draft_rev: 0,
+  outbox: [],
 });
 
 const userEvent: ItemStartedEvent = {
@@ -383,14 +385,14 @@ it("sets and clears the server draft", () => {
   const frame = {
     type: "draft_updated",
     tid,
-    old_draft: "",
-    new_draft: "Review",
+    rev: 1,
+    op: "set",
+    text: "Review",
   } as const;
   const task = applyTaskControl(makeTaskState(tid), frame);
   expect(task.serverDraft).toBe("Review");
   expect(
-    applyTaskControl(task, { ...frame, old_draft: "Review", new_draft: "" })
-      .serverDraft,
+    applyTaskControl(task, { ...frame, rev: 2, text: "" }).serverDraft,
   ).toBeUndefined();
 });
 

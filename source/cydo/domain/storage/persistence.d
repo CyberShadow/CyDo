@@ -96,6 +96,14 @@ private enum sessionMetaCacheSchema =
 	"    PRIMARY KEY (driver, profile_root, session_id)" ~
 	");";
 
+package(cydo) struct OutboxItem
+{
+	string id;
+	string text;
+	DraftImage[] images;
+	long seq;
+}
+
 struct Persistence
 {
 	Database db;
@@ -313,6 +321,13 @@ struct Persistence
 				"WHEN NEW.status = 'sleeping' AND OLD.status != 'sleeping' " ~
 					"AND NOT EXISTS (SELECT 1 FROM condition_waits WHERE tid = NEW.tid) " ~
 				"BEGIN SELECT RAISE(ABORT, 'sleeping task without condition wait'); END;",
+			// Migration 46: persist the draft revision, sealed items and image ownership.
+			"ALTER TABLE tasks ADD COLUMN draft_rev INTEGER NOT NULL DEFAULT 0;" ~
+			"CREATE TABLE outbox_items (" ~
+				"seq INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, text TEXT NOT NULL);" ~
+			"ALTER TABLE draft_images ADD COLUMN item_seq INTEGER;" ~
+			"CREATE TRIGGER outbox_items_task_delete AFTER DELETE ON tasks " ~
+				"BEGIN DELETE FROM outbox_items WHERE tid = OLD.tid; END;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -414,12 +429,12 @@ struct Persistence
 	}
 
 	int createTask(string workspace = "", string projectPath = "", string agentName = "claude",
-		string entryPoint = "")
+		string entryPoint = "", string draft = "")
 	{
 		import std.datetime : Clock;
 		// tasks.agent_type stores the configured agent name from config.agents.
 		auto createdAt = Clock.currStdTime;
-		db.stmt!"INSERT INTO tasks (workspace, project_path, agent_type, created_at, last_active, entry_point) VALUES (COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''))".exec(workspace, projectPath, agentName, createdAt, createdAt, entryPoint);
+		db.stmt!"INSERT INTO tasks (workspace, project_path, agent_type, created_at, last_active, entry_point, draft, draft_rev) VALUES (COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), COALESCE(?, ''), ?)".exec(workspace, projectPath, agentName, createdAt, createdAt, entryPoint, draft, draft.length > 0);
 		return cast(int) db.db.lastInsertRowID;
 	}
 
@@ -635,6 +650,7 @@ struct Persistence
 		string resourceId;
 		string resourceToolUseId;
 		bool paused;
+		long draftRev;
 	}
 
 	TaskRow[] loadTasks()
@@ -643,11 +659,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused, long draftRev;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused, draft_rev FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0, draftRev);
 		}
 		return result;
 	}
@@ -691,9 +707,9 @@ struct Persistence
 		}
 	}
 
-	void setDraft(int tid, string draft)
+	void writeDraft(int tid, string draft)
 	{
-		db.stmt!"UPDATE tasks SET draft = COALESCE(?, '') WHERE tid = ?".exec(draft, tid);
+		db.stmt!"UPDATE tasks SET draft = COALESCE(?, ''), draft_rev = draft_rev + 1 WHERE tid = ?".exec(draft, tid);
 	}
 
 	long addDraftImage(int tid, string id, string name, string mediaType, const(ubyte)[] data)
@@ -713,7 +729,71 @@ struct Persistence
 	void removeDraftImages(int tid, const string[] ids)
 	{
 		foreach (id; ids)
-			db.stmt!"DELETE FROM draft_images WHERE tid = ? AND id = ?".exec(tid, id);
+			db.stmt!"DELETE FROM draft_images WHERE tid = ? AND id = ? AND item_seq IS NULL".exec(tid, id);
+	}
+
+	void transaction(scope void delegate() action)
+	{
+		db.db.exec("BEGIN IMMEDIATE");
+		scope (failure) db.db.exec("ROLLBACK");
+		action();
+		db.db.exec("COMMIT");
+	}
+
+	bool hasOutboxItem(string id)
+	{
+		foreach (int present; db.stmt!"SELECT 1 FROM outbox_items WHERE id = ?".iterate(id))
+			return true;
+		return false;
+	}
+
+	long insertOutboxItem(int tid, string id, string text)
+	{
+		db.stmt!"INSERT INTO outbox_items (tid, id, text) VALUES (?, ?, COALESCE(?, ''))"
+			.exec(tid, id, text);
+		return db.db.lastInsertRowID;
+	}
+
+	void sealDraftImage(int tid, string id, long itemSeq)
+	{
+		db.stmt!"UPDATE draft_images SET item_seq = ? WHERE tid = ? AND id = ? AND item_seq IS NULL"
+			.exec(itemSeq, tid, id);
+	}
+
+	void returnOutboxItem(long seq)
+	{
+		db.stmt!"UPDATE draft_images SET item_seq = NULL WHERE item_seq = ?".exec(seq);
+		db.stmt!"DELETE FROM outbox_items WHERE seq = ?".exec(seq);
+	}
+
+	OutboxItem[][int] loadOutbox()
+	{
+		DraftImage[][long] imagesByItem;
+		foreach (long itemSeq, string id, string name, string mediaType;
+			db.stmt!"SELECT item_seq, id, name, media_type FROM draft_images WHERE item_seq IS NOT NULL ORDER BY seq".iterate())
+			imagesByItem[itemSeq] ~= DraftImage(id, name, mediaType);
+
+		OutboxItem[][int] items;
+		foreach (int tid, long seq, string id, string text;
+			db.stmt!"SELECT tid, seq, id, text FROM outbox_items ORDER BY seq".iterate())
+			items[tid] ~= OutboxItem(id, text, imagesByItem.get(seq, null), seq);
+		return items;
+	}
+
+	DraftImage[] loadComposerImages(int tid)
+	{
+		DraftImage[] images;
+		foreach (string id, string name, string mediaType;
+			db.stmt!"SELECT id, name, media_type FROM draft_images WHERE tid = ? AND item_seq IS NULL ORDER BY seq".iterate(tid))
+			images ~= DraftImage(id, name, mediaType);
+		return images;
+	}
+
+	bool hasDraftImage(int tid, string id)
+	{
+		foreach (int present; db.stmt!"SELECT 1 FROM draft_images WHERE tid = ? AND id = ?".iterate(tid, id))
+			return true;
+		return false;
 	}
 
 	struct StoredDraftImage
@@ -724,11 +804,23 @@ struct Persistence
 
 	auto loadDraftImage(int tid, string id)
 	{
+		return readDraftImage!false(tid, id);
+	}
+
+	auto loadComposerImage(int tid, string id)
+	{
+		return readDraftImage!true(tid, id);
+	}
+
+	private auto readDraftImage(bool composerOnly)(int tid, string id)
+	{
 		import std.typecons : Nullable, nullable;
 
+		enum query = "SELECT name, media_type, data FROM draft_images WHERE tid = ? AND id = ?"
+			~ (composerOnly ? " AND item_seq IS NULL" : "");
 		Nullable!StoredDraftImage image;
 		foreach (string name, string mediaType, ubyte[] data;
-			db.stmt!"SELECT name, media_type, data FROM draft_images WHERE tid = ? AND id = ?".iterate(tid, id))
+			db.stmt!query.iterate(tid, id))
 			image = nullable(StoredDraftImage(DraftImage(id, name, mediaType), data));
 		return image;
 	}
@@ -737,7 +829,7 @@ struct Persistence
 	{
 		DraftImage[][int] images;
 		foreach (int tid, string id, string name, string mediaType;
-			db.stmt!"SELECT tid, id, name, media_type FROM draft_images ORDER BY tid, seq".iterate())
+			db.stmt!"SELECT tid, id, name, media_type FROM draft_images WHERE item_seq IS NULL ORDER BY tid, seq".iterate())
 			images[tid] ~= DraftImage(id, name, mediaType);
 		return images;
 	}
@@ -882,8 +974,19 @@ struct Persistence
 }
 
 version (unittest)
+private void removeOutboxSchema(ref Persistence persistence)
+{
+	persistence.db.db.exec("DROP TRIGGER outbox_items_task_delete;" ~
+		"DROP TABLE outbox_items;" ~
+		"ALTER TABLE tasks DROP COLUMN draft_rev;");
+	foreach (int present; persistence.db.stmt!"SELECT 1 FROM sqlite_master WHERE name = 'draft_images'".iterate())
+		persistence.db.db.exec("ALTER TABLE draft_images DROP COLUMN item_seq;");
+}
+
+version (unittest)
 private void removeVirtualTaskSchema(ref Persistence persistence)
 {
+	removeOutboxSchema(persistence);
 	persistence.db.db.exec("DROP TRIGGER condition_waits_task_delete;" ~
 		"DROP TRIGGER condition_waits_sleep_end;" ~
 		"DROP TRIGGER condition_waits_sleep_requires_row;" ~
@@ -968,14 +1071,14 @@ struct LoadedHistory
 int createForkTask(ref Persistence persistence, int sourceTid, string agentSessionId,
 	string projectPath, string workspace, string title,
 	string description = "", string taskType = "", string agentName = "claude",
-	int settingsTid = -1)
+	int settingsTid = -1, string draft = "")
 {
 	import std.datetime : Clock;
 	auto forkTitle = title.length > 0 ? title ~ " (fork)" : "(fork)";
-	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active, overrides, first_submission_accepted) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, (SELECT overrides FROM tasks WHERE tid = ?), 1)"
+	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active, overrides, first_submission_accepted, draft, draft_rev) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, (SELECT overrides FROM tasks WHERE tid = ?), 1, COALESCE(?, ''), ?)"
 		.exec(agentSessionId, forkTitle, workspace, projectPath, sourceTid, "fork", "completed",
 			description, taskType.length > 0 ? taskType : "blank", agentName,
-			Clock.currStdTime, Clock.currStdTime, settingsTid == -1 ? sourceTid : settingsTid);
+			Clock.currStdTime, Clock.currStdTime, settingsTid == -1 ? sourceTid : settingsTid, draft, draft.length > 0);
 	return cast(int) persistence.db.db.lastInsertRowID;
 }
 
@@ -1085,7 +1188,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1123,7 +1226,7 @@ unittest
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
 		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
 		"first_submission_accepted", "native_driver", "native_profile_root",
-		"resource_kind", "resource_id", "resource_tool_use_id", "paused",
+		"resource_kind", "resource_id", "resource_tool_use_id", "paused", "draft_rev",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -1199,7 +1302,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1240,7 +1343,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1271,7 +1374,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1303,7 +1406,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1417,7 +1520,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1660,7 +1763,7 @@ unittest
 	persistence.setDescription(tid, "Initial description");
 	persistence.setRelationType(tid, "fork");
 	persistence.setTaskStartHead(tid, "7f3a9c2");
-	persistence.setDraft(tid, "Initial draft");
+	persistence.writeDraft(tid, "Initial draft");
 
 	persistence.setTitle(tid, null);
 	assertEmptyTaskText!"title"(persistence, tid);
@@ -1672,7 +1775,7 @@ unittest
 	assertEmptyTaskText!"relation_type"(persistence, tid);
 	persistence.setTaskStartHead(tid, null);
 	assertEmptyTaskText!"task_start_head"(persistence, tid);
-	persistence.setDraft(tid, null);
+	persistence.writeDraft(tid, null);
 	assertEmptyTaskText!"draft"(persistence, tid);
 }
 
@@ -1833,7 +1936,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 46);
+		assert(userVersion == 47);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1947,7 +2050,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [46]);
+	assert(versions == [47]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2098,15 +2201,15 @@ unittest
 	int tid;
 	{
 		auto legacy = Persistence(path, Durability.fast);
+		tid = legacy.createTask("workspace", "/project");
+		legacy.setTitle(tid, "Existing task");
 		removeVirtualTaskSchema(legacy);
 		dropDraftImageSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 39;");
-		tid = legacy.createTask("workspace", "/project");
-		legacy.setTitle(tid, "Existing task");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 46);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2148,7 +2251,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 46);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2267,7 +2370,7 @@ unittest
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Codex session', 1), " ~
 			"('claude', '/profiles/one', 'same-id', 2, '/workspace', 'Claude session', 1), " ~
 			"('copilot', '/profiles/one', 'same-id', 3, '/workspace', 'Copilot session', 0);");
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, created_at INTEGER, last_active INTEGER, resource_kind TEXT NOT NULL DEFAULT ''); PRAGMA user_version = 42;");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, created_at INTEGER, last_active INTEGER, resource_kind TEXT NOT NULL DEFAULT '', status TEXT); CREATE TABLE draft_images (tid INTEGER NOT NULL); PRAGMA user_version = 42;");
 	}
 	scope (exit) remove(dbPath);
 
@@ -2275,7 +2378,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2301,9 +2404,13 @@ unittest
 				fixture.db.db.exec("DROP TRIGGER condition_waits_task_delete;" ~
 					"DROP TRIGGER condition_waits_sleep_end;" ~
 					"DROP TRIGGER condition_waits_sleep_requires_row;" ~
-					"DROP TABLE condition_waits;" ~
-					"ALTER TABLE tasks DROP COLUMN paused; PRAGMA user_version = 43;");
+					"DROP TABLE condition_waits;");
 			tid = fixture.createTask("workspace", "/project");
+			if (upgrade)
+			{
+				removeOutboxSchema(fixture);
+				fixture.db.db.exec("ALTER TABLE tasks DROP COLUMN paused; PRAGMA user_version = 43;");
+			}
 		}
 		{
 			auto persistence = Persistence(path, Durability.fast);
@@ -2340,6 +2447,7 @@ unittest
 			"undo-backup", "Before undo", "completed", 5000, 6000);
 		codexChild = legacy.allocateResourceTask(owner, owner, "codex_thread", "thread-1",
 			"native-subagent", "Codex child", "completed", 7000, 8000);
+		removeOutboxSchema(legacy);
 		legacy.db.db.exec("DROP TRIGGER condition_waits_task_delete;" ~
 			"DROP TRIGGER condition_waits_sleep_end;" ~
 			"DROP TRIGGER condition_waits_sleep_requires_row;" ~
@@ -2351,7 +2459,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 46);
+	assert(userVersion == 47);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2409,4 +2517,48 @@ unittest
 	assert(rows.length == 1 && !rows[0].timeoutSeconds.isNull && rows[0].timeoutSeconds.get == 3600);
 	persistence.deleteTask(tid2);
 	assert(persistence.loadConditionWaits().length == 0);
+}
+
+@("Schema version 47 preserves composer drafts and images and starts with an empty outbox")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("outbox-migration");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
+	auto image = DraftImage("composer", "draft.png", "image/png");
+	int tid;
+	{
+		auto previous = Persistence(path, Durability.fast);
+		tid = previous.createTask();
+		previous.db.stmt!"UPDATE tasks SET draft = ? WHERE tid = ?".exec("Draft before upgrade", tid);
+		previous.addDraftImage(tid, image.id, image.name, image.media_type, [1]);
+		removeOutboxSchema(previous);
+		previous.db.db.exec("PRAGMA user_version = 46;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
+	auto row = migrated.loadTasks()[0];
+	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
+	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
+	assert(migrated.loadDraftImage(tid, image.id).get.data == [1]);
+	assert(migrated.loadOutbox().length == 0);
+}
+
+@("Seeded task and fork inserts publish the draft and revision in the same SQLite write")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto sourceTid = persistence.createTask("local", "/project");
+	persistence.db.db.exec("CREATE TRIGGER check_seed_on_insert AFTER INSERT ON tasks " ~
+		"WHEN NEW.draft != 'seed' OR NEW.draft_rev != 1 " ~
+		"BEGIN SELECT RAISE(ABORT, 'Missing composer seed at insert'); END;");
+	auto taskTid = persistence.createTask("local", "/project", draft: "seed");
+	auto forkTid = createForkTask(persistence, sourceTid, "fork", "/project", "local", "Source",
+		draft: "seed");
+	foreach (row; persistence.loadTasks())
+		if (row.tid == taskTid || row.tid == forkTid)
+			assert(row.draft == "seed" && row.draftRev == 1);
 }

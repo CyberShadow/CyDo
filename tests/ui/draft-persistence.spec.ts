@@ -74,7 +74,7 @@ test("server clears the persisted draft after accepting its first message", asyn
   agentType,
 }) => {
   const sent: Array<Pick<WsMessage, "type" | "content"> & Partial<Pick<WsMessage, "tid">>> = [];
-  const received: Array<Pick<DraftUpdatedMessage, "type"> & Partial<Pick<DraftUpdatedMessage, "tid" | "new_draft">>> =
+  const received: Array<Pick<DraftUpdatedMessage, "type"> & Partial<Pick<DraftUpdatedMessage, "tid" | "text">>> =
     [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/_/ws") return;
@@ -110,7 +110,7 @@ test("server clears the persisted draft after accepting its first message", asyn
         (frame) =>
           frame.type === "draft_updated" &&
           frame.tid === tid &&
-          frame.new_draft === "",
+          frame.text === "",
       ),
     )
     .toBe(true);
@@ -249,7 +249,7 @@ test("draft broadcast accepts a peer update after its local text saves", async (
   await input1.click();
   await input1.fill("page1 draft");
 
-  // Page 2's local text matches old_draft, so it accepts the replacement.
+  // Page 2's local text matches the previous draft, so it accepts the replacement.
   await expect(input2).toHaveValue("page1 draft");
 
   await context2.close();

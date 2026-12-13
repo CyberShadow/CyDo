@@ -46,6 +46,7 @@ import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.client_prompts : ClientPrompts;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
+import cydo.server.outbox : Outbox, OutboxHost, restorePersistedTasks;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -104,10 +105,10 @@ import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjects
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
+	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
@@ -194,6 +195,7 @@ class App
 	package(cydo.server) TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
 	private DraftImageService draftImages;
+	private Outbox outbox;
 	// JSONL file tracking state
 	package(cydo.server) JsonlTracker jsonlTracker;
 	// HTTP authentication mode
@@ -249,10 +251,16 @@ class App
 			broadcast: &clientHub.broadcast,
 			broadcastExcept: &clientHub.broadcastExcept,
 		));
+		outbox = new Outbox(OutboxHost(&persistence, &clientHub.broadcast,
+			(tid, subject, body, publish) {
+				if (publish)
+					historyPipeline.appendTaskDiagnostic(tid, subject, body);
+				else
+					historyPipeline.retainTaskDiagnostic(tid, subject, body);
+			}));
 		draftSync = new DraftSync(DraftSyncHost(
 			lookupTask: tid => tid in tasks,
-			persistDraft: (tid, draft) => persistence.setDraft(tid, draft),
-			broadcastExcept: &clientHub.broadcastExcept,
+			persistDraft: (tid, draft) => persistence.writeDraft(tid, draft),
 			broadcast: &clientHub.broadcast,
 			sendToSubscribedExcept: &clientHub.sendToSubscribedExcept,
 			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
@@ -310,8 +318,7 @@ class App
 			persistence: () => &persistence,
 			getTask: tid => &tasks[tid],
 			forEachTask: &forEachTask,
-			createTask: (workspace, projectPath, agentName, entryPoint) =>
-				createTask(workspace, projectPath, agentName, entryPoint),
+			createTask: &createTask,
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
 			entryPointsForProject: path => taskTypeCatalog.getEntryPointsForProject(path),
 			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
@@ -1098,17 +1105,12 @@ class App
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 
-		loadPersistedTasks();
-		discoveryService.refresh(config);
-
-		// Internal UNIX socket for MCP proxy calls (no auth required).
-		// Must run before resumeInFlightTasks so mcpSocketPath is set
-		// when generating MCP configs for auto-resumed sessions.
-		transport.startMcpSocket(runtimeBase);
-
-		recoverLastActive();
-
-		resumeInFlightTasks(noResumeTasks);
+		restorePersistedTasks(&loadPersistedTasks, {
+			discoveryService.refresh(config);
+			// A resumed session needs the MCP socket path in its launch config.
+			transport.startMcpSocket(runtimeBase);
+			recoverLastActive();
+		}, () => resumeInFlightTasks(noResumeTasks));
 
 		transport.startHttpServer(serverEnv.tlsCert, serverEnv.tlsKey);
 		auto listenSocket = serverEnv.listenSocket;
@@ -1252,9 +1254,11 @@ class App
 	{
 		// Load persisted tasks (metadata only — history loaded on demand)
 		auto imageMetadata = persistence.loadDraftImageMetadata();
+		auto outboxItems = persistence.loadOutbox();
 		foreach (row; persistence.loadTasks())
 		{
 			auto td = loadedTask(row, imageMetadata.get(row.tid, null));
+			td.outbox = outboxItems.get(row.tid, null);
 			if (!td.resource.isVirtual)
 				configureHistoryDriver(td);
 			auto rowTid = row.tid;
@@ -1287,6 +1291,8 @@ class App
 			}
 		}
 		taskResources.initializeLoaded();
+		foreach (tid; outboxItems.keys)
+			outbox.returnAll(tasks[tid], "The server restarted before the message was sent", true);
 	}
 
 	package(cydo.server) void recoverLastActive()
@@ -1424,7 +1430,7 @@ class App
 	{
 		switch (command)
 		{
-		case WsRequestType.message:
+		case WsRequestType.message, WsRequestType.seal_draft:
 			return Nullable!TaskAction(TaskAction.send);
 		case WsRequestType.interrupt:
 			return Nullable!TaskAction(TaskAction.interrupt);
@@ -1532,6 +1538,9 @@ class App
 		enum reason = "Task is paused";
 		switch (json.type)
 		{
+			case WsRequestType.seal_draft:
+				finishTaskWrite(ws, json, "paused");
+				return true;
 			case WsRequestType.undo_task:
 				TaskMutationService.rejectUndoTask(ws, json, reason);
 				return true;
@@ -1616,6 +1625,8 @@ class App
 		if (task !is null && json.type != WsRequestType.message && effectivelyPaused(*task)
 			&& rejectPausedTaskRequest(ws, json))
 			return;
+		if (task !is null && json.type == WsRequestType.seal_draft && (task.archived || task.archiving))
+			return finishTaskWrite(ws, json, "archived");
 
 		if (task !is null && json.type == WsRequestType.kill)
 		{
@@ -1632,7 +1643,8 @@ class App
 			}
 		}
 		// Browser submissions check send after nonce deduplication.
-		else if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history)
+		else if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history
+			&& json.type != WsRequestType.recall_outbox_item)
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -1641,6 +1653,8 @@ class App
 				version (unittest) gateDecision = decision;
 				if (!decision.admitted)
 				{
+					if (json.type == WsRequestType.seal_draft)
+						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					if (json.correlation_id.length &&
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
@@ -1695,6 +1709,12 @@ class App
 			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
 			case WsRequestType.request_task_prompts: taskPrompts.requestTaskPrompts(ws, json); break;
 			case WsRequestType.set_draft:         draftSync.setDraft(ws, json); break;
+			case WsRequestType.seal_draft:
+				finishTaskWrite(ws, json, task is null ? "Task does not exist" : outbox.seal(*task, json));
+				break;
+			case WsRequestType.recall_outbox_item:
+				finishTaskWrite(ws, json, task is null ? "Task does not exist" : outbox.recall(*task, json));
+				break;
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
 			case WsRequestType.ask_user_response: workflowTools.handleAskUserResponse(json); break;
@@ -2386,7 +2406,7 @@ class App
 				return;
 			}
 
-			auto stored = draftImages.load(tid, block.id);
+			auto stored = draftImages.loadComposerImage(tid, block.id);
 			if (stored.isNull)
 			{
 				sendBrowserSubmissionRejected(ws, msgNonce, tid,
@@ -2592,30 +2612,7 @@ class App
 
 	package(cydo.server) void recoverFailedCopilotSubmission(int tid, string nonce)
 	{
-		import std.datetime : Clock;
-		import ae.utils.time.types : AbsTime;
-
-		auto task = tid in tasks;
-		assert(task && nonce.length);
-		const browser = task.consumeAppServerAcceptedCorrelation(nonce, task.history.generation);
-		assert(browser);
-		auto text = task.takeCopilotBrowserSubmission(nonce).text;
-		// Cancelled removes the accepted bubble because it never entered the conversation.
-		auto event = UserMessageConsumedEvent(uuid: nonce, consumed_as: "cancelled", correlation_id: nonce);
-		historyPipeline.appendAndBroadcastTaskEvent(tid,
-			TranslatedEvent(toJson(event), null, AbsTime(Clock.currStdTime)));
-
-		auto oldDraft = task.draft;
-		task.draft = mergeRecoveredSubmissionDraft(oldDraft, text);
-		persistence.setDraft(tid, task.draft);
-		logDraftWrite(tid, task.status, "recovery", oldDraft, task.draft);
-		clientHub.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, task.draft)));
-	}
-
-	private static string mergeRecoveredSubmissionDraft(string current, string text)
-	{
-		// Match the browser's recovery merge in useSessionManager.ts.
-		return current.length ? current ~ "\n\n" ~ text : text;
+		outbox.recoverFailedCopilotSubmission(tid in tasks, nonce, historyPipeline);
 	}
 
 	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
@@ -3395,22 +3392,22 @@ class App
 	}
 
 	package(cydo.server) int createTask(string workspace = "", string projectPath = "", string agentName = "",
-		string entryPoint = "")
+		string entryPoint = "", string draft = "", string draftSite = null)
 	{
 		assert(taskCreationRefusal(config, workspace, projectPath) is null,
 			"Callers must refuse task creation outside configured workspaces before creating the task");
-		auto tid = reserveTask(workspace, projectPath, agentName, entryPoint);
-		registerReservedTask(tid, workspace, projectPath, agentName, entryPoint);
+		auto tid = reserveTask(workspace, projectPath, agentName, entryPoint, draft);
+		registerReservedTask(tid, workspace, projectPath, agentName, entryPoint, draft, draftSite);
 		return tid;
 	}
 
-	package(cydo.server) int reserveTask(string workspace, string projectPath, string agentName, string entryPoint = "")
+	package(cydo.server) int reserveTask(string workspace, string projectPath, string agentName, string entryPoint = "", string draft = "")
 	{
-		return persistence.createTask(workspace, projectPath, agentName, entryPoint);
+		return persistence.createTask(workspace, projectPath, agentName, entryPoint, draft);
 	}
 
 	package(cydo.server) void registerReservedTask(int tid, string workspace, string projectPath, string agentName,
-		string entryPoint = "")
+		string entryPoint = "", string draft = "", string draftSite = null)
 	{
 		auto td = TaskData(tid, workspace, projectPath);
 		td.agentName = agentName;
@@ -3421,6 +3418,8 @@ class App
 		td.createdAt = Clock.currStdTime;
 		td.lastActive = td.createdAt;
 		logDraftWrite(tid, td.status, "task-create", "", "");
+		if (draft.length)
+			td.updateComposer(draft, draftSite);
 		tasks[tid] = move(td);
 		tasks[tid].processQueue = new TaskProcessQueue(
 			makeProcessQueueSF(tid),

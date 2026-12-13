@@ -2,6 +2,7 @@ import {
   taskListEntry,
   agentInfoEntry,
   taskCreatedMessage,
+  draftUpdatedMessage,
 } from "./testFixtures/controlMessages";
 import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
@@ -1254,8 +1255,9 @@ it("keeps the indicator if a peer clears an older saved draft before the local s
     connection.onControlMessage({
       type: "draft_updated",
       tid,
-      old_draft: "saved",
-      new_draft: "",
+      rev: 1,
+      op: "set",
+      text: "",
     });
   });
   expect(textarea.value).toBe("saved plus unsent edit");
@@ -3054,12 +3056,8 @@ it.each([false, true])(
     const sentText = remoteEdit ? "Changed on another client" : text;
     if (remoteEdit) {
       await flushPublication(() => {
-        connection.onControlMessage({
-          type: "draft_updated",
-          tid,
-          old_draft: text,
-          new_draft: sentText,
-        });
+        connection.onControlMessage(draftUpdatedMessage(tid, 1, text, "save"));
+        connection.onControlMessage(draftUpdatedMessage(tid, 2, sentText));
       });
     }
     await revisitEvicted(tid);

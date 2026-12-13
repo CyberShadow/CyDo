@@ -2729,7 +2729,7 @@ unittest
 	alias K = TaskRefusal.Kind;
 
 	auto commands = [
-		"message": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
+		"message": A.send, "seal_draft": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
 		"resume": A.resume, "fork_task": A.fork, "undo_task": A.undo,
 		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
 		"set_draft": A.draft, "remove_draft_images": A.draft,
@@ -2743,7 +2743,7 @@ unittest
 		"background_tool_call": A.background_tool_call,
 	];
 	// Compact shares the live history operation between its projection and handler.
-	string[] globals = ["create_task", "request_history", "suggestion_outcome", "compact_task", "pause", "unpause",
+	string[] globals = ["create_task", "request_history", "recall_outbox_item", "suggestion_outcome", "compact_task", "pause", "unpause",
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
 	// Kill uses the same dedicated predicate as the published Kill capability.
 	string[] separatelyAdmitted = ["kill"];
@@ -3042,7 +3042,10 @@ unittest
 			handlerDecisions = null;
 			gateDecision.nullify();
 			fixture.socket.sent = null;
-			app.handleWsMessage(fixture.socket, toJson(request));
+			app.handleWsMessage(fixture.socket, command == "seal_draft"
+				? format!`{"type":"seal_draft","tid":%d,"base_rev":0,"item_id":"00000000-0000-4000-8000-000000000002","text":"matrix message","image_ids":[],"composer":"","correlation_id":"%s"}`(
+					tid, request.correlation_id)
+				: toJson(request));
 			if (!decision.admitted)
 			{
 				assert(!entries.length && !handlerDecisions.length, context);
@@ -3051,7 +3054,7 @@ unittest
 				bool found;
 				auto correlatedWrite = action == A.draft || action == A.configure || action == A.resume
 					|| command == "set_task_title" || command == "set_ask_user_draft"
-					|| command == "set_permission_draft";
+					|| command == "set_permission_draft" || command == "seal_draft";
 				foreach (payload; fixture.socket.sent)
 				{
 					switch (jsonParse!TestPublicationProbe(payload).type)
@@ -3059,7 +3062,7 @@ unittest
 					case "cydo/submission_rejected":
 						auto receipt = jsonParse!SubmissionRejectionProbe(payload);
 						auto kind = decision.refusal.get.kind == K.launch ? "validation" : "delivery_failed";
-						assert(action == A.send && receipt.tid == tid && receipt.reason == reason
+						assert(command == "message" && receipt.tid == tid && receipt.reason == reason
 							&& receipt.kind == kind
 							&& receipt.correlation_id == request.correlation_id, context ~ ": " ~ payload);
 						found = true;
@@ -3082,7 +3085,7 @@ unittest
 					}
 				}
 				assert(found, context ~ ": " ~ text(fixture.socket.sent));
-				if (action == A.send && decision.refusal.get.kind == K.unavailableAgent)
+				if (command == "message" && decision.refusal.get.kind == K.unavailableAgent)
 				{
 					assert((task.status == TaskStatus.failed) == !mapped, context);
 					if (change == Alias.unboundRemoved)
@@ -3095,7 +3098,7 @@ unittest
 			else
 			{
 				assert(entries == [command], context);
-				if (action != A.send)
+				if (command != "message")
 					assert(!gateDecision.isNull && gateDecision.get.admitted && gateDecision.get.action == action, context);
 				if (isEdit)
 				{

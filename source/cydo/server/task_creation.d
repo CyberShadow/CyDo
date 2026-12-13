@@ -11,7 +11,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : isPoolName, isSelectableAgentName, resolveTaskAgentPolicy;
 import cydo.agent.session : MessageSource, SubmissionOutcome;
-import cydo.domain.storage.persistence : Persistence, logDraftWrite;
+import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.platform.path : canonicalProjectPath;
@@ -36,7 +36,8 @@ struct TaskCreationHost
 	Persistence* delegate() persistence;
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
-	int delegate(string workspace, string projectPath, string agentName, string entryPoint) createTask;
+	int delegate(string workspace, string projectPath, string agentName, string entryPoint,
+		string draft, string draftSite) createTask;
 	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
 	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
@@ -183,7 +184,8 @@ final class TaskCreation
 			return;
 		}
 
-		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep);
+		auto draft = json.draft.json is null ? "" : jsonParse!string(json.draft.json);
+		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep, draft, "create-seed");
 		auto td = host.getTask(tid);
 		td.title = title;
 		td.overrides = json.overrides;
@@ -209,9 +211,9 @@ final class TaskCreation
 	/// Create a top-level task at an entry point. It has no session until it
 	/// is sent its first message.
 	int createEntryPointTask(string workspace, string projectPath, string agentName,
-		const UserEntryPointDef* ep)
+		const UserEntryPointDef* ep, string draft = "", string draftSite = null)
 	{
-		auto tid = host.createTask(workspace, projectPath, agentName, ep.name);
+		auto tid = host.createTask(workspace, projectPath, agentName, ep.name, draft, draftSite);
 		// Call getTaskTypesForProject() after getEntryPointsForProject() so the cache is populated.
 		auto taskTypes = host.taskTypesForProject(projectPath);
 		host.persistence().setEntryPoint(tid, ep.name);
@@ -230,15 +232,12 @@ final class TaskCreation
 		assert(type !is null);
 		auto agent = resolveTaskAgentPolicy(config, type, spec.workspace).entryDefault(config, ep.name);
 		host.taskSettings.validateNewTaskPoolModel(spec.workspace, agent, *type);
-		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep);
+		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep, spec.draft, "create-task-seed");
 		auto task = host.getTask(tid);
 		task.title = spec.title;
 		task.creatorTid = spec.creatorTid;
-		task.draft = spec.draft;
 		host.persistence().setTitle(tid, spec.title);
 		host.persistence().setCreatorTid(tid, spec.creatorTid);
-		host.persistence().setDraft(tid, spec.draft);
-		logDraftWrite(tid, task.status, "create-task-seed", "", spec.draft);
 		host.taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
 			spec.projectPath, 0, ""));
 		host.taskList.broadcastTaskUpdate(tid);
@@ -386,7 +385,7 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 			foreach (ref task; tasks)
 				visit(task);
 		},
-		createTask: delegate int(string workspace, string project, string agent, string entryPoint) {
+		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
 			assert(false, "Unexpected singleton creation");
 		},
 	));
@@ -428,7 +427,7 @@ unittest // Browser creation refusals report the error without creating a task.
 	Rejection[] rejections;
 	auto creation = new TaskCreation(TaskCreationHost(
 		runtimeState: state,
-		createTask: delegate int(string workspace, string project, string agent, string entryPoint) {
+		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
 			assert(false, "Unexpected browser task creation");
 		},
 		entryPointsForProject: (string) => [UserEntryPointDef(name: "start")],

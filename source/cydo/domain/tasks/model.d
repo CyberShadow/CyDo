@@ -28,14 +28,14 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : PermissionPromptPayload;
-import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ConditionCheck, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
 import cydo.protocol.user_event : UserEventInput, replayedMeta;
 import cydo.domain.tasks.outline_text : OutlineUserBody, selectOutlineUser;
 import cydo.runtime.config : UnsandboxedCommandExecution;
-import cydo.domain.storage.persistence : LoadedHistory, Persistence, noSourceLine;
+import cydo.domain.storage.persistence : LoadedHistory, OutboxItem, Persistence, logDraftWrite, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 
 import cydo.mcp : McpResult;
@@ -185,6 +185,7 @@ TaskData loadedTask(const ref Persistence.TaskRow row, DraftImage[] draftImages)
 	td.status = parseTaskStatus(row.status);
 	td.archived = row.archived;
 	td.draft = row.draft;
+	td.draftRev = row.draftRev;
 	td.draftImages = draftImages;
 	td.resultText = row.resultText;
 	td.createdAt = row.createdAt;
@@ -2814,7 +2815,26 @@ struct TaskData
 	}
 
 	string draft = "";
+	long draftRev;
 	DraftImage[] draftImages;
+	OutboxItem[] outbox;
+
+	void updateComposer(string text, string site, string detail = null)
+	{
+		auto old = draft;
+		draft = text;
+		++draftRev;
+		logDraftWrite(tid, status, site, old, text, detail);
+	}
+
+	OutboxEntry[] outboxEntries()
+	{
+		import std.algorithm : map;
+		import std.array : array;
+
+		return outbox.map!(item => OutboxEntry(item.id, item.text, item.images,
+			OutboxItemState.queued)).array;
+	}
 
 	// Runtime state (not persisted)
 	/// Nonces of messages accepted or cancelled during the task's lifetime.

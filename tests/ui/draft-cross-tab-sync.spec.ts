@@ -34,7 +34,7 @@ type ControlFrame = Partial<
     "type" | "tid" | "correlation_id" | "content" | "entry_point" | "agent_name"
   > &
     Pick<WsMessage, "selection_overrides"> &
-    Pick<DraftUpdatedMessage, "old_draft" | "new_draft"> & {
+    Pick<DraftUpdatedMessage, "text"> & {
       [K in keyof Pick<TaskUpdatedMessage, "task">]: TaskFrame;
     }
 >;
@@ -298,7 +298,6 @@ async function expectDraftPropagation(
   sender: PageObserver,
   receiver: PageObserver,
   tid: number,
-  oldText: string,
   text: string,
   senderSince: number,
   receiverSince: number,
@@ -310,11 +309,7 @@ async function expectDraftPropagation(
         .some((control) => control.frame.content === text);
       const draftWasReceived = receiver
         .inbound("draft_updated", { tid, since: receiverSince })
-        .some(
-          (control) =>
-            control.frame.old_draft === oldText &&
-            control.frame.new_draft === text,
-        );
+        .some((control) => control.frame.text === text);
       return draftWasSent && draftWasReceived;
     })
     .toBe(true);
@@ -417,7 +412,6 @@ test("a pending draft sender adopts a later peer update", async ({
     observerA,
     observerB,
     tid,
-    "",
     textA,
     initialSenderStart,
     initialReceiverStart,
@@ -437,7 +431,6 @@ test("a pending draft sender adopts a later peer update", async ({
     observerB,
     observerA,
     tid,
-    textA,
     textB,
     peerSenderStart,
     peerReceiverStart,
@@ -451,7 +444,6 @@ test("a pending draft sender adopts a later peer update", async ({
     observerA,
     observerB,
     tid,
-    textB,
     textA,
     finalSenderStart,
     finalReceiverStart,
@@ -504,7 +496,7 @@ test("a pristine persisted editor accepts peer text and configuration", async ({
     .poll(() => {
       const peerDraftArrived = observer2
         .inbound("draft_updated", { tid })
-        .some((control) => control.frame.new_draft === peerText);
+        .some((control) => control.frame.text === peerText);
       const peerConfigurationArrived = observer2
         .inbound("task_updated", { tid })
         .some(
@@ -624,7 +616,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         .some((control) => control.frame.content === senderText);
       const peerDraftArrived = observer2
         .inbound("draft_updated", { tid, since: peerStart })
-        .some((control) => control.frame.new_draft === senderText);
+        .some((control) => control.frame.text === senderText);
       return senderDraftSent && peerDraftArrived;
     })
     .toBe(true);
@@ -703,7 +695,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         );
       const receiverDraftArrived = observer1
         .inbound("draft_updated", { tid, since: releaseStart })
-        .some((control) => control.frame.new_draft === receiverText);
+        .some((control) => control.frame.text === receiverText);
       return receiverConfigurationArrived && receiverDraftArrived;
     })
     .toBe(true);
@@ -1078,7 +1070,7 @@ test("persisted editors keep delayed writes scoped to their tids across A/B/A ro
     .poll(() =>
       observer2
         .inbound("draft_updated", { tid: tidA })
-        .some(({ frame }) => frame.new_draft === latestA),
+        .some(({ frame }) => frame.text === latestA),
     )
     .toBe(true);
   await expectControlledForm(page2, latestB, "blank", agentB);
@@ -1138,7 +1130,6 @@ test("an active task sender adopts a later peer update", async ({
     observerA,
     observerB,
     tid,
-    "",
     textA,
     initialSenderStart,
     initialReceiverStart,
@@ -1153,7 +1144,6 @@ test("an active task sender adopts a later peer update", async ({
     observerB,
     observerA,
     tid,
-    textA,
     textB,
     peerSenderStart,
     peerReceiverStart,
@@ -1167,7 +1157,6 @@ test("an active task sender adopts a later peer update", async ({
     observerA,
     observerB,
     tid,
-    textB,
     textA,
     finalSenderStart,
     finalReceiverStart,
@@ -1190,7 +1179,7 @@ test("a submitted draft stays cleared when another tab opens the task", async ({
   const reply = "cross-tab-submission-accepted";
   const prompt = `Please reply with "${reply}"`;
   const tid = await createPersistedDraft(page, sender, prompt);
-  await expectDraftPropagation(sender, receiver, tid, "", prompt, 0, 0);
+  await expectDraftPropagation(sender, receiver, tid, prompt, 0, 0);
 
   const storedDraft = () =>
     queryLiveBackendDb<{ draft: string }>(

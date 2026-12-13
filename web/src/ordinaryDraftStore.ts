@@ -1,10 +1,8 @@
 import type { RecoveredDraft } from "./types";
-import type { DraftUpdatedMessage } from "./protocol";
-
-export type OrdinaryDraftUpdate = Pick<
-  DraftUpdatedMessage,
-  "old_draft" | "new_draft"
->;
+type OrdinaryDraftUpdate = {
+  old_draft: string;
+  new_draft: string;
+};
 
 export type OrdinaryDraftListener = (text: string) => void;
 export type DraftSuggestionOrigin =

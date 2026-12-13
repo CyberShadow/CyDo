@@ -1,6 +1,6 @@
 module cydo.server.draft_images;
 
-import std.algorithm : any, canFind, filter;
+import std.algorithm : canFind, filter;
 import std.array : array;
 import std.base64 : Base64;
 import std.uuid : UUIDParsingException, parseUUID;
@@ -26,6 +26,18 @@ ContentBlock draftImageSubmissionBlock(DraftImage image, const(ubyte)[] bytes)
 	return ContentBlock(type: "image", data: Base64.encode(bytes), media_type: image.media_type);
 }
 
+bool validDraftId(string id)
+{
+	try
+	{
+		auto range = id;
+		auto uuid = parseUUID(range);
+		return !uuid.empty && uuid.toString() == id;
+	}
+	catch (UUIDParsingException)
+		return false;
+}
+
 final class DraftImageService
 {
 	private Persistence* persistence;
@@ -49,7 +61,7 @@ final class DraftImageService
 	void upload(int tid, string id, string name, string mediaType, immutable(ubyte)[] bytes,
 		HeicConverter converter, DraftImageUploadReady ready)
 	{
-		if (!validId(id) || name.length == 0)
+		if (!validDraftId(id) || name.length == 0)
 			return ready(DraftImageUploadResult(HttpStatusCode.BadRequest, "Expected an image UUID and filename"));
 		auto task = lookupTask(tid);
 		if (task is null)
@@ -75,6 +87,11 @@ final class DraftImageService
 		return persistence.loadDraftImage(tid, id);
 	}
 
+	auto loadComposerImage(int tid, string id)
+	{
+		return persistence.loadComposerImage(tid, id);
+	}
+
 	void remove(ref TaskData task, const string[] ids)
 	{
 		auto remaining = task.draftImages.filter!(image => !ids.canFind(image.id)).array;
@@ -83,18 +100,6 @@ final class DraftImageService
 		persistence.removeDraftImages(task.tid, ids);
 		task.draftImages = remaining;
 		broadcastImages(task);
-	}
-
-	private static bool validId(string id)
-	{
-		try
-		{
-			auto range = id;
-			auto uuid = parseUUID(range);
-			return !uuid.empty && uuid.toString() == id;
-		}
-		catch (UUIDParsingException)
-			return false;
 	}
 
 	private void convertAndStore(int tid, DraftImage image, immutable(ubyte)[] bytes,
@@ -128,7 +133,7 @@ final class DraftImageService
 
 	private DraftImageUploadResult store(ref TaskData task, DraftImage image, const(ubyte)[] bytes)
 	{
-		if (task.draftImages.any!(existing => existing.id == image.id))
+		if (persistence.hasDraftImage(task.tid, image.id))
 			return DraftImageUploadResult(HttpStatusCode.Conflict, "Image id already exists");
 
 		sequence_ = persistence.addDraftImage(task.tid, image.id, image.name, image.media_type, bytes);

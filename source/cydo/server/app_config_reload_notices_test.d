@@ -897,7 +897,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.initializeDraftImageService();
 	auto tid = app.persistence.createTask("local", fixture.project, "claude", "start");
 	app.persistence.setTaskType(tid, "worker");
-	app.persistence.setDraft(tid, "Start work");
+	app.persistence.writeDraft(tid, "Start work");
 	app.tasks[tid] = TaskData(tid, "local", fixture.project);
 	app.tasks[tid].history.reset(Watermark.none());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(

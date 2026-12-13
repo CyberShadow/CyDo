@@ -132,6 +132,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
+	@WireSemantics("Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -1648,6 +1649,8 @@ enum WsRequestType : string
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
 	set_draft = "set_draft",
+	seal_draft = "seal_draft",
+	recall_outbox_item = "recall_outbox_item",
 	remove_draft_images = "remove_draft_images",
 	delete_task = "delete_task",
 	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
@@ -1713,20 +1716,25 @@ struct WsMessage
 	@WireSemantics("Kill requires a scope. Task scope applies Kill admission to the requested task. Subtree scope applies the Stop capability gate to the root and kills eligible descendants, including through finished and virtual tasks.")
 	@JSONName("scope") @JSONOptional Nullable!KillScope scope_;
 	string type;
-	string title;
+	@JSONOptional string title;
 	@JSONOptional TaskOverrides overrides;
 	@WireSemantics("Content is request-specific. Message and first-prompt content use a ContentBlock array. Requests with JSON-in-string payloads carry a string.")
 	@JSONOptional JSONFragment content;
 	@JSONOptional string[] ids;
 	@JSONOptional JSONFragment draft;
+	@JSONOptional Nullable!long base_rev;
+	string item_id;
+	string text;
+	string[] image_ids;
+	string composer;
 	int tid = -1;
 	int seq = -1;
 	string workspace;
-	string project_path;
+	@JSONOptional string project_path;
 	string anchor;
 	string task_type;
-	string entry_point;
-	string agent_name;
+	@JSONOptional string entry_point;
+	@JSONOptional string agent_name;
 	bool dry_run;
 	bool revert_conversation;
 	bool revert_files;
@@ -1734,7 +1742,7 @@ struct WsMessage
 	@JSONOptional int max_events;
 	@JSONOptional @TSType("number") JSONFragment start_before;
 	@JSONOptional Nullable!ResumePoint resume;
-	string correlation_id;
+	@JSONOptional string correlation_id;
 	string tool_use_id;
 	string trace_id;
 	@JSONOptional Nullable!string chip_text;
@@ -1833,13 +1841,59 @@ unittest
 	assertThrown(jsonParse!PermissionPromptResponse(`{"behavior":"allow","extra":true}`));
 }
 
-struct SetDraftRequest
+@WireSemantics("The task is created with this composer draft before publication. Legacy content still starts an initial submission.")
+@JSONPartial struct CreateTaskRequest
 {
-	string type = "set_draft";
-	int tid = -1;
+	@JSONRequired string type = "create_task";
+	@JSONRequired string workspace;
+	@JSONOptional string project_path;
+	@JSONOptional string entry_point;
+	@JSONOptional string agent_name;
+	@JSONOptional string title;
+	@JSONOptional TaskOverrides overrides;
+	@JSONOptional string correlation_id;
+	@JSONOptional ContentBlock[] content;
+	@WireSemantics("Nonempty draft text seeds the composer at revision 1.")
+	@JSONOptional string draft;
+}
+
+@WireSemantics("Replace the composer text at base_rev and increment the revision. A stale base_rev returns draft_conflict without changing state.")
+@JSONPartial struct SetDraftRequest
+{
+	@JSONRequired string type = "set_draft";
+	@JSONRequired int tid = -1;
+	@WireSemantics("If omitted, the write is last-writer-wins.")
+	@JSONOptional long base_rev;
+	@WireSemantics("Omitting content clears the composer.")
 	@JSONOptional string content;
 	@JSONOptional string correlation_id;
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
+}
+
+@WireSemantics("Uses send admission without requiring a history subscription. Effectively paused tasks return paused and archived or archiving tasks return archived. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Blank text without images returns validation.")
+@JSONPartial struct SealDraftRequest
+{
+	@JSONRequired string type = "seal_draft";
+	@JSONRequired int tid;
+	@WireSemantics("A stale revision returns draft_conflict.")
+	@JSONRequired long base_rev;
+	@WireSemantics("A canonical client-generated non-nil UUID. A nil or invalid UUID or an id already present in any task's outbox returns draft_conflict.")
+	@JSONRequired string item_id;
+	@JSONRequired string text;
+	@WireSemantics("Every listed id must be a composer image or the seal returns draft_conflict.")
+	@JSONRequired string[] image_ids;
+	@WireSemantics("Composer text remaining after the seal.")
+	@JSONRequired string composer;
+	@JSONRequired string correlation_id;
+}
+
+@WireSemantics("Remove a queued item, prepend its text, move its images back in upload order and increment the composer revision. Recall does not require agent capability. An absent item returns already_returned.")
+@JSONPartial struct RecallOutboxItemRequest
+{
+	@JSONRequired string type = "recall_outbox_item";
+	@JSONRequired int tid;
+	@JSONRequired string item_id;
+	@JSONRequired string correlation_id;
 }
 
 struct RemoveDraftImagesRequest
@@ -2106,7 +2160,13 @@ struct TaskListEntry
 	bool archived;
 	@WireSemantics(`true while an archive/unarchive transition is in progress`)
 	bool archiving;
+	@WireSemantics("Composer text only.")
 	string draft;
+	@WireSemantics("Persisted composer text revision. It never decreases.")
+	long draft_rev;
+	@WireSemantics("Full list of immutable sealed items, oldest first.")
+	OutboxEntry[] outbox;
+	@WireSemantics("Composer images only. Sealed items carry their own images.")
 	DraftImageList draft_images;
 	string error;
 	long created_at;
@@ -2276,12 +2336,53 @@ struct UndoResultMessage
 	@JSONOptional string correlation_id;
 }
 
+enum OutboxItemState : string
+{
+	@WireSemantics("Sealed and eligible to be recalled.")
+	queued = "queued",
+	@WireSemantics("Reserved for an item written to the agent whose receipt is pending.")
+	sending = "sending",
+}
+
+struct OutboxEntry
+{
+	string id;
+	string text;
+	DraftImage[] images;
+	OutboxItemState state;
+}
+
+enum DraftOperation : string
+{
+	set = "set",
+	seal = "seal",
+	recall = "recall",
+	returned = "return",
+	drain = "drain",
+	sent = "sent",
+}
+
+@WireSemantics("Broadcast to every socket including the sender after the mutation commits.")
 struct DraftUpdatedMessage
 {
 	string type = "draft_updated";
 	int tid;
-	string old_draft;
-	string new_draft;
+	long rev;
+	@WireSemantics("Drain and sent are reserved for delivery and leave the composer text and revision unchanged.")
+	@TSType("DraftOperation")
+	JSONFragment op = JSONFragment('"' ~ cast(string) DraftOperation.set ~ '"');
+	@WireSemantics("Composer text after the operation.")
+	string text;
+	@WireSemantics("The prepended text on recall or return. An image-only operation uses an empty string.")
+	@JSONOptional string prefix;
+	@WireSemantics("The cause on return.")
+	@JSONOptional string reason;
+	@WireSemantics("The full list whenever the operation changes the outbox.")
+	@JSONOptional Nullable!(OutboxEntry[]) outbox;
+	@WireSemantics("The composer image list and upload sequence whenever the operation moves images.")
+	@JSONOptional Nullable!DraftImageList draft_images;
+	@WireSemantics("Identifies the originating request when the operation has one.")
+	@JSONOptional string correlation_id;
 }
 
 struct TaskDeletedMessage

@@ -698,7 +698,7 @@ describe("identity-keyed draft editors", () => {
         tid: 71,
         field: "text",
         value: "local edit",
-        id: "draft-write:1",
+        id: expect.stringMatching(/^draft-write:/) as unknown,
       },
     ]);
     expect(tombstonedTids(trace.state)).toEqual([]);
@@ -923,7 +923,7 @@ describe("identity-keyed draft editors", () => {
         tid: 72,
         field: "text",
         value: "unsaved B",
-        id: "draft-write:1",
+        id: expect.stringMatching(/^draft-write:/) as unknown,
       },
     ]);
   });
@@ -2114,7 +2114,9 @@ it("writes a local revert after declining a newer peer value", () => {
   expect(getEditor(trace.state, editorId)).toMatchObject({
     desired: { text: "A" },
     observed: { text: "peer B" },
-    sync: { text: { base: "A", pending: ["draft-write:1"] } },
+    sync: {
+      text: { base: "A", pending: [expect.stringMatching(/^draft-write:/)] },
+    },
   });
 });
 
@@ -3057,16 +3059,15 @@ describe("per-task settings", () => {
     ]);
     draft.dispatch({ type: "edit-text", editorId: a, text });
     expect(draft.submit()).toEqual([]);
-    expect(
-      writes(draft.created())
-        .filter((effect) => effect.type === "write-field")
-        .map(({ field, value }) => [field, value]),
-    ).toEqual([
+    const fieldWrites = writes(draft.created()).filter(
+      (effect) => effect.type === "write-field",
+    );
+    expect(fieldWrites.map(({ field, value }) => [field, value])).toEqual([
       ["text", text],
       ["title", preset],
     ]);
     expect(draft.form().kind).toBe("editing");
-    expect(draft.result("draft-write:2")).toContainEqual(
+    expect(draft.result(fieldWrites[1]!.id)).toContainEqual(
       expect.objectContaining({ type: "send-first-message" }),
     );
     const successor = getEditor(draft.trace.state, b);

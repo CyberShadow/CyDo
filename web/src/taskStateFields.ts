@@ -96,6 +96,8 @@ export const taskStateFieldClasses = {
   undoResult: "connection",
   suggestionTraceId: "snapshot",
   serverDraft: "catalog",
+  draftRev: "catalog",
+  outbox: "catalog",
   ordinaryDraftPresent: "connection",
   publishedReplay: "connection",
   serverDraftImages: "catalog",

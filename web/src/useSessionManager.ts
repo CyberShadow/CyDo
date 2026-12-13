@@ -489,6 +489,7 @@ interface ControlledDraftOwner {
 }
 
 type DraftUpdatedReceipt =
+  | { readonly kind: "own" }
   | { readonly kind: "ordinary" }
   | { readonly kind: "controlled"; readonly owner: ControlledDraftOwner };
 
@@ -736,6 +737,8 @@ function replayComposerFields(live: TaskState) {
   return {
     ordinaryDraftPresent: live.ordinaryDraftPresent,
     serverDraft: live.serverDraft,
+    draftRev: live.draftRev,
+    outbox: live.outbox,
     publishedReplay: {
       draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
       suggestionSendAllowed: canTaskActivateSuggestion(live),
@@ -818,6 +821,8 @@ function useTaskPublication() {
         if (
           published.ordinaryDraftPresent !== draft.ordinaryDraftPresent ||
           published.serverDraft !== draft.serverDraft ||
+          published.draftRev !== draft.draftRev ||
+          published.outbox !== draft.outbox ||
           (published.publishedReplay
             ? published.publishedReplay.draftIndicatorPresent
             : ordinaryDraftIndicatorPresent(published)) !==
@@ -1686,17 +1691,10 @@ export function useTaskManager(
       } else {
         sent = connRef.current?.saveDraft(tid, draft, trigger);
       }
-      let updated: TaskState | null = null;
-      if (!draft && task.serverDraft !== undefined) {
-        updated = { ...task, serverDraft: undefined };
-      }
       if (task.status === "pending" && task.messages.length === 0) {
         const title = draft.trim().split("\n")[0]?.slice(0, 100) || undefined;
-        if (title !== (updated ?? task).title) {
-          updated = { ...(updated ?? task), title };
-        }
+        if (title !== task.title) commitTask(task.uuid, { ...task, title });
       }
-      if (updated) commitTask(task.uuid, updated);
       return sent ?? false;
     },
     [commitTask],
@@ -2230,37 +2228,41 @@ export function useTaskManager(
 
   const handleDraftUpdatedMessage = useCallback(
     (msg: DraftUpdatedMessage, receipt: DraftUpdatedReceipt) => {
-      const { tid, old_draft, new_draft } = msg;
-      if (tombstoneTidToEditorRef.current.has(tid)) return;
-      const ownerAtDrain = controlledOwnerByTidRef.current.get(tid);
-      if (
-        receipt.kind === "controlled" &&
-        (!ownerAtDrain ||
-          !sameControlledDraftOwner(ownerAtDrain, receipt.owner))
-      )
-        return;
-      const result = ownerAtDrain
-        ? applyDraftEvent({
-            type: "task-observed",
-            editorId: ownerAtDrain.editorId,
-            observation: { tid, text: new_draft },
-          })
-        : null;
+      const { tid, text } = msg;
       const task = findByTid(tid);
-      if (task) {
-        if (receipt.kind === "ordinary" && !ownerAtDrain)
-          ordinaryDraftStore.applyRemote(task.uuid, {
-            old_draft,
-            new_draft,
+      if (!task) return;
+      const updated = applyTaskControl(task, msg);
+      liveStates.set(task.uuid, updated);
+
+      let result: ReturnType<typeof applyDraftEvent> | undefined;
+      if (!tombstoneTidToEditorRef.current.has(tid) && receipt.kind !== "own") {
+        const owner = controlledOwnerByTidRef.current.get(tid);
+        if (
+          owner &&
+          (receipt.kind === "ordinary" ||
+            sameControlledDraftOwner(owner, receipt.owner))
+        ) {
+          result = applyDraftEvent({
+            type: "task-observed",
+            editorId: owner.editorId,
+            observation: { tid, text },
           });
-        const updated = applyTaskControl(task, msg);
-        const ordinaryDraftPresent = ordinaryDraftStore.presence(task.uuid);
-        commitTask(
-          task.uuid,
-          { ...updated, ordinaryDraftPresent },
-          "if-present",
-        );
+        } else if (receipt.kind === "ordinary") {
+          ordinaryDraftStore.applyRemote(task.uuid, {
+            old_draft: task.serverDraft ?? "",
+            new_draft: text,
+          });
+        }
       }
+
+      commitTask(
+        task.uuid,
+        {
+          ...updated,
+          ordinaryDraftPresent: ordinaryDraftStore.presence(task.uuid),
+        },
+        "if-present",
+      );
       if (result) executeDraftEffects(result.effects);
     },
     [applyDraftEvent, executeDraftEffects, ordinaryDraftStore, commitTask],
@@ -3594,7 +3596,7 @@ export function useTaskManager(
         base,
       });
     };
-    conn.onControlMessage = (msg) => {
+    conn.onControlMessage = (msg, ownDraftEcho) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
       if (msg.type === "task_created" && msg.correlation_id) {
         const editorId = correlationToEditorRef.current.get(msg.correlation_id);
@@ -3619,9 +3621,11 @@ export function useTaskManager(
         enqueue({
           kind: "draftUpdated",
           msg,
-          receipt: owner
-            ? { kind: "controlled", owner: { ...owner } }
-            : { kind: "ordinary" },
+          receipt: ownDraftEcho
+            ? { kind: "own" }
+            : owner
+              ? { kind: "controlled", owner: { ...owner } }
+              : { kind: "ordinary" },
         });
         return;
       }

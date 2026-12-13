@@ -5,7 +5,7 @@ export * from "../harness-ui/fixtures";
 
 export function observeDraftUpdates(page: Page) {
   let connected = false;
-  const drafts: Array<Pick<DraftUpdatedMessage, "tid" | "new_draft">> = [];
+  const drafts: Array<Pick<DraftUpdatedMessage, "tid" | "text">> = [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/_/ws") return;
     socket.on("framereceived", ({ payload }) => {
@@ -19,7 +19,7 @@ export function observeDraftUpdates(page: Page) {
     waitFor: (tid: number, draft: string) =>
       expect
         .poll(() =>
-          drafts.some((frame) => frame.tid === tid && frame.new_draft === draft),
+          drafts.some((frame) => frame.tid === tid && frame.text === draft),
         )
         .toBe(true),
   };

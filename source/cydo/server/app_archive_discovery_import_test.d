@@ -1529,6 +1529,7 @@ unittest
 	{
 		message.type = command;
 		message.scope_ = command == "kill" ? Nullable!KillScope(KillScope.task) : Nullable!KillScope.init;
+		message.content = command == "set_draft" ? JSONFragment(`""`) : JSONFragment.init;
 		foreach (dryRun; command == "undo_task" ? [false, true] : [false])
 		{
 			message.dry_run = dryRun;

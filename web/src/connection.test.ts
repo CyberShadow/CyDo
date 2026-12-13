@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "./connection";
+import { draftUpdatedMessage } from "./testFixtures/controlMessages";
 import {
   PROTOCOL_FINGERPRINT,
   type AgentUsageMessage,
   type ServerStatusMessage,
+  type SetDraftRequest,
 } from "./generated/protocol";
 
 class MockWebSocket {
@@ -296,6 +298,100 @@ describe("Connection client behavior", () => {
       trace_id: "trace-1",
       action: "typed",
       note: "My reply",
+    });
+    conn.disconnect();
+  });
+
+  it("identifies draft echoes by this connection's pending correlation IDs", () => {
+    const conn = new Connection();
+    conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
+    const onControl = vi.fn();
+    conn.onControlMessage = onControl;
+
+    expect(conn.saveDraft(42, "local draft", "edit")).toBe(true);
+    const request = JSON.parse(
+      socket.send.mock.calls[0]![0] as string,
+    ) as SetDraftRequest;
+    expect(request.correlation_id).toEqual(expect.any(String));
+
+    const peer = draftUpdatedMessage(
+      43,
+      1,
+      "peer draft",
+      request.correlation_id,
+    );
+    const echo = draftUpdatedMessage(
+      42,
+      2,
+      "local draft",
+      request.correlation_id,
+    );
+    socket.emitMessage(JSON.stringify(peer));
+    socket.emitMessage(JSON.stringify(echo));
+    socket.emitMessage(
+      JSON.stringify({
+        type: "task_write_result",
+        tid: 42,
+        correlation_id: request.correlation_id,
+      }),
+    );
+    expect(onControl.mock.calls).toEqual([[peer], [echo, true]]);
+
+    expect(conn.saveDraft(42, "stale", "edit", "refused")).toBe(true);
+    socket.emitMessage(
+      JSON.stringify({
+        type: "task_write_result",
+        tid: 42,
+        correlation_id: "refused",
+        error: "draft_conflict",
+      }),
+    );
+    const later = draftUpdatedMessage(42, 3, "peer draft", "refused");
+    socket.emitMessage(JSON.stringify(later));
+    expect(onControl).toHaveBeenLastCalledWith(later);
+    conn.disconnect();
+  });
+
+  it("consumes ordinary draft results, including results received before the echo", () => {
+    const conn = new Connection();
+    conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
+    const onControl = vi.fn();
+    conn.onControlMessage = onControl;
+
+    conn.saveDraft(42, "saved", "edit");
+    const save = JSON.parse(
+      socket.send.mock.calls[0]![0] as string,
+    ) as SetDraftRequest;
+    socket.emitMessage(
+      JSON.stringify({
+        type: "task_write_result",
+        tid: 42,
+        correlation_id: save.correlation_id,
+      }),
+    );
+    expect(onControl).not.toHaveBeenCalled();
+    const echo = draftUpdatedMessage(42, 1, "saved", save.correlation_id);
+    socket.emitMessage(JSON.stringify(echo));
+    expect(onControl).toHaveBeenLastCalledWith(echo, true);
+
+    conn.saveDraft(42, "rejected", "edit");
+    const rejected = JSON.parse(
+      socket.send.mock.calls[1]![0] as string,
+    ) as SetDraftRequest;
+    socket.emitMessage(
+      JSON.stringify({
+        type: "task_write_result",
+        tid: 42,
+        correlation_id: rejected.correlation_id,
+        error: "Task does not exist",
+      }),
+    );
+    expect(onControl).toHaveBeenLastCalledWith({
+      type: "error",
+      tid: 42,
+      message: "Task does not exist",
     });
     conn.disconnect();
   });

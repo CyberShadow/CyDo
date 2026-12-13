@@ -32,7 +32,7 @@ import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, codexTurnId;
 version (unittest) import cydo.agent.drivers.codex : ThreadForkOutcome;
 import cydo.agent.session : AgentSession, NativeHistoryMutationSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
+import cydo.domain.storage.persistence : Durability, Persistence, createForkTask;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -1185,7 +1185,7 @@ private:
 			auto sourceAgentName = selected.name.configured;
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
-				sourceAgentName, launchTid);
+				sourceAgentName, launchTid, childSpec.draft);
 			if (sourceWorktreeTid > 0)
 				host_.persistence().setWorktreeTid(childTid, sourceWorktreeTid);
 			auto newTd = TaskData(childTid, sourceWorkspace, sourceProjectPath);
@@ -1204,12 +1204,8 @@ private:
 			newTd.lastActive = newTd.createdAt;
 			host_.setRelationType(childTid, childSpec.relationType);
 			host_.setTitle(childTid, newTd.title);
-			newTd.draft = childSpec.draft;
-			if (newTd.draft.length > 0)
-			{
-				host_.persistence().setDraft(childTid, newTd.draft);
-				logDraftWrite(childTid, newTd.status, "fork-seed", "", newTd.draft);
-			}
+			if (childSpec.draft.length > 0)
+				newTd.updateComposer(childSpec.draft, "fork-seed");
 			host_.putTask(childTid, move(newTd));
 			auto child = host_.getTask(childTid);
 			assert(child !is null, "Fork child task must exist after insertion");

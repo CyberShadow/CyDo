@@ -43,6 +43,15 @@ export class Connection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private socketGeneration = 0;
+  private readonly pendingDraftWrites = new Map<
+    string,
+    {
+      tid: number;
+      consumeResult: boolean;
+      echoReceived: boolean;
+      resultReceived: boolean;
+    }
+  >();
   private teardownRawFrameGate: (() => void) | null = null;
 
   onTaskMessage:
@@ -67,7 +76,9 @@ export class Connection {
         base?: number | null,
       ) => void)
     | null = null;
-  onControlMessage: ((msg: ControlMessage) => void) | null = null;
+  onControlMessage:
+    | ((msg: ControlMessage, ownDraftEcho?: true) => void)
+    | null = null;
   onProtocolMismatch: ((serverBuildId: string | null) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
   onStatusChange: ((status: ConnectionStatus) => void) | null = null;
@@ -90,6 +101,7 @@ export class Connection {
   }
 
   connect() {
+    this.pendingDraftWrites.clear();
     this.teardownRawFrameGate?.();
     this.teardownRawFrameGate = null;
     const generation = ++this.socketGeneration;
@@ -209,7 +221,7 @@ export class Connection {
                   }
                 }
               }
-              this.onControlMessage?.(message);
+              this.dispatchControlMessage(message);
             },
             onTaskMessage: this.onTaskMessage,
             onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
@@ -264,6 +276,40 @@ export class Connection {
       }
       dispatchFrame(data);
     };
+  }
+
+  private dispatchControlMessage(message: ControlMessage) {
+    if (
+      message.type === "draft_updated" &&
+      message.correlation_id !== undefined
+    ) {
+      const write = this.pendingDraftWrites.get(message.correlation_id);
+      if (write?.tid === message.tid) {
+        write.echoReceived = true;
+        if (write.resultReceived)
+          this.pendingDraftWrites.delete(message.correlation_id);
+        this.onControlMessage?.(message, true);
+        return;
+      }
+    }
+    if (message.type === "task_write_result") {
+      const write = this.pendingDraftWrites.get(message.correlation_id);
+      if (write?.tid === message.tid) {
+        write.resultReceived = true;
+        if (write.echoReceived || message.error !== undefined)
+          this.pendingDraftWrites.delete(message.correlation_id);
+        if (write.consumeResult) {
+          if (message.error !== undefined)
+            this.onControlMessage?.({
+              type: "error",
+              tid: message.tid,
+              message: message.error,
+            });
+          return;
+        }
+      }
+    }
+    this.onControlMessage?.(message);
   }
 
   private send(data: WsRequest | AgentDialogResponseRequest): boolean {
@@ -481,14 +527,22 @@ export class Connection {
     trigger: DraftSaveTrigger,
     correlation_id?: string,
   ) {
+    const id = correlation_id ?? crypto.randomUUID();
     const request: SetDraftRequest = {
       type: "set_draft",
       tid,
       content: draft,
-      correlation_id,
+      correlation_id: id,
       trigger,
     };
-    return this.send(request);
+    if (!this.send(request)) return false;
+    this.pendingDraftWrites.set(id, {
+      tid,
+      consumeResult: correlation_id === undefined,
+      echoReceived: false,
+      resultReceived: false,
+    });
+    return true;
   }
 
   removeDraftImages(tid: number, ids: string[]) {
@@ -614,6 +668,7 @@ export class Connection {
   }
 
   disconnect() {
+    this.pendingDraftWrites.clear();
     this.disposed = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

@@ -821,7 +821,8 @@ unittest
 	fixture.app.tasks[browserTid].taskType = "direct_test";
 	fixture.app.persistence.setTaskType(browserTid, "direct_test");
 	fixture.app.tasks[browserTid].draft = "browser worktree retry draft";
-	fixture.app.persistence.setDraft(browserTid, "browser worktree retry draft");
+	++fixture.app.tasks[browserTid].draftRev;
+	fixture.app.persistence.writeDraft(browserTid, "browser worktree retry draft");
 	fixture.app.clientHub.subscribe(fixture.socket, browserTid, Nullable!HistoryOperations.init, fixture.app.tasks[browserTid].history.deliveryGeneration);
 	auto browserMessage = testBrowserSubmission(browserTid,
 		"browser worktree retry message", "00000000-0000-4000-8000-00000000000f");
@@ -1234,8 +1235,11 @@ unittest
 	{
 		auto create = createMessage("", "write-result-draft");
 		create.content = JSONFragment.init;
+		create.draft = JSONFragment(toJson("seeded by the browser"));
 		fixture.app.handleWsMessage(fixture.socket, toJson(create));
 		auto tid = latestTid();
+		assert(rowFor(tid).draft == "seeded by the browser" && rowFor(tid).draftRev == 1);
+		assert(fixture.app.tasks[tid].draft == "seeded by the browser" && fixture.app.tasks[tid].draftRev == 1);
 		void expectResult(WsMessage request, string prior = null, string error = null)
 		{
 			fixture.socket.sent = null;
@@ -1247,7 +1251,7 @@ unittest
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
 		}
 		expectResult(WsMessage(type: "set_draft", tid: tid,
-			content: JSONFragment(toJson("description"))));
+			content: JSONFragment(toJson("description"))), "draft_updated");
 		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
 		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "claude"));
 		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: "test"), "task_updated");
@@ -1258,7 +1262,9 @@ unittest
 		overrides.overrides.model_class = "small";
 		expectResult(overrides, "task_updated");
 		expectResult(overrides);
-		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+		expectResult(WsMessage(type: "set_draft", tid: -1, content: JSONFragment(`""`)),
+			null, "Task does not exist");
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
 			expectResult(WsMessage(type: command, tid: -1), null, "Task does not exist");
 		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "one\ntwo"),
 			null, "Title must be a single line without control characters");
@@ -1286,7 +1292,9 @@ unittest
 		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
 			null, "Unknown agent: ");
 		fixture.app.tasks[tid].status = TaskStatus.importable;
-		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
+		expectResult(WsMessage(type: "set_draft", tid: tid, content: JSONFragment(`""`)),
+			null, "Import this session before using task commands");
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
 			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");
 	}
 

@@ -1,6 +1,7 @@
 import type {
   AgentInfoEntry,
   TaskCreatedMessage,
+  DraftUpdatedMessage,
   TaskListEntry,
 } from "../protocol";
 import { testTaskCapabilities } from "./taskCapabilities";
@@ -56,6 +57,8 @@ export function taskListEntry(
     archived: false,
     archiving: false,
     draft: "",
+    draft_rev: 0,
+    outbox: [],
     draft_images: { images: [], seq: 0 },
     error: "",
     created_at: 0,
@@ -83,4 +86,13 @@ export function taskCreatedMessage(
     capabilities: testTaskCapabilities,
     ...entry,
   };
+}
+
+export function draftUpdatedMessage(
+  tid: number,
+  rev: number,
+  text: string,
+  correlation_id?: string,
+): DraftUpdatedMessage {
+  return { type: "draft_updated", tid, rev, op: "set", text, correlation_id };
 }

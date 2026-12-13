@@ -473,24 +473,36 @@ it.each([
   },
 );
 
-it("applies remote draft updates to the ordinary composer store", () => {
-  const model = new TaskModel();
-  model.applyControl(
-    taskCreatedMessage({
+it.each([false, true])(
+  "applies peer draft updates to a pristine composer after reload=%s",
+  (reload) => {
+    const model = new TaskModel();
+    model.applyControl(
+      taskCreatedMessage({
+        tid: 1,
+      }),
+    );
+    const uuid = model.tasks.get(1)!.uuid;
+    model.applyControl({
+      type: "task_updated",
+      task: taskListEntry({ tid: 1, draft: "Before" }),
+    });
+    model.draftStore.ensure(uuid, "Before");
+    if (reload) {
+      model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
+      expect(model.tasks.get(1)?.serverDraft).toBe("Before");
+    }
+    model.applyControl({
+      type: "draft_updated",
       tid: 1,
-    }),
-  );
-  const uuid = model.tasks.get(1)!.uuid;
-  model.draftStore.ensure(uuid, "Before");
-  model.applyControl({
-    type: "draft_updated",
-    tid: 1,
-    old_draft: "Before",
-    new_draft: "After",
-  });
-  expect(model.tasks.get(1)?.serverDraft).toBe("After");
-  expect(model.draftStore.read(uuid)).toBe("After");
-});
+      rev: 1,
+      op: "set",
+      text: "After",
+    });
+    expect(model.tasks.get(1)?.serverDraft).toBe("After");
+    expect(model.draftStore.read(uuid)).toBe("After");
+  },
+);
 
 it("removes the deleted task and retires its draft", () => {
   const model = new TaskModel();

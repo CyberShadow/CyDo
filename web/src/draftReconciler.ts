@@ -159,7 +159,6 @@ interface DraftMetadata {
 }
 
 export interface DraftState {
-  writeSeq: number;
   metadata: DraftMetadata;
   editors: Readonly<Record<EditorId, EditorState>>;
   newTaskByProject: Readonly<Record<ProjectKey, CompositionId>>;
@@ -393,7 +392,6 @@ export function createProjectKey(
 
 export function createDraftState(): DraftState {
   return {
-    writeSeq: 0,
     editors: {},
     newTaskByProject: {},
     metadata: {
@@ -1645,7 +1643,6 @@ function flushFields(
   const { desired, remote } = current;
   if (remote.kind !== "present" || desired.kind !== "editing")
     return { state, effects: [] };
-  let writeSeq = state.writeSeq;
   const sync = { ...current.sync };
   const effects: DraftEffect[] = [];
   for (const field of fields) {
@@ -1655,7 +1652,7 @@ function flushFields(
       !dirty(sync[field], value)
     )
       continue;
-    const id = `draft-write:${++writeSeq}`;
+    const id = `draft-write:${crypto.randomUUID()}`;
     sync[field] = sendField(sync[field], id, value);
     effects.push({
       type: "write-field",
@@ -1667,7 +1664,7 @@ function flushFields(
     });
   }
 
-  let next = replaceEditor({ ...state, writeSeq }, editorId, {
+  let next = replaceEditor(state, editorId, {
     ...current,
     sync,
   });
@@ -1693,8 +1690,7 @@ function startSelectionWrite(
   const current = getEditor(state, editorId);
   if (!isPresentEditing(current) || current.selectionWrite !== null)
     throw new Error("Selection writes require an idle persisted editor");
-  const writeSeq = state.writeSeq + 1;
-  const id = `draft-write:${writeSeq}`;
+  const id = `draft-write:${crypto.randomUUID()}`;
   const { field } = change;
   const values =
     change.field === "overrides"
@@ -1708,7 +1704,7 @@ function startSelectionWrite(
         ? { entryPoint: change.entryPoint }
         : { agent: change.agent };
   return {
-    state: replaceEditor({ ...state, writeSeq }, editorId, {
+    state: replaceEditor(state, editorId, {
       ...current,
       selectionWrite: {
         id,

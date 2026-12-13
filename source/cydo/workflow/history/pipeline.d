@@ -1851,12 +1851,17 @@ class HistoryEventPipeline
 		appendDiagnostic(tid, subject, body, HistoryEventRetention.task);
 	}
 
+	void retainTaskDiagnostic(int tid, string subject, string body)
+	{
+		appendDiagnostic(tid, subject, body, HistoryEventRetention.task, false);
+	}
+
 	void appendLoadDiagnostic(int tid, string subject, string body)
 	{
 		appendDiagnostic(tid, subject, body, HistoryEventRetention.generation);
 	}
 
-	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention)
+	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention, bool publish = true)
 	{
 		import std.datetime : Clock;
 
@@ -1864,7 +1869,7 @@ class HistoryEventPipeline
 			return;
 		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
 			host_.makeTaskDiagnosticEventJson(subject, body), null, AbsTime(Clock.currStdTime)),
-			retention: retention);
+			retention: retention, publish: publish);
 	}
 
 	private static bool isSessionInit(const(char)[] event)
@@ -2110,7 +2115,7 @@ class HistoryEventPipeline
 
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
 		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary,
-		HistoryEventRetention retention = HistoryEventRetention.inferred)
+		HistoryEventRetention retention = HistoryEventRetention.inferred, bool publish = true)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
@@ -2165,7 +2170,7 @@ class HistoryEventPipeline
 			if (!merged)
 				registerVisibleTurnAnchor(td, seq, event, () => ev.raw);
 			auto queue = tid in historyQueues_;
-			if ((!merged || !emptyIncomingDelta)
+			if (publish && (!merged || !emptyIncomingDelta)
 				&& (queue is null || !(*queue).completingDriverLoad))
 			{
 				auto frame = sequencedFrame(td, seq, ev.ts.stdTime, ev.translated);

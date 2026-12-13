@@ -2,6 +2,7 @@ import {
   agentInfoEntry,
   taskListEntry,
   taskCreatedMessage,
+  draftUpdatedMessage,
 } from "./testFixtures/controlMessages";
 import { reduceTaskEvent } from "./taskFrames";
 import { dispatchServerFrame } from "./frameDispatch";
@@ -68,7 +69,7 @@ import type {
   TaskSnapshotEntry,
 } from "./useSessionManager";
 
-const fieldWriteId = (): unknown => expect.stringMatching(/^draft-write:\d+$/);
+const fieldWriteId = (): unknown => expect.stringMatching(/^draft-write:.+$/);
 
 function requireWriteId(value: unknown): string {
   if (typeof value !== "string") throw new Error("Expected a field write ID");
@@ -116,7 +117,9 @@ const testState = vi.hoisted(() => {
     connection: null as {
       onTaskMessage: Connection["onTaskMessage"];
       onUnconfirmedUserMessage: Connection["onUnconfirmedUserMessage"];
-      onControlMessage: ((message: ControlMessage) => void) | null;
+      onControlMessage:
+        | ((message: ControlMessage, ownDraftEcho?: true) => void)
+        | null;
       onStatusChange: Connection["onStatusChange"];
       onProtocolMismatch: Connection["onProtocolMismatch"];
       createTask: ReturnType<typeof vi.fn>;
@@ -282,7 +285,9 @@ vi.mock("./connection", () => {
   class MockConnection {
     onTaskMessage: Connection["onTaskMessage"] = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
-    onControlMessage: ((message: ControlMessage) => void) | null = null;
+    onControlMessage:
+      | ((message: ControlMessage, ownDraftEcho?: true) => void)
+      | null = null;
     onStatusChange: Connection["onStatusChange"] = null;
     onProtocolMismatch: Connection["onProtocolMismatch"] = null;
     onClientError: ((message: string) => void) | null = null;
@@ -1817,7 +1822,7 @@ describe("submission acknowledgement routing", () => {
 
   it.for<ControlMessage>([
     { type: "title_update", tid: 2, title: "Early title" },
-    { type: "draft_updated", tid: 2, old_draft: "", new_draft: "Early draft" },
+    { type: "draft_updated", tid: 2, rev: 1, op: "set", text: "Early draft" },
     {
       type: "draft_images_updated",
       tid: 2,
@@ -3215,8 +3220,9 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 42,
-        old_draft: "x",
-        new_draft: "",
+        rev: 1,
+        op: "set",
+        text: "",
       } satisfies ControlMessage);
     });
     expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
@@ -3234,8 +3240,9 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 42,
-        old_draft: "",
-        new_draft: "y",
+        rev: 1,
+        op: "set",
+        text: "y",
       } satisfies ControlMessage);
     });
     expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
@@ -5707,8 +5714,9 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 71,
-        old_draft: "draft to delete",
-        new_draft: "",
+        rev: 1,
+        op: "set",
+        text: "",
       });
       connection.onControlMessage?.({
         type: "task_updated",
@@ -7046,6 +7054,12 @@ describe("submission acknowledgement routing", () => {
       );
       expect(testState.navigate).not.toHaveBeenCalled();
       expect(testState.route.tid).toBe(String(tid));
+      await act(() => {
+        connection.onControlMessage?.(
+          draftUpdatedMessage(tid, 1, "", "clear-save"),
+          true,
+        );
+      });
       const closed = await renderManager();
       expect({
         taskStatus: closed.getByTid(tid)?.status,
@@ -8938,8 +8952,9 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 71,
-        old_draft: view.text,
-        new_draft: "peer draft",
+        rev: 1,
+        op: "set",
+        text: "peer draft",
       });
       connection.onControlMessage?.({
         type: "cydo/submission_rejected",
@@ -11311,8 +11326,55 @@ describe("submission acknowledgement routing", () => {
     expect(connection.deleteTask).not.toHaveBeenCalled();
   });
 
+  it("applies the first peer draft update after a timeline reload without a snapshot", async () => {
+    const tid = 42;
+    const { connection, task } = await seedOrdinaryTask(tid, "Before");
+    const { ordinaryDraftStore } = manager!;
+    ordinaryDraftStore.ensure(task.uuid, "Before");
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid,
+        reason: "exit",
+      });
+    });
+    expect(manager!.getByTid(tid)?.serverDraft).toBe("Before");
+    await act(() => {
+      connection.onControlMessage?.(draftUpdatedMessage(tid, 1, "After"));
+    });
+    expect(ordinaryDraftStore.read(task.uuid)).toBe("After");
+    expect(manager!.getByTid(tid)?.serverDraft).toBe("After");
+  });
+
+  it("preserves a newer local edit that returns to the previous server draft", async () => {
+    const tid = 42;
+    const { connection, task } = await seedOrdinaryTask(tid, "original");
+    const { ordinaryDraftStore } = manager!;
+    ordinaryDraftStore.ensure(task.uuid, "original");
+    ordinaryDraftStore.write(task.uuid, "saved");
+    ordinaryDraftStore.write(task.uuid, "original");
+
+    await act(() => {
+      connection.onControlMessage?.(
+        draftUpdatedMessage(tid, 1, "saved", "own-save"),
+        true,
+      );
+    });
+    expect(manager!.getByTid(tid)).toMatchObject({
+      serverDraft: "saved",
+      draftRev: 1,
+    });
+    expect(ordinaryDraftStore.read(task.uuid)).toBe("original");
+
+    ordinaryDraftStore.write(task.uuid, "saved");
+    await act(() => {
+      connection.onControlMessage?.(draftUpdatedMessage(tid, 2, "peer"));
+    });
+    expect(ordinaryDraftStore.read(task.uuid)).toBe("peer");
+  });
+
   it("CAS-reduces same-rAF ordinary A to B to C updates", async () => {
-    const { connection, task } = await seedOrdinaryTask();
+    const { connection, task } = await seedOrdinaryTask(42, "A");
     manager!.ordinaryDraftStore.ensure(task.uuid, "A");
     const received: string[] = [];
     const unregister = manager!.ordinaryDraftStore.register(
@@ -11327,14 +11389,16 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "A",
-      new_draft: "B",
+      rev: 1,
+      op: "set",
+      text: "B",
     } satisfies ControlMessage);
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "B",
-      new_draft: "C",
+      rev: 2,
+      op: "set",
+      text: "C",
     } satisfies ControlMessage);
     await flushAnimationFrames();
 
@@ -11342,29 +11406,33 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("C");
     expect(manager!.getByTid(42)?.serverDraft).toBe("C");
     unregister();
+    expect(manager!.getByTid(42)?.draftRev).toBe(2);
   });
 
   it("CAS-reduces a same-rAF ordinary A to B to clear sequence", async () => {
-    const { connection, task } = await seedOrdinaryTask();
+    const { connection, task } = await seedOrdinaryTask(42, "A");
     manager!.ordinaryDraftStore.ensure(task.uuid, "A");
 
     testState.hidden = false;
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "A",
-      new_draft: "B",
+      rev: 1,
+      op: "set",
+      text: "B",
     } satisfies ControlMessage);
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "B",
-      new_draft: "",
+      rev: 2,
+      op: "set",
+      text: "",
     } satisfies ControlMessage);
     await flushAnimationFrames();
 
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("");
     expect(manager!.getByTid(42)?.serverDraft).toBeUndefined();
+    expect(manager!.getByTid(42)?.draftRev).toBe(2);
   });
 
   it("keeps absent ordinary blank, equal, and divergent local scalars distinct", async () => {
@@ -11375,8 +11443,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "A",
-      new_draft: "B",
+      rev: 1,
+      op: "set",
+      text: "B",
     } satisfies ControlMessage);
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("B");
@@ -11386,8 +11455,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "B",
-      new_draft: "C",
+      rev: 1,
+      op: "set",
+      text: "C",
     } satisfies ControlMessage);
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("C");
@@ -11397,8 +11467,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      old_draft: "C",
-      new_draft: "D",
+      rev: 1,
+      op: "set",
+      text: "D",
     } satisfies ControlMessage);
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("local");
@@ -11500,8 +11571,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 71,
-      old_draft: "draft to delete",
-      new_draft: "peer B",
+      rev: 1,
+      op: "set",
+      text: "peer B",
     } satisfies ControlMessage);
     await flushAnimationFrames();
 
@@ -11544,8 +11616,9 @@ describe("submission acknowledgement routing", () => {
     const peerUpdate = {
       type: "draft_updated",
       tid: 71,
-      old_draft: "draft to delete",
-      new_draft: "peer edit during deletion",
+      rev: 1,
+      op: "set",
+      text: "peer edit during deletion",
     } satisfies ControlMessage;
 
     testState.hidden = false;
@@ -11619,7 +11692,7 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it("discards a controlled receipt drained after its owner lifetime ends", async () => {
+  it("commits a controlled receipt without routing it to a released editor", async () => {
     const attached = await prepareEditableDraft();
     const connection = testState.connection!;
 
@@ -11632,8 +11705,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 71,
-      old_draft: "draft to delete",
-      new_draft: "peer B",
+      rev: 1,
+      op: "set",
+      text: "peer B",
     } satisfies ControlMessage);
     await flushAnimationFrames();
 
@@ -11641,14 +11715,15 @@ describe("submission acknowledgement routing", () => {
     if (!released) throw new Error("Expected submitted task");
     expect(manager!.draftView).toBeNull();
     expect(manager!.ordinaryDraftStore.read(released.uuid)).toBeUndefined();
-    expect(manager!.getByTid(71)?.serverDraft).toBeUndefined();
+    expect(released.serverDraft).toBe("peer B");
+    expect(released.draftRev).toBe(1);
     await act(() => {
       expect(
         manager!.ordinaryDraftStore.ensure(
           released.uuid,
-          manager!.getByTid(71)?.serverDraft ?? "",
+          released.serverDraft ?? "",
         ),
-      ).toBe("");
+      ).toBe("peer B");
     });
   });
 
@@ -11683,8 +11758,9 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 71,
-      old_draft: "editing create before acknowledgement",
-      new_draft: "controlled B",
+      rev: 1,
+      op: "set",
+      text: "controlled B",
     } satisfies ControlMessage);
     await flushAnimationFrames();
 
@@ -12362,12 +12438,14 @@ describe("submission acknowledgement routing", () => {
       persistedSnapshot(95, "baseline"),
     );
     const connection = testState.connection!;
-    const peer = (old_draft: string, new_draft: string) =>
+    let rev = 0;
+    const peer = (text: string) =>
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 95,
-        old_draft,
-        new_draft,
+        rev: ++rev,
+        op: "set",
+        text,
       });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let current = opened;
@@ -12377,7 +12455,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         current.onTextChange(local);
         connection.onControlMessage?.(catalogWithoutEntry);
-        peer("different text", "rejected peer");
+        peer("rejected peer");
       });
       expect((await renderManager()).draftView).toMatchObject({
         editorId: opened.editorId,
@@ -12386,7 +12464,7 @@ describe("submission acknowledgement routing", () => {
       });
       await act(() => {
         connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
-        peer(local, accepted);
+        peer(accepted);
       });
       current = (await renderManager()).draftView as DraftViewSnapshot;
       expect(current).toMatchObject({
@@ -12914,7 +12992,7 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("drops a queued peer update after release and adopts on the pristine reopened key", async () => {
+  it("commits a queued peer update after editor release and adopts later peer updates", async () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() =>
@@ -12930,8 +13008,9 @@ describe("submission acknowledgement routing", () => {
     const receipt = {
       type: "draft_updated",
       tid: 91,
-      old_draft: "same",
-      new_draft: "stale lifetime",
+      rev: 1,
+      op: "set",
+      text: "peer during release",
     } satisfies ControlMessage;
     await act(() => {
       connection.onControlMessage?.({
@@ -12941,32 +13020,36 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(receipt);
     });
     await flushAnimationFrames();
-    expect(manager!.getByTid(91)?.serverDraft).toBe("same");
+    expect(manager!.getByTid(91)).toMatchObject({
+      serverDraft: "peer during release",
+      draftRev: 1,
+    });
     await act(() =>
       connection.onControlMessage?.({
         type: "task_updated",
-        task: persistedSnapshot(91, "same"),
+        task: { ...persistedSnapshot(91, "peer during release"), draft_rev: 1 },
       }),
     );
     await flushAnimationFrames();
     expect((await renderManager()).draftView).toMatchObject({
       editorId: old.editorId,
-      text: "same",
+      text: "peer during release",
     });
 
     await act(() =>
       connection.onControlMessage?.({
         ...receipt,
-        old_draft: "wrong",
-        new_draft: "bad CAS",
+        rev: 2,
+        text: "peer after reopening",
       }),
     );
     await flushAnimationFrames();
-    expect(manager!.draftView).toMatchObject({ text: "bad CAS" });
+    expect(manager!.draftView).toMatchObject({ text: "peer after reopening" });
     await act(() =>
       connection.onControlMessage?.({
         ...receipt,
-        new_draft: "fresh lifetime",
+        rev: 3,
+        text: "fresh lifetime",
       }),
     );
     await flushAnimationFrames();

@@ -298,7 +298,7 @@ alias ServerControlMessages = AliasSeq!(
 	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
 	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage);
-alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, SetDraftRequest, RemoveDraftImagesRequest,
+alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, CreateTaskRequest, SetDraftRequest, SealDraftRequest, RecallOutboxItemRequest, RemoveDraftImagesRequest,
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
 	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
@@ -323,7 +323,7 @@ private template isDependencyEnum(T)
 
 alias DepStructs = Filter!(isDependencyStruct, allProtocolStructs);
 alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
-	WsRequestType, DraftSaveTrigger);
+	WsRequestType, DraftSaveTrigger, DraftOperation);
 
 alias NonWireProtocolDecls = AliasSeq!(
 	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
@@ -445,14 +445,23 @@ string generateEnum(E)() pure
 	string values;
 	static foreach (i, member; __traits(allMembers, E))
 	{
-		static if (is(OriginalType!E == string))
-			static assert(cast(string) __traits(getMember, E, member) == member,
-				E.stringof ~ "." ~ member ~ " must have its member name as its wire value");
-		static if (i > 0)
-			values ~= " | ";
-		values ~= `"` ~ member ~ `"`;
-		foreach (text; wireSemanticsOf!(__traits(getAttributes, __traits(getMember, E, member))))
-			texts ~= `- "` ~ member ~ `":` ~ (text[0] == '\n' ? "" : " ") ~ text;
+		{
+			// DraftOperation is serialized by its backing string to support the D keyword "return".
+			static if (is(E == DraftOperation))
+				enum wireValue = cast(string) __traits(getMember, E, member);
+			else
+			{
+				enum wireValue = member;
+				static if (is(OriginalType!E == string))
+					static assert(cast(string) __traits(getMember, E, member) == wireValue,
+						E.stringof ~ "." ~ member ~ " must have its member name as its wire value");
+			}
+			static if (i > 0)
+				values ~= " | ";
+			values ~= `"` ~ wireValue ~ `"`;
+			foreach (text; wireSemanticsOf!(__traits(getAttributes, __traits(getMember, E, member))))
+				texts ~= `- "` ~ wireValue ~ `":` ~ (text[0] == '\n' ? "" : " ") ~ text;
+		}
 	}
 	return jsDoc("", texts) ~ "export type " ~ E.stringof ~ " = " ~ values ~ ";\n";
 }

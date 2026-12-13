@@ -12,6 +12,8 @@ import type {
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
+  SealDraftRequest,
+  RecallOutboxItemRequest,
   AskUserQuestionSubmission,
   WsRequest,
 } from "../protocol";
@@ -630,6 +632,38 @@ export class HarnessClient {
 
   saveDraft(tid: number, draft: string) {
     this.send({ type: "set_draft", tid, content: draft });
+  }
+
+  seal(
+    tid: number,
+    base_rev: number,
+    text: string,
+    image_ids: string[] = [],
+    composer = "",
+  ) {
+    const item_id = crypto.randomUUID();
+    this.send({
+      type: "seal_draft",
+      tid,
+      base_rev,
+      item_id,
+      text,
+      image_ids,
+      composer,
+      correlation_id: crypto.randomUUID(),
+    } satisfies SealDraftRequest);
+    return item_id;
+  }
+
+  recall(tid: number, item_id: string) {
+    const correlation_id = crypto.randomUUID();
+    this.send({
+      type: "recall_outbox_item",
+      tid,
+      item_id,
+      correlation_id,
+    } satisfies RecallOutboxItemRequest);
+    return correlation_id;
   }
 
   interrupt(tid: number) {

@@ -1,3 +1,4 @@
+import type { OutboxEntry } from "./protocol";
 import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
 import type {
@@ -522,6 +523,8 @@ export interface TaskState {
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;
+  draftRev: number;
+  outbox: OutboxEntry[];
   ordinaryDraftPresent?: boolean;
   publishedReplay?: {
     draftIndicatorPresent: boolean;
@@ -584,6 +587,8 @@ export function makeTaskState(
   return {
     uuid: `t:${++nextTaskKey}`,
     inputState: "stopped",
+    draftRev: 0,
+    outbox: [],
     serverDraftImages: { images: sharedEmptyArray, seq: 0 },
     recoveredDrafts: sharedEmptyArray,
     recoveredDraftSeq: 0,

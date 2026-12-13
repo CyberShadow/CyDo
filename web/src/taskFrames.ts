@@ -215,6 +215,8 @@ export function taskStateFromEntry(
       creatorTid: entry.creator_tid || undefined,
       serverDraftImages: entry.draft_images,
       serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
+      draftRev: entry.draft_rev,
+      outbox: entry.outbox,
       error: entry.error || undefined,
     };
   }
@@ -280,6 +282,8 @@ export function taskStateFromEntry(
     lastActive: entry.last_active || existing.lastActive,
     serverDraftImages: entry.draft_images,
     serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
+    draftRev: entry.draft_rev,
+    outbox: entry.outbox,
   };
 }
 
@@ -412,7 +416,13 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         throw new Error("Draft image sequence went backwards");
       return { ...task, serverDraftImages: msg.draft_images };
     case "draft_updated":
-      return { ...task, serverDraft: msg.new_draft || undefined };
+      return {
+        ...task,
+        serverDraft: msg.text || undefined,
+        draftRev: msg.rev,
+        outbox: msg.outbox ?? task.outbox,
+        serverDraftImages: msg.draft_images ?? task.serverDraftImages,
+      };
     case "history_operations":
       return applyHistoryOperations(
         task,

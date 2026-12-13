@@ -31,7 +31,7 @@ type ControlFrame = Partial<
     Pick<TasksListMessage, "complete"> &
     Pick<FocusHintMessage, "from_tid" | "to_tid"> &
     Pick<SequencedUserReceipt, "browser_nonce"> &
-    Pick<DraftUpdatedMessage, "new_draft"> &
+    Pick<DraftUpdatedMessage, "text"> &
     Pick<ProjectTaskTypesListMessage, "entry_points"> & {
       [K in keyof Pick<SequencedUserReceipt, "unconfirmedUserEvent">]: Partial<
         Pick<ItemStartedEvent, "item_type">
@@ -1457,7 +1457,7 @@ test("submitted present draft never overlaps its user message in the ordinary co
   expect(
     proxy
       .controls("draft_updated", { tid, direction: "server-delivered" })
-      .some(({ frame }) => frame.new_draft === ""),
+      .some(({ frame }) => frame.text === ""),
   ).toBe(true);
 
   await page.evaluate(() => {

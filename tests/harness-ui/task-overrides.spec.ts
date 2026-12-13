@@ -705,7 +705,7 @@ test("Send retains the text chosen before a delayed title receipt", async ({
         )
           release = () => socket.send(raw);
         else {
-          if (frame.type === "draft_updated" && frame.new_draft === peerText)
+          if (frame.type === "draft_updated" && frame.text === peerText)
             observedPeer = true;
           socket.send(raw);
         }
@@ -763,7 +763,7 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
       server.onMessage((raw) => {
         const frame = JSON.parse(raw.toString());
         if (frame.type === "task_write_result") textSaved = true;
-        if (frame.type === "draft_updated" && frame.new_draft === peerText)
+        if (frame.type === "draft_updated" && frame.text === peerText)
           observedPeer = true;
         socket.send(raw);
       });

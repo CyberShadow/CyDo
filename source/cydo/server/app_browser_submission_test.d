@@ -147,7 +147,6 @@ version (unittest)
 	import core.exception : AssertError;
 	import std.algorithm : canFind, count, countUntil;
 	import std.conv : to;
-	import std.exception : assertThrown;
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
@@ -1705,6 +1704,36 @@ unittest
 	assert(fixture.session.sendCalls == 0);
 }
 
+@("A legacy message cannot submit a sealed outbox image")
+unittest
+{
+	auto scratch = TestDir("outbox-sealed-image");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "test";
+	fixture.session.acceptsImages = true;
+	auto stored = fixture.uploadTestDraftPng(tid, "00000000-0000-4000-8000-000000000201");
+	app.handleWsMessage(fixture.socket, format!`{"type":"seal_draft","tid":%d,"base_rev":0,"item_id":"5918f840-5977-46be-add3-6cd803747609","text":"","image_ids":["%s"],"composer":"","correlation_id":"seal-image"}`(tid, stored.id));
+	assert(app.tasks[tid].outbox.length == 1 && app.tasks[tid].outbox[0].images == [stored]);
+	assert(app.tasks[tid].draftImages.length == 0);
+	assert(!app.persistence.loadDraftImage(tid, stored.id).isNull);
+
+	fixture.socket.sent = null;
+	auto message = testBrowserSubmission(tid, "photo", "00000000-0000-4000-8000-000000000054");
+	message.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: stored.id)]));
+	app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, tid,
+		BrowserSubmissionRejectionKind.attachment_rejected);
+	assert(rejection["attachment"].integer == 0);
+	assert(rejection["reason"].str == "image is no longer in the draft");
+	assert(fixture.session.sendCalls == 0);
+	assert(app.tasks[tid].outbox.length == 1 && app.tasks[tid].outbox[0].images == [stored]);
+	assert(app.persistence.loadOutbox()[tid] == app.tasks[tid].outbox);
+}
+
 @("A rejected delivery keeps its referenced draft images")
 unittest
 {
@@ -2487,7 +2516,7 @@ unittest
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	auto childTid = createForkTask(app.persistence, fixture.tid, "fork-session",
 		app.tasks[fixture.tid].projectPath, "local", "Fork source");
-	app.persistence.setDraft(childTid, "fork draft");
+	app.persistence.writeDraft(childTid, "fork draft");
 	assert(childTid !in app.tasks);
 	assert(app.persistence.loadTasks().any!(row => row.tid == childTid));
 
@@ -2588,21 +2617,21 @@ unittest
 	setDraft.tid = fixture.tid;
 	setDraft.content = JSONFragment(toJson("first draft"));
 	fixture.app.draftSync.setDraft(draftSender, setDraft);
-	assert(draftSender.sent.length == 0);
+	assert(draftSender.sent.length == 1 && draftSender.sent[0] == fixture.socket.sent[0]);
 	assert(fixture.socket.sent.length == 1);
 	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
 	assert(firstDraft.type == "draft_updated" && firstDraft.tid == fixture.tid
-		&& firstDraft.old_draft == "" && firstDraft.new_draft == "first draft");
+		&& firstDraft.rev == 1 && firstDraft.text == "first draft");
 	setDraft.content = JSONFragment(toJson("recovered draft"));
 	setDraft.correlation_id = "draft-write";
 	fixture.app.draftSync.setDraft(draftSender, setDraft);
-	assert(draftSender.sent.length == 1);
-	assertTaskWriteResult(draftSender.sent[0], setDraft);
+	assert(draftSender.sent.length == 3 && draftSender.sent[1] == fixture.socket.sent[1]);
+	assertTaskWriteResult(draftSender.sent[2], setDraft);
 	assert(fixture.socket.sent.length == 2);
 	auto recoveryFrame = parseJSON(fixture.socket.sent[1]);
 	assert(recoveryFrame["type"].str == "draft_updated" && recoveryFrame["tid"].integer == fixture.tid
-		&& recoveryFrame["old_draft"].str == "first draft" && recoveryFrame["new_draft"].str == "recovered draft"
-		&& "correlation_id" !in recoveryFrame);
+		&& recoveryFrame["rev"].integer == 2 && recoveryFrame["text"].str == "recovered draft"
+		&& recoveryFrame["correlation_id"].str == setDraft.correlation_id);
 	fixture.socket.sent = null;
 	fixture.publicationOrder = null;
 	td.status = TaskStatus.waiting;
@@ -2611,7 +2640,8 @@ unittest
 	td.firstSubmissionAccepted = false;
 	td.title = "";
 	td.draft = "saved retry draft";
-	fixture.app.persistence.setDraft(fixture.tid, td.draft);
+	++td.draftRev;
+	fixture.app.persistence.writeDraft(fixture.tid, td.draft);
 	td.suggestionTraceId = "pending-trace";
 	auto suggestionHandle = new Promise!string;
 	td.suggestGenHandle = suggestionHandle;
@@ -2720,7 +2750,7 @@ unittest
 		if (publication.type == "draft_updated")
 		{
 			auto draft = jsonParse!DraftUpdatedMessage(payload);
-			assert(draft.old_draft == "saved retry draft" && draft.new_draft.length == 0);
+			assert(draft.rev == td.draftRev && draft.text.length == 0);
 			sentDraftClear = true;
 		}
 		if (publication.type == "task_updated")
@@ -3809,8 +3839,8 @@ unittest
 			));
 		auto task = fixture.tid in app.tasks;
 		task.history.reset(Watermark.none());
-		task.draft = draft;
-		app.persistence.setDraft(fixture.tid, draft);
+		task.updateComposer(draft, "test");
+		app.persistence.writeDraft(fixture.tid, draft);
 
 		auto observer = new TestWebSocket;
 		app.clientHub.add(observer);
@@ -3842,7 +3872,7 @@ unittest
 		auto consumed = jsonParse!UserMessageConsumedEvent(settlement.event);
 		assert(consumed.uuid == nonce && consumed.correlation_id == nonce && consumed.consumed_as == "cancelled");
 		const broadcast = jsonParse!DraftUpdatedMessage(observer.sent[0]);
-		assert(broadcast.old_draft == draft && broadcast.new_draft == expected);
+		assert(broadcast.rev == task.draftRev && broadcast.text == expected);
 		assertThrown!AssertError(app.recoverFailedCopilotSubmission(fixture.tid, nonce));
 		assert(app.persistence.loadTasks()[0].draft == expected);
 	}
@@ -4003,8 +4033,8 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 	enum draft = "already editing";
 	enum prompt = "blocked prompt";
 	enum recovered = draft ~ "\n\n" ~ prompt;
-	task.draft = draft;
-	app.persistence.setDraft(tid, draft);
+	task.updateComposer(draft, "test");
+	app.persistence.writeDraft(tid, draft);
 	const lastActive = task.lastActive;
 	auto claim = task.turns.claim(TurnPurpose.userWork);
 	SubmissionOutcome[] outcomes;
@@ -4362,4 +4392,91 @@ unittest
 	peer.disconnect("test complete", DisconnectType.requested);
 	app.taskList.broadcastTaskUpdate(tid);
 	assert(peer.sent.length == 3);
+}
+
+@("Omitting set_draft content clears the composer")
+unittest
+{
+	auto scratch = TestDir("draft-clear");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d,"content":"keep editing"}`(tid));
+	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d}`(tid));
+
+	auto row = app.persistence.loadTasks()[0];
+	assert(row.draftRev == 2 && row.draft == "");
+	assert(app.tasks[tid].draftRev == 2 && app.tasks[tid].draft == "");
+}
+
+@("Startup returns every persisted item to the composer before any task resumes")
+unittest
+{
+	auto scratch = TestDir("outbox-startup");
+	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "tasks.sqlite"), scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+
+	int[] tids;
+	foreach (index, status; ["pending", "pending", "waiting", "alive"])
+	{
+		auto tid = app.persistence.createTask("local", scratch.path, "test");
+		tids ~= tid;
+		app.persistence.setStatus(tid, status);
+		if (index == 1)
+			app.persistence.setArchived(tid, true);
+		if (index == 2)
+			app.persistence.setTaskPaused(tid, true);
+		if (status == "alive")
+		{
+			app.persistence.recordFirstSubmission(tid, "accepted");
+			app.persistence.setAgentSessionId(tid, "startup-test-session");
+		}
+		app.persistence.writeDraft(tid, "composer");
+		app.persistence.insertOutboxItem(tid, format!"first-%d"(tid), "a");
+		auto seq = app.persistence.insertOutboxItem(tid, format!"second-%d"(tid), "b");
+		app.persistence.addDraftImage(tid, "photo", "photo.png", "image/png", [1]);
+		app.persistence.sealDraftImage(tid, "photo", seq);
+	}
+
+	app.tasks = null;
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true, TaskSessionRunnerHost(
+		snapshotTaskIds: () => tids,
+		isSingletonTask: (const TaskData*) => false,
+	));
+	app.taskSessionRunner = runner;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		loadTaskDeps: &app.persistence.loadTaskDeps,
+		loadQuestions: &app.persistence.loadQuestions,
+	));
+	int[] resumed;
+	runner.onLaunch = (int tid) {
+		resumed ~= tid;
+		assert(app.persistence.loadOutbox().length == 0);
+		foreach (loadedTid; tids)
+		{
+			auto task = &app.tasks[loadedTid];
+			assert(task.draft == "a\n\nb\n\ncomposer" && task.draftRev == 2);
+			assert(task.outbox.length == 0 && task.draftImages.length == 1);
+			assert(task.draftImages[0].id == "photo");
+			auto diagnostic = parseJSON(task.history.lastEventContents())["event"];
+			assert(diagnostic["subject"].str == "Message returned to the composer");
+			assert(diagnostic["body"].str == "The server restarted before the message was sent");
+		}
+	};
+
+	fixture.socket.sent = null;
+	import cydo.server.outbox : restorePersistedTasks;
+	restorePersistedTasks(&app.loadPersistedTasks, {
+		assert(fixture.socket.sent.length == 0);
+		assert(resumed.length == 0);
+	}, () => app.resumeInFlightTasks(false));
+	drainNextTicks();
+	assert(resumed == [tids[$ - 1]]);
+	foreach (tid; tids[0 .. $ - 1])
+	{
+		assert(!app.tasks[tid].processQueue.alivePending);
+		assert(runner.sessionForTask(tid) is null);
+	}
 }

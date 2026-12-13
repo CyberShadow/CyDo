@@ -366,7 +366,6 @@ function resetTaskTimeline(
     error: undefined,
     undoPending: undefined,
     suggestionTraceId: undefined,
-    serverDraft: undefined,
     ...lifecycle,
   };
 }
