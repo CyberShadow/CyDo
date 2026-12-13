@@ -1614,7 +1614,7 @@ version (linux) @("Draft image upload refuses HEIC while the converter is starti
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto gate = new Promise!(immutable(ubyte)[]);
-	fixture.app.heicConverter = makeGatedStartupConverter(gate, &fixture.app.broadcastServerStatus);
+	fixture.app.runtimeState.testHeicConverter = makeGatedStartupConverter(gate, &fixture.app.runtimeState.broadcastServerStatus);
 	enum id = "00000000-0000-4000-8000-000000000058";
 
 	size_t responses;
@@ -1644,7 +1644,7 @@ version (linux) unittest
 	registerTestWebSocket(app, first);
 	registerTestWebSocket(app, second);
 	auto gate = new Promise!(immutable(ubyte)[]);
-	app.heicConverter = makeGatedStartupConverter(gate, &app.broadcastServerStatus);
+	app.runtimeState.testHeicConverter = makeGatedStartupConverter(gate, &app.runtimeState.broadcastServerStatus);
 	assert(first.sent.length == 0 && second.sent.length == 0);
 	gate.fulfill(testJpegBytes);
 	drainNextTicks();
@@ -2370,7 +2370,7 @@ unittest
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "test";
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-	app.heicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 
 	auto previousLogger = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLogger;

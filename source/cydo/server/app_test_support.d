@@ -4178,7 +4178,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		reportDiscoveryFailures: &app.notices.reportDiscoveryFailures,
 		reportImportFailures: &app.notices.reportImportFailures,
 	));
-	app.heicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 	return app;
 }
 

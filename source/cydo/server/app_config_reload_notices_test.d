@@ -228,7 +228,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
-	app.heicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 	auto configFile = configPath(app.configDir);
 	mkdirRecurse(app.configDir);
 	auto a = buildPath(root.path, "a");

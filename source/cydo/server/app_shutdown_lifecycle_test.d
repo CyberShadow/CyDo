@@ -933,7 +933,7 @@ unittest
 			outcomes ~= WorkspaceDiscoveryOutcome(job.workspace, true);
 		return resolve(outcomes);
 	});
-	app.heicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 	auto runner = new GatedSubmissionRunner(app, new GatedSubmissionSession);
 	app.taskSessionRunner = runner;
 

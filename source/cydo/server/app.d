@@ -57,7 +57,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
-	buildServerStatus, buildTaskTypesList,
+	buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
@@ -113,8 +113,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, Sandb
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
-import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
-import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
+import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
@@ -297,7 +296,6 @@ class App
 	package(cydo.server) ConfigWatcher configWatcher;
 	package(cydo.server) TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
-	package(cydo.server) HeicConverter heicConverter;
 	private DraftImageService draftImages;
 	// JSONL file tracking state
 	package(cydo.server) JsonlTracker jsonlTracker;
@@ -329,6 +327,10 @@ class App
 			wireAgentTools: agent => wireAgentTools(agent),
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
+			authEnabled: () => authEnabled,
+			webDistDir: () => webDistDir,
+			runtimeBase: () => runtimeBase,
+			broadcast: payload => clientHub.broadcast(payload),
 		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
@@ -444,7 +446,7 @@ class App
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = tempDir();
-		configureHeicConverter();
+		runtimeState.configureHeicConverter();
 		version (linux) runtimeState.probeAgentScopes();
 		planUsageService.configChanged(config);
 		{
@@ -1271,13 +1273,7 @@ class App
 		draftSync.connectionOpened(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.add(ws);
-		ws.send(Data(buildServerStatus(
-			authEnabled,
-			config.dev_mode,
-			webDistDir,
-			config.ui,
-			heicConverter.status,
-		).representation));
+		ws.send(Data(runtimeState.serverStatusMessage().representation));
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		serveTaskTypes(ws, "", "");
 		ws.send(Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
@@ -4283,7 +4279,7 @@ class App
 	package(cydo.server) void uploadDraftImage(int tid, string id, string name, string mediaType,
 		immutable(ubyte)[] bytes, DraftImageUploadReady ready)
 	{
-		draftImages.upload(tid, id, name, mediaType, bytes, heicConverter, ready);
+		draftImages.upload(tid, id, name, mediaType, bytes, runtimeState.heicConverter, ready);
 	}
 
 	private void handleRemoveDraftImages(WebSocketAdapter ws, WsMessage json)
@@ -6809,19 +6805,6 @@ class App
 		scheduleHistoryOperations(tid);
 	}
 
-	private void configureHeicConverter()
-	{
-		HeicConverter converter;
-		converter = createHeicConverter(globalUsesBwrap(config.sandbox), runtimeBase, {
-			if (heicConverter is converter)
-				broadcastServerStatus();
-		});
-		auto previous = heicConverter;
-		heicConverter = converter;
-		if (previous !is null)
-			previous.retire();
-	}
-
 	package(cydo.server) bool tryApplyRuntimeConfig()
 	{
 		auto result = runtimeState.reload();
@@ -6830,8 +6813,6 @@ class App
 			notices.reportLoadFailure("config", "config.yaml was not reloaded", result.rejection, true);
 			return false;
 		}
-		if (result.jailChanged)
-			configureHeicConverter();
 		version (linux)
 			if (result.pauseUnavailableReasonChanged)
 				foreach (tid; tasks.byKey)
@@ -6910,7 +6891,7 @@ class App
 		clientHub.broadcast(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent));
 		publishTaskConfigChanges(before, snapshots);
 		broadcastTaskTypeLists();
-		broadcastServerStatus();
+		runtimeState.broadcastServerStatus();
 		infof("Config reloaded successfully");
 	}
 
@@ -6922,17 +6903,6 @@ class App
 				historyPipeline.resolveResource(tid);
 			scheduleHistoryOperations(tid);
 		}
-	}
-
-	package(cydo.server) void broadcastServerStatus()
-	{
-		clientHub.broadcast(buildServerStatus(
-			authEnabled,
-			config.dev_mode,
-			webDistDir,
-			config.ui,
-			heicConverter.status,
-		));
 	}
 
 	package(cydo.server) void onProjectConfigChanged(string projectPath)

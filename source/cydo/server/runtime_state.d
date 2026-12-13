@@ -11,10 +11,12 @@ import cydo.domain.agents.pool_selection : PoolAllocator;
 import cydo.protocol : AgentAvailability, AgentInfoEntry, ModelChoice, PoolStrategy;
 import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, configPath, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox : resolveExecutablePath;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
-import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBase, TaskIsolationOverrides;
 import cydo.server.config_resolution : loadRuntimeConfig;
+import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : PreparedNativeHistoryEnv;
 
 package(cydo):
@@ -25,12 +27,15 @@ struct RuntimeStateHost
 	void delegate(string path) watchCustomCss;
 	void delegate(const(string)[] delegate(string) candidate,
 		bool delegate(string) keepsAgentKind) checkTaskTypeAgents;
+	bool delegate() authEnabled;
+	string delegate() webDistDir;
+	RuntimeDirBase delegate() runtimeBase;
+	void delegate(string payload) broadcast;
 }
 
 struct ConfigReload
 {
 	string rejection;
-	bool jailChanged;
 	bool authLifetimeChanged;
 	bool pauseUnavailableReasonChanged;
 }
@@ -40,6 +45,7 @@ final class RuntimeState
 	private string configDir;
 	private RuntimeStateHost host;
 	private Agent[string] agentsByName;
+	private HeicConverter heicConverter_;
 	PoolAllocator poolAllocator;
 	CydoConfig config;
 	PreparedNativeHistoryEnv nativeHistoryEnv;
@@ -116,6 +122,37 @@ final class RuntimeState
 		nativeHistoryEnv = PreparedNativeHistoryEnv(config, agentsByName);
 	}
 
+	void configureHeicConverter()
+	{
+		HeicConverter converter;
+		converter = createHeicConverter(globalUsesBwrap(config.sandbox), host.runtimeBase(), {
+			if (heicConverter_ is converter)
+				broadcastServerStatus();
+		});
+		auto previous = heicConverter_;
+		heicConverter_ = converter;
+		if (previous !is null)
+			previous.retire();
+	}
+
+	HeicConverter heicConverter() => heicConverter_;
+
+	string serverStatusMessage()
+	{
+		return buildServerStatus(
+			host.authEnabled(),
+			config.dev_mode,
+			host.webDistDir(),
+			config.ui,
+			heicConverter.status,
+		);
+	}
+
+	void broadcastServerStatus()
+	{
+		host.broadcast(serverStatusMessage());
+	}
+
 	ConfigReload reload()
 	{
 		CydoConfig candidate;
@@ -165,13 +202,15 @@ final class RuntimeState
 			return ConfigReload(rejection: e.msg);
 		}
 
+		const jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		auto result = ConfigReload(
-			jailChanged: globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox),
 			authLifetimeChanged: candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds());
 		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
 		config = candidate;
 		nativeHistoryEnv = historyEnv;
 		poolAllocator.commit(pools);
+		if (jailChanged)
+			configureHeicConverter();
 		agentScopeHost = candidateHost;
 		version (linux)
 		{
@@ -366,6 +405,7 @@ final class RuntimeState
 
 	version (unittest)
 	{
+		ref HeicConverter testHeicConverter() return => heicConverter_;
 		ref CydoConfig testConfig() return => config;
 		ref Agent[string] testAgentsByName() return => agentsByName;
 	}
@@ -582,7 +622,7 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	assert(wired.canFind!(agent => agent is added));
 }
 
-unittest // Reload reports changes to effective auth lifetime and global jail use independently.
+unittest // Reload reports changes to effective auth lifetime.
 {
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
@@ -591,8 +631,6 @@ unittest // Reload reports changes to effective auth lifetime and global jail us
 	enum base = "workspaces: {}\nagents: {worker: {driver: claude}}\n";
 	enum shortLifetime = "auth: {session_lifetime: {hours: 2}}\n";
 	enum longLifetime = "auth: {session_lifetime: {hours: 3}}\n";
-	enum stillJailed = "sandbox: {isolate_filesystem: false, isolate_processes: true}\n";
-	enum unjailed = "sandbox: {isolate_filesystem: false, isolate_processes: false}\n";
 	auto scratch = TestDir("runtime-state-reload-flags");
 	auto path = configPath(scratch.path);
 	write(path, base ~ shortLifetime);
@@ -603,17 +641,114 @@ unittest // Reload reports changes to effective auth lifetime and global jail us
 	state.loadConfig();
 	state.createAgents();
 
-	void assertFlags(string options, bool authChanged, bool jailChanged)
+	void assertAuthLifetimeChanged(string options, bool authChanged)
 	{
 		write(path, base ~ options);
 		auto result = state.reload();
 		assert(result.rejection is null, result.rejection);
 		assert(result.authLifetimeChanged == authChanged, options);
-		assert(result.jailChanged == jailChanged, options);
 	}
 
-	assertFlags(longLifetime, true, false);
-	assertFlags(longLifetime ~ stillJailed, false, false);
-	assertFlags(longLifetime ~ unjailed, false, true);
-	assertFlags(longLifetime ~ unjailed, false, false);
+	assertAuthLifetimeChanged(longLifetime, true);
+	assertAuthLifetimeChanged(longLifetime, false);
+}
+
+unittest // Server status reflects the host, loaded config, and current HEIC converter.
+{
+	import ae.utils.json : jsonParse;
+	import std.file : write;
+	import cydo.foundation.testing : TestDir;
+	import cydo.protocol : ServerStatusMessage;
+	import cydo.runtime.config : configPath;
+	import cydo.runtime.image.converter : HeicConversionStatus, UnavailableHeicConverter;
+
+	auto scratch = TestDir("runtime-state-server-status");
+	auto dist = scratch.path ~ "/";
+	write(dist ~ "index.html", `<script src="/_/assets/index-fixture.js"></script>`);
+	write(configPath(scratch.path), "workspaces: {}\nagents: {worker: {driver: claude}}\n"
+		~ "dev_mode: true\nui: {history: {initial_events: 50}}\n");
+	string[] broadcasts;
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
+		wireAgentTools: (Agent agent) {},
+		authEnabled: () => true,
+		webDistDir: () => dist,
+		broadcast: (string payload) { broadcasts ~= payload; }));
+	state.loadConfig();
+	state.createAgents();
+	state.testHeicConverter() = new UnavailableHeicConverter("x");
+
+	auto message = state.serverStatusMessage();
+	auto status = message.jsonParse!ServerStatusMessage;
+	assert(status.type == "server_status");
+	assert(status.auth_enabled);
+	assert(status.dev_mode);
+	assert(status.build_id == "fixture");
+	assert(status.ui.history.initial_events == 50);
+	assert(status.heic_conversion == HeicConversionStatus(false, "x"));
+
+	state.broadcastServerStatus();
+	assert(broadcasts == [message]);
+}
+
+unittest // Reload replaces and retires the HEIC converter only when effective jail use changes.
+{
+	import ae.utils.promise : Promise;
+	import std.file : write;
+	import cydo.foundation.testing : ScopedEnv, TestDir;
+	import cydo.runtime.config : configPath;
+	import cydo.runtime.image.converter : HeicConversionStatus, HeicConverter, UnavailableHeicConverter;
+	import cydo.runtime.launch.types : RuntimeDirBase;
+
+	final class RecordingConverter : HeicConverter
+	{
+		size_t retireCalls;
+
+		override @property HeicConversionStatus status()
+		{
+			return HeicConversionStatus(true);
+		}
+
+		override void retire() { ++retireCalls; }
+
+		override Promise!(immutable(ubyte)[]) toJpeg(immutable(ubyte)[] input)
+		{
+			assert(0, "Reload should not submit a conversion");
+		}
+	}
+
+	enum base = "workspaces: {}\nagents: {worker: {driver: claude}}\n";
+	enum stillJailed = "sandbox: {isolate_filesystem: false, isolate_processes: true}\n";
+	enum unjailed = "sandbox: {isolate_filesystem: false, isolate_processes: false}\n";
+	auto scratch = TestDir("runtime-state-heic-reload");
+	auto path = configPath(scratch.path);
+	write(path, base);
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
+		wireAgentTools: (Agent agent) {},
+		watchCustomCss: (string cssPath) {},
+		checkTaskTypeAgents: (const(string)[] delegate(string) candidate, bool delegate(string) keepsAgentKind) {},
+		runtimeBase: () => RuntimeDirBase(scratch.path, "runtime")));
+	state.loadConfig();
+	state.createAgents();
+	auto previous = new RecordingConverter;
+	state.testHeicConverter() = previous;
+
+	// Force the converter factory's unavailable path regardless of installed tools.
+	auto env = ScopedEnv(["PATH": scratch.path]);
+	write(path, base ~ stillJailed);
+	auto result = state.reload();
+	assert(result.rejection is null, result.rejection);
+	assert(state.heicConverter is previous);
+	assert(previous.retireCalls == 0);
+
+	write(path, base ~ unjailed);
+	result = state.reload();
+	assert(result.rejection is null, result.rejection);
+	auto replacement = state.heicConverter;
+	assert(cast(UnavailableHeicConverter) replacement !is null);
+	assert(previous.retireCalls == 1);
+
+	result = state.reload();
+	assert(result.rejection is null, result.rejection);
+	assert(state.heicConverter is replacement);
+	assert(previous.retireCalls == 1);
 }

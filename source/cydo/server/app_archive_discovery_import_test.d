@@ -1737,7 +1737,7 @@ unittest
 	auto task = tid in app.tasks;
 	auto socket = fixture.base.socket;
 
-	app.heicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	auto project = ProjectInfo("project", task.projectPath, false, true);
 	auto retained = app.runtimeState.testConfig.workspaces[0];

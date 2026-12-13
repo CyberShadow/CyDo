@@ -2215,7 +2215,7 @@ unittest
 			import std.algorithm : map;
 			import std.array : array;
 
-			app.heicConverter = new UnavailableHeicConverter("not configured");
+			app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 			app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 				snapshotTasks: &app.snapshotDiscoveryTasks,
 				snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
