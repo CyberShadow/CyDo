@@ -15,10 +15,15 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "preact/hooks";
+import {
+  captureSidebarScroll,
+  revealSidebarSelection,
+} from "../sidebarScroll.js";
 import { parseTaskId, type TaskHref } from "../routing";
 import { useTaskRoutes } from "./TaskLink";
 import { useTaskIndex, useTidProjection } from "../useTaskStore";
@@ -388,6 +393,17 @@ interface Props {
   activeProjectPath?: string | null;
   tasksLoading: boolean;
   activeTaskId: string | null;
+  /**
+   * The selection change in this render came from a backend focus_hint.
+   * Reveal it only when the old selection was visible or the list is newly
+   * shown or has no previous selection row.
+   */
+  automaticSelection: boolean;
+  /**
+   * The mobile drawer is open. Opening it reveals the selection even when the
+   * browser coalesces the CSS hide and show that the layout observer relies on.
+   */
+  drawerOpen: boolean;
   onSelectTask: (id: string) => void;
   onNewTask?: () => void;
   newTaskHref?: string;
@@ -397,7 +413,6 @@ interface Props {
   projectName?: string;
   projectHref?: string;
   getTaskHref: TaskHref;
-  visible?: boolean;
   onOpenSearch?: () => void;
   onArchive?: (tid: number) => void;
   ui?: UiConfig;
@@ -435,6 +450,8 @@ export const Sidebar = memo(function Sidebar({
   activeProjectPath = null,
   tasksLoading,
   activeTaskId,
+  automaticSelection,
+  drawerOpen,
   onSelectTask,
   onNewTask,
   newTaskHref,
@@ -444,7 +461,6 @@ export const Sidebar = memo(function Sidebar({
   projectName,
   projectHref,
   getTaskHref,
-  visible,
   onOpenSearch,
   onArchive,
   ui,
@@ -511,35 +527,45 @@ export const Sidebar = memo(function Sidebar({
   ensureIconStyles();
   ensureRelationIconStyles();
 
-  useEffect(() => {
-    if (listRef.current) listRef.current.scrollTop = 0;
-  }, [newestFirst]);
-
-  const activeItemIndex = flatItems.findIndex(
-    (item) => item.kind === "ordinary" && item.id === activeTaskId,
+  const drawerWasOpen = useRef(false);
+  const hasNewTask = onNewTask !== undefined;
+  const rendered = useMemo(() => {
+    const ids = new Set<string | null>();
+    for (const item of flatItems) {
+      if (item.kind === "ordinary") ids.add(item.id);
+    }
+    if (hasNewTask) ids.add(null);
+    return ids;
+  }, [flatItems, hasNewTask]);
+  const minExtent = captureSidebarScroll(
+    listRef.current,
+    activeTaskId,
+    automaticSelection,
+    rendered,
   );
-  // Measure from the scroll origin, which is the bottom in oldest-first mode.
-  const activeItemOffset =
-    activeItemIndex < 0 || newestFirst
-      ? activeItemIndex
-      : flatItems.length - 1 - activeItemIndex;
-  useEffect(() => {
-    if (activeItemOffset < 0) return;
-    listRef.current
-      ?.querySelector(`.sidebar-item[data-tid="${activeTaskId}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [activeTaskId, activeItemOffset, newestFirst]);
-
-  // Scroll to active item when sidebar becomes visible (mobile hamburger).
-  const prevVisible = useRef(visible);
-  useEffect(() => {
-    const wasHidden = prevVisible.current === false;
-    prevVisible.current = visible;
-    if (!visible || !wasHidden || activeTaskId === null) return;
-    listRef.current
-      ?.querySelector(`.sidebar-item[data-tid="${activeTaskId}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [visible, activeTaskId]);
+  useLayoutEffect(() => {
+    const openingDrawer = drawerOpen && !drawerWasOpen.current;
+    drawerWasOpen.current = drawerOpen;
+    revealSidebarSelection(
+      listRef.current!,
+      openingDrawer ? Infinity : minExtent,
+    );
+  });
+  useLayoutEffect(() => {
+    const list = listRef.current!;
+    const isLaidOut = () => list.getBoundingClientRect().height > 0;
+    let wasLaidOut = isLaidOut();
+    // CSS can hide and show the list without committing Sidebar.
+    const observer = new ResizeObserver(() => {
+      const laidOut = isLaidOut();
+      if (laidOut && !wasLaidOut) revealSidebarSelection(list, Infinity);
+      wasLaidOut = laidOut;
+    });
+    observer.observe(list);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
 
   // Track off-screen attention/asking items for edge glow indicators.
   const [glowAbove, setGlowAbove] = useState<EdgeGlow>("none");

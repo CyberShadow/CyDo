@@ -348,6 +348,10 @@
   flex-direction: column;
 }
 
+.sidebar-list:has(> [data-scroll-anchor]) > :not([data-scroll-anchor]) {
+  overflow-anchor: none;
+}
+
 .sidebar-item {
   display: flex;
   align-items: center;

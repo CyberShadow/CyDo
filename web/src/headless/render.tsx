@@ -304,6 +304,8 @@ function sidebarMarkup(
         readInputDraft={(tid) => readInputDraft(client, tid)}
         tasksLoading={false}
         activeTaskId={activeTaskId}
+        automaticSelection={false}
+        drawerOpen={false}
         onSelectTask={unexpectedInteraction}
         onNewTask={unexpectedInteraction}
         newTaskHref="/"
@@ -311,7 +313,6 @@ function sidebarMarkup(
         onBack={unexpectedInteraction}
         backHref="/"
         getTaskHref={getTaskHref}
-        visible
         onOpenSearch={unexpectedInteraction}
         onArchive={unexpectedInteraction}
       />

@@ -41,9 +41,8 @@ ui:
     await expect(assistantText(page, "beta")).toBeVisible({ timeout });
 
     // Force the two task rows to occupy separate scroll positions.
-    // Disable browser scroll anchoring so visibility depends on the sidebar.
     await page.addStyleTag({
-      content: ".sidebar-list { max-height: 32px; overflow-anchor: none; }",
+      content: ".sidebar-list { max-height: 32px; }",
     });
     const rows = page.locator(".sidebar-list .sidebar-item.top-level[data-tid]");
     const alpha = rows.filter({ hasText: "alpha" });

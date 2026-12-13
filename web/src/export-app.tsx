@@ -73,10 +73,11 @@ export function ExportApp() {
               readInputDraft={readInputDraft}
               tasksLoading={false}
               activeTaskId={activeTaskId}
+              automaticSelection={false}
+              drawerOpen={sidebarOpen}
               onSelectTask={handleSidebarSelect}
               showBackButton={false}
               getTaskHref={getTaskHref}
-              visible={sidebarOpen}
             />
             {uuid !== undefined ? (
               <OverlayProvider>

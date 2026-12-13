@@ -243,6 +243,7 @@ export function useExportedTaskManager(): TaskManager {
     ordinaryDraftStore,
     readInputDraft: () => "",
     activeTaskId,
+    automaticSelection: false,
     getActiveTaskId: () => activeTaskIdRef.current,
     setActiveTaskId,
     connected: false,

@@ -199,6 +199,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         activeTaskId: state.realNavigation
           ? path.split("/").at(-1) || null
           : state.activeTaskId,
+        automaticSelection: false,
         getActiveTaskId: () =>
           state.realNavigation
             ? location.pathname.split("/").at(-1) || null

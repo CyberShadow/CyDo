@@ -330,6 +330,7 @@ function AppContent() {
   const {
     store,
     activeTaskId,
+    automaticSelection,
     getActiveTaskId,
     setActiveTaskId,
     connected,
@@ -691,21 +692,12 @@ function AppContent() {
         }
         if (next === undefined) return;
         setActiveTaskId(next);
-        document
-          .querySelector(`.sidebar .sidebar-item[data-tid="${next}"]`)
-          ?.scrollIntoView({ block: "nearest" });
       } else {
         const next = visual[(start + dir + len) % len] ?? null;
         if (next !== null) {
           setActiveTaskId(next);
-          document
-            .querySelector(`.sidebar .sidebar-item[data-tid="${next}"]`)
-            ?.scrollIntoView({ block: "nearest" });
         } else {
           navigateToNewTask();
-          document
-            .querySelector(".sidebar .sidebar-new-task")
-            ?.scrollIntoView({ block: "nearest" });
         }
       }
       e.preventDefault();
@@ -876,6 +868,8 @@ function AppContent() {
                     activeProjectPath={activeProjectPath}
                     tasksLoading={tasksLoading}
                     activeTaskId={activeTaskId}
+                    automaticSelection={automaticSelection}
+                    drawerOpen={sidebarOpen}
                     onSelectTask={handleSidebarSelect}
                     onNewTask={showNewTask ? handleSidebarNewTask : undefined}
                     newTaskHref={projectHref ?? "/"}
@@ -885,7 +879,6 @@ function AppContent() {
                     projectName={activeProject || undefined}
                     projectHref={projectHref}
                     getTaskHref={getTaskHref}
-                    visible={sidebarOpen}
                     onOpenSearch={connected ? handleOpenSearch : undefined}
                     onArchive={handleSidebarArchive}
                     ui={ui}

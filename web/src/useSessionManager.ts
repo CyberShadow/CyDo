@@ -343,6 +343,8 @@ export interface TaskManager {
   ordinaryDraftStore: OrdinaryDraftStore;
   readInputDraft: (tid: number) => string;
   activeTaskId: string | null;
+  /** True only for the render that applies a focus_hint selection. */
+  automaticSelection: boolean;
   getActiveTaskId: () => string | null;
   setActiveTaskId: (id: string) => void;
   connected: boolean;
@@ -1001,6 +1003,15 @@ export function useTaskManager(
     workspace: activeWorkspace,
     project: activeProject,
   } = parsed;
+  // Read the latest focus hint target during render, then clear it on commit.
+  // The router can coalesce a round trip without rendering. The pending target
+  // then only matches an unchanged selection, for which Sidebar ignores it.
+  // Undefined cannot match the no-task route.
+  const focusHintTargetRef = useRef<string>();
+  const automaticSelection = focusHintTargetRef.current === activeTaskId;
+  useLayoutEffect(() => {
+    focusHintTargetRef.current = undefined;
+  });
   const connectionEpochRef = useRef(0);
   const openConnectionEpochRef = useRef<number | null>(0);
 
@@ -2872,6 +2883,7 @@ export function useTaskManager(
               ? currentId === null || isNaN(currentTid)
               : currentId === String(fromTid);
           if (matches && tidToUuid.has(toTid)) {
+            focusHintTargetRef.current = String(toTid);
             navigate(taskRoute(String(toTid), findByTid));
           }
           break;
@@ -4688,6 +4700,7 @@ export function useTaskManager(
     store,
     ordinaryDraftStore,
     activeTaskId,
+    automaticSelection,
     getActiveTaskId,
     setActiveTaskId,
     connected,

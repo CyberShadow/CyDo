@@ -3,11 +3,13 @@ import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 
 import { makeTaskState, type TaskState } from "../types";
 import { taskIndexKeys } from "../taskProjections";
+import { TaskStore } from "../taskStore";
 import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
+import { captureSidebarScroll, revealSidebarSelection } from "../sidebarScroll";
 import { withTaskLinks } from "../test-support/taskLinks";
 
 import { h } from "preact";
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 
 import { computeStatusClass, isTaskWaiting } from "../taskStatus";
@@ -161,6 +163,8 @@ describe("Sidebar archive click guard", () => {
       roots.render(
         withTaskLinks(
           h(Sidebar, {
+            automaticSelection: false,
+            drawerOpen: false,
             readInputDraft: () => "",
             tasksLoading: false,
             activeTaskId: null,
@@ -227,8 +231,15 @@ function sidebar({
   tasks = [],
   agentUsage = {},
   readInputDraft = () => "",
+  automaticSelection = false,
+  drawerOpen = false,
   ...props
-}: Omit<Parameters<typeof Sidebar>[0], "readInputDraft"> & {
+}: Omit<
+  Parameters<typeof Sidebar>[0],
+  "readInputDraft" | "automaticSelection" | "drawerOpen"
+> & {
+  automaticSelection?: boolean;
+  drawerOpen?: boolean;
   readInputDraft?: (tid: number) => string;
   tasks?: TaskState[];
   agentUsage?: import("preact").ContextType<typeof AgentUsageContext>;
@@ -237,7 +248,7 @@ function sidebar({
     h(
       AgentUsageContext.Provider,
       { value: agentUsage },
-      h(Sidebar, { ...props, readInputDraft }),
+      h(Sidebar, { ...props, readInputDraft, automaticSelection, drawerOpen }),
     ),
     {
       tasks: new Map(tasks.map((task) => [task.uuid, task])),
@@ -321,43 +332,322 @@ describe("Sidebar creation order", () => {
   );
 });
 
-describe("Sidebar selected row scrolling", () => {
+describe("Sidebar scroll decisions", () => {
+  function listWithRows(oldTop: number, targetTop: number) {
+    const list = document.createElement("div");
+    list.getBoundingClientRect = () => new DOMRect(0, 0, 100, 90);
+    for (const [id, top] of [
+      ["old", oldTop],
+      ["target", targetTop],
+    ] as const) {
+      const row = document.createElement("a");
+      row.dataset.tid = id;
+      row.getBoundingClientRect = () => new DOMRect(0, top, 100, 30);
+      list.append(row);
+    }
+    const [old, target] = list.children;
+    old!.classList.add("active");
+    return { list, old: old!, target: target! };
+  }
+
+  it.each([
+    {
+      name: "visible manual target",
+      oldTop: 10,
+      targetTop: 50,
+      anchor: "target",
+      extent: Infinity,
+    },
+    {
+      name: "off-screen manual target",
+      oldTop: 10,
+      targetTop: 120,
+      anchor: "old",
+      extent: Infinity,
+    },
+    {
+      name: "manual navigation with neither row in view",
+      oldTop: 90,
+      targetTop: 120,
+      anchor: null,
+      extent: Infinity,
+    },
+    {
+      name: "visible incoming row which will not be rendered",
+      oldTop: 10,
+      targetTop: 50,
+      dropsTarget: true,
+      anchor: "old",
+      extent: Infinity,
+    },
+    {
+      name: "automatic change from a visible selection",
+      oldTop: 10,
+      targetTop: 70,
+      automatic: true,
+      anchor: "old",
+      extent: Infinity,
+    },
+    {
+      name: "automatic change when the old row folds away",
+      oldTop: 10,
+      targetTop: 50,
+      automatic: true,
+      folds: true,
+      anchor: "target",
+      extent: Infinity,
+    },
+    {
+      name: "automatic change from a selection touching the port within tolerance",
+      oldTop: 89.75,
+      targetTop: -10,
+      automatic: true,
+      anchor: "target",
+      extent: 20,
+    },
+    {
+      name: "incoming row touching the port within tolerance",
+      oldTop: 90,
+      targetTop: -29.75,
+      automatic: true,
+      anchor: null,
+      extent: 0.25,
+    },
+    {
+      name: "automatic navigation with both rows fully outside",
+      oldTop: 100,
+      targetTop: 120,
+      automatic: true,
+      anchor: null,
+      extent: 0,
+    },
+    {
+      name: "unchanged clipped selection",
+      oldTop: 75,
+      targetTop: 120,
+      unchanged: true,
+      anchor: "old",
+      extent: 15,
+    },
+  ])(
+    "$name",
+    ({
+      oldTop,
+      targetTop,
+      automatic,
+      folds,
+      dropsTarget,
+      unchanged,
+      anchor,
+      extent,
+    }) => {
+      const { list, old } = listWithRows(oldTop, targetTop);
+      old.setAttribute("data-scroll-anchor", "");
+      const rendered = new Set(
+        folds ? ["target"] : dropsTarget ? ["old"] : ["old", "target"],
+      );
+      const markerChanges = new MutationObserver(() => {});
+      markerChanges.observe(old, { attributeFilter: ["data-scroll-anchor"] });
+      expect(
+        captureSidebarScroll(
+          list,
+          unchanged ? "old" : "target",
+          !!automatic,
+          rendered,
+        ),
+      ).toBe(extent);
+      expect(
+        list.querySelector("[data-scroll-anchor]")?.getAttribute("data-tid") ??
+          null,
+      ).toBe(anchor);
+      if (anchor === "old") expect(markerChanges.takeRecords()).toEqual([]);
+      markerChanges.disconnect();
+    },
+  );
+
+  it("requests a full reveal on mount and when a selection first appears", () => {
+    expect(
+      captureSidebarScroll(null, "target", false, new Set(["target"])),
+    ).toBe(Infinity);
+    const { list, old } = listWithRows(0, 100);
+    old.remove();
+    expect(
+      captureSidebarScroll(list, "target", true, new Set(["target"])),
+    ).toBe(Infinity);
+    const target = list.querySelector('[data-tid="target"]')!;
+    target.classList.add("active");
+    expect(
+      captureSidebarScroll(list, "not-mounted", true, new Set(["not-mounted"])),
+    ).toBe(0);
+    target.classList.remove("active");
+    revealSidebarSelection(list, Infinity);
+    expect(list.scrollTop).toBe(0);
+  });
+
+  it.each([
+    { name: "clipped above", top: -20, minExtent: Infinity, writes: [80] },
+    {
+      name: "restore only the missing extent below",
+      top: 85,
+      minExtent: 15,
+      writes: [110],
+    },
+    {
+      name: "already showing the requested extent",
+      top: 75,
+      minExtent: 15,
+      writes: [],
+    },
+    {
+      name: "less than one device pixel missing",
+      top: -0.75,
+      minExtent: Infinity,
+      writes: [],
+    },
+    {
+      name: "row taller than the port",
+      top: -4,
+      minExtent: Infinity,
+      portHeight: 20,
+      writes: [],
+    },
+    { name: "no requested reveal", top: 100, minExtent: 0, writes: [] },
+  ])("$name", ({ top, minExtent, portHeight = 90, writes }) => {
+    const { list } = listWithRows(top, 0);
+    const measurePort = vi.fn(() => new DOMRect(0, 0, 100, portHeight));
+    list.getBoundingClientRect = measurePort;
+    list.scrollTop = 100;
+    const setScrollTop = vi.spyOn(list, "scrollTop", "set");
+    try {
+      revealSidebarSelection(list, minExtent);
+      expect(setScrollTop.mock.calls.flat()).toEqual(writes);
+      if (minExtent === 0) expect(measurePort).not.toHaveBeenCalled();
+    } finally {
+      setScrollTop.mockRestore();
+    }
+  });
+});
+
+describe("Sidebar scroll wiring", () => {
   const roots = ownedRoots();
+  const props = {
+    tasks: [task(1)],
+    tasksLoading: false,
+    activeTaskId: "1",
+    onSelectTask: vi.fn(),
+    onNewTask: vi.fn(),
+    getTaskHref: (id: string) => `/task/${id}`,
+  };
 
-  it("tracks the selected row from the bottom in oldest-first order", () => {
+  it("uses New Task as a null anchor only while the next commit renders it", () => {
     const root = roots.create();
-    const tasks = [task(2), task(3)];
-    const props = {
-      tasks,
-      tasksLoading: false,
-      activeTaskId: null,
-
-      onSelectTask: vi.fn(),
-      getTaskHref: (id: string) => `/task/${id}`,
-
-      ui: { sidebar: { order: "oldest_first", sort: "creation" } } as const,
+    const { tasks, ...sidebarProps } = props;
+    const store = new TaskStore();
+    const render = (updates: Partial<Parameters<typeof Sidebar>[0]> = {}) => {
+      roots.render(
+        withTaskLinks(
+          h(Sidebar, {
+            ...sidebarProps,
+            readInputDraft: () => "",
+            automaticSelection: false,
+            drawerOpen: false,
+            ...updates,
+          }),
+          { store, tasks: new Map(tasks.map((task) => [task.uuid, task])) },
+        ),
+        root,
+      );
     };
-    roots.render(sidebar(props), root);
-    const row = root.querySelector<HTMLElement>('[data-tid="2"]')!;
-    const scrollIntoView = vi.fn();
-    row.scrollIntoView = scrollIntoView;
+    render();
+    const list = root.querySelector(".sidebar-list")!;
+    const newTask = list.querySelector(".sidebar-new-task")!;
+    const selected = list.querySelector('[data-tid="1"]')!;
+    list.getBoundingClientRect = () => new DOMRect(0, 0, 100, 90);
+    newTask.getBoundingClientRect = () => new DOMRect(0, 0, 100, 30);
+    selected.getBoundingClientRect = () => new DOMRect(0, 30, 100, 30);
 
-    const selected = { ...props, activeTaskId: "2" };
-    roots.render(sidebar(selected), root);
-    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
-      block: "nearest",
-    });
-    scrollIntoView.mockClear();
+    render({ projectName: "Updated" });
+    expect(list.querySelector("[data-scroll-anchor]")).toBe(selected);
 
-    const addedAbove = [task(1), ...tasks];
-    roots.render(sidebar({ ...selected, tasks: addedAbove }), root);
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    render({ activeTaskId: null });
+    expect(list.querySelector("[data-scroll-anchor]")).toBe(newTask);
 
-    const addedBelow = [...addedAbove, task(4)];
-    roots.render(sidebar({ ...selected, tasks: addedBelow }), root);
-    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
-      block: "nearest",
-    });
+    render({ activeTaskId: null, onNewTask: undefined });
+    expect(list.querySelector("[data-scroll-anchor]")).toBeNull();
+    expect(newTask.hasAttribute("data-scroll-anchor")).toBe(false);
+  });
+
+  it("reveals on opening the drawer and on CSS reappearance without scrolling on ordinary updates", () => {
+    let deliverResize!: () => void;
+    const disconnect = vi.fn();
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        deliverResize = () => {
+          const contentRect = target.getBoundingClientRect();
+          this.callback([{ target, contentRect } as ResizeObserverEntry], this);
+        };
+      }
+      unobserve() {}
+      disconnect = disconnect;
+    };
+    try {
+      const root = roots.create();
+      let portHeight = 90;
+      const initialLayout = vi
+        .spyOn(Element.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: Element) {
+          return this.classList.contains("sidebar-list")
+            ? new DOMRect(0, 0, 100, portHeight)
+            : new DOMRect();
+        });
+      try {
+        roots.render(sidebar(props), root);
+      } finally {
+        initialLayout.mockRestore();
+      }
+      const list = root.querySelector<HTMLElement>(".sidebar-list")!;
+      const selected = list.querySelector(".active")!;
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 100, portHeight);
+      selected.getBoundingClientRect = () =>
+        new DOMRect(0, 120 - list.scrollTop, 100, 30);
+      deliverResize();
+      expect(list.scrollTop).toBe(0);
+
+      roots.render(sidebar({ ...props, projectName: "Closed" }), root);
+      expect(list.scrollTop).toBe(0);
+      roots.render(sidebar({ ...props, drawerOpen: true }), root);
+      expect(list.scrollTop).toBe(60);
+
+      list.scrollTop = 0;
+      roots.render(
+        sidebar({ ...props, drawerOpen: true, projectName: "Updated" }),
+        root,
+      );
+      expect(list.scrollTop).toBe(0);
+      portHeight = 100;
+      deliverResize();
+      expect(list.scrollTop).toBe(0);
+
+      portHeight = 0;
+      deliverResize();
+      expect(list.scrollTop).toBe(0);
+      portHeight = 100;
+      deliverResize();
+      expect(list.scrollTop).toBe(50);
+
+      list.scrollTop = 0;
+      roots.render(sidebar(props), root);
+      expect(list.scrollTop).toBe(0);
+      roots.render(sidebar({ ...props, drawerOpen: true }), root);
+      expect(list.scrollTop).toBe(50);
+
+      roots.render(null, root);
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
   });
 });
 
@@ -1089,23 +1379,6 @@ describe("Sidebar account strip", () => {
 
   it("places account usage and the login warning in the sidebar account strip", () => {
     const root = roots.create();
-    const scrollIntoView = Object.getOwnPropertyDescriptor(
-      Element.prototype,
-      "scrollIntoView",
-    );
-    Object.defineProperty(Element.prototype, "scrollIntoView", {
-      configurable: true,
-      value: () => {},
-    });
-    onTestFinished(() => {
-      if (scrollIntoView)
-        Object.defineProperty(
-          Element.prototype,
-          "scrollIntoView",
-          scrollIntoView,
-        );
-      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
-    });
     roots.render(
       sidebar({
         ...props,
@@ -1153,6 +1426,8 @@ describe("Sidebar draft indicators and tooltips", () => {
     roots.render(
       withTaskLinks(
         h(Sidebar, {
+          automaticSelection: false,
+          drawerOpen: false,
           tasksLoading: false,
           activeTaskId: null,
           readInputDraft,

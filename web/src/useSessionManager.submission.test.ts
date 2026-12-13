@@ -3584,6 +3584,67 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
+  it("marks only the render that applies a focus_hint selection as automatic", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    await act(() => {
+      for (const tid of [71, 72]) {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: activeSnapshot(tid),
+        });
+      }
+    });
+    testState.route.tid = "71";
+    expect((await renderManager()).automaticSelection).toBe(false);
+
+    testState.hidden = false;
+    connection.onControlMessage?.({
+      type: "focus_hint",
+      from_tid: 71,
+      to_tid: 72,
+    });
+    await flushAnimationFrames();
+    expect(testState.navigate).toHaveBeenCalledExactlyOnceWith(
+      "/source/project/task/72",
+    );
+    testState.route.tid = "72";
+    await commitRouteBeforePassiveEffects((committed) => {
+      expect(committed.automaticSelection).toBe(true);
+    });
+    expect((await renderManager()).automaticSelection).toBe(false);
+
+    for (const [from_tid, to_tid] of [
+      [72, 71],
+      [71, 72],
+    ] as const) {
+      connection.onControlMessage?.({ type: "focus_hint", from_tid, to_tid });
+    }
+    await flushAnimationFrames();
+    // A coalesced round trip applies the hint without changing the route ID.
+    await commitRouteBeforePassiveEffects((committed) => {
+      expect(committed.activeTaskId).toBe("72");
+      expect(committed.automaticSelection).toBe(true);
+    });
+    expect((await renderManager()).automaticSelection).toBe(false);
+
+    testState.route.tid = "71";
+    expect((await renderManager()).automaticSelection).toBe(false);
+    testState.route.tid = "72";
+    expect((await renderManager()).automaticSelection).toBe(false);
+
+    testState.navigate.mockClear();
+    connection.onControlMessage?.({
+      type: "focus_hint",
+      from_tid: 99,
+      to_tid: 71,
+    });
+    await flushAnimationFrames();
+    expect(testState.navigate).not.toHaveBeenCalled();
+    testState.route.tid = "71";
+    expect((await renderManager()).automaticSelection).toBe(false);
+  });
+
   it("routes an attached promotion while the workspace omits its project", async () => {
     await prepareCreatingDraft();
     const attached = (await renderManager()).draftView;
