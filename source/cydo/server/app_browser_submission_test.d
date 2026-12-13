@@ -1679,8 +1679,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	auto agent = new ClaudeCodeAgent;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		validateContinuationLaunch: &app.validateContinuationLaunch,
-		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
 		canReceiveAsk: (int tid) => true,

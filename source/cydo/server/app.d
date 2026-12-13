@@ -37,6 +37,8 @@ mixin SSLUseLib;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
+import cydo.server.task_settings : TaskSettings, TaskSettingsHost, changedTaskOverrides,
+	validateLiveOverrideChange, validateTemplateOverrides, validateUserTitle;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -58,7 +60,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
 	buildTaskTypesList,
-	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
+	buildTaskTypesListForProject, buildWorkspacesList;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
 	HistoryEventPipelineHost, LocalUserProvenance;
@@ -82,7 +84,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
-	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
+	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
@@ -92,7 +94,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 
 import cydo.agent.resolver : displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
@@ -101,28 +103,27 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
-import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
+	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort;
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, WorkspaceConfig, driverSupportsEffort;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, logDraftWrite, openDatabase;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
-import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
-import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	PromptTemplate, parsePromptTemplateText,
 	isInteractive, isUserFacingTask, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
-	resolveAgent, resolveModelClass, resolveSystemPromptSource;
+	resolveAgent, resolveModelClass;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -138,115 +139,6 @@ import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, Task
 import cydo.foundation.text.title : truncateTitle;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
 import cydo.workflow.workspace.worktree;
-private string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
-{
-	import std.traits : FieldNameTuple;
-
-	string[] changed;
-	foreach (field; FieldNameTuple!TaskOverrides)
-		if (__traits(getMember, current, field) != __traits(getMember, replacement, field))
-			changed ~= field;
-	return changed;
-}
-
-package(cydo.server) string validateLiveOverrideChange(string[] changed, bool supportsLive, bool submissionInFlight,
-	string driverDisplayName, string* errorField)
-{
-	import std.algorithm : filter, map;
-	import std.array : array;
-
-	auto restartFields = changed.filter!(field => field != "model_class" && field != "effort").array;
-	if (restartFields.length > 0)
-	{
-		*errorField = restartFields.length == 1 ? restartFields[0] : null;
-		return "End the task to change " ~ restartFields.map!taskOverrideLabel.join(", ");
-	}
-	*errorField = changed.length == 1 ? changed[0] : null;
-	if (!supportsLive)
-		return driverDisplayName ~ " can't switch models in a running session. End the task to change.";
-	if (submissionInFlight)
-		return betweenTurnsRejection;
-	*errorField = null;
-	return null;
-}
-
-package(cydo.server) string validateTaskOverrides(const ref CydoConfig config, const TaskData* td, TaskAgentName selected,
-	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
-	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
-{
-	import std.traits : FieldNameTuple;
-
-	string reject(string field, string reason)
-	{
-		if (errorField !is null)
-			*errorField = field;
-		return reason;
-	}
-
-	TaskOverrides privilegedChanges;
-	TaskOverrides sandboxChanges;
-	foreach (field; FieldNameTuple!TaskOverrides)
-	{
-		if (__traits(getMember, td.overrides, field) == __traits(getMember, replacement, field))
-			continue;
-		static if (field == "prompt_template" || field == "system_prompt_template")
-		{
-			static if (field == "prompt_template")
-				if (td.firstSubmissionAccepted)
-					return reject(field, "The first message template cannot change after the first message");
-			__traits(getMember, privilegedChanges, field) = __traits(getMember, replacement, field);
-		}
-		else static if (field == "allow_native_subagents")
-		{
-			if (!replacement.allow_native_subagents.isNull && replacement.allow_native_subagents.get
-				&& inherited.creatable_tasks.length > 0)
-				return reject(field, "Native subagents require a task type that cannot create tasks");
-		}
-		else static if (field == "effort")
-		{
-			if (!replacement.effort.isNull && replacement.effort.get.length > 0
-				&& !driverSupportsEffort(driver))
-				return reject(field, "The configured agent does not support effort");
-		}
-		else static if (field != "model_class")
-		{
-			__traits(getMember, sandboxChanges, field) = __traits(getMember, replacement, field);
-		}
-	}
-
-	string[] loosenedFields;
-	if (sandboxChanges != TaskOverrides.init)
-	{
-		try
-		{
-			auto policy = resolveTaskSandboxPolicy(config, selected.require(), td.workspace,
-				inherited, sandboxChanges, interactive, errorField);
-			loosenedFields = policy.loosenedFields;
-		}
-		catch (Exception e)
-			return e.msg;
-	}
-	auto error = privilegedTaskOverrideError(privilegedChanges, td.agentName, td.workspace,
-		resolveAllowPrivilegedTaskOverrides(config, selected.require(), td.workspace), loosenedFields, errorField: errorField);
-	if (error !is null)
-		return error;
-
-	try
-		validateTaskReadOnly(inherited.read_only, sandboxChanges.read_only, td.hasWorktree, td.ownsWorktree());
-	catch (Exception e)
-		return reject("read_only", e.msg);
-
-	static foreach (field; ["prompt_template", "system_prompt_template"])
-		if (!__traits(getMember, privilegedChanges, field).isNull)
-		{
-			try
-				validateTemplate(field);
-			catch (Exception e)
-				return reject(field, e.msg);
-		}
-	return null;
-}
-
 class App
 {
 	package(cydo.server) string configDir;
@@ -277,6 +169,7 @@ class App
 	package(cydo.server) string sharedTmpBase;
 	package(cydo.server) ClientHub clientHub;
 	package(cydo.server) DraftSync draftSync;
+	package(cydo.server) TaskSettings taskSettings;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) bool[int] liveModelWrites;
@@ -362,6 +255,15 @@ class App
 			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
 			replaceAskUserDraft: (tid, id, draft) => workflowTools.replaceAskUserDraft(tid, id, draft),
 			replacePermissionDraft: (tid, id, draft) => workflowTools.replacePermissionDraft(tid, id, draft),
+		));
+		taskSettings = new TaskSettings(TaskSettingsHost(
+			runtimeState: runtimeState,
+			taskAgent: td => taskAgent(td),
+			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
+			entryPointsForProject: path => taskTypeCatalog.getEntryPointsForProject(path),
+			promptSearchPath: path => taskTypeCatalog.promptSearchPath(path),
+			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
+			outputPath: td => taskPathResolver.outputPath(td),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
@@ -597,9 +499,9 @@ class App
 				loadTemplateText: &loadTemplateText,
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-			validateContinuationLaunch: &validateContinuationLaunch,
-			validateNewTaskPoolModel: &validateNewTaskPoolModel,
-			validateStoredTemplateOverrides: &validateStoredTemplateOverrides,
+			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
+			validateNewTaskPoolModel: (w, a, d) => taskSettings.validateNewTaskPoolModel(w, a, d),
+			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
 			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
 			taskCreationRefusal: &taskCreationRefusal,
 			unresolvedProjectRefusal: &unresolvedProjectRefusal,
@@ -2274,18 +2176,18 @@ class App
 			}
 			reconcileDraftAgentOverrides(nextAgent, carry);
 
-			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
+			taskSettings.validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
 			resolveCheckedTaskSandboxPolicy(config, &proposed, taskAgent(&proposed).name, *type, carry.kept,
 				types.isInteractive(entries, typeName), false, &errorField);
 			if (overrides.isNull && isPoolName(config, nextAgent))
 			{
-				auto error = validateModelOverrides(proposed.workspace, nextAgent, *type, carry.kept, false, &errorField);
+				auto error = taskSettings.validateModelOverrides(proposed.workspace, nextAgent, *type, carry.kept, false, &errorField);
 				if (error.length)
 					return DraftSelectionResult(error, errorField);
 			}
 			if (!overrides.isNull)
 			{
-				auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
+				auto error = taskSettings.validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
 				if (error.length)
 					return DraftSelectionResult(error, errorField);
 			}
@@ -2352,7 +2254,7 @@ class App
 			}
 
 			ModelSpec next;
-			auto error = validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
+			auto error = taskSettings.validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
 			if (error.length > 0)
 				return finishTaskWrite(ws, json, error, errorField);
 			if (td.agentSessionId.length)
@@ -2407,159 +2309,6 @@ class App
 		}, &rejectSwitch).except(&failFast).ignoreResult();
 	}
 
-	private void validateSettingsWorkspace(string workspace)
-	{
-		import std.algorithm : canFind;
-		enforce(workspace.length == 0 || config.workspaces.canFind!(ws => ws.name == workspace),
-			"Unknown workspace: " ~ workspace);
-	}
-
-	private string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
-		string description, string* errorField, ModelSpec* resolvedModel = null)
-	{
-		validateSettingsWorkspace(td.workspace);
-		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-		auto typeDef = types.byName(td.taskType);
-		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
-		auto ep = entryPoints.byName(td.entryPoint);
-		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
-		auto selected = taskAgent(td);
-		auto driver = selected.require().driver;
-		auto error = validateTaskOverrides(config, td, selected.name, def, replacement,
-			types.isInteractive(entryPoints, td.taskType), driver, (string field) {
-				auto output = taskPathResolver.outputPath(td);
-				if (field == "prompt_template")
-				{
-					auto source = resolvePromptSource(def, dirs,
-						ep is null ? null : ep.prompt_template, replacement.prompt_template);
-					renderPromptSource(def, description, source, output);
-				}
-				else
-				{
-					auto singletons = singletonsOfferedTo(types, entryPoints,
-						taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
-					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
-						isUserFacingTask(types, entryPoints, td.taskType, td.parentTid),
-						config.suggestions, output,
-						singletons: singletons, sourceOverride: replacement.system_prompt_template);
-				}
-			}, errorField);
-		if (error.length)
-			return error;
-		auto effortChanged = td.overrides.effort != replacement.effort;
-		auto modelChanged = td.overrides.model_class != replacement.model_class;
-		if (!effortChanged && !modelChanged && selected.name.state != TaskAgentState.unallocatedPool)
-			return null;
-
-		return validateModelOverrides(td.workspace, selected.name.stored, def, replacement,
-			effortChanged, errorField, resolvedModel);
-	}
-
-	private string validateModelOverrides(string workspace, string agentName, const TaskTypeDef def,
-		const TaskOverrides overrides, bool effortChanged,
-		string* errorField, ModelSpec* resolvedModel = null)
-	{
-		import std.algorithm : canFind;
-
-		const pool = isPoolName(config, agentName);
-		ModelSpec agreed;
-		foreach (index, member; agentMembers(config, agentName))
-		{
-			auto agent = runtimeState.tryAgentByName(member);
-			assert(agent !is null);
-			ModelSpec spec;
-			try
-				spec = TaskSessionRunner.resolveTaskModel(workspace, member, agent, def, overrides);
-			catch (Exception e)
-			{
-				if (!pool)
-					throw e;
-				*errorField = "model_class";
-				return "Pool member '" ~ member ~ "': " ~ e.msg;
-			}
-			auto levels = agent.effortLevels;
-			auto validationEffort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
-			if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
-			{
-				auto invalidEffort = "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
-				if (pool)
-				{
-					*errorField = "model_class";
-					return "Pool member '" ~ member ~ "': " ~ invalidEffort;
-				}
-				*errorField = effortChanged ? "effort" : "model_class";
-				return invalidEffort;
-			}
-			if (index == 0)
-				agreed = spec;
-			else if (agreed != spec)
-				agreed = ModelSpec.init;
-		}
-		if (resolvedModel !is null)
-			*resolvedModel = agreed;
-		return null;
-	}
-
-	package(cydo.server) TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
-	{
-		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
-			string agentName, string modelClass) {
-			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
-				agentName, runtimeState.tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
-		};
-	}
-
-	package(cydo.server) TaskSettingsDefaults resolveTaskSettingsDefaults(TaskTypeDef def, string edgeTemplate,
-		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs)
-	{
-		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
-		auto role = resolveSystemPromptSource(def, dirs).text;
-		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
-			runtimeState.describeModelClass(agentName, agent, modelClass), prompt, role);
-	}
-
-	private static TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, string workspace,
-		string agentName, const TaskTypeDef def, bool interactive, string modelClass, ModelSpec spec,
-		string prompt, string role)
-	{
-		import std.conv : to;
-
-		TaskSettingsDefaults result;
-		agentName = viewAgentName(config, agentName);
-		auto configured = resolveConfiguredAgent(config, agentName);
-		result.model_class = modelClass is null ? "" : modelClass;
-		result.model = spec.model is null ? "" : spec.model;
-		result.effort = spec.effort is null ? "" : spec.effort;
-		result.supports_effort = driverSupportsEffort(configured.driver);
-		auto policy = resolveTaskSandboxPolicy(config, agentName, workspace, def,
-			TaskOverrides.init, interactive);
-		result.read_only = policy.readOnly;
-		result.allow_native_subagents = def.allow_native_subagents;
-		result.native_subagents_permitted = def.creatable_tasks.length == 0;
-		result.unsandboxed_command_execution = to!string(policy.verdict);
-		result.allow_privileged_overrides = resolveAllowPrivilegedTaskOverrides(config, agentName, workspace);
-
-		const SandboxConfig defaultWorkspaceSandbox;
-		const(SandboxConfig)* workspaceSandbox = &defaultWorkspaceSandbox;
-		foreach (ref candidate; config.workspaces)
-			if (candidate.name == workspace)
-			{
-				workspaceSandbox = &candidate.sandbox;
-				break;
-			}
-		ResolvedSandbox isolation;
-		resolveIsolationFlags(isolation, config.sandbox, configured.config.sandbox,
-			*workspaceSandbox, TaskIsolationOverrides.init);
-		result.isolate_filesystem = isolation.isolate_filesystem;
-		result.isolate_processes = isolation.isolate_processes;
-		result.isolate_environment = isolation.isolate_environment;
-		result.prompt_template = prompt is null ? "" : prompt;
-		if (role !is null)
-			result.system_prompt_template = role;
-		return result;
-	}
-
 	private void handleRequestTaskSettingsMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		try
@@ -2573,7 +2322,7 @@ class App
 			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 			auto ep = entryPoints.byName(td.entryPoint);
 			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
-			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
+			auto defaults = taskSettings.resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
 				taskTypeCatalog.promptSearchPath(td.projectPath));
 			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
@@ -2591,7 +2340,7 @@ class App
 		{
 			auto td = json.tid in tasks;
 			enforce(td !is null, "Task does not exist");
-			validateSettingsWorkspace(td.workspace);
+			taskSettings.validateSettingsWorkspace(td.workspace);
 			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 			auto ep = entryPoints.byName(td.entryPoint);
 			auto description = jsonParse!string(json.content.json);
@@ -2704,11 +2453,11 @@ class App
 			auto error = validateAgentChange(td, json.agent_name);
 			if (error.length)
 				return finishTaskWrite(ws, json, error, "agent");
-			validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
+			taskSettings.validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
 			if (pool)
 			{
 				string errorField;
-				error = validateModelOverrides(td.workspace, json.agent_name, *type, td.overrides, false, &errorField);
+				error = taskSettings.validateModelOverrides(td.workspace, json.agent_name, *type, td.overrides, false, &errorField);
 				if (error.length)
 					return finishTaskWrite(ws, json, error, errorField);
 			}
@@ -2932,7 +2681,7 @@ class App
 		{
 			try
 			{
-				validateSettingsWorkspace(json.workspace);
+				taskSettings.validateSettingsWorkspace(json.workspace);
 				errorField = "agent";
 				auto type = taskTypeCatalog.getTaskTypesForProject(projectPath).byName(ep.resolvedType);
 				assert(type !is null);
@@ -2953,7 +2702,7 @@ class App
 					proposed.agentName = agentName;
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
-					error = validateOverridesForTask(&proposed, json.overrides, extractContentText(blocks), &errorField);
+					error = taskSettings.validateOverridesForTask(&proposed, json.overrides, extractContentText(blocks), &errorField);
 				}
 			}
 			catch (Exception e)
@@ -3029,7 +2778,7 @@ class App
 		auto type = taskTypeCatalog.getTaskTypesForProject(spec.projectPath).byName(ep.resolvedType);
 		assert(type !is null);
 		auto agent = resolveTaskAgentPolicy(config, type, spec.workspace).entryDefault(config, ep.name);
-		validateNewTaskPoolModel(spec.workspace, agent, *type);
+		taskSettings.validateNewTaskPoolModel(spec.workspace, agent, *type);
 		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep);
 		auto task = &tasks[tid];
 		task.title = spec.title;
@@ -3088,7 +2837,7 @@ class App
 		try
 		{
 			agentName = resolveTaskAgentPolicy(config, typeDef, workspace).entryDefault(config, ep.name);
-			validateNewTaskPoolModel(workspace, agentName, *typeDef);
+			taskSettings.validateNewTaskPoolModel(workspace, agentName, *typeDef);
 			prompt = readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
 		}
 		catch (Exception e)
@@ -3210,60 +2959,10 @@ class App
 		});
 	}
 
-	package(cydo.server) void validateNewTaskPoolModel(string workspace, string agentName, const TaskTypeDef destination)
-	{
-		if (isPoolName(config, agentName))
-		{
-			string errorField;
-			auto error = validateModelOverrides(workspace, agentName, destination, TaskOverrides.init, false, &errorField);
-			enforce(!error.length, error);
-		}
-	}
-
-	package(cydo.server) void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
-		const TaskOverrides overrides)
-	{
-		if (overrides != TaskOverrides.init)
-		{
-			auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
-			auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
-			// Carry has already checked the stored template before parsing it.
-			resolveCheckedTaskSandboxPolicy(config, task, taskAgent(task).name, destination, overrides,
-				types.isInteractive(entries, destination.name), false);
-		}
-		if (isPoolName(config, task.agentName))
-		{
-			string errorField;
-			auto error = validateModelOverrides(task.workspace, task.agentName, destination, overrides, false, &errorField);
-			enforce(!error.length, error);
-		}
-	}
-
-	package(cydo.server) void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
-	{
-		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, taskAgent(td).name.require());
-	}
-
-	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
-		bool usesPromptTemplate, string candidate, string* errorField = null)
-	{
-		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
-			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace), errorField);
-	}
-
-	private static void validateTemplateOverrides(const TaskOverrides overrides, bool usesPromptTemplate,
-		string agentName, string workspace, lazy bool allowed, string* errorField = null)
-	{
-		auto error = privilegedTaskOverrideError(overrides, agentName, workspace, allowed,
-			usesPromptTemplate: usesPromptTemplate, errorField: errorField);
-		if (error !is null)
-			throw new PrivilegedTaskOverrideRefusal(error);
-	}
-
 	private string renderFirstMessageTemplate(TaskData* td, TaskTypeDef* typeDef,
 		string textContent, string epTemplate, string* templateText = null)
 	{
-		validateStoredTemplateOverrides(td, TaskOverrides(prompt_template: td.overrides.prompt_template), true);
+		taskSettings.validateStoredTemplateOverrides(td, TaskOverrides(prompt_template: td.overrides.prompt_template), true);
 		if (typeDef is null && td.overrides.prompt_template.isNull)
 			return textContent;
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
@@ -4216,24 +3915,6 @@ class App
 		archiveManager.handleSetArchived(ws, json.tid, archived);
 	}
 
-	package(cydo.server) static string validateUserTitle(string title, bool isDraft, out string trimmed) pure
-	{
-		import std.algorithm : any;
-		import std.range : walkLength;
-		import std.utf : byDchar;
-
-		// Unicode Cc (C0 and C1), Zl (line separator), and Zp (paragraph separator).
-		if (title.byDchar.any!(c => c <= 0x1F || (c >= 0x7F && c <= 0x9F)
-			|| c == '\u2028' || c == '\u2029'))
-			return "Title must be a single line without control characters";
-		trimmed = title.strip();
-		if (!isDraft && trimmed.length == 0)
-			return "Title cannot be empty after a task has started";
-		if (trimmed.byDchar.walkLength >= 200)
-			return "Title must be under 200 characters";
-		return null;
-	}
-
 	package(cydo.server) void handleSetTaskTitleMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -4611,7 +4292,7 @@ class App
 
 		auto overrides = TaskOverrides(system_prompt_template: sourceOverride);
 		if (live is null)
-			validateStoredTemplateOverrides(td, overrides, false);
+			taskSettings.validateStoredTemplateOverrides(td, overrides, false);
 		else
 			validateTemplateOverrides(overrides, false, live.agentName, td.workspace,
 				live.allowPrivilegedTaskOverrides);
@@ -6944,7 +6625,7 @@ class App
 	{
 		auto types = taskTypeCatalog.getTaskTypesForProject(projectPath);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(projectPath);
-		auto settings = resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath));
+		auto settings = taskSettings.resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath));
 		string[] errors;
 		auto snapshot = projectPath.length
 			? buildTaskTypesListForProject(projectPath, types, entryPoints, workspace, config, errors, settings)

@@ -1001,8 +1001,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	));
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
-		validateContinuationLaunch: &app.validateContinuationLaunch,
-		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
 		getTask: &getTask,
 		permissionSettings: &app.permissionSettings,
 		sendPermissionPrompt: (int id, const PendingPermission pending) {
@@ -1181,8 +1181,8 @@ unittest
 		string diagnostic;
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			canReceiveAsk: (int tid) => true,
-			validateContinuationLaunch: &app.validateContinuationLaunch,
-			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+			validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
+			validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
 			getTask: (int id) => id in app.tasks,
 			persistTaskType: &store.setTaskType,
 			persistTaskOverrides: (int id, TaskOverrides overrides) {

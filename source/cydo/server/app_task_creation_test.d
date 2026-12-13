@@ -1386,7 +1386,7 @@ unittest
 	TaskSettingsDefaults defaultsFor(string agentName)
 	{
 		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
-		return fixture.app.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
+		return fixture.app.taskSettings.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
 			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
 			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.runtimeState.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
 	}
@@ -1418,7 +1418,7 @@ unittest
 	string[] agentErrors;
 	auto projectSnapshot = jsonParse!ProjectTaskTypesListMessage(buildTaskTypesListForProject(
 		projectPath, taskTypes, entryPoints, "create", *config, agentErrors,
-		fixture.app.resolveSnapshotSettings(dirs)));
+		fixture.app.taskSettings.resolveSnapshotSettings(dirs)));
 	import std.algorithm : find;
 	auto isolated = projectSnapshot.entry_points.find!(ep => ep.name == "isolated");
 	assert(isolated.length > 0 && isolated[0].allowed_agents == ["copilot"]);
@@ -2102,8 +2102,8 @@ unittest
 	caller.taskType = "direct_test";
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
-		validateContinuationLaunch: &fixture.app.validateContinuationLaunch,
-		validateStoredTemplateOverrides: &fixture.app.validateStoredTemplateOverrides,
+		validateContinuationLaunch: &fixture.app.taskSettings.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &fixture.app.taskSettings.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
 		taskTypesForProject: &fixture.app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,

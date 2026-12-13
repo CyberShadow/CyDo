@@ -1129,8 +1129,8 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			canReceiveAsk: (int tid) => true,
-			validateContinuationLaunch: &app.validateContinuationLaunch,
-			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+			validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
+			validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 			broadcastFocusHint: (int fromTid, int toTid) {
 				focusHints ~= [fromTid, toTid];

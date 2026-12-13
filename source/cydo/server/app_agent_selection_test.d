@@ -1117,7 +1117,7 @@ EOS");
 		name => agentMembers(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		validateContinuationLaunch: &app.validateContinuationLaunch,
+		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 	));
 
@@ -1359,7 +1359,7 @@ EOS");
 	// Validate the real workflow request against this App's config before launch.
 	import std.conv : to;
 	auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		validateNewTaskPoolModel: &app.validateNewTaskPoolModel,
+		validateNewTaskPoolModel: &app.taskSettings.validateNewTaskPoolModel,
 		getTask: (int tid) => tid in app.tasks,
 		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 		resolveTaskAgent: (DjinjaTemplate template_, string parent, string workspace) =>
