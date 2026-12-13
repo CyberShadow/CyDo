@@ -100,6 +100,7 @@ const MockConnection = vi.hoisted(
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
+      readonly resumeTask = vi.fn<Connection["resumeTask"]>(() => true);
       readonly requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
 
       connect() {
@@ -276,6 +277,70 @@ describe("task event batches", () => {
     frames.clear();
     restoreDocumentHidden();
     vi.unstubAllGlobals();
+  });
+
+  it("reports a correlated Resume error and waits for server task state", async () => {
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: taskListEntry({
+          tid,
+          child_count: 0,
+          browse_only: false,
+          alive: false,
+          resumable: true,
+          input_state: "stopped",
+          agent_bound: true,
+          isProcessing: false,
+          status: "waiting",
+        }),
+      });
+    });
+    const task = currentTask();
+    await act(() => {
+      manager.resume(task.uuid);
+    });
+    expect(connection.resumeTask).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      expect.any(String),
+    );
+    expect(currentTask()).toBe(task);
+    const correlation_id = connection.resumeTask.mock.calls[0]![1];
+    await act(() => {
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id,
+        error: "Agent startup failed",
+      });
+    });
+    expect(manager.serverError).toEqual({
+      tid,
+      message: "Agent startup failed",
+    });
+    expect(currentTask()).toBe(task);
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: taskListEntry({
+          tid,
+          child_count: 0,
+          browse_only: false,
+          alive: true,
+          resumable: false,
+          input_state: "ready",
+          agent_bound: true,
+          isProcessing: false,
+          status: "alive",
+        }),
+      });
+    });
+    expect(currentTask()).toMatchObject({
+      alive: true,
+      resumable: false,
+      status: "alive",
+    });
   });
 
   describe("sidebar projection", () => {

@@ -437,11 +437,11 @@ unittest
 		return resolve(state);
 	}, ProcessState.Dead);
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "resume", tid: tid)));
+	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
+	app.handleWsMessage(fixture.socket, toJson(request));
 	drainNextTicks();
 
-	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(error.tid == tid && error.message == outsideWorkspaceReason);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request, outsideWorkspaceReason);
 	assert(task.status == TaskStatus.completed && task.needsAttention);
 	assert(launches == 0 && !task.processQueue.alivePending && task.turns.quiescent);
 	auto row = app.persistence.loadTasks()[0];
@@ -3047,7 +3047,7 @@ unittest
 				auto reason = decision.refusal.get.kind == K.unsupported
 					? "This task does not support " ~ command : decision.refusal.get.reason;
 				bool found;
-				auto correlatedWrite = action == A.draft || action == A.configure
+				auto correlatedWrite = action == A.draft || action == A.configure || action == A.resume
 					|| command == "set_task_title" || command == "set_ask_user_draft"
 					|| command == "set_permission_draft";
 				foreach (payload; fixture.socket.sent)

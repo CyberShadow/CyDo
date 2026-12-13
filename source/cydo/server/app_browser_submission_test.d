@@ -3005,7 +3005,7 @@ unittest
 					&& rejection.correlation_id == nonce && rejection.reason == reason
 					&& rejection.kind == BrowserSubmissionRejectionKind.validation, reply);
 				break;
-			case "set_task_overrides":
+			case "resume", "set_task_overrides":
 				assertTaskWriteResult(reply, request, reason);
 				break;
 			default:

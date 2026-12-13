@@ -1566,6 +1566,7 @@ enum WsRequestType : string
 	@WireSemantics(`Use a fresh canonical lowercase non-nil correlation_id UUID for a new submission. Replays are deduplicated by nonce.`)
 	@WireSemantics("An effectively paused task bypasses the history queue. A submission leaving the queue checks effective pause again. After nonce validation and deduplication, a new paused submission gets cydo/submission_rejected with kind validation and reason Task is paused. The origin and other subscribers receive the rejection. The refusal leaves the nonce reusable after unpause.")
 	message = "message",
+	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session. Refusals and startup failures return an error.")
 	resume = "resume",
 	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
 	pause = "pause",
@@ -1577,8 +1578,10 @@ enum WsRequestType : string
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
 	background_tool_call = "background_tool_call",
 	compact_task = "compact_task",
+	@WireSemantics("End cancels queued user wakes from Resume and browser submissions. Plain End allows a claimed turn to reach its result before closing.")
 	close_stdin = "close_stdin",
 	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
+	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
 	kill = "kill",
 	dismiss_attention = "dismiss_attention",
 	fork_task = "fork_task",
@@ -1656,7 +1659,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For an effectively paused task, interrupt, close_stdin, resume, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived and compact_task return error with message Task is paused. Message, Undo and override writes have their own refusal replies.")
+@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived and compact_task return error with message Task is paused. Message, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error.")
 @WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {

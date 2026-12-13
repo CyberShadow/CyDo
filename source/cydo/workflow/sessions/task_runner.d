@@ -791,6 +791,7 @@ class TaskSessionRunner
 		SessionConfig sessionConfig;
 		bool[TaskResource] reportedUnmappedResourceViolations;
 		Object resourceDiagnosticScope;
+		Promise!void startup;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -1165,22 +1166,40 @@ class TaskSessionRunner
 			return write(session);
 		}
 
-		Promise!void enqueue()
+		if (queue.taskDeleted)
+			return refuse(new TaskWakeFailed(new Exception("Task not found")));
+		return queue.requestAlive(&grant, onRejected, owner !is null,
+			userReopen ? Nullable!ulong(generation) : Nullable!ulong.init);
+	}
+
+	Promise!void startTask(int tid, void delegate() onGrant = null, bool userReopen = false)
+	{
+		Promise!void awaitStartup(AgentSession session)
 		{
-			if (queue.taskDeleted)
-				return refuse(new TaskWakeFailed(new Exception("Task not found")));
-			if (task.treeKillGeneration != generation)
-				return refuse(new SessionSubmissionCancelled("Task was killed"));
-			return queue.requestAlive(&grant, onRejected, owner !is null,
-				userReopen ? Nullable!ulong(generation) : Nullable!ulong.init);
+			if (session.inputState != InputState.starting)
+				return resolve();
+			auto binding = &sessions_[tid];
+			if (binding.startup is null)
+				binding.startup = new Promise!void;
+			return binding.startup;
 		}
 
-		// A refused Alive transition drains the queue. Let fenced wakes settle
-		// before enqueuing a user reopen so it cannot be drained with them.
-		if (task.treeKilled)
-			if (auto pending = queue.lastPendingWake())
-				return pending.then(&enqueue, (Exception) => enqueue());
-		return enqueue();
+		if (!requireTask(tid, "Start requires an existing task").treeKilled)
+			if (auto session = writableSession(tid))
+				return awaitStartup(session);
+		return wakeSession(tid, (AgentSession session) {
+			auto startup = awaitStartup(session);
+			if (onGrant !is null)
+				onGrant();
+			return startup;
+		}, userReopen: userReopen);
+	}
+
+	private static string startupExitReason(AgentSession session, string stderr)
+	{
+		auto failure = session.execFailure;
+		return failure.isNull ? failureNote(session.startupFailure, failureNote(stderr, "Session exited during startup"))
+			: execFailureMessage(failure.get);
 	}
 
 	private void publishMappedSessionHistoryOperations(int tid, AgentSession session)
@@ -1542,10 +1561,13 @@ class TaskSessionRunner
 		}
 	}
 
-	private void removeSession(int tid, bool resourcesReleased = false)
+	private void removeSession(int tid, bool resourcesReleased = false, string startupStderr = null)
 	{
 		scope(exit) completeSessionDrain();
 		auto binding = sessions_[tid];
+		scope (exit)
+			if (binding.startup !is null)
+				binding.startup.reject(new SessionSubmissionCancelled(startupExitReason(binding.session, startupStderr)));
 		auto task = host_.getTask(tid);
 		const publish = !host_.shuttingDown() && task !is null;
 		auto previous = publish ? admitTask(*task).capabilities : TaskCapabilities.init;
@@ -1926,7 +1948,7 @@ class TaskSessionRunner
 		}
 	}
 
-	enum KillAction { none, killProcess, terminateStartup, settleDiskExit, closeForkSource, failWithoutProcess }
+	enum KillAction { none, killProcess, terminateStartup, settleDiskExit, closeForkSource, failWithoutProcess, cancelQueuedWake }
 
 	struct KillPlan
 	{
@@ -1947,6 +1969,8 @@ class TaskSessionRunner
 			return KillPlan.init;
 
 		const tid = task.tid;
+		const cancelWake = task.currentUserWakePending
+			? KillAction.cancelQueuedWake : KillAction.none;
 		if (session !is null)
 		{
 			const held = session.frozen;
@@ -1959,12 +1983,12 @@ class TaskSessionRunner
 			if (held)
 				return KillPlan(KillAction.killProcess, task.paused);
 			if (task.sessionKilled || !stopSupported)
-				return KillPlan.init;
+				return KillPlan(cancelWake);
 			if (session.canKill)
 				return KillPlan(KillAction.killProcess);
 			if (canWrite(tid, session))
 				return KillPlan(KillAction.terminateStartup);
-			return KillPlan.init;
+			return KillPlan(cancelWake);
 		}
 
 		if (tid in pendingDiskExits_)
@@ -1972,10 +1996,10 @@ class TaskSessionRunner
 		if (subtree && pauseStatus(task.status))
 			return KillPlan(KillAction.failWithoutProcess, task.paused);
 		if (auto operation = tid in forkSourceOperations_)
-			return KillPlan((*operation).acceptsClose ? KillAction.closeForkSource : KillAction.none, task.paused);
+			return KillPlan((*operation).acceptsClose ? KillAction.closeForkSource : cancelWake, task.paused);
 		if (pauseStatus(task.status) && !task.processQueue.deadPending)
 			return KillPlan(KillAction.failWithoutProcess, task.paused);
-		return KillPlan(KillAction.none, task.paused);
+		return KillPlan(cancelWake, task.paused);
 	}
 
 	version (unittest) bool taskCanKill(int tid)
@@ -2310,12 +2334,25 @@ public:
 	void requestTaskEnd(int tid)
 	{
 		auto task = requireTask(tid, "End requires a live task");
-		if (writableSession(tid) is null || host_.shuttingDown() || task.turns.endRequested)
+		if (host_.shuttingDown() || task.turns.endRequested)
 		{
 			endTask(tid);
 			return;
 		}
+
+		auto queue = task.processQueue;
+		if (writableSession(tid) is null)
+		{
+			if (sessionForTask(tid) !is null && queue.mergePendingDeadIntent(task.sessionIncarnation,
+				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
+				task.exitRequested = true;
+			if (queue.supersedeQueuedUserWakes() && !queue.alivePending)
+				queue.requestDead(null, false).ignoreResult();
+			return;
+		}
+
 		task.turns.requestEnd();
+		queue.supersedeQueuedUserWakes();
 		if (auto routes = tid in resourceSessions_)
 			foreach (child; (*routes).keys)
 				publishInputDependentRoute(tid, child);
@@ -2326,15 +2363,21 @@ public:
 
 	void endTask(int tid)
 	{
+		auto task = requireTask(tid, "End requires an existing task");
 		if (auto session = sessionForTask(tid))
 		{
-			auto task = requireTask(tid, "Mapped task must exist");
 			if (task.processQueue.mergePendingDeadIntent(task.sessionIncarnation,
 				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
 				task.exitRequested = true;
 			else if (!task.ending && !session.inputClosed)
+			{
 				requestDead(tid, userEnd: true).ignoreResult();
+				return;
+			}
+			task.processQueue.supersedeQueuedWakes();
 		}
+		else if (task.processQueue.alivePending)
+			requestDead(tid, userEnd: true).ignoreResult();
 	}
 
 	private static bool pauseStatus(TaskStatus status)
@@ -2529,7 +2572,10 @@ public:
 			try
 				session.signalScopeKill();
 			catch (Exception e)
+			{
+				task.processQueue.supersedeQueuedWakes();
 				return e.msg;
+			}
 		}
 		if (plan.clearsPause)
 			setTaskPaused(task, false);
@@ -2549,9 +2595,12 @@ public:
 				endSessionToolCalls(tid, session);
 			break;
 		case KillAction.settleDiskExit:
+			if (task.processQueue.alivePending)
+				requestDead(tid).ignoreResult();
 			settlePendingExit(tid);
 			break;
 		case KillAction.closeForkSource:
+			task.processQueue.supersedeQueuedWakes();
 			forkSourceOperations_[tid].closeByUser();
 			break;
 		case KillAction.failWithoutProcess:
@@ -2559,6 +2608,12 @@ public:
 				(*operation).closeStdin();
 			requestDead(tid).ignoreResult();
 			settleFailedOutcome(tid, "Killed by the user", "Task killed");
+			break;
+		case KillAction.cancelQueuedWake:
+			if (session is null)
+				requestDead(tid).ignoreResult();
+			else
+				task.processQueue.supersedeQueuedWakes();
 			break;
 		case KillAction.none:
 			break;
@@ -3245,9 +3300,20 @@ public:
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
 		session.onInputStateChanged = () {
+			auto binding = tid in sessions_;
+			if (binding is null || binding.session !is session)
+				return;
 			auto task = host_.getTask(tid);
-			if (task !is null && sessionForTask(tid) is session && !task.sessionEndPending)
-				host_.publishTaskSnapshot(tid);
+			if (task is null || task.sessionEndPending)
+				return;
+			host_.publishTaskSnapshot(tid);
+			if (binding.startup !is null && session.inputState != InputState.starting
+				&& !session.inputClosed)
+			{
+				auto startup = binding.startup;
+				binding.startup = null;
+				startup.fulfill();
+			}
 		};
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
@@ -3659,7 +3725,7 @@ public:
 				scope(failure)
 				{
 					host_.stopJsonlWatch(tid);
-					removeSession(tid, resourcesReleased: true);
+					removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 				}
 				auto historyResolution = host_.ensureHistoryLoadedForExit(tid);
 				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
@@ -3672,7 +3738,7 @@ public:
 				if (current !is null)
 					reconcileExitHistory();
 				host_.stopJsonlWatch(tid);
-				removeSession(tid, resourcesReleased: true);
+				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
@@ -3711,7 +3777,7 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				removeSession(tid, resourcesReleased: true);
+				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 				return;
 			}
 
@@ -3721,7 +3787,7 @@ public:
 			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
-			removeSession(tid, resourcesReleased: true);
+			removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 			current = host_.getTask(tid);
 			if (current is null)
 				return;
@@ -3963,7 +4029,8 @@ public:
 			return reject!ProcessState(new Exception("Task not found"));
 		if (td.processQueue.deadPending)
 			return resolve(ProcessState.Alive);
-		if (td.treeKilled && !td.processQueue.allowsTreeReopen(td.treeKillGeneration))
+		// Older goals can still be draining when a current user wake authorizes reopening.
+		if (td.treeKilled && !td.currentUserWakePending)
 			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task was killed"));
 		if (host_.shuttingDown())
 			return reject!ProcessState(new Exception("Shutting down"));
@@ -7974,6 +8041,12 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	void delegate(string) nativeSessionStarted;
 	void delegate() workerSpawned, reaped;
 
+	bool starting;
+	override @property InputState inputState()
+	{
+		return starting ? InputState.starting : super.inputState;
+	}
+
 	override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId, bool isContextBootstrap, string nativeSubmissionUuid,
 		MessageSource source) { assert(false, "unexpected submission"); }
@@ -9513,7 +9586,9 @@ unittest
 	fixture.exit();
 	foreach (attempt; 2 .. 4)
 	{
-		fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
+		auto session = fixture.agent.sessions[$ - 1];
+		session.starting = true;
+		session.failureAtExit = "Resume handshake disconnected";
 		fixture.exit();
 		assert(fixture.task.status == TaskStatus.alive && fixture.task.memoryKillResumes == attempt);
 		assert(fixture.agent.sessions.length == attempt + 1 && fixture.nudges.length == 0);
@@ -9522,6 +9597,7 @@ unittest
 		assert(fixture.diagnostics[$ - 1].canFind("resumed automatically (" ~ attempt.to!string ~ " of 3)"));
 	}
 
+	fixture.agent.sessions[$ - 1].starting = true;
 	fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
 	fixture.exit();
 	assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 3);

@@ -401,8 +401,13 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	bool surviveStdinClose;
 	@property bool toolCallsSurviveStdinClose() { return surviveStdinClose; }
 	@property bool inputClosed() { return closed_ || !alive_; }
-	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
-	@property void onInputStateChanged(void delegate() callback) {}
+	bool starting;
+	void delegate() inputStateChanged;
+	@property InputState inputState()
+	{
+		return starting ? InputState.starting : inputClosed ? InputState.busy : InputState.ready;
+	}
+	@property void onInputStateChanged(void delegate() callback) { inputStateChanged = callback; }
 	@property bool alive() { return alive_; }
 }
 
@@ -2542,9 +2547,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto other = new TestWebSocket;
 				scope (exit) other.disconnectIfConnected("test complete", DisconnectType.requested);
 				app.handleWsMessage(other, wire);
-				assert(task.processQueue.deadPending);
-				// Wake rejection reports immediately when the queued grant is consumed.
-				while (task.processQueue.alivePending)
+				assert(task.processQueue.deadPending && !task.processQueue.alivePending);
+				// The superseded wake reports its rejection when the queued grant is consumed.
+				while (submissionRejectionCount(fixture.socket.sent) == 0)
 					drainSubmissionTick();
 				assert(old.sendCalls == 1);
 				assertBrowserRejection(fixture.socket, nonce, createdTid, BrowserSubmissionRejectionKind.session_ended);
@@ -2632,8 +2637,16 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					end();
 				old.deliverServerExit(0);
 				drainNextTicks();
-				assert(submissionRejectionCount(fixture.socket.sent) == 0,
-					"Duplicate End cancelled a submission queued behind the existing Dead");
+				if (scenario.endsWith("duplicate"))
+				{
+					assertBrowserRejection(fixture.socket, nonce, createdTid,
+						BrowserSubmissionRejectionKind.session_ended);
+					assert(submissionRejectionCount(fixture.socket.sent) == 1);
+					assert(latestSession is old && runner.sessionForTask(createdTid) is null);
+					assert(nonce !in task.recentNonces && !task.processQueue.alivePending);
+					break;
+				}
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
 				assert(latestSession !is old && latestSession.sendCalls == 1 && latestSession.closes == 0,
 					"Successor must receive the queued submission and remain open");
 				latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -3285,6 +3298,107 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(task.processQueue.alivePending);
 		}
 
+		if (scenario.startsWith("Resume refuses after superseding "))
+		{
+			auto app = fixture.app;
+			assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
+			app.runtimeState.testConfig.suggestions = false;
+			runner.endTask(createdTid);
+			drainNextTicks();
+			assert(runner.sessionForTask(createdTid) is old && task.processQueue.deadPending);
+			enum nonce = "00000000-0000-4000-8000-000000000106";
+			submit(nonce);
+			assert(task.processQueue.alivePending);
+			if (scenario.endsWith("End"))
+				app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+			else
+			{
+				if (scenario.endsWith("reaped Kill"))
+				{
+					old.reapedForTest = true;
+					old.reapedHandler();
+				}
+				app.handleKillMsg(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				assert(old.stops == (old.reapedForTest ? 0 : 1));
+			}
+			auto resumeRequest = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-supersession");
+			auto before = fixture.socket.sent.length;
+			app.handleResumeMsg(fixture.socket, resumeRequest);
+			assert(runner.sessionForTask(createdTid) is old);
+			old.deliverServerExit(0);
+			drainNextTicks();
+			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+			assert(replies.length == 1, scenario);
+			assertTaskWriteResult(replies[0], resumeRequest, "This task has no saved session to resume");
+			assertBrowserRejection(tab, nonce, createdTid, BrowserSubmissionRejectionKind.session_ended);
+			assert(latestSession is old && runner.sessionForTask(createdTid) is null && task.status != TaskStatus.alive);
+			assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
+			return;
+		}
+
+		if (scenario == "Resume joins behind retiring session" || scenario == "End cancels Resumes behind mapped exit"
+			|| scenario == "Kill cancels Resumes after reap")
+		{
+			auto app = fixture.app;
+			app.runtimeState.testConfig.suggestions = false;
+			runner.endTask(createdTid);
+			drainNextTicks();
+			assert(runner.sessionForTask(createdTid) is old && task.processQueue.deadPending);
+			auto before = fixture.socket.sent.length;
+			auto first = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-first");
+			if (scenario == "Resume joins behind retiring session")
+			{
+				assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
+				submit();
+				assert(task.processQueue.alivePending);
+				app.handleResumeMsg(fixture.socket, first);
+				assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+				assert(replies.length == 1 && latestSession !is old && latestSession.sendCalls == 1);
+				assertTaskWriteResult(replies[0], first);
+				return;
+			}
+
+			task.agentSessionId = "retired-owner-session";
+			auto second = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-second");
+			app.handleResumeMsg(fixture.socket, first);
+			app.handleResumeMsg(fixture.socket, second);
+			assert(task.processQueue.alivePending);
+			auto beforeStop = tab.sent.length;
+			if (scenario == "Kill cancels Resumes after reap")
+			{
+				old.reapedForTest = true;
+				old.reapedHandler();
+				app.handleKillMsg(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				assert(!task.sessionKilled && old.stops == 0);
+			}
+			else
+				app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+			old.deliverServerExit(0);
+			drainNextTicks();
+			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+			assert(replies.length == 2);
+			assertTaskWriteResult(replies[0], first, "superseded by a later end of the session");
+			assertTaskWriteResult(replies[1], second, "superseded by a later end of the session");
+			assert(latestSession is old && runner.sessionForTask(createdTid) is null && task.status == TaskStatus.completed);
+			foreach (frame; tab.sent[beforeStop .. $])
+				if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+					assert(jsonParse!TaskUpdatedMessage(frame).task.status != "alive");
+			foreach (row; app.persistence.loadTasks())
+				if (row.tid == createdTid)
+					assert(row.status == "completed");
+			auto fresh = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-stop");
+			before = fixture.socket.sent.length;
+			app.handleResumeMsg(fixture.socket, fresh);
+			drainNextTicks();
+			replies = resumeReplies(fixture.socket.sent[before .. $]);
+			assert(replies.length == 1 && latestSession !is old);
+			assertTaskWriteResult(replies[0], fresh);
+			return;
+		}
+
 		if (scenario.startsWith("reopen finished subtask") || scenario == "reopen failed subtask by message")
 		{
 			auto interactive = scenario.endsWith("interactive");
@@ -3444,6 +3558,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 		if (scenario == "manual resume loses workspace")
 		{
+			request.type = "resume";
+			request.correlation_id = "resume-loses-workspace";
 			resume();
 			assert(task.processQueue.deadPending && task.processQueue.alivePending);
 			fixture.app.runtimeState.testConfig.workspaces = [];
@@ -3456,8 +3572,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(task.status == TaskStatus.failed && runner.sessionForTask(createdTid) is null);
 			assert(latestSession is old);
 			assert(fixture.socket.state == ConnectionState.connected);
-			assert(!fixture.socket.sent[replyStart .. $].canFind!(frame =>
-				jsonParse!TestPublicationProbe(frame).type == "error"));
+			auto replies = resumeReplies(fixture.socket.sent[replyStart .. $]);
+			assert(replies.length == 1);
+			auto result = jsonParse!TaskWriteResultMessage(replies[0]);
+			assert(result.error.canFind("unknown workspace 'test'"));
+			assertTaskWriteResult(replies[0], request, result.error);
 			return;
 		}
 		if (scenario == "manual resume first")
@@ -5690,4 +5809,548 @@ package(cydo.server) string driverForTask(App app, int tid)
 
 	auto a = app.taskAgent(tid).agent;
 	return a is null ? "" : to!string(a.driver);
+}
+
+@("Resume returns one correlated refusal without launching")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : CodexForkSourceOperation;
+
+	foreach (reason; ["Task is archived", "Task is being archived",
+		"Wait for the history operation before resuming this session",
+		"Send a message to start this task"])
+	{
+		auto scratch = TestDir("resume-refusal");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "claude";
+		task.status = TaskStatus.completed;
+		task.agentSessionId = "accepted-session";
+		auto runner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
+			broadcastHistoryOperations: (int) {},
+		));
+		app.taskSessionRunner = runner;
+		size_t launches;
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			++launches;
+			return resolve(state);
+		}, ProcessState.Dead);
+
+		switch (reason)
+		{
+		case "Task is archived": task.archived = true; break;
+		case "Task is being archived": task.archiving = true; break;
+		case "Wait for the history operation before resuming this session":
+			runner.registerForkSourceOperation(tid, new CodexForkSourceOperation(ProcessLaunch.init));
+			break;
+		case "Send a message to start this task":
+			task.firstSubmissionAccepted = false;
+			task.agentSessionId = null;
+			task.status = TaskStatus.pending;
+			break;
+		default: assert(0);
+		}
+
+		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		drainNextTicks();
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		assert(replies.length == 1, reason);
+		assertTaskWriteResult(replies[0], request, reason);
+		assert(launches == 0 && !task.processQueue.alivePending && runner.sessionForTask(tid) is null);
+	}
+}
+
+version (unittest) private string[] resumeReplies(string[] frames)
+{
+	import std.array : array;
+	import std.algorithm : filter;
+
+	return frames.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_write_result").array;
+}
+
+version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubmissionFixture fixture)
+{
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.agentSessionId = "accepted-session";
+	task.status = TaskStatus.completed;
+	app.persistence.recordFirstSubmission(tid, task.description);
+	app.persistence.setAgentSessionId(tid, task.agentSessionId);
+	app.persistence.setStatus(tid, "completed");
+	app.runtimeState.testConfig.suggestions = false;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id in app.tasks,
+		shuttingDown: () => false,
+	));
+
+	auto agent = app.runtimeState.registeredAgent("claude");
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		hasLiveBatchOwner: (int) => false,
+		hasPendingChildQuestion: (int) => false,
+		recordChildTerminal: (int) => false,
+		transitionTaskFrom: &app.transitionTask,
+		resetHistoryWatermarkOnly: (int) {},
+		appendTaskDiagnostic: (int tid, string subject, string body) {},
+		persistResultText: (int, string) {},
+	);
+	configureControllableSessionHost(host, agent);
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	return runner;
+}
+
+@("Concurrent Resume requests share one start and settle on readiness or exit")
+unittest
+{
+	foreach (exitError; [cast(string) null, "Handshake failed", "Session exited during startup"])
+	{
+		auto scratch = TestDir("resume-start");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto runner = reconfigureForResumeStart(fixture);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		auto agent = app.runtimeState.registeredAgent("claude");
+
+		auto session = fixture.session;
+		session.starting = true;
+		size_t launches;
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Dead)
+				return resolve(state);
+			++launches;
+			runner.installControllableSession(tid, session, agent,
+				NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+			return resolve(state);
+		}, ProcessState.Dead);
+
+		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
+		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "queued-resume");
+		auto live = WsMessage(type: "resume", tid: tid, correlation_id: "mapped-resume");
+		auto before = fixture.socket.sent.length;
+		app.handleResumeMsg(fixture.socket, first);
+		app.handleResumeMsg(fixture.socket, second);
+		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
+		drainNextTicks();
+		assert(launches == 1 && runner.sessionForTask(tid) is session);
+		assert(task.status == TaskStatus.alive && resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+		app.handleResumeMsg(fixture.socket, live);
+		drainNextTicks();
+		assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+
+		if (exitError is null)
+		{
+			session.starting = false;
+			session.inputStateChanged();
+		}
+		else
+		{
+			if (exitError == "Handshake failed")
+				session.startupFailure_ = exitError;
+			session.deliverServerExit(session.startupFailure_.length ? 1 : 0);
+		}
+		drainNextTicks();
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		assert(replies.length == 3 && launches == 1);
+		foreach (request; [first, second, live])
+		{
+			import std.algorithm : filter;
+			import std.array : array;
+			auto matching = replies.filter!(frame =>
+				jsonParse!TaskWriteResultMessage(frame).correlation_id == request.correlation_id).array;
+			assert(matching.length == 1, request.correlation_id);
+			assertTaskWriteResult(matching[0], request, exitError);
+		}
+	}
+}
+
+@("Concurrent Resumes report a live initialize refusal or the worker exit stderr")
+unittest
+{
+	import cydo.foundation.testing : HangGuard;
+	import std.algorithm : filter;
+	import std.array : array;
+	import std.file : write;
+
+	foreach (mode; ["refuse", "unanswered", "late-refusal"])
+	{
+		auto scratch = TestDir("resume-claude-initialize");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		fixture.socket.disconnectIfConnected("replace test peer", DisconnectType.requested);
+		auto runner = reconfigureForResumeStart(fixture);
+		auto app = fixture.app;
+		TestWebSocket requester;
+		size_t received;
+		requester = new TestWebSocket((string frame) {
+			if (jsonParse!TestPublicationProbe(frame).type == "task_write_result" && ++received == 2)
+				onNextTick(socketManager, {
+					requester.disconnectIfConnected("both Resume replies received", DisconnectType.requested);
+				});
+		});
+		registerTestWebSocket(app, requester);
+		scope (exit) requester.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		auto agent = app.runtimeState.registeredAgent("claude");
+		auto release = buildPath(scratch.path, "release");
+		auto drain = buildPath(scratch.path, "drain");
+		ClaudeCodeSession session;
+		size_t launches;
+		auto transition = runner.makeProcessQueueSF(tid);
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Dead)
+				return transition(state);
+			++launches;
+			session = new ClaudeCodeSession("claude", task.agentSessionId,
+				wrapperPrefix: ["sh", "-c", q"SH
+					IFS= read -r initialize || exit 1
+					while ! test -f "$1"; do sleep 0.05; done
+					refuse() {
+						id=${initialize#*'"request_id":"'}
+						id=${id%%'"'*}
+						printf '%s\n' '{"type":"control_response","response":{"request_id":"'"$id"'","subtype":"error","error":"hook refused"}}'
+					}
+					case "$2" in
+						refuse)
+							refuse
+							while ! test -f "$3"; do sleep 0.05; done ;;
+						late-refusal)
+							(while ! test -f "$3"; do sleep 0.05; done; refuse) & ;;
+					esac
+					echo 'worker startup stderr' >&2
+					exit 23
+SH", "resume-claude-initialize", release, mode, drain]);
+			runner.installControllableSession(tid, session, agent,
+				NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+			if (mode == "refuse")
+			{
+				auto ending = __traits(getMember, session, "ending_").handler;
+				session.onEnding = (EndingCause cause, string reason) {
+					assert(cause == EndingCause.startupFailed);
+					ending(cause, reason);
+					write(drain, "");
+				};
+			}
+			else if (mode == "late-refusal")
+			{
+				auto reaped = __traits(getMember, session, "process").onReaped;
+				session.onReaped = {
+					reaped();
+					write(drain, "");
+				};
+			}
+			return resolve(state);
+		}, ProcessState.Dead);
+
+		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
+		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "joined-resume");
+		auto before = requester.sent.length;
+		app.handleWsMessage(requester, toJson(first));
+		drainNextTicks();
+		assert(launches == 1 && runner.sessionForTask(tid) is session);
+		scope (failure) session.kill();
+		app.handleWsMessage(requester, toJson(second));
+		drainNextTicks();
+		assert(launches == 1 && resumeReplies(requester.sent[before .. $]).length == 0);
+
+		auto guard = HangGuard("Claude initialize failure during Resume", {
+			write(drain, "");
+			session.kill();
+			requester.disconnectIfConnected("Resume timed out", DisconnectType.requested);
+		}, daemon: true);
+		scope (exit) guard.cancel();
+		write(release, "");
+		socketManager.loop();
+		guard.assertNotFired();
+
+		auto reason = mode == "refuse"
+			? "Claude did not register the permission policy hook: Claude refused the control request: hook refused"
+			: "worker startup stderr";
+		auto replies = resumeReplies(requester.sent[before .. $]);
+		assert(replies.length == 2 && launches == 1, reason);
+		foreach (request; [first, second])
+		{
+			auto matching = replies.filter!(frame =>
+				jsonParse!TaskWriteResultMessage(frame).correlation_id == request.correlation_id).array;
+			assert(matching.length == 1, request.correlation_id);
+			assertTaskWriteResult(matching[0], request, reason);
+		}
+	}
+}
+
+@("Resume joins an accepted live Claude session before its native ID is stored")
+unittest
+{
+	auto scratch = TestDir("resume-live");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
+
+	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "live-resume");
+	auto before = fixture.socket.sent.length;
+	app.handleResumeMsg(fixture.socket, request);
+	drainNextTicks();
+	auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+	assert(replies.length == 1);
+	assertTaskWriteResult(replies[0], request);
+	assert(app.taskSessionRunner.sessionForTask(tid) is fixture.session);
+	assert(!task.processQueue.alivePending && task.agentSessionId.length == 0);
+}
+
+@("End and Kill cancel queued Resume while the accepted task stays stopped")
+unittest
+{
+	foreach (stop; ["end", "kill", "legacy disconnect"])
+	{
+		auto scratch = TestDir("resume-cancel");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.status = TaskStatus.completed;
+		task.agentSessionId = "accepted-session";
+		app.persistence.recordFirstSubmission(tid, task.description);
+		app.persistence.setAgentSessionId(tid, task.agentSessionId);
+		app.persistence.setStatus(tid, "completed");
+		class CancelledResumeRunner : TaskSessionRunner
+		{
+			this(TaskSessionRunnerHost host) { super(host); }
+
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* def)
+			{
+				assert(0, "A cancelled Resume must not launch");
+			}
+		}
+
+		auto runner = new CancelledResumeRunner(app.taskSessionRunner.host_);
+		app.taskSessionRunner = runner;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+
+		auto request = WsMessage(type: "resume", tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
+		auto before = fixture.socket.sent.length;
+		app.handleResumeMsg(fixture.socket, request);
+		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
+		if (stop == "legacy disconnect")
+			fixture.socket.disconnectIfConnected("requester left", DisconnectType.requested);
+		if (stop == "kill")
+			app.handleKillMsg(fixture.socket, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
+		else
+			app.handleCloseStdinMsg(WsMessage(tid: tid));
+		drainNextTicks();
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		if (stop == "legacy disconnect")
+			assert(fixture.socket.sent.length == before);
+		else
+		{
+			assert(replies.length == 1);
+			assertTaskWriteResult(replies[0], request, "superseded by a later end of the session");
+		}
+		assert(!task.processQueue.alivePending && runner.sessionForTask(tid) is null);
+		assert(task.status == TaskStatus.completed);
+		assert(app.persistence.loadTasks()[0].status == "completed");
+	}
+}
+
+@("task Kill cancels a fresh user wake after a previous subtree Kill")
+unittest
+{
+	foreach (treeFenced; [false, true])
+	{
+		auto scratch = TestDir("fresh-user-wake");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto runner = reconfigureForResumeStart(fixture);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		runner.host_.snapshotTaskIds = () => [tid];
+		auto agent = app.runtimeState.registeredAgent("claude");
+		size_t launches;
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Alive && !task.processQueue.deadPending)
+			{
+				++launches;
+				runner.installControllableSession(tid, fixture.session, agent,
+					NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+			}
+			return resolve(state);
+		});
+		if (treeFenced)
+		{
+			assert(runner.killTaskTree(tid, (int) => true).length == 0);
+			assert(task.treeKilled && task.treeKillGeneration != 0);
+		}
+
+		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-resume");
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(task.processQueue.alivePending && task.processQueue.userWakePending);
+		assert(task.currentUserWakePending);
+		auto kill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));
+		app.handleWsMessage(fixture.socket, toJson(kill));
+		drainNextTicks();
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		assert(replies.length == 1);
+		assertTaskWriteResult(replies[0], request, "superseded by a later end of the session");
+		assert(launches == 0 && task.status == TaskStatus.completed);
+	}
+}
+
+@("two fresh Resumes share a failed start after a subtree Kill")
+unittest
+{
+	foreach (treeFenced; [false, true])
+	{
+		auto scratch = TestDir("fresh-user-start");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto runner = reconfigureForResumeStart(fixture);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		runner.host_.snapshotTaskIds = () => [tid];
+		auto agent = app.runtimeState.registeredAgent("claude");
+		size_t launches;
+		GatedSubmissionSession replacement;
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Alive && !task.processQueue.deadPending)
+			{
+				++launches;
+				replacement = new GatedSubmissionSession;
+				replacement.starting = launches == 1;
+				runner.installControllableSession(tid, replacement, agent,
+					NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+			}
+			return resolve(state);
+		});
+		if (treeFenced)
+			assert(runner.killTaskTree(tid, (int) => true).length == 0);
+
+		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-fresh-resume");
+		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "second-fresh-resume");
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(first));
+		app.handleWsMessage(fixture.socket, toJson(second));
+		drainNextTicks();
+		assert(launches == 1 && resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+		replacement.startupFailure_ = "Handshake refused";
+		replacement.deliverServerExit(1);
+		drainNextTicks();
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		assert(replies.length == 2 && launches == 1);
+		assertTaskWriteResult(replies[0], first, "Handshake refused");
+		assertTaskWriteResult(replies[1], second, "Handshake refused");
+	}
+}
+
+@("A fresh user wake remains cancellable behind a stale fenced wake")
+unittest
+{
+	import std.algorithm : filter;
+	import std.array : array;
+
+	foreach (stop; ["task Kill", "End", "none"])
+	{
+		auto scratch = TestDir("post-fence-stale-prefix");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto runner = reconfigureForResumeStart(fixture);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		runner.host_.snapshotTaskIds = () => [tid];
+		auto agent = app.runtimeState.registeredAgent("claude");
+		auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+		auto realTransition = runner.makeProcessQueueSF(tid);
+		size_t launches;
+		GatedSubmissionSession replacement;
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Dead || task.processQueue.deadPending
+				|| (task.treeKilled && !task.currentUserWakePending))
+				return realTransition(state);
+			++launches;
+			replacement = new GatedSubmissionSession;
+			runner.installControllableSession(tid, replacement, agent, profile, task.agentSessionId);
+			return resolve(state);
+		}, ProcessState.Alive);
+
+		auto old = fixture.session;
+		runner.installControllableSession(tid, old, agent, profile, task.agentSessionId);
+		auto send(WsMessage request)
+		{
+			app.handleWsMessage(fixture.socket, toJson(request));
+		}
+		auto subtreeKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.subtree));
+		auto taskKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));
+		auto stale = WsMessage(type: "resume", tid: tid, correlation_id: "stale");
+		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-first");
+		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-second");
+		auto before = fixture.socket.sent.length;
+		send(subtreeKill);
+		drainNextTicks();
+		assert(task.sessionKilled && task.processQueue.deadPending);
+		send(stale);
+		assert(task.currentUserWakePending);
+		send(subtreeKill);
+		assert(task.treeKilled && !task.currentUserWakePending);
+		send(first);
+		send(second);
+
+		assert(task.currentUserWakePending && runner.taskCanKill(tid));
+		if (stop == "task Kill")
+			send(taskKill);
+		if (stop == "End")
+			send(WsMessage(type: "close_stdin", tid: tid));
+
+		old.reapedForTest = true;
+		old.reapedHandler();
+		old.deliverServerExit(-9);
+		drainNextTicks();
+
+		auto frames = fixture.socket.sent[before .. $];
+		auto replies = resumeReplies(frames);
+		assert(replies.length == 3);
+		foreach (request; [stale, first, second])
+		{
+			auto matches = replies.filter!(raw =>
+				jsonParse!TaskWriteResultMessage(raw).correlation_id == request.correlation_id).array;
+			assert(matches.length == 1, request.correlation_id);
+			const err = jsonParse!TaskWriteResultMessage(matches[0]).error;
+			if (request.correlation_id == stale.correlation_id)
+				assert(err.length, "A pre-fence wake must fail");
+			else if (stop == "none")
+				assert(err.length == 0, "Both post-fence Resumes should join the replacement");
+			else
+				assert(err == "superseded by a later end of the session", stop);
+		}
+		if (stop == "none")
+			assert(launches == 1);
+		else
+			assert(launches == 0 && runner.sessionForTask(tid) is null, stop);
+		if (replacement !is null)
+		{
+			replacement.deliverServerExit(0);
+			drainNextTicks();
+		}
+	}
 }

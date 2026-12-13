@@ -179,6 +179,23 @@ unittest
 	testSubmissionThroughExit("kill during failed startup drain");
 }
 
+@("End and Kill cancel Resumes queued behind a mapped exit")
+unittest
+{
+	testSubmissionThroughExit("End cancels Resumes behind mapped exit");
+	testSubmissionThroughExit("Kill cancels Resumes after reap");
+}
+
+@("Resume joins a replacement queued behind a retiring accepted task with no native ID")
+unittest { testSubmissionThroughExit("Resume joins behind retiring session"); }
+
+@("Resume requires a saved session once End or Kill supersedes the queued replacement")
+unittest
+{
+	foreach (stop; ["End", "Kill", "reaped Kill"])
+		testSubmissionThroughExit("Resume refuses after superseding " ~ stop);
+}
+
 unittest
 {
 	foreach (scenario; ["queued sends during startup failure", "initial wake superseded", "atomic create then end", "first message then end", "send then delete", "stale tab", "same nonce after exit", "carried submission ends",
@@ -351,7 +368,7 @@ unittest { testSubmissionThroughExit("held End with background and question"); }
 @("held End during shutdown")
 unittest { testSubmissionThroughExit("held End during shutdown"); }
 
-@("Already-ending duplicate must preserve the queued successor")
+@("Another End cancels a submission queued behind the retiring session")
 unittest
 {
 	testSubmissionThroughExit("held End with successor control");

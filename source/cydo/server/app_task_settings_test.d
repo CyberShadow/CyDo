@@ -698,17 +698,20 @@ unittest
 		);
 		task.processQueue = new TaskProcessQueue(
 			(ProcessState goal) => resolve(goal), ProcessState.Dead);
+		auto request = WsMessage(type: "resume", tid: fixture.tid, correlation_id: "resume");
+		auto status = task.status;
 		if (manualRecovery)
-			fixture.app.handleResumeMsg(fixture.socket, WsMessage(tid: fixture.tid));
+			fixture.app.handleResumeMsg(fixture.socket, request);
 		else
 			fixture.app.handleUserMessage(fixture.socket,
 				testBrowserSubmission(fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113"));
-		auto status = task.status;
 		task.processQueue.requestDead().ignoreResult();
 		drainNextTicks();
 		assert(task.status == status && task.history.length == 0 && fixture.session.sendCalls == 0);
 		assert(task.inFlightUiNonceLineage.length == 0);
 		assert(submissionRejectionCount(fixture.socket.sent) == (manualRecovery ? 0 : 1));
+		if (manualRecovery)
+			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, "superseded by a later end of the session");
 	}
 }
 

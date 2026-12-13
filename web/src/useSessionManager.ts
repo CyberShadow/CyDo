@@ -1651,6 +1651,7 @@ export function useTaskManager(
       string,
       | { kind: "prompt-draft"; tid: number }
       | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
+      | { kind: "resume"; tid: number }
       | {
           kind: "draft";
           editorId: EditorId;
@@ -2525,6 +2526,9 @@ export function useTaskManager(
               }
               break;
             }
+            case "resume":
+              if (msg.error !== undefined) showServerError(msg.error, msg.tid);
+              break;
             case "recovered-draft":
               break;
             case "draft":
@@ -4296,21 +4300,14 @@ export function useTaskManager(
     [commitTask],
   );
 
-  const resume = useCallback(
-    (uuid: string) => {
-      const t = liveStates.get(uuid);
-      if (!t || t.tid === null || t.archived) return;
-      connRef.current?.resumeTask(t.tid);
-      const updated: TaskState = {
-        ...t,
-        alive: true,
-        resumable: false,
-        status: "active",
-      };
-      commitTask(uuid, updated);
-    },
-    [commitTask],
-  );
+  const resume = useCallback((uuid: string) => {
+    const t = liveStates.get(uuid);
+    if (!t || t.tid === null || t.archived) return;
+    const id = crypto.randomUUID();
+    writeOwnersRef.current.set(id, { kind: "resume", tid: t.tid });
+    if (!connRef.current?.resumeTask(t.tid, id))
+      writeOwnersRef.current.delete(id);
+  }, []);
 
   const promote = useCallback((tid: number) => {
     const t = findByTid(tid);

@@ -1843,13 +1843,16 @@ unittest
 		auto tid = app.createTask("create", projectPath, "claude");
 		auto task = &app.tasks[tid];
 		task.agentSessionId = "resumable-session";
+		task.firstSubmissionAccepted = true;
 		task.status = TaskStatus.completed;
-		app.persistence.setStatus(tid, cast(string) task.status);
+		app.persistence.recordFirstSubmission(tid, task.description);
+		app.persistence.setAgentSessionId(tid, task.agentSessionId);
+		app.persistence.setStatus(tid, "completed");
 
 		auto request = toJson(WsMessage(type: "resume", tid: tid));
 		app.handleWsMessage(fixture.socket, request);
 		app.handleWsMessage(fixture.socket, request);
-		assert(task.status == TaskStatus.alive && !app.taskAlive(tid));
+		assert(task.status == TaskStatus.completed && !app.taskAlive(tid));
 		drainNextTicks();
 		assert(app.taskAlive(tid) && task.status == TaskStatus.alive && rowFor(tid).status == TaskStatus.alive);
 
@@ -1864,13 +1867,18 @@ unittest
 		auto stoppedTid = app.createTask("create", projectPath, "claude");
 		auto stopped = &app.tasks[stoppedTid];
 		stopped.agentSessionId = "session-before-shutdown";
+		stopped.firstSubmissionAccepted = true;
 		stopped.status = TaskStatus.completed;
-		app.persistence.setStatus(stoppedTid, cast(string) stopped.status);
+		app.persistence.recordFirstSubmission(stoppedTid, stopped.description);
+		app.persistence.setAgentSessionId(stoppedTid, stopped.agentSessionId);
+		app.persistence.setStatus(stoppedTid, "completed");
 
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "resume", tid: stoppedTid)));
-		assert(stopped.status == TaskStatus.alive && !app.taskAlive(stoppedTid));
+		auto shutdownResume = WsMessage(type: "resume", tid: stoppedTid, correlation_id: "resume-shutdown");
+		app.handleWsMessage(fixture.socket, toJson(shutdownResume));
+		assert(stopped.status == TaskStatus.completed && !app.taskAlive(stoppedTid));
 		drainNextTicks();
-		assert(stopped.status == TaskStatus.waiting && rowFor(stoppedTid).status == TaskStatus.waiting);
+		assertTaskWriteResult(fixture.socket.sent[$ - 1], shutdownResume, "Shutting down");
+		assert(stopped.status == TaskStatus.completed && rowFor(stoppedTid).status == TaskStatus.completed);
 		assert(!stopped.processQueue.alivePending && !stopped.processQueue.deadPending && !app.taskAlive(stoppedTid));
 	}
 
@@ -1912,6 +1920,7 @@ unittest
 			scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			registerTestWebSocket(app, socket);
 			int tid;
+			WsMessage resume;
 			if (launchPath == LaunchPath.createWithContent)
 			{
 				auto request = createMessage("first request", "10000000-0000-4000-8000-000000000206");
@@ -1938,7 +1947,10 @@ unittest
 				}
 				*gate = SetInfo!bool(false);
 				if (launchPath == LaunchPath.resume)
-					app.handleWsMessage(socket, toJson(WsMessage(type: "resume", tid: tid)));
+				{
+					resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume-preflight");
+					app.handleWsMessage(socket, toJson(resume));
+				}
 				else
 				{
 					app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
@@ -1954,7 +1966,12 @@ unittest
 				&& blockedLaunchRunner.launchAttempts == 0);
 			assert(!task.processQueue.alivePending && !task.processQueue.deadPending && rowFor(tid).overrides == toJson(overrides));
 			if (launchPath == LaunchPath.resume)
+			{
+				auto result = jsonParse!TaskWriteResultMessage(socket.sent[$ - 1]);
+				assert(result.error.canFind(taskOverrideLabel(field)) && result.error.canFind(gateKey));
+				assertTaskWriteResult(socket.sent[$ - 1], resume, result.error);
 				assert(task.history.lastEventContents().canFind(taskOverrideLabel(field)) && task.history.lastEventContents().canFind(gateKey));
+			}
 			else
 			{
 				assert(submissionRejectionCount(socket.sent) == 1);

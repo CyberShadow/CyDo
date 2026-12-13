@@ -383,8 +383,8 @@ export class Connection {
     this.send({ type: "close_stdin", tid });
   }
 
-  resumeTask(tid: number) {
-    this.send({ type: "resume", tid });
+  resumeTask(tid: number, correlation_id: string) {
+    return this.send({ type: "resume", tid, correlation_id });
   }
 
   promoteTask(tid: number, workspace: string) {

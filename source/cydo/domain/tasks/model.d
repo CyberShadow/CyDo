@@ -39,6 +39,7 @@ import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.mcp : McpResult;
 import cydo.domain.task_types.definition : PromptTemplate, parsePromptTemplateText, renderPromptTemplate;
 import cydo.foundation.text.template_functions : PromptConfigException;
+import std.algorithm : any;
 import std.exception : enforce;
 import std.format : format;
 import std.path : buildPath, expandTilde, isAbsolute;
@@ -1444,7 +1445,6 @@ final class TaskProcessQueue
 {
 	private alias Queue = LockingStateQueue!(ProcessState, true);
 	private Queue queue_;
-	private size_t supersedingDead_;
 	private bool[DeadRequest] pendingDead_;
 	private void delegate() afterDead_;
 
@@ -1470,9 +1470,15 @@ final class TaskProcessQueue
 		Promise!void delegate() granted;
 		Promise!void result;
 		size_t ticket;
-		bool refusedOnShutdown, sessionBound;
+		bool refusedOnShutdown, sessionBound, superseded;
 		Nullable!ulong reopenGeneration;
 		void delegate(Exception) onRejected;
+
+		bool isLiveUserWake(Nullable!ulong generation) const
+		{
+			return !superseded && !reopenGeneration.isNull
+				&& (generation.isNull || reopenGeneration == generation);
+		}
 
 		void reject(Exception error)
 		{
@@ -1497,17 +1503,14 @@ final class TaskProcessQueue
 	}
 
 	@property bool deadPending() const { return pendingDead_.length > 0; }
-	@property bool alivePending() const { return wakes_.length > 0; }
-
-	Promise!void lastPendingWake()
+	@property bool alivePending() const
 	{
-		return alivePending ? wakes_[$ - 1].result : null;
+		return wakes_.any!(wake => !wake.superseded);
 	}
 
-	bool allowsTreeReopen(ulong generation) const
+	bool userWakePending(Nullable!ulong generation = Nullable!ulong.init) const
 	{
-		return alivePending && !wakes_[0].reopenGeneration.isNull
-			&& wakes_[0].reopenGeneration.get == generation;
+		return wakes_.any!(wake => wake.isLiveUserWake(generation));
 	}
 
 	/// Closed input can be observed before the owner enqueues Dead.
@@ -1533,22 +1536,62 @@ final class TaskProcessQueue
 			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
 		else
 		{
+			const wasAlivePending = alivePending;
+			const hadUserWake = userWakePending(reopenGeneration);
 			wake.granted = granted;
 			wakes_ ~= wake;
 			enqueueWake(wake);
-			if (wakes_.length == 1 && onPendingChanged_)
+			if (onPendingChanged_ && (!wasAlivePending || (!reopenGeneration.isNull && !hadUserWake)))
 				onPendingChanged_();
 		}
 		return wake.result;
+	}
+
+	private enum wakeSupersededReason = "superseded by a later end of the session";
+
+	/// Supersede queued wakes while preserving the mapped session's stop handling.
+	void supersedeQueuedWakes()
+	{
+		if (!alivePending)
+			return;
+		// Once the existing Dead retires the session, a trailing Dead also
+		// returns the queue to Dead after the superseded Alive goals drain.
+		if (deadPending)
+		{
+			requestDead().ignoreResult();
+			return;
+		}
+		auto pending = wakes_;
+		wakes_ = null;
+		foreach (wake; pending)
+			++wake.ticket;
+		if (onPendingChanged_)
+			onPendingChanged_();
+		foreach (wake; pending)
+			wake.reject(new SessionSubmissionCancelled(wakeSupersededReason));
+	}
+
+	/// Plain End cancels user requests and lets claimed work reach its result.
+	bool supersedeQueuedUserWakes()
+	{
+		if (!userWakePending)
+			return false;
+		foreach (wake; wakes_)
+			if (!wake.reopenGeneration.isNull)
+				wake.superseded = true;
+		if (onPendingChanged_)
+			onPendingChanged_();
+		return true;
 	}
 
 	void refuseWakesOnShutdown()
 	{
 		assert(!closed_);
 		closed_ = true;
+		const wasAlivePending = alivePending;
 		auto pending = wakes_;
 		wakes_ = null;
-		if (pending.length && onPendingChanged_)
+		if (wasAlivePending && onPendingChanged_)
 			onPendingChanged_();
 		foreach (wake; pending)
 		{
@@ -1564,17 +1607,18 @@ final class TaskProcessQueue
 		{
 			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
 			popFrontClearing(wakes_);
-			if (!alivePending && onPendingChanged_)
+			if (onPendingChanged_ && !wake.superseded
+				&& (!alivePending || (!wake.reopenGeneration.isNull && !userWakePending(wake.reopenGeneration))))
 				onPendingChanged_();
 		}
 		queue_.addGoal(ProcessState.Alive).then((Queue.Lock lock) {
 			scope(exit) queue_.release(lock);
 			if (wake.ticket != ticket || wake.refusedOnShutdown)
 				return;
-			if (supersedingDead_ > 0)
+			if (wake.superseded)
 			{
 				removeHead();
-				wake.reject(new SessionSubmissionCancelled("superseded by a later end of the session"));
+				wake.reject(new SessionSubmissionCancelled(wakeSupersededReason));
 				return;
 			}
 			removeHead();
@@ -1603,6 +1647,8 @@ final class TaskProcessQueue
 	{
 		assert(!deadPending);
 		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
+		const wasAlivePending = alivePending;
+		const hadUserWake = userWakePending;
 		auto pending = wakes_;
 		wakes_ = null;
 		foreach (wake; pending)
@@ -1616,6 +1662,8 @@ final class TaskProcessQueue
 				wakes_ ~= wake;
 				enqueueWake(wake);
 			}
+		if (onPendingChanged_ && (wasAlivePending != alivePending || hadUserWake != userWakePending))
+			onPendingChanged_();
 	}
 
 	/// Upgrade the existing barrier without superseding wakes queued behind it.
@@ -1653,14 +1701,16 @@ final class TaskProcessQueue
 		auto request = new DeadRequest;
 		request.intent = intent;
 		request.incarnation = incarnation;
+		const wasAlivePending = alivePending;
 		pendingDead_[request] = true;
-		supersedingDead_ += supersedes;
-		if (pendingDead_.length == 1 && onPendingChanged_)
+		if (supersedes && wasAlivePending)
+			foreach (wake; wakes_)
+				wake.superseded = true;
+		if ((pendingDead_.length == 1 || wasAlivePending != alivePending) && onPendingChanged_)
 			onPendingChanged_();
 		void dequeue()
 		{
 			pendingDead_.remove(request);
-			supersedingDead_ -= supersedes;
 			if (!deadPending && onPendingChanged_)
 				onPendingChanged_();
 		}
@@ -1767,6 +1817,7 @@ unittest
 			outcomes ~= "wake cancelled";
 		}).ignoreResult();
 		queue.requestDead(() { outcomes ~= "dead granted"; }, supersedes).ignoreResult();
+		assert(queue.alivePending == !supersedes);
 		socketManager.loop();
 
 		assert(outcomes == [supersedes ? "wake cancelled" : "wake granted", "dead granted"]);
@@ -2776,6 +2827,11 @@ struct TaskData
 	bool sessionKilled;
 	bool treeKilled;
 	ulong treeKillGeneration;
+
+	@property bool currentUserWakePending() const
+	{
+		return processQueue !is null && processQueue.userWakePending(Nullable!ulong(treeKillGeneration));
+	}
 
 	void fenceTree()
 	{

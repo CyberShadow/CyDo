@@ -43,6 +43,7 @@ import cydo.server.session_steering;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.idle_history_release : IdleHistoryRelease;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
+import cydo.server.task_resume : resumeBrowserTask;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
@@ -1542,6 +1543,10 @@ class App
 			case WsRequestType.undo_task:
 				TaskMutationService.rejectUndoTask(ws, json, reason);
 				return true;
+			case WsRequestType.resume:
+				if (!json.correlation_id.length)
+					goto default;
+				goto case;
 			case WsRequestType.set_task_overrides:
 				finishTaskWrite(ws, json, reason);
 				return true;
@@ -1647,7 +1652,7 @@ class App
 					if (json.correlation_id.length &&
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
-							|| settingWrite))
+							|| json.type == WsRequestType.resume || settingWrite))
 						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => ws.send(data), json)
@@ -2634,60 +2639,30 @@ class App
 	package(cydo.server) void handleResumeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return;
-		auto td = &tasks[tid];
-		void refuse(string reason)
+		void reply(string reason = null)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+			if (json.correlation_id.length)
+				finishTaskWrite(ws, json, reason);
+			else if (reason.length)
+				clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
-		if (td.archived || isArchiveTransitioning(tid))
-			return refuse("Unarchive this task before resuming it");
-		if (td.agentSessionId.length == 0)
-			return refuse("This task has no saved session to resume");
-		if (!td.ending && !td.processQueue.deadPending
-			&& (taskAlive(tid) || (td.processQueue.alivePending && !td.treeKilled)))
-			return refuse("This session is already running or starting");
-		if (taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
-			return refuse("Wait for the history operation before resuming this session");
 
-		try
-			taskSessionRunner.preflightRetryableTaskLaunch(tid);
-		catch (PrivilegedTaskOverrideRefusal e)
-		{
-			historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
-			return refuse(e.msg);
-		}
-		bool reopensChild = reopensForUser(td);
-		void markAlive()
-		{
-			if (tasks[tid].status != TaskStatus.alive)
-				transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
-					TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-					TaskStatus.alive, TaskNotificationChange.clearAttention);
-		}
-		if (!td.processQueue.deadPending && !td.treeKilled)
-			markAlive();
-		taskSessionRunner.wakeSession(tid, (AgentSession target) {
-			markAlive();
-			if (reopensChild) tasks[tid].turns.reopenForUser();
-			try
-				derivedTextJobs.generateSuggestions(tid);
-			catch (Exception e)
-				warningf("Error generating suggestions: %s", e.msg);
-			workflowTools.pump(tid);
-			return resolve();
-		}, userReopen: true).except((Exception e) {
-			if (cast(SessionSubmissionCancelled) e)
-				return;
-			if (!cast(TaskWakeFailed) e)
-				throw e;
-			auto current = tid in tasks;
-			assert(current !is null, "Manual recovery delivery rejected after task deletion");
-			if (current.status == TaskStatus.alive)
-				transitionTask(tid, TaskStatus.alive, TaskStatus.waiting,
-					TaskNotificationChange.preserve);
-		}).ignoreResult();
+		resumeBrowserTask(tid, tid in tasks, isArchiveTransitioning(tid), &taskLaunchRefusal,
+			taskSessionRunner, historyPipeline, &reply, {
+				auto current = &tasks[tid];
+				const reopensChild = reopensForUser(current);
+				if (current.status != TaskStatus.alive)
+					transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
+						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+						TaskStatus.alive, TaskNotificationChange.clearAttention);
+				if (reopensChild)
+					tasks[tid].turns.reopenForUser();
+				try
+					derivedTextJobs.generateSuggestions(tid);
+				catch (Exception e)
+					warningf("Error generating suggestions: %s", e.msg);
+				workflowTools.pump(tid);
+			});
 	}
 
 	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
