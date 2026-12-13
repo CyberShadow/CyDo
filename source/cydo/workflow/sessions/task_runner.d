@@ -599,6 +599,7 @@ struct TaskSessionRunnerHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, bool retryToolCall) sendSystemRestartNudge;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) sendMemoryKillResume;
 	int[] delegate() snapshotTaskIds;
+	void delegate(int tid) abandonTreeWork;
 	bool delegate(const TaskData* td) isSingletonTask;
 	bool delegate(int tid) hasOutstandingWork;
 	bool delegate(int tid, AgentSession target) breakWaitCycles;
@@ -716,6 +717,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 
 version (unittest) package(cydo) TaskSessionRunner makeTestTaskSessionRunner(TaskSessionRunnerHost host)
 {
+	if (host.abandonTreeWork is null)
+		host.abandonTreeWork = (int tid) {};
 	return new TaskSessionRunner(withTestAdmissionDefaults(host));
 }
 
@@ -1071,7 +1074,7 @@ class TaskSessionRunner
 	}
 
 	Promise!void wakeSession(int tid, TaskWakeWrite write,
-		void delegate(Exception) onRejected = null, AgentSession owner = null)
+		void delegate(Exception) onRejected = null, AgentSession owner = null, bool userReopen = false)
 	{
 		auto task = host_.getTask(tid);
 		if (task is null)
@@ -1082,20 +1085,54 @@ class TaskSessionRunner
 			return reject!(void, Exception)(error);
 		}
 		auto queue = observeProcessQueue(task);
+		const generation = task.treeKillGeneration;
+		Promise!void refuse(Exception error)
+		{
+			if (onRejected !is null)
+				onRejected(error);
+			return reject!(void, Exception)(error);
+		}
+		if (task.treeKilled && !userReopen)
+			return refuse(new SessionSubmissionCancelled("Task was killed"));
 
 		Promise!void grant()
 		{
 			auto current = host_.getTask(tid);
 			if (current is null)
 				throw new TaskWakeFailed(new Exception("Task not found"));
+			if (current.treeKillGeneration != generation)
+				throw new SessionSubmissionCancelled("Task was killed");
 			auto session = sessionForTask(tid);
 			assert(session !is null);
 			if (owner !is null && !canWrite(tid, owner))
 				throw new SessionSubmissionCancelled("End gate lost its session");
+			if (current.treeKilled)
+			{
+				if (!userReopen || !canWrite(tid, session))
+					throw new SessionSubmissionCancelled("Task was killed");
+				current.treeKilled = false;
+				current.pendingContinuation = null;
+				host_.openToolCalls(tid);
+			}
 			return write(session);
 		}
 
-		return queue.requestAlive(&grant, onRejected, owner !is null);
+		Promise!void enqueue()
+		{
+			if (queue.taskDeleted)
+				return refuse(new TaskWakeFailed(new Exception("Task not found")));
+			if (task.treeKillGeneration != generation)
+				return refuse(new SessionSubmissionCancelled("Task was killed"));
+			return queue.requestAlive(&grant, onRejected, owner !is null,
+				userReopen ? Nullable!ulong(generation) : Nullable!ulong.init);
+		}
+
+		// A refused Alive transition drains the queue. Let fenced wakes settle
+		// before enqueuing a user reopen so it cannot be drained with them.
+		if (task.treeKilled)
+			if (auto pending = queue.lastPendingWake())
+				return pending.then(&enqueue, (Exception) => enqueue());
+		return enqueue();
 	}
 
 	private void publishMappedSessionHistoryOperations(int tid, AgentSession session)
@@ -1767,7 +1804,7 @@ class TaskSessionRunner
 		return killPlan(task, sessionForTask(tid), stopSupported);
 	}
 
-	private KillPlan killPlan(TaskData* task, AgentSession session, bool stopSupported)
+	private KillPlan killPlan(TaskData* task, AgentSession session, bool stopSupported, bool subtree = false)
 	{
 		if (task.resource.isVirtual)
 			return KillPlan.init;
@@ -1795,6 +1832,8 @@ class TaskSessionRunner
 
 		if (tid in pendingDiskExits_)
 			return KillPlan(KillAction.settleDiskExit, task.paused);
+		if (subtree && pauseStatus(task.status))
+			return KillPlan(KillAction.failWithoutProcess, task.paused);
 		if (auto operation = tid in forkSourceOperations_)
 			return KillPlan((*operation).acceptsClose ? KillAction.closeForkSource : KillAction.none, task.paused);
 		if (pauseStatus(task.status) && !task.processQueue.deadPending)
@@ -2290,11 +2329,56 @@ public:
 		return null;
 	}
 
+	string[] killTaskTree(int root, bool delegate(int tid) stopSupported)
+	{
+		int[][int] children;
+		foreach (tid; host_.snapshotTaskIds())
+			children[requireTask(tid, "Task tree member must exist").parentTid] ~= tid;
+
+		int[] members;
+		bool[int] visited;
+		void walk(int tid)
+		{
+			assert(tid !in visited, "Task tree revisits a member");
+			visited[tid] = true;
+			members ~= tid;
+			if (auto descendants = tid in children)
+				foreach (child; *descendants)
+					walk(child);
+		}
+		walk(root);
+
+		foreach (tid; members)
+			requireTask(tid, "Task tree member must exist").fenceTree();
+		foreach (tid; members)
+		{
+			endSessionToolCalls(tid, sessionForTask(tid));
+			host_.abandonTreeWork(tid);
+		}
+
+		string[] errors;
+		foreach (tid; members)
+		{
+			auto task = requireTask(tid, "Task tree member must exist");
+			auto session = sessionForTask(tid);
+			auto plan = killPlan(task, session, stopSupported(tid), subtree: true);
+			if (plan.any)
+				if (auto error = executeKill(task, session, plan, subtree: true))
+					errors ~= error;
+		}
+		return errors;
+	}
+
 	string killTask(int tid, bool stopSupported)
 	{
 		auto task = requireTask(tid, "Task must exist to kill");
 		auto session = sessionForTask(tid);
-		auto plan = killPlan(task, session, stopSupported);
+		return executeKill(task, session, killPlan(task, session, stopSupported));
+	}
+
+	private string executeKill(TaskData* task, AgentSession session, KillPlan plan, bool subtree = false)
+	{
+		const tid = task.tid;
 		assert(plan.any, "Kill requires an admitted Kill action");
 		const held = session !is null && session.frozen;
 		if (plan.action == KillAction.killProcess)
@@ -2318,7 +2402,8 @@ public:
 				auto effective = session.kill();
 				assert(effective || held);
 			}
-			endSessionToolCalls(tid, session);
+			if (!subtree)
+				endSessionToolCalls(tid, session);
 			break;
 		case KillAction.settleDiskExit:
 			settlePendingExit(tid);
@@ -2327,6 +2412,8 @@ public:
 			forkSourceOperations_[tid].closeStdin();
 			break;
 		case KillAction.failWithoutProcess:
+			if (auto operation = tid in forkSourceOperations_)
+				(*operation).closeStdin();
 			requestDead(tid).ignoreResult();
 			settleFailedOutcome(tid, "Killed by the user", "Task killed");
 			break;
@@ -2849,7 +2936,8 @@ public:
 			host_.resourceOwnerBindingChanged(tid);
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
-		host_.openToolCalls(tid);
+		if (!td.treeKilled)
+			host_.openToolCalls(tid);
 
 		if (auto deferred = cast(DeferredProcessSession) session)
 			deferred.onWorkerSpawned = {
@@ -3259,7 +3347,7 @@ public:
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
-					if (current.sessionKilled)
+					if (current.sessionKilled || (current.treeKilled && !current.paused))
 						finishTaskExit(tid, exitCode);
 					settleProcessExit(tid, current);
 				}
@@ -3282,11 +3370,12 @@ public:
 
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
+			const successor = !current.treeKilled && (current.pendingContinuation !is null || hasOnYield);
 			bool userEnd = current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
 			auto cleanExit = !killed && !failedStartup && current.status != TaskStatus.failed
 				&& (exitCode == 0 || (!userEnd && (current.pendingContinuation !is null || hasOnYield)))
 				&& !current.undoStopInProgress;
-			if (cleanExit && (current.pendingContinuation !is null || hasOnYield))
+			if (cleanExit && successor)
 				ev.is_continuation = true;
 			if (!ev.is_continuation && host_.hasPendingChildQuestion(tid))
 				ev.is_continuation = true;
@@ -3319,7 +3408,8 @@ public:
 			// A handshake interrupted by an attributed kill can report a
 			// startup error even though the task has a resumable session.
 			bool reportStartupFailure = failedStartup && !memoryInterrupted;
-			bool memoryRecovers = memoryInterrupted && current.memoryKillResumes < maxMemoryKillResumes;
+			bool memoryRecovers = memoryInterrupted && !current.treeKilled
+				&& current.memoryKillResumes < maxMemoryKillResumes;
 			MemoryKillNotice notice;
 			if (memoryInterrupted)
 			{
@@ -3335,8 +3425,7 @@ public:
 
 			host_.cancelExitBackgroundWork(tid);
 
-			bool plannedContinuation = explicitExit && cleanExit
-				&& (current.pendingContinuation !is null || hasOnYield);
+			bool plannedContinuation = explicitExit && cleanExit && successor;
 			host_.failSessionQuestionsOnExit(tid, plannedContinuation || memoryRecovers);
 
 			// A Codex revert settles and reloads its own history, even
@@ -3415,7 +3504,7 @@ public:
 					return;
 				}
 				if (memoryInterrupted)
-					current.error = memoryKillLimitError(notice);
+					current.error = current.treeKilled ? notice.reason() : memoryKillLimitError(notice);
 				applyUnexpectedExit(current);
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
@@ -3427,13 +3516,13 @@ public:
 				return;
 			}
 
-			if (cleanExit && current.pendingContinuation !is null)
+			if (cleanExit && successor && current.pendingContinuation !is null)
 			{
 				host_.spawnContinuation(tid);
 				return;
 			}
 
-			if (hasOnYield && cleanExit)
+			if (cleanExit && successor && hasOnYield)
 			{
 				infof("on_yield: tid=%d type=%s → %s",
 					tid, current.taskType, onYieldDef.on_yield.task_type);
@@ -3442,7 +3531,7 @@ public:
 			}
 
 			bool consumerWaiting = host_.hasLiveBatchOwner(tid);
-			if (cleanExit && consumerWaiting && !current.turns.failed)
+			if (cleanExit && !current.treeKilled && consumerWaiting && !current.turns.failed)
 			{
 				beginYieldWindow(current);
 				ulong token;
@@ -3554,6 +3643,8 @@ public:
 			return reject!ProcessState(new Exception("Task not found"));
 		if (td.processQueue.deadPending)
 			return resolve(ProcessState.Alive);
+		if (td.treeKilled && !td.processQueue.allowsTreeReopen(td.treeKillGeneration))
+			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task was killed"));
 		if (host_.shuttingDown())
 			return reject!ProcessState(new Exception("Shutting down"));
 		if (tid in forkSourceOperations_)
@@ -3576,6 +3667,8 @@ public:
 	Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return (ProcessState goal) => processTransition(tid, goal).then((ProcessState state) => state, delegate ProcessState(Exception e) {
+			if (cast(SessionSubmissionCancelled) e)
+				throw e;
 			throw new TaskWakeFailed(e);
 		});
 	}
@@ -3743,7 +3836,7 @@ public:
 	{
 		auto current = requireTask(tid, "Idle settlement requires a live task");
 		assert(current.turns.quiescent);
-		if (host_.shuttingDown() || sessionEnding(tid) || host_.pump(tid))
+		if (host_.shuttingDown() || current.treeKilled || sessionEnding(tid) || host_.pump(tid))
 			return;
 		// A CyDo-side claim rejection can reach idle settlement during Pause.
 		if (current.paused)
@@ -7373,7 +7466,16 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	bool running = true;
 	bool killable;
 	int scopeKills, processKills;
-	override void signalScopeKill() { ++scopeKills; }
+	string scopeKillFailure;
+	void delegate(DeferredExitTestSession) onScopeKill;
+	override void signalScopeKill()
+	{
+		++scopeKills;
+		if (onScopeKill !is null)
+			onScopeKill(this);
+		if (scopeKillFailure)
+			throw new Exception(scopeKillFailure);
+	}
 	override bool kill()
 	{
 		++processKills;
@@ -9998,4 +10100,333 @@ unittest
 		if (snapshot.session is null && snapshot.deadPending)
 			assert(!snapshot.canKill);
 	assert(fixture.nudges.length == 1 && fixture.agent.sessions.length == 2);
+}
+
+@("A failed user launch leaves the subtree fence in place")
+unittest
+{
+	auto scratch = TestDir("subtree-kill-failed-reopen");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.completed, "saved-session", false);
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	runner.host_.snapshotTaskIds = () => [1];
+	assert(runner.killTaskTree(1, (int) => true).length == 0);
+
+	Exception rejection;
+	fixture.agent.createFailure = "replacement launch failed";
+	Promise!void write(AgentSession target)
+	{
+		assert(target is runner.sessionForTask(1) && !task.treeKilled);
+		return resolve();
+	}
+	runner.wakeSession(1, &write, userReopen: true)
+		.except((Exception error) { rejection = error; }).ignoreResult();
+	drainNextTicks();
+	assert(cast(TaskWakeFailed) rejection && rejection.msg == fixture.agent.createFailure);
+	assert(task.treeKilled && fixture.agent.sessions.length == 0);
+
+	fixture.agent.createFailure = null;
+	runner.wakeSession(1, &write).except((Exception error) { rejection = error; }).ignoreResult();
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) rejection && fixture.agent.sessions.length == 0);
+	runner.wakeSession(1, &write, userReopen: true).ignoreResult();
+	drainNextTicks();
+	assert(!task.treeKilled && fixture.agent.sessions.length == 1);
+}
+
+@("Shutdown settles reaped subtree members without resuming them at startup")
+unittest
+{
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import std.algorithm : canFind;
+	import std.typecons : tuple;
+
+	foreach (scenario; [tuple(false, 0), tuple(false, -9), tuple(true, -9)])
+	{
+		const paused = scenario[0];
+		const exitCode = scenario[1];
+		auto scratch = TestDir("subtree-kill-shutdown-reap");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		auto runner = fixture.runner;
+		auto database = Persistence(":memory:", Durability.fast);
+		assert(database.createTask() == 1);
+		database.setLifecycleStatus(1, TaskStatus.active, "");
+		database.setAgentSessionId(1, fixture.task.agentSessionId);
+		runner.host_.snapshotTaskIds = () => [1];
+		runner.host_.hasLiveBatchOwner = (int) => false;
+		runner.host_.persistTaskPaused = &database.setTaskPaused;
+		runner.host_.persistResultText = &database.setResultText;
+		runner.host_.transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus status, TaskNotificationChange change) {
+			assert(from.canFind(fixture.tasks[tid].status));
+			fixture.tasks[tid].status = status;
+			database.setLifecycleStatus(tid, status, fixture.tasks[tid].resultText);
+		};
+		auto session = fixture.agent.sessions[0];
+		if (paused)
+		{
+			session.killable = true;
+			assert(runner.pauseTask(1) is null && fixture.task.paused);
+			session.scopeKillFailure = "Scope kill write failed";
+		}
+		else
+		{
+			session.running = false;
+			session.reaped();
+			assert(session.inputClosed && runner.sessionForTask(1) is session && !runner.killPlan(1, true).any);
+		}
+		auto errors = runner.killTaskTree(1, (int) => true);
+		assert(errors == (paused ? [session.scopeKillFailure] : null));
+		assert(fixture.task.treeKilled && !fixture.task.sessionKilled);
+
+		fixture.shuttingDown = true;
+		fixture.task.processQueue.refuseWakesOnShutdown();
+		runner.shutdownSessions();
+		session.exit(exitCode);
+		drainNextTicks();
+		assert(runner.sessionForTask(1) is null && !fixture.task.processQueue.deadPending);
+		auto row = database.loadTasks()[0];
+		const status = cast(TaskStatus) row.status;
+		assert(status == (paused ? TaskStatus.active : exitCode == 0 ? TaskStatus.completed : TaskStatus.failed));
+		assert(row.paused == paused);
+		auto restarted = new MemoryExitFixture(scratch.path, status, row.agentSessionId, false);
+		restarted.task.paused = row.paused;
+		restarted.runner.host_.snapshotTaskIds = () => [1];
+		int nudges;
+		restarted.runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+			assert(target is restarted.runner.sessionForTask(tid));
+			++nudges;
+			restarted.task.turns.accept(claim);
+			return resolve(SubmissionOutcome());
+		};
+		restarted.runner.resumeInFlightTasks();
+		drainNextTicks();
+		assert(restarted.agent.sessions.length == 0 && nudges == 0);
+	}
+}
+
+@("Subtree Kill settles a queued memory recovery behind Dead")
+unittest
+{
+	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.launch.types : AgentMemoryScope;
+
+	auto scratch = TestDir("subtree-kill-memory");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	runner.host_.snapshotTaskIds = () => [1];
+	AgentMemoryScope scopeConfig;
+	scopeConfig.limits.max = MemorySize.fromString("1G");
+	task.launch.sandbox.memoryScope = scopeConfig;
+	auto session = fixture.agent.sessions[0];
+	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+
+	session.exit(-9);
+	assert(runner.sessionForTask(1) is null && task.processQueue.deadPending && task.processQueue.alivePending);
+	assert(!runner.killPlan(1, true).any);
+	assert(runner.killTaskTree(1, (int) => true).length == 0);
+	drainNextTicks();
+	runner.resumeInFlightTasks();
+	drainNextTicks();
+	assert(task.status == TaskStatus.failed && task.treeKilled);
+	assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0);
+	assert(fixture.terminalResults.length == 1);
+}
+
+@("Subtree Kill before reaped output drains suppresses an accepted successor")
+unittest
+{
+	foreach (handoff; [false, true])
+	{
+		auto scratch = TestDir("subtree-kill-draining-successor");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		auto runner = fixture.runner;
+		auto task = fixture.task;
+		runner.host_.snapshotTaskIds = () => [1];
+		runner.host_.hasLiveBatchOwner = (int) => false;
+		runner.host_.spawnContinuation = (int) { assert(false, "Fenced handoff started"); };
+		runner.host_.spawnOnYieldContinuation = (int) { assert(false, "Fenced on_yield started"); };
+		enum edge = "{task_type: next, prompt_template: prompts/blank.md}";
+		auto continuation = handoff ? "continuations: {next: " ~ edge ~ "}" : "on_yield: " ~ edge;
+		runner.host_.taskTypeCatalog = gitMetadataTaskCatalog(
+			GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path),
+			"task_types: {runner: {" ~ continuation ~ "}, next: {}}");
+		if (handoff)
+			task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.handoff, "next", "result");
+		assert(handoff || runner.taskHasOnYield(task));
+		runner.requestDead(1).ignoreResult();
+		auto session = fixture.agent.sessions[0];
+		// Reap closes input before the driver announces ending after output drains.
+		session.running = false;
+		session.reaped();
+		assert(session.inputClosed && !task.ending && !runner.killPlan(1, true).any);
+		assert(runner.killTaskTree(1, (int) => true).length == 0);
+		session.exit(0);
+		drainNextTicks();
+		assert(task.status == TaskStatus.completed && task.treeKilled);
+		assert(fixture.agent.sessions.length == 1 && runner.sessionForTask(1) is null);
+	}
+}
+
+@("Subtree Kill fences every member before stopping tasks in parent-first order")
+unittest
+{
+	import cydo.agent.contract : ResourceLiveState;
+
+	auto scratch = TestDir("subtree-kill");
+	auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = f.runner;
+	void add(int tid, int parent, string relation, TaskStatus status, bool mapped = false)
+	{
+		f.addTask(tid, status, "session-" ~ tid.to!string, mapped);
+		f.tasks[tid].parentTid = parent;
+		f.tasks[tid].relationType = relation;
+	}
+	add(2, 1, "subtask", TaskStatus.active, true);
+	add(3, 2, "subtask", TaskStatus.completed);
+	add(4, 3, "continuation", TaskStatus.active, true);
+	add(5, 4, "fork", TaskStatus.alive);
+	add(6, 4, "subtask", TaskStatus.waiting);
+	add(7, 4, "native-subagent", TaskStatus.completed);
+	add(8, 7, "fork", TaskStatus.active, true);
+	add(9, 0, "", TaskStatus.completed);
+	add(10, 4, "undo-backup", TaskStatus.completed);
+	// The whole-session fork was created while the idle native child route
+	// was attached to its Codex owner. The route itself has no mapped session.
+	auto codex = new CodexAgent;
+	foreach (tid; [4, 8])
+	{
+		f.tasks[tid].agentName = "codex";
+		runner.sessions_[tid].agent = codex;
+		runner.sessions_[tid].profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+	}
+	f.tasks[7].agentName = "codex";
+	f.tasks[7].resource = TaskResource(TaskResourceKind.codex_thread, "child-thread");
+	f.tasks[7].agentSessionId = "";
+	f.tasks[7].taskType = "";
+	assert(codex.capabilities(f.tasks[7].resource.kind,
+		ResourceLiveState(ownerAlive: true, routeAttached: true)).fork);
+
+	runner.host_.persistTaskPaused = (int tid, bool paused) {};
+	runner.host_.publishPauseChange = (int tid) {};
+	foreach (session; f.agent.sessions)
+		session.killable = true;
+	assert(runner.pauseTask(2) is null && f.tasks[2].paused);
+	f.tasks[6].paused = true;
+
+	int[] fenced, closed, stopped;
+	enum members = [1, 2, 3, 4, 5, 6, 7, 8, 10];
+	enum mapped = [1, 2, 4, 8];
+	runner.host_.snapshotTaskIds = () => [8, 5, 3, 9, 6, 7, 1, 4, 2, 10];
+	runner.host_.abandonTreeWork = (int tid) { fenced ~= tid; };
+	runner.host_.closeToolCalls = (int tid) {
+		foreach (member; members)
+			assert(f.tasks[member].treeKilled);
+		closed ~= tid;
+	};
+	int[DeferredExitTestSession] tidsBySession;
+	foreach (tid; mapped)
+	{
+		auto session = cast(DeferredExitTestSession) runner.sessionForTask(tid);
+		tidsBySession[session] = tid;
+		session.onScopeKill = (DeferredExitTestSession owner) {
+			assert(fenced == members && closed == mapped);
+			stopped ~= tidsBySession[owner];
+		};
+	}
+	runner.host_.recordChildTerminal = (int tid) {
+		if (tid == 5 || tid == 6)
+			stopped ~= tid;
+		return true;
+	};
+
+	Exception rejection;
+	runner.wakeSession(5, (AgentSession target) => resolve(), userReopen: true)
+		.except((Exception e) { rejection = e; }).ignoreResult();
+	assert(f.tasks[5].processQueue.alivePending && runner.sessionForTask(5) is null);
+	assert(runner.killTaskTree(1, (int) => true).length == 0);
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) rejection);
+	assert(stopped == [1, 2, 4, 5, 6, 8]);
+	assert(f.agent.sessions.length == 4);
+	foreach (session; f.agent.sessions)
+		assert(session.processKills == 1);
+	foreach (tid; [5, 6])
+		assert(f.tasks[tid].status == TaskStatus.failed && !f.tasks[tid].paused);
+	assert(f.tasks[3].status == TaskStatus.completed);
+	assert(f.tasks[7].status == TaskStatus.completed && !f.tasks[7].wasKilledByUser);
+	assert(!f.tasks[7].resourceNativeRun.running);
+	assert(f.tasks[10].status == TaskStatus.completed && !f.tasks[10].wasKilledByUser);
+	assert(f.tasks[9].status == TaskStatus.completed && !f.tasks[9].treeKilled);
+}
+
+@("Subtree Kill settles a waiting Codex fork source before restart")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (subtree; [false, true])
+	{
+		auto scratch = TestDir("subtree-kill-fork-source");
+		auto database = Persistence(":memory:", Durability.fast);
+		enum tid = 1;
+		assert(database.createTask("local", "", "codex") == tid);
+		database.setLifecycleStatus(tid, TaskStatus.waiting, "");
+		database.setAgentSessionId(tid, "source-thread");
+		auto task = TaskData(tid, "local", "");
+		task.agentName = "codex";
+		task.agentSessionId = "source-thread";
+		task.status = TaskStatus.waiting;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int id) => &task,
+			snapshotTaskIds: () => [tid],
+			broadcastHistoryOperations: (int id) {},
+			publishTaskSnapshot: (int id) {},
+			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus status, TaskNotificationChange change) {
+				assert(from.canFind(task.status));
+				task.status = status;
+				database.setLifecycleStatus(id, status, task.resultText);
+			},
+			recordChildTerminal: (int id) => false,
+		));
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+		void delegate(int) confirmedExit;
+		auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+		__traits(getMember, source, "startupOutstanding_") = false;
+		operation.attachOwner(new CodexForkSourceOwner(source, task.agentSessionId));
+		runner.registerForkSourceOperation(tid, operation);
+		bool routeRefused;
+		operation.routeReady.except((Exception error) {
+			routeRefused = true;
+			releaseLease();
+		}).ignoreResult();
+		assert(runner.sessionForTask(tid) is null && runner.forkSourceOperationInProgress(tid));
+
+		if (subtree)
+			assert(runner.killTaskTree(tid, (int id) => true).length == 0);
+		else
+			assert(runner.killTask(tid, true) is null);
+		assert(source.inputClosed);
+		drainNextTicksAndDueTimers();
+		assert(routeRefused && !runner.forkSourceOperationInProgress(tid) && task.historyOperations == 0);
+		auto row = database.loadTasks()[0];
+		auto expected = subtree ? TaskStatus.failed : TaskStatus.waiting;
+		assert(task.status == expected && row.status == expected);
+
+		if (subtree)
+		{
+			auto restarted = new MemoryExitFixture(scratch.path, cast(TaskStatus) row.status, row.agentSessionId, false);
+			restarted.runner.host_.snapshotTaskIds = () => [tid];
+			restarted.runner.host_.sendSystemRestartNudge = delegate Promise!SubmissionOutcome(int id, AgentSession target, TurnClaim claim, bool retry) {
+				assert(false, "Restart nudged the killed fork source");
+			};
+			restarted.runner.resumeInFlightTasks();
+			drainNextTicks();
+			assert(restarted.agent.sessions.length == 0);
+		}
+	}
 }

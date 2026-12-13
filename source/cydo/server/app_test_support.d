@@ -92,6 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : KillScope;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -3010,7 +3011,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 			registerTestWebSocket(fixture.app, sender);
 			enum nonce = "00000000-0000-4000-8000-000000000105";
-			auto request = WsMessage(tid: createdTid);
+			auto request = WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task));
 			if (scenario == "pending-successor-kill-wire")
 				task.relationType = "subtask";
 			fixture.app.clientHub.subscribe(sender, createdTid);
@@ -3215,7 +3216,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		scope (exit) tab.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(fixture.app, tab);
 		fixture.app.clientHub.subscribe(tab, createdTid);
-		auto request = WsMessage(tid: createdTid);
+		auto request = WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task));
 		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
 		{
 			fixture.app.clientHub.subscribe(tab, createdTid);
@@ -4954,6 +4955,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		{
 			WsMessage stop;
 			stop.tid = child;
+			stop.scope_ = Nullable!KillScope(KillScope.task);
 			app.handleKillMsg(fixture.socket, stop);
 			assert(task.wasKilledByUser);
 		}

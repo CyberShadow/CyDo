@@ -516,7 +516,7 @@ public:
 
 			return preparation.then((PreparedWorktree prepared) {
 				LaunchedTask delegate() launch = () {
-					requireTask(parentTid, "Parent task must exist before launching sub-task");
+					auto parent = requireTask(parentTid, "Parent task must exist before launching sub-task");
 					auto launchRefusal = host_.taskCreationRefusal(workspace, projectPath);
 					host_.registerReservedTask(childTid, workspace, projectPath, childAgent);
 					auto childTd = requireTask(childTid, "Registered child task must exist");
@@ -537,6 +537,12 @@ public:
 					auto failure = prepared.failure !is null ? prepared.failure.msg : preparationError;
 					if (failure is null)
 						host_.assignWorktree(childTid, prepared.ownerTid);
+					if (parent.treeKilled)
+					{
+						childTd.fenceTree();
+						failLaunch(childTid, childTd, "Killed with its parent before it started");
+						return LaunchedTask(childTid);
+					}
 					if (launchRefusal !is null || failure !is null)
 					{
 						failLaunch(childTid, childTd, launchRefusal !is null ? launchRefusal : failure);
@@ -594,6 +600,12 @@ public:
 		if (auto refusal = host_.taskCreationRefusal(parent.workspace, parent.projectPath))
 			return structuredTaskError(refusal);
 		return McpResult.init;
+	}
+
+	bool callerTreeKilled(string callerTid)
+	{
+		import std.conv : to;
+		return requireTask(callerTid.to!int, "Calling task must exist").treeKilled;
 	}
 
 	Promise!void acquireTreeTurn(string callerTid)
@@ -1137,6 +1149,10 @@ public:
 			return resolve(makeInternalBatchError(
 				"invalid calling task ID for Task batch"));
 
+		auto parent = requireTask(parentTid, "Registered parent must exist");
+		if (parent.treeKilled)
+			return resolve(McpResult("Task was killed", true));
+
 		int[] childTids = new int[launchedTasks.length];
 		foreach (i, ref launchedTask; launchedTasks)
 			childTids[i] = launchedTask.childTid;
@@ -1153,7 +1169,6 @@ public:
 			host_.persistAddTaskDep(parentTid, childTid, handle.batchId, ordinal);
 		}
 
-		auto parent = requireTask(parentTid, "Registered parent must exist");
 		// Cancellation identifies an abandoned call even if a replacement turn is active.
 		// The status guard covers a stop that arrives ahead of cancellation. If a
 		// replacement starts before cancellation is processed, it can still look
@@ -1194,6 +1209,8 @@ public:
 				return resolve(McpResult(cancelled, true));
 			auto asker = host_.getTask(askerTid);
 			if (asker is null) return resolve(McpResult("Task not found", true));
+			if (asker.treeKilled)
+				return resolve(McpResult("Task was killed", true));
 			bool explicitTarget = targetTid != -1;
 			if (!explicitTarget)
 			{
@@ -1206,6 +1223,8 @@ public:
 				return resolve(McpResult("Target task not found: " ~ to!string(targetTid), true));
 			if (targetTid == askerTid)
 				return resolve(McpResult("Ask target must be a different task", true));
+			if (answerer.treeKilled)
+				return resolve(McpResult("Target task was killed", true));
 			if (!host_.canReceiveAsk(targetTid))
 			{
 				auto reason = answerer.status == TaskStatus.importable
@@ -2100,8 +2119,7 @@ public:
 			task.turns.setIdleWaitingOnCydo(false);
 			++task.mailboxTerminalGeneration;
 		}
-		cleanUpAskedQuestions(tid);
-		auto askers = failQuestionsForAnswerer(tid, sessionEnded);
+		auto askers = settleTerminalQuestions(tid);
 		mailbox(tid).release(new Exception(sessionEnded));
 		foreach (askerTid; askers)
 			pump(askerTid);
@@ -2112,6 +2130,12 @@ public:
 		}
 		else
 			pump(tid);
+	}
+
+	private int[] settleTerminalQuestions(int tid)
+	{
+		cleanUpAskedQuestions(tid);
+		return failQuestionsForAnswerer(tid, sessionEnded);
 	}
 
 	void spawnContinuation(int tid)
@@ -2540,6 +2564,28 @@ private:
 		}
 	}
 
+	package(cydo) void abandonTreeWork(int tid)
+	{
+		abandonBatches(tid);
+		foreach (askerTid; settleTerminalQuestions(tid))
+			pump(askerTid);
+	}
+
+	private void abandonBatches(int tid)
+	{
+		auto batches = batchRegistry_.handlesOf(tid);
+		if (!batches.length)
+			return;
+		if (auto mailbox = tid in mailboxes_)
+			mailbox.remove((in MailboxEvent event) => event.kind == MailboxEvent.Kind.batch);
+		foreach (handle; batches)
+		{
+			host_.persistRemoveTaskBatch(handle.batchId);
+			batchRegistry_.remove(handle);
+		}
+		publishWait(tid);
+	}
+
 	void delegate(bool) deliveryAttempt(int tid, MailboxEvent[] taken,
 		AgentSession recipient, ulong terminalGeneration)
 	{
@@ -2656,7 +2702,7 @@ public:
 		if (host_.shuttingDown())
 			return false;
 		auto td = host_.getTask(tid);
-		if (td is null)
+		if (td is null || td.treeKilled)
 			return false;
 		auto session = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		if (td.paused && session is null)
@@ -13749,4 +13795,706 @@ unittest
 		}
 	}
 	assert(failures.length == 0, failures.join("\n"));
+}
+
+@("Subtree Kill rejects a Task call before it can launch prepared children")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (waitForTreeTurn; [false, true])
+	{
+		auto scratch = TestDir("killed-task-preparation");
+		auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+		const child = f.batch.nextTid;
+		if (waitForTreeTurn)
+			f.turns.acquire(1);
+		f.start(1, new ToolCallCancellation, 2);
+		assert(f.jobs == (waitForTreeTurn ? 0 : 1));
+		assert(f.batch.nextTid == child + (waitForTreeTurn ? 0 : 1));
+		assert(f.created.length == 0 && f.submitted.length == 0 && !(1 in f.results));
+
+		// Model the runner's fence and terminal notification at this tool boundary.
+		f.batch.tasks[1].fenceTree();
+		f.backend.abandonTreeWork(1);
+		f.batch.tasks[1].status = TaskStatus.failed;
+		f.batch.tasks[1].turns.closeTurnForTest();
+		f.backend.onTaskTerminal(1);
+		if (waitForTreeTurn)
+			f.turns.release(1);
+		f.gate.fulfill();
+		socketManager.loop();
+
+		assert(1 in f.results && f.results[1].isError && f.results[1].text == "Task was killed");
+		assert(f.jobs == (waitForTreeTurn ? 0 : 1));
+		assert(f.batch.nextTid == child + (waitForTreeTurn ? 0 : 1));
+		assert(child + 1 !in f.batch.tasks);
+		assert(f.submitted.length == 0 && f.batch.persistence.loadTaskDeps().length == 0);
+		if (waitForTreeTurn)
+		{
+			assert(f.batch.nextTid == child && f.created.length == 0);
+			assert(child !in f.batch.tasks);
+		}
+		else
+		{
+			assert(f.created == [child]);
+			assert(f.batch.tasks[child].status == TaskStatus.failed);
+			assert(f.batch.tasks[child].error == "Killed with its parent before it started");
+			assert(f.backend.pendingBatchParent(child) == 0);
+		}
+	}
+}
+
+@("An Ask cannot wake a reserved child failed by subtree Kill")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import std.conv : to;
+
+	auto gitEnv = testGitEnvironment();
+	foreach (reopen; [false, true])
+	{
+		auto scratch = TestDir("subtree-kill-reserved-child-ask");
+		auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+		enum parent = 1, outside = 2;
+		const child = f.batch.nextTid;
+		auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active, "parent-session");
+		sessions.addTask(outside, TaskStatus.active, "outside-session");
+		foreach (tid; [parent, outside])
+		{
+			sessions.tasks[tid].projectPath = f.batch.projectPath;
+			sessions.tasks[tid].taskType = f.batch.tasks[tid].taskType;
+		}
+		f.batch.tasks = sessions.tasks;
+		auto b = f.backend;
+		auto runner = sessions.runner;
+		auto lifecycle = TaskLifecycle(
+			getTask: b.host_.getTask,
+			persistStatus: &f.batch.persistence.setLifecycleStatus,
+			publishSnapshot: (int) {},
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		runner.host_.snapshotTaskIds = () => f.batch.tasks.keys;
+		runner.host_.abandonTreeWork = &b.abandonTreeWork;
+		runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+		runner.host_.recordChildTerminal = &b.recordChildTerminal;
+		b.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		auto cancellation = new ToolCallCancellation;
+		runner.host_.closeToolCalls = (int tid) {
+			if (tid == parent)
+				cancellation.cancel();
+		};
+		sessions.agent.sessions[0].killable = true;
+
+		f.start(parent, cancellation);
+		assert(f.jobs == 1 && child !in f.batch.tasks);
+		assert(runner.killTaskTree(parent, (int) => true).length == 0);
+		sessions.exit(false, parent);
+		if (reopen)
+		{
+			runner.wakeSession(parent, (AgentSession target) => resolve(), userReopen: true).ignoreResult();
+			drainNextTicks();
+			assert(runner.sessionForTask(parent) !is null && !f.batch.tasks[parent].treeKilled);
+		}
+		f.gate.fulfill();
+		drainNextTicks();
+		assert(f.results[parent].isError && f.created == [child]);
+		if (reopen)
+		{
+			assert(!f.batch.tasks[child].treeKilled && f.submitted == [child]);
+			continue;
+		}
+		assert(f.submitted.length == 0 && f.batch.tasks[child].treeKilled);
+		assert(f.batch.tasks[child].status == TaskStatus.failed);
+		assert(f.batch.tasks[child].error == "Killed with its parent before it started");
+
+		f.batch.tasks[outside].turns.observeTurn();
+		McpResult[] replies;
+		b.handleAsk(outside.to!string, new RecordingEnricher, "Can you answer after Kill?", child,
+			new ToolCallCancellation).then((McpResult result) { replies ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(replies.length == 1 && replies[0].isError && replies[0].text == "Target task was killed");
+		assert(f.batch.wakeCalls == 0 && f.batch.sentTids.length == 0 && f.batch.persistence.loadQuestions().length == 0);
+	}
+}
+
+@("Subtree Kill discards member batches and delivers the root failure outside the subtree")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+	import std.conv : to;
+
+	foreach (rootFirst; [false, true])
+	{
+		auto scratch = TestDir("subtree-batch-exit");
+		auto f = new BatchInvariantFixture(scratch.path);
+		auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		enum root = 1, child = 2, sibling = 3, grandchild = 4, outside = 5;
+		foreach (tid; [child, sibling, grandchild, outside])
+			sessions.addTask(tid, tid == outside ? TaskStatus.alive : TaskStatus.active,
+				"session-" ~ tid.to!string, tid != outside);
+		f.tasks = sessions.tasks;
+		f.tasks[root].parentTid = outside;
+		f.tasks[child].parentTid = f.tasks[sibling].parentTid = root;
+		f.tasks[grandchild].parentTid = child;
+		foreach (tid; [root, child, sibling, grandchild])
+			f.tasks[tid].relationType = "subtask";
+		auto b = f.makeBackend();
+		f.createHeldBatch(b, outside, [root]);
+
+		auto runner = sessions.runner;
+		auto lifecycle = TaskLifecycle(
+			getTask: b.host_.getTask,
+			persistStatus: (int tid, string status, string resultText) {},
+			publishSnapshot: (int) {},
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		runner.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+			lifecycle.transitionTask(tid, [from], to, change);
+		};
+		runner.host_.snapshotTaskIds = () => [root, child, sibling, grandchild, outside];
+		runner.host_.abandonTreeWork = &b.abandonTreeWork;
+		runner.host_.recordChildTerminal = &b.recordChildTerminal;
+		runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+		runner.host_.hasOutstandingWork = &b.hasOutstandingWork;
+		runner.host_.pump = &b.pump;
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		f.tasks[root].turns.observeTurn();
+		f.tasks[child].turns.observeTurn();
+		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(child), LaunchedTask(sibling)],
+			new ToolCallCancellation).ignoreResult();
+		b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(grandchild)],
+			new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		assert(f.tasks[root].status == TaskStatus.waiting && f.tasks[child].status == TaskStatus.waiting);
+		assert(f.persistence.loadTaskDeps().length == 3);
+		auto wake = b.host_.wakeSession;
+		b.host_.wakeSession = (int tid, TaskWakeWrite write) {
+			assert(tid == outside, "Subtree member was woken after Kill");
+			return wake(tid, write);
+		};
+		foreach (session; sessions.agent.sessions)
+			session.killable = true;
+
+		assert(runner.killTaskTree(root, (int) => true).length == 0);
+		assert(f.persistence.loadTaskDeps().length == 1);
+		assert(b.pendingBatchParent(root) == outside);
+		foreach (tid; rootFirst ? [root, child, sibling, grandchild] : [grandchild, sibling, child, root])
+		{
+			sessions.exit(false, tid);
+			assert(f.tasks[tid].status == TaskStatus.failed && runner.sessionForTask(tid) is null);
+		}
+		assert(sessions.agent.sessions.length == 4);
+		assert(f.wakeCalls == 1 && f.sentTids == [outside]);
+		auto results = parseRecoveredBatchResults(f.sentBodies[0]);
+		assert(results.length == 1 && results[0].tid == root && results[0].status == "error");
+		assert(f.persistence.loadTaskDeps().length == 0);
+
+		auto rebuilt = f.makeBackend();
+		rebuilt.rebuildWaits();
+		foreach (tid; [root, child, sibling, grandchild])
+		{
+			assert(!b.hasOutstandingWork(tid) && b.pendingBatchParent(tid) == 0);
+			assert(!rebuilt.hasOutstandingWork(tid) && rebuilt.pendingBatchParent(tid) == 0);
+		}
+	}
+}
+
+@("Subtree Kill cancels the queued mailbox wake left by single Kill")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+
+	enum Action { single, subtree, reopenQueued }
+	foreach (action; [Action.single, Action.subtree, Action.reopenQueued])
+	{
+		auto scratch = TestDir("subtree-kill-terminal-wake");
+		auto f = new BatchInvariantFixture(scratch.path);
+		auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		sessions.addTask(2, TaskStatus.active);
+		f.tasks = sessions.tasks;
+		f.tasks[2].parentTid = 1;
+		f.tasks[2].relationType = "subtask";
+		auto b = f.makeBackend();
+		auto runner = sessions.runner;
+		auto lifecycle = TaskLifecycle(
+			getTask: b.host_.getTask,
+			persistStatus: (int tid, string status, string resultText) {},
+			publishSnapshot: (int tid) {},
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		runner.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+			lifecycle.transitionTask(tid, [from], to, change);
+		};
+		runner.host_.snapshotTaskIds = () => [1, 2];
+		runner.host_.abandonTreeWork = &b.abandonTreeWork;
+		runner.host_.recordChildTerminal = &b.recordChildTerminal;
+		runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+		runner.host_.hasOutstandingWork = &b.hasOutstandingWork;
+		runner.host_.pump = &b.pump;
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		b.host_.wakeSession = (int tid, TaskWakeWrite write) => runner.wakeSession(tid, write);
+		foreach (session; sessions.agent.sessions)
+			session.killable = true;
+
+		auto parent = &f.tasks[1];
+		parent.turns.observeTurn();
+		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		assert(parent.status == TaskStatus.waiting);
+		assert(runner.killTask(1, true) is null);
+		sessions.exit(false, 1);
+		assert(parent.status == TaskStatus.failed && runner.sessionForTask(1) is null);
+
+		sessions.agent.sessions[1].exit(-9);
+		assert(parent.processQueue.alivePending && !runner.killPlan(1, true).any);
+		bool reopened;
+		void reopen()
+		{
+			runner.wakeSession(1, (AgentSession target) {
+				assert(!parent.treeKilled && target is runner.sessionForTask(1));
+				reopened = true;
+				return resolve();
+			}, userReopen: true).ignoreResult();
+		}
+		if (action != Action.single)
+			assert(runner.killTaskTree(1, (int) => true).length == 0);
+		if (action == Action.reopenQueued)
+			reopen();
+		drainNextTicks();
+		if (action == Action.single)
+		{
+			assert(!parent.treeKilled && sessions.agent.sessions.length == 3);
+			assert(f.sentTids == [1]);
+		}
+		else
+		{
+			assert(parent.status == TaskStatus.failed && f.sentTids.length == 0);
+			if (action == Action.subtree)
+			{
+				assert(parent.treeKilled && sessions.agent.sessions.length == 2);
+				reopen();
+				drainNextTicks();
+			}
+			assert(reopened && sessions.agent.sessions.length == 3 && f.sentTids.length == 0);
+		}
+	}
+}
+
+@("Subtree Kill fails a queued Ask to a terminal task and leaves no wake after restart")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import std.algorithm : canFind;
+
+	foreach (status; [TaskStatus.completed, TaskStatus.failed])
+	{
+		auto scratch = TestDir("subtree-kill-terminal-question");
+		auto f = new BatchInvariantFixture(scratch.path);
+		auto sessions = new MemoryExitFixture(scratch.path, status, "answerer-session", false);
+		sessions.addTask(2, TaskStatus.active, "asker-session");
+		f.tasks = sessions.tasks;
+		auto b = f.makeBackend();
+		auto runner = sessions.runner;
+		runner.host_.snapshotTaskIds = () => [1, 2];
+		runner.host_.abandonTreeWork = &b.abandonTreeWork;
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		f.tasks[2].turns.observeTurn();
+
+		bool fenced;
+		b.host_.wakeSession = (int tid, TaskWakeWrite write) {
+			assert(tid == 1 && !fenced);
+			onNextTick(socketManager, {
+				assert(f.tasks[1].processQueue.alivePending && runner.sessionForTask(1) is null);
+				assert(f.persistence.loadQuestions().length == 1);
+				assert(runner.killTaskTree(1, (int) => true).length == 0);
+				fenced = true;
+			});
+			return runner.wakeSession(tid, write);
+		};
+		McpResult[] replies;
+		b.handleAsk("2", new RecordingEnricher, "question before Kill", 1, new ToolCallCancellation)
+			.then((McpResult result) { replies ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(fenced && f.tasks[1].status == status && f.tasks[1].treeKilled);
+		assert(sessions.agent.sessions.length == 1 && runner.sessionForTask(1) is null);
+		assert(replies.length == 1 && replies[0].isError
+			&& replies[0].text.canFind("Session ended while waiting for Ask response"));
+		b.onToolCallDelivered("2", replies[0]);
+		assert(b.describeWait(1).queued_events == 0 && f.persistence.loadQuestions().length == 0);
+
+		b.handleAsk("2", new RecordingEnricher, "question after Kill", 1, new ToolCallCancellation)
+			.then((McpResult result) { replies ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(replies.length == 2 && replies[1].isError && replies[1].text == "Target task was killed");
+		assert(f.persistence.loadQuestions().length == 0);
+
+		auto restarted = f.makeBackend();
+		// Startup restores the task rows without the in-memory subtree fence.
+		f.tasks[1] = TaskData(1, "local", f.tasks[1].projectPath);
+		f.tasks[1].status = status;
+		f.tasks[1].agentSessionId = "answerer-session";
+		restarted.rebuildWaits();
+		restarted.pumpRestoredMailboxes();
+		drainNextTicks();
+		assert(f.wakeCalls == 0 && restarted.describeWait(1).queued_events == 0);
+		assert(f.tasks[1].status == status);
+	}
+}
+
+@("Subtree Kill clears open and queued Questions in either exit order")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import std.conv : to;
+
+	enum Scenario { childAnswers, ancestorAnswers, dormant }
+	foreach (scenario; [Scenario.childAnswers, Scenario.ancestorAnswers, Scenario.dormant])
+	foreach (rootFirst; scenario == Scenario.dormant ? [true] : [false, true])
+	{
+		auto scratch = TestDir("subtree-question-exit");
+		auto f = new BatchInvariantFixture(scratch.path);
+		const mapped = scenario != Scenario.dormant;
+		const status = mapped ? TaskStatus.active : TaskStatus.waiting;
+		auto sessions = new MemoryExitFixture(scratch.path, status, "existing-session", mapped);
+		sessions.addTask(2, status, "child-session", mapped);
+		const asker = scenario == Scenario.ancestorAnswers ? 2 : 1;
+		const answerer = 3 - asker;
+		// The answering agent receives the question through its outstanding Task call.
+		const carrierChild = scenario == Scenario.ancestorAnswers ? 2 : 3;
+		if (mapped && carrierChild == 3)
+			sessions.addTask(3, TaskStatus.active, "carrier-child-session");
+		f.tasks = sessions.tasks;
+		f.tasks[2].parentTid = 1;
+		f.tasks[2].relationType = "subtask";
+		if (mapped && carrierChild == 3)
+		{
+			f.tasks[3].parentTid = answerer;
+			f.tasks[3].relationType = "subtask";
+		}
+		auto members = mapped && carrierChild == 3 ? [1, 2, 3] : [1, 2];
+		auto b = f.makeBackend();
+		auto runner = sessions.runner;
+		auto lifecycle = TaskLifecycle(
+			getTask: b.host_.getTask,
+			persistStatus: (int tid, string status, string resultText) {},
+			publishSnapshot: (int tid) {},
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		runner.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+			lifecycle.transitionTask(tid, [from], to, change);
+		};
+		runner.host_.snapshotTaskIds = () => members;
+		runner.host_.persistTaskPaused = (int tid, bool paused) {};
+		runner.host_.abandonTreeWork = &b.abandonTreeWork;
+		runner.host_.recordChildTerminal = &b.recordChildTerminal;
+		runner.host_.failSessionQuestionsOnExit = &b.failSessionQuestionsOnExit;
+		runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+		runner.host_.hasOutstandingWork = &b.hasOutstandingWork;
+		runner.host_.hasPendingChildQuestion = &b.hasPendingChildQuestion;
+		runner.host_.pump = &b.pump;
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		b.host_.taskAlive = (int tid) => runner.sessionForTask(tid) !is null;
+		foreach (session; sessions.agent.sessions)
+			session.killable = true;
+		int qid;
+		if (scenario == Scenario.dormant)
+		{
+			qid = f.persistence.insertQuestion(asker, answerer, "queued Question");
+			b.rebuildWaits();
+			runner.resumeInFlightTasks(true);
+			assert(f.tasks[asker].paused && f.tasks[answerer].paused);
+			assert(b.describeWait(answerer).queued_events == 1);
+		}
+		else
+		{
+			f.tasks[answerer].turns.observeTurn();
+			McpResult question;
+			b.registerBatchAndAwait(answerer.to!string, new RecordingEnricher, [LaunchedTask(carrierChild)],
+				new ToolCallCancellation).then((McpResult result) { question = result; }).ignoreResult();
+			drainNextTicks();
+			assert(f.tasks[answerer].status == TaskStatus.waiting);
+			assert(b.pendingBatchParent(carrierChild) == answerer);
+			f.tasks[asker].turns.observeTurn();
+			b.handleAsk(asker.to!string, new RecordingEnricher, "open Question", answerer,
+				new ToolCallCancellation).ignoreResult();
+			drainNextTicks();
+			qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+			b.onToolCallDelivered(answerer.to!string, question);
+			assert(b.presentedQuestionFor(answerer, asker) == qid);
+		}
+		assert(qid > 0);
+		const wakes = f.wakeCalls;
+		assert(runner.killTaskTree(1, (int) => true).length == 0);
+		if (mapped)
+		{
+			foreach (tid; rootFirst ? [1, 2] : [2, 1])
+				sessions.exit(false, tid);
+			if (carrierChild == 3)
+				sessions.exit(false, 3);
+		}
+		drainNextTicks();
+		foreach (tid; members)
+			assert(f.tasks[tid].status == TaskStatus.failed && !f.tasks[tid].paused
+				&& runner.sessionForTask(tid) is null);
+		assert(sessions.agent.sessions.length == (mapped ? members.length : 0));
+		assert(f.wakeCalls == wakes);
+		assert(b.presentedQuestionFor(answerer, asker) == 0);
+		foreach (tid; members)
+			assert(b.describeWait(tid).queued_events == 0);
+		foreach (q; f.persistence.loadQuestions())
+			assert(q.state != QuestionState.open);
+	}
+}
+
+@("SQLite restart finds no resumable work after subtree Kill and shutdown")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("subtree-kill-sqlite-restart");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+	enum parent = 1, child = 2;
+	const reserved = f.batch.nextTid;
+	auto database = f.batch.persistence;
+	auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active, "parent-session");
+	sessions.addTask(child, TaskStatus.active, "child-session");
+	foreach (tid; [parent, child])
+	{
+		auto task = &sessions.tasks[tid];
+		task.projectPath = f.batch.projectPath;
+		task.taskType = f.batch.tasks[tid].taskType;
+		database.setLifecycleStatus(tid, task.status, "");
+		database.setAgentSessionId(tid, task.agentSessionId);
+	}
+	f.batch.tasks = sessions.tasks;
+	f.batch.tasks[child].parentTid = parent;
+	f.batch.tasks[child].relationType = "subtask";
+	database.setParentTid(child, parent);
+	database.setRelationType(child, "subtask");
+	auto b = f.backend;
+	auto runner = sessions.runner;
+	auto lifecycle = TaskLifecycle(
+		getTask: b.host_.getTask,
+		persistStatus: &database.setLifecycleStatus,
+		publishSnapshot: (int tid) {},
+		onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+	);
+	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
+	b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+		lifecycle.transitionTask(tid, from, to, change);
+	};
+	runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+	b.host_.persistParentTid = &database.setParentTid;
+	b.host_.persistRelationType = &database.setRelationType;
+	runner.host_.snapshotTaskIds = () => f.batch.tasks.keys;
+	runner.host_.abandonTreeWork = &b.abandonTreeWork;
+	runner.host_.recordChildTerminal = &b.recordChildTerminal;
+	runner.host_.failSessionQuestionsOnExit = &b.failSessionQuestionsOnExit;
+	runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+	runner.host_.hasOutstandingWork = &b.hasOutstandingWork;
+	runner.host_.hasPendingChildQuestion = &b.hasPendingChildQuestion;
+	runner.host_.pump = &b.pump;
+	b.host_.sessionForTask = &runner.sessionForTask;
+	b.host_.canWrite = &runner.canWrite;
+	b.host_.wakeSession = delegate Promise!void(int tid, TaskWakeWrite write) {
+		assert(false, "Subtree unexpectedly queued a mailbox wake");
+	};
+	foreach (session; sessions.agent.sessions)
+		session.killable = true;
+
+	f.batch.tasks[parent].turns.observeTurn();
+	McpResult question;
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(child)], new ToolCallCancellation)
+		.then((McpResult result) { question = result; }).ignoreResult();
+	drainNextTicks();
+	f.batch.tasks[child].turns.observeTurn();
+	b.handleAsk("2", new RecordingEnricher, "Question during the batch", parent,
+		new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	const qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("1", question);
+	assert(b.presentedQuestionFor(parent, child) == qid && qid > 0);
+	assert(database.loadTaskDeps().length == 1 && database.loadQuestions().length == 1);
+
+	f.start(parent);
+	assert(f.jobs == 1 && reserved !in f.batch.tasks);
+	assert(database.loadTasks().length == 3);
+	auto draining = sessions.agent.sessions[1];
+	draining.killable = draining.running = false;
+	draining.reaped();
+	assert(draining.inputClosed && runner.sessionForTask(child) is draining);
+
+	assert(runner.killTaskTree(parent, (int tid) => true).length == 0);
+	assert(f.batch.tasks[child].status == TaskStatus.waiting && !f.batch.tasks[child].sessionKilled);
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(f.created == [reserved] && f.submitted.length == 0);
+	assert(f.results[parent].isError && f.batch.tasks[reserved].treeKilled);
+
+	sessions.shuttingDown = f.batch.shuttingDown = true;
+	foreach (ref task; f.batch.tasks)
+		task.processQueue.refuseWakesOnShutdown();
+	runner.shutdownSessions();
+	sessions.exit(false, child);
+	sessions.exit(false, parent);
+	assert(database.loadTaskDeps().length == 0 && database.loadQuestions().length == 0);
+
+	// Reconstruct from SQLite without the old process queues, sessions or fence.
+	auto rows = database.loadTasks();
+	assert(rows.length == 3);
+	auto restored = new BatchInvariantFixture(scratch.path);
+	restored.persistence = database;
+	restored.tasks = null;
+	auto fresh = new MemoryExitFixture(scratch.path, TaskStatus.pending, "", false);
+	foreach (row; rows)
+	{
+		assert(row.status == TaskStatus.failed && !row.paused);
+		auto status = cast(TaskStatus) row.status;
+		fresh.addTask(row.tid, status, row.agentSessionId, false);
+		auto task = &fresh.tasks[row.tid];
+		task.workspace = row.workspace;
+		task.projectPath = row.projectPath;
+		task.parentTid = row.parentTid;
+		task.relationType = row.relationType;
+		task.resultText = row.resultText;
+	}
+	restored.tasks = fresh.tasks;
+	auto restarted = restored.makeBackend();
+	fresh.runner.host_.snapshotTaskIds = () => fresh.tasks.keys;
+	fresh.runner.host_.hasOutstandingWork = &restarted.hasOutstandingWork;
+	fresh.runner.host_.sendSystemRestartNudge = delegate Promise!SubmissionOutcome(int tid, AgentSession target, TurnClaim claim, bool retry) {
+		assert(false, "Restart nudged a subtree member");
+	};
+	restarted.rebuildWaits();
+	fresh.runner.resumeInFlightTasks();
+	restarted.pumpRestoredMailboxes();
+	drainNextTicks();
+	assert(fresh.agent.sessions.length == 0 && restored.wakeCalls == 0 && restored.sentTids.length == 0);
+	foreach (row; rows)
+		assert(!restarted.hasOutstandingWork(row.tid) && fresh.tasks[row.tid].status == TaskStatus.failed);
+}
+
+@("An outside answerer cannot deliver an answer to a subtree-killed asker")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+
+	enum asker = 1, answerer = 2, outsideChild = 3;
+	auto scratch = TestDir("subtree-cancelled-outgoing-question");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active, "asker-session");
+	sessions.addTask(answerer, TaskStatus.active, "answerer-session");
+	sessions.addTask(outsideChild, TaskStatus.active, "outside-child-session");
+	f.tasks = sessions.tasks;
+	f.tasks[outsideChild].parentTid = answerer;
+	f.tasks[outsideChild].relationType = "subtask";
+	foreach (tid; [asker, answerer, outsideChild])
+	{
+		auto task = &f.tasks[tid];
+		assert(f.persistence.createTask(task.workspace, task.projectPath, task.agentName) == tid);
+		f.persistence.setLifecycleStatus(tid, task.status, "");
+		f.persistence.setParentTid(tid, task.parentTid);
+		f.persistence.setRelationType(tid, task.relationType);
+	}
+
+	auto b = f.makeBackend();
+	auto runner = sessions.runner;
+	auto lifecycle = TaskLifecycle(
+		getTask: b.host_.getTask,
+		persistStatus: &f.persistence.setLifecycleStatus,
+		publishSnapshot: (int tid) {},
+		onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+	);
+	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
+	b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+		lifecycle.transitionTask(tid, from, to, change);
+	};
+	runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+	runner.host_.snapshotTaskIds = () => [asker, answerer, outsideChild];
+	runner.host_.abandonTreeWork = &b.abandonTreeWork;
+	runner.host_.recordChildTerminal = &b.recordChildTerminal;
+	runner.host_.failSessionQuestionsOnExit = &b.failSessionQuestionsOnExit;
+	runner.host_.pump = &b.pump;
+	b.host_.sessionForTask = &runner.sessionForTask;
+	b.host_.canWrite = &runner.canWrite;
+	sessions.agent.sessions[0].killable = true;
+
+	// Deliver the Ask through the outside agent's live Task carrier.
+	f.tasks[answerer].turns.observeTurn();
+	McpResult question;
+	b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(outsideChild)],
+		new ToolCallCancellation).then((McpResult result) { question = result; }).ignoreResult();
+	drainNextTicks();
+	f.tasks[asker].turns.observeTurn();
+	b.handleAsk("1", new RecordingEnricher, "Question before Kill", answerer,
+		new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	const qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("2", question);
+	assert(qid > 0 && b.presentedQuestionFor(answerer, asker) == qid);
+	const wakes = f.wakeCalls;
+	const sends = f.sentTids.length;
+
+	void assertCancelled(WorkflowToolsBackend backend)
+	{
+		auto rows = f.persistence.loadQuestions();
+		assert(rows.length == 1 && rows[0].qid == qid && rows[0].state == QuestionState.cancelled);
+		assert(rows[0].askerTid == asker && rows[0].answererTid == answerer);
+		assert(!backend.hasOutstandingWork(asker) && backend.describeWait(asker).queued_events == 0);
+	}
+
+	void answer(WorkflowToolsBackend backend)
+	{
+		McpResult[] replies;
+		backend.handleAnswer("2", new RecordingEnricher, qid, "Late answer")
+			.then((McpResult result) { replies ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(replies.length == 1 && replies[0].isError
+			&& replies[0].text == format!"Question %s was cancelled: the asking task has ended"(qid));
+		assertCancelled(backend);
+	}
+
+	assert(runner.killTaskTree(asker, (int tid) => true).length == 0);
+	assertCancelled(b);
+	assert(runner.canWrite(answerer, sessions.agent.sessions[1]));
+	answer(b);
+	sessions.exit(false, asker);
+	assert(f.tasks[asker].status == TaskStatus.failed && runner.sessionForTask(asker) is null);
+	assert(sessions.agent.sessions.length == 3 && f.wakeCalls == wakes && f.sentTids.length == sends);
+
+	auto restored = new BatchInvariantFixture(scratch.path);
+	restored.persistence = f.persistence;
+	restored.tasks = null;
+	foreach (row; restored.persistence.loadTasks())
+	{
+		restored.tasks[row.tid] = TaskData(row.tid, row.workspace, row.projectPath);
+		auto task = &restored.tasks[row.tid];
+		task.status = cast(TaskStatus) row.status;
+		task.parentTid = row.parentTid;
+		task.relationType = row.relationType;
+	}
+	auto rebuilt = restored.makeBackend();
+	rebuilt.rebuildWaits();
+	rebuilt.pumpRestoredMailboxes();
+	drainNextTicks();
+	assertCancelled(rebuilt);
+	assert(restored.wakeCalls == 0 && restored.sentTids.length == 0);
 }

@@ -6,7 +6,7 @@ export async function killTask(client: HarnessClient, tid: number) {
   const view = taskView(client, tid);
   await expect(view.locator(".btn-banner-stop")).toBeEnabled();
   // master fixtures.ts:206
-  client.killTask(tid);
+  client.killTask(tid, "task");
   // master fixtures.ts:207
   await expect(view.locator(".btn-banner-archive")).toBeVisible();
 }

@@ -153,7 +153,10 @@ def run(args):
         if args.command == "snapshot":
             return tasks[tid]
         if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
-            ws.send(json.dumps({"type": args.command, "tid": tid}))
+            request = {"type": args.command, "tid": tid}
+            if args.command == "kill":
+                request["scope"] = "task"
+            ws.send(json.dumps(request))
             deadline = time.monotonic() + HANG_TIMEOUT
             while True:
                 frame = receive(ws, deadline, allow_exit=args.command == "kill")

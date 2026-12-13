@@ -440,7 +440,7 @@ harnessTest(
       expectToolReferences(live(), launcher);
       expectToolReferences(steering.frames(), steering.tool);
       if (agentType === "claude") {
-        client.killTask(tid);
+        client.killTask(tid, "task");
         await client.waitFor(
           "native session exit",
           () => !client.tasks.get(tid)?.alive,

@@ -93,7 +93,8 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
-import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.agent.contract : HistoryTarget, Agent, ResourceLiveState;
+import cydo.protocol : KillScope;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
@@ -106,7 +107,7 @@ import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
-import cydo.agent.drivers.codex : CodexSession;
+import cydo.agent.drivers.codex : CodexAgent, CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
@@ -2982,22 +2983,19 @@ unittest
 		frame => jsonParse!TestPublicationProbe(frame).type == "task_history_end"));
 }
 
+private final class NoStopAgent : CodexAgent
+{
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		auto caps = super.capabilities(kind, state);
+		caps.stop = false;
+		return caps;
+	}
+}
+
 @("WebSocket Kill admission matches the published capability")
 unittest
 {
-	import cydo.agent.contract : ResourceLiveState;
-	import cydo.agent.drivers.codex : CodexAgent;
-
-	class NoStopAgent : CodexAgent
-	{
-		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
-		{
-			auto caps = super.capabilities(kind, state);
-			caps.stop = false;
-			return caps;
-		}
-	}
-
 	struct Row
 	{
 		TaskStatus status;
@@ -3044,7 +3042,7 @@ unittest
 		assert(snapshot.canKill == (row.mapped && row.stopSupported));
 
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
 		if (snapshot.canKill)
 		{
@@ -3111,7 +3109,7 @@ unittest
 	assert(snapshot.tid == tid && snapshot.paused && snapshot.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	assert(queuedUpdates == 1 && session.stops == 1 && !session.frozen);
 	assert(framesBeforeRelease == before && fixture.socket.sent.length == before + 1);
 	snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
@@ -3165,7 +3163,7 @@ unittest
 	assert(runner.sessionForTask(tid) is session && session.canKill && !task.wasKilledByUser);
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
 	assert(error.type == "error" && error.tid == tid && error.message == "This task does not support kill");
@@ -3233,7 +3231,7 @@ unittest
 			reapedBeforeEnding = !task.ending && !exists(release) && session.inputClosed && !session.canKill;
 			lastUpdate = fixture.socket.sent[$ - 1];
 			auto before = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 			replies = fixture.socket.sent[before .. $];
 			releaseStdout();
 		});
@@ -3361,7 +3359,7 @@ unittest
 	assert(snapshot.tid == tid && snapshot.status == "waiting" && !snapshot.alive && snapshot.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(!fixture.socket.sent[before .. $].any!(
 		frame => jsonParse!TestPublicationProbe(frame).type == "error"));
@@ -3369,7 +3367,7 @@ unittest
 	assert(routeRefusal == "Codex fork source owner closed before its route was ready");
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 	before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
@@ -3418,7 +3416,7 @@ unittest
 			&& !snapshot.capabilities.stop);
 
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		// The lifecycle transition and the Kill handler both publish synchronously.
 		assert(fixture.socket.sent.length == before + 1);
 		auto persisted = app.persistence.loadTasks()[0];
@@ -3475,7 +3473,7 @@ unittest
 		NativeHistoryProfile(agent.driver, project.path), "");
 	assert(runner.sessionForTask(tid) is session && !session.canKill && !session.inputClosed);
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(session.endMode == EndMode.terminate && session.closes == 1);
 	assert(task.status == TaskStatus.active && terminalChildren.length == 0);
@@ -3527,11 +3525,107 @@ unittest
 	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(cast(SessionSubmissionCancelled) rejection);
 	assert(!fixture.socket.sent[before .. $].any!(
 		frame => jsonParse!TestPublicationProbe(frame).type == "error"));
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 	assert(snapshot.status == "failed" && !snapshot.canKill && !snapshot.alive);
+}
+
+@("WebSocket Kill scope controls which tasks are stopped")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	foreach (requestedScope; [Nullable!KillScope.init, Nullable!KillScope(KillScope.task),
+		Nullable!KillScope(KillScope.subtree)])
+	{
+		auto project = TestDir("ws-kill-scope");
+		auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto root = fixture.tid;
+		auto child = app.persistence.createTask();
+		app.tasks[child] = TaskData(child, "local", app.tasks[root].projectPath);
+		app.tasks[child].parentTid = root;
+		app.tasks[child].relationType = "subtask";
+		const terminalRoot = !requestedScope.isNull && requestedScope.get == KillScope.subtree;
+		auto rootStatus = terminalRoot ? TaskStatus.completed : TaskStatus.active;
+		foreach (tid; [root, child])
+		{
+			auto task = &app.tasks[tid];
+			task.status = tid == root ? rootStatus : TaskStatus.active;
+			task.agentName = "test";
+			task.taskType = "test";
+			app.persistence.setLifecycleStatus(tid, task.status, "");
+		}
+		auto host = TaskSessionRunnerHost(
+			getTask: (int tid) => tid in app.tasks,
+			snapshotTaskIds: () => [root, child],
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+			taskTypeCatalog: app.taskTypeCatalog,
+			taskAgent: &app.taskAgent,
+			transitionTaskFrom: &app.taskLifecycle.transitionTask,
+			hasPendingChildQuestion: &app.workflowTools.hasPendingChildQuestion,
+			hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
+			recordChildTerminal: &app.workflowTools.recordChildTerminal,
+		);
+		auto agent = app.taskAgent(&app.tasks[child]).require();
+		configureControllableSessionHost(host, agent);
+		host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+		auto runner = makeTestTaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		foreach (tid; [root, child])
+			app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+
+		GatedSubmissionSession childSession;
+		if (terminalRoot)
+		{
+			childSession = new GatedSubmissionSession;
+			app.tasks[child].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(child), ProcessState.Alive);
+			runner.installControllableSession(child, childSession, new NoStopAgent,
+				NativeHistoryProfile(agent.driver, project.path), "");
+			assert(!app.currentTaskCapabilities(app.tasks[child]).stop);
+
+			auto beforeSingle = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: child,
+				scope_: Nullable!KillScope(KillScope.task))));
+			assert(fixture.socket.sent.length == beforeSingle + 1);
+			auto refused = jsonParse!ErrorMessage(fixture.socket.sent[beforeSingle]);
+			assert(refused.message == "This task does not support kill" && refused.tid == child);
+			assert(childSession.stops == 0 && !app.tasks[child].treeKilled);
+
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: child,
+				scope_: Nullable!KillScope(KillScope.subtree))));
+			assert(childSession.stops == 0 && app.tasks[child].treeKilled);
+			assert(runner.sessionForTask(child) is childSession && childSession.alive);
+			assert(app.tasks[child].status == TaskStatus.active);
+		}
+		const before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: root, scope_: requestedScope)));
+		if (terminalRoot)
+		{
+			assert(childSession.stops == 1 && app.tasks[child].treeKilled);
+			childSession.deliverServerExit(-9);
+		}
+		drainNextTicks();
+		if (requestedScope.isNull)
+		{
+			assert(fixture.socket.sent.length == before + 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+			assert(error.type == "error" && error.tid == root && error.message == "Kill requires a scope");
+			assert(app.tasks[root].status == TaskStatus.active && app.tasks[child].status == TaskStatus.active);
+		}
+		else
+		{
+			assert(!fixture.socket.sent[before .. $].any!(
+				frame => jsonParse!TestPublicationProbe(frame).type == "error"));
+			assert(app.tasks[root].status == (terminalRoot ? TaskStatus.completed : TaskStatus.failed));
+			assert(app.tasks[child].status == (terminalRoot ? TaskStatus.failed : TaskStatus.active));
+		}
+	}
 }

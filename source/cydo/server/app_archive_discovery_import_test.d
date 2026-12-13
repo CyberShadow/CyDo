@@ -96,6 +96,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : KillScope;
 import cydo.protocol : ErrorOperation, TaskHistoryEndMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskDeletedMessage, TaskStatus, TaskUpdatedMessage, ImportUnavailableReason, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -718,6 +719,7 @@ unittest
 		const settingWrite = ["set_entry_point", "set_agent_name", "set_task_title",
 			"set_task_type", "set_task_overrides"].canFind(command);
 		auto message = WsMessage(type: command, tid: tid, workspace: "local",
+			scope_: command == "kill" ? Nullable!KillScope(KillScope.task) : Nullable!KillScope.init,
 			title: "new title", content: JSONFragment(`"new draft"`),
 			dry_run: preview, correlation_id: preview ? "capability-preview"
 				: settingWrite ? "capability-write" : null);
@@ -786,11 +788,11 @@ unittest
 	app.taskSessionRunner = runner;
 	assert(fixture.session.canKill && !task.paused);
 	agent.caps = supported;
-	app.broadcastTaskUpdate(tid);
+	app.taskList.broadcastTaskUpdate(tid);
 	assert(jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task.canKill);
 
 	agent.caps.stop = false;
-	app.broadcastTaskUpdate(tid);
+	app.taskList.broadcastTaskUpdate(tid);
 	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
 	assert(!snapshot.capabilities.stop && !snapshot.canKill);
 	assertRefused("kill");
@@ -1586,6 +1588,7 @@ unittest
 		"set_task_title", "set_task_type", "set_entry_point", "set_agent_name", "request_task_types"])
 	{
 		message.type = command;
+		message.scope_ = command == "kill" ? Nullable!KillScope(KillScope.task) : Nullable!KillScope.init;
 		foreach (dryRun; command == "undo_task" ? [false, true] : [false])
 		{
 			message.dry_run = dryRun;

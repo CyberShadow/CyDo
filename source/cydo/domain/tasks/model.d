@@ -1227,6 +1227,7 @@ final class TaskProcessQueue
 		Promise!void result;
 		size_t ticket;
 		bool refusedOnShutdown, sessionBound;
+		Nullable!ulong reopenGeneration;
 		void delegate(Exception) onRejected;
 
 		void reject(Exception error)
@@ -1254,6 +1255,17 @@ final class TaskProcessQueue
 	@property bool deadPending() const { return pendingDead_.length > 0; }
 	@property bool alivePending() const { return wakes_.length > 0; }
 
+	Promise!void lastPendingWake()
+	{
+		return alivePending ? wakes_[$ - 1].result : null;
+	}
+
+	bool allowsTreeReopen(ulong generation) const
+	{
+		return alivePending && !wakes_[0].reopenGeneration.isNull
+			&& wakes_[0].reopenGeneration.get == generation;
+	}
+
 	/// Closed input can be observed before the owner enqueues Dead.
 	void repumpAfterDead(void delegate() callback)
 	{
@@ -1265,12 +1277,14 @@ final class TaskProcessQueue
 	/// Hold the lock while binding the session and issuing the write, then
 	/// release it before waiting for the returned promise to settle.
 	Promise!void requestAlive(Promise!void delegate() granted,
-		void delegate(Exception) onRejected = null, bool sessionBound = false)
+		void delegate(Exception) onRejected = null, bool sessionBound = false,
+		Nullable!ulong reopenGeneration = Nullable!ulong.init)
 	{
 		auto wake = new Wake;
 		wake.result = new Promise!void;
 		wake.onRejected = onRejected;
 		wake.sessionBound = sessionBound;
+		wake.reopenGeneration = reopenGeneration;
 		if (closed_)
 			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
 		else
@@ -2482,6 +2496,15 @@ struct TaskData
 	int memoryKillResumes;
 	/// An explicit Kill targets this session directly or through its shared owner.
 	bool sessionKilled;
+	bool treeKilled;
+	ulong treeKillGeneration;
+
+	void fenceTree()
+	{
+		treeKilled = true;
+		++treeKillGeneration;
+	}
+
 	bool wasKilledByUser = false;  // set when user explicitly kills via stop button
 	private bool undoStopInProgress_; // true while undo fallback owns post-stop reload/finalization
 	void delegate() applyCodexUndoStopStatus; // set on exit and consumed by revert settlement

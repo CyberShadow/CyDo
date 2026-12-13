@@ -1626,10 +1626,18 @@ enum SuggestionOutcomeAction : string
 	typed = "typed",
 }
 
+enum KillScope : string
+{
+	task = "task",
+	subtree = "subtree",
+}
+
 @WireSemantics("For an effectively paused task, interrupt, close_stdin, resume, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived and compact_task return error with message Task is paused. Message, Undo and override writes have their own refusal replies.")
 @WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {
+	@WireSemantics("Kill requires a scope. Task scope applies Kill admission to the requested task. Subtree scope applies the Stop capability gate to the root and kills eligible descendants, including through finished and virtual tasks.")
+	@JSONName("scope") @JSONOptional Nullable!KillScope scope_;
 	string type;
 	string title;
 	@JSONOptional TaskOverrides overrides;

@@ -755,7 +755,7 @@ harnessTest(
       const task = client.tasks.get(child);
       return task !== undefined && canKillTask(task);
     });
-    client.killTask(child);
+    client.killTask(child, "task");
     await client.waitFor(
       "child is dead",
       () => client.tasks.get(child)?.alive === false,

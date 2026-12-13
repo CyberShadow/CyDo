@@ -4065,7 +4065,7 @@ export function useTaskManager(
 
   const kill = useCallback((uuid: string) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
-    if (tid !== null) connRef.current?.sendKill(tid);
+    if (tid !== null) connRef.current?.sendKill(tid, "task");
   }, []);
 
   const setPaused = useCallback((tid: number, paused: boolean) => {

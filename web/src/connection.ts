@@ -374,8 +374,8 @@ export class Connection {
     this.send({ type: "interrupt", tid });
   }
 
-  sendKill(tid: number) {
-    this.send({ type: "kill", tid });
+  sendKill(tid: number, scope: NonNullable<WsMessage["scope"]>) {
+    this.send({ type: "kill", tid, scope });
   }
 
   setPaused(tid: number, paused: boolean) {

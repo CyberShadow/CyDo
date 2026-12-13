@@ -552,7 +552,7 @@ harnessTest(
     const updatedModel = agentType === "claude" ? "fable" : codexUpdatedModel;
     const tid = await client.createTask(agentType, "hello", undefined, "blank");
     await client.waitForTurnIdle(tid, undefined, (task) => task.alive);
-    client.killTask(tid);
+    client.killTask(tid, "task");
     await client.waitFor(`stopped task with ${initialModel} usage`, () => {
       const task = client.tasks.get(tid);
       return task?.alive === false && task.usageModel === initialModel;

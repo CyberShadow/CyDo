@@ -598,8 +598,8 @@ export class HarnessClient {
     this.send({ type: "interrupt", tid });
   }
 
-  killTask(tid: number) {
-    this.send({ type: "kill", tid });
+  killTask(tid: number, scope: "task" | "subtree") {
+    this.send({ type: "kill", tid, scope });
   }
 
   closeStdin(tid: number) {

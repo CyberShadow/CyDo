@@ -1210,7 +1210,7 @@ harnessTest(
     );
 
     const killCursor = client.frames.length;
-    client.killTask(tid);
+    client.killTask(tid, "task");
     const deadTask = await client.waitFor("terminal killed task update", () =>
       client.frames.slice(killCursor).flatMap((frame) =>
         "type" in frame &&

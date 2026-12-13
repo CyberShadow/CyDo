@@ -1381,7 +1381,7 @@ harnessTest(
     const steer = "pi-undelivered-draft";
     const correlation = await acceptedSteer(client, tid, steer);
     const beforeKill = client.frames.length;
-    client.killTask(tid);
+    client.killTask(tid, "task");
     const history = await client.waitFor(
       "Kill reload restores the queued draft",
       () => {

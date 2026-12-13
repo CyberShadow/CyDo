@@ -265,6 +265,7 @@ interface ToolsBackend
 	Promise!McpResult handleBash(string callerTid, string command);
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation);
+	bool callerTreeKilled(string callerTid);
 	Promise!void acquireTreeTurn(string callerTid);
 	void releaseTreeTurn(string callerTid);
 	string worktreeCallerArchiveError(string callerTid);
@@ -387,16 +388,22 @@ class CydoToolsImpl : CydoTools
 		{
 			app.acquireTreeTurn(callerTid).await();
 			scope (exit) app.releaseTreeTurn(callerTid);
+			if (app.callerTreeKilled(callerTid))
+				return McpResult("Task was killed", true);
 			if (auto error = app.worktreeCallerArchiveError(callerTid))
 				return McpResult(error, true);
 			auto eligibility = app.subtaskBatchEligibility(callerTid);
 			if (eligibility.isError)
 				return eligibility;
-			auto launches = new TaskLaunch[tasks.length];
-			foreach (i, ref vt; validated)
-				launches[i] = vt.prepare().await();
+			TaskLaunch[] launches;
+			foreach (ref vt; validated)
+			{
+				if (app.callerTreeKilled(callerTid))
+					break;
+				launches ~= vt.prepare().await();
+			}
 
-			auto launched = new LaunchedTask[tasks.length];
+			auto launched = new LaunchedTask[launches.length];
 			foreach (i, launch; launches)
 				launched[i] = launch();
 			batch = app.registerBatchAndAwait(callerTid, call, launched, cancellation);
@@ -508,6 +515,7 @@ unittest
 			assert(0, "unexpected call");
 		}
 
+		bool callerTreeKilled(string callerTid) { assert(0, "unexpected call"); }
 		Promise!void acquireTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		void releaseTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		string worktreeCallerArchiveError(string callerTid) { assert(0, "unexpected call"); }

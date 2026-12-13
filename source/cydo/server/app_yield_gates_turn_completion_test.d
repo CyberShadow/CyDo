@@ -92,6 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : KillScope;
 import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -645,7 +646,7 @@ unittest
 			persistTaskPaused: (int, bool) { ++pauseWrites; },
 		));
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
 
 		assert(task.paused == paused && session.frozen == paused && pauseWrites == 0);
@@ -3264,5 +3265,243 @@ unittest
 		assert(diagnostic.subject == "Failed to load session history");
 		assert(diagnostic.body.startsWith(detail ~ "\n\n"), diagnostic.body);
 		task.history.reload(watermark);
+	}
+}
+
+@("WebSocket subtree Kill reports a scope failure and still stops the child")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	class FailedScopeKillSession : GatedSubmissionSession
+	{
+		bool held;
+		override @property bool frozen() const { return held; }
+		override void signalScopeKill() { throw new Exception("Scope kill write failed"); }
+	}
+
+	foreach (frozen; [false, true])
+	{
+		auto scratch = TestDir("ws-partial-subtree-kill");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto root = fixture.tid;
+		auto child = app.persistence.createTask();
+		app.tasks[child] = TaskData(child, "local", app.tasks[root].projectPath);
+		app.tasks[child].parentTid = root;
+		app.tasks[child].relationType = "subtask";
+		foreach (tid; [root, child])
+		{
+			app.tasks[tid].status = TaskStatus.active;
+			app.tasks[tid].agentName = "test";
+			app.persistence.setLifecycleStatus(tid, TaskStatus.active, "");
+		}
+		auto session = new FailedScopeKillSession;
+		auto agent = app.taskAgent(&app.tasks[root]).require();
+		auto host = TaskSessionRunnerHost(
+			getTask: (int tid) => tid in app.tasks,
+			snapshotTaskIds: () => [root, child],
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+			taskTypeCatalog: app.taskTypeCatalog,
+			taskAgent: &app.taskAgent,
+			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+			transitionTaskFrom: &app.taskLifecycle.transitionTask,
+			recordChildTerminal: (int) => false,
+		);
+		configureControllableSessionHost(host, agent);
+		auto runner = makeTestTaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		app.tasks[root].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(root), ProcessState.Alive);
+		app.tasks[child].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(child));
+		runner.installControllableSession(root, session, agent, NativeHistoryProfile(agent.driver, scratch.path), "");
+		app.tasks[root].paused = session.held = frozen;
+
+		bool staleWrite;
+		if (!frozen)
+			runner.wakeSession(root, (AgentSession target) {
+				staleWrite = true;
+				return resolve();
+			}).ignoreResult();
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: root,
+			scope_: Nullable!KillScope(KillScope.subtree))));
+		drainNextTicks();
+
+		assert(app.tasks[root].paused == frozen && app.tasks[root].status == TaskStatus.active && session.stops == 0);
+		assert(app.tasks[root].treeKilled && !staleWrite);
+		assert(app.tasks[child].status == TaskStatus.failed);
+		ErrorMessage[] errors;
+		foreach (frame; fixture.socket.sent[before .. $])
+			if (jsonParse!TestPublicationProbe(frame).type == "error")
+				errors ~= jsonParse!ErrorMessage(frame);
+		assert(errors.length == 1 && errors[0].tid == root);
+		import std.algorithm : canFind;
+		assert(errors[0].message.canFind("Scope kill write failed"));
+
+		if (!frozen)
+		{
+			app.handleUserMessage(fixture.socket, testBrowserSubmission(root, "Send after scope failure",
+				"00000000-0000-4000-8000-0000000000f4"));
+			drainNextTicks();
+			assert(session.sendCalls == 1 && session.sources == [MessageSource.user]);
+			assert(runner.sessionForTask(root) is session && !app.tasks[root].treeKilled);
+			session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+		}
+	}
+}
+
+@("Subtree Kill refuses buffered MCP dispatch until a user reopens the member")
+unittest
+{
+	import cydo.domain.task_types.definition : CreatableEntryPointDef, SingletonAudience, SingletonDef;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.conv : to;
+
+	class DispatchSession : GatedSubmissionSession
+	{
+		bool refuseKill;
+		override void signalScopeKill()
+		{
+			if (refuseKill)
+				throw new Exception("Scope kill write failed");
+		}
+	}
+
+	enum Scenario { single, buffered, suspended }
+	foreach (scenario; [Scenario.single, Scenario.buffered, Scenario.suspended])
+	{
+		const subtree = scenario != Scenario.single;
+		auto scratch = TestDir("subtree-mcp-dispatch");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto member = &app.tasks[tid];
+		member.agentName = "test";
+		member.taskType = "caller";
+		member.status = TaskStatus.alive;
+		app.persistence.setLifecycleStatus(tid, member.status, "");
+
+		auto agent = app.taskAgent(member).require();
+		auto host = TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			snapshotTaskIds: () => [tid],
+			currentConfig: () => &app.runtimeState.testConfig(),
+			currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+			taskTypeCatalog: app.taskTypeCatalog,
+		);
+		configureControllableSessionHost(host, agent);
+		host.closeToolCalls = &app.closeToolCalls;
+		host.openToolCalls = &app.openToolCalls;
+		auto runner = makeTestTaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		member.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		auto session = new DispatchSession;
+		session.refuseKill = subtree;
+		runner.installControllableSession(tid, session, agent, NativeHistoryProfile(agent.driver, ""), "");
+		TaskTypeDef caller;
+		caller.name = "caller";
+		caller.creatable_entry_points = [CreatableEntryPointDef("review", default_: true)];
+		TaskTypeDef worker;
+		worker.name = "worker";
+		int[] started;
+		int singletonAttempts;
+		int discoveryCalls;
+		auto discovered = new Promise!void;
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int id) => id in app.tasks,
+			afterWorkspacesSettled: (Promise!McpResult delegate() lookup) {
+				++discoveryCalls;
+				return discovered.then(lookup);
+			},
+			workspacesWithProject: (string path) => ["local"],
+			taskTypesForProject: (string path) => [caller, worker],
+			entryPointsForProject: (string path) => [UserEntryPointDef("review", "caller", "Review")],
+			singletonsForProject: (string path) => [SingletonDef(name: "worker", task_type: "worker",
+				offered_to: SingletonAudience.all)],
+			readPromptFile: (string path, string project, string[string] vars) =>
+				vars[path == "prompts/created_by_task.md" ? "prompt" : "message"],
+			workDirectory: (const TaskData* task) => task.projectPath,
+			createUserTask: (UserTaskSpec spec) {
+				auto id = app.persistence.createTask(spec.workspace, spec.projectPath, "test");
+				app.tasks[id] = TaskData(id, spec.workspace, spec.projectPath);
+				return id;
+			},
+			startUserTask: (int id, string prompt) {
+				assert(prompt == "Start a review");
+				started ~= id;
+				app.tasks[id].status = TaskStatus.active;
+				app.persistence.setLifecycleStatus(id, TaskStatus.active, "");
+				return resolve(SubmissionOutcome());
+			},
+			singletonForTask: (int id, string name) {
+				assert(id == tid && name == "worker");
+				++singletonAttempts;
+				return reject!(int, Exception)(new Exception("Singleton startup refused by fixture"));
+			},
+		));
+
+		McpResult dispatch(string tool, string args, string item)
+		{
+			McpResult[] replies;
+			app.dispatchTool(tool, tid.to!string, item, JSONFragment(args), new ToolCallCancellation)
+				.then((McpResult reply) { replies ~= reply; }).ignoreResult();
+			drainNextTicks();
+			assert(replies.length == 1);
+			return replies[0];
+		}
+		enum create = `{"prompt":"Start a review","start":true}`;
+		auto createInProject = `{"prompt":"Start a review","start":true,"project":`
+			~ toJson(scratch.path) ~ "}";
+		enum request = `{"to":"worker","message":"Review this"}`;
+		if (scenario == Scenario.suspended)
+		{
+			auto cancellation = new ToolCallCancellation;
+			McpResult[] replies;
+			app.dispatchTool("CreateTask", tid.to!string, "suspended-create", JSONFragment(createInProject), cancellation)
+				.then((McpResult reply) { replies ~= reply; }).ignoreResult();
+			drainNextTicks();
+			assert(discoveryCalls == 1 && replies.length == 0 && !cancellation.cancelled);
+			assert(runner.killTaskTree(tid, (int) => true) == ["Scope kill write failed"]);
+			assert(runner.sessionForTask(tid) is session && session.stops == 0);
+			assert(cancellation.cancelled && member.treeKilled);
+			discovered.fulfill();
+			drainNextTicks();
+			assert(replies.length == 1 && replies[0].isError && replies[0].text == "Cancelled by the agent");
+			assert(app.tasks.length == 1 && app.persistence.loadTasks().length == 1 && started.length == 0);
+			continue;
+		}
+		if (subtree)
+		{
+			assert(runner.killTaskTree(tid, (int) => true) == ["Scope kill write failed"]);
+			foreach (tool, args; ["CreateTask": create, "Request": request])
+			{
+				auto result = dispatch(tool, args, "fenced-" ~ tool);
+				assert(result.isError && result.text == "Task was killed");
+				assert(member.status == TaskStatus.alive && member.turns.quiescent);
+				assert(app.tasks.length == 1 && app.persistence.loadTasks().length == 1);
+				assert(started.length == 0 && singletonAttempts == 0);
+			}
+			runner.wakeSession(tid, (AgentSession target) {
+				assert(target is session);
+				return resolve();
+			}, userReopen: true).ignoreResult();
+			drainNextTicks();
+			assert(!member.treeKilled);
+		}
+		else
+			assert(runner.killTask(tid, true) is null && session.stops == 1);
+
+		discovered.fulfill();
+		assert(!dispatch("CreateTask", subtree ? createInProject : create, "admitted-create").isError);
+		assert(started == [tid + 1] && app.tasks.length == 2 && app.persistence.loadTasks().length == 2);
+		auto requested = dispatch("Request", request, "admitted-request");
+		assert(requested.isError && requested.text == "Singleton startup refused by fixture", requested.text);
+		assert(singletonAttempts == 1);
 	}
 }

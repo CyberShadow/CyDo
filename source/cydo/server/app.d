@@ -98,6 +98,7 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : KillScope;
 import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -915,6 +916,7 @@ class App
 			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
 			failPendingPermissionPromptOnExit: &workflowTools.failPendingPermissionPromptOnExit,
 			abandonToolCalls: &abandonToolCalls,
+			abandonTreeWork: &workflowTools.abandonTreeWork,
 			closeToolCalls: &closeToolCalls,
 			openToolCalls: &openToolCalls,
 			decideToolPermission: &workflowTools.decideToolPermission,
@@ -1570,6 +1572,8 @@ class App
 		{
 			if (auto tdp = parsedTid in tasks)
 			{
+				if (tdp.treeKilled)
+					return resolve(McpResult("Task was killed", true));
 				if (tdp.pendingContinuation !is null)
 					return resolve(McpResult(
 						"Tool call rejected: you already called SwitchMode/Handoff. "
@@ -1868,7 +1872,8 @@ class App
 		if (task !is null && json.type == WsRequestType.kill)
 		{
 			string killScope;
-			if (!taskSessionRunner.taskCanKill(json.tid, killScope, currentTaskCapabilities(*task).stop))
+			if (!json.scope_.isNull && json.scope_.get == KillScope.task
+				&& !taskSessionRunner.taskCanKill(json.tid, killScope, currentTaskCapabilities(*task).stop))
 			{
 				auto decision = TaskActionDecision(TaskAction.stop, Nullable!TaskRefusal(
 					task.status == TaskStatus.importable
@@ -2267,7 +2272,7 @@ class App
 				onRejected: (Exception e) {
 					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
 						rejectInitialSubmission(e);
-				}),
+				}, userReopen: source == MessageSource.user),
 			tid, (AgentSession target) {
 			return sendTaskMessage(tid, target, claim, messageToSend, blocks, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
@@ -2776,7 +2781,7 @@ class App
 			taskSessionRunner.wakeSession(wakeTid, write, onRejected: (Exception e) {
 				if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
 					rejectSubmission(e);
-			}),
+			}, userReopen: true),
 			tid, (AgentSession target) {
 			auto queued = tid in tasks;
 			assert(queued !is null, "User message submission task disappeared before dispatch");
@@ -2927,7 +2932,7 @@ class App
 		if (td.agentSessionId.length == 0)
 			return refuse("This task has no saved session to resume");
 		if (!td.ending && !td.processQueue.deadPending
-			&& (taskAlive(tid) || td.processQueue.alivePending))
+			&& (taskAlive(tid) || (td.processQueue.alivePending && !td.treeKilled)))
 			return refuse("This session is already running or starting");
 		if (taskSessionRunner.forkSourceOperationInProgress(tid))
 			return refuse("Wait for the history operation before resuming this session");
@@ -2947,7 +2952,7 @@ class App
 					TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
 					TaskStatus.alive, TaskNotificationChange.clearAttention);
 		}
-		if (!td.processQueue.deadPending)
+		if (!td.processQueue.deadPending && !td.treeKilled)
 			markAlive();
 		taskSessionRunner.wakeSession(tid, (AgentSession target) {
 			markAlive();
@@ -2958,7 +2963,7 @@ class App
 				warningf("Error generating suggestions: %s", e.msg);
 			workflowTools.pump(tid);
 			return resolve();
-		}).except((Exception e) {
+		}, userReopen: true).except((Exception e) {
 			if (cast(SessionSubmissionCancelled) e)
 				return;
 			if (!cast(TaskWakeFailed) e)
@@ -3165,9 +3170,23 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
+		if (json.scope_.isNull)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
+			return;
+		}
 		string reason;
 		auto snapshots = taskList.collectTaskUpdates(() {
-			reason = taskSessionRunner.killTask(tid, currentTaskCapabilities(tasks[tid]).stop);
+			final switch (json.scope_.get)
+			{
+			case KillScope.task:
+				reason = taskSessionRunner.killTask(tid, currentTaskCapabilities(tasks[tid]).stop);
+				break;
+			case KillScope.subtree:
+				reason = taskSessionRunner.killTaskTree(tid,
+					(int member) => member != tid || currentTaskCapabilities(tasks[tid]).stop).join("\n");
+				break;
+			}
 		});
 		foreach (changedTid; snapshots.keys)
 			if (changedTid in tasks)
@@ -3366,6 +3385,8 @@ class App
 
 		auto td = tid in tasks;
 		assert(td !is null, "Task must exist when sending a message");
+		if (td.treeKilled && source != MessageSource.user)
+			return resolve(SubmissionOutcome(new SessionSubmissionCancelled("Task was killed")));
 		assert(td.taskType.length > 0, "Task must have a task_type when sending a message");
 		// Backstop for internal and already-scheduled sends.
 		if (auto refusal = nativeUndoDeliveryRefusal(td))

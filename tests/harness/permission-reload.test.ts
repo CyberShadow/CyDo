@@ -141,7 +141,7 @@ for (const [change, alias] of [
         client.tasks.get(tid)?.pendingPermission?.toolUseId,
         prompt.tool_use_id,
       );
-      client.killTask(tid);
+      client.killTask(tid, "task");
       await client.waitFor(
         "stopped Claude task",
         () => client.tasks.get(tid)?.alive === false,
