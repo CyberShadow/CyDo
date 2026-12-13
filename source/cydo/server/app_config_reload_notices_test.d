@@ -861,7 +861,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
-		app.handleCreateTaskMsg(socket, message);
+		app.taskCreation.createTask(socket, message);
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
 	assert(app.persistence.loadTasks().length == 0);
@@ -872,7 +872,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
 	message.correlation_id = "create-after-repair";
-	app.handleCreateTaskMsg(socket, message);
+	app.taskCreation.createTask(socket, message);
 	assert(submissionRejectionCount(socket.sent) == 0);
 	assert(socket.sent[0].canFind(`"type":"task_created"`)
 		&& socket.sent[0].canFind(`"correlation_id":"create-after-repair"`));

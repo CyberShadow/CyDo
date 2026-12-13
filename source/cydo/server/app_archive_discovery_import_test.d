@@ -2,6 +2,8 @@ module cydo.server.app_archive_discovery_import_test;
 
 version (unittest):
 
+import cydo.server.task_creation : outsideWorkspaceReason;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
@@ -1799,7 +1801,7 @@ unittest
 	drainNextTicks();
 
 	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
-	assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == App.outsideWorkspaceReason);
+	assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == outsideWorkspaceReason);
 	assert(task.status == TaskStatus.importable);
 	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "retained"));
 	assert(task.status == TaskStatus.completed && task.workspace == "retained");

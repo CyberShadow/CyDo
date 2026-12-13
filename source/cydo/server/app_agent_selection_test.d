@@ -2,6 +2,8 @@ module cydo.server.app_agent_selection_test;
 
 version (unittest):
 
+import cydo.server.task_creation : outsideWorkspaceReason;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -438,7 +440,7 @@ unittest
 	drainNextTicks();
 
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(error.tid == tid && error.message == App.outsideWorkspaceReason);
+	assert(error.tid == tid && error.message == outsideWorkspaceReason);
 	assert(task.status == TaskStatus.completed && task.needsAttention);
 	assert(launches == 0 && !task.processQueue.alivePending && task.turns.quiescent);
 	auto row = app.persistence.loadTasks()[0];
@@ -1031,7 +1033,7 @@ unittest
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	auto update = jsonParse!TaskUpdatedMessage(socket.sent[1]);
 	assert(update.task.tid == tid && update.task.import_workspaces.get.length == 0);
-	assert(error.tid == tid && error.message == App.outsideWorkspaceReason);
+	assert(error.tid == tid && error.message == outsideWorkspaceReason);
 	assert(app.tasks[tid].status == TaskStatus.importable && app.persistence.loadTasks() == rows);
 
 	socket.sent = null;
@@ -2815,7 +2817,7 @@ unittest
 			destinationFailure = "A shared worktree cannot be made writable. Reset the override or use a task with its own worktree.";
 			break;
 		case Alias.workspaceIneligible, Alias.projectIneligible:
-			destinationFailure = App.outsideWorkspaceReason;
+			destinationFailure = outsideWorkspaceReason;
 			break;
 		}
 
@@ -2849,7 +2851,7 @@ unittest
 					|| change == Alias.projectIneligible))
 			{
 				refusal = K.launch;
-				reason = App.outsideWorkspaceReason;
+				reason = outsideWorkspaceReason;
 			}
 			else if (!mapped && change == Alias.workspaceRemoved && (action == A.edit_message || action == A.edit_raw_event))
 			{

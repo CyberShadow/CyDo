@@ -268,14 +268,14 @@ unittest
 		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
 		workDirectory: (const TaskData* task) => task.projectPath,
 		readPromptFile: &app.taskPrompts.readPromptFile,
-		findExistingSingleton: &app.findExistingSingleton,
-		singletonForTask: &app.singletonForTask,
+		findExistingSingleton: &app.taskCreation.findExistingSingleton,
+		singletonForTask: &app.taskCreation.singletonForTask,
 	));
 
 	auto templateError = collectException(app.taskPrompts.readPromptFile(startupPrompt, project, null));
 	assert(templateError !is null && templateError.msg.canFind("relative.md"));
 	Exception rejection;
-	auto thrown = collectException(app.singletonForTask(caller, "integrator").then(
+	auto thrown = collectException(app.taskCreation.singletonForTask(caller, "integrator").then(
 		(int) { assert(false, "Singleton startup should reject"); },
 		(Exception e) { rejection = e; },
 	).ignoreResult());
@@ -923,7 +923,7 @@ unittest
 				message.project_path = project;
 				message.workspace = "local";
 				message.entry_point = "direct";
-				app.handleCreateTaskMsg(fixture.socket, message);
+				app.taskCreation.createTask(fixture.socket, message);
 				tid = fixture.tid + 1;
 				subject = "Failed to submit initial message";
 				break;

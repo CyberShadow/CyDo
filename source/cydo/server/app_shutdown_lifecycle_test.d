@@ -548,7 +548,7 @@ unittest
 					persistStatus: &app.persistence.setLifecycleStatus,
 					publishSnapshot: &app.taskList.broadcastTaskUpdate,
 				);
-				app.handleCreateTaskMsg(fixture.socket, WsMessage(type: "create_task",
+				app.taskCreation.createTask(fixture.socket, WsMessage(type: "create_task",
 					workspace: "local", project_path: workspaceRoot, agent_name: "claude", entry_point: "blank",
 					content: JSONFragment(toJson([ContentBlock("text", "Queued first message")])),
 					correlation_id: nonce));

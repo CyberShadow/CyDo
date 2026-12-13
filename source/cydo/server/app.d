@@ -37,7 +37,9 @@ mixin SSLUseLib;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
-import cydo.server.task_settings : TaskSettings, TaskSettingsHost, validateUserTitle;
+import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
+import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
+	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
@@ -76,7 +78,7 @@ import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
-import cydo.workflow.tools.backend : UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
+import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 import cydo.domain.agents.pool_selection : MemberFacts;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -93,7 +95,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionsUpdateMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
@@ -118,7 +120,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	formatCompactSingletonToolSummary,
 	PromptTemplate, parsePromptTemplateText,
 	isInteractive, isUserFacingTask,
@@ -170,6 +172,7 @@ class App
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
 	package(cydo.server) TaskPrompts taskPrompts;
+	package(cydo.server) TaskCreation taskCreation;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) TaskData[int] tasks;
@@ -297,6 +300,31 @@ class App
 			outputPath: td => taskPathResolver.outputPath(td),
 			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
 				systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
+		));
+		taskCreation = new TaskCreation(TaskCreationHost(
+			runtimeState: runtimeState,
+			taskList: taskList,
+			taskSettings: taskSettings,
+			taskPrompts: taskPrompts,
+			persistence: () => &persistence,
+			getTask: tid => &tasks[tid],
+			forEachTask: (scope void delegate(ref TaskData) visit) {
+				foreach (ref td; tasks)
+					visit(td);
+			},
+			createTask: (workspace, projectPath, agentName, entryPoint) =>
+				createTask(workspace, projectPath, agentName, entryPoint),
+			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
+			entryPointsForProject: path => taskTypeCatalog.getEntryPointsForProject(path),
+			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
+			taskTypeLoadRefusal: &taskTypeLoadRefusal,
+			sendTo: &clientHub.sendTo,
+			unicastFocusHint: &unicastFocusHint,
+			validateBrowserMessageNonce: &validateBrowserMessageNonce,
+			sendBrowserSubmissionRejected: (ws, correlationId, tid, kind, reason, attachment, errorField) =>
+				sendBrowserSubmissionRejected(ws, correlationId, tid, kind, reason, attachment, errorField),
+			submitCreatedTaskMessage: &submitCreatedTaskMessage,
+			submitInitialMessage: (tid, blocks, source) => submitInitialMessage(tid, blocks, source),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
@@ -536,8 +564,8 @@ class App
 			validateNewTaskPoolModel: (w, a, d) => taskSettings.validateNewTaskPoolModel(w, a, d),
 			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
 			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
-			taskCreationRefusal: &taskCreationRefusal,
-			unresolvedProjectRefusal: &unresolvedProjectRefusal,
+			taskCreationRefusal: (w, p) => taskCreationRefusal(config, w, p),
+			unresolvedProjectRefusal: p => unresolvedProjectRefusal(config, p),
 			createTask: (string workspace, string projectPath, string agentName) {
 				return createTask(workspace, projectPath, agentName);
 			},
@@ -659,11 +687,11 @@ class App
 				taskList.broadcastTaskUpdate(tid);
 			},
 			taskAlive: &taskAlive,
-			findExistingSingleton: &findExistingSingleton,
-			singletonForTask: &singletonForTask,
+			findExistingSingleton: &taskCreation.findExistingSingleton,
+			singletonForTask: &taskCreation.singletonForTask,
 			afterWorkspacesSettled: &discoveryService.afterWorkspacesSettled!McpResult,
 			workspacesWithProject: &workspacesWithProject,
-			createUserTask: &createUserTask,
+			createUserTask: &taskCreation.createUserTask,
 			startUserTask: &startUserTask,
 			singletonsForProject: &taskTypeCatalog.singletonsForProject,
 			workDirectory: &taskPathResolver.workDirectory,
@@ -925,7 +953,7 @@ class App
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
-			isSingletonTask: &isSingletonTask,
+			isSingletonTask: &taskCreation.isSingletonTask,
 			hasOutstandingWork: &workflowTools.hasOutstandingWork,
 			breakWaitCycles: &workflowTools.breakWaitCycles,
 			shuttingDown: () => shuttingDown,
@@ -1872,7 +1900,7 @@ class App
 				if (reason !is null)
 					ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 				break;
-			case WsRequestType.create_task:       handleCreateTaskMsg(ws, json); break;
+			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
 			case WsRequestType.message:           handleUserMessage(ws, json); break;
 			case WsRequestType.resume:            handleResumeMsg(ws, json); break;
@@ -2065,110 +2093,12 @@ class App
 		return null;
 	}
 
-	// Correlated browser creates report validation through the submission receipt.
-	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason, string errorField = null)
-	{
-		if (correlationId.length == 0)
-			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
-		else
-			sendBrowserSubmissionRejected(ws, correlationId, -1,
-				BrowserSubmissionRejectionKind.validation, reason, errorField: errorField);
-	}
-
-	package(cydo.server) void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		string projectPath;
-		if (json.project_path.length > 0)
-		{
-			try
-				projectPath = canonicalProjectPath(json.project_path);
-			catch (Exception)
-			{
-				auto reason = "Project path must be an existing directory";
-				rejectBrowserTaskCreation(ws, json.correlation_id, reason);
-				return;
-			}
-		}
-		if (auto refusal = taskCreationRefusal(json.workspace, projectPath))
-		{
-			rejectBrowserTaskCreation(ws, json.correlation_id, refusal);
-			return;
-		}
-
-		// Top-level user task creation must always come through a concrete entry point.
-		// Internal tasks (subtasks, continuations, imports) are created through other paths.
-		if (json.entry_point.length == 0)
-		{
-			auto reason = "Top-level task creation requires an entry point";
-			rejectBrowserTaskCreation(ws, json.correlation_id, reason);
-			return;
-		}
-		auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
-		if (ep is null)
-			return;
-
-		ContentBlock[] blocks;
-		if (json.content.json !is null)
-			blocks = jsonParse!(ContentBlock[])(json.content.json);
-		if (blocks.length > 0 && !validateBrowserMessageNonce(ws, json.correlation_id, -1))
-			return;
-		foreach (ref block; blocks)
-		{
-			if (block.type != "image" && block.type != "draft_image")
-				continue;
-			auto reason = block.type == "image"
-				? "inline images are not supported"
-				: "draft images can only be sent in a message";
-			sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-				BrowserSubmissionRejectionKind.attachment_rejected, reason, 0);
-			return;
-		}
-		createBrowserTask(ws, json, projectPath, ep, blocks);
-	}
-
-	private const(UserEntryPointDef)* validateBrowserEntryPoint(WebSocketAdapter ws,
-		string projectPath, string entryPoint, string correlationId)
-	{
-		if (auto refusal = taskTypeLoadRefusal(projectPath))
-		{
-			rejectBrowserTaskCreation(ws, correlationId, refusal);
-			return null;
-		}
-		auto ep = taskTypeCatalog.getEntryPointsForProject(projectPath).byName(entryPoint);
-		if (ep !is null && !ep.system)
-			return ep;
-
-		auto reason = "Unknown entry point: " ~ entryPoint;
-		rejectBrowserTaskCreation(ws, correlationId, reason);
-		return null;
-	}
-
-	package(cydo.server) enum outsideWorkspaceReason =
-		"Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.";
-
-	package(cydo.server) string taskCreationRefusal(string workspace, string projectPath)
-	{
-		foreach (ref configured; config.workspaces)
-			if (configured.name == workspace && workspace.length > 0)
-				return projectPath.length == 0 || TaskPathResolver.pathIsUnderRoot(projectPath, configured.root)
-					? null : outsideWorkspaceReason;
-		return outsideWorkspaceReason;
-	}
-
-	private string unresolvedProjectRefusal(string projectPath)
-	{
-		foreach (ref configured; config.workspaces)
-			if (TaskPathResolver.pathIsUnderRoot(projectPath, configured.root))
-				return null;
-		return outsideWorkspaceReason;
-	}
-
 	/// Import offers gain a workspace on promotion; other tasks keep their stored workspace.
 	package(cydo.server) string taskLaunchRefusal(ref const TaskData td)
 	{
 		if (td.status == TaskStatus.importable)
 			return taskLaunchAvailability(td).importDestinations.get.length == 0 ? outsideWorkspaceReason : null;
-		return taskCreationRefusal(td.workspace, td.projectPath);
+		return taskCreationRefusal(config, td.workspace, td.projectPath);
 	}
 
 	package(cydo.server) TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false,
@@ -2204,73 +2134,6 @@ class App
 		return TaskLaunchAvailability(false, Nullable!(string[])(destinations), reason);
 	}
 
-	private void createBrowserTask(WebSocketAdapter ws, WsMessage json, string projectPath,
-		const UserEntryPointDef* ep, ContentBlock[] blocks)
-	{
-		string agentName;
-		string title;
-		auto error = validateUserTitle(json.title, true, title);
-		string errorField = error.length ? "title" : null;
-		if (error.length == 0)
-		{
-			try
-			{
-				taskSettings.validateSettingsWorkspace(json.workspace);
-				errorField = "agent";
-				auto type = taskTypeCatalog.getTaskTypesForProject(projectPath).byName(ep.resolvedType);
-				assert(type !is null);
-				auto policy = resolveTaskAgentPolicy(config, type, json.workspace);
-				if (json.agent_name !is null)
-				{
-					agentName = json.agent_name;
-					enforce(isSelectableAgentName(config, agentName), "Unknown configured agent: " ~ agentName);
-					policy.requireAllowed(agentName);
-				}
-				else
-					agentName = policy.entryDefault(config, ep.name);
-				errorField = null;
-				if (json.overrides != TaskOverrides.init || isPoolName(config, agentName))
-				{
-					enum validationOnlyTid = 1;
-					auto proposed = TaskData(validationOnlyTid, json.workspace, projectPath);
-					proposed.agentName = agentName;
-					proposed.entryPoint = ep.name;
-					proposed.taskType = ep.resolvedType;
-					error = taskSettings.validateOverridesForTask(&proposed, json.overrides, extractContentText(blocks), &errorField);
-				}
-			}
-			catch (Exception e)
-				error = e.msg;
-		}
-		if (error.length > 0)
-		{
-			rejectBrowserTaskCreation(ws, json.correlation_id, error, errorField);
-			return;
-		}
-
-		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep);
-		auto td = &tasks[tid];
-		td.title = title;
-		td.overrides = json.overrides;
-		if (title.length > 0)
-			persistence.setTitle(tid, title);
-		if (json.overrides != TaskOverrides.init)
-			persistence.setOverrides(tid, toJson(json.overrides));
-		const nonce = json.correlation_id;
-		const lineage = td.history.lineage;
-		if (blocks.length > 0)
-			td.inFlightUiNonceLineage[nonce] = lineage;
-		// Send task_created only to the requesting client (unicast) so that
-		// parallel test workers don't steal each other's task IDs.
-		clientHub.sendTo(ws, Data(taskList.encodeTaskCreated(TaskCreatedMessage("task_created", tid,
-			json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
-		unicastFocusHint(ws, 0, tid);
-		// Broadcast updated task state so all other clients see the new task.
-		taskList.broadcastTaskUpdate(tid);
-
-		submitCreatedTaskMessage(ws, tid, blocks, nonce, lineage);
-	}
-
 	private void submitCreatedTaskMessage(WebSocketAdapter ws, int tid, ContentBlock[] blocks,
 		string nonce, ulong lineage)
 	{
@@ -2295,106 +2158,9 @@ class App
 		}
 	}
 
-	/// Create a top-level task at an entry point. It has no session until it
-	/// is sent its first message.
-	package(cydo.server) int createEntryPointTask(string workspace, string projectPath, string agentName,
-		const UserEntryPointDef* ep)
-	{
-		auto tid = createTask(workspace, projectPath, agentName, ep.name);
-		// Call getTaskTypesForProject() after getEntryPointsForProject() so the cache is populated.
-		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(projectPath);
-		persistence.setEntryPoint(tid, ep.name);
-		tasks[tid].taskType = ep.resolvedType;
-		if (taskTypes.byName(ep.resolvedType) !is null)
-			persistence.setTaskType(tid, ep.resolvedType);
-		return tid;
-	}
-
-	package(cydo.server) int createUserTask(UserTaskSpec spec)
-	{
-		auto ep = taskTypeCatalog.getEntryPointsForProject(spec.projectPath).byName(spec.entryPoint);
-		assert(ep !is null && !ep.system, "CreateTask target must be a user entry point");
-
-		auto type = taskTypeCatalog.getTaskTypesForProject(spec.projectPath).byName(ep.resolvedType);
-		assert(type !is null);
-		auto agent = resolveTaskAgentPolicy(config, type, spec.workspace).entryDefault(config, ep.name);
-		taskSettings.validateNewTaskPoolModel(spec.workspace, agent, *type);
-		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep);
-		auto task = &tasks[tid];
-		task.title = spec.title;
-		task.creatorTid = spec.creatorTid;
-		task.draft = spec.draft;
-		persistence.setTitle(tid, spec.title);
-		persistence.setCreatorTid(tid, spec.creatorTid);
-		persistence.setDraft(tid, spec.draft);
-		logDraftWrite(tid, task.status, "create-task-seed", "", spec.draft);
-		taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
-			spec.projectPath, 0, ""));
-		taskList.broadcastTaskUpdate(tid);
-		return tid;
-	}
-
 	package(cydo.server) Promise!SubmissionOutcome startUserTask(int tid, string prompt)
 	{
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
-	}
-
-	/// Find the newest available singleton in the caller's project and workspace.
-	package(cydo.server) int findExistingSingleton(int callerTid, string name)
-	{
-		auto caller = &tasks[callerTid];
-		int found;
-		foreach (tid, ref td; tasks)
-			if (tid > found && td.parentTid <= 0 && td.entryPoint == name
-				&& td.projectPath == caller.projectPath && td.workspace == caller.workspace
-				&& !td.archived && !td.archiving && td.status != TaskStatus.importable)
-				found = tid;
-		return found;
-	}
-
-	package(cydo.server) Promise!int singletonForTask(int callerTid, string name)
-	{
-		if (auto found = findExistingSingleton(callerTid, name))
-			return resolve(found);
-		auto caller = &tasks[callerTid];
-		if (auto refusal = taskCreationRefusal(caller.workspace, caller.projectPath))
-			return reject!int(new Exception(refusal));
-
-		auto singleton = taskTypeCatalog.singletonsForProject(caller.projectPath).byName(name);
-		assert(singleton !is null, "Request target must be an enabled singleton");
-		auto ep = taskTypeCatalog.getEntryPointsForProject(caller.projectPath).byName(name);
-
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(caller.projectPath)
-			.byName(ep.resolvedType);
-		if (typeDef is null)
-			assert(false, "Singleton entry point '" ~ ep.name
-				~ "' has unknown task type '" ~ ep.resolvedType ~ "'");
-		auto workspace = caller.workspace;
-		auto projectPath = caller.projectPath;
-		// A singleton serves every task in its workspace, so it is nobody's
-		// child: its `parent_agent_type` is the workspace's default agent.
-		string agentName, prompt;
-		try
-		{
-			agentName = resolveTaskAgentPolicy(config, typeDef, workspace).entryDefault(config, ep.name);
-			taskSettings.validateNewTaskPoolModel(workspace, agentName, *typeDef);
-			prompt = taskPrompts.readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
-		}
-		catch (Exception e)
-			return reject!int(e);
-		// `caller` dangles from here on: creating a task grows `tasks`.
-		auto tid = createEntryPointTask(workspace, projectPath, agentName, ep);
-		tasks[tid].title = singleton.title;
-		persistence.setTitle(tid, tasks[tid].title);
-		taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
-			projectPath, 0, ""));
-		taskList.broadcastTaskUpdate(tid);
-		return submitInitialMessage(tid, [ContentBlock("text", prompt)],
-			MessageSource.harness).then((SubmissionOutcome outcome) {
-				enforce(outcome.rejection is null, format!"Could not start singleton %s (task %d): %s"(
-					name, tid, tasks[tid].error));
-				return tid;
-			});
 	}
 
 	/// Start a new top-level task's session with its first message: `blocks`,
@@ -4253,7 +4019,7 @@ class App
 	package(cydo.server) int createTask(string workspace = "", string projectPath = "", string agentName = "",
 		string entryPoint = "")
 	{
-		assert(taskCreationRefusal(workspace, projectPath) is null,
+		assert(taskCreationRefusal(config, workspace, projectPath) is null,
 			"Callers must refuse task creation outside configured workspaces before creating the task");
 		auto tid = reserveTask(workspace, projectPath, agentName, entryPoint);
 		registerReservedTask(tid, workspace, projectPath, agentName, entryPoint);
@@ -5188,18 +4954,12 @@ class App
 		persistence.setLastActive(tid, tasks[tid].lastActive);
 	}
 
-	private bool isSingletonTask(const TaskData* td)
-	{
-		return td.parentTid <= 0 && td.entryPoint.length > 0
-			&& taskTypeCatalog.singletonsForProject(td.projectPath).byName(td.entryPoint) !is null;
-	}
-
 	package(cydo.server) void onTaskTurnCompletedAlive(int tid)
 	{
 		if (tid !in tasks)
 			return;
 		auto td = &tasks[tid];
-		if (!isSingletonTask(td))
+		if (!taskCreation.isSingletonTask(td))
 		{
 			td.needsAttention = true;
 			persistence.setNeedsAttention(tid, true);
@@ -5811,7 +5571,7 @@ class App
 		int owner, out ImportPreparation prepared, bool preview = false)
 	{
 		enum missingCheckout = "The selected workspace does not contain the import preview checkout";
-		if (auto refusal = taskCreationRefusal(workspace, task.projectPath))
+		if (auto refusal = taskCreationRefusal(config, workspace, task.projectPath))
 			return preview ? missingCheckout : refusal;
 		prepared.covered = task.projectPath.length > 0;
 		auto record = task.tid in importableScanRecords_;

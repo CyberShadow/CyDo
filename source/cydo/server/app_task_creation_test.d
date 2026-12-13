@@ -2,6 +2,8 @@ module cydo.server.app_task_creation_test;
 
 version (unittest):
 
+import cydo.server.task_creation : outsideWorkspaceReason, taskCreationRefusal;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
@@ -473,7 +475,7 @@ unittest
 	{
 		auto previousTid = latestTid();
 		fixture.socket.sent = null;
-		fixture.app.handleCreateTaskMsg(fixture.socket, message);
+		fixture.app.taskCreation.createTask(fixture.socket, message);
 		assert(fixture.socket.sent.length == 1);
 		if (message.correlation_id.length == 0)
 		{
@@ -494,7 +496,7 @@ unittest
 	}
 
 	auto beforeInvalidNonce = latestTid();
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("invalid nonce submission", "invalid-create-nonce"));
 	assert(latestTid() == beforeInvalidNonce
 		&& fixture.socket.sent.length == 1
@@ -528,15 +530,15 @@ unittest
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000202");
 	invalid.workspace = "deleted-workspace";
-	assertCreateValidationRejected(invalid, App.outsideWorkspaceReason);
+	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000203");
 	invalid.workspace = "";
 	invalid.entry_point = "removed-entry-point";
-	assertCreateValidationRejected(invalid, App.outsideWorkspaceReason);
+	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 	invalid.project_path = "";
 	invalid.content = JSONFragment.init;
-	assertCreateValidationRejected(invalid, App.outsideWorkspaceReason);
+	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
 	invalid = createMessage("invalid draft", "10000000-0000-4000-8000-000000000204");
 	auto outsideProject = TestDir("outside-project");
@@ -544,7 +546,7 @@ unittest
 	write(buildPath(outsideProject.path, ".cydo", "task-types.yaml"), "task_types: [");
 	invalid.project_path = outsideProject.path;
 	invalid.content = JSONFragment.init;
-	assertCreateValidationRejected(invalid, App.outsideWorkspaceReason);
+	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
 	auto systemEntryPoint = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath)
 		.byName("internal");
@@ -554,7 +556,7 @@ unittest
 	assertCreateValidationRejected(invalid, "Unknown entry point: internal");
 
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("cancelled direct first message", "00000000-0000-4000-8000-000000000030"));
 	assert(fixture.socket.sent.length > 0
 		&& fixture.socket.sent[0].canFind(`"type":"task_created"`), "Text-only creation is synchronous");
@@ -576,7 +578,7 @@ unittest
 	fixture.submissionMessages = null;
 	fixture.submissionTids = null;
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("rejected direct first message", "00000000-0000-4000-8000-000000000031"));
 	auto rejectedTid = latestTid();
 	assert(fixture.app.clientHub.isSubscribed(fixture.socket, rejectedTid));
@@ -657,7 +659,7 @@ unittest
 	fixture.socket.sent = null;
 	fixture.titlePromptReads = 0;
 	fixture.titlePromptTids = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("accepted direct first message", "00000000-0000-4000-8000-000000000032"));
 	auto acceptedTid = latestTid();
 	assert(fixture.app.clientHub.isSubscribed(fixture.socket, acceptedTid));
@@ -725,7 +727,7 @@ unittest
 	fixture.titlePromptReads = 0;
 	fixture.titlePromptTids = null;
 	auto orderedStart = fixture.session.sendCalls;
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("ordered atomic first", "00000000-0000-4000-8000-00000000003a"));
 	auto orderedTid = latestTid();
 	fixture.app.handleUserMessage(fixture.socket,
@@ -800,7 +802,7 @@ unittest
 	scope (exit)
 		disconnectingSocket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(fixture.app, disconnectingSocket);
-	fixture.app.handleCreateTaskMsg(disconnectingSocket,
+	fixture.app.taskCreation.createTask(disconnectingSocket,
 		createMessage("disconnected direct first message", "00000000-0000-4000-8000-000000000033"));
 	auto disconnectingTid = latestTid();
 	auto disconnecting = &fixture.app.tasks[disconnectingTid];
@@ -820,7 +822,7 @@ unittest
 
 		fixture.socket.sent = null;
 		auto submissionIndex = fixture.session.sendCalls;
-		fixture.app.handleCreateTaskMsg(fixture.socket,
+		fixture.app.taskCreation.createTask(fixture.socket,
 			createMessage("direct first message with publication failure", "00000000-0000-4000-8000-0000000000f1"));
 		auto tid = latestTid();
 		drainNextTicks();
@@ -897,7 +899,7 @@ unittest
 	}
 
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket,
+	fixture.app.taskCreation.createTask(fixture.socket,
 		createMessage("atomic launch failure", "00000000-0000-4000-8000-000000000034"));
 	assertLaunchRejected(latestTid(), "00000000-0000-4000-8000-000000000034");
 
@@ -935,7 +937,7 @@ unittest
 		scope (exit) stdThreadLocalLog = previousLogger;
 		auto logger = new DraftTestLogger;
 		stdThreadLocalLog = logger;
-		auto tid = fixture.app.createUserTask(spec);
+		auto tid = fixture.app.taskCreation.createUserTask(spec);
 		drainNextTicks();
 		assert(logger.writes == [
 			format!"draft-write tid=%d status=pending site=task-create old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(tid),
@@ -977,7 +979,7 @@ unittest
 		import std.string : strip;
 
 		enum prompt = "Review the changes and document all findings, including the full reproduction steps and suggested fixes.";
-		auto tid = fixture.app.createUserTask(
+		auto tid = fixture.app.taskCreation.createUserTask(
 			UserTaskSpec("create", projectPath, "isolated", title, "", fixture.tid));
 		auto sendIndex = fixture.session.sendCalls;
 		bool finished;
@@ -1020,11 +1022,11 @@ unittest
 			"Review these changes", fixture.tid);
 		type.agent = "test";
 		type.allowed_agents = SetInfo!(string[])(["test"], true);
-		auto tid = fixture.app.createUserTask(spec);
+		auto tid = fixture.app.taskCreation.createUserTask(spec);
 		assert(fixture.app.tasks[tid].agentName == "test" && rowFor(tid).agentName == "test");
 		auto beforeRejected = latestTid();
 		type.agent = original;
-		auto error = collectException(fixture.app.createUserTask(spec));
+		auto error = collectException(fixture.app.taskCreation.createUserTask(spec));
 		assert(error !is null && error.msg.canFind("resolved to 'claude'"), error is null ? "" : error.msg);
 		assert(latestTid() == beforeRejected);
 	}
@@ -1692,7 +1694,7 @@ unittest
 	inlineImageCreate.content = JSONFragment(toJson([ContentBlock("text", "first photo"),
 		ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]));
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket, inlineImageCreate);
+	fixture.app.taskCreation.createTask(fixture.socket, inlineImageCreate);
 	drainNextTicks();
 	auto inlineImageRejection = assertBrowserRejection(fixture.socket, inlineImageCreate.correlation_id, -1,
 		BrowserSubmissionRejectionKind.attachment_rejected);
@@ -1705,7 +1707,7 @@ unittest
 	draftImageCreate.content = JSONFragment(toJson([ContentBlock("text", "draft photo"),
 		ContentBlock(type: "draft_image", id: "00000000-0000-4000-8000-000000000201")]));
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket, draftImageCreate);
+	fixture.app.taskCreation.createTask(fixture.socket, draftImageCreate);
 	drainNextTicks();
 	auto draftImageRejection = assertBrowserRejection(fixture.socket, draftImageCreate.correlation_id, -1,
 		BrowserSubmissionRejectionKind.attachment_rejected);
@@ -1716,7 +1718,7 @@ unittest
 
 	{
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
 		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
 		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
@@ -1751,7 +1753,7 @@ unittest
 
 	{
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
 		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Image prompt")));
@@ -1790,7 +1792,7 @@ unittest
 	{
 		auto sends = fixture.session.sendCalls;
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
 		auto image = fixture.uploadTestDraftPng(tid, imageSend.correlation_id);
@@ -1916,7 +1918,7 @@ unittest
 			else
 			{
 				auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-				tid = app.createEntryPointTask("create", projectPath, "claude", ep);
+				tid = app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 				auto task = &app.tasks[tid];
 				app.handleWsMessage(socket, toJson(WsMessage(
 					type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
@@ -1964,9 +1966,9 @@ unittest
 
 		auto app = fixture.app;
 		auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-		auto parentTid = app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto parentTid = app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-			taskCreationRefusal: &app.taskCreationRefusal,
+			taskCreationRefusal: (w, p) => taskCreationRefusal(app.config, w, p),
 			canReceiveAsk: (int tid) => true,
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
@@ -2015,13 +2017,13 @@ unittest
 			scope (exit) app.runtimeState.testConfig.workspaces = configured;
 			app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "create", root: home)];
 			auto previousTid = latestTid();
-			auto reason = app.taskCreationRefusal("create", projectPath);
+			auto reason = taskCreationRefusal(app.config, "create", projectPath);
 			assert(reason.length > 0);
 			auto refused = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
 				"Child title", "direct_test", assignment);
 			assert(refused.prepare is null && refused.error.isError && refused.error.text.canFind(reason));
 			string singletonError;
-			app.singletonForTask(parentTid, "internal").then((int) {
+			app.taskCreation.singletonForTask(parentTid, "internal").then((int) {
 				assert(false, "Outside-project singleton unexpectedly started");
 			}, (Exception e) {
 				singletonError = e.msg;
@@ -2084,7 +2086,7 @@ unittest
 		auto previousTid = latestTid();
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
-		auto synchronous = collectException(fixture.app.handleCreateTaskMsg(fixture.socket,
+		auto synchronous = collectException(fixture.app.taskCreation.createTask(fixture.socket,
 			createMessage("cannot insert text task", "00000000-0000-4000-8000-00000000005c")));
 		assert(synchronous !is null && synchronous.msg.canFind(insertFailure));
 		assert(fixture.socket.sent.length == 0 && latestTid() == previousTid
@@ -2108,7 +2110,7 @@ unittest
 		taskTypesForProject: &fixture.app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
 		readPromptFile: &fixture.app.taskPrompts.readPromptFile,
-		createUserTask: &fixture.app.createUserTask,
+		createUserTask: &fixture.app.taskCreation.createUserTask,
 		startUserTask: &fixture.app.startUserTask,
 	));
 	auto previousTid = latestTid();

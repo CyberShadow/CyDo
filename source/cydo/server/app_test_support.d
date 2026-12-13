@@ -1627,7 +1627,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	if (!noticeOnly && scenario != "first message then end" && scenario != "send then delete")
 		message.content = JSONFragment(toJson(
 			[ContentBlock("text", "first Codex message")]));
-	fixture.app.handleCreateTaskMsg(fixture.socket, message);
+	fixture.app.taskCreation.createTask(fixture.socket, message);
 
 	int createdTid;
 	foreach (row; fixture.app.persistence.loadTasks())
