@@ -45,6 +45,9 @@ Instead of interacting with one agent at a time in a terminal, you get:
   </picture>
 </p>
 
+- **Inline reply suggestions** — Agents can mark likely replies as chips inside their messages.
+  Click a chip to send it, or drag it to the composer to edit it before sending.
+
 - **Simple model** — One issue → one task → one session → one Git worktree.
   No learning curve - you will be productive right away.
 

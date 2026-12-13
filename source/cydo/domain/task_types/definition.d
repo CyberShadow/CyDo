@@ -3277,31 +3277,11 @@ unittest
 	assert(rendered.canFind(buildPath(tmp, "out")), rendered);
 }
 
-unittest // System prompt flags reach the master template independently.
-{
-	import std.file : mkdirRecurse, write;
-
-	auto scratch = TestDir("tt");
-	auto prompts = buildPath(scratch.path, "system_prompts");
-	mkdirRecurse(prompts);
-	write(buildPath(prompts, "role.md"), "Role prompt");
-	write(buildPath(prompts, "master.md"), "interactive=[{{interactive}}] suggestions=[{{suggestions}}]");
-
-	auto def = TaskTypeDef(name: "test", system_prompt_template: "system_prompts/role.md");
-	foreach (userFacing; [false, true])
-		foreach (suggestions; [false, true])
-		{
-			auto expected = "interactive=[" ~ (userFacing ? "true" : "")
-				~ "] suggestions=[" ~ (suggestions ? "true" : "") ~ "]";
-			auto rendered = loadTaskTypeSystemPrompt(def, [def], def.name, [scratch.path], userFacing, suggestions);
-			assert(rendered == expected, rendered);
-		}
-}
-
-unittest // Adding the flag variables preserves the shipped master output byte for byte.
+unittest // The shipped master teaches suggestion tags only when both flags are set.
 {
 	import std.file : readText;
 	import std.path : dirName;
+	import std.string : indexOf;
 
 	auto config = loadTaskTypes(packagedTaskTypesPath());
 	auto defsDir = dirName(packagedTaskTypesPath());
@@ -3310,15 +3290,25 @@ unittest // Adding the flag variables preserves the shipped master output byte f
 	auto role = readText(buildPath(defsDir, def.system_prompt_template));
 	auto output = "/tmp/result.md";
 	auto guidance = formatGeneratedTaskGuidance(config.types, def.name);
-	auto expected = substituteVars(master, [
+
+	// Render the original template prefix, including its terminating newline.
+	auto boundary = master.indexOf("\n{% if interactive and suggestions");
+	assert(boundary >= 0);
+	auto expected = substituteVars(master[0 .. boundary + 1], [
 		"role_prompt": substituteVars(role, ["output_dir": dirName(output)]),
 		"generated_guidance": guidance,
 	]);
 
-	foreach (userFacing; [false, true])
-		foreach (suggestions; [false, true])
-			assert(loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], userFacing, suggestions, output)
-				== expected);
+	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], true, true, output);
+	assert(enabled.canFind("<suggestion>dispatch this as a sub-task</suggestion>"), enabled);
+
+	foreach (flags; [[false, true], [true, false], [false, false]])
+	{
+		auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir],
+			flags[0], flags[1], output);
+		assert(!disabled.canFind("<suggestion"), disabled);
+		assert(disabled == expected, "Disabling the suggestion instruction changed the original prompt");
+	}
 }
 
 unittest // Each required system prompt variable must be supplied, even if its value is empty.

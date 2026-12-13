@@ -367,9 +367,8 @@ struct CydoConfig
 	@Optional string default_agent;
 	@Optional string default_task_type;
 	@Optional AgentsConfig agents;
-	/// Generate next-message suggestions (a small-model one-shot at each turn
-	/// end and on opening a live task). Set false to stop the backend from
-	/// creating them at all; title generation is separate and unaffected.
+	/// Teach user-facing agents to mark likely replies as inline suggestion chips.
+	/// Also enables the suggestion shadow run in development mode.
 	@Optional bool suggestions = true;
 	@Optional bool dev_mode;
 	@Optional string log_level = "info";

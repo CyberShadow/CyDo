@@ -61,7 +61,8 @@ agents:
 
 By default, the `small`, `medium` and `large` model classes use the
 profile's default model. Set a low-cost `small` alias for titles and
-suggestions. If Pi starts without a model, CyDo reports a startup error
+development-mode suggestion shadow runs. Pi can mark inline reply chips in
+its regular responses. If Pi starts without a model, CyDo reports a startup error
 with instructions to configure a default model or set `model_aliases`.
 
 Set `sandbox.env.PI_CODING_AGENT_DIR` to the same profile directory you
@@ -82,7 +83,7 @@ sandboxed Pi agents.
 | --- | :---: |
 | Text prompts, images and steering during a response | ✔ |
 | Interrupt and resume, including after a CyDo restart | ✔ |
-| One-shot titles and suggestions | ✔ |
+| One-shot titles and inline reply chips | ✔ |
 | Model and effort selection at launch | ✔ |
 | CyDo MCP workflow tools, including SwitchMode and Handoff | ✔ |
 | Fork, undo and file revert | ✘ |

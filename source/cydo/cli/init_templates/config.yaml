@@ -542,8 +542,8 @@ workspaces: {}
 ## Aggregate memory limits shared by agents in this CyDo instance's slice.
 ## Uses the same fields, units, and numeric bounds as sandbox.memory.
 ## Changes apply live to the slice and to agents launched afterwards.
-## Title generation, suggestions, and server-run Bash use the session's
-## launch settings until the task is relaunched. If memory limiting was off
+## Title generation, the suggestion shadow run, and server-run Bash use the
+## session's launch settings until the task is relaunched. If memory limiting was off
 ## at launch, the agent and these subprocesses stay in the service cgroup.
 ## If the session started with per-task limits, its subprocesses keep those
 ## limits across reloads. CyDo logs the slice name when applying limits.
@@ -972,8 +972,11 @@ workspaces: {}
 ## If ~/.config/cydo existed at server startup, CyDo reloads valid edits
 ## to this file. It rescans workspaces, refreshes
 ## agents, model aliases, task-type lists and status, and applies the log
-## level. Workspace and global defaults update for new tasks. Suggestions,
-## development mode and the system message keyword also update live.
+## level. Workspace and global defaults update for new tasks. Development mode,
+## the system message keyword, and the suggestion shadow-run gate update live.
+## The inline suggestion instruction changes when CyDo renders a new agent
+## prompt. Running agents keep their existing instruction, as do resumes
+## that reuse the prompt, such as a bare Codex resume.
 ## Sandbox and permission edits affect subsequent launches or lookups.
 ## The total_agent_memory limits update live for agents in the instance slice.
 ## Running agents retain their per-task memory limits and other launch
@@ -1008,18 +1011,19 @@ workspaces: {}
 # default_task_type: direct
 
 ## suggestions
-## Purpose: Generates next-message suggestions on turn end and when opening a
-##   live task.
+## Purpose: Adds the inline reply chip instruction to newly rendered prompts
+##   for user-facing agents. Running agents and resumes that reuse the prompt,
+##   such as a bare Codex resume, keep their existing instruction.
+##   In development mode, this setting also gates the suggestion shadow run.
+##   The shadow-run gate updates live.
 ## Type: Boolean.
 ## Default: True. Title generation is separate.
 # suggestions: false
 
 ## dev_mode
 ## Purpose: Enables development behavior in the server and UI.
-## Each suggestion generation writes a trace to
-## `<data dir>/cydo/suggestion-debug/<id>/`. A 👎 next to the suggestions
-## marks that trace with `feedback.json`. Find flagged traces with
-## `ls suggestion-debug/*/feedback.json`.
+## With suggestions enabled, shadow runs write traces to
+## `<data dir>/cydo/suggestion-debug/<id>/`.
 ## Type: Boolean.
 ## Default: False.
 # dev_mode: false
