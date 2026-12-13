@@ -2213,6 +2213,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	private PendingRewind rewind_;
 	private Promise!void initialized_;
+	private string initializeRequestId_;
 	private bool controlInitialized, nativeStartupComplete;
 	private void delegate() pauseAvailabilityChanged;
 	@property void onPauseAvailabilityChanged(void delegate() callback)
@@ -2439,6 +2440,17 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		};
 
 		process.onStdoutClosed = () {
+			if (initializeRequestId_ !is null)
+			{
+				auto error = new ClaudeControlClosed;
+				if (auto pending = initializeRequestId_ in pendingControlRequests_)
+				{
+					auto promise = pending.promise;
+					pendingControlRequests_.remove(initializeRequestId_);
+					promise.reject(error);
+				}
+				initializeRequestId_ = null;
+			}
 			settleStartupEnding();
 			if (rewind_.answered)
 				finishRewind(new ClaudeRewindUnconfirmed("Claude exited before mirroring its rewind marker"));
@@ -2481,6 +2493,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	/// hook is the only decision point that precedes them.
 	private void registerPreToolUseHook()
 	{
+		import std.uuid : randomUUID;
+
 		static struct Matcher
 		{
 			string[] hookCallbackIds;
@@ -2489,17 +2503,27 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 		static struct Hooks { Matcher[] PreToolUse; }
 		static struct Request { string subtype; Hooks hooks; }
+		initializeRequestId_ = randomUUID().toString();
 		initialized_ = sendControlRequest(Request("initialize",
-			Hooks([Matcher([preToolUseCallbackId], "block")])))
+			Hooks([Matcher([preToolUseCallbackId], "block")])), requestId: initializeRequestId_)
 			.then((JSONFragment) {
+				if (ending_.begun || inputClosed)
+					return;
 				controlInitialized = true;
+				notifyInputState();
 				if (nativeStartupComplete)
 					process.whenLaunchSettled(pauseAvailabilityChanged);
 			});
-		initialized_.then(() {}, (Exception e) {
-			reportLineHandlerError("initialize response", new Exception(
-				"Claude did not register the permission policy hook: " ~ e.msg));
-		}).ignoreResult();
+		initialized_.then(() {}, (Exception) {}).ignoreResult();
+	}
+
+	private void recordInitializeRefusal(Exception error)
+	{
+		if (ending_.begun || process.processId.processID < 0)
+			return;
+		startupFailure_ = "Claude did not register the permission policy hook: " ~ error.msg;
+		beginEnding(EndingCause.startupFailed, startupFailure_);
+		reportLineHandlerError("initialize response", new Exception(startupFailure_));
 	}
 
 	private void delegate(PlanUsageReport) planUsageHandler_;
@@ -2863,6 +2887,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private InputStateObserver inputStateObserver_;
 	@property InputState inputState()
 	{
+		if (!controlInitialized)
+			return InputState.starting;
 		return ending_.begun || inputClosed || modelSwitch_ !is null ? InputState.busy : InputState.ready;
 	}
 
@@ -3364,14 +3390,16 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 
 	private Promise!JSONFragment sendControlRequest(Request)(Request request,
-		string refusal = "Claude refused the control request", PendingRewind rewind = PendingRewind.init)
+		string refusal = "Claude refused the control request", PendingRewind rewind = PendingRewind.init,
+		string requestId = null)
 	{
 		if (inputClosed)
 			return reject!JSONFragment(new Exception("agent input is closed"));
 		import std.uuid : randomUUID;
 
 		static struct Envelope { string type; string request_id; Request request; }
-		auto requestId = randomUUID().toString();
+		if (requestId is null)
+			requestId = randomUUID().toString();
 		string line;
 		try line = toJson(Envelope("control_request", requestId, request));
 		catch (Exception e) return reject!JSONFragment(e);
@@ -3455,10 +3483,22 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			return false;
 		auto awaiting = *promise;
 		pendingControlRequests_.remove(answer.request_id);
+		const initializes = answer.request_id == initializeRequestId_;
+		if (initializes)
+			initializeRequestId_ = null;
 		if (answer.subtype == "success")
+		{
+			if (initializes && nativeStartupComplete)
+				settleStartupEnding();
 			awaiting.promise.fulfill(answer.response);
+		}
 		else
-			awaiting.promise.reject(new Exception(awaiting.refusal ~ ": " ~ answer.error));
+		{
+			auto error = new Exception(awaiting.refusal ~ ": " ~ answer.error);
+			if (initializes)
+				recordInitializeRefusal(error);
+			awaiting.promise.reject(error);
+		}
 		return true;
 	}
 
@@ -3636,7 +3676,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			notifyNativeSessionStarted(init.session_id, init.cwd);
 			if (resumeSessionId_.length > 0)
 				notifyNativeSessionPersisted();
-			settleStartupEnding();
+			if (initializeRequestId_ is null)
+				settleStartupEnding();
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
 			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
@@ -9062,6 +9103,110 @@ unittest
 	assert(report.ts.stdTime > 0);
 }
 
+@("Claude reports starting until initialize succeeds, then ready")
+unittest
+{
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
+	scope (exit) killAndAwaitExit(session);
+	InputState[] changes;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+
+	assert(session.inputState == InputState.starting);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+	assert(session.inputState == InputState.ready);
+	assert(changes == [InputState.ready]);
+}
+
+@("an initialize failure ends the session as startupFailed and never reports ready")
+unittest
+{
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
+	scope (exit) killAndAwaitExit(session);
+	InputState[] changes;
+	EndingCause[] endings;
+	string[] reasons;
+	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onEnding = (EndingCause cause, string reason) {
+		endings ~= cause;
+		reasons ~= reason;
+	};
+
+	assert(session.inputState == InputState.starting);
+	answerUsageTestRequest(session, `"subtype":"error","error":"hook refused"`);
+	enum failure = "Claude did not register the permission policy hook: "
+		~ "Claude refused the control request: hook refused";
+	assert(endings == [EndingCause.startupFailed]);
+	assert(reasons == [failure] && session.startupFailure == failure);
+	assert(session.inputState == InputState.starting && changes.length == 0);
+}
+
+@("Claude suppresses native session init after a live initialize refusal")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("claude-initialize-refusal");
+	auto release = buildPath(scratch.path, "release");
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c", q"SH
+		IFS= read -r initialize || exit 1
+		id=${initialize#*'"request_id":"'}
+		id=${id%%'"'*}
+		printf '%s\n%s\n' \
+			'{"type":"control_response","response":{"request_id":"'"$id"'","subtype":"error","error":"hook refused"}}' \
+			'{"type":"system","subtype":"init","session_id":"fixture","claude_code_version":"fixture"}'
+		while ! test -f "$1"; do sleep 0.01; done
+		exit 23
+SH", "initialize-refusal", release]);
+	auto guard = HangGuard("Claude exit after initialize refusal", { session.process.kill(); });
+	scope (exit) guard.cancel();
+
+	EndingCause[] endings;
+	int[] exits;
+	size_t nativeSessions;
+	session.onEnding = (EndingCause cause, string reason) {
+		endings ~= cause;
+		write(release, "");
+	};
+	session.onNativeSessionStarted = (string) { ++nativeSessions; };
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(endings == [EndingCause.startupFailed] && exits == [23]);
+	assert(session.startupFailure == "Claude did not register the permission policy hook: "
+		~ "Claude refused the control request: hook refused");
+	assert(nativeSessions == 0);
+}
+
+@("Claude preserves stderr when the worker exits without acknowledging initialize")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		"IFS= read -r initialize || exit 1; echo 'worker startup stderr' >&2; exit 23"]);
+	auto guard = HangGuard("Claude exit during initialize", { session.process.kill(); });
+	scope (exit) guard.cancel();
+	EndingCause[] endings;
+	string[] stderr;
+	int[] exits;
+	session.onStderr = (string line) { stderr ~= line; };
+	session.onEnding = (EndingCause cause, string) { endings ~= cause; };
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(session.startupFailure.length == 0);
+	assert(stderr == ["worker startup stderr"]);
+	assert(endings == [EndingCause.exited] || endings == [EndingCause.lost]);
+	assert(exits == [23]);
+	assert(session.inputState == InputState.starting);
+}
+
 @("Claude publishes a refusal before the child exits")
 unittest
 {
@@ -9090,7 +9235,7 @@ unittest
 	session.onReaped = { reaped = true; };
 	session.onEnding = (EndingCause cause, string reason) {
 		assert(!reaped || guard.fired());
-		assert(!session.inputClosed && session.inputState == InputState.busy);
+		assert(!session.inputClosed && session.inputState == InputState.starting);
 		endings ~= cause;
 		reasons ~= reason;
 		write(release, "");
@@ -9102,7 +9247,7 @@ unittest
 
 	guard.assertNotFired();
 	assert(endings == [EndingCause.startupFailed] && reasons == [session.startupFailure]);
-	assert(inputChanges == [InputState.busy]);
+	assert(inputChanges.length == 0);
 	assert(exits == [1] && nativeSessions.length == 0 && !output.canFind("turn/result"));
 }
 
@@ -9127,13 +9272,15 @@ unittest
 		changes ~= session.inputState;
 	};
 	session.onExit = (int status) { exited = true; guard.cancel(); };
+	assert(session.inputState == InputState.starting);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 	assert(session.inputState == InputState.ready);
 	session.end(EndMode.finishTurn);
-	assert(changes == [InputState.busy] && session.alive && !exited);
+	assert(changes == [InputState.ready, InputState.busy] && session.alive && !exited);
 	write(release, "");
 	socketManager.loop();
 	guard.assertNotFired();
-	assert(exited && changes == [InputState.busy]);
+	assert(exited && changes == [InputState.ready, InputState.busy]);
 }
 
 @("Claude holds stdin loss until a pending refusal is parsed")
@@ -9213,6 +9360,7 @@ unittest
 	};
 	session.onNativeSessionStarted = (string nativeId) {
 		assert(nativeId == id);
+		answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 		assert(session.inputState == InputState.ready);
 		session.sendMessage([ContentBlock("text", "allow fixture to exit")]).ignoreResult();
 	};
@@ -9228,7 +9376,7 @@ unittest
 
 	handshake.assertComplete();
 	assert(endings == [EndingCause.exited] && exits == [23]);
-	assert(inputChanges == [InputState.busy]);
+	assert(inputChanges == [InputState.ready, InputState.busy]);
 	assert(stderr == ["drained"]);
 }
 
@@ -9342,6 +9490,7 @@ unittest
 			exits ~= status;
 			handshake.observedExit();
 		};
+		answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 		session.sendMessage([ContentBlock("text", "start")]).ignoreResult();
 		socketManager.loop();
 		handshake.assertComplete();
@@ -13995,7 +14144,7 @@ SH");
 	session.onPauseAvailabilityChanged = {
 		attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
 			assert(session.pauseUnavailable is null);
-			assert(session.inputState == InputState.ready && changes.length == 0);
+			assert(session.inputState == InputState.ready && changes == [InputState.ready]);
 			session.setFrozen(true);
 			write(executable ~ ".release", "");
 		});
@@ -14003,7 +14152,7 @@ SH");
 	session.onHeldReaped = {
 		assert(session.frozen && session.alive && session.inputClosed && exits.length == 0);
 		assert(session.inputState == InputState.busy);
-		assert(changes == [InputState.busy], "Expected busy notification while reads are held");
+		assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
 		heldReaped = true;
 		session.setFrozen(false);
 	};

@@ -5834,6 +5834,10 @@ if test -f "$0.started"; then
 		done
 	' replacement "$0.hold"
 fi
+IFS= read -r initialize || exit 1
+initialize_id=${initialize#*'"request_id":"'}
+initialize_id=${initialize_id%%'"'*}
+printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$initialize_id"
 SCRIPT";
 
 @("Claude stdin loss withdraws pending permission and queues Dead without signalling")
@@ -5951,7 +5955,6 @@ unittest
 		}, childScript: cancellableClaudeReplacement ~ q"SCRIPT
 touch "$0.started"
 trap 'touch "$0.term"; exit 42' TERM
-IFS= read -r initialize || exit 1
 printf '{"type":"system","subtype":"init","session_id":"fixture","cwd":"%s","claude_code_version":"0.0.0"}\n' "$PWD"
 exec 0<&-
 echo '{"type":"control_request","request_id":"pending","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_pending","input":{}}}'
@@ -6078,7 +6081,9 @@ unittest
 					return;
 				}
 				queueWake(false);
-				original.sendMessage([ContentBlock("text", "exit after reaping")]).ignoreResult();
+				__traits(getMember, original, "initialized_").then({
+					original.sendMessage([ContentBlock("text", "exit after reaping")]).ignoreResult();
+				}).ignoreResult();
 			}).ignoreResult();
 			socketManager.loop();
 
@@ -6090,7 +6095,6 @@ unittest
 				"Replacement exit did not clear task 1's session mapping and ending state");
 			assert(!unexpectedWake && delivered !is null && cast(SessionSubmissionCancelled) rejected);
 		}, childScript: cancellableClaudeReplacement ~ q"SCRIPT
-IFS= read -r initialize || exit 1
 IFS= read -r user || exit 2
 touch "$0.started"
 IFS= read -r ack < "$0.ack" || exit 3
