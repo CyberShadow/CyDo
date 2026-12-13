@@ -1,6 +1,7 @@
 module cydo.server.task_prompts;
 
 import std.exception : enforce;
+import std.file : FileException;
 import std.string : representation, strip;
 import std.typecons : Nullable;
 
@@ -9,21 +10,47 @@ import ae.sys.data : Data;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
-import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, TaskAgent;
+import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, TaskAgent, TaskAgentUnavailable;
+import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.task_types.definition : SingletonDef, TaskTemplateSource, TaskTypeDef, UserEntryPointDef,
 	byName, isUserFacingTask, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
 	readProjectMemory, renderPromptSource, resolvePromptSource, singletonsOfferedTo, substituteVars;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, sessionStartSubject, wrapKnownSystemMessage;
+import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.protocol : ContentBlock, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage,
 	WsMessage, extractContentText;
 import cydo.runtime.config : CydoConfig;
+import cydo.runtime.config.yaml : ConfigFileException;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_settings : TaskSettings, validateTemplateOverrides;
 import cydo.workflow.sessions.task_runner : LiveHistoryBinding, TaskSessionRunner;
 
 package(cydo):
+
+/// Run a prompt preparation step, which persists and publishes nothing.
+/// Broken prompt configuration and file errors refuse the submission.
+SubmissionOutcome preparePrompt(scope void delegate() prepare)
+{
+	import djinja.exception : JinjaException;
+
+	try
+		prepare();
+	catch (TaskAgentUnavailable e)
+		return SubmissionOutcome(e);
+	catch (PrivilegedTaskOverrideRefusal e)
+		return SubmissionOutcome(e);
+	catch (PromptConfigException e)
+		return SubmissionOutcome(e);
+	catch (ConfigFileException e)
+		return SubmissionOutcome(e);
+	catch (JinjaException e)
+		return SubmissionOutcome(e);
+	catch (FileException e)
+		return SubmissionOutcome(e);
+	return SubmissionOutcome();
+}
 
 struct TaskPromptsHost
 {

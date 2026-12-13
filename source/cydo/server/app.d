@@ -40,7 +40,7 @@ import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
-import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost;
+import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -126,7 +126,6 @@ import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, OutputTy
 	PromptTemplate, parsePromptTemplateText,
 	isInteractive, isUserFacingTask,
 	resolveAgent, resolveModelClass;
-import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	systemMessagePrefix, wrapKnownSystemMessage,
@@ -3542,29 +3541,6 @@ class App
 	{
 		if (!taskAlive(tid))
 			taskSessionRunner.reportLaunchFailure(tid, failure);
-	}
-
-	/// Run a prompt preparation step, which persists and publishes nothing.
-	/// Broken prompt configuration and file errors refuse the submission.
-	private static SubmissionOutcome preparePrompt(scope void delegate() prepare)
-	{
-		import djinja.exception : JinjaException;
-
-		try
-			prepare();
-		catch (TaskAgentUnavailable e)
-			return SubmissionOutcome(e);
-		catch (PrivilegedTaskOverrideRefusal e)
-			return SubmissionOutcome(e);
-		catch (PromptConfigException e)
-			return SubmissionOutcome(e);
-		catch (ConfigFileException e)
-			return SubmissionOutcome(e);
-		catch (JinjaException e)
-			return SubmissionOutcome(e);
-		catch (FileException e)
-			return SubmissionOutcome(e);
-		return SubmissionOutcome();
 	}
 
 	/// Inject agent_name into session/init events whose translation pipeline
