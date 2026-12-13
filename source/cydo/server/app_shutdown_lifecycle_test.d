@@ -170,37 +170,6 @@ import cydo.server.app;
 import cydo.server.app_test_support;
 import cydo.server.task_list : countTaskListChildren;
 
-@("compaction triggers use the translated event type and status")
-unittest
-{
-	bool triggers(string event)
-	{
-		auto probe = translatedEventAs!(App.HistoryBroadcastProbe)(event);
-		return App.isCompactionReminderTriggerEvent(probe);
-	}
-
-	enum tool = `{"item_type":"tool_use","type":"item/started","input":`;
-	assert(!triggers(tool ~ `{"type":"session/compacted"}}`));
-	assert(!triggers(
-		`{"item_type":"tool_use","status":"Compacting context","input":{"type":"session/status"},"type":"item/started"}`));
-	assert(!triggers(`{"status":"Ready","input":{"status":"Compacting context"},"type":"session/status"}`));
-	assert(triggers(`{"input":{"type":"item/started"},"type":"session\/compacted"}`));
-	assert(triggers(`{"status":"Compacting context","type":"session\/status"}`));
-}
-
-@("raw compaction triggers require the exact notification method and item type")
-unittest
-{
-	assert(App.isCompactionReminderTriggerRaw(
-		`{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a24512-06b9-7391-9af3-f4e3cbe00cad","startedAtMs":1796455139001,"completedAtMs":null},"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turnId":"01a24512-06b2-7453-a457-14cf5b60f71d","startedAtMs":1796455139001},"emittedAtMs":1796455139001}`));
-	assert(!App.isCompactionReminderTriggerRaw(
-		`{"method":"item/started","params":{"item":{"type":"commandExecution","input":{"type":"contextCompaction"}}}}`));
-	assert(!App.isCompactionReminderTriggerRaw(
-		`{"method":"item/completed","params":{"item":{"type":"contextCompaction","input":{"method":"item/started"}}}}`));
-	assert(!App.isCompactionReminderTriggerRaw(
-		`{"method":"item/started","params":{"item":{"type":"contextCompaction"}}`));
-}
-
 @("history broadcast consumes only outer queue operations")
 unittest
 {

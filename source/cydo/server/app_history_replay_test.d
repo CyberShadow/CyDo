@@ -1329,7 +1329,7 @@ unittest
 	enum uuid = "00000000-0000-4000-8000-000000000099";
 	enum nonce = "00000000-0000-4000-8000-000000000098";
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
-	app.handleUnsendMessage(fixture.socket,
+	app.sessionSteering.unsendMessage(fixture.socket,
 		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: nonce));
 	assert(session.withdrawnUuid == uuid);
 	app.resetHistoryWatermarkOnly(fixture.tid);

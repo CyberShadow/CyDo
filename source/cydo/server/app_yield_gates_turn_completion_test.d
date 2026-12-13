@@ -555,14 +555,14 @@ unittest
 			{
 			case Sender.approveRetry:
 				import std.exception : assertThrown;
-				assertThrown(app.handleApproveRetryMsg(fixture.socket, WsMessage(
+				assertThrown(app.sessionSteering.approveRetry(fixture.socket, WsMessage(
 					type: "approve_retry", tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":[]}}`))));
 				app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"},"extra":true}`))));
 				break;
 			case Sender.compaction:
-				assert(app.maybeSendCompactionReminderSteering(fixture.tid));
+				assert(app.sessionSteering.maybeSendCompactionReminderSteering(fixture.tid));
 				assert(td.compactionReminderInFlight);
 				break;
 			case Sender.background:
@@ -942,7 +942,7 @@ unittest
 				subject = "Failed to submit message";
 				break;
 			case Sender.compaction:
-				assert(!app.maybeSendCompactionReminderSteering(tid));
+				assert(!app.sessionSteering.maybeSendCompactionReminderSteering(tid));
 				subject = "Failed to deliver post-compaction reminder";
 				break;
 			}

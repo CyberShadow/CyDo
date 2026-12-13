@@ -40,6 +40,7 @@ import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
+import cydo.server.session_steering;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
@@ -69,7 +70,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
-import cydo.workflow.history.abbrev : MessageTextFields, messageText;
+import cydo.workflow.history.abbrev : MessageTextFields;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
@@ -99,13 +100,13 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
-import cydo.protocol : DeniedCall, RetryCommandInput, WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -128,7 +129,7 @@ import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, OutputTy
 	resolveAgent, resolveModelClass;
 import cydo.foundation.system.framing : isSystemFramed, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	systemMessagePrefix, wrapKnownSystemMessage,
+	wrapKnownSystemMessage,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
@@ -173,6 +174,7 @@ class App
 	package(cydo.server) TaskSettings taskSettings;
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
+	package(cydo.server) SessionSteering sessionSteering;
 	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) TaskData[int] tasks;
@@ -326,6 +328,25 @@ class App
 				sendBrowserSubmissionRejected(ws, correlationId, tid, kind, reason, attachment, errorField),
 			submitCreatedTaskMessage: &submitCreatedTaskMessage,
 			submitInitialMessage: (tid, blocks, source) => submitInitialMessage(tid, blocks, source),
+		));
+		sessionSteering = new SessionSteering(SessionSteeringHost(
+			runtimeState: runtimeState,
+			taskList: taskList,
+			taskPrompts: taskPrompts,
+			getTask: tid => tid in tasks,
+			taskSessionRunner: () => taskSessionRunner,
+			historyPipeline: () => historyPipeline,
+			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
+			buildKnownSystemMessageMeta: kind => systemMessageNormalizer.buildKnownSystemMessageMeta(kind),
+			sendTo: &clientHub.sendTo,
+			sendToSubscribed: &clientHub.sendToSubscribed,
+			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
+				sendKnownSystemMessage(tid, target, claim, kind, body, source),
+			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manual) =>
+				sendPreparedTaskMessage(tid, target, claim, content, null, meta,
+					compactAgent: compactAgent, manualCodexReminder: manual),
+			reportUnavailableAgent: &reportUnavailableTaskAgent,
+			failFast: e => failFast(e),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
@@ -1927,7 +1948,7 @@ class App
 			case WsRequestType.message:           handleUserMessage(ws, json); break;
 			case WsRequestType.resume:            handleResumeMsg(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
-			case WsRequestType.unsend_message:    handleUnsendMessage(ws, json); break;
+			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
 			case WsRequestType.compact_task:      handleCompactTaskMsg(ws, json); break;
 			case WsRequestType.close_stdin:       handleCloseStdinMsg(json); break;
@@ -1951,7 +1972,7 @@ class App
 			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
 			case WsRequestType.permission_prompt_response: workflowTools.handlePermissionPromptResponse(json); break;
 			case WsRequestType.permission_prompt_cancel_timeout: workflowTools.handlePermissionPromptTimeoutCancel(json); break;
-			case WsRequestType.approve_retry:     handleApproveRetryMsg(ws, json); break;
+			case WsRequestType.approve_retry:     sessionSteering.approveRetry(ws, json); break;
 			case WsRequestType.refresh_workspaces: handleRefreshWorkspacesMsg(); break;
 			case WsRequestType.promote_task:     handlePromoteTaskMsg(ws, json); break;
 			case WsRequestType.set_task_type:    taskSettings.setTaskType(ws, json); break;
@@ -2367,13 +2388,13 @@ class App
 			return plan;
 
 		auto probe = translatedEventAs!HistoryBroadcastProbe(ev.translated);
-		if (isCompactionReminderEchoEvent(probe))
+		if (sessionSteering.isCompactionReminderEchoEvent(probe))
 			td.compactionReminderInFlight = true;
 		auto shouldSendCompactionReminder =
 			isCompactionReminderTriggerRaw(ev.raw)
 			|| isCompactionReminderTriggerEvent(probe);
 		if (shouldSendCompactionReminder)
-			maybeSendCompactionReminderSteering(tid);
+			sessionSteering.maybeSendCompactionReminderSteering(tid);
 
 		// Queue-operation records live in the session file, not the agent's
 		// stdout; any that appear in a translated event stream (pre-2.1.2xx
@@ -2449,37 +2470,6 @@ class App
 		string nativeUuid, ulong generation)
 	{
 		td.cancelUnobservedNativeSubmission(nativeUuid, generation);
-	}
-
-	/// A person overrules the auto mode classifier's denial of a tool call:
-	/// tell the agent it may retry exactly that call. `content` holds the
-	/// call (`{"tool_name":…,"input":…}`).
-	package(cydo.server) void handleApproveRetryMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return;
-		auto call = jsonParse!DeniedCall(json.content.json);
-		auto command = jsonParse!RetryCommandInput(call.input.json).command;
-		auto text = taskPrompts.readPromptFile("prompts/approve_and_retry.md", tasks[tid].projectPath, [
-			"tool_name": call.tool_name,
-			"noun": command.length > 0 ? "command" : "call",
-			"quoted": command.length > 0 ? toJson(command) : call.input.json,
-		]);
-		// The person's decision, worded by CyDo.
-		auto target = taskSessionRunner.writableSession(tid);
-		if (target is null)
-			return;
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
-		sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.approveRetry, text,
-			MessageSource.user).then((SubmissionOutcome outcome) {
-			scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
-			auto e = outcome.rejection;
-			if (e is null || outcome.cancelled || cast(SubmissionHistoryCancelled) e)
-				return;
-			clientHub.sendToSubscribed(tid,
-				Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
-		}).except(&failFast).ignoreResult();
 	}
 
 	private struct BrowserSubmissionRefusal
@@ -3002,53 +2992,6 @@ class App
 			taskSessionRunner.interruptTask(tid);
 	}
 
-	/// Withdraw a user message the agent has queued but not yet consumed.
-	/// On success every client drops the message (a "cancelled" queue
-	/// confirmation); the requesting client returns its text to the composer.
-	package(cydo.server) void handleUnsendMessage(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		auto td = tid in tasks;
-		if (td is null)
-			return;
-		void refuse(string message)
-		{
-			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
-		}
-		auto claude = cast(ClaudeCodeSession) taskSessionRunner.writableSession(tid);
-		if (claude is null)
-			return ws.send(Data(toJson(ErrorMessage("error",
-				"Only messages queued in a running Claude session can be un-sent", tid)).representation));
-		auto nonce = json.correlation_id;
-		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
-		if (uuid.length == 0)
-			return ws.send(Data(toJson(ErrorMessage("error",
-				"The message was already delivered", tid)).representation));
-		auto generation = td.history.generation;
-		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
-			import std.datetime : Clock;
-			import ae.utils.time.types : AbsTime;
-
-			auto current = tid in tasks;
-			// A reload can reuse the UUID before the withdrawal settles.
-			if (current is null || current.history.generation != generation)
-				return;
-			if (!withdrawn)
-				return refuse("The message was already delivered");
-			if (current.nativeSubmission(uuid).found)
-				current.withdrawNativeSubmission(uuid, generation);
-			auto translated = toJson(UserMessageConsumedEvent(uuid: uuid,
-				consumed_as: "cancelled", correlation_id: nonce));
-			historyPipeline.appendAndBroadcastTaskEvent(tid,
-				TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
-		}, (Exception e) {
-			// Errors from a previous lineage cannot settle the current attempt.
-			if (auto current = tid in tasks)
-				if (current.history.generation == generation)
-					refuse("Un-send failed: " ~ e.msg);
-		}).ignoreResult();
-	}
-
 	private void handleBackgroundToolCallMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "background_tool_call requires tool_use_id");
@@ -3557,149 +3500,12 @@ class App
 	}
 
 
-	package(cydo.server) string buildPostCompactionReminder(string taskType, string systemPrompt)
-	{
-		auto body = "[CYDO TASK MODE REMINDER]\n\n"
-			~ "This is CyDo task metadata, not project or user content.\n\n"
-			~ "Active task mode: " ~ taskType
-			~ "\n\n[TASK DESCRIPTION]\n" ~ systemPrompt
-			~ "\n[END TASK DESCRIPTION]\n\n"
-			~ "Use this as the active CyDo task mode metadata for interpreting what kind of work to do next.\n\n";
-		return wrapKnownSystemMessage(config.system_keyword,
-			KnownSystemMessageKind.postCompactionTaskModeReminder, body);
-	}
-
-	package(cydo.server) static bool isCompactionReminderTriggerEvent(const ref HistoryBroadcastProbe probe)
-	{
-		import std.algorithm : canFind;
-
-		return probe.type == "session/compacted"
-			|| (probe.type == "session/status" && probe.status.canFind("Compacting context"));
-	}
-
-	package(cydo.server) static bool isCompactionReminderTriggerRaw(string raw)
-	{
-		@JSONPartial static struct Item { string type; }
-		@JSONPartial static struct Params { Item item; }
-		@JSONPartial static struct RpcProbe { string method; Params params; }
-
-		if (raw is null)
-			return false;
-		try
-		{
-			auto probe = jsonParse!RpcProbe(raw);
-			return probe.method == "item/started" && probe.params.item.type == "contextCompaction";
-		}
-		catch (Exception)
-			return false;
-	}
-
-	private bool isCompactionReminderEchoEvent(const ref HistoryBroadcastProbe probe)
-	{
-		import std.algorithm : startsWith;
-
-		if (probe.type != "item/started" || probe.item_type != "user_message")
-			return false;
-		auto text = messageText(probe);
-		return text.startsWith(systemMessagePrefix(config.system_keyword,
-			KnownSystemMessageKind.postCompactionTaskModeReminder));
-	}
-
 	private string toJsonWithSyntheticUserMeta(string text, ItemStartedEvent ev, int tid = -1)
 	{
 		auto translated = toJson(ev);
 		return isSystemFramed(config.system_keyword, text)
 			? systemMessageNormalizer.normalizeKnownSystemMessageMeta(translated, tid)
 			: translated;
-	}
-
-	private static bool isCompactionReminderSteerFailureEvent(const ref HistoryBroadcastProbe probe)
-	{
-		import std.algorithm : canFind;
-
-		return probe.type == "cydo/task_diagnostic"
-			&& probe.body.canFind("no active turn to steer");
-	}
-
-	/// Send post-compaction reminder as an in-flight steering message when possible.
-	/// Returns true if reminder was queued to the agent.
-	package(cydo.server) bool maybeSendCompactionReminderSteering(int tid)
-	{
-		if (tid !in tasks)
-			return false;
-
-		auto td = &tasks[tid];
-		if (taskSessionRunner.sessionEnding(tid) || td.compactionReminderInFlight)
-			return false;
-		if (!taskAlive(tid))
-			return false;
-
-		auto target = sessionForTask(tid);
-		auto codex = cast(CodexSession) target;
-		auto pi = cast(PiSession) target;
-		auto binding = taskSessionRunner.liveHistoryBinding(tid, target);
-		const manual = (binding !is null && binding.manualClaudeCompaction)
-			|| (codex !is null && codex.manualCompactionInProgress)
-			|| (pi !is null && pi.manualCompactionInProgress);
-		Agent compactAgent;
-		if (manual)
-		{
-			assert(binding !is null);
-			compactAgent = binding.agent;
-			if (compactAgent.supportsDeveloperPrompt)
-				return false;
-		}
-
-		string systemPrompt;
-		SubmissionOutcome preparation;
-		try
-			preparation = preparePrompt({
-				auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-				if (compactAgent is null)
-					systemPrompt = taskPrompts.taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
-				else
-					systemPrompt = taskPrompts.renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, live: binding);
-			});
-		catch (Exception e)
-		{
-			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
-			preparation = SubmissionOutcome(e);
-		}
-		if (preparation.rejection !is null)
-		{
-			auto reason = preparation.rejection.msg;
-			// Publish after the compaction event reaches history and clients.
-			onNextTick(socketManager, {
-				historyPipeline.appendTaskDiagnostic(tid,
-					"Failed to deliver post-compaction reminder", reason);
-				taskList.broadcastTaskUpdate(tid);
-			});
-			return false;
-		}
-		if (systemPrompt.length == 0)
-			return false;
-
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
-		td.compactionReminderInFlight = true;
-		auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
-		auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-			KnownSystemMessageKind.postCompactionTaskModeReminder);
-		auto submission = sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			null, reminderMeta, compactAgent: compactAgent,
-			manualCodexReminder: manual && codex !is null);
-		submission.then((SubmissionOutcome outcome) {
-				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
-				auto e = outcome.rejection;
-				if (e is null || outcome.cancelled)
-					return;
-				auto rejected = tid in tasks;
-				assert(rejected !is null,
-					"Compaction reminder task disappeared during submission");
-				rejected.compactionReminderInFlight = false;
-				reportUnavailableTaskAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
-				taskList.broadcastTaskUpdate(tid);
-			}).except(&failFast).ignoreResult();
-		return true;
 	}
 
 	package(cydo.server) bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)

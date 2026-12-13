@@ -2662,11 +2662,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			switch (scenario)
 			{
 			case "purpose: approve retry":
-				app.handleApproveRetryMsg(fixture.socket, WsMessage(tid: createdTid,
+				app.sessionSteering.approveRetry(fixture.socket, WsMessage(tid: createdTid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
 				break;
 			case "purpose: compaction":
-				assert(app.maybeSendCompactionReminderSteering(createdTid));
+				assert(app.sessionSteering.maybeSendCompactionReminderSteering(createdTid));
 				expected = "main report";
 				break;
 			case "purpose: background":

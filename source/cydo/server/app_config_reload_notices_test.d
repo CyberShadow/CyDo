@@ -1139,7 +1139,7 @@ unittest
 		assertThrown!ConfigFileException(app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template));
 		td.overrides.system_prompt_template = "REPLACEMENT ROLE";
 		auto role = app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template);
-		assert(app.buildPostCompactionReminder(td.taskType, role).canFind("REPLACEMENT ROLE"));
+		assert(app.sessionSteering.buildPostCompactionReminder(td.taskType, role).canFind("REPLACEMENT ROLE"));
 
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		ContentBlock[] firstMessage;
