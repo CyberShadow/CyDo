@@ -229,6 +229,8 @@ build/cydo
 See the [deployment guide](docs/deployment.md) for the tools CyDo needs on
 the server's `PATH`, remote access, and running CyDo as a systemd service.
 
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Configuration
 
 CyDo reads `~/.config/cydo/config.yaml` and `~/.config/cydo/task-types.yaml`.

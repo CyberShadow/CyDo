@@ -3,7 +3,7 @@
 # reference-transaction hook: next and master may only move to a commit
 # that has passed `nix flake check`.
 #
-# Other branches are not gated (see "Testing policy" in AGENTS.md). Hooking
+# Other branches are not gated (see "Testing policy" in CONTRIBUTING.md). Hooking
 # the ref update rather than `pre-commit` also covers fast-forward merges,
 # resets and rebases, which never run `pre-commit`.
 #

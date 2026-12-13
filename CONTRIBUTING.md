@@ -1,0 +1,306 @@
+# Contributing to CyDo
+
+This guide is for people and coding agents working on this repository.
+
+For a general overview of the project and high-level direction, please see @docs/VISION.md.
+
+## Development Environment
+
+All dependencies (D compiler, Node.js 22, npm, etc.) are provided by Nix.
+Use `nix develop -ic` to prefix commands, or enter `nix develop` interactively.
+Configy builds from `.deps/configy`, which the dev shell prepares from `patches/` (re-enter the shell after the patch changes).
+
+**One-time setup:**
+```bash
+git config core.hooksPath .githooks   # Gate updates of next and master on nix flake check
+```
+
+**Build & run:**
+```bash
+nix develop -ic dub build                          # Build backend → build/cydo
+nix develop -ic env -C web npm ci                  # Install frontend deps
+nix develop -ic env -C web npm run build           # Build frontend → web/dist/
+nix develop -ic dub run                            # Build + run backend (serves on :3940)
+nix develop -ic build/cydo init                    # First run: write commented ~/.config/cydo config
+nix develop -ic build/cydo passwd                  # Set the sign-in password
+nix develop -ic env -C web npm run dev             # Frontend dev server with hot reload
+```
+
+**Production build (sandboxed, no incremental):**
+```bash
+nix build         # Build the full application
+```
+
+**Testing:**
+```bash
+nix flake check   # Run all tests — the single "all tests pass" command
+nix eval .#checks.x86_64-linux --apply builtins.attrNames   # List individual checks
+nix build -L .#checks.x86_64-linux.{unittests,typecheck}    # Run selected checks
+nix develop -ic env CYDO_TEST_GIT_BIN="$(command -v git)" dub test                          # Run D unit tests and list skipped external tests
+nix build -L .#checks.x86_64-linux.unittests       # Run all D unit tests
+nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...        # Invoke Playwright directly
+```
+
+Set `CYDO_TEST_EXTERNAL=1` to enable external unit tests. They require the
+absolute fixture paths provided by the Nix unit check.
+The runner clears the environment to PATH and the declared test inputs, unsets
+HOME, and runs from an empty private cwd with a private TMPDIR. Tests pass
+private config directories explicitly. Tests that exercise HOME or other
+environment inputs set them through `ScopedEnv` or `sandbox.env`.
+
+Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
+`locator-parity`,
+`typecheck`, `layering`, `lint`, `lint-css`, `format`,
+`tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
+`release-notes`, `release-smoke`, `release-build`, `service-unit`, `gai-recorder`,
+`vm-agent-scopes` and `vm-memory-limits`. Run the VM checks with
+`nix build -L .#checks.x86_64-linux.{vm-agent-scopes,vm-memory-limits}`.
+The `frontend-unit-tests` check compares captured test-stream bases with the D index. Run it locally with `nix develop -ic env -C web npm run test:references`.
+Each e2e test is its own check, named
+`e2e-<kind>-<agent>-<spec>-L<line>` (for example,
+`e2e-harness-ui-codex-basic-flow-L12`), so a spec or a single test can be run on
+its own. Checks build
+from the git-tracked tree: `git add` new files before running them.
+
+**Taking screenshots**
+
+Run screenshot scripts via `nix develop -ic` to use the flake's browser fonts.
+Capture the real app at a fixed viewport, in both themes for visual changes.
+Check the screenshots for missing glyphs.
+
+**Branches:**
+
+- Work lands on `next`. The integrator may rewrite `next` to fix a landed
+  commit that has not reached `master` yet, instead of stacking a fix on top.
+- `master` is the release branch. It is only fast-forwarded to `next` when a
+  release is made, and every push to `master` publishes a release.
+- CI builds and smoke-tests the release tarball on pushes to both branches,
+  through a shared Cachix cache, so the `master` push reuses the outputs built
+  for `next`. Both branches must keep CI green.
+
+**Testing policy:**
+
+- **The tips of next and master must always pass `nix flake check`.** Only
+  CyDo's integrator singleton lands work on next, and it runs the full
+  `nix flake check`
+  on the exact tree it lands. It sends work back when the checks fail. The
+  `reference-transaction` hook in `.githooks` rejects any update of next or
+  master to a commit whose checks have not all been built, unless the commit
+  is already on the branch's upstream (so pulling published history is not
+  gated).
+- **Everyone else runs the checks relevant to their change**, not the full
+  suite: the unit tests, typecheck and linters for the code they touched, and
+  the e2e specs that exercise the affected area. Use judgment — a protocol or
+  driver change can affect e2e tests in every agent project, so run those
+  too. Do not submit work you know to be broken.
+- **Every commit on next and master should be green**, so that history stays
+  bisectable. When a test failure is traced to a commit in your branch, fold
+  the fix into that commit (`git commit --fixup=<commit>` then
+  `git rebase --autosquash`) instead of adding a separate "fix tests" commit
+  on top. The same applies to work sent back by the integrator.
+- Per-commit checks are a handoff gate, not something to repeat after every
+  fix. While addressing review findings, run only the checks that cover the
+  changed code, on the tip. Once the series is final, build every commit and
+  run the relevant checks once, before submitting it.
+- If a test fails and the failure looks flaky (non-deterministic, unrelated to
+  the change), agents running inside CyDo report it to the `flaky_tests`
+  singleton with `mcp__cydo__Request` when that tool is available. Give the check
+  name, the failing output or log path, and the commit, and say whether you
+  want the answer now or after the fix has landed. Then retry the check. If it
+  fails consistently, treat it as a real regression. For the full suite, retry with
+  `nix --option keep-going true flake check`.
+
+**Formatting:**
+```bash
+cd web && npm run fmt   # Run prettier on frontend sources
+```
+
+## Documentation
+
+README.md is the landing page: the pitch and feature list, the task type
+table, the support matrix, install commands, and pointers to further
+documentation. Do not add feature or operational detail to it.
+
+- Document a configurable feature in the comments next to its key in
+  `source/cydo/cli/init_templates/config.yaml` or `task-types.yaml`.
+- Document running and deploying CyDo (runtime tools, server environment
+  variables, services, remote access, shutdown) in `docs/deployment.md`.
+- Keep systemd unit settings, and the reasons for them, only in
+  `packaging/cydo.service`. Other documents point to it.
+- Put technical or contributor-facing detail in `docs/` or this file.
+
+## Changelog
+
+Add one `changelog.d/YYYYMMDD-HHMM-<slug>.<category>.md` fragment in UTC
+for each user-visible change. Keep only valid fragments in `changelog.d/`.
+Skip internal-only changes.
+
+- `breaking` for changes that require users to adapt.
+- `highlight` for the handful of major features in a release.
+- `new` for minor features.
+- `improved` for changes to existing behavior, including non-breaking removals.
+- `fixed` for bug fixes, including security fixes.
+
+Write a one-line headline about what users notice. Use only single-backtick
+code spans as markup. Outside code spans, avoid backticks, asterisks,
+underscores, square brackets, backslashes, tildes, autolinks, raw HTML,
+character references, and leading Markdown block markers. Follow the headline
+with a blank line and a required Markdown body explaining what changed and
+how to use it. Write each paragraph on one line.
+Keep the body self-contained: close every code fence, HTML block, and comment,
+and use inline links because reference definitions apply to the whole document.
+Check the rendered preview with `node packaging/release/notes.mjs . v0.0.99999`.
+Use an optional final `Commits:` line with commit hashes or ranges to override
+the automatic link to the commit that added the fragment.
+
+When changing something with an unreleased fragment, edit that fragment.
+Omit entries for bugs introduced and fixed before release. A fragment is
+released once it is in `master@{upstream}`. Check with
+`git log master@{upstream} -- changelog.d/<file>`.
+
+For `breaking` changes, explain what users must do. Breaking changes include
+renamed or removed config keys or task-type fields, changed CLI commands or
+flags, persisted data or state unreadable by older or newer versions, a newly
+required runtime tool, or a raised minimum agent CLI version.
+
+## Commit Messages
+
+- Prefer `type(scope): imperative summary` in lowercase when a conventional
+  type fits, for example `fix(codex): align mock text streaming with current
+  protocol`.
+- Choose a conventional type that best matches the change instead of inventing
+  alternate subject formats.
+- Keep the subject concise, imperative, and without a trailing period.
+- Leave a blank line before the body. Use the body to explain what changed and
+  why, and wrap it at roughly 72 columns.
+- Split unrelated changes into separate commits instead of combining them under
+  one message.
+
+Playwright e2e specs live in `tests/harness-ui/`, `tests/ui/`, and
+`tests/failure/`. They run against the mock LLM API server in
+`tests/mock-api/server.mjs`.
+
+## Architecture
+
+To operate the running CyDo server from a task (sign in, list/drive tasks), see `docs/operating-cydo.md`.
+Design within the [operating assumptions](docs/assumptions.md). Cases they exclude are out of scope. Fail fast where cheap and add no recovery machinery for them.
+
+CyDo wraps Claude Code CLI (`claude --input-format stream-json --output-format stream-json`) and other agentic coding software (Codex, Copilot) in a web UI with WebSocket-based real-time streaming, multi-session management, and SQLite persistence.
+
+### Backend (D + ae library)
+
+Single-threaded async event loop (`ae.net.asockets.socketManager`). Serves HTTP on port 3940.
+
+- `source/cydo/app.d` — Entry point: HTTP server, WebSocket handler, session routing, message broadcasting
+- `source/cydo/agent/claude.d` — Spawns `claude` CLI process, formats NDJSON input, handles output stream
+- `source/cydo/agent/process.d` — Wraps posix pipes/signals, async I/O via `FileConnection`/`Duplex`/`LineBufferedAdapter`
+- `source/cydo/agent/session.d` — `AgentSession` interface (sendMessage, interrupt, stop, callbacks)
+- `source/cydo/storage/persistence.d` — SQLite persistence (sessions table, session history loading from Claude's JSONL files)
+
+Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.sys.database`, `ae.utils.json`.
+
+**Backend layering.** The rules live in `scripts/layering/layers.txt`.
+Never add allowlist entries. Delete resolved entries and downgrade `prod`
+to `test` when only unittest imports remain. Move a needed declaration down,
+or move a test up to the lowest component that can import all its dependencies.
+Use a `<topic>_test.d` module with `version (unittest):` for new test modules and
+widen only the private symbols the moved test uses to `package(cydo)`. Fix the
+placement rule when only the module's classification was wrong. Run
+`node scripts/layering/check.mjs` locally.
+
+### Frontend (TypeScript + Preact + Vite)
+
+All source in `web/src/`. Pure functional components with hooks.
+
+Before changing anything visible, read the UI style guide in `docs/ui-style.md`.
+
+- `useSessionManager.ts` — Central custom hook: WebSocket connection, session state map, message dispatch
+- `sessionReducer.ts` — Pure reducers for processing Claude output into display state
+- Protocol DTOs in `source/cydo/protocol/package.d` generate the untracked module `web/src/generated/protocol.ts`. Nix builds the module, and `npm run dev`, `npm run build`, `npm run build:export` and `npm test` in `web/` regenerate it locally. In a fresh worktree, run `npm run generate` in `web/` after `npm ci` before using `tsc`, ESLint or an editor. Every browser wire type is declared in `cydo.protocol`.
+- The protocol fingerprint is the hash of the body of the generated `web/src/generated/protocol.ts` above the fingerprint export. Every browser wire type (WebSocket frames in both directions, nested request payloads, `/_/` HTTP JSON bodies) is declared in `cydo.protocol` and emitted by the generator. Never hand-write a wire type in another D module or in TypeScript. Derive TypeScript-only helpers from generated names. When the backend wire behaviour changes without a type change (a field or value’s meaning, frame ordering, the handshake, how a request is handled), edit the `@WireSemantics` text on the affected type, field or enum member, or on `ProtocolRules` for socket-wide rules, then run `npm run generate`. The hash excludes `///` comments.
+- `connection.ts` — WebSocket client class
+- `ansi.ts` — ANSI escape sequence parser for colored Bash output
+- `highlight.ts` — Shiki-based syntax highlighting for code blocks
+- Components: `SessionView`, `Sidebar`, `MessageList`, `InputBox`, `AssistantMessage`, `UserMessage`, `ToolCall`, `Markdown`, `SystemBanner`
+
+### Message Flow
+
+1. Browser sends WebSocket JSON `{type: "message", tid, content, correlation_id}` to the backend with a fresh UUID for each new send.
+2. Backend writes NDJSON to claude's stdin
+3. Claude outputs NDJSON on stdout
+4. Backend wraps each line with `{sid, timestamp, event}` envelope and broadcasts to all WebSocket clients
+5. Frontend reducers process events into renderable state
+
+### Session Lifecycle
+
+- Sessions tracked in SQLite (`sessions` table: sid, claude_session_id)
+- Session history loaded from Claude's own JSONL files at `~/.claude/projects/<path>/<uuid>.jsonl`
+- Resume via `claude --resume <uuid>`
+
+### Testing Principles
+
+**Test against real software, not mocks.** Integration tests run the real agent
+binaries against the HTTPS proxy in `tests/mock-api/`. Never mock the agent
+binary.
+
+**Reproduce behaviour, don't simulate it.** Make the real backend and agent
+produce the situation under test. Do not fabricate frames, events, or files and
+inject them into the WebSocket, page, or reducer. Browserless `harness` and `backend`
+tests use a client that plays the browser's role over `/_/ws` against the real
+backend and agent. Planned recorded fixtures for
+Vitest will come from recorder harness tests and be checked by
+`recorded-fixtures-fresh`. Never hand-write or hand-edit those fixtures.
+
+**Pick the test kind first.** Choose whether the assertion needs a browser and
+whether it checks how CyDo drives agents.
+
+| Runner | Every agent | Default agent |
+| --- | --- | --- |
+| Playwright | `tests/harness-ui/` | `tests/ui/` |
+| Browserless Node runner | `tests/harness/` | `tests/backend/` |
+
+`ui` and `backend` tests never name an agent. State the reason for each
+capability tag in `harness-ui` or `harness` in a line comment immediately
+above the test. Presentation variants belong in
+Vitest on a recorded fixture. Process-failure tests live in `tests/failure/`.
+
+All Playwright specs and custom fixtures derive from the `test` exported by
+`tests/playwright-fixtures.ts`, directly or through a shared fixture. Use the
+root `agentType` fixture. The manifest check verifies the registered fixtures
+for every test. Set `CYDO_TEST_AGENT` explicitly when running Playwright directly.
+
+For a browserless test, add a `*.test.ts` file in `tests/harness/` or
+`tests/backend/` and register it with
+`harnessTest(title, options, async ({ client, agentType, backend }) => { … })`
+from `tests/lib/harness.ts`. Drive the backend through the client and use
+`client.waitFor` to assert on reduced task state.
+For markup rendered from task state, build a view with `taskView(client,
+tid)` or `welcomeView(client)` and query it with the locator adapter from
+`web/src/headless/locator.ts`. It runs the pinned Playwright engine on an
+isolated DOM snapshot of the real components and supports `locator`,
+`getByText`, `filter`, `first`/`last`/`nth`, the reads `count`,
+`isVisible`, `textContent` and `getAttribute`, and `expect(...)` with
+`toBeVisible`, `toHaveCount`, `toHaveText`, `toContainText`,
+`toHaveAttribute` and `toBeEnabled`/`toBeDisabled`. When porting a
+browser assertion, copy master's chain literally. The only rewrites are
+`page` → view, `[style*="display: contents"]` → `view.pane`, and dropping
+`{timeout}`. Tag each site `// master <spec>:<line>`. A strengthening is
+an extra tagged expectation, never a replacement. S2 requires a unique
+user-message row containing the submitted prompt. The first prompt can appear
+with the session-start preface in a system-styled user row. `:visible` means
+"present in the snapshot". The adapter throws if a `:visible` step
+matches more than one element, or matches inside a subtree hidden by
+`hidden`, inline `display:none`/`visibility:hidden`, a closed `<details>`
+or a desktop-hidden stylesheet rule outside container queries. A
+two-compound descendant or child selector checks its matched ancestor.
+Other non-subject `:visible` compounds fail explicitly. Native pseudos
+require parity coverage and an allowlist entry. Each V1 ledger ID
+authorizes one source-mapped call site and one visible step. The
+markup-hidden check still applies to every candidate in the active pane. Positive
+visibility reads also check their resolved match for markup-hidden ancestors.
+Role queries, layout, computed style, interactive CSS state pseudos,
+interactions and hiddenness assertions stay in Playwright. In `harness`, set `only` or
+`except` with a `because` string when an agent capability restricts the test.
+The runner checks backend exit and unknown agent data after the test.
+Use `allowUnknownAgentData` only in tests that assert on that data themselves.
+Run the cell by its `e2e-<kind>-<agent>-<stem>-<slug>` check name.

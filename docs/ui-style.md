@@ -33,6 +33,6 @@ Read this before changing anything visible in the web UI.
 ## Checking visual changes
 
 Take screenshots of the real app in both themes, as described in
-`AGENTS.md`. Have the reviewer compare the change with the surrounding UI
+`CONTRIBUTING.md`. Have the reviewer compare the change with the surrounding UI
 and with similar elements elsewhere, and look for any inconsistency, not
 only the property that was asked about.
