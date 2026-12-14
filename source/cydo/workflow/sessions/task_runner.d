@@ -53,7 +53,7 @@ import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
-import cydo.agent.session : NativeRunHost, NativeRunView, NativeRunWatch;
+import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -760,7 +760,17 @@ version (unittest) package(cydo) TaskSessionRunner makeTestTaskSessionRunner(Tas
 {
 	if (host.abandonTreeWork is null)
 		host.abandonTreeWork = (int tid) {};
+	if (host.failPendingPermissionPromptOnExit is null)
+		host.failPendingPermissionPromptOnExit = (int tid) {};
 	return new TaskSessionRunner(withTestAdmissionDefaults(host));
+}
+
+struct ResourceRouteLease
+{
+	int owner;
+	int tid;
+	AgentSession ownerSession;
+	AgentSession route;
 }
 
 class TaskSessionRunner
@@ -1361,9 +1371,10 @@ class TaskSessionRunner
 			agent = null;
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
 		const alive = mappedSession !is null && mappedSession.alive;
-		auto base = taskCapabilities(task, agent, alive,
-			task.resource.isVirtual && resourceSessionForTask(task) !is null);
-		if (selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
+		auto route = task.resource.isVirtual ? resourceSessionForTask(task) : null;
+		auto base = taskCapabilities(task, agent, alive, route !is null,
+			route !is null && routeInputOpen(launchTask.tid, task.tid, route));
+		if (!task.resource.isVirtual && selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
 
@@ -1396,9 +1407,9 @@ class TaskSessionRunner
 				destinationFailure = e.msg;
 		}
 
-		base.approve_retry = base.respond;
+		base.approve_retry = !task.resource.isVirtual && base.respond;
 		string launchFailure;
-		const needsLaunch = (base.send || base.resume)
+		const needsLaunch = !task.resource.isVirtual && (base.send || base.resume)
 			&& (!alive || task.ending || task.processQueue.deadPending);
 		if (base.approve_retry || needsLaunch)
 			launchFailure = host_.taskCreationRefusal(launchTask);
@@ -1669,7 +1680,10 @@ class TaskSessionRunner
 			resourceSessions_.remove(owner);
 			if (!shuttingDown)
 				foreach (tid; remaining)
+				{
+					host_.failPendingPermissionPromptOnExit(tid);
 					host_.publishTaskSnapshot(tid);
+				}
 		}
 	}
 
@@ -1677,6 +1691,42 @@ class TaskSessionRunner
 	{
 		auto routes = ownerTid(task, host_.getTask) in resourceSessions_;
 		return routes is null ? null : (*routes).get(task.tid, null);
+	}
+
+	private bool routeInputOpen(int owner, int tid, const AgentSession route)
+	{
+		auto session = sessionForTask(owner);
+		auto task = requireTask(owner, "Resource route requires an owner");
+		auto routes = owner in resourceSessions_;
+		return session !is null && session.alive && !session.inputClosed
+			&& !task.ending && !task.turns.endRequested
+			&& routes !is null && (*routes).get(tid, null) is route
+			&& !(*routes)[tid].inputClosed;
+	}
+
+	Nullable!ResourceRouteLease writableResourceRoute(ref TaskData task)
+	{
+		auto owner = ownerTid(task, host_.getTask);
+		auto route = resourceSessionForTask(task);
+		if (route is null || !routeInputOpen(owner, task.tid, route))
+			return Nullable!ResourceRouteLease.init;
+		return Nullable!ResourceRouteLease(ResourceRouteLease(owner, task.tid, sessionForTask(owner), route));
+	}
+
+	bool isWritable(const ResourceRouteLease lease)
+	{
+		return sessionForTask(lease.owner) is lease.ownerSession
+			&& routeInputOpen(lease.owner, lease.tid, lease.route);
+	}
+
+	private void publishInputDependentRoute(int owner, int tid)
+	{
+		auto task = requireTask(tid, "Attached route requires a task");
+		auto agent = cast(Agent) sessionBinding(owner).agent;
+		if (agent.driver == resourceDriver(task.resource.kind)
+			&& taskCapabilities(*task, agent, true, true, true)
+				!= taskCapabilities(*task, agent, true, true, false))
+			host_.publishTaskSnapshot(tid);
 	}
 
 	bool attachResourceRoute(int owner, int tid)
@@ -1715,17 +1765,26 @@ class TaskSessionRunner
 			return sessionForTask(owner) is owningSession && isCurrentRoute() && !host_.shuttingDown();
 		}
 
+		string reportedTurn;
 		route.onOutput = (TranslatedEvent event) {
+			auto turn = reportedTurn;
+			reportedTurn = null;
 			if (acceptsEvents())
+			{
 				host_.appendResourceEvent(tid, event);
+				// A reset between a turn's report and its first event, or one its delivery starts, must not lose the turn.
+				if (turn.length)
+					requireTask(tid, "Live native turn requires its route's task").history.noteLiveNativeTurn(turn);
+			}
 		};
 		// The turns a route starts are live in its own task's history.
-		if (auto codex = cast(CodexSession) route)
-			codex.onLiveTurn = (string id) {
+		if (auto live = cast(LiveTurnSession) route)
+			live.onLiveTurn = (string id) {
 				auto current = requireTask(tid, "Live native turn requires its route's task");
 				enforce(tid in resourceSessions_[owner] && resourceSessions_[owner][tid] is route,
 					"Live native turn callback does not own the resource route");
 				current.history.noteLiveNativeTurn(id);
+				reportedTurn = id;
 			};
 		route.onResourceHistoryStale = () {
 			if (acceptsEvents())
@@ -1733,12 +1792,34 @@ class TaskSessionRunner
 		};
 		route.onResourceDiscovered = (ref ResourceDiscovery discovery) =>
 			acceptsEvents() && host_.discoverResource(owner, discovery);
+		route.onEnding = (EndingCause, string) {
+			if (acceptsEvents())
+				publishInputDependentRoute(owner, tid);
+		};
+		if (auto perm = cast(PermissionPromptSession) route)
+		{
+			perm.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+				assert(isCurrentRoute() && sessionForTask(owner) is owningSession);
+				return host_.decideToolPermission(tid, prompt, escalation);
+			};
+			perm.onPreToolUse = (ToolPermissionRequest req) {
+				assert(isCurrentRoute() && sessionForTask(owner) is owningSession);
+				return host_.decidePreToolUse(tid, req.toolName, req.input);
+			};
+			perm.onToolPermissionRequestWithdrawn = (string id) {
+				if (isCurrentRoute())
+					host_.withdrawToolPermissionPrompt(tid, id);
+			};
+		}
 		route.onExit = (int) {
 			if (isCurrentRoute())
 			{
 				resourceSessions_[owner].remove(tid);
 				if (!host_.shuttingDown())
+				{
+					host_.failPendingPermissionPromptOnExit(tid);
 					host_.publishTaskSnapshot(tid);
+				}
 			}
 		};
 		host_.publishTaskSnapshot(tid);
@@ -2236,6 +2317,9 @@ public:
 			return;
 		}
 		task.turns.requestEnd();
+		if (auto routes = tid in resourceSessions_)
+			foreach (child; (*routes).keys)
+				publishInputDependentRoute(tid, child);
 		host_.publishTaskSnapshot(tid);
 		if (task.turns.quiescent)
 			settleIdle(tid);
@@ -3413,6 +3497,9 @@ public:
 			if (current is null)
 				return;
 			current.ending = true;
+			if (auto routes = tid in resourceSessions_)
+				foreach (child; (*routes).keys)
+					publishInputDependentRoute(tid, child);
 			current.turns.setIdleWaitingOnCydo(false);
 			infof("Session ending: tid=%d: %s", tid, reason);
 			final switch (cause)

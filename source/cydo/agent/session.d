@@ -328,6 +328,22 @@ interface AgentSession
 	/// Callback: called for each translated event from the agent.
 	@property void onOutput(void delegate(TranslatedEvent) dg);
 
+	/// A writable route accepts user sends with appServerAccepted, or rejects
+	/// them, and settles every outstanding send on end. It chooses start or
+	/// steer and reports whether the native endpoint accepts images.
+	/// After fulfilling a send, emit the canonical user echo with its
+	/// correlation_id and a stable native uuid. The echo may be emitted in
+	/// the same callback that fulfils the send. Report consumption using
+	/// that uuid or correlation when applicable.
+	/// Input closes before the single onEnding callback or when owner input
+	/// closes. end detaches the route and leads to onExit. Other route
+	/// callbacks cease on end or exit, except late permission withdrawals.
+	/// The runner never kills a route. Route implementations assert on kill.
+	/// Driver-served writable routes implement LiveTurnSession and report
+	/// each native turn immediately before its first live event. Their
+	/// driver's loadHistory omits liveTurnIds and waits for pending turn
+	/// starts before consulting those IDs. A routed user message in that
+	/// read carries the correlation_id of its live echo.
 	AgentSession attachResource(ResourceDiscovery identity);
 
 	/// Accept a live discovery, completing deferred launch identity before rows are delivered.
@@ -399,8 +415,18 @@ interface DeferredToolCallsSession
 	@property void onToolCallsClosed(void delegate() callback);
 }
 
+/// A driver-served writable route reports each native turn immediately
+/// before its first live event, with no intervening output. Its driver's
+/// loadHistory omits turns listed in liveTurnIds.
+interface LiveTurnSession
+{
+	@property void onLiveTurn(void delegate(string id) callback);
+}
+
 /// Optional interface for sessions that consult CyDo's permission policy and
-/// interactive permission prompts.
+/// interactive permission prompts. Routes request permission and pre-tool
+/// rulings only while attached. They may withdraw after detach and must
+/// ignore decisions that arrive after end.
 interface PermissionPromptSession
 {
 	@property void onToolPermissionRequest(

@@ -1522,9 +1522,10 @@ public:
 		PermissionEscalation escalation)
 	{
 		auto td = requireTask(tid, "Tool permission request for a missing task");
+		auto policy = policyTask(td);
 		PermissionSettings settings;
 		try
-			settings = host_.permissionSettings(td);
+			settings = host_.permissionSettings(policy);
 		catch (TaskAgentUnavailable e)
 		{
 			reportUnavailablePermission(td.tid, e.msg);
@@ -1547,7 +1548,7 @@ public:
 					? prompt.toolName == "UnsandboxedCommand" && prompt.toolServer == "cydo" && prompt.toolSource == "mcp"
 					: prompt.toolName == "mcp__cydo__UnsandboxedCommand";
 				if (hostPrompt
-					&& td.unsandboxedCommandExecution == UnsandboxedCommandExecution.ask)
+					&& policy.unsandboxedCommandExecution == UnsandboxedCommandExecution.ask)
 					return resolve(makePermissionAllowJson(prompt.input.json));
 				return askUser();
 			case PermissionEscalation.classifier:
@@ -1560,7 +1561,7 @@ public:
 		{
 			case ToolCallDecision.deny:
 				return resolve(makePermissionDenyJson(host_.readPromptFile(
-					"prompts/dangerous_call_denied.md", td.projectPath, [
+					"prompts/dangerous_call_denied.md", policy.projectPath, [
 						"denial": ruling.denyReason,
 						"reason": prompt.reason,
 					])));
@@ -1591,9 +1592,10 @@ public:
 	private ToolCallRuling rulePolicy(TaskData* td, string toolName,
 		JSONFragment input, bool dangerous)
 	{
+		auto policy = policyTask(td);
 		PermissionSettings settings;
 		try
-			settings = host_.permissionSettings(td);
+			settings = host_.permissionSettings(policy);
 		catch (TaskAgentUnavailable e)
 		{
 			reportUnavailablePermission(td.tid, e.msg);
@@ -1616,11 +1618,17 @@ public:
 		}
 	}
 
+	private const(TaskData)* policyTask(const(TaskData)* td)
+	{
+		return td.resource.isVirtual ? host_.getTask(ownerTid(*td, host_.getTask)) : td;
+	}
+
 	/// Whether `td` is of an interactive task type, one a person works in.
 	private bool isInteractiveTask(const TaskData* td)
 	{
-		return host_.taskTypesForProject(td.projectPath).isInteractive(
-			host_.entryPointsForProject(td.projectPath), td.taskType);
+		auto policy = policyTask(td);
+		return host_.taskTypesForProject(policy.projectPath).isInteractive(
+			host_.entryPointsForProject(policy.projectPath), policy.taskType);
 	}
 
 	/// The agent no longer awaits the decision for `toolUseId` (e.g. its turn

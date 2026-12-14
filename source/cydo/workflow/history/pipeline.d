@@ -3831,7 +3831,7 @@ unittest
 	CodexSession owner;
 	void publishTurn(string id)
 	{
-		owner.onLiveTurn(id);
+		owner.noteLiveTurn(id);
 		fixture.pipeline.appendAndBroadcastTaskEvent(tid,
 			TranslatedEvent(`{"type":"turn/result","end_reason":"completed"}`, id));
 	}

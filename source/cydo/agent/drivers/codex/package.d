@@ -37,7 +37,7 @@ version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
-import cydo.agent.session : NativeRunHost, NativeRunView;
+import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView;
 import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
@@ -1745,7 +1745,7 @@ private class AppServerStartupLease
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource, LiveTurnSession
 {
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
@@ -1787,7 +1787,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	private void delegate() routeReadyHandler_;
 	private Promise!void[] turnStartWaiters_;
 	/// Report a turn whose events reach the history generation live.
-	package(cydo) void delegate(string id) onLiveTurn;
+	private void delegate(string id) liveTurn;
+	@property void onLiveTurn(void delegate(string id) callback) { liveTurn = callback; }
 	private bool[string] observedChildTurnIds_; // Admit late child events.
 	/// The request in flight that needs the thread to itself, if any.
 	private Promise!void threadRequest_;
@@ -2376,8 +2377,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	package(cydo) void noteLiveTurn(string turnId)
 	{
-		assert(onLiveTurn !is null, "Codex live turn callback is not bound");
-		onLiveTurn(turnId);
+		assert(liveTurn !is null, "Codex live turn callback is not bound");
+		liveTurn(turnId);
 	}
 
 	private void observeTurn(string turnId, string startSource = null)

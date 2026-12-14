@@ -5,7 +5,7 @@ import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : TaskCapabilities, TaskStatus;
 
 TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive = false,
-	bool routeAttached = false) pure
+	bool routeAttached = false, bool routeInputOpen = false) pure
 {
 	if (td.status == TaskStatus.importable)
 		return TaskCapabilities(promote: true);
@@ -13,7 +13,7 @@ TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive 
 		return TaskCapabilities(manage: true, configure: !td.resource.isVirtual);
 	return agent.capabilities(td.resource.kind,
 		ResourceLiveState(ownerAlive, td.resourceDirectInput,
-			td.isRunning(false), routeAttached));
+			td.isRunning(false), routeAttached, routeInputOpen));
 }
 
 unittest
