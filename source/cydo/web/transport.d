@@ -230,6 +230,34 @@ class TransportAdapter
 		auth_.startSweep();
 	}
 
+	/// Bind the HTTP server started by startHttpServer. A Unix socket path replaces
+	/// a stale file, ignores the TCP port, and returns 0. Otherwise bind address:port
+	/// ("*" means every address) and return the bound port.
+	ushort listen(string unixSocket, string address, ushort port)
+	{
+		assert(server_ !is null);
+		if (unixSocket)
+		{
+			import std.path : absolutePath;
+			import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
+
+			unixSocket = absolutePath(unixSocket);
+			if (exists(unixSocket))
+				remove(unixSocket);
+
+			auto addr = new UnixAddress(unixSocket);
+			server_.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM, cast(ProtocolType) 0, addr, unixSocket)]);
+			infof("CyDo server listening on unix:%s", unixSocket);
+			return 0;
+		}
+
+		auto listenAddress = address == "*" ? null : address;
+		auto boundPort = server_.listen(port, listenAddress);
+		infof("CyDo server listening on %s://%s:%d", tls_ ? "https" : "http",
+			listenAddress ? listenAddress : "*", boundPort);
+		return boundPort;
+	}
+
 	void startMcpSocket(RuntimeDirBase runtimeBase)
 	{
 		mcpSocketPath_ = buildPath(runtimeDir(runtimeBase), "mcp.sock");

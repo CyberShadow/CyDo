@@ -60,7 +60,6 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
-import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
 	buildWorkspacesList;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
@@ -98,7 +97,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
@@ -413,29 +412,10 @@ class App
 
 		import cydo.auth.credential : loadCredential, PasswordCredential;
 		import cydo.web.auth_http : AuthGate;
-		import cydo.web.content : parseContentHost;
 
-		if (serverEnv.legacyAuthVariablesSet)
-			fatalf("CYDO_AUTH_USER/CYDO_AUTH_PASS are no longer supported: CyDo now uses a "
-				~ "login page with server-side sessions. Set a password with cydo passwd "
-				~ "(or log in locally via cydo open); to disable authentication set CYDO_AUTH=disabled.");
-		if (serverEnv.authMode !is null && serverEnv.authMode != "disabled")
-			fatalf("Invalid CYDO_AUTH value '%s'. Use CYDO_AUTH=disabled or unset CYDO_AUTH.", serverEnv.authMode);
-		authEnabled = serverEnv.authMode is null;
-		if (serverEnv.contentHost !is null)
-		{
-			if (!parseContentHost(serverEnv.contentHost))
-				fatalf("Invalid CYDO_CONTENT_HOST. Use a lowercase DNS hostname without a port.");
-			if (!authEnabled)
-				fatalf("CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled.");
-		}
-
-		auto listenAddrEnv = serverEnv.listenAddress is null ? "localhost" : serverEnv.listenAddress;
-		if (!authEnabled && serverEnv.listenSocket is null && !isLoopbackListenAddress(listenAddrEnv))
-			fatalf("Authentication is disabled (CYDO_AUTH=disabled) but CYDO_LISTEN_ADDRESS is '%s'. "
-				~ "Without authentication CyDo only listens on localhost, 127.0.0.1 or ::1. "
-				~ "Set a password with cydo passwd and unset CYDO_AUTH, or set CYDO_LISTEN_ADDRESS to a loopback address.",
-				listenAddrEnv);
+		if (auto refusal = serverEnv.startupRefusal())
+			fatalf("%s", refusal);
+		authEnabled = serverEnv.authEnabled;
 
 		Nullable!PasswordCredential credential;
 		if (authEnabled)
@@ -445,17 +425,7 @@ class App
 				warningf("No password is set. Run cydo passwd on the server, or open CyDo with cydo open.");
 		}
 		else
-			notices.set("auth_disabled", Nullable!Notice(Notice(
-				level: NoticeLevel.warning,
-				description: "Authentication is disabled.",
-				impact: "Any local user or process that can reach the server can view and control all sessions.",
-				action_parts: [
-					NoticePart(NoticePartKind.text, "Unset "),
-					NoticePart(NoticePartKind.code, "CYDO_AUTH"),
-					NoticePart(NoticePartKind.text, " and run "),
-					NoticePart(NoticePartKind.code, "cydo passwd"),
-					NoticePart(NoticePartKind.text, " to enable authentication."),
-				])));
+			notices.reportAuthDisabled();
 
 		runtimeState.loadConfig();
 		// Parse the template at startup. read_file runs on every render.
@@ -1154,40 +1124,12 @@ class App
 
 		resumeInFlightTasks(noResumeTasks);
 
-		auto sslCert = serverEnv.tlsCert;
-		auto sslKey = serverEnv.tlsKey;
-		transport.startHttpServer(sslCert, sslKey);
-		auto server = transport.server;
-
+		transport.startHttpServer(serverEnv.tlsCert, serverEnv.tlsKey);
 		auto listenSocket = serverEnv.listenSocket;
-		ushort boundPort;
-		if (listenSocket)
-		{
-			import std.file : remove;
-			import std.path : absolutePath;
-			import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
-
-			listenSocket = absolutePath(listenSocket);
-
-			if (exists(listenSocket))
-				remove(listenSocket);
-
-			auto addr = new UnixAddress(listenSocket);
-			server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM, cast(ProtocolType) 0, addr, listenSocket)]);
-			infof("CyDo server listening on unix:%s", listenSocket);
-		}
-		else
-		{
-			import std.conv : to;
-			auto listenPort = to!ushort(serverEnv.listenPort is null ? "3940" : serverEnv.listenPort);
-			auto listenAddr = listenAddrEnv == "*" ? null : listenAddrEnv;
-
-			boundPort = server.listen(listenPort, listenAddr);
-			auto proto = sslCert ? "https" : "http";
-			auto addrStr = listenAddr ? listenAddr : "*";
-			infof("CyDo server listening on %s://%s:%d", proto, addrStr, boundPort);
-		}
-		controlServer = new ControlServer(auth, listenSocket ? null : listenAddrEnv, boundPort,
+		auto listenAddress = serverEnv.listenAddressOrDefault;
+		auto boundPort = transport.listen(listenSocket, listenAddress,
+			listenSocket ? 0 : serverEnv.listenPortOrDefault);
+		controlServer = new ControlServer(auth, listenSocket ? null : listenAddress, boundPort,
 			transport.tls, controlDirectory(runtimeBase));
 	}
 

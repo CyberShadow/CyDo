@@ -1,6 +1,11 @@
 module cydo.server.environment;
 
+import std.conv : to;
+import std.format : format;
 import std.process : environment;
+
+import cydo.web.content : parseContentHost;
+import cydo.web.request_policy : isLoopbackListenAddress;
 
 /// Server-level settings taken from the process environment.
 ///
@@ -24,6 +29,40 @@ struct ServerEnvironment
 	string listenAddress;
 	string listenPort;
 	string contentHost;
+
+	/// Authentication is on unless CYDO_AUTH=disabled.
+	@property bool authEnabled() const => authMode is null;
+
+	/// CYDO_LISTEN_ADDRESS, defaulting to localhost. "*" means every address.
+	@property string listenAddressOrDefault() const => listenAddress is null ? "localhost" : listenAddress;
+
+	/// CYDO_LISTEN_PORT, defaulting to 3940. Throws ConvException on a malformed value.
+	@property ushort listenPortOrDefault() const => to!ushort(listenPort is null ? "3940" : listenPort);
+
+	/// Why the server must not start with these settings, or null.
+	string startupRefusal() const
+	{
+		if (legacyAuthVariablesSet)
+			return "CYDO_AUTH_USER/CYDO_AUTH_PASS are no longer supported: CyDo now uses a "
+				~ "login page with server-side sessions. Set a password with cydo passwd "
+				~ "(or log in locally via cydo open); to disable authentication set CYDO_AUTH=disabled.";
+		if (authMode !is null && authMode != "disabled")
+			return format("Invalid CYDO_AUTH value '%s'. Use CYDO_AUTH=disabled or unset CYDO_AUTH.", authMode);
+		if (contentHost !is null)
+		{
+			if (!parseContentHost(contentHost))
+				return "Invalid CYDO_CONTENT_HOST. Use a lowercase DNS hostname without a port.";
+			if (!authEnabled)
+				return "CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled.";
+		}
+
+		if (!authEnabled && listenSocket is null && !isLoopbackListenAddress(listenAddressOrDefault))
+			return format("Authentication is disabled (CYDO_AUTH=disabled) but CYDO_LISTEN_ADDRESS is '%s'. "
+				~ "Without authentication CyDo only listens on localhost, 127.0.0.1 or ::1. "
+				~ "Set a password with cydo passwd and unset CYDO_AUTH, or set CYDO_LISTEN_ADDRESS to a loopback address.",
+				listenAddressOrDefault);
+		return null;
+	}
 }
 
 /// Read the server-level settings from the process environment and unset

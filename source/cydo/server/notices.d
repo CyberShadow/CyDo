@@ -6,7 +6,7 @@ import std.format : format;
 import std.logger : infof, warningf;
 import std.typecons : Nullable;
 
-import cydo.protocol : Notice, NoticeLevel;
+import cydo.protocol : Notice, NoticeLevel, NoticePart, NoticePartKind;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation, mcpToolDescriptionMaxChars;
 import cydo.web.snapshots : buildNoticesList;
 import cydo.workflow.discovery.service : DiscoveryService, ImportFailure;
@@ -118,6 +118,22 @@ final class NoticeBoard
 			active.remove(id);
 			host.broadcast(listMessage());
 		}
+	}
+
+	/// Warn that every local user or process can control the server.
+	void reportAuthDisabled()
+	{
+		set("auth_disabled", Nullable!Notice(Notice(
+			level: NoticeLevel.warning,
+			description: "Authentication is disabled.",
+			impact: "Any local user or process that can reach the server can view and control all sessions.",
+			action_parts: [
+				NoticePart(NoticePartKind.text, "Unset "),
+				NoticePart(NoticePartKind.code, "CYDO_AUTH"),
+				NoticePart(NoticePartKind.text, " and run "),
+				NoticePart(NoticePartKind.code, "cydo passwd"),
+				NoticePart(NoticePartKind.text, " to enable authentication."),
+			])));
 	}
 
 	void reportDiscoveryFailures(string[string] errorsByWorkspace)
