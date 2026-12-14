@@ -904,17 +904,13 @@ public:
 	/// change or disappear on the next replay.
 	void reload(Watermark wm)
 	{
-		RetainedEvent[] retained;
-		foreach (index; bufferedReceiptIndices_)
-			retained ~= RetainedEvent(index, true,
-				isLoaded ? history_[index] : pendingEvents_[index], null);
+		auto retained = takeRetainedReceipts();
 		foreach (index; retainedIndices_)
 			retained ~= RetainedEvent(index, false,
 				isLoaded ? history_[index] : pendingEvents_[index],
 				isLoaded ? rawSource_[index] : pendingRaw_[index]);
 		import std.algorithm : sort;
 		retained.sort!((a, b) => a.index < b.index);
-		bufferedReceiptIndices_ = null;
 		assert(!hasResourceResolution);
 		resetState(wm, wm.isDeferred ? State.deferred : State.loaded, retained);
 	}
@@ -926,7 +922,6 @@ public:
 		assert(resolution.kind == TaskHistoryResolutionKind.access ||
 			resolution.kind == TaskHistoryResolutionKind.missingResource ||
 			resolution.kind == TaskHistoryResolutionKind.unavailable);
-		assert(bufferedReceiptIndices_.length == 0);
 		assert(!recheck || needsResourceRecheck);
 		// Pending reloads survive superseded reads and further provisional installs.
 		resourceReloadPending_ |= recheck;
@@ -934,7 +929,8 @@ public:
 		resourceResolution_ = resolution;
 		lineage_++;
 		resetState(resolution.kind == TaskHistoryResolutionKind.access && resolution.requireAccess().isDriverServed
-			? Watermark.driverServed() : Watermark.unreadable(), State.resourceDeferred);
+			? Watermark.driverServed() : Watermark.unreadable(), State.resourceDeferred,
+			takeRetainedReceipts());
 		return announce;
 	}
 
@@ -949,6 +945,16 @@ public:
 	}
 
 	private struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
+
+	private RetainedEvent[] takeRetainedReceipts()
+	{
+		RetainedEvent[] retained;
+		foreach (index; bufferedReceiptIndices_)
+			retained ~= RetainedEvent(index, true,
+				isLoaded ? history_[index] : pendingEvents_[index], null);
+		bufferedReceiptIndices_ = null;
+		return retained;
+	}
 
 	private void resetState(Watermark wm, State state, RetainedEvent[] retained = null)
 	{
@@ -1014,8 +1020,12 @@ public:
         assert(state_ == State.resourceDeferred);
         if (diagnostic || missing)
         {
+            auto receipts = takeRetainedReceipts();
             pendingEvents_ = DataVec();
             pendingRaw_ = null;
+            retainedIndices_ = null;
+            foreach (ref receipt; receipts)
+                appendLive(receipt.data, receipt.raw, true);
         }
         install(loaded, mode);
         appendLoaded(feeds);

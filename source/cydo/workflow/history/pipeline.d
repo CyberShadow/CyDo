@@ -776,7 +776,6 @@ class HistoryEventPipeline
 	/// exception leaves through the event loop once the rest have been served.
 	private void publishBufferedHistory(Sequences)(int tid, TaskData* task, HistoryQueue queue, Sequences sequences)
 	{
-		assert(!task.resource.isVirtual);
 		HistoryReply[WebSocketAdapter] replies;
 		foreach (ref pending; queue.pending)
 			if (pending.reply !is null && pending.reply.requester !in replies)
@@ -801,6 +800,10 @@ class HistoryEventPipeline
 			foreach (socket, reply; replies)
 				if (socket is origin || socket in subscribed)
 					reply.buffered ~= BufferedFrame(seq, frame);
+			// The resource install already sent this sequence to subscribers
+			// without a queued reply, in order with the rest of the generation.
+			if (task.resource.isVirtual)
+				continue;
 			if (origin !is null && origin !in replies)
 			{
 				host_.sendBrowserSubmissionReceipt(origin, tid, frame, false);
