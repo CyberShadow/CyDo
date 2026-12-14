@@ -560,6 +560,47 @@ export function checkLayering(modules, layersText, allowlistText) {
   return { violations, diagnostics, newViolations, staleEntries };
 }
 
+const appPath = "source/cydo/server/app.d";
+const appRatchetPath = "scripts/layering/app-ratchet.txt";
+
+export function checkAppRatchet(source, ratchetText) {
+  const limits = /^max-lines ([1-9][0-9]*)\nmax-test-seams (0|[1-9][0-9]*)\n(?![\s\S])/.exec(ratchetText);
+  if (!limits || !limits.slice(1).map(Number).every(Number.isSafeInteger)) {
+    throw new Error(appRatchetPath + ":1: layering: invalid ratchet limits");
+  }
+  const maxLines = Number(limits[1]);
+  const maxSeams = Number(limits[2]);
+  const diagnostics = [];
+  const tokens = tokenize(appPath, source);
+  const report = (line, message) => diagnostics.push(appPath + ":" + line + ": layering: " + message);
+  let seams = 0;
+  for (const [index, { value, line }] of tokens.entries()) {
+    if (value === "unittest" && tokens[index + 1]?.value === "{") {
+      report(line, 'unittest block in app.d; move the test into a <topic>_test.d module next to the service it tests (see AGENTS.md "Backend layering")');
+    }
+    if (value === "version" && tokens[index + 1]?.value === "(" &&
+        tokens[index + 2]?.value === "unittest" && tokens[index + 3]?.value === ")") {
+      seams++;
+      if (seams === maxSeams + 1) {
+        report(line, "app.d exceeds its maximum of " + maxSeams +
+          " version (unittest) seams: test the extracted service directly instead of adding test seams to App");
+      }
+    }
+  }
+
+  const lines = source.split(endOfLine);
+  if (lines.at(-1) === "") lines.pop();
+  const lineCount = lines.length;
+  if (lineCount > maxLines) {
+    report(maxLines + 1, "app.d grew to " + lineCount + " lines (max " + maxLines +
+      '): extract the new code into a service under source/cydo/server/ instead of adding it to App; see AGENTS.md "Backend layering"');
+  } else if (lineCount < maxLines - 100) {
+    report(1, "app.d shrank to " + lineCount + " lines (max " + maxLines +
+      "): lower the recorded maximum in " + appRatchetPath + " to " + lineCount);
+  }
+  return diagnostics;
+}
+
 function* sourceFiles(directory) {
   for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = join(directory, entry.name);
@@ -569,6 +610,9 @@ function* sourceFiles(directory) {
 }
 
 function main(args) {
+  const appDiagnostics = args.length === 0
+    ? checkAppRatchet(readFileSync(appPath, "utf8"), readFileSync(appRatchetPath, "utf8"))
+    : [];
   const modules = Array.from(sourceFiles("source"), (path) => scanSource(path, readFileSync(path, "utf8")));
   const layersText = readFileSync("scripts/layering/layers.txt", "utf8");
   if (args.length === 2 && args[0] === "--explain") {
@@ -582,9 +626,9 @@ function main(args) {
   } else if (args.length === 0) {
     const allowlistText = readFileSync("scripts/layering/allowlist.txt", "utf8");
     const result = checkLayering(modules, layersText, allowlistText);
-    for (const diagnostic of result.diagnostics) console.error(diagnostic);
+    for (const diagnostic of [...result.diagnostics, ...appDiagnostics]) console.error(diagnostic);
     console.log("layering: " + result.newViolations + " new violations, " + result.staleEntries + " stale entries");
-    if (result.diagnostics.length) process.exitCode = 1;
+    if (result.diagnostics.length || appDiagnostics.length) process.exitCode = 1;
   } else {
     throw new Error("Usage: node scripts/layering/check.mjs [--violations | --explain <module>]");
   }

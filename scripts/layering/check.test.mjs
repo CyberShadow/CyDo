@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkLayering, scanSource } from "./check.mjs";
+import { checkAppRatchet, checkLayering, scanSource } from "./check.mjs";
 
 const workerPath = "source/cydo/base/worker.d";
 
@@ -592,3 +592,65 @@ for (const [description, body] of [
     }
   });
 }
+
+const appRatchet = "max-lines 120\nmax-test-seams 5\n";
+
+function appSource(body, lines = 120) {
+  const sourceLines = ["module cydo.server.app;", ...body];
+  return sourceLines.join("\n") + "\n".repeat(lines - sourceLines.length + 1);
+}
+
+test("reports a unittest block in app.d on its source line", () => {
+  const source = appSource(["", "unittest {}"]);
+  const diagnostics = checkAppRatchet(source, appRatchet);
+  assert.match(diagnostics.join("\n"), /source\/cydo\/server\/app\.d:3: layering: unittest block in app\.d/);
+});
+
+for (const [description, fragment] of [
+  ["comment", "// unittest {}"],
+  ["string", 'enum example = "unittest {}";'],
+]) {
+  test("ignores a unittest block in an app.d " + description, () => {
+    assert.deepEqual(checkAppRatchet(appSource([fragment]), appRatchet), []);
+  });
+}
+
+function appWithSeams(count) {
+  const seams = Array.from({ length: count }, (_, index) => `  version (unittest) void seam${index}() {}`);
+  return appSource(["class App {", ...seams, "}"]);
+}
+
+test("accepts app.d with exactly the recorded test seam count", () => {
+  assert.deepEqual(checkAppRatchet(appWithSeams(5), appRatchet), []);
+});
+
+test("reports app.d with one test seam above the recorded maximum", () => {
+  const diagnostics = checkAppRatchet(appWithSeams(6), appRatchet);
+  assert.match(diagnostics.join("\n"), /version \(unittest\)/);
+});
+
+for (const [description, lines] of [
+  ["exactly the recorded line count", 120],
+  ["100 lines below the recorded maximum", 20],
+]) {
+  test("accepts app.d with " + description, () => {
+    assert.deepEqual(checkAppRatchet(appSource([], lines), appRatchet), []);
+  });
+}
+
+test("reports app.d one line above the recorded maximum", () => {
+  const diagnostics = checkAppRatchet(appSource([], 121), appRatchet);
+  assert.match(diagnostics.join("\n"), /app\.d grew to 121 lines/);
+});
+
+test("requires lowering the recorded maximum when app.d shrinks by 101 lines", () => {
+  const diagnostics = checkAppRatchet(appSource([], 19), appRatchet);
+  assert.match(diagnostics.join("\n"), /lower the recorded maximum/);
+});
+
+test("rejects a malformed app.d ratchet file", () => {
+  assert.throws(
+    () => checkAppRatchet(appSource([]), "max-lines 120\nmax-test-seams five\n"),
+    { name: "Error", message: /invalid ratchet/ },
+  );
+});

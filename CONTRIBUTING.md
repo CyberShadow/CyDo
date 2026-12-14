@@ -207,6 +207,7 @@ Use a `<topic>_test.d` module with `version (unittest):` for new test modules an
 widen only the private symbols the moved test uses to `package(cydo)`. Fix the
 placement rule when only the module's classification was wrong. Run
 `node scripts/layering/check.mjs` locally.
+The `app.d` line-count and test-seam limits live in `scripts/layering/app-ratchet.txt`. Add new code to services and lower the recorded line maximum when `app.d` shrinks.
 
 ### Frontend (TypeScript + Preact + Vite)
 
