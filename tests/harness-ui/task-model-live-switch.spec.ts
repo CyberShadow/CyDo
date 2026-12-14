@@ -7,6 +7,7 @@ import {
   sendMessage,
   taskDetailsToggle,
   test,
+  killTask,
 } from "./fixtures";
 
 type CaptureRecord = {
@@ -208,7 +209,7 @@ test(
     }
     await expectRequest("Live inherited turn C");
 
-    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await killTask(bar);
     await bar.getByRole("button", { name: "Resume", exact: true }).click();
     await expectRequest("Live resumed turn D");
     if (pi) {

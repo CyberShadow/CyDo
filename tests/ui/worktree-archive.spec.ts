@@ -7,6 +7,7 @@ import {
   sendMessage,
   responseTimeout,
   taskPane,
+  killTask,
 } from "./fixtures";
 
 test("cannot archive parent with alive descendant", async ({
@@ -92,7 +93,7 @@ test("cannot archive parent with alive descendant", async ({
   await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
   await expect(page).toHaveURL(new RegExp(`/task/${spikeTid}$`));
   const spikePane = taskPane(page, spikeTid);
-  await spikePane.locator(".btn-banner-stop").click();
+  await killTask(spikePane);
   await expect(page).toHaveURL(new RegExp(`/task/${convTid}$`));
   await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
   await expect(spikePane.locator(".btn-banner-archive")).toBeVisible();
@@ -178,6 +179,10 @@ test("archiving parent task archives spike's worktree", async ({
   const archive = page.locator(".btn-banner-archive:visible");
   await stop.or(archive).evaluate((button: HTMLButtonElement) => {
     if (button.matches(".btn-banner-stop")) button.click();
+  });
+  const killItem = page.getByRole("menuitem", { name: "Kill task", exact: true });
+  await killItem.or(archive).evaluate((button: HTMLButtonElement) => {
+    if (button.getAttribute("role") === "menuitem") button.click();
   });
   await expect(archive).toHaveAttribute("aria-label", "Archive",
     { timeout: responseTimeout(agentType) },

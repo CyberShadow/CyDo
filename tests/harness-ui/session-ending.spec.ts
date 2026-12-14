@@ -10,6 +10,7 @@ import {
   sendMessage,
   responseTimeout,
   assistantText,
+  killTask,
 } from "./fixtures";
 
 function stopCopilotChildren(pid: number, stopped: number[]) {
@@ -302,7 +303,7 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
   await expect(band).toHaveAttribute("data-status", "ending");
   await expect(archive).not.toBeVisible();
 
-  await kill.click();
+  await killTask(page);
   await expect(archive).toBeVisible();
   expect(exitCodes).toEqual([-9]);
   await expect(
@@ -420,7 +421,7 @@ workspaces:
 
         await expect(kill).toBeEnabled();
         await expect(archive).toHaveCount(0);
-        await kill.click();
+        await killTask(page);
         await expect
           .poll(() => exits.filter((exit) => exit.tid === tid))
           .toEqual([{ tid, code: -9 }]);

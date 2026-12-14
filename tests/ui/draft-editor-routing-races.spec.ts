@@ -6,6 +6,7 @@ import {
   sendMessage,
   assistantText,
   responseTimeout,
+  killTask,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 import type {
@@ -458,7 +459,7 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   await expect(
     seedPage.locator(`.sidebar-item[data-tid="${parentTid}"].active`),
   ).toBeVisible();
-  await seedPage.locator(".btn-banner-stop:visible").click();
+  await killTask(seedPage);
   await expect(seedPage.locator(".btn-banner-archive:visible")).toHaveAttribute(
     "aria-label",
     "Archive",

@@ -250,6 +250,13 @@ export const taskIndexKeys = {
     everLoaded: task.everLoaded,
     historyLoaded: task.historyLoaded,
   }),
+  kill: (task: TaskState) => ({
+    tid: task.tid,
+    parentTid: task.parentTid,
+    alive: task.alive,
+    paused: task.paused,
+    canKill: task.canKill,
+  }),
   lineage: (task: TaskState) => ({
     tid: task.tid,
     parentTid: task.parentTid,

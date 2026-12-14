@@ -242,6 +242,7 @@ describe("task bar", () => {
       const root = roots.create();
       roots.render(
         bar({
+          tid: 42,
           alive,
           canKill,
           canPause: alive,
@@ -250,6 +251,7 @@ describe("task bar", () => {
           onResume: vi.fn(),
           onSetArchived: vi.fn(),
           onCloseStdin: vi.fn(),
+          onKill: vi.fn(),
         }),
         root,
       );
@@ -306,6 +308,7 @@ describe("task bar", () => {
         canKill: true,
         canPause: true,
         onPause,
+        onKill: vi.fn(),
       });
 
       expect(button(actions, "Kill")).toBeDefined();
@@ -357,6 +360,7 @@ describe("task bar", () => {
           onPause: vi.fn(),
           onResume,
           onUnpause,
+          onKill: vi.fn(),
         }),
         root,
       );
@@ -379,7 +383,7 @@ describe("task bar", () => {
     },
   );
 
-  it("orders Pause, Kill and its note in paused mobile task details", async () => {
+  it("orders Pause before Kill in paused mobile task details", async () => {
     const root = roots.create();
     roots.render(
       bar({
@@ -388,6 +392,7 @@ describe("task bar", () => {
         canKill: true,
         paused: true,
         onUnpause: vi.fn(),
+        onKill: vi.fn(),
       }),
       root,
     );
@@ -395,14 +400,18 @@ describe("task bar", () => {
 
     const mobileActions = root.querySelector(".task-panel-mobile-action")!;
     expect(
-      Array.from(
-        mobileActions.children,
-        (child) => child.getAttribute("aria-label") ?? child.textContent,
+      Array.from(mobileActions.querySelectorAll("button"), (button) =>
+        button.getAttribute("aria-label"),
       ),
-    ).toEqual(["Pause", "Kill", "Kills the agent process"]);
+    ).toEqual(["Pause", "Kill"]);
   });
 
   it("explains Kill on a paused task without an agent process", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
     const root = roots.create();
     roots.render(
       bar({
@@ -411,15 +420,18 @@ describe("task bar", () => {
         canKill: true,
         paused: true,
         onUnpause: vi.fn(),
+        onKill: vi.fn(),
       }),
       root,
     );
     await click(root.querySelector(".task-bar-panel-toggle")!);
 
+    const mobileActions = root.querySelector(".task-panel-mobile-action")!;
+    expect(mobileActions.textContent).not.toContain("Cancels the paused task");
+    await click(mobileActions.querySelector('[aria-label="Kill"]')!);
     expect(
-      root.querySelector(".task-panel-mobile-action .task-settings-note")
-        ?.textContent,
-    ).toBe("Cancels the paused task");
+      mobileActions.querySelector('[role="menuitem"]')?.textContent,
+    ).toContain("Ends the task");
   });
 
   it("shows a pressed Unarchive action on an archived task", async () => {

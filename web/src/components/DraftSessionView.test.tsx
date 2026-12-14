@@ -590,6 +590,11 @@ describe("DraftSessionView draft availability", () => {
   });
 
   it("offers Kill in the submitting draft and in the mobile header", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 768px)",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
     const onKill = vi.fn();
     mount(
       { ...settingsDraft(), lifecycle: "submitting" },
@@ -610,7 +615,14 @@ describe("DraftSessionView draft availability", () => {
     await act(() => {
       mobileKill!.click();
     });
-    expect(onKill).toHaveBeenCalledOnce();
+    expect(onKill).not.toHaveBeenCalled();
+    const killTask = panel()!.querySelector<HTMLButtonElement>(
+      '[role="menuitem"][aria-label="Kill task"]',
+    )!;
+    await act(() => {
+      killTask.click();
+    });
+    expect(onKill).toHaveBeenCalledExactlyOnceWith("task");
   });
 
   it("places editable draft settings in the task bar panel", async () => {

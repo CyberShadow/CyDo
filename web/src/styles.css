@@ -1323,6 +1323,15 @@ button.task-bar-title {
   overflow-y: auto;
 }
 
+.kill-control {
+  position: relative;
+  display: inline-flex;
+}
+
+.kill-menu {
+  white-space: normal;
+}
+
 .undo-menu-content {
   padding: 12px;
   display: flex;
@@ -4144,6 +4153,12 @@ dialog.modal::backdrop {
   box-shadow: 0 6px 16px var(--overlay-dark);
 }
 
+/* Task-bar popovers sit above the transcript and its action menus. */
+.kill-menu,
+.task-panel {
+  z-index: 50;
+}
+
 .task-panel {
   --task-panel-section-inset: 12px;
   /* Fit Unsandboxed commands, Modified and reset on one line. */
@@ -4158,7 +4173,6 @@ dialog.modal::backdrop {
 
   position: absolute;
   inset: calc(100% + var(--task-bar-bottom-border)) 0 auto;
-  z-index: 50;
   max-height: 70vh;
   container: task-panel / inline-size;
   display: flex;
@@ -4205,13 +4219,8 @@ dialog.modal::backdrop {
   height: var(--icon-btn-size);
 }
 
-.task-panel-header-row
-  button:not(
-    .close-btn,
-    .btn-banner-pause,
-    .btn-banner-stop,
-    .btn-banner-archive
-  ) {
+:is(.task-panel-header-row, .task-panel-header-actions)
+  > button:not(.close-btn) {
   height: var(--icon-btn-size);
   padding: 0 6px;
   font: inherit;

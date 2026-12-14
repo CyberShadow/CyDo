@@ -7,6 +7,7 @@ import {
   sendMessage,
   taskDetailsToggle,
   test as base,
+  killTask,
 } from "./fixtures";
 
 function aliases(agentType: string) {
@@ -111,7 +112,7 @@ test(
     );
     expect(initialRequest?.model).toBe(original);
 
-    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await killTask(bar);
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
     await expect(resume).toBeEnabled({ timeout });
     await toggle.click();

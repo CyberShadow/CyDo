@@ -1,3 +1,4 @@
+import type { WsMessage } from "../../web/src/protocol";
 import { readFileSync } from "node:fs";
 import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
@@ -123,10 +124,24 @@ export function activeStatusBand(page: Page) {
   return page.locator("[style*='display: contents'] .status-band");
 }
 
+export async function killTask(
+  view: Pick<Page, "getByRole">,
+  scope: NonNullable<WsMessage["scope"]> = "task",
+) {
+  await view.getByRole("button", { name: "Kill", exact: true }).click();
+  const menu = view.getByRole("menu", { name: "Kill", exact: true });
+  await menu
+    .getByRole("menuitem", {
+      name: scope === "task" ? "Kill task" : /^Kill (task and )?children$/,
+      exact: true,
+    })
+    .click();
+}
+
 /** Kill the active session and wait for it to become inactive. */
 export async function killSession(page: Page, agentType: AgentType) {
   const pane = taskPane(page, currentTaskTid(page));
-  await pane.locator(".btn-banner-stop").click();
+  await killTask(pane);
   await expect(pane.locator(".btn-banner-archive")).toBeVisible();
 }
 

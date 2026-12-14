@@ -1,3 +1,4 @@
+import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import { browserSubmissionMessageId } from "./messageId";
 import {
@@ -351,7 +352,7 @@ export interface TaskManager {
   canActivateSuggestion: (uuid: string, fill: boolean) => boolean;
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   interrupt: (uuid: string) => void;
-  kill: (uuid: string) => void;
+  kill: (uuid: string, scope: KillScope) => void;
   setPaused: (tid: number, paused: boolean) => void;
   closeStdin: (uuid: string) => void;
   resume: (uuid: string) => void;
@@ -4063,9 +4064,9 @@ export function useTaskManager(
     if (tid !== null) connRef.current?.sendInterrupt(tid);
   }, []);
 
-  const kill = useCallback((uuid: string) => {
+  const kill = useCallback((uuid: string, scope: KillScope) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
-    if (tid !== null) connRef.current?.sendKill(tid, "task");
+    if (tid !== null) connRef.current?.sendKill(tid, scope);
   }, []);
 
   const setPaused = useCallback((tid: number, paused: boolean) => {

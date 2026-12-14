@@ -8,6 +8,7 @@ import {
   taskDetailsToggle,
   test,
   type Page,
+  killTask,
 } from "./fixtures";
 
 type CaptureRecord = { model: string; userText: string | null };
@@ -103,7 +104,7 @@ test("a new task keeps its preset title and custom model across resume", async (
   await expect(bar.locator(".task-bar-title")).toHaveText(title);
   await expectModel(first, start, true);
 
-  await bar.getByRole("button", { name: "Kill", exact: true }).click();
+  await killTask(bar);
   await bar.getByRole("button", { name: "Resume", exact: true }).click();
   const resumeStart = capturePath ? captureRecords(capturePath).length : 0;
   await sendMessage(page, resumed);
@@ -165,7 +166,7 @@ test(
 
     const bar = page.locator(".task-bar:visible");
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
-    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await killTask(bar);
     await expect(resume).toBeVisible();
     await taskDetailsToggle(page).click();
     const panel = detailsPanel(page);
@@ -234,7 +235,7 @@ restrictedTest(
       timeout: responseTimeout(agentType),
     });
     const bar = page.locator(".task-bar:visible");
-    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await killTask(bar);
     await expect(
       bar.getByRole("button", { name: "Resume", exact: true }),
     ).toBeVisible();

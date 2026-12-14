@@ -172,6 +172,27 @@ test.describe("mobile task details", () => {
       await expect(control).toBeInViewport({ ratio: 1 });
     }
 
+    const menu = page.locator(".kill-menu");
+    await kill.click();
+    await expect(menu).toBeVisible();
+    await page.keyboard.down("Escape");
+    await expect(menu).toHaveCount(0);
+    await page.keyboard.down("Escape");
+    await page.keyboard.up("Escape");
+    await expect(panel).toBeVisible();
+
+    await kill.click();
+    await expect(menu).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 844 });
+    await expect(menu).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await taskDetailsToggle(page).click();
+    await expect(kill).toHaveAttribute("aria-expanded", "false");
+    await expect(menu).toHaveCount(0);
+
     await header.getByRole("button", { name: "Close task details" }).click();
     await page.locator(".btn-banner-end").click();
     await expectIconGeometry(

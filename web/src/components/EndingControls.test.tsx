@@ -3,6 +3,7 @@
 import { withTaskLinks } from "../test-support/taskLinks";
 
 import { describe, expect, it, vi } from "vitest";
+import { act } from "preact/test-utils";
 import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
 import { deriveBandStatus, StatusBand } from "./StatusBand";
@@ -16,7 +17,7 @@ describe("task lifecycle controls", () => {
     ending?: boolean;
     endRequested?: boolean;
     onCloseStdin?: () => void;
-    onKill?: () => void;
+    onKill?: Parameters<typeof SystemBanner>[0]["onKill"];
     onSetArchived?: () => void;
     killScope?: string;
   }) => {
@@ -25,6 +26,8 @@ describe("task lifecycle controls", () => {
       withTaskLinks(
         <OverlayProvider>
           <SystemBanner
+            tid={17}
+            onKill={vi.fn()}
             onCloseStdin={() => {}}
             {...state}
             connectionStatus="connected"
@@ -106,7 +109,12 @@ describe("task lifecycle controls", () => {
     ).toBe("false");
   });
 
-  it("keeps Kill actionable on a draining task snapshot", () => {
+  it("keeps Kill actionable on a draining task snapshot", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
     const onKill = vi.fn();
     const root = renderBanner({
       alive: false,
@@ -115,8 +123,18 @@ describe("task lifecycle controls", () => {
       onKill,
       onSetArchived: vi.fn(),
     });
-    root.querySelector<HTMLButtonElement>(".btn-banner-stop")?.click();
-    expect(onKill).toHaveBeenCalledOnce();
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".btn-banner-stop")!.click();
+    });
+    expect(onKill).not.toHaveBeenCalled();
+    await act(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          '[role="menuitem"][aria-label="Kill task"]',
+        )!
+        .click();
+    });
+    expect(onKill).toHaveBeenCalledExactlyOnceWith("task");
     expect(root.querySelector(".btn-banner-archive")).toBeNull();
   });
 

@@ -7,6 +7,7 @@ import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { CompactOperation } from "../protocol";
+import type { KillScope } from "../generated/protocol";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
@@ -19,6 +20,7 @@ import playIcon from "../icons/play.svg?raw";
 import archiveIcon from "../icons/archive.svg?raw";
 import chevronDownIcon from "../icons/chevron-down.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
+import { KillControl } from "./KillMenu";
 import { ThemeToggle } from "./ThemeToggle";
 import { ensureIconStyles } from "./TaskTypeIcon";
 
@@ -74,7 +76,7 @@ interface Props {
   onCompact?: (instructions: string) => void;
   theme: Theme;
   onToggleTheme: () => void;
-  onKill?: () => void;
+  onKill?: (scope: KillScope) => void;
   canPause?: boolean;
   paused?: boolean;
   pauseUnavailable?: string;
@@ -251,48 +253,53 @@ export const SystemBanner = memo(function SystemBanner({
       {actionIcon(pauseIcon)}
     </button>
   );
-  const secondary =
+  const archive = !alive && onSetArchived && (
+    <button
+      class="btn-banner-archive"
+      onClick={onSetArchived}
+      aria-label={
+        archiving
+          ? archived
+            ? "Archiving…"
+            : "Unarchiving…"
+          : archived
+            ? "Unarchive"
+            : "Archive"
+      }
+      aria-pressed={!!archived}
+      disabled={paused || archiving}
+      title={
+        paused
+          ? "Task is paused"
+          : archiving
+            ? "Archive operation in progress…"
+            : archived
+              ? "Unarchive task (Ctrl+Shift+A)"
+              : "Archive task (Ctrl+Shift+A)"
+      }
+    >
+      {actionIcon(archiveIcon)}
+    </button>
+  );
+  const secondary = (mobile: boolean) =>
     !exportMode &&
-    (showKill ? (
-      <button
-        class="btn-banner-stop"
-        onClick={onKill}
-        aria-label="Kill"
-        title={killScope ?? "Kill"}
-      >
-        {actionIcon(killIcon)}
-      </button>
+    (tid !== undefined && onKill ? (
+      <KillControl
+        tid={tid}
+        mobile={mobile}
+        active={isActive}
+        canKill={showKill}
+        killScope={killScope}
+        onKill={onKill}
+        icon={actionIcon(killIcon)}
+        fallback={archive}
+        fallbackFocusRef={panelToggleRef}
+      />
     ) : (
-      !alive &&
-      onSetArchived && (
-        <button
-          class="btn-banner-archive"
-          onClick={onSetArchived}
-          aria-label={
-            archiving
-              ? archived
-                ? "Archiving…"
-                : "Unarchiving…"
-              : archived
-                ? "Unarchive"
-                : "Archive"
-          }
-          aria-pressed={!!archived}
-          disabled={paused || archiving}
-          title={
-            paused
-              ? "Task is paused"
-              : archiving
-                ? "Archive operation in progress…"
-                : archived
-                  ? "Unarchive task (Ctrl+Shift+A)"
-                  : "Archive task (Ctrl+Shift+A)"
-          }
-        >
-          {actionIcon(archiveIcon)}
-        </button>
-      )
+      archive
     ));
+  const desktopSecondary = secondary(false);
+  const mobileSecondary = secondary(true);
   return (
     <div class="task-bar" data-connection={connection}>
       {onToggleSidebar && (
@@ -443,7 +450,9 @@ export const SystemBanner = memo(function SystemBanner({
                 {actionIcon(playIcon)}
               </button>
             )}
-          {secondary && <span class="task-bar-desktop">{secondary}</span>}
+          {desktopSecondary && (
+            <div class="task-bar-desktop">{desktopSecondary}</div>
+          )}
         </>
       )}
       {panel && (
@@ -500,17 +509,10 @@ export const SystemBanner = memo(function SystemBanner({
           createdAt={createdAt}
           lastActive={lastActive}
           mobileAction={
-            (pause || secondary) && (
+            (pause || mobileSecondary) && (
               <>
                 {pause}
-                {secondary}
-                {paused && showKill && secondary && (
-                  <span class="task-settings-note">
-                    {alive
-                      ? "Kills the agent process"
-                      : "Cancels the paused task"}
-                  </span>
-                )}
+                {mobileSecondary}
               </>
             )
           }

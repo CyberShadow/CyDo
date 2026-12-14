@@ -1,3 +1,4 @@
+import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
@@ -512,11 +513,14 @@ function AppContent() {
     draftRoute?.kind === "resolved" ? draftRoute.remoteTid : null;
   const draftTask = useTidProjection(draftTid, draftBannerMetadata, store);
   const draftType = draftTask && taskTypeInfo(draftTask);
-  const handleDraftKill = useCallback(() => {
-    if (draftTid === null) return;
-    const task = store.getByTid(draftTid);
-    if (task) kill(task.uuid);
-  }, [draftTid, store, kill]);
+  const handleDraftKill = useCallback(
+    (scope: KillScope) => {
+      if (draftTid === null) return;
+      const task = store.getByTid(draftTid);
+      if (task) kill(task.uuid, scope);
+    },
+    [draftTid, store, kill],
+  );
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);

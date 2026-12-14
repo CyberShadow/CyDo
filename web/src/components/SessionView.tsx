@@ -1,3 +1,4 @@
+import type { KillScope } from "../generated/protocol";
 import {
   SuggestionChipContext,
   createSuggestionChipStore,
@@ -106,7 +107,7 @@ interface SessionViewProps {
     images?: readonly DraftImage[],
   ) => boolean;
   onInterrupt: (uuid: string) => void;
-  onKill: (uuid: string) => void;
+  onKill: (uuid: string, scope: KillScope) => void;
   onSetPaused?: (tid: number, paused: boolean) => void;
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
@@ -670,9 +671,12 @@ function SessionViewInner({
       ? settings.defaults.values
       : undefined;
 
-  const handleKill = useCallback(() => {
-    onKill(uuid);
-  }, [onKill, uuid]);
+  const handleKill = useCallback(
+    (scope: KillScope) => {
+      onKill(uuid, scope);
+    },
+    [onKill, uuid],
+  );
   const handleCloseStdin = useCallback(() => {
     onCloseStdin(uuid);
   }, [onCloseStdin, uuid]);
@@ -1692,7 +1696,7 @@ interface DraftSessionViewProps {
   onSetArchived?: () => void;
   canKill?: boolean;
   killScope?: string;
-  onKill?: () => void;
+  onKill?: (scope: KillScope) => void;
 }
 
 export function DraftSessionView({

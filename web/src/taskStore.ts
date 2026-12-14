@@ -143,6 +143,7 @@ export class TaskStore implements TaskReader {
     sidebar: new TaskIndex(taskIndexKeys.sidebar),
     catalog: new TaskIndex(taskIndexKeys.catalog),
     panes: new TaskIndex(taskIndexKeys.panes),
+    kill: new TaskIndex(taskIndexKeys.kill),
     lineage: new TaskIndex(taskIndexKeys.lineage),
     attention: new TaskIndex(taskIndexKeys.attention),
     draftImages: new TaskIndex(taskIndexKeys.draftImages),

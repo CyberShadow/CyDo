@@ -17,6 +17,7 @@ import {
   historyPathForTask,
   readHistoryFile,
   responseTimeout,
+  killTask,
 } from "./fixtures";
 
 type JsonRecord = Record<string, unknown>;
@@ -246,7 +247,7 @@ test("unsent steer is either recovered into input box or shown in history after 
 
   await sendMessage(page, "this should be recovered");
 
-  await page.locator(".btn-banner-stop").click();
+  await killTask(page);
   await expect(page.locator(".btn-banner-resume")).toBeVisible();
 
   await page.locator(".btn-banner-resume").click();
@@ -590,9 +591,7 @@ test(
       .toBeTruthy();
 
     // Other task panes stay mounted while hidden, so scope Kill to the child.
-    await taskPane(page, subTaskTid)
-      .getByRole("button", { name: "Kill", exact: true })
-      .click();
+    await killTask(taskPane(page, subTaskTid));
 
     // Wait for the sub-task to show as dead via broadcast task_updated.
     await expect(async () => {
