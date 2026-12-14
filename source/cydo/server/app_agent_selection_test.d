@@ -2165,7 +2165,7 @@ unittest
 	auto task = &app.tasks[tid];
 	assert(app.taskSessionRunner.attachResourceRoute(owner, tid));
 	assert(app.currentTaskCapabilities(*task).fork);
-	assert(app.nativeSessionState(tid) == NativeSessionState.liveReady);
+	assert(app.historyOperationsPublisher.nativeSessionState(tid) == NativeSessionState.liveReady);
 
 	auto source = HistoryAccess.driverServed(f.agent, profile, "owner",
 		HistoryTarget(task.resource.kind, task.resource.id));
@@ -2190,8 +2190,8 @@ unittest
 		persistence: () => &app.persistence,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(source),
 		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { historyReady = ready; },
-		nativeSessionState: &app.nativeSessionState,
-		servedHistoryMode: &app.servedHistoryMode,
+		nativeSessionState: &app.historyOperationsPublisher.nativeSessionState,
+		servedHistoryMode: &app.historyOperationsPublisher.servedHistoryMode,
 		admitTaskAction: &app.admitTaskAction,
 		reportTaskRefusal: (MutationReplySocket reply, int id, const ref TaskActionDecision decision) {
 			refusal = decision.refusal.get.kind;

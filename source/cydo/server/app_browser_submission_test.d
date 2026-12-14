@@ -368,9 +368,9 @@ unittest
 	HistoryOperationsMessage nextUpdate(bool append)
 	{
 		auto start = fixture.socket.sent.length;
-		app.scheduleHistoryOperations(tid);
+		app.historyOperationsPublisher.schedule(tid);
 		if (append)
-			app.scheduleHistoryOperationsUpdate(tid, true);
+			app.historyOperationsPublisher.scheduleUndoHistoryAppended(tid);
 		drainNextTicksAndDueTimers();
 		auto frames = fixture.socket.sent[start .. $];
 		assert(frames.length == 1);
@@ -384,7 +384,7 @@ unittest
 	assert(appended.history_operations == baseline.history_operations);
 	assert(!baseline.undo_history_appended && appended.undo_history_appended);
 	auto published = fixture.socket.sent.length;
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicksAndDueTimers();
 	assert(fixture.socket.sent.length == published);
 }
@@ -539,7 +539,7 @@ unittest
 	app.tasks[tid].status = TaskStatus.alive;
 	assert(session.idle && app.taskSessionRunner.canWrite(tid, session));
 	assert(app.taskSessionRunner.historyOwner(tid) == HistoryOwner.unbound);
-	auto operations = app.historyOperationsForTask(tid);
+	auto operations = app.historyOperationsPublisher.forTask(tid);
 	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
 	assert(!operations.compact.ready);
 
@@ -593,7 +593,7 @@ unittest
 	runner.installControllableSession(tid, driver.session, agent, profile, sessionId);
 
 	auto sent = fixture.socket.sent.length;
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(fixture.socket.sent.length == sent + 1);
 	auto ready = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
@@ -602,7 +602,7 @@ unittest
 
 	task.paused = true;
 	assert(runner.canWrite(tid, driver.session));
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(fixture.socket.sent.length == sent + 1);
 	auto paused = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
@@ -610,7 +610,7 @@ unittest
 	assert(!paused.history_operations.compact.ready);
 
 	task.paused = false;
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(fixture.socket.sent.length == sent + 1);
 	auto unpaused = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
@@ -620,7 +620,7 @@ unittest
 	assert(driver.session.idle && runner.canWrite(tid, driver.session));
 	assert(runner.liveHistoryBinding(tid, driver.session) !is null);
 	assert(task.turns.quiescent);
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(fixture.socket.sent.length == sent + 1);
 	auto unavailable = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
@@ -855,14 +855,14 @@ unittest
 	assert(runner.resolveHistoryChildDestination(*task, claude, runner.binding.profile)
 		.profile.sameHistory(runner.binding.profile));
 	assert(app.currentTaskCapabilities(*task).undo);
-	assert(allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+	assert(allowsOperation(boundary, false, app.historyOperationsPublisher.forTask(tid),
 		HistoryOperation.undo));
 
 	void assertUndoRefused(string reason, bool diagnostic = false)
 	{
 		assert(app.taskSessionRunner.taskAgent(tid) is claude);
 		assert(!app.currentTaskCapabilities(*task).undo);
-		assert(!allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+		assert(!allowsOperation(boundary, false, app.historyOperationsPublisher.forTask(tid),
 			HistoryOperation.undo));
 		foreach (preview; [true, false])
 		{

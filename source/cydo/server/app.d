@@ -40,6 +40,7 @@ import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
+import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
@@ -69,8 +70,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Re
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, TaskResource, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields;
-import cydo.domain.tasks.history_operations : NativeSessionState;
-import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
+import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
@@ -84,7 +84,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -98,7 +98,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, NoticeLevel, NoticePart, NoticePartKind, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
@@ -107,11 +107,10 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath;
@@ -174,7 +173,7 @@ class App
 	package(cydo.server) SessionSteering sessionSteering;
 	package(cydo.server) TaskResources taskResources;
 	package(cydo.server) TaskTypeSubscriptions taskTypeSubscriptions;
-	private bool[int] pendingHistoryOperations;
+	package(cydo.server) HistoryOperationsPublisher historyOperationsPublisher;
 	package(cydo.server) TaskData[int] tasks;
 	package(cydo.server) Persistence persistence;
 	package(cydo.server) TaskLifecycle taskLifecycle;
@@ -333,6 +332,15 @@ class App
 			taskTypeCatalog: () => taskTypeCatalog,
 			sendTo: &clientHub.sendTo,
 		));
+		historyOperationsPublisher = new HistoryOperationsPublisher(HistoryOperationsPublisherHost(
+			clientHub: clientHub,
+			taskSessionRunner: () => taskSessionRunner,
+			historyPipeline: () => historyPipeline,
+			getTask: &lookupTask,
+			resolveTaskHistory: &resolveTaskHistory,
+			effectivelyPaused: &effectivelyPaused,
+			shuttingDown: () => shuttingDown,
+		));
 		sessionSteering = new SessionSteering(SessionSteeringHost(
 			runtimeState: runtimeState,
 			taskList: taskList,
@@ -352,8 +360,7 @@ class App
 					acceptedSubmissionMutation: accepted, source: source, compactAgent: compactAgent,
 					manualClaudeCompact: manualClaudeCompact, manualCodexReminder: manualCodexReminder),
 			resolveTaskHistory: &resolveTaskHistory,
-			resolvedHistoryOperationsForTask: &resolvedHistoryOperationsForTask,
-			scheduleHistoryOperations: &scheduleHistoryOperations,
+			historyOperations: historyOperationsPublisher,
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			failFast: e => failFast(e),
@@ -841,8 +848,8 @@ class App
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
-			historyOperations: (int tid, Agent) => historyOperationsForTask(tid),
-			broadcastHistoryOperations: &scheduleHistoryOperations,
+			historyOperations: (int tid, Agent) => historyOperationsPublisher.forTask(tid),
+			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
 			noteLiveBoundaryCandidate: (int tid, size_t seq, string event, string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
 				// Boundaries of a driver-served history arrive with its events.
@@ -894,7 +901,7 @@ class App
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			publishPauseChange: (int tid) {
 				taskList.broadcastTaskUpdate(tid);
-				scheduleHistoryOperations(tid);
+				historyOperationsPublisher.schedule(tid);
 				broadcastTaskUpdates(taskResources.tids(tid));
 			},
 			runtimeBase: runtimeBase,
@@ -992,7 +999,7 @@ class App
 			ingestTranscriptRows: (tid, rows) => jsonlTracker.ingestMirrorRows(tid, rows),
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
-				scheduleHistoryOperations(tid);
+				historyOperationsPublisher.schedule(tid);
 			},
 			ensureHistoryLoadedForExit: (int tid) => historyPipeline.ensureHistoryLoadedForExit(tid),
 			finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
@@ -1001,10 +1008,8 @@ class App
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
 			},
-			broadcastHistoryOperations: &scheduleHistoryOperations,
-			publishUndoTurnChange: (int tid) {
-				publishHistoryOperations(tid, cast(CopilotSession) sessionForTask(tid) !is null);
-			},
+			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
+			publishUndoTurnChange: &historyOperationsPublisher.publishUndoTurnChange,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -1056,7 +1061,7 @@ class App
 				historyPipeline.ensureHistoryLoaded(tid);
 			},
 			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
-			servedHistoryMode: &servedHistoryMode,
+			servedHistoryMode: &historyOperationsPublisher.servedHistoryMode,
 			resolveTaskHistory: &resolveTaskHistory,
 			reportUnavailableHistory: &reportUnavailableHistory,
 			requireLiveHistoryLaunch: (int tid, const ref HistoryAccess access) {
@@ -1066,9 +1071,9 @@ class App
 			openNativeHistorySourceOperation:
 				&taskSessionRunner.openNativeHistorySourceOperation!NativeHistorySourceOperation,
 			openCodexForkSourceOperation: &taskSessionRunner.openCodexForkSourceOperation,
-			nativeSessionState: &nativeSessionState,
+			nativeSessionState: &historyOperationsPublisher.nativeSessionState,
 			historyOperationsChanged: (int tid) {
-				scheduleHistoryOperations(tid);
+				historyOperationsPublisher.schedule(tid);
 				schedulePauseAvailability(tid);
 			},
 			readHistorySnapshot: (int tid, HistoryAccess access) =>
@@ -1132,7 +1137,7 @@ class App
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &jsonlTracker.admitClaudeQueueRowForTask;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
-		jsonlTracker.onUndoHistoryAppended = (int tid) => scheduleHistoryOperationsUpdate(tid, true);
+		jsonlTracker.onUndoHistoryAppended = &historyOperationsPublisher.scheduleUndoHistoryAppended;
 
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
@@ -2082,7 +2087,7 @@ class App
 			foreach (tid; updates)
 			{
 				configureHistoryDriver(tasks[tid]);
-				scheduleHistoryOperations(tid);
+				historyOperationsPublisher.schedule(tid);
 			}
 		}
 		broadcastTaskUpdates(updates);
@@ -4360,7 +4365,7 @@ class App
 		if (task is null)
 			return false;
 		assert(!tasks[tid].resource.isVirtual, "The pipeline owns virtual history invalidation");
-		auto previousHistoryMode = servedHistoryMode(tid);
+		auto previousHistoryMode = historyOperationsPublisher.servedHistoryMode(tid);
 		jsonlTracker.invalidateLineage(tid);
 		auto resolution = resolveTaskHistory(tid);
 		bool reloadEmitted = resolution.kind == TaskHistoryResolutionKind.unavailable;
@@ -4384,8 +4389,8 @@ class App
 		}
 		if (continuingLineage)
 			clientHub.unsubscribeAll(tid);
-		else if (previousHistoryMode != servedHistoryMode(tid))
-			scheduleHistoryOperations(tid);
+		else if (previousHistoryMode != historyOperationsPublisher.servedHistoryMode(tid))
+			historyOperationsPublisher.schedule(tid);
 		return reloadEmitted;
 	}
 
@@ -4747,7 +4752,7 @@ class App
 		td.status = TaskStatus.completed;
 		importableScanRecords_.remove(tid);
 		taskList.broadcastTaskUpdate(tid);
-		scheduleHistoryOperations(tid);
+		historyOperationsPublisher.schedule(tid);
 	}
 
 	package(cydo.server) bool tryApplyRuntimeConfig()
@@ -4846,7 +4851,7 @@ class App
 		{
 			if (task.resource.isVirtual)
 				historyPipeline.resolveResource(tid);
-			scheduleHistoryOperations(tid);
+			historyOperationsPublisher.schedule(tid);
 		}
 	}
 
@@ -4906,44 +4911,6 @@ class App
 		return taskSessionRunner.sessionForTask(tid);
 	}
 
-	package(cydo.server) NativeSessionState nativeSessionState(int tid)
-	{
-		auto task = &tasks[tid];
-		if (task.resource.kind == TaskResourceKind.codex_thread)
-			return taskSessionRunner.taskAlive(ownerTid(*task, &lookupTask))
-				&& !task.isRunning(false) && taskSessionRunner.resourceSessionForTask(*task) !is null
-				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
-		auto session = taskSessionRunner.writableSession(tid);
-		auto claude = cast(ClaudeCodeSession) session;
-		if (claude !is null)
-			return claude.canRewindConversation
-				? NativeSessionState.liveReady
-				: NativeSessionState.liveBusy;
-		if (tasks[tid].nativeUndoBlocksDelivery
-			|| taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
-			return NativeSessionState.liveBusy;
-		if (auto native = cast(NativeHistoryMutationSession) session)
-			return native.nativeHistoryIdle
-				? NativeSessionState.liveReady
-				: NativeSessionState.liveBusy;
-		return NativeSessionState.dead;
-	}
-
-	private CompactOperation liveCompactOperation(int tid, AgentSession session, const(LiveHistoryBinding)* binding)
-	{
-		auto canCompact = binding !is null && !binding.manualClaudeCompaction
-			&& taskSessionRunner.canWrite(tid, session)
-			&& !tasks[tid].paused && !tasks[tid].nativeUndoBlocksDelivery
-			&& !taskSessionRunner.nativeHistorySourceOperationInProgress(tid);
-		if (auto claude = cast(ClaudeCodeSession) session)
-			return CompactOperation(CompactionMechanism.claude_command, true, canCompact && claude.idle);
-		if (auto codex = cast(CodexSession) session)
-			return CompactOperation(CompactionMechanism.codex_native, false, canCompact && codex.threadIdle);
-		if (auto pi = cast(PiSession) session)
-			return CompactOperation(CompactionMechanism.pi_native, true, canCompact && pi.idle);
-		return CompactOperation.init;
-	}
-
 	package(cydo.server) TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
 	{
 		auto admission = taskSessionRunner.admitTask(task);
@@ -4961,105 +4928,6 @@ class App
 				__traits(getMember, capabilities, action.to!string) = false;
 		}
 		return capabilities;
-	}
-
-	package(cydo.server) HistoryOperations historyOperationsForTask(int tid)
-	{
-		if (tasks[tid].status == TaskStatus.importable)
-			return HistoryOperations.init;
-		auto admission = taskSessionRunner.admitTask(tasks[tid]);
-		auto fork = admission.decide(TaskAction.fork);
-		auto undo = admission.decide(TaskAction.undo);
-		auto editMessage = admission.decide(TaskAction.edit_message);
-		auto editRawEvent = admission.decide(TaskAction.edit_raw_event);
-		auto runtime = admission.runtimeAgent;
-		auto operations = runtime is null ? HistoryOperations.init : selectHistoryOperations(runtime.driver,
-			nativeSessionState(tid), servedHistoryMode(tid));
-		const paused = effectivelyPaused(tasks[tid]);
-		if (paused || !fork.admitted)
-			operations.fork = operations.fork.init;
-		if (paused || !undo.admitted)
-			operations.undo = operations.undo.init;
-		operations.edit_message = !paused && editMessage.admitted;
-		operations.edit_raw_event = !paused && editRawEvent.admitted;
-		auto session = sessionForTask(tid);
-		if (session !is null)
-			operations.compact = liveCompactOperation(tid, session, taskSessionRunner.liveHistoryBinding(tid, session));
-		else
-		{
-			auto configured = admission.displayAgent;
-			if (configured !is null)
-			{
-				auto mechanism = compactionMechanism(configured.driver);
-				if (!mechanism.isNull)
-					operations.compact = CompactOperation(mechanism.get,
-						mechanism.get == CompactionMechanism.claude_command || mechanism.get == CompactionMechanism.pi_native, false);
-			}
-		}
-		if (auto codex = cast(CodexSession) session)
-		{
-			string turn;
-			if (!codex.openNativeTurn(turn))
-				operations.codex_undo_state = "unbound";
-			else
-				operations.codex_undo_state = turn.length ? "turn:" ~ turn : "idle";
-		}
-		if (paused)
-			operations.compact.ready = false;
-		return operations;
-	}
-
-	private HistoryOperations resolvedHistoryOperationsForTask(int tid, const ref TaskHistoryResolution resolution)
-	{
-		return resolution.kind == TaskHistoryResolutionKind.access
-			? historyOperationsForTask(tid)
-			: HistoryOperations.init;
-	}
-
-	/// Drivers, the runner and history loads can all signal in one transition.
-	/// Read the matrix once those synchronous changes have finished.
-	package(cydo.server) void scheduleHistoryOperations(int tid)
-	{
-		scheduleHistoryOperationsUpdate(tid, false);
-	}
-
-	package(cydo.server) void scheduleHistoryOperationsUpdate(int tid, bool undoHistoryAppended)
-	{
-		if (shuttingDown || !clientHub.hasSubscribers(tid))
-			return;
-		if (auto pending = tid in pendingHistoryOperations)
-		{
-			*pending |= undoHistoryAppended;
-			return;
-		}
-		pendingHistoryOperations[tid] = undoHistoryAppended;
-		onNextTick(socketManager, () {
-			auto appended = pendingHistoryOperations[tid];
-			pendingHistoryOperations.remove(tid);
-			publishHistoryOperations(tid, appended);
-		});
-	}
-
-	/// Publish Undo turn changes immediately so a preview taken while output
-	/// is held still receives the transition when that same turn can be named again.
-	private void publishHistoryOperations(int tid, bool undoHistoryAppended)
-	{
-		if (shuttingDown || tid !in tasks || !clientHub.hasSubscribers(tid))
-			return;
-		auto resolution = tasks[tid].resource.isVirtual
-			? historyPipeline.resolveResource(tid) : resolveTaskHistory(tid);
-		if (!clientHub.hasSubscribers(tid))
-			return;
-		auto operations = resolvedHistoryOperationsForTask(tid, resolution);
-		clientHub.sendHistoryOperations(tid, operations, undoHistoryAppended);
-	}
-
-	/// What the driver said of the history it served for the task: 0 when
-	/// it has served none.
-	package(cydo.server) ubyte servedHistoryMode(int tid)
-	{
-		auto history = &tasks[tid].history;
-		return history.isLoaded && history.isDriverServed ? history.historyMode : 0;
 	}
 
 	package(cydo.server) bool taskAlive(int tid)
@@ -5134,7 +5002,7 @@ class App
 		taskList.broadcastTaskUpdates(tids);
 		foreach (tid; tids)
 			if (tasks[tid].resource.isVirtual)
-				scheduleHistoryOperations(tid);
+				historyOperationsPublisher.schedule(tid);
 	}
 
 	package(cydo.server) void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,

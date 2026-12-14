@@ -17,8 +17,9 @@ import cydo.agent.session : AgentSession, MessageSource, SubmissionHistoryCancel
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessagePrefix, wrapKnownSystemMessage;
+import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage,
-	HistoryOperations, RetryCommandInput, TranslatedEvent,
+	RetryCommandInput, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -49,8 +50,7 @@ struct SessionSteeringHost
 		bool manualCodexReminder, void delegate(TaskData*) acceptedSubmissionMutation,
 		MessageSource source, bool manualClaudeCompact) sendPreparedTaskMessage;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
-	HistoryOperations delegate(int tid, const ref TaskHistoryResolution resolution) resolvedHistoryOperationsForTask;
-	void delegate(int tid) scheduleHistoryOperations;
+	HistoryOperationsPublisher historyOperations;
 	void delegate(int tid) activateRunningTurn;
 	void delegate(int tid, string subject, string reason) reportUnavailableAgent;
 	void delegate(Exception e) failFast;
@@ -162,7 +162,7 @@ final class SessionSteering
 		// Compact resolves only the live session's history. A startup or stopped
 		// task can still have history resolved through its configured agent.
 		auto resolution = binding is null ? TaskHistoryResolution.noSession() : host.resolveTaskHistory(tid);
-		auto operation = host.resolvedHistoryOperationsForTask(tid, resolution).compact;
+		auto operation = host.historyOperations.forResolution(tid, resolution).compact;
 		if (!operation.ready)
 		{
 			if (resolution.kind == TaskHistoryResolutionKind.access
@@ -188,7 +188,7 @@ final class SessionSteering
 					{
 						if (auto current = host.taskSessionRunner().liveHistoryBinding(tid, claude))
 							current.manualClaudeCompaction = false;
-						host.scheduleHistoryOperations(tid);
+						host.historyOperations.schedule(tid);
 						refuse(outcome.rejection.msg);
 					}
 				}).except(host.failFast).ignoreResult();

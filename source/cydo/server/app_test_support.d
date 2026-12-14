@@ -781,7 +781,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			},
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
-			historyOperations: (int tid, Agent) => app.historyOperationsForTask(tid),
+			historyOperations: (int tid, Agent) => app.historyOperationsPublisher.forTask(tid),
 			sendReplaySupplementalState: &app.sendHistoryReplaySupplementalState,
 			onHistorySubscribed: &app.onHistorySubscribed,
 			broadcastHistoryOperations: (int) {},
@@ -3842,9 +3842,9 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		validateHistorySnapshot: &app.historyPipeline.validateHistorySnapshot,
 		attachClaudeRewindPrefix: &app.jsonlTracker.attachClaudeRewindPrefix,
 		sessionForTask: &app.sessionForTask,
-		nativeSessionState: &app.nativeSessionState,
+		nativeSessionState: &app.historyOperationsPublisher.nativeSessionState,
 		historyOperationsChanged: (int tid) {
-			app.scheduleHistoryOperations(tid);
+			app.historyOperationsPublisher.schedule(tid);
 			app.schedulePauseAvailability(tid);
 		},
 		writableSession: &app.taskSessionRunner.writableSession,

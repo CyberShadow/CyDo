@@ -479,25 +479,25 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, ws);
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
-		app.historyOperationsForTask(tid)));
+		app.historyOperationsPublisher.forTask(tid)));
 
 	task.beginConfirmedNativeUndo((int) {});
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(ws.sent.length == 1);
 	auto busy = jsonParse!HistoryOperationsMessage(ws.sent[0]);
 	assert(busy.history_operations.fork.agent_turn == HistoryOperationMechanism.none);
 
 	task.completeVerifiedNativeUndoCleanup((int) {});
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	task.beginConfirmedNativeUndo((int) {});
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	assert(ws.sent.length == 1, "A compound transition cannot publish synchronously");
 	drainNextTicks();
 	assert(ws.sent.length == 1, "A release and reacquisition must not advertise Fork");
 
 	task.completeVerifiedNativeUndoCleanup((int) {});
-	app.scheduleHistoryOperations(tid);
+	app.historyOperationsPublisher.schedule(tid);
 	drainNextTicks();
 	assert(ws.sent.length == 2);
 	auto ready = jsonParse!HistoryOperationsMessage(ws.sent[1]);
@@ -1481,7 +1481,7 @@ unittest
 	auto socket = fixture.base.socket;
 	auto tid = fixture.tid;
 	auto agent = app.taskSessionRunner.taskAgent(tid);
-	auto operations = app.historyOperationsForTask(tid);
+	auto operations = app.historyOperationsPublisher.forTask(tid);
 	assert(operations == HistoryOperations.init);
 	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations(operations));
 
