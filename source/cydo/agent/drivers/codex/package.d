@@ -3383,7 +3383,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			}
 			PendingMessage submission;
 			foreach (expected; expectedEchoMessages_)
-				if (item.clientId is null ? expected.isContextBootstrap
+				if (item.clientId.length == 0 ? expected.isContextBootstrap
 					: !expected.isContextBootstrap && expected.wireId == item.clientId)
 				{
 					submission = expected;
