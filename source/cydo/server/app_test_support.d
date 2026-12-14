@@ -5587,3 +5587,16 @@ version (unittest) package(cydo.server) final class CodexResourceOwnerForTest : 
 		return route;
 	}
 }
+
+version (unittest) package(cydo.server) void registerTestWebSocket(App app, TestWebSocket ws,
+	string frontendBuildId = "", bool sendInitialSnapshots = false)
+{
+	ws.handleDisconnect = (reason, type) => app.onWebSocketDisconnected(ws, reason, type);
+	if (sendInitialSnapshots)
+		app.onWebSocketAccepted(ws, frontendBuildId);
+	else
+	{
+		app.draftSync.connectionOpened(ws, frontendBuildId);
+		app.clientHub.add(ws);
+	}
+}
