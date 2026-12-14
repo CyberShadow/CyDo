@@ -1409,7 +1409,7 @@ unittest
 	app.closeToolCalls(tid);
 
 	McpResult[] results;
-	app.dispatchTool("Task", tid.to!string, "closed-call", JSONFragment(`{"tasks":[]}`),
+	app.workflowTools.dispatchTool("Task", tid.to!string, "closed-call", JSONFragment(`{"tasks":[]}`),
 		new ToolCallCancellation).then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
 

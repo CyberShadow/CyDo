@@ -2102,7 +2102,7 @@ unittest
 	caller.workspace = "create";
 	caller.projectPath = unbornProject;
 	caller.taskType = "direct_test";
-	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+	fixture.app.workflowTools = makeAppDispatchTestBackend(fixture.app, WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		validateContinuationLaunch: &fixture.app.taskSettings.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &fixture.app.taskSettings.validateStoredTemplateOverrides,
@@ -2116,7 +2116,7 @@ unittest
 	auto previousTid = latestTid();
 	auto sendsBeforePreparationFailure = fixture.session.sendCalls;
 	McpResult[] toolResults;
-	fixture.app.dispatchTool("CreateTask", format!"%d"(fixture.tid), "create-task-call",
+	fixture.app.workflowTools.dispatchTool("CreateTask", format!"%d"(fixture.tid), "create-task-call",
 		JSONFragment(`{"prompt":"Review the project","entry_point":"isolated","start":true}`),
 		new ToolCallCancellation)
 		.then((McpResult result) { toolResults ~= result; }).ignoreResult();

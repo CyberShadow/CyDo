@@ -433,7 +433,7 @@ unittest
 			app.persistence.addTaskDep(tid, earlierChild, cast(ulong) earlierChild, 0);
 		}
 		int child;
-		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
 			getTask: (int id) => id in app.tasks,
 			reserveTask: (string workspace, string project, string agent) {
 				assert(parent.turns.busy, "The caller must be busy before the handler creates a child");
@@ -466,7 +466,6 @@ unittest
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			systemKeyword: () => app.config.system_keyword,
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			broadcastFocusHint: (int, int) {},
 			shuttingDown: () => false,
 			wakeSession: (int id, TaskWakeWrite write) {
@@ -495,7 +494,7 @@ unittest
 		app.workflowTools.rebuildWaits();
 		app.openToolCalls(tid);
 		McpResult[] results;
-		app.dispatchTool("Task", tid.to!string, "task-call",
+		app.workflowTools.dispatchTool("Task", tid.to!string, "task-call",
 			JSONFragment(`{"tasks":[{"description":"Child task","task_type":"worker","prompt":"Do the work"}]}`),
 			new ToolCallCancellation).then((McpResult result) { results ~= result; }).ignoreResult();
 		drainNextTicksAndDueTimers();

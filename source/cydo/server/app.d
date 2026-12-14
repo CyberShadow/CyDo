@@ -33,7 +33,7 @@ import ae.utils.promise.concurrency : threadAsync;
 mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
-import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.mcp : McpResult;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.task_type_subscriptions : TaskTypeSubscriptions, TaskTypeSubscriptionsHost;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
@@ -481,8 +481,9 @@ class App
 			&lookupRawSource,
 			&lookupLiveFile,
 			McpCallbacks(
-				dispatchTool: &dispatchTool,
-				interruptForPendingContinuation: &interruptForPendingContinuation,
+				dispatchTool: (tool, tid, itemId, args, cancellation) =>
+					workflowTools.dispatchTool(tool, tid, itemId, args, cancellation),
+				interruptForPendingContinuation: tid => workflowTools.interruptForPendingContinuation(tid),
 				onDeliveryFailed: (string callerTid, McpResult result) {
 					workflowTools.onMcpDeliveryFailed(callerTid, result);
 				},
@@ -576,6 +577,9 @@ class App
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			taskSessionRunner: () => taskSessionRunner,
+			liveToolCalls: liveToolCalls,
+			taskAgent: tid => taskAgent(tid),
+			activateRunningTurn: tid => activateRunningTurn(tid, false),
 			derivedTextJobs: () => derivedTextJobs,
 			isSingletonTask: &taskCreation.isSingletonTask,
 			persistYieldGatesNagged: &persistence.setYieldGatesNagged,
@@ -1418,84 +1422,6 @@ class App
 				ready(RawSourceLookupResult(RawSourceLookupStatus.seqOutOfRange, null));
 			else
 				ready(RawSourceLookupResult(RawSourceLookupStatus.ok, td.history.rawAt(seq)));
-		});
-	}
-
-	private bool interruptForPendingContinuation(string tidStr)
-	{
-		import std.conv : to;
-
-		int parsedTid;
-		try
-			parsedTid = to!int(tidStr);
-		catch (Exception)
-			return false;
-
-		auto tdp = parsedTid in tasks;
-		if (tdp is null || tdp.pendingContinuation is null)
-			return false;
-
-		taskSessionRunner.interruptTask(parsedTid);
-		return true;
-	}
-
-	/// Dispatch an MCP tool call. Returns a promise that resolves when the
-	/// tool completes — immediately for sync tools, later for async tools
-	/// (e.g. Task, which awaits the child task's completion in a fiber).
-	package(cydo.server) Promise!McpResult dispatchTool(string tool, string tid, string itemId, JSONFragment args,
-		ToolCallCancellation cancellation)
-	{
-		import ae.utils.promise.await : async;
-		import cydo.mcp.binding : mcpToolDispatcher;
-		import cydo.mcp.tools : CydoTools, CydoToolsImpl;
-		import std.conv : to;
-
-		// Reject tool calls after SwitchMode/Handoff — the agent must yield.
-		int parsedTid;
-		bool hasParsedTid = true;
-		try
-			parsedTid = to!int(tid);
-		catch (Exception)
-			hasParsedTid = false;
-
-		if (hasParsedTid)
-		{
-			if (auto tdp = parsedTid in tasks)
-			{
-				if (tdp.treeKilled)
-					return resolve(McpResult("Task was killed", true));
-				if (tdp.pendingContinuation !is null)
-					return resolve(McpResult(
-						"Tool call rejected: you already called SwitchMode/Handoff. "
-						~ "Yield your turn immediately — do not make any more tool calls.",
-						true));
-			}
-		}
-
-		import cydo.agent.contract : UncorrelatedMcpAgent;
-
-		// Handlers reject an unparsable tid before attempting to enrich the call.
-		auto call = hasParsedTid ? liveToolCalls.register(parsedTid, itemId, cancellation,
-			itemId.length == 0 && parsedTid in tasks &&
-			cast(UncorrelatedMcpAgent) taskAgent(parsedTid).agent !is null) : null;
-		if (call !is null && call.admitted)
-		{
-			auto task = &tasks[parsedTid];
-			// A pending submission already owns processing and supplies the
-			// turn purpose on acceptance.
-			bool observed = task.turns.quiescent && task.turns.observeTurn();
-			touchAndPersistLastActive(parsedTid);
-			bool activated = activateRunningTurn(parsedTid, false);
-			if (activated || observed)
-				taskList.broadcastTaskUpdate(parsedTid);
-		}
-		return async({
-			scope (exit)
-				if (call)
-					liveToolCalls.settle(call);
-			auto impl = new CydoToolsImpl(workflowTools, tid, call, cancellation);
-			auto dispatcher = mcpToolDispatcher!CydoTools(impl);
-			return dispatcher.dispatch(tool, args);
 		});
 	}
 
@@ -4094,7 +4020,7 @@ class App
 			meta, null, source);
 	}
 
-	private bool activateRunningTurn(int tid, bool resumeWait)
+	package(cydo.server) bool activateRunningTurn(int tid, bool resumeWait)
 	{
 		auto status = tasks[tid].status;
 		if (status == TaskStatus.active || (status == TaskStatus.waiting && !resumeWait))

@@ -819,7 +819,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 
 	private WorkflowToolsBackend makeSubmissionWorkflowTools(bool canReceiveAsk)
 	{
-		return makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		return makeAppDispatchTestBackend(app, WorkflowToolsHost(
 			canReceiveAsk: (int tid) => canReceiveAsk,
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 			taskSessionRunner: () => app.taskSessionRunner,
@@ -829,7 +829,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			persistNeedsAttention: &app.persistence.setNeedsAttention,
 			transitionTaskFrom: (tid, from, to, notification) =>
 				app.taskLifecycle.transitionTask(tid, from, to, notification),
-			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			readPromptFile: &app.taskPrompts.readPromptFile,
 			sendKnownSystemMessage: (tid, target, claim, kind, body) =>
 				app.sendKnownSystemMessage(tid, target, claim, kind, body),
@@ -837,6 +836,19 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		));
 	}
 
+}
+
+version (unittest) package(cydo.server) WorkflowToolsBackend makeAppDispatchTestBackend(App app, WorkflowToolsHost host)
+{
+	import std.datetime : Clock;
+
+	host.liveToolCalls = app.liveToolCalls;
+	host.taskAgent = tid => app.taskAgent(tid);
+	host.activateRunningTurn = tid => app.activateRunningTurn(tid, false);
+	host.touchTask = (int tid) { app.tasks[tid].lastActive = Clock.currStdTime; };
+	host.persistLastActive = &app.persistence.setLastActive;
+	host.broadcastTaskUpdate = &app.taskList.broadcastTaskUpdate;
+	return makeTestWorkflowToolsBackend(host);
 }
 
 version (unittest) package(cydo.server) WsMessage testBrowserSubmission(int tid, string text,
@@ -1433,7 +1445,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			loadTemplateText: (string templateName, string path) => "",
 		));
 	string[] recoveryDiagnostics;
-	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+	fixture.app.workflowTools = makeAppDispatchTestBackend(fixture.app, WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		taskSessionRunner: () => fixture.app.taskSessionRunner,
 		persistYieldGatesNagged: &fixture.app.persistence.setYieldGatesNagged,
@@ -1494,7 +1506,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 			return fixture.app.wakeWorkflowTask(tid, send);
 		},
-		broadcastTaskUpdate: &fixture.app.taskList.broadcastTaskUpdate,
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 			string[string] vars, string bodyVar) =>
@@ -2055,7 +2066,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.tasks[peer].turns.observeTurn();
 				app.liveToolCalls.openTask(createdTid);
 				McpResult[] replies;
-				app.dispatchTool("Ask", createdTid.to!string, "first-tool-of-native-turn",
+				app.workflowTools.dispatchTool("Ask", createdTid.to!string, "first-tool-of-native-turn",
 					JSONFragment(`{"message":"pending","tid":` ~ peer.to!string ~ "}"),
 					new ToolCallCancellation).then((McpResult reply) { replies ~= reply; }).ignoreResult();
 				drainNextTicks();

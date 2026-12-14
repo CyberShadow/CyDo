@@ -2,7 +2,8 @@ module cydo.workflow.tools.backend;
 
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
 
-import cydo.agent.resolver : TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
+import cydo.agent.contract : UncorrelatedMcpAgent;
+import cydo.agent.resolver : TaskAgent, TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment, checkedTestGit;
@@ -46,8 +47,9 @@ import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
-import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
+import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
 import cydo.protocol : BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -59,6 +61,8 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
+import cydo.workflow.tools.live_calls : LiveToolCalls;
+version (unittest) import cydo.workflow.tools.live_calls : LiveToolCallsHost;
 
 import cydo.workflow.workspace.worktree : worktreeBranchName;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -80,6 +84,9 @@ struct UserTaskSpec
 struct WorkflowToolsHost
 {
 	TaskSessionRunner delegate() taskSessionRunner;
+	LiveToolCalls liveToolCalls;
+	TaskAgent delegate(int tid) taskAgent;
+	bool delegate(int tid) activateRunningTurn;
 	DerivedTextJobs delegate() derivedTextJobs;
 	bool delegate(const TaskData*) isSingletonTask;
 	void delegate(int tid, NaggedYieldGates) persistYieldGatesNagged;
@@ -1966,6 +1973,78 @@ public:
 	{
 		foreach (askerTid; failQuestionsForAnswerer(tid, reason, true))
 			pump(askerTid);
+	}
+
+	bool interruptForPendingContinuation(string tidStr)
+	{
+		import std.conv : to;
+
+		int parsedTid;
+		try
+			parsedTid = to!int(tidStr);
+		catch (Exception)
+			return false;
+
+		auto tdp = host_.getTask(parsedTid);
+		if (tdp is null || tdp.pendingContinuation is null)
+			return false;
+
+		host_.taskSessionRunner().interruptTask(parsedTid);
+		return true;
+	}
+
+	/// Dispatch an MCP tool call. Returns a promise that resolves when the
+	/// tool completes — immediately for sync tools, later for async tools
+	/// (e.g. Task, which awaits the child task's completion in a fiber).
+	Promise!McpResult dispatchTool(string tool, string tid, string itemId, JSONFragment args,
+		ToolCallCancellation cancellation)
+	{
+		import std.conv : to;
+
+		// Reject tool calls after SwitchMode/Handoff — the agent must yield.
+		int parsedTid;
+		bool hasParsedTid = true;
+		try
+			parsedTid = to!int(tid);
+		catch (Exception)
+			hasParsedTid = false;
+
+		auto task = hasParsedTid ? host_.getTask(parsedTid) : null;
+		if (task !is null)
+		{
+			if (task.treeKilled)
+				return resolve(McpResult("Task was killed", true));
+			if (task.pendingContinuation !is null)
+				return resolve(McpResult(
+					"Tool call rejected: you already called SwitchMode/Handoff. "
+					~ "Yield your turn immediately — do not make any more tool calls.",
+					true));
+		}
+
+		// Handlers reject an unparsable tid before attempting to enrich the call.
+		auto call = hasParsedTid ? host_.liveToolCalls.register(parsedTid, itemId, cancellation,
+			itemId.length == 0 && task !is null
+				&& cast(UncorrelatedMcpAgent) host_.taskAgent(parsedTid).agent !is null) : null;
+		if (call !is null && call.admitted)
+		{
+			assert(task !is null, "Admitted MCP call requires a live task");
+			// A pending submission already owns processing and supplies the
+			// turn purpose on acceptance.
+			bool observed = task.turns.quiescent && task.turns.observeTurn();
+			host_.touchTask(parsedTid);
+			host_.persistLastActive(parsedTid, task.lastActive);
+			bool activated = host_.activateRunningTurn(parsedTid);
+			if (activated || observed)
+				host_.broadcastTaskUpdate(parsedTid);
+		}
+		return async({
+			scope (exit)
+				if (call)
+					host_.liveToolCalls.settle(call);
+			auto impl = new CydoToolsImpl(this, tid, call, cancellation);
+			auto dispatcher = mcpToolDispatcher!CydoTools(impl);
+			return dispatcher.dispatch(tool, args);
+		});
 	}
 
 	void onTaskTurnCompletedAlive(int tid)
@@ -4107,6 +4186,15 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.liveToolCalls is null)
+		host.liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
+			appendTaskEvent: (int, TranslatedEvent) {},
+			historyGeneration: (int) => 0,
+		));
+	if (host.taskAgent is null)
+		host.taskAgent = (int) => TaskAgent.init;
+	if (host.activateRunningTurn is null)
+		host.activateRunningTurn = (int) => false;
 	if (host.validateNewTaskPoolModel is null)
 		host.validateNewTaskPoolModel = (string workspace, string agentName, const TaskTypeDef destination) {};
 	if (host.validateContinuationLaunch is null)

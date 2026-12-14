@@ -1000,7 +1000,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		openToolCalls: &app.openToolCalls,
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
-	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+	app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
@@ -1028,7 +1028,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	auto args = JSONFragment(toJson(CommandArgs("printf ran > marker",
 		"Write a marker on the host", projectPath, 5)));
 	bool completed;
-	app.dispatchTool("UnsandboxedCommand", "41", "host-command-call", args, new ToolCallCancellation)
+	app.workflowTools.dispatchTool("UnsandboxedCommand", "41", "host-command-call", args, new ToolCallCancellation)
 		.then((McpResult result) {
 			assert(result.isError && result.text == "UnsandboxedCommand: UnsandboxedCommand is not available to this task", result.text);
 			completed = true;

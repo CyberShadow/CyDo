@@ -262,7 +262,7 @@ unittest
 		app.tasks[tid].status = TaskStatus.active;
 	};
 	app.tasks[caller].taskType = "caller";
-	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+	app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
@@ -288,7 +288,7 @@ unittest
 	assert(rejection !is null && rejection.msg == templateError.msg);
 
 	McpResult[] results;
-	app.dispatchTool("Request", caller.to!string, "singleton-request",
+	app.workflowTools.dispatchTool("Request", caller.to!string, "singleton-request",
 		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
@@ -301,7 +301,7 @@ unittest
 		auto worker = app.taskTypeCatalog.getTaskTypesForProject(project).byName("worker");
 		worker.allowed_agents = SetInfo!(string[])(["test"], true);
 		results = null;
-		app.dispatchTool("Request", caller.to!string, "disallowed-singleton",
+		app.workflowTools.dispatchTool("Request", caller.to!string, "disallowed-singleton",
 			JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
 			.then((McpResult result) { results ~= result; }).ignoreResult();
 		drainNextTicks();
@@ -312,7 +312,7 @@ unittest
 	}
 	remove(buildPath(overrideDefs, startupPrompt));
 	results = null;
-	app.dispatchTool("Request", caller.to!string, "singleton-request",
+	app.workflowTools.dispatchTool("Request", caller.to!string, "singleton-request",
 		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
@@ -327,7 +327,7 @@ unittest
 	app.tasks[refusedTid].archived = true;
 
 	results = null;
-	app.dispatchTool("Request", caller.to!string, "singleton-request",
+	app.workflowTools.dispatchTool("Request", caller.to!string, "singleton-request",
 		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
@@ -3426,7 +3426,7 @@ unittest
 		int singletonAttempts;
 		int discoveryCalls;
 		auto discovered = new Promise!void;
-		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
 			getTask: (int id) => id in app.tasks,
 			afterWorkspacesSettled: (Promise!McpResult delegate() lookup) {
 				++discoveryCalls;
@@ -3462,7 +3462,7 @@ unittest
 		McpResult dispatch(string tool, string args, string item)
 		{
 			McpResult[] replies;
-			app.dispatchTool(tool, tid.to!string, item, JSONFragment(args), new ToolCallCancellation)
+			app.workflowTools.dispatchTool(tool, tid.to!string, item, JSONFragment(args), new ToolCallCancellation)
 				.then((McpResult reply) { replies ~= reply; }).ignoreResult();
 			drainNextTicks();
 			assert(replies.length == 1);
@@ -3476,7 +3476,7 @@ unittest
 		{
 			auto cancellation = new ToolCallCancellation;
 			McpResult[] replies;
-			app.dispatchTool("CreateTask", tid.to!string, "suspended-create", JSONFragment(createInProject), cancellation)
+			app.workflowTools.dispatchTool("CreateTask", tid.to!string, "suspended-create", JSONFragment(createInProject), cancellation)
 				.then((McpResult reply) { replies ~= reply; }).ignoreResult();
 			drainNextTicks();
 			assert(discoveryCalls == 1 && replies.length == 0 && !cancellation.cancelled);
