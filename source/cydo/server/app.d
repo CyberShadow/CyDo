@@ -48,8 +48,7 @@ import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
-import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
-import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline;
+import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
 	WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
@@ -85,7 +84,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -933,10 +932,10 @@ class App
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
 			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
-			checkOutputGate: &checkOutputGate,
-			checkWorktreeBranchGate: &checkWorktreeBranchGate,
+			checkOutputGate: tid => taskSessionRunner.checkOutputGate(tid),
+			checkWorktreeBranchGate: tid => taskSessionRunner.checkWorktreeBranchGate(tid),
 			evaluateDiskUsage: (int tid) =>
-				measureDiskUsageAsync(diskScanInput(tid, taskSessionRunner.sharedTmpBaseline(tid))),
+				measureDiskUsageAsync(taskSessionRunner.diskScanInput(tid, taskSessionRunner.sharedTmpBaseline(tid))),
 			finalizeCompletedSubTask: &workflowTools.finalizeCompletedSubTask,
 			recordChildTerminal: &workflowTools.recordChildTerminal,
 			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
@@ -4922,173 +4921,6 @@ class App
 		return resolvePermissionSettings(config, name, task.workspace);
 	}
 
-	/// Returns the HEAD SHA of the worktree (or main checkout) that the
-	/// caller's worktree was forked from, by walking up `td`'s parent chain
-	/// past any ancestors that share the same `worktreeTid`. Returns "" if
-	/// no suitable ancestor is found or git fails.
-	private string getWorktreeForkBaseHead(ref TaskData td)
-	{
-		import cydo.foundation.process : executeDetached;
-		import std.string : strip;
-
-		string forkPath;
-		int current = td.parentTid;
-		while (current > 0 && current in tasks)
-		{
-			auto ancestor = &tasks[current];
-			if (td.worktreeTid > 0 && ancestor.worktreeTid == td.worktreeTid)
-			{
-				current = ancestor.parentTid;
-				continue;
-			}
-			if (ancestor.hasWorktree && ancestor.worktreeTid != td.worktreeTid)
-				forkPath = taskPathResolver.worktreePath(ancestor);
-			else
-				forkPath = ancestor.projectPath;
-			break;
-		}
-		if (forkPath.length == 0)
-			forkPath = td.projectPath;
-		if (forkPath.length == 0)
-			return "";
-
-		auto result = executeDetached(["git", "-C", forkPath, "rev-parse", "HEAD"]);
-		if (result.status != 0)
-		{
-			warningf("getWorktreeForkBaseHead: git rev-parse HEAD failed in %s: %s", forkPath, result.output);
-			return "";
-		}
-		return result.output.strip;
-	}
-
-	package(cydo.server) DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
-	{
-		import std.algorithm : any;
-
-		auto taskDir = taskPathResolver.taskDir(tasks[tid]);
-		auto worktreePath = worktreePathForTaskDir(taskDir);
-		bool hostsWorktree = (tasks[tid].ownsWorktree
-			|| (tasks[tid].parentTid == 0 && tasks.byValue.any!((ref task) => task.worktreeTid == tid)))
-			&& exists(worktreePath);
-		return buildDiskScanInput(tid, DiskUsageHost(
-			taskDir: (int taskTid) => taskDir,
-			sharedTmpPath: &resolveSharedTmpPath,
-			sharedTmpBaseline: (int taskTid) => baseline,
-			hostsWorktree: (int taskTid) => hostsWorktree,
-			worktreePath: (int taskTid) => worktreePath,
-			forkBaseSha: (int taskTid) => getWorktreeForkBaseHead(tasks[taskTid]),
-			forkRepository: (int taskTid) => tasks[taskTid].repoPath,
-		));
-	}
-
-	private YieldGateFinding checkOutputGate(int tid)
-	{
-		return YieldGateFinding(YieldGate.outputs, checkDeclaredOutputs(tid));
-	}
-
-	package(cydo.server) YieldGateFinding checkWorktreeBranchGate(int tid)
-	{
-		auto td = &tasks[tid];
-		if (!td.hasWorktree)
-			return YieldGateFinding(YieldGate.worktreeBranch);
-		if (taskSessionRunner.taskReadOnly(td))
-			return YieldGateFinding(YieldGate.worktreeBranch);
-
-		auto wtPath = taskPathResolver.worktreePath(td);
-		return evaluateWorktreeBranchGate(worktreeHeadStatus(wtPath, td.worktreeTid),
-			wtPath, td.worktreeTid);
-	}
-
-	/// Check whether a completing task has produced all declared outputs.
-	/// Returns null if all outputs are present, or a message describing what's missing.
-	private string checkDeclaredOutputs(int tid)
-	{
-		import std.algorithm : min;
-		import std.file : exists;
-		import cydo.foundation.process : executeDetached;
-		import std.string : strip;
-
-		auto td = &tasks[tid];
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-		if (typeDef is null || typeDef.output_type.length == 0)
-			return null;
-
-		string[] missing;
-
-		foreach (ot; typeDef.output_type)
-		{
-			final switch (ot)
-			{
-			case OutputType.report:
-				auto tdOut = taskPathResolver.outputPath(*td);
-				if (tdOut.length == 0 || !exists(tdOut))
-					missing ~= "report (expected at " ~ tdOut ~ ")";
-				break;
-
-			case OutputType.worktree:
-				if (!td.hasWorktree)
-				{
-					missing ~= "worktree (no worktree)";
-					break;
-				}
-				{
-					auto wtPath = taskPathResolver.worktreePath(td);
-					auto parentHead = getWorktreeForkBaseHead(*td);
-					bool hasCommits;
-					if (parentHead.length > 0)
-					{
-						auto logResult = executeDetached(["git", "-C", wtPath, "log",
-							"--oneline", parentHead ~ "..HEAD"]);
-						hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
-					}
-					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
-					bool hasDirtyChanges = statusResult.status != 0
-						|| statusResult.output.strip.length > 0;
-					if (!hasCommits && !hasDirtyChanges)
-						missing ~= "worktree (no changes — commit or leave uncommitted changes)";
-				}
-				break;
-
-			case OutputType.commit:
-				if (!td.hasWorktree)
-				{
-					missing ~= "commit (no worktree)";
-					break;
-				}
-				{
-					auto wtPath = taskPathResolver.worktreePath(td);
-					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
-					if (statusResult.status == 0 && statusResult.output.strip.length > 0)
-					{
-						missing ~= "commit (worktree has uncommitted changes"
-							~ " — commit all changes before finishing)\n"
-							~ "git status:\n" ~ statusResult.output.strip;
-						break;
-					}
-					auto parentHead = getWorktreeForkBaseHead(*td);
-					if (parentHead.length == 0)
-					{
-						missing ~= "commit (could not determine parent HEAD)";
-						break;
-					}
-					auto logResult = executeDetached(["git", "-C", wtPath, "log",
-						"--oneline", parentHead ~ "..HEAD"]);
-					if (logResult.status != 0 || logResult.output.strip.length == 0)
-						missing ~= "commit (no commits in this worktree that aren't already in "
-							~ "the parent worktree at " ~ parentHead[0 .. min(8, $)]
-							~ " — make at least one commit)";
-				}
-				break;
-			}
-		}
-
-		if (missing.length == 0)
-			return null;
-
-		import std.array : join;
-		return "Missing declared outputs: " ~ missing.join(", ");
-	}
-
 	package(cydo.server) void resumeInFlightTasks(bool noResumeTasks = false)
 	{
 		workflowTools.rebuildWaits();
@@ -5109,7 +4941,7 @@ class App
 	/// Resolve the shared /tmp host path for a task.
 	/// All tasks in a tree share the same directory, keyed by root task ID.
 	/// Creates the directory on first access.
-	private string resolveSharedTmpPath(int tid)
+	package(cydo.server) string resolveSharedTmpPath(int tid)
 	{
 		import std.conv : to;
 		import std.file : mkdirRecurse, exists;

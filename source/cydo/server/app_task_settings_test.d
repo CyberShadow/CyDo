@@ -534,6 +534,7 @@ unittest // A read-only task can yield after its workspace is removed.
 	auto app = new App(configScratch.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => (name == "claude") ? [name] : null);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in app.tasks,
 		taskAgent: &app.taskAgent,
 		taskTypeCatalog: app.taskTypeCatalog,
 		currentConfig: () => &app.runtimeState.testConfig(),
@@ -550,7 +551,7 @@ unittest // A read-only task can yield after its workspace is removed.
 
 	auto inherited = app.taskTypeCatalog.getTaskTypesForProject(root).byName("reader");
 	assert(inherited && inherited.read_only);
-	auto finding = app.checkWorktreeBranchGate(tid);
+	auto finding = app.taskSessionRunner.checkWorktreeBranchGate(tid);
 	assert(finding.gate == YieldGate.worktreeBranch && !finding.found);
 }
 

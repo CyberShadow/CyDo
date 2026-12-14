@@ -50,7 +50,7 @@ import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatch
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, resourceIdentity;
+import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.session : NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -59,16 +59,17 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, failureNote, checkYieldGates,
-	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
-import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
-import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateWorktreeBranchGate;
+import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
+import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.workflow.workspace.worktree : linkCheckoutFiles;
+import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
-import cydo.domain.task_types.definition : TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
+import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
 	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
+import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
@@ -2789,6 +2790,173 @@ public:
 			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem);
 		launch.sessionConfig.tasksDir = tasksRoot;
 		return launch;
+	}
+
+	/// Returns the HEAD SHA of the worktree (or main checkout) that the
+	/// caller's worktree was forked from, by walking up `td`'s parent chain
+	/// past any ancestors that share the same `worktreeTid`. Returns "" if
+	/// no suitable ancestor is found or git fails.
+	private string worktreeForkBaseHead(const TaskData* td)
+	{
+		import std.string : strip;
+
+		string forkPath;
+		int current = td.parentTid;
+		while (current > 0)
+		{
+			auto ancestor = host_.getTask(current);
+			if (ancestor is null)
+				break;
+			if (td.worktreeTid > 0 && ancestor.worktreeTid == td.worktreeTid)
+			{
+				current = ancestor.parentTid;
+				continue;
+			}
+			if (ancestor.hasWorktree && ancestor.worktreeTid != td.worktreeTid)
+				forkPath = host_.worktreePath(ancestor);
+			else
+				forkPath = ancestor.projectPath;
+			break;
+		}
+		if (forkPath.length == 0)
+			forkPath = td.projectPath;
+		if (forkPath.length == 0)
+			return "";
+
+		auto result = executeDetached(["git", "-C", forkPath, "rev-parse", "HEAD"]);
+		if (result.status != 0)
+		{
+			warningf("worktreeForkBaseHead: git rev-parse HEAD failed in %s: %s", forkPath, result.output);
+			return "";
+		}
+		return result.output.strip;
+	}
+
+	DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
+	{
+		import std.algorithm : any;
+
+		auto td = requireTask(tid, "Disk scan requires an existing task");
+		auto taskDir = host_.taskDir(td);
+		auto worktreePath = worktreePathForTaskDir(taskDir);
+		bool hostsWorktree = (td.ownsWorktree
+			|| (td.parentTid == 0 && host_.snapshotTaskIds().any!(id =>
+				requireTask(id, "Worktree scan task must exist").worktreeTid == tid)))
+			&& exists(worktreePath);
+		return buildDiskScanInput(tid, DiskUsageHost(
+			taskDir: (int taskTid) => taskDir,
+			sharedTmpPath: host_.resolveSharedTmpPath,
+			sharedTmpBaseline: (int taskTid) => baseline,
+			hostsWorktree: (int taskTid) => hostsWorktree,
+			worktreePath: (int taskTid) => worktreePath,
+			forkBaseSha: (int taskTid) => worktreeForkBaseHead(td),
+			forkRepository: (int taskTid) => td.repoPath,
+		));
+	}
+
+	YieldGateFinding checkOutputGate(int tid)
+	{
+		return YieldGateFinding(YieldGate.outputs, missingDeclaredOutputs(requireTask(tid, "Output gate requires an existing task")));
+	}
+
+	YieldGateFinding checkWorktreeBranchGate(int tid)
+	{
+		auto td = requireTask(tid, "Worktree branch gate requires an existing task");
+		if (!td.hasWorktree)
+			return YieldGateFinding(YieldGate.worktreeBranch);
+		if (taskReadOnly(td))
+			return YieldGateFinding(YieldGate.worktreeBranch);
+
+		auto wtPath = host_.worktreePath(td);
+		return evaluateWorktreeBranchGate(worktreeHeadStatus(wtPath, td.worktreeTid),
+			wtPath, td.worktreeTid);
+	}
+
+	/// Check whether a completing task has produced all declared outputs.
+	/// Returns null if all outputs are present, or a message describing what's missing.
+	private string missingDeclaredOutputs(TaskData* td)
+	{
+		import std.algorithm : min;
+		import std.string : strip;
+
+		auto typeDef = inheritedTaskTypeDef(td);
+		if (typeDef is null || typeDef.output_type.length == 0)
+			return null;
+
+		string[] missing;
+
+		foreach (ot; typeDef.output_type)
+		{
+			final switch (ot)
+			{
+			case OutputType.report:
+				auto tdOut = host_.outputPath(td);
+				if (tdOut.length == 0 || !exists(tdOut))
+					missing ~= "report (expected at " ~ tdOut ~ ")";
+				break;
+
+			case OutputType.worktree:
+				if (!td.hasWorktree)
+				{
+					missing ~= "worktree (no worktree)";
+					break;
+				}
+				{
+					auto wtPath = host_.worktreePath(td);
+					auto parentHead = worktreeForkBaseHead(td);
+					bool hasCommits;
+					if (parentHead.length > 0)
+					{
+						auto logResult = executeDetached(["git", "-C", wtPath, "log",
+							"--oneline", parentHead ~ "..HEAD"]);
+						hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
+					}
+					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
+					bool hasDirtyChanges = statusResult.status != 0
+						|| statusResult.output.strip.length > 0;
+					if (!hasCommits && !hasDirtyChanges)
+						missing ~= "worktree (no changes — commit or leave uncommitted changes)";
+				}
+				break;
+
+			case OutputType.commit:
+				if (!td.hasWorktree)
+				{
+					missing ~= "commit (no worktree)";
+					break;
+				}
+				{
+					auto wtPath = host_.worktreePath(td);
+					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
+					if (statusResult.status == 0 && statusResult.output.strip.length > 0)
+					{
+						missing ~= "commit (worktree has uncommitted changes"
+							~ " — commit all changes before finishing)\n"
+							~ "git status:\n" ~ statusResult.output.strip;
+						break;
+					}
+					auto parentHead = worktreeForkBaseHead(td);
+					if (parentHead.length == 0)
+					{
+						missing ~= "commit (could not determine parent HEAD)";
+						break;
+					}
+					auto logResult = executeDetached(["git", "-C", wtPath, "log",
+						"--oneline", parentHead ~ "..HEAD"]);
+					if (logResult.status != 0 || logResult.output.strip.length == 0)
+						missing ~= "commit (no commits in this worktree that aren't already in "
+							~ "the parent worktree at " ~ parentHead[0 .. min(8, $)]
+							~ " — make at least one commit)";
+				}
+				break;
+			}
+		}
+
+		if (missing.length == 0)
+			return null;
+
+		import std.array : join;
+		return "Missing declared outputs: " ~ missing.join(", ");
 	}
 
 	immutable(SharedTmpBaseline) sharedTmpBaseline(int tid)

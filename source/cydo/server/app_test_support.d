@@ -1521,6 +1521,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		checkOutputGate: (int tid) =>
 			YieldGateFinding(YieldGate.outputs, missingOutputs ? "missing output" : null),
 		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
+		worktreePath: &fixture.app.taskPathResolver.worktreePath,
 		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
 		evaluateDiskUsage: (int tid) {
 			++diskScans;
@@ -1532,7 +1533,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		checkWorktreeBranchGate: (int tid) {
 			++branchProbes;
-			return fixture.app.checkWorktreeBranchGate(tid);
+			return fixture.app.taskSessionRunner.checkWorktreeBranchGate(tid);
 		},
 		markYieldGateNagged: &fixture.app.markYieldGateNagged,
 		requestYieldGateRetry: (int tid, YieldGateFinding finding) {

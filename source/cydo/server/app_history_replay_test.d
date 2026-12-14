@@ -1369,7 +1369,12 @@ unittest
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),
 	));
-	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in app.tasks,
+		taskDir: &app.taskPathResolver.taskDir,
+		resolveSharedTmpPath: &app.resolveSharedTmpPath,
+		snapshotTaskIds: () => app.tasks.keys,
+	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		snapshotTasks: &app.snapshotArchiveTasks,
 	), new TreeTurns);
@@ -1378,16 +1383,16 @@ unittest
 	auto fork = worktreePathForTaskDir(taskDir);
 	mkdirRecurse(taskDir);
 	checkedTestGit(["-C", project, "worktree", "add", "-q", "--detach", fork]);
-	assert(app.diskScanInput(rootTid, null).forkWorktree.length == 0,
+	assert(app.taskSessionRunner.diskScanInput(rootTid, null).forkWorktree.length == 0,
 		"A checkout at the managed path needs a task reference");
 
 	app.tasks[childTid].worktreeTid = rootTid;
-	auto rootScan = app.diskScanInput(rootTid, null);
+	auto rootScan = app.taskSessionRunner.diskScanInput(rootTid, null);
 	assert(rootScan.forkWorktree == fork);
 	assert(rootScan.forkBaseSha == base);
 	assert(rootScan.forkRepository == project);
 
-	auto childScan = app.diskScanInput(childTid, null);
+	auto childScan = app.taskSessionRunner.diskScanInput(childTid, null);
 	assert(childScan.forkWorktree.length == 0);
 	assert(childScan.forkBaseSha.length == 0);
 	assert(childScan.forkRepository.length == 0);
