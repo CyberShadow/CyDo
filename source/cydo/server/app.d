@@ -706,25 +706,13 @@ class App
 			findExistingSingleton: &taskCreation.findExistingSingleton,
 			singletonForTask: &taskCreation.singletonForTask,
 			afterWorkspacesSettled: &discoveryService.afterWorkspacesSettled!McpResult,
-			workspacesWithProject: &workspacesWithProject,
+			workspacesWithProject: path => discoveryService.workspacesWithProject(path),
 			createUserTask: &taskCreation.createUserTask,
 			startUserTask: &startUserTask,
 			singletonsForProject: &taskTypeCatalog.singletonsForProject,
 			workDirectory: &taskPathResolver.workDirectory,
-			tasksShareWorkspace: (int aTid, int bTid) {
-				auto aTd = aTid in tasks;
-				auto bTd = bTid in tasks;
-				assert(aTd !is null && bTd !is null,
-					format!"WorkflowTools workspace lookup requires live tasks %d and %d"
-						(aTid, bTid));
-				return tasksShareWorkspace(*aTd, *bTd);
-			},
-			taskWorkspaceLabel: (int tid) {
-				auto td = tid in tasks;
-				assert(td !is null,
-					format!"WorkflowTools workspace label requested for missing task %d"(tid));
-				return taskWorkspaceLabel(*td);
-			},
+			placementsShareWorkspace: (aw, ap, bw, bp) =>
+				discoveryService.placementsShareWorkspace(aw, ap, bw, bp),
 
 			sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body),
@@ -1506,82 +1494,6 @@ class App
 			auto dispatcher = mcpToolDispatcher!CydoTools(impl);
 			return dispatcher.dispatch(tool, args);
 		});
-	}
-
-	private string taskWorkspaceLabel(ref TaskData td)
-	{
-		if (td.workspace.length > 0)
-			return td.workspace;
-		if (td.projectPath.length > 0)
-			return td.projectPath;
-		return "(none)";
-	}
-
-	private bool workspaceHasProjectPath(string workspaceName, string projectPath)
-	{
-		if (workspaceName.length == 0 || projectPath.length == 0)
-			return false;
-		foreach (ref wi; discoveryService.workspacesInfo)
-		{
-			if (wi.name != workspaceName)
-				continue;
-			foreach (ref project; wi.projects)
-				if (project.path == projectPath)
-					return true;
-			break;
-		}
-		return false;
-	}
-
-	private void discoveredWorkspacesForProjectPath(string projectPath, ref bool[string] names)
-	{
-		if (projectPath.length == 0)
-			return;
-		foreach (ref wi; discoveryService.workspacesInfo)
-		{
-			foreach (ref project; wi.projects)
-			{
-				if (project.path == projectPath)
-				{
-					names[wi.name] = true;
-					break;
-				}
-			}
-		}
-	}
-
-	private string[] workspacesWithProject(string projectPath)
-	{
-		import std.algorithm : sort, uniq;
-		import std.array : array;
-
-		bool[string] names;
-		discoveredWorkspacesForProjectPath(projectPath, names);
-		return names.keys.sort.array;
-	}
-
-	private bool tasksShareWorkspace(ref TaskData a, ref TaskData b)
-	{
-		if (a.workspace.length > 0 && b.workspace.length > 0)
-			return a.workspace == b.workspace;
-
-		if (a.workspace.length > 0 || b.workspace.length > 0)
-		{
-			auto pinnedWorkspace = a.workspace.length > 0 ? a.workspace : b.workspace;
-			auto unpinnedProjectPath = a.workspace.length == 0 ? a.projectPath : b.projectPath;
-			return workspaceHasProjectPath(pinnedWorkspace, unpinnedProjectPath);
-		}
-
-		bool[string] aWorkspaces;
-		bool[string] bWorkspaces;
-		discoveredWorkspacesForProjectPath(a.projectPath, aWorkspaces);
-		discoveredWorkspacesForProjectPath(b.projectPath, bWorkspaces);
-		foreach (wsName, _; aWorkspaces)
-			if (wsName in bWorkspaces)
-				return true;
-
-		// Legacy fallback for tasks created before workspace pinning.
-		return a.projectPath.length > 0 && a.projectPath == b.projectPath;
 	}
 
 	package(cydo.server) static Nullable!TaskAction commandAction(string command)
@@ -4495,7 +4407,7 @@ class App
 			return "This importable session offer no longer matches its session ID";
 		if (owner)
 			return format!"This conversation is already open in task %d"(owner);
-		if (!workspaceHasProjectPath(workspace, task.projectPath))
+		if (!discoveryService.workspaceHasProject(workspace, task.projectPath))
 			return preview ? missingCheckout
 				: "Select a configured workspace containing this project before importing";
 		enum agentUnavailable = "The agent configured for this imported session is unavailable";

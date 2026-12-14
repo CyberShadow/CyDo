@@ -674,7 +674,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
 					afterWorkspacesSettled: lookup => resolve().then(lookup),
-					tasksShareWorkspace: (int asker, int answerer) => true,
+					placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 					persistInsertQuestion: &persistence.insertQuestion,
 					persistRemindQuestion: &persistence.remindQuestion,
 					persistAnswerQuestion: &persistence.answerQuestion,

@@ -1737,7 +1737,7 @@ unittest
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
 		canReceiveAsk: (int tid) => true,
-		tasksShareWorkspace: (int, int) => true,
+		placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 		shuttingDown: () => false,
 		persistInsertQuestion: &app.persistence.insertQuestion,
 		persistDeleteQuestion: &app.persistence.deleteQuestion,

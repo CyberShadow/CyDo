@@ -1435,7 +1435,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		persistRemindQuestion: &fixture.app.persistence.remindQuestion,
 		persistDeleteQuestion: &fixture.app.persistence.deleteQuestion,
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
-		tasksShareWorkspace: (int a, int b) => true,
+		placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 		transitionTask: (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notify) {
 			fixture.app.taskLifecycle.transitionTask(tid, from, to, notify);
 		},

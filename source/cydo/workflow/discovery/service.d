@@ -335,6 +335,72 @@ class DiscoveryService
 		});
 	}
 
+	bool workspaceHasProject(string workspace, string projectPath) const
+	{
+		if (workspace.length == 0 || projectPath.length == 0)
+			return false;
+		foreach (ref wi; workspacesInfo_)
+		{
+			if (wi.name != workspace)
+				continue;
+			foreach (ref project; wi.projects)
+				if (project.path == projectPath)
+					return true;
+			break;
+		}
+		return false;
+	}
+
+	private void collectWorkspacesWithProject(string projectPath, ref bool[string] names) const
+	{
+		if (projectPath.length == 0)
+			return;
+		foreach (ref wi; workspacesInfo_)
+		{
+			foreach (ref project; wi.projects)
+			{
+				if (project.path == projectPath)
+				{
+					names[wi.name] = true;
+					break;
+				}
+			}
+		}
+	}
+
+	string[] workspacesWithProject(string projectPath) const
+	{
+		import std.algorithm : sort;
+
+		bool[string] names;
+		collectWorkspacesWithProject(projectPath, names);
+		return names.keys.sort.array;
+	}
+
+	bool placementsShareWorkspace(string aWorkspace, string aProjectPath, string bWorkspace, string bProjectPath) const
+	{
+		if (aWorkspace.length > 0 && bWorkspace.length > 0)
+			return aWorkspace == bWorkspace;
+
+		if (aWorkspace.length > 0 || bWorkspace.length > 0)
+		{
+			auto pinnedWorkspace = aWorkspace.length > 0 ? aWorkspace : bWorkspace;
+			auto unpinnedProjectPath = aWorkspace.length == 0 ? aProjectPath : bProjectPath;
+			return workspaceHasProject(pinnedWorkspace, unpinnedProjectPath);
+		}
+
+		bool[string] aWorkspaces;
+		bool[string] bWorkspaces;
+		collectWorkspacesWithProject(aProjectPath, aWorkspaces);
+		collectWorkspacesWithProject(bProjectPath, bWorkspaces);
+		foreach (wsName, _; aWorkspaces)
+			if (wsName in bWorkspaces)
+				return true;
+
+		// Legacy fallback for tasks created before workspace pinning.
+		return aProjectPath.length > 0 && aProjectPath == bProjectPath;
+	}
+
 	private bool hasPendingWorkspaces() const
 	{
 		return workspacesInfo_.any!(wi => wi.discovery == WorkspaceDiscoveryState.pending);

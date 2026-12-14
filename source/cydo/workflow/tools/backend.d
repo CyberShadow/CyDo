@@ -155,8 +155,7 @@ struct WorkflowToolsHost
 	Promise!SubmissionOutcome delegate(int tid, string prompt) startUserTask;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) workDirectory;
-	bool delegate(int aTid, int bTid) tasksShareWorkspace;
-	string delegate(int tid) taskWorkspaceLabel;
+	bool delegate(string aWorkspace, string aProjectPath, string bWorkspace, string bProjectPath) placementsShareWorkspace;
 	Promise!void delegate(int tid) reactivateTask;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body)
 		sendKnownSystemMessage;
@@ -290,8 +289,7 @@ unittest
 		emitTaskReload: (int tid, TaskReloadReason reason) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
-		taskAlive: (int tid) => false, tasksShareWorkspace: (int aTid, int bTid) => true,
-		taskWorkspaceLabel: (int tid) => "local",
+		taskAlive: (int tid) => false, placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 		reactivateTask: (int tid) => resolve(),
 		sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) {
 			tasks[tid].turns.accept(claim);
@@ -1191,6 +1189,15 @@ public:
 		return awaitEvent(parentTid, call, handle.batchId);
 	}
 
+	private static string workspaceLabel(const TaskData* task)
+	{
+		if (task.workspace.length > 0)
+			return task.workspace;
+		if (task.projectPath.length > 0)
+			return task.projectPath;
+		return "(none)";
+	}
+
 	Promise!McpResult handleAsk(string callerTidStr, ToolCallEnricher call, string message,
 		int targetTid, ToolCallCancellation cancellation)
 	{
@@ -1232,10 +1239,10 @@ public:
 					: "Task " ~ to!string(targetTid) ~ " cannot receive questions";
 				return resolve(McpResult(reason, true));
 			}
-			if (!host_.tasksShareWorkspace(askerTid, targetTid))
+			if (!host_.placementsShareWorkspace(asker.workspace, asker.projectPath, answerer.workspace, answerer.projectPath))
 				return resolve(McpResult("Ask target must be in the same workspace (caller="
-					~ host_.taskWorkspaceLabel(askerTid) ~ ", target="
-					~ host_.taskWorkspaceLabel(targetTid) ~ ")", true));
+					~ workspaceLabel(asker) ~ ", target="
+					~ workspaceLabel(answerer) ~ ")", true));
 			if (answerer.parentTid == askerTid)
 			{
 				int pendingQid = presentedQuestionFor(askerTid, targetTid);
@@ -3479,8 +3486,7 @@ import std.typecons : Nullable;
 		},
 		taskAlive: (int tid) => false,
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
-		tasksShareWorkspace: (int aTid, int bTid) => true,
-		taskWorkspaceLabel: (int tid) => "local",
+		placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 		reactivateTask: (int tid) => resolve(),
 		sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
 			string body) {
@@ -3818,8 +3824,7 @@ version (unittest)
 				resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 				resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
-				tasksShareWorkspace: (int aTid, int bTid) => true,
-				taskWorkspaceLabel: (int tid) => "local",
+				placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 				systemKeyword: () => "SYSTEM",
 				readPromptFile: (string relativePath, string projectPath,
 					string[string] vars) {
@@ -4367,8 +4372,10 @@ unittest // Ask checks workspace membership after discovery settles.
 	auto settled = new Promise!void;
 	backend.host_.afterWorkspacesSettled = lookup => settled.then(lookup);
 	size_t workspaceChecks;
-	backend.host_.tasksShareWorkspace = (int asker, int answerer) {
-		assert(asker == 2 && answerer == 1);
+	f.tasks[2].projectPath = scratch.path ~ "/caller";
+	backend.host_.placementsShareWorkspace = (string aWorkspace, string aProjectPath, string bWorkspace, string bProjectPath) {
+		assert(aWorkspace == "local" && aProjectPath == f.tasks[2].projectPath);
+		assert(bWorkspace == "local" && bProjectPath == f.tasks[1].projectPath);
 		workspaceChecks++;
 		return false;
 	};

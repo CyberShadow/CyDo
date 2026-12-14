@@ -163,7 +163,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				canReceiveAsk: (int tid) => true,
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
 				afterWorkspacesSettled: lookup => resolve().then(lookup),
-				tasksShareWorkspace: (int from, int to) => true,
+				placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 				persistInsertQuestion: &persistence.insertQuestion,
 				persistRemindQuestion: &persistence.remindQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
