@@ -567,7 +567,7 @@ unittest
 				assert(td.compactionReminderInFlight);
 				break;
 			case Sender.background:
-				app.sendBackgroundWorkReminder(fixture.tid, fixture.session, [BackgroundWork("test", "build")]);
+				app.workflowTools.sendBackgroundWorkReminder(fixture.tid, fixture.session, [BackgroundWork("test", "build")]);
 				break;
 			}
 			assert(fixture.session.sendCalls == 1);

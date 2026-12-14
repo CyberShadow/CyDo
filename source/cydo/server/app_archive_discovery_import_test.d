@@ -401,7 +401,7 @@ unittest
 		td.turns.turnResult(outcome[0], outcome[1]);
 		td.turns.takeResult();
 
-		fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
+		fixture.base.app.workflowTools.onTaskTurnCompletedAlive(fixture.base.tid);
 		drainNextTicks();
 
 		assert(td.status == TaskStatus.alive && td.needsAttention);
@@ -443,7 +443,7 @@ unittest
 	app.touchAndPersistLastActive(fixture.base.tid);
 	auto lastActive = td.lastActive;
 
-	app.onTaskTurnCompletedAlive(fixture.base.tid);
+	app.workflowTools.onTaskTurnCompletedAlive(fixture.base.tid);
 
 	assert(td.status == TaskStatus.alive);
 	assert(td.lastActive == lastActive);

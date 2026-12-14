@@ -781,7 +781,7 @@ unittest
 		{
 			fixture.configureInitialSubmission(projectScratch.path);
 			app.runtimeState.testConfig.suggestions = false;
-			app.onTaskTurnCompletedAlive(tid);
+			app.workflowTools.onTaskTurnCompletedAlive(tid);
 			drainNextTicks();
 			assert(td.needsAttention && td.notificationBody == "Awaiting input");
 
@@ -3708,7 +3708,7 @@ unittest
 		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
 			TaskSessionRunnerHost(
 				touchAndPersistLastActive: &app.touchAndPersistLastActive,
-				onTaskTurnCompletedAlive: &app.onTaskTurnCompletedAlive,
+				onTaskTurnCompletedAlive: tid => app.workflowTools.onTaskTurnCompletedAlive(tid),
 			));
 		auto task = fixture.tid in app.tasks;
 		task.history.reset(Watermark.none());
@@ -4000,7 +4000,7 @@ version (unittest) private void testQueuedCopilotSubmissionFailure(bool internal
 	app.taskSessionRunner = new GatedSubmissionRunner(app, copilot.session, false,
 		TaskSessionRunnerHost(
 			touchAndPersistLastActive: &app.touchAndPersistLastActive,
-			onTaskTurnCompletedAlive: &app.onTaskTurnCompletedAlive,
+			onTaskTurnCompletedAlive: tid => app.workflowTools.onTaskTurnCompletedAlive(tid),
 		));
 	auto task = tid in app.tasks;
 	task.agentName = "test";

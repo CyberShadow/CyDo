@@ -804,18 +804,36 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return "";
 			},
 		));
-		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
-		));
+		app.workflowTools = makeSubmissionWorkflowTools(false);
 		session = new GatedSubmissionSession;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	}
+
 	void configureInitialSubmission(string workspaceRoot)
 	{
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
 		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
-		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
+		app.workflowTools = makeSubmissionWorkflowTools(true);
+	}
+
+	private WorkflowToolsBackend makeSubmissionWorkflowTools(bool canReceiveAsk)
+	{
+		return makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			canReceiveAsk: (int tid) => canReceiveAsk,
+			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+			taskSessionRunner: () => app.taskSessionRunner,
+			derivedTextJobs: () => app.derivedTextJobs,
+			isSingletonTask: &app.taskCreation.isSingletonTask,
+			persistNeedsAttention: &app.persistence.setNeedsAttention,
+			transitionTaskFrom: (tid, from, to, notification) =>
+				app.taskLifecycle.transitionTask(tid, from, to, notification),
+			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
+			readPromptFile: &app.taskPrompts.readPromptFile,
+			sendKnownSystemMessage: (tid, target, claim, kind, body) =>
+				app.sendKnownSystemMessage(tid, target, claim, kind, body),
+			onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+		));
 	}
 
 }
@@ -1416,6 +1434,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	string[] recoveryDiagnostics;
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
+		taskSessionRunner: () => fixture.app.taskSessionRunner,
+		derivedTextJobs: () => fixture.app.derivedTextJobs,
+		isSingletonTask: &fixture.app.taskCreation.isSingletonTask,
+		persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
+		sendKnownSystemMessage: (tid, target, claim, kind, body) =>
+			fixture.app.sendKnownSystemMessage(tid, target, claim, kind, body),
 		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
 			recoveryDiagnostics ~= subject ~ ": " ~ body;
 		},
@@ -1449,6 +1473,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					throw new Exception("missing answer reminder template");
 				return vars["question"];
 			}
+			if (path == "prompts/background_work_reminder.md")
+				return fixture.app.taskPrompts.readPromptFile(path, projectPath, vars);
 			return vars["message"];
 		},
 		broadcastFocusHint: (int fromTid, int toTid) {},
@@ -1462,7 +1488,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 			return fixture.app.wakeWorkflowTask(tid, send);
 		},
-		broadcastTaskUpdate: (int tid) {},
+		broadcastTaskUpdate: &fixture.app.taskList.broadcastTaskUpdate,
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 			string[string] vars, string bodyVar) => "",
@@ -1546,11 +1572,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		finalizeCompletedSubTask: &fixture.app.workflowTools.finalizeCompletedSubTask,
 		sendPendingChildAnswerReminder: (int tid, AgentSession target) =>
 			(answerReminder || heldEnd) && fixture.app.workflowTools.sendPendingChildAnswerReminder(tid, target),
-		sendBackgroundWorkReminder: &fixture.app.sendBackgroundWorkReminder,
+		sendBackgroundWorkReminder: (tid, target, running) => fixture.app.workflowTools.sendBackgroundWorkReminder(tid, target, running),
 		onTaskTurnCompletedAlive: (int tid) {
 			++completedTurns;
 			if (completionScenario || mailboxWithdrawal)
-				fixture.app.onTaskTurnCompletedAlive(tid);
+				fixture.app.workflowTools.onTaskTurnCompletedAlive(tid);
 		},
 		recordChildTerminal: (int tid) => false,
 		failSessionQuestionsOnExit: &fixture.app.workflowTools.failSessionQuestionsOnExit,
@@ -2671,7 +2697,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				expected = "main report";
 				break;
 			case "purpose: background":
-				app.sendBackgroundWorkReminder(createdTid, old, [BackgroundWork("test", "build")]);
+				app.workflowTools.sendBackgroundWorkReminder(createdTid, old, [BackgroundWork("test", "build")]);
 				expected = "main report";
 				break;
 			case "purpose: browser before yield", "purpose: browser after yield":

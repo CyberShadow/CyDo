@@ -33,7 +33,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 	loadProjectMemory, renderContinuationPrompt, renderPrompt, resolveAgent,
 	substituteVars;
 import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
-import cydo.agent.session : AgentSession, SessionSubmissionCancelled, TaskWakeFailed;
+import cydo.agent.session : AgentSession, BackgroundWork, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.platform.path : canonicalProjectPath;
@@ -43,6 +43,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	systemMessageSubject, taskPromptSubject, wrapKnownSystemMessage;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
+import cydo.foundation.text.title : truncateTitle;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
@@ -52,6 +53,8 @@ import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
+import cydo.workflow.sessions.task_runner : TaskSessionRunner;
+import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
 
@@ -74,6 +77,9 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	TaskSessionRunner delegate() taskSessionRunner;
+	DerivedTextJobs delegate() derivedTextJobs;
+	bool delegate(const TaskData*) isSingletonTask;
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
 	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
@@ -1957,6 +1963,61 @@ public:
 	{
 		foreach (askerTid; failQuestionsForAnswerer(tid, reason, true))
 			pump(askerTid);
+	}
+
+	void onTaskTurnCompletedAlive(int tid)
+	{
+		auto td = host_.getTask(tid);
+		if (td is null)
+			return;
+		if (!host_.isSingletonTask(td))
+		{
+			td.needsAttention = true;
+			host_.persistNeedsAttention(tid, true);
+			if (td.resultText.length > 0)
+				td.notificationBody = truncateTitle(td.resultText, 200);
+			else if (td.turns.interrupted)
+				td.notificationBody = "Turn interrupted";
+			else if (td.turns.failed)
+				td.notificationBody = "Turn failed";
+			else
+				td.notificationBody = "Awaiting input";
+		}
+		if (td.status != TaskStatus.alive)
+			host_.transitionTaskFrom(tid, [TaskStatus.active, TaskStatus.waiting, TaskStatus.completed,
+				TaskStatus.failed], TaskStatus.alive,
+				TaskNotificationChange.preserve);
+		else
+			host_.broadcastTaskUpdate(tid);
+		try
+			host_.derivedTextJobs().generateSuggestions(tid);
+		catch (Exception e)
+			warningf("Error generating suggestions: %s", e.msg);
+	}
+
+	/// Ask an agent that ended its turn with background work running whether
+	/// it is waiting for that work or forgot about it.
+	void sendBackgroundWorkReminder(int tid, AgentSession target, const(BackgroundWork)[] running)
+	{
+		import std.algorithm : map;
+		import std.array : join;
+
+		auto text = host_.readPromptFile("prompts/background_work_reminder.md", requireTask(tid, "Background reminder requires a live task").projectPath, [
+			"background_work": running
+				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
+				.join("\n"),
+		]);
+		auto runner = host_.taskSessionRunner();
+		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
+		host_.sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.backgroundWorkReminder, text)
+			.then((SubmissionOutcome outcome) {
+				scope(success) runner.settleClaim(tid, claim, outcome);
+				auto e = outcome.rejection;
+				if (e is null || outcome.cancelled)
+					return;
+				// The session is gone, and with it the work and the question.
+				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
+			}).except(&failFast).ignoreResult();
 	}
 
 	bool sendPendingChildAnswerReminder(int tid, AgentSession target)

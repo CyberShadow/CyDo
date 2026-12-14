@@ -106,7 +106,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -576,6 +576,9 @@ class App
 				loadTemplateText: &taskPrompts.loadTemplateText,
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			taskSessionRunner: () => taskSessionRunner,
+			derivedTextJobs: () => derivedTextJobs,
+			isSingletonTask: &taskCreation.isSingletonTask,
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
 			validateNewTaskPoolModel: (w, a, d) => taskSettings.validateNewTaskPoolModel(w, a, d),
 			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
@@ -900,8 +903,8 @@ class App
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
 			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
-			onTaskTurnCompletedAlive: &onTaskTurnCompletedAlive,
-			sendBackgroundWorkReminder: &sendBackgroundWorkReminder,
+			onTaskTurnCompletedAlive: &workflowTools.onTaskTurnCompletedAlive,
+			sendBackgroundWorkReminder: &workflowTools.sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
 			unparkMailbox: &workflowTools.unparkMailbox,
 			hasLiveBatchOwner: &workflowTools.hasLiveBatchOwner,
@@ -923,7 +926,7 @@ class App
 			decideToolPermission: &workflowTools.decideToolPermission,
 			decidePreToolUse: &workflowTools.decidePreToolUse,
 			withdrawToolPermissionPrompt: &workflowTools.withdrawToolPermissionPrompt,
-			cancelExitBackgroundWork: &cancelExitBackgroundWork,
+			cancelExitBackgroundWork: &derivedTextJobs.discardInFlightSuggestions,
 			resetHistoryWatermarkOnly: &resetHistoryWatermarkOnly,
 			resetHistoryWatermarkAfterExit: &resetHistoryWatermarkAfterExit,
 			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
@@ -3955,60 +3958,6 @@ class App
 		persistence.setLastActive(tid, tasks[tid].lastActive);
 	}
 
-	package(cydo.server) void onTaskTurnCompletedAlive(int tid)
-	{
-		if (tid !in tasks)
-			return;
-		auto td = &tasks[tid];
-		if (!taskCreation.isSingletonTask(td))
-		{
-			td.needsAttention = true;
-			persistence.setNeedsAttention(tid, true);
-			if (td.resultText.length > 0)
-				td.notificationBody = truncateTitle(td.resultText, 200);
-			else if (td.turns.interrupted)
-				td.notificationBody = "Turn interrupted";
-			else if (td.turns.failed)
-				td.notificationBody = "Turn failed";
-			else
-				td.notificationBody = "Awaiting input";
-		}
-		if (td.status != TaskStatus.alive)
-				transitionTask(tid, [TaskStatus.active, TaskStatus.waiting, TaskStatus.completed,
-					TaskStatus.failed], TaskStatus.alive,
-				TaskNotificationChange.preserve);
-		else
-			taskList.broadcastTaskUpdate(tid);
-		try
-			derivedTextJobs.generateSuggestions(tid);
-		catch (Exception e)
-			warningf("Error generating suggestions: %s", e.msg);
-	}
-
-	/// Ask an agent that ended its turn with background work running whether
-	/// it is waiting for that work or forgot about it.
-	package(cydo.server) void sendBackgroundWorkReminder(int tid, AgentSession target, const(BackgroundWork)[] running)
-	{
-		import std.algorithm : map;
-		import std.array : join;
-
-		auto text = taskPrompts.readPromptFile("prompts/background_work_reminder.md", tasks[tid].projectPath, [
-			"background_work": running
-				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
-				.join("\n"),
-		]);
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
-		sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.backgroundWorkReminder, text)
-			.then((SubmissionOutcome outcome) {
-				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
-				auto e = outcome.rejection;
-				if (e is null || outcome.cancelled)
-					return;
-				// The session is gone, and with it the work and the question.
-				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
-			}).except(&failFast).ignoreResult();
-	}
-
 	package(cydo.server) Promise!SubmissionOutcome sendMemoryKillResume(int tid, AgentSession target,
 		TurnClaim claim, MemoryKillNotice notice)
 	{
@@ -4028,11 +3977,6 @@ class App
 				"retries_left": (maxMemoryKillResumes - notice.attempt).to!string,
 			]);
 		});
-	}
-
-	private void cancelExitBackgroundWork(int tid)
-	{
-		derivedTextJobs.discardInFlightSuggestions(tid);
 	}
 
 	/// Returns true when the reset already emitted a task reload (unavailable
