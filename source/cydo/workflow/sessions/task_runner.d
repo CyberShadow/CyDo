@@ -6147,6 +6147,172 @@ unittest
 		}, null, true);
 }
 
+version (unittest) private TaskSessionRunner yieldGateTestRunner(
+	TaskData[int]* tasks, GitMetadataLaunchFixture fixture)
+{
+	auto catalog = gitMetadataTaskCatalog(fixture,
+		"task_types:\n"
+		~ "  reporter: {output_type: [report]}\n"
+		~ "  committer: {output_type: [commit]}\n"
+		~ "  worker: {output_type: [worktree]}\n"
+		~ "  reader: {read_only: true}\n"
+		~ "  writer: {}\n");
+	return gitMetadataTestRunner(tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
+}
+
+@("Report output gate names the missing report and passes when it exists")
+unittest
+{
+	import std.file : mkdirRecurse, write;
+	import std.path : dirName;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-report-output-gate",
+		(GitMetadataLaunchFixture fixture) {
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[1].taskType = "reporter";
+			auto runner = yieldGateTestRunner(&tasks, fixture);
+			auto path = runner.host_.outputPath(&tasks[1]);
+
+			auto missing = runner.checkOutputGate(1);
+			assert(missing.gate == YieldGate.outputs && missing.found
+				&& missing.detail == "Missing declared outputs: report (expected at " ~ path ~ ")",
+				"A missing report must name its expected path");
+
+			mkdirRecurse(path.dirName);
+			write(path, "Report contents\n");
+			assert(!runner.checkOutputGate(1).found, "An existing report satisfies the output gate");
+		});
+}
+
+@("Commit output gate requires a clean checkout with a commit beyond the fork base")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.file : write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-commit-output-gate",
+		(GitMetadataLaunchFixture fixture) {
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[2] = TaskData(2, "local", fixture.primaryRepo);
+			tasks[2].parentTid = 1;
+			tasks[2].taskType = "committer";
+			tasks[2].worktreeTid = 2;
+			auto runner = yieldGateTestRunner(&tasks, fixture);
+			auto base = checkedTestGit(["-C", fixture.primaryRepo, "rev-parse", "HEAD"]).strip;
+
+			auto unchanged = runner.checkOutputGate(2);
+			assert(unchanged.gate == YieldGate.outputs && unchanged.found
+				&& unchanged.detail.canFind("no commits in this worktree")
+				&& unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
+				"A clean checkout at the fork base must report the base SHA8");
+
+			write(buildPath(fixture.linkedCheckout, "change.txt"), "Task output\n");
+			auto dirty = runner.checkOutputGate(2);
+			assert(dirty.gate == YieldGate.outputs && dirty.found
+				&& dirty.detail.canFind("worktree has uncommitted changes")
+				&& dirty.detail.canFind("git status:\n?? change.txt"),
+				"A dirty checkout must report its Git porcelain status");
+
+			checkedTestGit(["-C", fixture.linkedCheckout, "add", "change.txt"]);
+			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "-qm", "Task output"]);
+			assert(!runner.checkOutputGate(2).found, "A clean checkout with a new commit satisfies the gate");
+		});
+}
+
+@("Worktree output gate accepts uncommitted changes at the fork base")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.file : write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-worktree-output-gate",
+		(GitMetadataLaunchFixture fixture) {
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[1].taskType = "worker";
+			tasks[1].worktreeTid = 1;
+			auto runner = yieldGateTestRunner(&tasks, fixture);
+
+			auto unchanged = runner.checkOutputGate(1);
+			assert(unchanged.gate == YieldGate.outputs && unchanged.found
+				&& unchanged.detail.canFind("worktree (no changes"));
+
+			write(buildPath(fixture.linkedCheckout, "change.txt"), "Uncommitted task output\n");
+			assert(!runner.checkOutputGate(1).found, "Uncommitted changes satisfy the worktree output gate");
+		});
+}
+
+@("Commit output gate skips a parent sharing the task checkout")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-grandparent-fork-base",
+		(GitMetadataLaunchFixture fixture) {
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[1].worktreeTid = 1;
+			tasks[2] = TaskData(2, "local", fixture.primaryRepo);
+			tasks[2].parentTid = 1;
+			tasks[2].worktreeTid = 2;
+			tasks[3] = TaskData(3, "local", fixture.primaryRepo);
+			tasks[3].parentTid = 2;
+			tasks[3].taskType = "committer";
+			tasks[3].worktreeTid = 2;
+			auto runner = yieldGateTestRunner(&tasks, fixture);
+			auto grandparentCheckout = buildPath(fixture.workspaceRoot, "grandparent");
+			checkedTestGit(["-C", fixture.primaryRepo, "worktree", "add", "--detach", grandparentCheckout]);
+			checkedTestGit(["-C", grandparentCheckout, "commit", "--allow-empty", "-qm", "Grandparent output"]);
+			auto base = checkedTestGit(["-C", grandparentCheckout, "rev-parse", "HEAD"]).strip;
+			checkedTestGit(["-C", fixture.linkedCheckout, "reset", "--hard", base]);
+			runner.host_.worktreePath = (const TaskData* task) =>
+				task.worktreeTid == 1 ? grandparentCheckout : fixture.linkedCheckout;
+
+			import std.algorithm : canFind;
+			auto unchanged = runner.checkOutputGate(3);
+			assert(unchanged.found && unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
+				"Commits already in the grandparent checkout do not satisfy the gate");
+
+			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "--allow-empty", "-qm", "Task output"]);
+			assert(!runner.checkOutputGate(3).found,
+				"A commit beyond the grandparent checkout satisfies the gate even if the parent shares it");
+		});
+}
+
+@("Worktree branch gate exempts read-only and worktree-less tasks")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-worktree-branch-exemptions",
+		(GitMetadataLaunchFixture fixture) {
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[1].taskType = "writer";
+			tasks[1].worktreeTid = 1;
+			auto runner = yieldGateTestRunner(&tasks, fixture);
+			checkedTestGit(["-C", fixture.primaryRepo, "branch", "cydo/1"]);
+
+			auto offBranch = runner.checkWorktreeBranchGate(1);
+			assert(offBranch.gate == YieldGate.worktreeBranch && offBranch.found,
+				"A writable task on this detached checkout must get a branch finding");
+
+			tasks[1].taskType = "reader";
+			assert(!runner.checkWorktreeBranchGate(1).found, "Read-only tasks are exempt");
+
+			tasks[1].taskType = "writer";
+			tasks[1].worktreeTid = 0;
+			runner.host_.worktreePath = (const TaskData*) {
+				assert(0, "A worktree-less task has no checkout to inspect");
+			};
+			assert(!runner.checkWorktreeBranchGate(1).found, "Worktree-less tasks are exempt");
+		});
+}
+
 @("Shutdown terminates a session already closing after End")
 unittest
 {
