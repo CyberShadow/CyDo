@@ -93,7 +93,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
@@ -4369,19 +4369,6 @@ class App
 		return tids;
 	}
 
-	package(cydo.server) string defaultAgentName(string workspaceName)
-	{
-		return effectiveDefaultAgentName(config, workspaceName);
-	}
-
-	private string defaultTaskType(string workspaceName)
-	{
-		foreach (ref ws; config.workspaces)
-			if (ws.name == workspaceName && ws.default_task_type.length > 0)
-				return ws.default_task_type;
-		return config.default_task_type;
-	}
-
 	package(cydo.server) PermissionSettings permissionSettings(const TaskData* task)
 	{
 		auto name = taskAgent(task).name.require();
@@ -4395,11 +4382,6 @@ class App
 		workflowTools.rebuildWaits();
 		taskSessionRunner.resumeInFlightTasks(noResumeTasks);
 		workflowTools.pumpRestoredMailboxes();
-	}
-
-	private Promise!void resumeTask(int tid)
-	{
-		return taskSessionRunner.resumeTask(tid);
 	}
 
 	package(cydo.server) int findRootTid(int tid)
@@ -4807,15 +4789,6 @@ class App
 			task.history.onHistoryReset = () => taskWaitingPublisher(tid, true);
 			task.turns.onIdleWaitChanged = () => taskWaitingPublisher(tid, false);
 		}
-	}
-
-	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
-	package(cydo.server) string driverForTask(int tid)
-	{
-		import std.conv : to;
-
-		auto a = taskAgent(tid).agent;
-		return a is null ? "" : to!string(a.driver);
 	}
 
 	private bool taskRunning(ref const TaskData td)

@@ -5600,3 +5600,15 @@ version (unittest) package(cydo.server) void registerTestWebSocket(App app, Test
 		app.clientHub.add(ws);
 	}
 }
+
+package(cydo.server) string defaultAgentName(App app, string workspace)
+	=> effectiveDefaultAgentName(app.config, workspace);
+
+/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
+package(cydo.server) string driverForTask(App app, int tid)
+{
+	import std.conv : to;
+
+	auto a = app.taskAgent(tid).agent;
+	return a is null ? "" : to!string(a.driver);
+}
