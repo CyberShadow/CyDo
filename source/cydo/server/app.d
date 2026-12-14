@@ -104,7 +104,7 @@ import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDr
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
@@ -127,7 +127,7 @@ import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, OutputTy
 	PromptTemplate, parsePromptTemplateText,
 	isInteractive, isUserFacingTask,
 	resolveAgent, resolveModelClass;
-import cydo.foundation.system.framing : isSystemFramed, validateTemplateSource;
+import cydo.foundation.system.framing : validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	wrapKnownSystemMessage,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
@@ -3424,15 +3424,6 @@ class App
 		if (head.type != "session/init" || head.agent_name.length > 0)
 			return translated;
 		return translated[0 .. $ - 1] ~ `,"agent_name":` ~ toJson(agentName) ~ `}`;
-	}
-
-
-	private string toJsonWithSyntheticUserMeta(string text, ItemStartedEvent ev, int tid = -1)
-	{
-		auto translated = toJson(ev);
-		return isSystemFramed(config.system_keyword, text)
-			? systemMessageNormalizer.normalizeKnownSystemMessageMeta(translated, tid)
-			: translated;
 	}
 
 	package(cydo.server) bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)
