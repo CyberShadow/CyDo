@@ -9,7 +9,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
-import cydo.protocol : ContentBlock, TranslatedEvent;
+import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
@@ -42,6 +42,25 @@ package(cydo) final class SessionSubmissionCancelled : Exception
 	{
 		super(reason, __FILE__, __LINE__, cause);
 	}
+}
+
+final class NativeUndoSubmissionRefusal : Exception
+{
+	this(string reason)
+	{
+		super(reason);
+	}
+}
+
+BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
+{
+	if (cast(SessionSubmissionCancelled) failure)
+		return BrowserSubmissionRejectionKind.session_ended;
+	if (cast(SubmissionHistoryCancelled) failure)
+		return BrowserSubmissionRejectionKind.history_cancelled;
+	if (cast(NativeUndoSubmissionRefusal) failure)
+		return BrowserSubmissionRejectionKind.native_undo_refused;
+	return BrowserSubmissionRejectionKind.delivery_failed;
 }
 
 /// The process queue's transition failed before reaching its goal.

@@ -106,7 +106,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -1775,14 +1775,6 @@ class App
 		}
 	}
 
-	private static final class NativeUndoSubmissionRefusal : Exception
-	{
-		this(string reason)
-		{
-			super(reason);
-		}
-	}
-
 	private void reportUnavailableTaskAgent(int tid, string subject, string reason)
 	{
 		warningf("Task %d: %s: %s", tid, subject, reason);
@@ -1792,17 +1784,6 @@ class App
 	private void failFast(Exception e)
 	{
 		onNextTick(socketManager, { throw e; });
-	}
-
-	private static BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
-	{
-		if (cast(SessionSubmissionCancelled) failure)
-			return BrowserSubmissionRejectionKind.session_ended;
-		if (cast(SubmissionHistoryCancelled) failure)
-			return BrowserSubmissionRejectionKind.history_cancelled;
-		if (cast(NativeUndoSubmissionRefusal) failure)
-			return BrowserSubmissionRejectionKind.native_undo_refused;
-		return BrowserSubmissionRejectionKind.delivery_failed;
 	}
 
 	private static string browserSubmissionRejectionReason(Exception failure)
