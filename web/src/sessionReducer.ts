@@ -1445,6 +1445,8 @@ export function replaceHistoryBoundaryIn(
   event: AgnosticEvent & { history_boundary?: HistoryBoundary },
   seq: number,
 ): SessionState {
+  if (seq < s.historyWindowStart) return s;
+
   const boundary = event.history_boundary;
   const isUserBoundary =
     !boundary ||

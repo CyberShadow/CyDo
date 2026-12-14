@@ -795,6 +795,23 @@ describe("history boundary replacement", () => {
     expect(withdrawn.replacementEvents.get(4)).toEqual(event);
   });
 
+  it("ignores a replacement for history before the loaded window", () => {
+    const state = { ...makeState(), historyWindowStart: 26 };
+
+    expect(
+      replaceHistoryBoundary(
+        state,
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "prompt",
+          history_boundary: { anchor: "prompt", kind: "user" },
+        },
+        7,
+      ),
+    ).toBe(state);
+  });
+
   it("rejects invalid replacement targets", () => {
     const state = makeState();
     expect(() =>
