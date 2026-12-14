@@ -73,7 +73,8 @@ enum string createWorktreeToolDescription =
 	"Create or reuse this task's Git worktree on branch `cydo/<tid>` and return its path. "
 	~ "Your current working directory stays the same. Use `cd` to work in the worktree. "
 	~ "Sub-tasks that inherit your worktree run in it, and sub-tasks with fork edges branch from it. "
-	~ "You can call this once per task.";
+	~ "You can call this once per task. "
+	~ "Only top-level tasks have this tool; sub-tasks cannot call it.";
 
 enum string createTaskToolDescription =
 	"Create a new top-level CyDo task for the user. It is not your sub-task: "
@@ -174,7 +175,8 @@ interface CydoTools
 	    ~ "- Offer choices about what direction to take\n\n"
 	    ~ "Users can always choose \"Other\" to provide custom text input.\n"
 	    ~ "Use multiSelect: true to allow multiple answers per question.\n"
-	    ~ "If you recommend a specific option, make it the first option with \"(Recommended)\" in the label."
+	    ~ "If you recommend a specific option, make it the first option with \"(Recommended)\" in the label.\n"
+	    ~ "Sub-tasks cannot use it; they ask their parent with Ask."
 	)
 	@McpName("AskUserQuestion")
 	McpResult askUserQuestion(

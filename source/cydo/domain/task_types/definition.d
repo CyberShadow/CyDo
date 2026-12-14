@@ -3007,7 +3007,12 @@ string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
 	{
 		result ~= "## Singletons\n\n";
 		foreach (ref singleton; singletons)
-			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.description.strip ~ "\n\n";
+		{
+			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.description.strip;
+			if (singleton.offered_to == SingletonAudience.interactive)
+				result ~= " Your sub-tasks cannot send to it.";
+			result ~= "\n\n";
+		}
 	}
 
 	if (def.continuations.length > 0)
@@ -3044,12 +3049,15 @@ unittest
 			"Integrate changes.\nReport the resulting commit."),
 		SingletonDef("review", "reviewer", "", "", SingletonAudience.all,
 			"Review changes.\nReport actionable findings."),
+		SingletonDef("triage", "triager", "", "", SingletonAudience.interactive,
+			"Triage failures."),
 	];
 
 	assert(formatGeneratedTaskGuidance(types, task.name, offered)
 		== "## Singletons\n\n"
 		~ "### integrate\n\nIntegrate changes.\nReport the resulting commit.\n\n"
-		~ "### review\n\nReview changes.\nReport actionable findings.\n");
+		~ "### review\n\nReview changes.\nReport actionable findings.\n\n"
+		~ "### triage\n\nTriage failures. Your sub-tasks cannot send to it.\n");
 	assert(formatGeneratedTaskGuidance(types, task.name, []) == "");
 }
 
