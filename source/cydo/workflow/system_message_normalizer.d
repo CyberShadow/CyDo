@@ -1,8 +1,9 @@
 module cydo.workflow.system_message_normalizer;
 
 import std.logger : warningf;
+import std.typecons : Nullable, nullable;
 
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, toJson;
+import cydo.foundation.json : toJson;
 
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName;
 import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
@@ -12,7 +13,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : CydoMeta, CydoMetaSeverity, translatedEventAs;
 version (unittest) import cydo.protocol : translatedEventHead, translatedEventParses;
-import cydo.workflow.history.abbrev : MessageTextFields, messageText;
+import cydo.protocol.user_event : UserEventInput, messageText;
 
 package(cydo):
 
@@ -28,13 +29,7 @@ struct SystemMessageNormalizerHost
 string buildCydoMeta(string label, string[string] vars = null,
 	string bodyVar = null, bool bodyMarkdown = false, CydoMetaSeverity severity = CydoMetaSeverity.none)
 {
-	CydoMeta meta;
-	meta.label = label;
-	meta.vars = vars;
-	meta.bodyVar = bodyVar;
-	meta.bodyMarkdown = bodyMarkdown;
-	meta.severity = severity;
-	return toJson(meta);
+	return toJson(CydoMeta(label, vars, bodyVar, bodyMarkdown, severity));
 }
 
 class SystemMessageNormalizer
@@ -62,27 +57,18 @@ public:
 
 	string normalizeKnownSystemMessageMeta(string translated, int tid = -1)
 	{
-		@JSONPartial static struct NormalizerProbe
-		{
-			string type;
-			@JSONOptional string item_type;
-			@JSONOptional JSONFragment meta;
-			mixin MessageTextFields;
-		}
-		auto head = translatedEventAs!NormalizerProbe(translated);
-		if (head.meta.json !is null || head.type != "item/started"
-			|| head.item_type != "user_message")
-			return translated;
+		auto event = translatedEventAs!UserEventInput(translated);
+		auto meta = replayMetaJson(event, tid);
+		return meta is null ? translated : translated[0 .. $ - 1] ~ `,"meta":` ~ meta ~ `}`;
+	}
 
-		string subject;
-		auto text = messageText(head);
-		if (!tryExtractSystemMessageSubject(text, subject))
-			return translated;
-
-		auto meta = cydoMetaForKnownSystemSubject(tid, subject, text);
-		if (meta.length == 0)
-			return translated;
-		return translated[0 .. $ - 1] ~ `,"meta":` ~ meta ~ `}`;
+	string replayMetaJson(ref const UserEventInput event, int tid = -1)
+	{
+		if (event.meta.json !is null || event.type != "item/started" ||
+			event.item_type != "user_message")
+			return null;
+		auto meta = normalizedMeta(tid, messageText(event));
+		return meta.isNull ? null : toJson(meta.get);
 	}
 
 private:
@@ -198,19 +184,21 @@ private:
 	/// Reverse-extract meta from a known-system-message user event by matching
 	/// the rendered body against the template that produced it.
 	/// tid is used to look up the project path for template resolution.
-	string cydoMetaForKnownSystemSubject(int tid, string subject, string text)
+	Nullable!CydoMeta normalizedMeta(int tid, string text)
 	{
+		string subject;
 		KnownSystemMessageMatch match;
-		if (!tryKnownSystemMessageMatch(subject, match))
-			return null;
+		if (!tryExtractSystemMessageSubject(text, subject) ||
+			!tryKnownSystemMessageMatch(subject, match))
+			return Nullable!CydoMeta.init;
 
 		auto bodyVar = bodyVarForKind(match.kind);
 		if (bodyVar is null)
-			return buildCydoMeta(match.label);
+			return nullable(CydoMeta(match.label));
 
 		ParsedSystemFraming framing;
 		if (!tryParseSystemFraming(host_.systemKeyword(), text, framing))
-			return buildCydoMeta(match.label);
+			return nullable(CydoMeta(match.label));
 
 		auto inner = stripTaskSystemPromptWrapper(framing.body);
 
@@ -218,14 +206,14 @@ private:
 		auto templatePath = resolveEdgePromptTemplate(projectPath, match.kind,
 			match.sourceType, match.edgeName);
 		if (templatePath.length == 0)
-			return buildCydoMeta(match.label);
+			return nullable(CydoMeta(match.label));
 
 		auto templateText = host_.loadTemplateText(templatePath, projectPath);
 		if (templateText.length == 0)
 		{
 			warningf("template '%s' not found on prompt search path; falling back to label-only meta",
 				templatePath);
-			return buildCydoMeta(match.label);
+			return nullable(CydoMeta(match.label));
 		}
 
 		if (templateText !in compiledTemplateCache_)
@@ -234,14 +222,13 @@ private:
 
 		string[string] vars;
 		if (!tryMatchTemplate(compiled, inner, vars))
-			return buildCydoMeta(match.label);
+			return nullable(CydoMeta(match.label));
 
 		string[string] bodyVars;
 		if (auto value = bodyVar in vars)
 			bodyVars[bodyVar] = *value;
 
-		return buildCydoMeta(match.label, bodyVars, bodyVar,
-			bodyMarkdownForKind(match.kind));
+		return nullable(CydoMeta(match.label, bodyVars, bodyVar, bodyMarkdownForKind(match.kind)));
 	}
 }
 
@@ -274,4 +261,76 @@ unittest
 	auto withMeta = body ~ `,"item_type":"user_message","meta":{"label":"existing"},"type":"item/started"}`;
 	assert(normalizer.normalizeKnownSystemMessageMeta(withMeta) == withMeta);
 	assertThrown!AssertError(normalizer.normalizeKnownSystemMessageMeta(withMeta[0 .. $ - 1]));
+}
+
+@("Outline selection commutes with replay normalization")
+unittest
+{
+	import cydo.foundation.json : jsonParse;
+	import cydo.domain.tasks.outline_text : selectOutlineUser;
+	import cydo.foundation.system.known_messages : followUpFromParentSubject, wrapKnownSystemMessage;
+	import cydo.protocol.user_event : replayedMeta;
+
+	bool hasTemplate = true;
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		loadTemplateText: (string name, string project) {
+			assert(name == "prompts/follow_up_from_parent.md", name);
+			return hasTemplate ? "Context: {{ message }}" : "";
+		}));
+	enum reminderKind = KnownSystemMessageKind.postCompactionTaskModeReminder;
+	auto reminder = wrapKnownSystemMessage("SYSTEM", reminderKind, "Private fixture");
+	auto followUp = "[SYSTEM: " ~ followUpFromParentSubject(1) ~ "]\n\nContext: Follow-up details\n\n[/SYSTEM]";
+	auto quoted = toJson(reminder);
+	auto blocks = `[{"type":"text","text":` ~ quoted ~ "}]";
+	auto label = systemMessageSubject(reminderKind);
+	auto reminderMeta = toJson(CydoMeta(label));
+	enum followUpLabel = "Follow-up from parent";
+	auto followUpMeta = toJson(CydoMeta(followUpLabel, ["message": "Follow-up details"], "message", true));
+	enum legacyMeta = `{"codex":true}`;
+	enum header = `{"type":"item/started","item_type":"user_message",`;
+
+	struct Case
+	{
+		string fields, appendedMeta, body, label;
+		bool labelIsPreview, missingTemplate;
+	}
+
+	foreach (test; [
+		Case(`"meta":null,"content":` ~ blocks, null, reminder),
+		Case(`"meta":` ~ legacyMeta ~ `,"content":` ~ blocks, null, null),
+		Case(`"meta":` ~ followUpMeta ~ `,"content":` ~ blocks, null, "Follow-up details", followUpLabel),
+		Case(`"text":` ~ quoted, reminderMeta, label, label, true),
+		Case(`"pending":true,"text":` ~ quoted),
+		Case(`"result":` ~ quoted, reminderMeta, label, label, true),
+		Case(`"delta_type":"text_delta","content":` ~ quoted, reminderMeta, label, label, true),
+		Case(`"message":{"content":` ~ quoted ~ "}", reminderMeta, label, label, true),
+		Case(`"params":{"item":{"text":` ~ toJson(followUp) ~ "}}", followUpMeta, "Follow-up details", followUpLabel),
+		Case(`"content":` ~ blocks, reminderMeta, label, label, true),
+		Case(`"message":{"content":` ~ blocks ~ "}", reminderMeta, label, label, true),
+		Case(`"text":"Plain text","content":` ~ blocks, null, reminder),
+		Case(`"text":` ~ toJson(followUp), toJson(CydoMeta(followUpLabel)), followUpLabel, followUpLabel, true, true),
+	])
+	{
+		hasTemplate = !test.missingTemplate;
+		auto original = header ~ test.fields ~ "}";
+		auto expected = test.appendedMeta is null ? original :
+			header ~ test.fields ~ `,"meta":` ~ test.appendedMeta ~ "}";
+		auto framed = normalizer.normalizeKnownSystemMessageMeta(original);
+		assert(framed == expected, test.fields);
+		auto input = jsonParse!UserEventInput(original);
+		auto withMeta = jsonParse!UserEventInput(framed);
+		auto selected = selectOutlineUser(input, replayedMeta(input, normalizer.replayMetaJson(input)));
+		assert(selected == selectOutlineUser(withMeta, withMeta.meta), test.fields);
+		assert(selected.text == test.body && selected.label == test.label &&
+			selected.labelIsPreview == test.labelIsPreview, test.fields);
+	}
+
+	auto receiptEvent = header ~ `"text":` ~ quoted ~ "}";
+	auto receiptEnvelope = `{"unconfirmedUserEvent":` ~ receiptEvent ~ "}";
+	assert(normalizer.normalizeKnownSystemMessageMeta(receiptEnvelope) == receiptEnvelope);
+	auto receipt = jsonParse!UserEventInput(receiptEvent);
+	auto selected = selectOutlineUser(receipt, receipt.meta, true);
+	assert(selected.text == reminder && selected.label.length == 0);
 }

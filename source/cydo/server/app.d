@@ -68,7 +68,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
-import cydo.workflow.history.abbrev : MessageTextFields;
+import cydo.protocol.user_event : MessageTextFields;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,

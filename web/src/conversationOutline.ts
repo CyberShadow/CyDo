@@ -1,7 +1,7 @@
 import { stripSuggestionTags } from "./lib/suggestionTags";
 import { messageBadges } from "./components/MessageBadges";
 import { readAskUserQuestion } from "./askUserQuestion";
-import type { Block, TaskState } from "./types";
+import type { Block, DisplayMessage, TaskState } from "./types";
 import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
@@ -41,6 +41,53 @@ export function outlinePreview(text: string): string {
   return preview;
 }
 
+// Keep the raw history outline contract in sync with outline-text-vectors.json
+// and the full-replay capture in outlineStreams.test.ts.
+export function outlineTextPrefix(text: string): string {
+  let prefix = "";
+  let points = 0;
+  for (const point of text) {
+    if (points === 512) break;
+    prefix += point;
+    points++;
+  }
+  return prefix;
+}
+
+export function isOutlineWhitespaceOnly(text: string): boolean {
+  return !/\S/u.test(text);
+}
+
+export function outlineUserBody(msg: DisplayMessage): string {
+  return msg.cydoMeta
+    ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMeta)
+    : canonicalUserTextFromDisplayMessage(msg);
+}
+
+function outlineAnswerParts({
+  answers,
+  comment,
+}: NonNullable<ReturnType<typeof readAskUserQuestion>>): string[] {
+  return [
+    ...answers.flatMap((value) =>
+      !value
+        ? []
+        : value.joined != null
+          ? [value.joined]
+          : [...(value.selectedOptions ?? []), value.customText ?? ""],
+    ),
+    comment ?? "",
+  ];
+}
+
+export function outlineAnswerText(
+  ask: NonNullable<ReturnType<typeof readAskUserQuestion>>,
+): string {
+  return outlineAnswerParts(ask)
+    .filter((part) => !isOutlineWhitespaceOnly(part))
+    .join(" · ");
+}
+
 const blockPreviews = new WeakMap<Block, string>();
 
 export function conversationOutline({
@@ -62,11 +109,7 @@ export function conversationOutline({
         continue;
 
       const cydoLabel = msg.cydoMeta?.label;
-      const body = outlinePreview(
-        msg.cydoMeta
-          ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMeta)
-          : canonicalUserTextFromDisplayMessage(msg),
-      );
+      const body = outlinePreview(outlineUserBody(msg));
       entries.push({
         kind: "user",
         badge: messageBadges(msg).find(
@@ -98,19 +141,7 @@ export function conversationOutline({
           });
           if (!comment && !answers.some((answer) => answer !== null)) continue;
           const preview = outlinePreview(
-            [
-              ...answers.flatMap((value) =>
-                !value
-                  ? []
-                  : value.joined != null
-                    ? [value.joined]
-                    : [
-                        ...(value.selectedOptions ?? []),
-                        value.customText ?? "",
-                      ],
-              ),
-              comment ?? "",
-            ]
+            outlineAnswerParts(ask)
               .map(outlinePreview)
               .filter(Boolean)
               .join(" · "),

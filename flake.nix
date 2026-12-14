@@ -1971,6 +1971,8 @@
                 ./web/src/testing/ask-comment-vectors.json
                 ./web/src/testing/user-reference-streams.json
                 ./web/src/testing/window-reference-streams.json
+                ./web/src/testing/outline-text-vectors.json
+                ./web/src/testing/outline-streams.jsonl
               ];
             };
             CYDO_SKIP_VERSION_GENERATION = "1";
@@ -2180,6 +2182,7 @@
               export CYDO_REFERENCE_STREAMS_OUT=$(mktemp -d)
               npx vitest run
               reference-parity "$CYDO_REFERENCE_STREAMS_OUT"
+              diff -u src/testing/outline-streams.jsonl "$CYDO_REFERENCE_STREAMS_OUT/outline-streams.jsonl"
               runHook postBuild
             '';
 

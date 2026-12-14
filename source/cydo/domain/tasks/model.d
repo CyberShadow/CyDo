@@ -25,7 +25,7 @@ import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
-import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
+import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, Persistence, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -473,6 +473,7 @@ private:
     bool[size_t] echoPending_;
     const(int)[][size_t] confirmedBases_;
     JSONFragment[size_t] ask_;
+    UserConsumption[size_t] userConsumption_;
 
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
@@ -507,6 +508,26 @@ public:
             ask_.get(seq, JSONFragment.init));
     }
 
+    package(cydo) UserConsumption userConsumptionAt(size_t seq) const
+    {
+        return userConsumption_.get(seq, UserConsumption.confirm);
+    }
+
+    package(cydo) const(EventFacts)[] eventFacts() const
+    {
+        return facts_;
+    }
+
+    package(cydo) int primaryBaseAt(size_t seq) const
+    {
+        return base_[seq];
+    }
+
+    package(cydo) int rowBaseAt(size_t seq) const
+    {
+        return rowBases_[seq];
+    }
+
     EventFacts factsAt(size_t seq) const
     {
         return facts_[seq];
@@ -529,6 +550,8 @@ private:
             auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &persistedUserUuid);
             base = indexed.base;
             facts_ ~= indexed.facts;
+            if (indexed.consumption != UserConsumption.confirm)
+                userConsumption_[seq] = indexed.consumption;
             hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
             if (persistedUserUuid.length)
                 persistedUserIdentities_[persistedUserUuid] = true;
@@ -797,6 +820,9 @@ public:
     void replaceAt(size_t i, Data event)
     {
         assert(isLoaded, "HistoryStore.replaceAt requires loaded state");
+        enforce(facts_[i].kind != EventKind.userConsumed ||
+            event.unsafeContents == history_[i].unsafeContents,
+            "History replacement must preserve user consumption");
         event.enter((scope const(ubyte)[] bytes) {
             enforce(ReferenceIndex.classify(cast(const(char)[]) bytes) == facts_[i],
                 "History replacement must preserve event facts");
@@ -901,6 +927,7 @@ public:
         echoPending_ = null;
         confirmedBases_ = null;
         ask_ = null;
+        userConsumption_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
@@ -3834,12 +3861,27 @@ unittest
     history.appendLive(Data(`{"event":{"type":"item/started","item_type":"text","item_id":"item","parent_tool_use_id":"tool"}}`), null);
     const seq = history.appendLive(Data(`{"event":{"type":"item/delta","item_id":"item","parent_tool_use_id":"tool","content":"a"}}`), null);
     const facts = history.factsAt(seq);
-    assert(facts.kind == EventKind.other && facts.flags == EventFlag.nested);
+    assert(facts.kind == EventKind.itemDelta && facts.flags == EventFlag.nested);
 
     enum coalesced = `{"event":{"type":"item/delta","item_id":"item","parent_tool_use_id":"tool","content":"ab"}}`;
     history.replaceLastEvent(Data(coalesced));
     assert(cast(string) history[seq].unsafeContents == coalesced);
     assert(history.factsAt(seq) == facts);
+}
+
+@("History replacements preserve flags used by the outline")
+unittest
+{
+    import std.exception : assertThrown;
+
+    foreach (field; ["isCompactSummary", "is_replay", "is_steering"])
+    {
+        HistoryStore history;
+        history.reset(Watermark.none());
+        history.appendLive(Data(`{"event":{"type":"item/started","item_type":"user_message"}}`), null);
+        auto replacement = `{"event":{"type":"item/started","item_type":"user_message","` ~ field ~ `":true}}`;
+        assertThrown(history.replaceAt(0, Data(replacement)));
+    }
 }
 
 @("History facts survive boundary backfill and reject a different event kind")

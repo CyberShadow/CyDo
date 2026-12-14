@@ -1447,13 +1447,13 @@ class HistoryEventPipeline
 			if (ws.state == ConnectionState.connected)
 				sendHistory(reply, tid, maxEvents, constraint, generation, expireOnReset, terminal);
 		}, resolvePreview, reply, (string message) {
+			warningf(terminal ? "Post-replay history publication failed for task %d: %s"
+				: "History request failed for task %d: %s", tid, message);
 			if (!terminal && ws.state == ConnectionState.connected)
 			{
 				sendHistoryRequestError(ws, tid, message);
 				publishAfterHistoryError(tid, reply);
 			}
-			else if (terminal)
-				warningf("Post-replay history publication failed for task %d: %s", tid, message);
 		});
 	}
 
@@ -4379,6 +4379,92 @@ unittest
 	pipeline.whenHistoryLoaded(tid, () {});
 	finishEnrichmentHistoryRead(fixture, []);
 	assert(fixture.task.history.length == 0);
+}
+
+@("A replay template read failure returns an error and reuses loaded driver history on retry")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import std.file : mkdirRecurse, rmdir, write;
+	import std.json : parseJSON;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : DiagnosticTestLogger;
+	import cydo.domain.task_types.definition : promptTemplateSource;
+	import cydo.foundation.system.known_messages :
+		KnownSystemMessageKind, followUpFromParentSubject, wrapKnownSystemMessage;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = fixture.tid;
+	auto scratch = TestDir("history-replay-template");
+	enum templateName = "prompts/follow_up_from_parent.md";
+	auto templatePath = buildPath(scratch.path, templateName);
+	mkdirRecurse(templatePath);
+
+	size_t templateReads;
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int) => fixture.task.projectPath,
+		loadTemplateText: (string name, string) {
+			assert(name == templateName);
+			assert(fixture.task.history.isLoaded && fixture.task.history.length == 2,
+				"the driver prefix must be installed before replay reads the template");
+			++templateReads;
+			return promptTemplateSource([scratch.path], name);
+		}));
+	pipeline.host_.normalizeKnownSystemMessageMeta = &normalizer.normalizeKnownSystemMessageMeta;
+	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	stdThreadLocalLog = log;
+
+	enum prefix = `{"type":"process/stderr","text":"earlier output"}`;
+	enum body = "Please check the result.";
+	auto framed = wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.followUpFromParent,
+		"Context: " ~ body, followUpFromParentSubject(1));
+	auto user = `{"type":"item/started","item_type":"user_message","item_id":"follow-up","content":[{"type":"text","text":`
+		~ toJson(framed) ~ "}]}";
+
+	pipeline.handleRequestHistory(ws, tid);
+	assert(fixture.reads.length == 1 && templateReads == 0 && ws.sent.length == 0);
+	fixture.reads[0].fulfill(DriverHistory([TranslatedEvent(prefix, null), TranslatedEvent(user, null)], 1));
+	drainNextTicks();
+	assert(templateReads == 1);
+	assert(ws.sent.length == 1, "failed framing must send only the request error");
+	auto error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(error.type == "error" && error.tid == tid && error.operation == ErrorOperation.request_history);
+	assert(error.message.canFind(templatePath), error.message);
+	assert(log.messages.canFind(format("History request failed for task %d: %s", tid, error.message)),
+		"the request failure callback must log the template read error");
+
+	bool tickRan;
+	onNextTick(socketManager, () { tickRan = true; });
+	drainNextTicks();
+	assert(tickRan && ws.sent.length == 1);
+
+	rmdir(templatePath);
+	write(templatePath, "Context: {{ message }}");
+	ws.sent = null;
+	pipeline.handleRequestHistory(ws, tid);
+	drainNextTicks();
+
+	assert(fixture.reads.length == 1 && templateReads == 2);
+	assert(ws.sent.length == 5);
+	auto start = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+	assert(start.type == "task_history_start" && start.tid == tid && start.total == 2);
+	assert(parseJSON(ws.sent[1])["event"] == parseJSON(prefix));
+	auto replayed = parseJSON(ws.sent[2])["event"];
+	assert(replayed["item_id"].str == "follow-up");
+	assert(replayed["meta"]["vars"]["message"].str == body);
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 }
 
 @("History replay adds the stored sequence to an unconfirmed user envelope")

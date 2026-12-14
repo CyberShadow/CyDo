@@ -39,7 +39,7 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 			continue;
 		if (closesRootRow(event))
 			break;
-		if (event.kind == EventKind.assistantStart)
+		if (event.isAssistantStart)
 		{
 			assistantOpen = true;
 			break;
@@ -52,7 +52,7 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 		auto event = history.factsAt(seq);
 		if (event.flags & EventFlag.nested)
 			continue;
-		if ((event.kind == EventKind.userStart || event.kind == EventKind.assistantStart)
+		if ((event.kind == EventKind.userStart || event.isAssistantStart)
 			&& !assistantOpen)
 		{
 			window.start = seq;
@@ -73,7 +73,7 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 				continue;
 			if (closesRootRow(event) && window.start != 0)
 				break;
-			if (event.kind == EventKind.assistantStart
+			if (event.isAssistantStart
 				|| (event.kind == EventKind.userStart && window.start == 0))
 				window.start = seq;
 		}
@@ -139,7 +139,7 @@ version (unittest)
 			const description = format("seq %s: %s (%s)", seq, event.type, event.item_type);
 			assert(((facts.flags & EventFlag.nested) != 0) == (event.parent_tool_use_id.length != 0), description);
 			assert((facts.kind == EventKind.userStart) == (start && event.item_type == "user_message"), description);
-			assert((facts.kind == EventKind.assistantStart) == (start && event.item_type != "user_message"), description);
+			assert(facts.isAssistantStart == (start && event.item_type != "user_message"), description);
 			assert((facts.kind == EventKind.turnStop) == (event.type == "turn/stop"), description);
 			assert((facts.kind == EventKind.turnResult) == (event.type == "turn/result"), description);
 			assert((facts.kind == EventKind.sessionInit) == sessionInit, description);

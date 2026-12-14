@@ -16,8 +16,12 @@ import std.typecons : Nullable, nullable;
 
 enum EventKind : ubyte
 {
-    other, userStart, assistantStart, turnStop, turnResult, sessionInit, sessionMetadata
+    other, userStart, assistantStart, textStart, toolStart, itemDelta, itemOutputDelta, itemCompleted,
+    itemResult, itemDenied, itemAbandoned, turnDelta, turnStop, turnResult, userConsumed,
+    receipt, sessionInit, sessionMetadata
 }
+
+enum UserConsumption : ubyte { confirm, remove, steering }
 
 enum EventFlag : ubyte
 {
@@ -26,6 +30,17 @@ enum EventFlag : ubyte
     synthetic = 1 << 2,
     sidechain = 1 << 3,
     pending = 1 << 4,
+    ask = 1 << 5,
+    hasInput = 1 << 6,
+    hasText = 1 << 7,
+}
+
+// User starts reuse the bits that describe other event kinds.
+private enum UserFlag : ubyte
+{
+    compactSummary = EventFlag.ask,
+    replay = EventFlag.hasInput,
+    steering = EventFlag.hasText,
 }
 
 struct EventFacts
@@ -33,9 +48,34 @@ struct EventFacts
     EventKind kind;
     ubyte flags;
 
+    bool isAssistantStart() const
+    {
+        return kind == EventKind.assistantStart || kind == EventKind.textStart || kind == EventKind.toolStart;
+    }
+
     bool isConversationUser() const
     {
-        return kind == EventKind.userStart && flags == 0;
+        return kind == EventKind.userStart &&
+            !(flags & (EventFlag.nested | EventFlag.meta | EventFlag.synthetic |
+                EventFlag.sidechain | EventFlag.pending));
+    }
+
+    bool isCompactSummary() const
+    {
+        assert(kind == EventKind.userStart);
+        return (flags & UserFlag.compactSummary) != 0;
+    }
+
+    bool isReplayUser() const
+    {
+        assert(kind == EventKind.userStart);
+        return (flags & UserFlag.replay) != 0;
+    }
+
+    bool isSteeringUser() const
+    {
+        assert(kind == EventKind.userStart);
+        return (flags & UserFlag.steering) != 0;
     }
 }
 
@@ -46,12 +86,13 @@ static assert(EventFacts.sizeof == 2);
     string type, item_type, item_id, tool_use_id, task_id, run_id;
     Nullable!string parent_tool_use_id;
     string uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
-    string consumed_as, agent, setup_anchor, name, tool_server;
-    JSONFragment input, content, tool_result;
+    string consumed_as, agent, setup_anchor, name, tool_server, delta_type;
+    JSONFragment input, content, tool_result, text;
     bool is_error;
     ContextTarget owner;
     NoticeProbe notice;
     bool pending, is_replay, is_sidechain, is_meta, is_synthetic, native_uuid_ambiguous;
+    bool isCompactSummary, is_steering;
 
     string parentScope() const pure
     {
@@ -68,14 +109,32 @@ static assert(EventFacts.sizeof == 2);
     string browser_nonce, native_uuid, correlation_id;
 }
 
-private EventFacts eventFacts(ref const Probe event) pure
+private EventFacts eventFacts(ref const Envelope envelope) pure
 {
+    const event = envelope.event;
     EventKind kind;
     switch (event.type)
     {
     case "item/started":
-        kind = event.item_type == "user_message" ? EventKind.userStart : EventKind.assistantStart;
+        switch (event.item_type)
+        {
+        case "user_message": kind = EventKind.userStart; break;
+        case "text": kind = EventKind.textStart; break;
+        case "tool_use": kind = EventKind.toolStart; break;
+        default: kind = EventKind.assistantStart; break;
+        }
         break;
+    case "item/delta":
+        kind = event.delta_type == "output_delta" || event.delta_type == "stdin_delta"
+            ? EventKind.itemOutputDelta : EventKind.itemDelta;
+        break;
+    case "item/completed": kind = EventKind.itemCompleted; break;
+    case "item/result": kind = EventKind.itemResult; break;
+    case "item/denied": kind = EventKind.itemDenied; break;
+    case "item/abandoned": kind = EventKind.itemAbandoned; break;
+    case "turn/delta": kind = EventKind.turnDelta; break;
+    case "user_message/consumed": kind = EventKind.userConsumed; break;
+    case "": if (envelope.unconfirmedUserEvent.json.length) kind = EventKind.receipt; break;
     case "turn/stop": kind = EventKind.turnStop; break;
     case "turn/result": kind = EventKind.turnResult; break;
     case "session/init": kind = EventKind.sessionInit; break;
@@ -87,7 +146,18 @@ private EventFacts eventFacts(ref const Probe event) pure
         | (event.is_meta ? EventFlag.meta : 0)
         | (event.is_synthetic ? EventFlag.synthetic : 0)
         | (event.is_sidechain ? EventFlag.sidechain : 0)
-        | (event.pending ? EventFlag.pending : 0)));
+        | (event.pending ? EventFlag.pending : 0)
+        | (kind == EventKind.userStart && event.isCompactSummary ? UserFlag.compactSummary : 0)
+        | (kind == EventKind.userStart && event.is_replay ? UserFlag.replay : 0)
+        | (kind == EventKind.userStart && event.is_steering ? UserFlag.steering : 0)
+        // The driver-independent candidate is sufficient here. Only the
+        // index publishes decoded asks, after resolving the actual driver.
+        | (kind == EventKind.toolStart && event.name == "AskUserQuestion" &&
+            (!event.tool_server.length || event.tool_server == "cydo") ? EventFlag.ask : 0)
+        | ((kind == EventKind.toolStart || kind == EventKind.itemCompleted) &&
+            event.input.json.length && event.input.json != "null" ? EventFlag.hasInput : 0)
+        | ((kind == EventKind.textStart || kind == EventKind.itemCompleted) && event.text.json.length &&
+            event.text.json != "null" ? EventFlag.hasText : 0)));
 }
 
 // A hash lookup selects the bucket. Ordered selection and strict deletion
@@ -132,24 +202,24 @@ private struct OrderedBuckets(Key, Entry, alias less = "a < b")
 /// No map stores an origin that a later event can change. User rows are
 /// referenced by entity id and stamped with their current origin. Item and
 /// run origins are immutable for the entity's lifetime.
+// Rows append at their creation sequence, except user echoes inserted
+// immediately before a streaming row. Echoes there retain insertion order.
+package(cydo) struct DisplayOrder
+{
+    size_t position;
+    size_t insertion = size_t.max;
+
+    bool before(DisplayOrder other) const
+    {
+        return position < other.position ||
+            (position == other.position && insertion < other.insertion);
+    }
+}
+
 struct ReferenceIndex
 {
     private alias absent = Base.absent;
     private alias missing = Base.missing;
-
-    // Rows append at their creation sequence, except user echoes inserted
-    // immediately before a streaming row. Echoes there retain insertion order.
-    private struct DisplayOrder
-    {
-        size_t position;
-        size_t insertion = size_t.max;
-
-        bool before(DisplayOrder other) const
-        {
-            return position < other.position ||
-                (position == other.position && insertion < other.insertion);
-        }
-    }
 
     private struct Positioned
     {
@@ -463,13 +533,14 @@ struct ReferenceIndex
     {
         Base base;
         EventFacts facts;
+        UserConsumption consumption;
     }
 
     static EventFacts classify(scope const(char)[] raw)
     {
         if (raw.length == 0 || raw[0] != '{') return EventFacts.init;
         auto envelope = jsonParse!Envelope(raw);
-        return eventFacts(envelope.event);
+        return eventFacts(envelope);
     }
 
     CommitResult commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
@@ -478,12 +549,14 @@ struct ReferenceIndex
         // HistoryStore also accepts opaque entries in its unit fixtures.
         if (raw.length == 0 || raw[0] != '{') return CommitResult.init;
         auto envelope = jsonParse!Envelope(raw);
-        return CommitResult(commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid),
-            eventFacts(envelope.event));
+        CommitResult result;
+        result.facts = eventFacts(envelope);
+        result.base = commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid, result.consumption);
+        return result;
     }
 
     private Base commitEnvelope(size_t seq, Envelope envelope, bool indexRawUser,
-        scope string* persistedUserUuid)
+        scope string* persistedUserUuid, ref UserConsumption consumption)
     {
         auto event = envelope.event;
         // Canonical events take precedence for identity lookup, even when a
@@ -524,7 +597,7 @@ struct ReferenceIndex
         if (event.type == "item/started" && event.item_type == "user_message")
             return commitUser(seq, event);
         Base base;
-        base.primary = commitEvent(seq, event, base);
+        base.primary = commitEvent(seq, event, base, consumption);
         return base;
     }
 
@@ -552,7 +625,7 @@ struct ReferenceIndex
             base.ask = JSONFragment(toJson(AskData(questions: item.questions)));
     }
 
-    private int commitEvent(size_t seq, Probe e, ref Base base)
+    private int commitEvent(size_t seq, Probe e, ref Base base, ref UserConsumption consumption)
     {
         auto key = RunKey(e.task_id, e.run_id);
         auto parent = e.parentScope;
@@ -693,6 +766,7 @@ struct ReferenceIndex
                     (e.consumed_as == "turn_start" && e.native_uuid.length &&
                      e.native_uuid != e.uuid && row.uuid.startsWith("enqueue-")))
                 {
+                    consumption = UserConsumption.remove;
                     removeUser(id);
                     return target;
                 }
@@ -703,7 +777,11 @@ struct ReferenceIndex
                     row.expectedNative = e.native_uuid;
                     row.provisional = e.native_uuid.length != 0;
                 }
-                if (e.consumed_as == "steering") row.nativeSubmission = e.native_uuid;
+                if (e.consumed_as == "steering")
+                {
+                    consumption = UserConsumption.steering;
+                    row.nativeSubmission = e.native_uuid;
+                }
                 updateUser(users[id], row);
                 return target;
             default:
@@ -715,31 +793,43 @@ struct ReferenceIndex
 @("Replay facts classify event kinds independently of display references")
 unittest
 {
-    static struct Case { string raw; EventKind kind; }
+    static struct Case { string raw; EventKind kind; ubyte flags; }
     Case[] cases = [
         Case(`{"event":{"type":"item/started","item_type":"user_message"}}`, EventKind.userStart),
-        Case(`{"event":{"type":"item/started","item_type":"tool_use"}}`, EventKind.assistantStart),
+        Case(`{"event":{"type":"item/started","item_type":"tool_use"}}`, EventKind.toolStart),
         Case(`{"event":{"type":"item/started"}}`, EventKind.assistantStart),
         Case(`{"event":{"type":"turn/stop"}}`, EventKind.turnStop),
         Case(`{"event":{"type":"turn/result"}}`, EventKind.turnResult),
         Case(`{"event":{"type":"session/init"}}`, EventKind.sessionInit),
         Case(`{"event":{"type":"session/metadata"}}`, EventKind.sessionMetadata),
         Case(`{"event":{"type":"session/init"},"unconfirmedUserEvent":{}}`, EventKind.sessionInit),
-        Case(`{"unconfirmedUserEvent":{"type":"session/init","pending":true}}`, EventKind.other),
+        Case(`{"unconfirmedUserEvent":{"type":"session/init","pending":true}}`, EventKind.receipt),
         Case(`{"type":"session/init"}`, EventKind.other),
         Case("opaque", EventKind.other),
         Case(`{"event":{"type":"item/started","item_type":"text","text":"` ~ "\xFF" ~ `"}}`,
-            EventKind.assistantStart),
+            EventKind.textStart, EventFlag.hasText),
     ];
     ReferenceIndex index;
     foreach (seq, test; cases)
     {
-        const expected = EventFacts(test.kind, 0);
+        const expected = EventFacts(test.kind, test.flags);
         const facts = ReferenceIndex.classify(test.raw);
         assert(facts == expected, test.raw);
         assert(index.commit(seq, test.raw).facts == expected, test.raw);
         assert(facts.isConversationUser == (test.kind == EventKind.userStart), test.raw);
     }
+}
+
+@("Replay user facts carry outline flags independently of eligibility")
+unittest
+{
+    enum raw = `{"event":{"type":"item/started","item_type":"user_message",`
+        ~ `"isCompactSummary":true,"is_replay":true,"is_steering":true}}`;
+    auto facts = ReferenceIndex.classify(raw);
+    assert(facts.isCompactSummary && facts.isReplayUser && facts.isSteeringUser);
+    assert(facts.isConversationUser);
+    ReferenceIndex index;
+    assert(index.commit(0, raw).facts == facts);
 }
 
 @("Replay facts retain each conversation user exclusion flag")
@@ -769,7 +859,7 @@ unittest
     }
 
     enum nested = `{"event":{"type":"item/started","item_type":"text","parent_tool_use_id":"tool"}}`;
-    const expected = EventFacts(EventKind.assistantStart, EventFlag.nested);
+    const expected = EventFacts(EventKind.textStart, EventFlag.nested);
     assert(ReferenceIndex.classify(nested) == expected);
     assert(index.commit(cases.length, nested).facts == expected);
 }
@@ -1321,11 +1411,11 @@ unittest
     assert(users.length == 5);
     users.sort!((a, b) => a.order.before(b.order));
     assert(users[0].uuid == "first" && users[1].uuid == "second");
-    assert(users[0].order.before(ReferenceIndex.DisplayOrder(0)));
-    assert(users[1].order.before(ReferenceIndex.DisplayOrder(0)));
+    assert(users[0].order.before(DisplayOrder(0)));
+    assert(users[1].order.before(DisplayOrder(0)));
     assert(users[2].uuid == "nested" && users[3].uuid == "meta");
     assert(users[4].uuid == "next");
-    assert(users[4].order == ReferenceIndex.DisplayOrder(7));
+    assert(users[4].order == DisplayOrder(7));
 }
 
 @("Replay echoes publish pending state only for a pending predecessor")

@@ -8,7 +8,7 @@ import cydo.foundation.system.framing : ParsedSystemFraming, tryExtractSubject, 
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	KnownSystemMessageMatch, knownSystemMessageLabelKind, tryKnownSystemMessageMatch;
 import cydo.protocol : translatedEventAs;
-import cydo.workflow.history.abbrev : MessageTextFields, messageText;
+import cydo.protocol.user_event : MessageTextFields, messageText;
 
 package(cydo) mixin template UserMessageOriginFields()
 {

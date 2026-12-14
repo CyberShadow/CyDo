@@ -1,85 +1,12 @@
 module cydo.workflow.history.abbrev;
 
-import std.logger : tracef;
-
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.tasks.model : extractEventFromEnvelope, parseRawTaskEnvelope;
 import cydo.workflow.history.user_message_origin : UserMessageOrigin, UserMessageOriginFields, UserMessageOriginHead, classifyUserMessageOrigin, mergeUserOriginSignals;
 import cydo.foundation.text.jsonl : JsonlRowError;
 import cydo.protocol : translatedEventAs;
-
-/// Fields used to extract message text after the site's outer parse.
-package(cydo) mixin template MessageTextFields()
-{
-	@JSONOptional JSONFragment text, result, content, message, params;
-	@JSONOptional bool pending;
-	@JSONOptional string delta_type;
-}
-
-/// Read the first available message text from the already-parsed event.
-package(cydo) string messageText(P)(const ref P event)
-{
-	static string stringText(JSONFragment value)
-	{
-		return value.json.length && value.json[0] == '"' ? jsonParse!string(value.json) : null;
-	}
-	static string blockText(JSONFragment value)
-	{
-		@JSONPartial static struct Block { string type, text; }
-		string text;
-		foreach (ref block; jsonParse!(Block[])(value.json))
-			if (block.type == "text")
-				text ~= block.text;
-		return text;
-	}
-
-	string text;
-	if (!event.pending && (text = stringText(event.text)).length)
-		return text;
-	if ((text = stringText(event.result)).length)
-		return text;
-	if (event.delta_type == "text_delta" && (text = stringText(event.content)).length)
-		return text;
-
-	JSONFragment wrappedContent;
-	if (event.message.json.length && event.message.json[0] == '{')
-	{
-		@JSONPartial static struct Message { JSONFragment content; }
-		wrappedContent = jsonParse!Message(event.message.json).content;
-		if (!event.pending && (text = stringText(wrappedContent)).length)
-			return text;
-	}
-
-	if (event.params.json.length && event.params.json[0] == '{')
-	{
-		@JSONPartial static struct Params { JSONFragment item; }
-		auto item = jsonParse!Params(event.params.json).item;
-		if (item.json.length && item.json[0] == '{')
-		{
-			@JSONPartial static struct Item { JSONFragment text; }
-			if ((text = stringText(jsonParse!Item(item.json).text)).length)
-				return text;
-		}
-	}
-
-	if (event.content.json.length && event.content.json[0] == '[')
-	{
-		try
-		{
-			if ((text = blockText(event.content)).length)
-				return text;
-		}
-		catch (Exception) {}
-	}
-	if (wrappedContent.json.length && wrappedContent.json[0] == '[')
-	{
-		try return blockText(wrappedContent);
-		catch (Exception e)
-			tracef("messageText: wrapped block parse error: %s", e.msg);
-	}
-	return "";
-}
+import cydo.protocol.user_event : MessageTextFields, messageText;
 
 // The middle truncation keeps up to threshold / 2 - 3 bytes on each side.
 private enum minimumMessageLimit = 6;

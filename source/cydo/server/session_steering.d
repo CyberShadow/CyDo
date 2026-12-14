@@ -25,7 +25,7 @@ import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
 import cydo.server.task_prompts : TaskPrompts, preparePrompt;
-import cydo.workflow.history.abbrev : messageText;
+import cydo.protocol.user_event : messageText;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
 
@@ -497,7 +497,7 @@ unittest
 @("the compaction reminder echo matches a user message with the configured system keyword")
 unittest
 {
-	import cydo.workflow.history.abbrev : MessageTextFields;
+	import cydo.protocol.user_event : MessageTextFields;
 
 	static struct Probe
 	{
