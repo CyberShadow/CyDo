@@ -1107,7 +1107,7 @@ class App
 		jsonlTracker.onClaudePromptBoundaryWithheld = &historyPipeline.withholdClaudePromptBoundary;
 		// Only Copilot's file shrink detection fires this hook.
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
-		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
+		jsonlTracker.admitClaudeQueueRow = &jsonlTracker.admitClaudeQueueRowForTask;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		jsonlTracker.onUndoHistoryAppended = (int tid) => scheduleHistoryOperationsUpdate(tid, true);
 
@@ -4593,106 +4593,6 @@ class App
 			return;
 		foreach (event; events)
 			historyPipeline.appendAndBroadcastTaskEvent(tid, event);
-	}
-
-	/// PR #28 hook for the single lineage-scoped stream of persisted Claude
-	/// main-transcript rows from the attach catch-up (a file read at attach),
-	/// live mirror frames, and the exit catch-up. Within a generation,
-	/// UUID-bearing rows are delivered exactly once in file order. UUID-less
-	/// rows are delivered at most once and in file order. Consumers must not
-	/// depend on their delivery.
-	/// This runs synchronously within td.history.generation. The generation
-	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
-	/// An invalid row rejects boundary publication for that generation.
-	package(cydo.server) bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
-	{
-		auto td = tid in tasks;
-		if (td is null)
-			return true;
-
-		import cydo.agent.drivers.claude_history_user :
-			ClaudeHistoryError, claudeQueueObject, claudeQueueString, partialClaudeQueueString,
-			requireClaudeQueueUuid, isClaudeRootUser;
-
-		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, parent_tool_use_id, isSidechain; }
-		@JSONPartial static struct Attachment { @JSONOptional JSONFragment type, source_uuid; }
-		Header header;
-		string canonical, rowUuid;
-		bool isAttachment;
-		auto generation = td.history.generation;
-		try
-		{
-			try jsonParse(row, header);
-			catch (Exception error)
-			{
-				// Partial fields only route or attribute the malformed-row diagnostic.
-				const uuid = partialClaudeQueueString(header.uuid);
-				const registered = uuid.length && td.nativeSubmission(uuid).found;
-				isAttachment = partialClaudeQueueString(header.type) == "attachment";
-				if (!registered && !isAttachment)
-					return true; // Structural errors outside the mirror queue path belong to generic replay.
-				if (registered)
-					rowUuid = uuid;
-				throw new ClaudeHistoryError(error.msg, physicalLine, "record");
-			}
-
-			auto rowType = header.type.json.length && header.type.json[0] == '"'
-				? claudeQueueString(header.type, physicalLine, "type") : null;
-			isAttachment = rowType == "attachment";
-			if (header.uuid.json.length && header.uuid.json[0] == '"')
-				rowUuid = claudeQueueString(header.uuid, physicalLine, "uuid");
-			if (isAttachment && header.attachment.json.length
-				&& header.attachment.json[0] != 'n')
-			{
-				auto attachment = claudeQueueObject!Attachment(header.attachment, physicalLine, "attachment");
-				auto type = claudeQueueString(attachment.type, physicalLine, "attachment.type");
-				if (type == "queued_command")
-				{
-					auto uuid = claudeQueueString(attachment.source_uuid, physicalLine, "attachment.source_uuid", false);
-					if (attachment.source_uuid.json.length)
-						requireClaudeQueueUuid(uuid, physicalLine, "attachment.source_uuid");
-					if (identityOnly || !uuid.length || !td.nativeSubmission(uuid).found)
-						return true;
-					if (!td.canObserveNativeTail(uuid, SubmissionTailState.absorbed, generation)
-						|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, uuid, SubmissionTailState.absorbed))
-						throw new ClaudeHistoryError("Conflicting absorbed Claude submission " ~ uuid,
-							physicalLine, "attachment.source_uuid");
-					td.observeNativeTail(uuid, SubmissionTailState.absorbed, generation);
-					jsonlTracker.noteNonCanonicalLocalUser(tid, uuid, generation);
-				}
-				return true;
-			}
-			if (rowType != "user" || !rowUuid.length
-				|| !isClaudeRootUser(header.parent_tool_use_id, header.isSidechain))
-				return true;
-			if (identityOnly || !promptUuid.length || !td.nativeSubmission(rowUuid).found)
-				return true;
-			canonical = rowUuid;
-			if (!td.canObserveNativeTail(canonical, SubmissionTailState.canonical, generation)
-				|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, canonical, SubmissionTailState.canonical))
-				throw new ClaudeHistoryError("Conflicting canonical Claude submission " ~ canonical,
-					physicalLine, "uuid");
-		}
-		catch (ClaudeHistoryError error)
-		{
-			auto location = rowUuid.length ? "Live mirror row " ~ rowUuid
-				: isAttachment ? "UUID-less attachment row" : "Live mirror row";
-			jsonlTracker.rejectClaudeHistory(tid, location ~ ": " ~ error.msg);
-			return false;
-		}
-		td.observeNativeTail(canonical, SubmissionTailState.canonical, generation);
-		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, row, generation);
-
-		return true;
-	}
-
-	package(cydo.server) void appendClaudeMirrorEvent(int tid, string translated)
-	{
-		import std.datetime : Clock;
-		import ae.utils.time.types : AbsTime;
-
-		historyPipeline.appendAndBroadcastTaskEvent(tid,
-			TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
 	}
 
 	package(cydo.server) void touchAndPersistLastActive(int tid)

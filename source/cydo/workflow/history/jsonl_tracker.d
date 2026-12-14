@@ -334,6 +334,98 @@ struct JsonlTracker
 			rejectClaudeHistory(tid, error.msg);
 	}
 
+	/// PR #28 hook for the single lineage-scoped stream of persisted Claude
+	/// main-transcript rows from the attach catch-up (a file read at attach),
+	/// live mirror frames, and the exit catch-up. Within a generation,
+	/// UUID-bearing rows are delivered exactly once in file order. UUID-less
+	/// rows are delivered at most once and in file order. Consumers must not
+	/// depend on their delivery.
+	/// This runs synchronously within td.history.generation. The generation
+	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
+	/// An invalid row rejects boundary publication for that generation.
+	bool admitClaudeQueueRowForTask(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
+	{
+		auto td = getTask(tid);
+		if (td is null)
+			return true;
+
+		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+		import cydo.agent.drivers.claude_history_user :
+			claudeQueueObject, claudeQueueString, partialClaudeQueueString,
+			requireClaudeQueueUuid, isClaudeRootUser;
+
+		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, parent_tool_use_id, isSidechain; }
+		@JSONPartial static struct Attachment { @JSONOptional JSONFragment type, source_uuid; }
+		Header header;
+		string canonical, rowUuid;
+		bool isAttachment;
+		auto generation = td.history.generation;
+		try
+		{
+			try jsonParse(row, header);
+			catch (Exception error)
+			{
+				// Partial fields only route or attribute the malformed-row diagnostic.
+				const uuid = partialClaudeQueueString(header.uuid);
+				const registered = uuid.length && td.nativeSubmission(uuid).found;
+				isAttachment = partialClaudeQueueString(header.type) == "attachment";
+				if (!registered && !isAttachment)
+					return true; // Structural errors outside the mirror queue path belong to generic replay.
+				if (registered)
+					rowUuid = uuid;
+				throw new ClaudeHistoryError(error.msg, physicalLine, "record");
+			}
+
+			auto rowType = header.type.json.length && header.type.json[0] == '"'
+				? claudeQueueString(header.type, physicalLine, "type") : null;
+			isAttachment = rowType == "attachment";
+			if (header.uuid.json.length && header.uuid.json[0] == '"')
+				rowUuid = claudeQueueString(header.uuid, physicalLine, "uuid");
+			if (isAttachment && header.attachment.json.length
+				&& header.attachment.json[0] != 'n')
+			{
+				auto attachment = claudeQueueObject!Attachment(header.attachment, physicalLine, "attachment");
+				auto type = claudeQueueString(attachment.type, physicalLine, "attachment.type");
+				if (type == "queued_command")
+				{
+					auto uuid = claudeQueueString(attachment.source_uuid, physicalLine, "attachment.source_uuid", false);
+					if (attachment.source_uuid.json.length)
+						requireClaudeQueueUuid(uuid, physicalLine, "attachment.source_uuid");
+					if (identityOnly || !uuid.length || !td.nativeSubmission(uuid).found)
+						return true;
+					if (!td.canObserveNativeTail(uuid, SubmissionTailState.absorbed, generation)
+						|| !canObserveClaudeQueueIdentity(tid, uuid, SubmissionTailState.absorbed))
+						throw new ClaudeHistoryError("Conflicting absorbed Claude submission " ~ uuid,
+							physicalLine, "attachment.source_uuid");
+					td.observeNativeTail(uuid, SubmissionTailState.absorbed, generation);
+					noteNonCanonicalLocalUser(tid, uuid, generation);
+				}
+				return true;
+			}
+			if (rowType != "user" || !rowUuid.length
+				|| !isClaudeRootUser(header.parent_tool_use_id, header.isSidechain))
+				return true;
+			if (identityOnly || !promptUuid.length || !td.nativeSubmission(rowUuid).found)
+				return true;
+			canonical = rowUuid;
+			if (!td.canObserveNativeTail(canonical, SubmissionTailState.canonical, generation)
+				|| !canObserveClaudeQueueIdentity(tid, canonical, SubmissionTailState.canonical))
+				throw new ClaudeHistoryError("Conflicting canonical Claude submission " ~ canonical,
+					physicalLine, "uuid");
+		}
+		catch (ClaudeHistoryError error)
+		{
+			auto location = rowUuid.length ? "Live mirror row " ~ rowUuid
+				: isAttachment ? "UUID-less attachment row" : "Live mirror row";
+			rejectClaudeHistory(tid, location ~ ": " ~ error.msg);
+			return false;
+		}
+		td.observeNativeTail(canonical, SubmissionTailState.canonical, generation);
+		noteQueueCanonicalIdentity(tid, canonical, row, generation);
+
+		return true;
+	}
+
 	/// A send can be a canonical prompt or be absorbed into the active turn.
 	bool canObserveClaudeQueueIdentity(int tid, string uuid, SubmissionTailState terminal) const
 	{
@@ -5653,4 +5745,79 @@ unittest
 		if (!removed)
 			assert(resolved[0].kind == HistoryBoundaryKind.agent_turn && resolved[0].anchor == "m1");
 	}
+}
+
+@("Malformed Claude transcript attachments leave the native submission pending")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	enum tid = 1;
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	TaskData task = TaskData(tid, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, tid, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, tid);
+	task.reserveNativeSubmission(uuid, true, task.history.generation, "nonce");
+
+	enum attachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"`
+		~ uuid ~ `"}}`;
+	foreach (line; ["", `"attachment"`, attachment ~ " garbage"])
+	{
+		// The mirror can filter malformed rows before they reach admission.
+		tracker.admitClaudeQueueRowForTask(tid, line, 1, false, null);
+		assert(task.nativeSubmission(uuid).tailState == SubmissionTailState.pending, line);
+	}
+
+	assert(tracker.admitClaudeQueueRowForTask(tid, attachment, 2, false, null));
+	assert(task.nativeSubmission(uuid).tailState == SubmissionTailState.absorbed);
+}
+
+@("Malformed Claude mirror rows use a partially parsed UUID only for diagnostics")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	enum tid = 1;
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	enum escapedUuid = `\u0030` ~ uuid[1 .. $];
+	TaskData task = TaskData(tid, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, tid, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, tid);
+	task.reserveNativeSubmission(uuid, true, task.history.generation, "nonce");
+
+	string[] diagnostics;
+	tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+	assert(tracker.admitClaudeQueueRowForTask(tid,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-000000000002"} trailing`, 1, false, null));
+	assert(diagnostics.length == 0);
+
+	foreach (spelling; [uuid, escapedUuid])
+	{
+		assert(!tracker.admitClaudeQueueRowForTask(tid,
+			`{"type":"user","uuid":"` ~ spelling ~ `"} []`, 2, false, null));
+		assert(task.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
+		assert(diagnostics.length == 1, "expected exactly one diagnostic in this generation");
+		assert(diagnostics[0].canFind("Live mirror row " ~ uuid ~ ": "));
+	}
+
+	tracker.invalidateLineage(tid);
+	task.history.reset(Watermark.none());
+	task.clearSubmissionCorrelationState();
+	startTestClaudeFeed(tracker, tid);
+	task.reserveNativeSubmission(uuid, true, task.history.generation, "new-nonce");
+
+	assert(!tracker.admitClaudeQueueRowForTask(tid,
+		`{"type":"user","uuid":"` ~ escapedUuid ~ `"} []`, 2, false, null));
+	assert(task.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
+	assert(diagnostics.length == 2, "expected a new diagnostic after resetting history");
+	assert(diagnostics[1].canFind("Live mirror row " ~ uuid ~ ": "));
 }

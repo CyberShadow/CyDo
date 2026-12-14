@@ -30,7 +30,7 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
 import ae.sys.timing : setInterval, TimerTask;
-import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.json : JSONFragment, JSONOptional, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -102,7 +102,7 @@ import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTyp
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
-	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
+	TaskDiagnosticSeverity, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
@@ -174,72 +174,6 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
 import cydo.server.app;
 import cydo.server.app_test_support;
-
-@("Malformed Claude transcript attachments leave the native submission pending")
-unittest
-{
-	enum uuid = "00000000-0000-4000-8000-000000000001";
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto mirrorScratch = fixture.attachClaudeMirror(tid);
-	auto td = &app.tasks[tid];
-	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
-
-	enum attachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"`
-		~ uuid ~ `"}}`;
-	foreach (line; ["", `"attachment"`, attachment ~ " garbage"])
-	{
-		// Exercise the admission callback directly since the mirror can filter malformed rows upstream.
-		app.admitClaudeQueueRow(tid, line, 1, false, null);
-		assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.pending, line);
-	}
-
-	assert(app.admitClaudeQueueRow(tid, attachment, 2, false, null));
-	assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.absorbed);
-}
-
-@("Malformed Claude mirror rows use a partially parsed UUID only for diagnostics")
-unittest
-{
-	import cydo.domain.tasks.model : parseTaskEnvelope;
-	enum uuid = "00000000-0000-4000-8000-000000000001";
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto mirrorScratch = fixture.attachClaudeMirror(tid);
-	auto td = &app.tasks[tid];
-	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
-
-	assert(app.admitClaudeQueueRow(tid, `{"type":"user"} trailing`, 1, false, null));
-	assert(td.history.length == 0);
-	@JSONPartial static struct Diagnostic { string subject, body; }
-	foreach (spelling; [uuid, `\u0030` ~ uuid[1 .. $]])
-	{
-		assert(!app.admitClaudeQueueRow(tid,
-			`{"type":"user","uuid":"` ~ spelling ~ `"} []`, 2, false, null));
-		assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
-		assert(td.history.length == 1, "same-generation rejection appended a second diagnostic");
-		auto envelope = jsonParse!TaskEventEnvelope(cast(string) td.history[0].toGC());
-		auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
-		assert(diagnostic.body.canFind("Live mirror row " ~ uuid ~ ": "));
-	}
-	app.jsonlTracker.invalidateLineage(tid);
-	td.history.reset(Watermark.none());
-	td.clearSubmissionCorrelationState();
-	auto reopenedMirror = fixture.attachClaudeMirror(tid);
-	td.reserveNativeSubmission(uuid, true, td.history.generation, "new-nonce");
-	assert(!app.admitClaudeQueueRow(tid,
-		`{"type":"user","uuid":"\u0030` ~ uuid[1 .. $] ~ `"} []`, 2, false, null));
-	assert(td.history.length == 1);
-	auto diagnostic = parseTaskEnvelope!Diagnostic(cast(string) td.history[0].toGC()).event;
-	assert(diagnostic.subject == "Failed to load session history");
-	assert(diagnostic.body.canFind("Live mirror row " ~ uuid ~ ": "));
-}
 
 @("Claude mirror recognizes the canonical echo after nested user-shaped tool input")
 unittest

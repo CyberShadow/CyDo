@@ -1288,11 +1288,20 @@ unittest
 	});
 }
 
+private void appendTestHistoryEvent(App app, int tid, string translated)
+{
+	import std.datetime : Clock;
+	import ae.utils.time.types : AbsTime;
+
+	app.historyPipeline.appendAndBroadcastTaskEvent(tid,
+		TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
+}
+
 @("Claude sends a browser nonce matching a cancelled consumed event")
 unittest
 {
 	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
-		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+		appendTestHistoryEvent(fixture.app, fixture.tid,
 			toJson(UserMessageConsumedEvent(uuid: freshBrowserNonce,
 				consumed_as: "cancelled", correlation_id: freshBrowserNonce)));
 		submitBrowserTestMessage(fixture, freshBrowserNonce);
@@ -1304,7 +1313,7 @@ unittest
 unittest
 {
 	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
-		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+		appendTestHistoryEvent(fixture.app, fixture.tid,
 			toJson(UserMessageConsumedEvent(uuid: "enqueue-1",
 				consumed_as: "cancelled", native_uuid: freshBrowserNonce)));
 		submitBrowserTestMessage(fixture, freshBrowserNonce);

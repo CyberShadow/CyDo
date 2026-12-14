@@ -589,7 +589,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			"attachment-session", resuming);
 		auto target = LiveHistoryWatchTarget(context, path is null
 			? buildPath(context.profile.root, "attachment-session.jsonl") : path);
-		app.jsonlTracker.admitClaudeQueueRow = &app.admitClaudeQueueRow;
+		app.jsonlTracker.admitClaudeQueueRow = &app.jsonlTracker.admitClaudeQueueRowForTask;
 		app.jsonlTracker.onClaudeTranscriptRow = &app.onClaudeTranscriptRow;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int lookupTid) {
 			assert(lookupTid == tid);
