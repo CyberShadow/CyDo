@@ -20,7 +20,7 @@ interface ModalEntry {
 interface OverlayState {
   overlayOpen: boolean;
   isOverlayOpen: () => boolean;
-  registerOverlay: () => () => void;
+  registerOverlay: (onEscape?: () => void) => () => void;
   isModalOpen: () => boolean;
   registerModal: (entry: ModalEntry) => () => void;
 }
@@ -35,12 +35,18 @@ function useOverlayContext() {
 
 export function OverlayProvider({ children }: { children: ComponentChildren }) {
   const count = useRef(0);
+  const actionMenus = useRef<Array<() => void>>([]);
   const modals = useRef<ModalEntry[]>([]);
   const [overlayOpen, setOverlayOpen] = useState(false);
   const isOverlayOpen = useCallback(() => count.current > 0, []);
-  const registerOverlay = useCallback(() => {
+  const registerOverlay = useCallback((onEscape?: () => void) => {
+    if (onEscape) actionMenus.current.push(onEscape);
     setOverlayOpen(++count.current > 0);
     return () => {
+      if (onEscape) {
+        const index = actionMenus.current.indexOf(onEscape);
+        actionMenus.current.splice(index, 1);
+      }
       setOverlayOpen(--count.current > 0);
     };
   }, []);
@@ -64,19 +70,22 @@ export function OverlayProvider({ children }: { children: ComponentChildren }) {
     let ownsEscapePress = false;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      const modal = modals.current.at(-1);
-      if (!event.repeat) ownsEscapePress = modal !== undefined;
-      if (!modal && !ownsEscapePress) return;
+      const close = modals.current.at(-1)?.close ?? actionMenus.current.at(-1);
+      if (!event.repeat) ownsEscapePress = close !== undefined;
+      if (!close && !ownsEscapePress) return;
 
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (!event.repeat) modal!.close();
+      if (!event.repeat) close?.();
     };
     const releaseEscape = () => {
       ownsEscapePress = false;
     };
     const onKeyUp = (event: KeyboardEvent) => {
-      if (event.key === "Escape") releaseEscape();
+      if (event.key !== "Escape" || !ownsEscapePress) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      releaseEscape();
     };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
@@ -103,14 +112,14 @@ export function OverlayProvider({ children }: { children: ComponentChildren }) {
   );
 }
 
-export function useOverlay() {
+export function useOverlay(onEscape?: () => void) {
   const { registerOverlay } = useOverlayContext();
   // Preact attaches refs before running layout effects in the same commit.
   return useCallback(
     (element: HTMLElement | null) => {
-      if (element) return registerOverlay();
+      if (element) return registerOverlay(onEscape);
     },
-    [registerOverlay],
+    [registerOverlay, onEscape],
   );
 }
 

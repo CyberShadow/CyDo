@@ -1,8 +1,8 @@
-import { useModalOpen, useOverlay } from "../overlay";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import type { UndoPending } from "../types";
 import { PathDisplay } from "./PathDisplay";
+import { useActionMenu } from "./useActionMenu";
 
 export type UndoSelection = (
   revertConversation: boolean,
@@ -24,8 +24,6 @@ export function UndoMenu({
   onDismiss: () => void;
   onRefresh: () => void;
 }) {
-  const overlayRef = useOverlay();
-  const isModalOpen = useModalOpen();
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const menu = menuRef.current!;
@@ -71,32 +69,13 @@ export function UndoMenu({
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [buttonRef, isModalOpen, onDismiss]);
-
-  useLayoutEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        buttonRef.current?.focus({ preventScroll: true });
-        onDismiss();
-      }
-    };
-    const onClick = (event: MouseEvent) => {
-      if (isModalOpen()) return;
-      const target = event.target as Node;
-      if (
-        !menuRef.current?.contains(target) &&
-        !buttonRef.current?.contains(target)
-      ) {
-        onDismiss();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("click", onClick, true);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("click", onClick, true);
-    };
-  }, [buttonRef, isModalOpen, onDismiss]);
+  }, [buttonRef, onDismiss]);
+  const overlayRef = useActionMenu({
+    buttonRef,
+    menuRef,
+    onDismiss,
+    focusOnOpen: false,
+  });
 
   useEffect(() => {
     if (pending.kind === "stale") onRefresh();
