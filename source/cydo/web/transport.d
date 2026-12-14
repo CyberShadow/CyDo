@@ -1633,6 +1633,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 			}
 			if (logoutAllCookie is null)
 				return disconnectClient();
+			// Read the socket like a real client, so the server's close frame is received.
+			ws.handleReadData = (Data) { assert(false, "Unexpected data frame"); };
 			auto logout = new HttpRequest();
 			logout.resource = "/_/auth/logout-all";
 			logout.method = "POST";
