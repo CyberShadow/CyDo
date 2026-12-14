@@ -5207,7 +5207,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,

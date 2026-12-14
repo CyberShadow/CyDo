@@ -1906,7 +1906,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 			++releases;
 			pipeline.releaseResourceRun(child.tid);
 		},
-		codexRunResources: (int) => [child.tid, grandchild.tid],
+		resourceTids: (int) => [child.tid, grandchild.tid],
 		applyNativeRun: (int tid, NativeRunView view) { tasks[tid].resourceNativeRun = view; },
 		shuttingDown: () => false,
 		appendResourceEvent: (int, TranslatedEvent) {},

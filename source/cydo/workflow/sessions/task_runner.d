@@ -51,7 +51,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, resourceIdentity, worktreePathForTaskDir;
+import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.session : NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -523,7 +523,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	void delegate(int tid, TranslatedEvent ev) appendTaskEvent;
 	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
-	int[] delegate(int owner) codexRunResources;
+	int[] delegate(int owner) resourceTids;
 	void delegate(int tid, NativeRunView view) applyNativeRun;
 	void delegate(int tid) resourceHistoryStale;
 	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
@@ -749,8 +749,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.taskCreationRefusal = (const TaskData*) => null;
 	if (host.permissionSettings is null)
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
-	if (host.codexRunResources is null)
-		host.codexRunResources = delegate int[](int) { return null; };
+	if (host.resourceTids is null)
+		host.resourceTids = delegate int[](int) { return null; };
 	if (host.appendTaskEvent is null)
 		host.appendTaskEvent = host.broadcastTask;
 	return host;
@@ -875,7 +875,7 @@ class TaskSessionRunner
 		assert(host.currentNativeHistoryEnv !is null, "Task session runner requires currentNativeHistoryEnv");
 		assert(host.taskCreationRefusal !is null, "Task session runner requires taskCreationRefusal");
 		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
-		assert(host.codexRunResources !is null, "Task session runner requires codexRunResources");
+		assert(host.resourceTids !is null, "Task session runner requires resourceTids");
 		host_ = host;
 		version (unittest)
 		{
@@ -1589,20 +1589,24 @@ class TaskSessionRunner
 		}
 		auto binding = new RunHostBinding(host);
 		runHosts_[owner] = binding;
-		foreach (tid; host_.codexRunResources(owner))
-			associateResource(owner, tid, binding);
+		foreach (tid; host_.resourceTids(owner))
+		{
+			auto task = requireTask(tid, "Native run association requires a row");
+			if (runStateFromOwnerHost(task.resource.kind))
+				associateResource(owner, task, binding);
+		}
 	}
 
 	void associateResource(int owner, int tid)
 	{
 		if (auto binding = owner in runHosts_)
-			associateResource(owner, tid, *binding);
+			associateResource(owner, requireTask(tid, "Native run association requires a row"), *binding);
 	}
 
-	private void associateResource(int owner, int tid, RunHostBinding binding)
+	private void associateResource(int owner, const TaskData* task, RunHostBinding binding)
 	{
-		auto task = requireTask(tid, "Native run association requires a row");
-		assert(task.resource.kind == TaskResourceKind.codex_thread && tid !in binding.watches);
+		auto tid = task.tid;
+		assert(runStateFromOwnerHost(task.resource.kind) && tid !in binding.watches);
 		bool registered;
 		auto watch = binding.host.watch(task.resource.id, (NativeRunView view) {
 			auto current = runHosts_.get(owner, null);
@@ -1636,7 +1640,7 @@ class TaskSessionRunner
 			}
 			return;
 		}
-		if (task.resource.kind == TaskResourceKind.codex_thread)
+		if (runStateFromOwnerHost(task.resource.kind))
 			if (auto binding = ownerTid(task, host_.getTask) in runHosts_)
 				if (auto watch = tid in binding.watches)
 				{
@@ -1647,8 +1651,8 @@ class TaskSessionRunner
 
 	Promise!void interruptResource(int tid)
 	{
-		auto task = requireTask(tid, "Codex interrupt requires a child task");
-		assert(task.resource.kind == TaskResourceKind.codex_thread && task.isRunning(false));
+		auto task = requireTask(tid, "Native run interrupt requires a child task");
+		assert(runStateFromOwnerHost(task.resource.kind) && task.isRunning(false));
 		return runHosts_[ownerTid(*task, host_.getTask)].host.interruptThread(task.resource.id);
 	}
 
@@ -2273,9 +2277,12 @@ public:
 		if (task.historyOperations > 0)
 			return "Fork or undo is in progress";
 		// Codex virtual forks lease their own history and use the owner's transport.
-		foreach (resourceTid; host_.codexRunResources(tid))
-			if (requireTask(resourceTid, "Codex resource requires a task").historyOperations > 0)
+		foreach (resourceTid; host_.resourceTids(tid))
+		{
+			auto resource = requireTask(resourceTid, "Indexed resource requires a task");
+			if (resource.resource.kind == TaskResourceKind.codex_thread && resource.historyOperations > 0)
 				return "Fork or undo is in progress";
+		}
 		if (nativeHistorySourceOperationInProgress(tid))
 			return "Fork source operation is in progress";
 		if (task.turns.submissionPending
@@ -9802,7 +9809,7 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 	child.history.reset(Watermark.driverServed());
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid == childTid ? &child : &ownerTask,
-		codexRunResources: (int) => [child.tid],
+		resourceTids: (int) => [child.tid],
 		applyNativeRun: (int, NativeRunView view) { child.resourceNativeRun = view; },
 		shuttingDown: () => false,
 		appendResourceEvent: (int, TranslatedEvent) {},
@@ -10002,7 +10009,7 @@ unittest
 	int[] snapshots;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid == owner.tid ? &owner : &child,
-		codexRunResources: (int) => cast(int[]) null,
+		resourceTids: (int) => cast(int[]) null,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
@@ -10271,7 +10278,7 @@ unittest
 	int[] pauseUpdates;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid == owner.tid ? &owner : &resource,
-		codexRunResources: (int tid) => tid == owner.tid ? [resource.tid] : null,
+		resourceTids: (int tid) => tid == owner.tid ? [resource.tid] : null,
 		pauseUnavailableReason: () => cast(string) null,
 		persistTaskPaused: (int tid, bool paused) {
 			assert(tid == owner.tid && paused);

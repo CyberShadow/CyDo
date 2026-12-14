@@ -1864,7 +1864,7 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
 		closeToolCalls: (int tid) {},
@@ -1949,7 +1949,7 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
 		discoverResource: &app.taskResources.discoverLive,
@@ -2025,7 +2025,7 @@ unittest
 	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2071,7 +2071,7 @@ unittest
 	assert(owner == f.ownerTid);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.taskResources.discoverLive,
@@ -2144,7 +2144,7 @@ unittest
 	auto profile = NativeHistoryProfile(AgentDriver.codex, root);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: &app.taskAgent,
 		currentConfig: () => &app.runtimeState.testConfig(),
@@ -2277,7 +2277,7 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
 		discoverResource: &app.taskResources.discoverLive,
@@ -2357,7 +2357,7 @@ unittest
 		makeCodexResourceOwnerForTest!CodexResourceOwnerForTest(owner, app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.taskResources.discoverLive,
@@ -2426,7 +2426,7 @@ unittest
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.taskResources.discoverLive,
@@ -2487,7 +2487,7 @@ unittest
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.taskResources.codexRunTids,
+		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		closeToolCalls: (int) {},

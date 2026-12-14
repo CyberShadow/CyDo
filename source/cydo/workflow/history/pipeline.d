@@ -39,7 +39,7 @@ import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.user_event : UserEventInput;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
+import cydo.domain.tasks.model : PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, runStateFromOwnerHost, watermarkFromPath;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
@@ -1735,7 +1735,7 @@ class HistoryEventPipeline
 		ResourceRunUpdate update;
 		if (task !is null)
 			update.tail = task.history.resourceTail;
-		assert(discovery.resource.kind != TaskResourceKind.codex_thread);
+		assert(!runStateFromOwnerHost(discovery.resource.kind));
 		if (discovery.runId.length)
 			update.invalidate = update.tail.observe(discovery.runId, discovery.runState).invalidate;
 		else

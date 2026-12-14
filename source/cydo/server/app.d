@@ -894,7 +894,7 @@ class App
 			},
 			appendTaskEvent: &historyPipeline.appendTaskEvent,
 			discoverResource: &taskResources.discoverLive,
-			codexRunResources: &taskResources.codexRunTids,
+			resourceTids: &taskResources.tids,
 			applyNativeRun: &taskResources.applyNativeRun,
 			resourceHistoryStale: &historyPipeline.resourceHistoryStale,
 			appendResourceRows: &taskResources.routeMirrorRows,
@@ -2702,7 +2702,7 @@ class App
 			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
 		}
 
-		if (task.resource.kind == TaskResourceKind.codex_thread)
+		if (runStateFromOwnerHost(task.resource.kind))
 		{
 			taskSessionRunner.interruptResource(tid).then(() {}, &reportError).ignoreResult();
 		}

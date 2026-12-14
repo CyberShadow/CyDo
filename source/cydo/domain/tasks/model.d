@@ -2482,6 +2482,20 @@ int ownerTid(scope const ref TaskData task, scope TaskData* delegate(int) lookup
 	return current.tid;
 }
 
+bool runStateFromOwnerHost(TaskResourceKind kind) pure
+{
+	final switch (kind)
+	{
+	case TaskResourceKind.codex_thread:
+		return true;
+	case TaskResourceKind.whole_session:
+	case TaskResourceKind.claude_subagent:
+	case TaskResourceKind.claude_pre_undo:
+	case TaskResourceKind.copilot_subagent:
+		return false;
+	}
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -2494,7 +2508,7 @@ struct TaskData
 
 	bool isRunning(bool sessionAlive) const pure
 	{
-		if (resource.kind == TaskResourceKind.codex_thread)
+		if (runStateFromOwnerHost(resource.kind))
 			return resourceNativeRun.running;
 		return resource.isVirtual ? resourceRunState == ResourceRunState.running : sessionAlive;
 	}
@@ -4202,4 +4216,14 @@ unittest
     seq = history.appendLive(reply, null, base);
     assert(seq == 1 && !history.baseAt(seq).echoPending);
     assert(history.baseAt(seq).confirmed.length == 0);
+}
+
+@("Only Codex threads get run state from the owner host")
+unittest
+{
+	assert(runStateFromOwnerHost(TaskResourceKind.codex_thread));
+	assert(!runStateFromOwnerHost(TaskResourceKind.whole_session));
+	assert(!runStateFromOwnerHost(TaskResourceKind.claude_subagent));
+	assert(!runStateFromOwnerHost(TaskResourceKind.claude_pre_undo));
+	assert(!runStateFromOwnerHost(TaskResourceKind.copilot_subagent));
 }

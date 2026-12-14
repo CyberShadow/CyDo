@@ -7,7 +7,7 @@ import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskHistoryRes
 	TaskHistoryResolutionKind, TaskResource;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, ownerTid, resourceIdentity;
+import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, ownerTid, runStateFromOwnerHost, resourceIdentity;
 import cydo.protocol : TaskResourceKind, TaskStatus, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.server.task_list : TaskList;
@@ -340,7 +340,7 @@ final class TaskResources
 				}
 				auto existingTid = indexed(resource);
 				HistoryEventPipeline.ResourceRunUpdate run;
-				if (resource.kind == TaskResourceKind.codex_thread)
+				if (runStateFromOwnerHost(resource.kind))
 					assert(discovery.runState == ResourceRunState.unknown);
 				else
 					run = host.historyPipeline().prepareResourceRun(
@@ -397,7 +397,7 @@ final class TaskResources
 			task.resourceDirectInput = discovery.directInput;
 			task.resourceHistoryByteLimit = discovery.historyByteLimit;
 			task.resourceMarkerAbsent = false;
-			if (resource.kind != TaskResourceKind.codex_thread)
+			if (!runStateFromOwnerHost(resource.kind))
 				host.historyPipeline().applyResourceRun(tid, row.run);
 			else if (row.created)
 				host.taskSessionRunner().associateResource(owner, tid);
@@ -417,20 +417,10 @@ final class TaskResources
 		return tids;
 	}
 
-	int[] codexRunTids(int owner)
-	{
-		int[] tids;
-		if (auto resources = owner in byOwner)
-			foreach (resource, tid; *resources)
-				if (resource.kind == TaskResourceKind.codex_thread)
-					tids ~= tid;
-		return tids;
-	}
-
 	void applyNativeRun(int tid, NativeRunView view)
 	{
 		auto task = &this.task(tid);
-		assert(task.resource.kind == TaskResourceKind.codex_thread);
+		assert(runStateFromOwnerHost(task.resource.kind));
 		if (task.resourceNativeRun == view)
 			return;
 		task.resourceNativeRun = view;
@@ -467,7 +457,7 @@ final class TaskResources
 	{
 		if (auto resources = owner in byOwner)
 			foreach (resource, tid; *resources)
-				if (resource.kind != TaskResourceKind.codex_thread)
+				if (!runStateFromOwnerHost(resource.kind))
 					host.historyPipeline().deliverResourceRun(tid);
 	}
 
@@ -475,7 +465,7 @@ final class TaskResources
 	{
 		if (auto resources = owner in byOwner)
 			foreach (resource, tid; *resources)
-				if (resource.kind != TaskResourceKind.codex_thread)
+				if (!runStateFromOwnerHost(resource.kind))
 					host.historyPipeline().releaseResourceRun(tid);
 	}
 
