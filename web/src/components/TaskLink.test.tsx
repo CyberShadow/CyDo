@@ -143,6 +143,16 @@ describe("TaskLink", () => {
     expect(anchor.querySelector(".task-link-status")).toBeNull();
   });
 
+  it("uses the fallback label and tooltip for a known task with an empty title", () => {
+    const { root } = mountChip(makeTaskState(7, true, false, ""));
+    const anchor = root.querySelector<HTMLAnchorElement>("a.task-link-chip")!;
+
+    expect(anchor.querySelector(".task-link-title")?.textContent).toBe(
+      "Task #7",
+    );
+    expect(anchor.title).toBe("Task #7");
+  });
+
   it("updates a missing link when its tid is published, cleared, and reused", async () => {
     const { root, publish, clear } = mountChip();
     const linkTitle = () => root.querySelector(".task-link-title")?.textContent;

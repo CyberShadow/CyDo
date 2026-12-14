@@ -114,7 +114,7 @@ export function TaskLink({
 }) {
   const { getTaskHref, taskTypes } = useTaskRoutes();
   const task = useTidProjection(tid, linkView);
-  const title = titleOverride ?? task?.title ?? `Task #${tid}`;
+  const title = titleOverride || task?.title || `Task #${tid}`;
   return (
     <a
       class={`task-link task-link-${layout}${task?.tint ?? ""}`}
