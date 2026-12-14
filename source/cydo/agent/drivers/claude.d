@@ -2326,7 +2326,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		if (mcpConfigPath !is null)
 			claudeArgs ~= ["--mcp-config", mcpConfigPath];
 
-		if (resumeSessionId !is null)
+		if (resumeSessionId.length > 0)
 			claudeArgs ~= ["--resume", resumeSessionId];
 
 		if (config.model.length > 0)
@@ -2371,6 +2371,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		assert(effortIdx >= 0 && bothArgs[effortIdx + 1] == "xhigh");
 
 		assert(args[0] == "claude");
+	}
+
+	unittest
+	{
+		import std.algorithm : canFind;
+
+		assert(!buildSessionArgs("claude", "", null, SessionConfig.init)
+			.canFind("--resume"));
 	}
 
 	unittest
@@ -2760,7 +2768,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	{
 		enforce(sessionId.length > 0,
 			"Claude session initialization did not provide a native session ID");
-		enforce(resumeSessionId_ is null || sessionId == resumeSessionId_,
+		enforce(resumeSessionId_.length == 0 || sessionId == resumeSessionId_,
 			"Claude resumed under a different native session ID");
 		enforce(preInitMirrorSessionId_ is null || sessionId == preInitMirrorSessionId_,
 			"Claude session init disagrees with the pre-init transcript mirror session ID");
@@ -3604,7 +3612,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				return;
 			}
 			notifyNativeSessionStarted(init.session_id, init.cwd);
-			if (resumeSessionId_ !is null)
+			if (resumeSessionId_.length > 0)
 				notifyNativeSessionPersisted();
 			settleStartupEnding();
 			resolveRewindSupport(init.claude_code_version);
@@ -3893,7 +3901,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 
 		auto sessionId = nativeSessionId_ !is null ? nativeSessionId_ : resumeSessionId_;
-		const freshBeforeInit = sessionId is null;
+		const freshBeforeInit = sessionId.length == 0;
 		auto frame = jsonParse!Frame(rawLine);
 		enforce(frame.type.json.startsWith('"'), "Claude transcript mirror type must be a string");
 		enforce(frame.filePath.json.startsWith('"'), "Claude transcript mirror filePath must be a string");
@@ -3969,7 +3977,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			// would be silently skipped by the attach baseline.
 			enforce(nativeSessionId_ !is null || uuid.length == 0,
 				"Claude transcript mirror carried a conversation row before session init");
-			enforce(!freshBeforeInit || row.sessionId is null || row.sessionId == sessionId,
+			enforce(!freshBeforeInit || row.sessionId.length == 0 || row.sessionId == sessionId,
 				"Claude pre-init transcript mirror row belongs to another session");
 			switch (row.type)
 			{
@@ -9727,7 +9735,7 @@ private string normalizeTurnResult(string rawLine, out string credentialExpiry)
 	ev.api_error_code     = raw.api_error_code;
 	ev.startup_failure_reason = raw.startup_failure_reason;
 	ev.invalid_config_file = raw.invalid_config_file;
-	if (raw.deferred_tool_use.id !is null)
+	if (raw.deferred_tool_use.id.length > 0)
 		ev.deferred_tool_use = DeferredToolUse(raw.deferred_tool_use.id,
 			raw.deferred_tool_use.name, raw.deferred_tool_use.input);
 	ev.end_reason         = raw.stopped_by_permission_check
@@ -9910,14 +9918,19 @@ unittest
 unittest
 {
 	enum deferredTool = `{"id":"toolu_deferred","name":"Bash","input":{"command":"pwd"}}`;
-	auto translated = normalizeTurnResult(`{"type":"result","subtype":"error_during_execution",`
+	enum resultPrefix = `{"type":"result","subtype":"error_during_execution",`
 		~ `"is_error":true,"num_turns":1,"duration_ms":5,"total_cost_usd":0,`
 		~ `"terminal_reason":"tool_deferred","stopped_by_permission_check":true,`
-		~ `"deferred_tool_use":` ~ deferredTool ~ "}");
+		~ `"deferred_tool_use":`;
+	auto translated = normalizeTurnResult(resultPrefix ~ deferredTool ~ "}");
 	auto event = parseJSON(translated);
 	assert(event["type"].str == "turn/result", translated);
 	assert(event["end_reason"].str == "auto_mode_stopped", translated);
 	assert(event["deferred_tool_use"] == parseJSON(deferredTool), translated);
+
+	translated = normalizeTurnResult(resultPrefix
+		~ `{"id":"","name":"Bash","input":{"command":"pwd"}}}`);
+	assert("deferred_tool_use" !in parseJSON(translated).object, translated);
 }
 
 unittest
