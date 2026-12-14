@@ -1911,6 +1911,7 @@
               root = ./.;
               fileset = lib.fileset.unions [
                 (lib.fileset.fileFilter (f: f.hasExt "d") ./source)
+                (lib.fileset.fileFilter (f: f.hasExt "d") ./tools)
                 ./scripts/layering
               ];
             };

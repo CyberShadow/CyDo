@@ -200,6 +200,17 @@ Single-threaded async event loop (`ae.net.asockets.socketManager`). Serves HTTP 
 Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.sys.database`, `ae.utils.json`.
 
 **Backend layering.** The rules live in `scripts/layering/layers.txt`.
+Import ae JSON parsing only through `cydo.foundation.json`, whose const input
+makes retained strings own their bytes.
+Use unrenamed selective imports for `ae.utils.jsonrpc`, `ae.net.jsonrpc`
+and its submodules, and `ae.net.http.responseex`. Use the wrapper to parse
+JSON-RPC instead of ae's borrowing request and response helpers.
+The checker guards against accidental use of borrowing parsers. Accepted
+limits include computed mixins, targets split across strings, and deliberate
+circumvention through `__traits(parent, ...)`, template-origin recovery from
+wrapper aliases, deprecated qualified lookup after whole or static ae imports,
+or whole or renamed imports of other ae modules with private serialization
+imports.
 Never add allowlist entries. Delete resolved entries and downgrade `prod`
 to `test` when only unittest imports remain. Move a needed declaration down,
 or move a test up to the lowest component that can import all its dependencies.

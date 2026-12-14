@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Unicode categories approximate D UniversalAlpha in both source and config.
@@ -71,52 +71,67 @@ function triviaEnd(source, start) {
   return offset < end && word.exec(source)?.[0] === "line" ? end : start;
 }
 
+const moduleNameSyntax = new RegExp("^" + moduleName + "$", "u");
 const identifierSyntax = new RegExp("^" + identifier + "$", "u");
+
+function isToolSource(path) {
+  return path.startsWith("tools/");
+}
 
 function parseImport(tokens, index, literal = false) {
   const at = (index) => tokens[index]?.value;
   const targets = [];
   let end = index + 1;
   do {
-    if (at(end + 1) === "=" && identifierSyntax.test(at(end) ?? "")) end += 2;
-    if (!identifierSyntax.test(at(end) ?? "")) return undefined;
+    const renamed = at(end + 1) === "=" && identifierSyntax.test(at(end) ?? "");
+    if (renamed) end += 2;
+    if (!identifierSyntax.test(at(end) ?? "")) {
+      if (literal) break;
+      return undefined;
+    }
     let target = at(end++);
-    // A mixin can supply the rest of the module name or declaration later.
-    if (literal && target === "cydo") return { targets: [target], end };
     while (at(end) === ".") {
-      if (!identifierSyntax.test(at(end + 1) ?? "")) return undefined;
+      if (!identifierSyntax.test(at(end + 1) ?? "")) {
+        if (literal) break;
+        return undefined;
+      }
       target += "." + at(end + 1);
       end += 2;
     }
-    targets.push(target);
+    targets.push({ target, selective: !renamed && at(end) === ":" });
     if (at(end) !== ",") break;
     end++;
   } while (true);
 
-  if (at(end) === ":") {
+  if (at(end) === ":" && targets.length) {
+    const symbols = [];
+    targets.at(-1).symbols = symbols;
     do {
       end++;
-      if (!identifierSyntax.test(at(end) ?? "")) return undefined;
-      end++;
-      if (at(end) === "=") {
-        end++;
-        if (!identifierSyntax.test(at(end) ?? "")) return undefined;
-        end++;
+      if (at(end + 1) === "=" && identifierSyntax.test(at(end) ?? "")) end += 2;
+      if (!identifierSyntax.test(at(end) ?? "")) {
+        if (literal) break;
+        return undefined;
       }
+      symbols.push(at(end++));
     } while (at(end) === ",");
   }
+
+  // A mixin can supply the rest of the import declaration later.
+  if (literal) return { targets, end };
   if (at(end) === ";") return { targets, end: end + 1 };
 }
 
-// This heuristic needs an import declaration with a literal cydo target in one
+// This heuristic needs an import declaration with a literal target in one
 // payload. Runtime format substitutions and concatenated pieces can hide it.
-function checkLiteralImports(path, line, tokens) {
+function checkLiteralImports(path, line, tokens, literalImports) {
   for (const [index, token] of tokens.entries()) {
     if (token.value !== "import") continue;
     const declaration = parseImport(tokens, index, true);
-    if (declaration?.targets.includes("cydo")) {
+    if (!isToolSource(path) && declaration.targets.some(({ target }) => target === "cydo" || target.startsWith("cydo."))) {
       throw new Error(path + ":" + line + ": layering: literal contains an internal import");
     }
+    for (const site of declaration.targets) literalImports.push({ ...site, line });
   }
 }
 
@@ -133,7 +148,7 @@ function decodeQuotedText(text) {
     });
 }
 
-function tokenize(path, source, firstLine = 1) {
+function tokenize(path, source, literalImports, firstLine = 1) {
   const lineEnding = new RegExp(endOfLine.source, "y");
   let offset = 0;
   let line = firstLine;
@@ -172,7 +187,7 @@ function tokenize(path, source, firstLine = 1) {
         if (depth) payload.push(token);
       }
       if (depth) throw new LexError(path + ":" + startLine + ": unterminated token string");
-      checkLiteralImports(path, startLine, payload);
+      checkLiteralImports(path, startLine, payload, literalImports);
       return { value: "<literal>", line: startLine };
     } else if (pair === 'q"') {
       const open = String.fromCodePoint(source.codePointAt(start + 2));
@@ -213,7 +228,7 @@ function tokenize(path, source, firstLine = 1) {
     if (literal !== undefined) {
       // Ordinary strings may contain prose. Token strings above must lex as D.
       try {
-        checkLiteralImports(path, startLine, tokenize(path, literal, startLine));
+        checkLiteralImports(path, startLine, tokenize(path, literal, literalImports, startLine), literalImports);
       } catch (error) {
         if (!(error instanceof LexError)) throw error;
       }
@@ -251,9 +266,11 @@ const statementHeaders = new Set(["for", "foreach", "foreach_reverse", "scope",
   "switch", "synchronized", "while", "with"]);
 
 export function scanSource(path, source) {
-  const tokens = tokenize(path, source);
+  const literalImports = [];
+  const tokens = tokenize(path, source, literalImports);
   const at = (index) => tokens[index]?.value;
   const imports = [];
+  const externalImports = [];
 
   function fail(index, message) {
     throw new Error(path + ":" + (tokens[index] ?? tokens.at(-1)).line + ": layering: " + message);
@@ -425,19 +442,27 @@ export function scanSource(path, source) {
     const kind = test ? "test" : "prod";
     const declaration = parseImport(tokens, index);
     if (!declaration) fail(index, "invalid import declaration");
-    for (const target of declaration.targets) {
-      if (target.startsWith("cydo.")) imports.push({ target, line, kind });
+    for (const site of declaration.targets) {
+      if (site.target.startsWith("cydo.")) imports.push({ target: site.target, line, kind });
+      else externalImports.push({ ...site, line, kind });
     }
     return declaration.end;
   }
 
-  const moduleIndex = attributesEnd(0, false);
-  const moduleEnd = tokens.findIndex(({ value }, index) => index > moduleIndex && value === ";");
-  if (at(moduleIndex) !== "module" || moduleEnd < 0) throw new Error(path + ": missing module declaration");
-  const name = tokens.slice(moduleIndex + 1, moduleEnd).map(({ value }) => value).join("");
-  const end = items(moduleEnd + 1, false);
+  const moduleIndex = isToolSource(path) ? 0 : attributesEnd(0, false);
+  let name = basename(path, ".d");
+  let start = 0;
+  if (at(moduleIndex) === "module") {
+    const moduleEnd = tokens.findIndex(({ value }, index) => index > moduleIndex && value === ";");
+    if (moduleEnd < 0) throw new Error(path + ": missing module declaration");
+    name = tokens.slice(moduleIndex + 1, moduleEnd).map(({ value }) => value).join("");
+    start = moduleEnd + 1;
+  } else if (!isToolSource(path)) {
+    throw new Error(path + ": missing module declaration");
+  }
+  const end = items(start, false);
   if (end < tokens.length) fail(end, "unbalanced }");
-  return { name, path, imports };
+  return { name, path, imports, externalImports, literalImports };
 }
 
 function configLines(text) {
@@ -447,39 +472,75 @@ function configLines(text) {
   });
 }
 
+function modulePatterns(text, line) {
+  return text.split(/\s+/).map((pattern) => {
+    if (!patternSyntax.test(pattern)) {
+      throw new Error("scripts/layering/layers.txt:" + line + ": invalid pattern " + pattern);
+    }
+    return { pattern, prefix: pattern.replace(/\*$/, ""), wildcard: pattern.endsWith("*"), line };
+  });
+}
+
+function matchesPattern(name, { prefix, wildcard }) {
+  return wildcard ? name.startsWith(prefix) : name === prefix;
+}
+
 function placeModules(modules, text) {
   const layers = [];
   const patterns = [];
+  const restrictions = [];
+  const restrictedSymbols = new Map();
   for (const { value, line } of configLines(text)) {
     const header = /^layer ([\w-]+)$/.exec(value);
     if (header) {
       layers.push(header[1]);
       continue;
     }
+    const symbolRestriction = /^restrict-symbols\s+([^:]+):\s+(.+)$/.exec(value);
+    if (symbolRestriction) {
+      const targets = symbolRestriction[1].trim().split(/\s+/);
+      const symbols = symbolRestriction[2].trim().split(/\s+/);
+      if (targets.some((target) => !moduleNameSyntax.test(target)) ||
+          symbols.some((symbol) => !identifierSyntax.test(symbol))) {
+        throw new Error("scripts/layering/layers.txt:" + line + ": invalid restricted symbol rule");
+      }
+      for (const target of targets) {
+        const denied = restrictedSymbols.get(target) ?? new Set();
+        for (const symbol of symbols) denied.add(symbol);
+        restrictedSymbols.set(target, denied);
+      }
+      continue;
+    }
+    const restriction = /^(restrict|restrict-selective)\s+(\S+(?:\s+\S+)*):\s+(\S+(?:\s+\S+)*)$/.exec(value);
+    if (restriction) {
+      const allowed = modulePatterns(restriction[3], line);
+      if (allowed.some(({ prefix }) => !prefix.startsWith("cydo."))) {
+        throw new Error("scripts/layering/layers.txt:" + line + ": expected cydo module patterns after restrict colon");
+      }
+      restrictions.push({
+        targets: modulePatterns(restriction[2], line),
+        allowed,
+        selectiveOnly: restriction[1] === "restrict-selective",
+      });
+      continue;
+    }
     const component = /^([\w-]+):\s+(\S+(?:\s+\S+)*)$/.exec(value);
     if (!component || !layers.length) {
       throw new Error("scripts/layering/layers.txt:" + line + ": invalid rule");
     }
-    for (const pattern of component[2].split(/\s+/)) {
-      if (!patternSyntax.test(pattern)) {
-        throw new Error("scripts/layering/layers.txt:" + line + ": invalid pattern " + pattern);
-      }
+    for (const pattern of modulePatterns(component[2], line)) {
       patterns.push({
-        pattern,
-        prefix: pattern.replace(/\*$/, ""),
-        wildcard: pattern.endsWith("*"),
+        ...pattern,
         rank: layers.length - 1,
         component: layers.at(-1) + "/" + component[1],
-        line,
       });
     }
   }
   const matched = new Set();
   const placement = new Map();
   for (const { name, path } of modules) {
-    const matches = patterns.filter(({ prefix, wildcard }) =>
-      wildcard ? name.startsWith(prefix) : name === prefix,
-    );
+    if (isToolSource(path)) continue;
+    const matches = patterns.filter((pattern) => matchesPattern(name, pattern));
     if (!matches.length) throw new Error(path + ": unplaced module " + name);
     for (const match of matches) matched.add(match);
     matches.sort((a, b) => b.prefix.length - a.prefix.length);
@@ -495,7 +556,7 @@ function placeModules(modules, text) {
       throw new Error("scripts/layering/layers.txt:" + rule.line + ": unmatched pattern " + rule.pattern);
     }
   }
-  return { layers, placement };
+  return { layers, placement, restrictions, restrictedSymbols };
 }
 
 function allowedTargets(layer, layers) {
@@ -505,7 +566,7 @@ function allowedTargets(layer, layers) {
 }
 
 export function checkLayering(modules, layersText, allowlistText) {
-  const { layers, placement } = placeModules(modules, layersText);
+  const { layers, placement, restrictions, restrictedSymbols } = placeModules(modules, layersText);
   const entries = new Map();
   for (const { value, line } of configLines(allowlistText)) {
     const entry = entrySyntax.exec(value);
@@ -519,7 +580,40 @@ export function checkLayering(modules, layersText, allowlistText) {
   const diagnostics = [];
   let newViolations = 0;
   let staleEntries = 0;
-  for (const { name, path, imports } of modules) {
+  const matchedRestrictions = new Set();
+  for (const { name, path, imports, externalImports, literalImports } of modules) {
+    for (const { target, line, symbols } of [...externalImports, ...literalImports]) {
+      const denied = restrictedSymbols.get(target);
+      if (!denied || !symbols) continue;
+      for (const symbol of symbols) {
+        if (!denied.has(symbol)) continue;
+        diagnostics.push(path + ":" + line + ": layering: " + name + " imports restricted symbol " +
+          symbol + " from " + target);
+        newViolations++;
+      }
+    }
+    for (const { targets, allowed, selectiveOnly } of restrictions) {
+      const permitted = !isToolSource(path) && allowed.some((pattern) => matchesPattern(name, pattern));
+      for (const { target, line, selective } of externalImports) {
+        const matches = targets.filter((pattern) => matchesPattern(target, pattern));
+        if (!matches.length) continue;
+        for (const match of matches) matchedRestrictions.add(match);
+        if (permitted || (selectiveOnly && selective)) continue;
+        diagnostics.push(path + ":" + line + ": layering: " + name + " imports " + target +
+          ", which " + (selectiveOnly ? "requires an unrenamed selective import outside " : "only ") +
+          allowed.map(({ pattern }) => pattern).join(", ") + (selectiveOnly ? "" : " may import"));
+        newViolations++;
+      }
+      for (const { target, line, selective } of literalImports) {
+        const matches = targets.filter((pattern) => matchesPattern(target, pattern));
+        if (!matches.length) continue;
+        for (const match of matches) matchedRestrictions.add(match);
+        if (selectiveOnly && (permitted || selective)) continue;
+        diagnostics.push(path + ":" + line + ": layering: literal contains a restricted import of " + target);
+        newViolations++;
+      }
+    }
+    if (isToolSource(path)) continue;
     const from = placement.get(name);
     for (const { target, line, kind } of imports) {
       const to = placement.get(target);
@@ -543,6 +637,13 @@ export function checkLayering(modules, layersText, allowlistText) {
         fix,
       ].join("\n"));
       newViolations++;
+    }
+  }
+  for (const { targets } of restrictions) {
+    for (const rule of targets) {
+      if (matchedRestrictions.has(rule)) continue;
+      diagnostics.push("scripts/layering/layers.txt:" + rule.line + ": layering: unmatched restrict pattern " + rule.pattern);
+      staleEntries++;
     }
   }
   for (const [edge, { kind, line }] of entries) {
@@ -571,7 +672,7 @@ export function checkAppRatchet(source, ratchetText) {
   const maxLines = Number(limits[1]);
   const maxSeams = Number(limits[2]);
   const diagnostics = [];
-  const tokens = tokenize(appPath, source);
+  const tokens = tokenize(appPath, source, []);
   const report = (line, message) => diagnostics.push(appPath + ":" + line + ": layering: " + message);
   let seams = 0;
   for (const [index, { value, line }] of tokens.entries()) {
@@ -613,7 +714,9 @@ function main(args) {
   const appDiagnostics = args.length === 0
     ? checkAppRatchet(readFileSync(appPath, "utf8"), readFileSync(appRatchetPath, "utf8"))
     : [];
-  const modules = Array.from(sourceFiles("source"), (path) => scanSource(path, readFileSync(path, "utf8")));
+  const modules = ["source", "tools"].flatMap((directory) =>
+    Array.from(sourceFiles(directory), (path) => scanSource(path, readFileSync(path, "utf8"))),
+  );
   const layersText = readFileSync("scripts/layering/layers.txt", "utf8");
   if (args.length === 2 && args[0] === "--explain") {
     const { layers, placement } = placeModules(modules, layersText);

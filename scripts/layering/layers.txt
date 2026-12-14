@@ -99,3 +99,12 @@ layer base
 
 layer json
   json: cydo.foundation.json
+
+# Keep ae JSON parsing behind the CyDo wrapper.
+restrict ae.utils.json ae.utils.serialization*: cydo.foundation.json
+
+# Bind individual symbols from ae modules that privately import JSON parsing.
+restrict-selective ae.utils.jsonrpc ae.net.jsonrpc* ae.net.http.responseex: cydo.foundation.json
+
+# Both modules export parsers that borrow from immutable input.
+restrict-symbols ae.utils.jsonrpc ae.net.jsonrpc: parseRequest parseRequests parseResponse parseResponses

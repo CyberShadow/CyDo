@@ -13,24 +13,29 @@ const ignored = [
   ["block comment", "/* import cydo.decoy; */"],
   ["nested comment", "/+ /+ import cydo.inner; +/ import cydo.decoy; +/"],
   ["escaped string", 'enum text = "escaped \\"; import std.decoy;";'],
-  ["backtick string", "enum text = `import std.decoy;`;"],
-  ["raw string", 'enum text = r"import std.decoy;";'],
-  ["parenthesis string", 'enum text = q"(() import std.decoy;)";'],
-  ["bracket string", 'enum text = q"[[] import std.decoy;]";'],
-  ["brace string", 'enum text = q"{{} import std.decoy;}";'],
-  ["angle string", 'enum text = q"<<> import std.decoy;>";'],
-  ["heredoc", 'enum text = q"END\nimport std.decoy;\nEND";'],
-  ["token string", "enum text = q{ {} import std.decoy; };"],
+  ["backtick string", "enum text = `import std.decoy;`;", true],
+  ["raw string", 'enum text = r"import std.decoy;";', true],
+  ["parenthesis string", 'enum text = q"(() import std.decoy;)";', true],
+  ["bracket string", 'enum text = q"[[] import std.decoy;]";', true],
+  ["brace string", 'enum text = q"{{} import std.decoy;}";', true],
+  ["angle string", 'enum text = q"<<> import std.decoy;>";', true],
+  ["heredoc", 'enum text = q"END\nimport std.decoy;\nEND";', true],
+  ["token string", "enum text = q{ {} import std.decoy; };", true],
   ["character literal", "enum brace = '{';"],
 ];
 
-for (const [description, fragment] of ignored) {
+for (const [description, fragment, containsLiteralImport] of ignored) {
   test(`masks a ${description} and preserves source line numbers`, () => {
     const source = `module cydo.base.worker;\n${fragment}\nimport cydo.base.real;`;
+    const literalImports = containsLiteralImport
+      ? [{ target: "std.decoy", selective: false, line: 2 }]
+      : [];
     assert.deepEqual(scanSource(workerPath, source), {
       name: "cydo.base.worker",
       path: workerPath,
       imports: [{ target: "cydo.base.real", line: fragment.split("\n").length + 2, kind: "prod" }],
+      externalImports: [],
+      literalImports,
     });
   });
 }
@@ -92,6 +97,88 @@ function checkUpwardImport(body, allowlist = "") {
     fixture("cydo.server.app"),
   ], layers, allowlist);
 }
+
+const jsonModule = "cydo.foundation.json";
+const restrictedLayers = `layer base
+  worker: cydo.base*
+layer json
+  json: ${jsonModule}
+restrict ae.utils.json ae.utils.serialization*: ${jsonModule}`;
+const jsonWrapper = fixture(jsonModule, "import ae.utils.json, ae.utils.serialization;");
+
+function checkRestrictedImports(body) {
+  return checkLayering([fixture("cydo.base.worker", body), jsonWrapper], restrictedLayers, "");
+}
+
+for (const [description, body, line, targets] of [
+  ["selective", "import ae.utils.json : jsonParse;", 2, ["ae.utils.json"]],
+  ["renamed", "import j = ae.utils.json;", 2, ["ae.utils.json"]],
+  ["static", "static import ae.utils.json;", 2, ["ae.utils.json"]],
+  ["multi-module", "import std.stdio, ae.utils.json, ae.utils.serialization;", 2,
+    ["ae.utils.json", "ae.utils.serialization"]],
+  ["scoped", "void work() {\n  import ae.utils.json;\n}", 3, ["ae.utils.json"]],
+  ["unittest", "unittest {\n  import ae.utils.json;\n}", 3, ["ae.utils.json"]],
+  ["serialization submodule", "import ae.utils.serialization.store;", 2, ["ae.utils.serialization.store"]],
+]) {
+  test(`reports restricted ${description} imports at their source line`, () => {
+    const result = checkRestrictedImports(body);
+    assert.deepEqual(result.diagnostics, targets.map((target) =>
+      `${workerPath}:${line}: layering: cydo.base.worker imports ${target}, which only ${jsonModule} may import`));
+  });
+}
+
+test("allows restricted imports from the JSON wrapper", () => {
+  assert.deepEqual(checkLayering([fixture("cydo.base.worker"), jsonWrapper], restrictedLayers, "").diagnostics, []);
+});
+
+test("ignores unrelated ae imports", () => {
+  assert.deepEqual(checkRestrictedImports("import ae.utils.jsonrpc, ae.net.jsonrpc.codec;").diagnostics, []);
+});
+
+test("reports an unmatched restrict pattern at its config line", () => {
+  const result = checkLayering([
+    fixture("cydo.base.worker"),
+    fixture(jsonModule, "import ae.utils.json;"),
+  ], restrictedLayers, "");
+  assert.deepEqual(result.diagnostics, [
+    "scripts/layering/layers.txt:5: layering: unmatched restrict pattern ae.utils.serialization*",
+  ]);
+});
+
+for (const body of [
+  'mixin(q{ import ae.utils.json : jsonParse; });',
+  'mixin("import ae.utils.json" ~ ";");',
+  'mixin("import ae.utils.json : " ~ "jsonParse;");',
+  'mixin(format!"import ae.utils.json : %s;"(symbol));',
+  'mixin("import j = ae.utils.json" ~ suffix);',
+  'mixin("import std.algorithm, ae.utils.json : " ~ symbol);',
+  'mixin("import ae.utils.json, " ~ nextImport);',
+  'mixin("import ae.utils.serialization." ~ submodule);',
+]) {
+  test("reports a restricted import in " + body, () => {
+    const target = body.includes("serialization") ? "ae.utils.serialization" : "ae.utils.json";
+    const result = checkRestrictedImports("\n" + body);
+    assert.deepEqual(result.diagnostics, [
+      `${workerPath}:3: layering: literal contains a restricted import of ${target}`,
+    ]);
+  });
+}
+
+test("checks restricted imports in tools with an implicit module name", () => {
+  const path = "tools/reference-parity/app.d";
+  const worker = fixture("cydo.base.worker");
+  const tool = scanSource(path, "import cydo.foundation.json : jsonParse;\n");
+  assert.deepEqual(checkLayering([worker, jsonWrapper, tool], restrictedLayers, "").diagnostics, []);
+
+  const importingTool = scanSource(path, [
+    "import ae.utils.json : jsonParse;",
+    'mixin("import ae.utils.serialization.store" ~ ";");',
+  ].join("\n"));
+  assert.deepEqual(checkLayering([worker, jsonWrapper, importingTool], restrictedLayers, "").diagnostics, [
+    `${path}:1: layering: app imports ae.utils.json, which only ${jsonModule} may import`,
+    `${path}:2: layering: literal contains a restricted import of ae.utils.serialization.store`,
+  ]);
+});
 
 test("places modules using the longest matching pattern", () => {
   const result = checkLayering([
@@ -653,4 +740,78 @@ test("rejects a malformed app.d ratchet file", () => {
     () => checkAppRatchet(appSource([]), "max-lines 120\nmax-test-seams five\n"),
     { name: "Error", message: /invalid ratchet/ },
   );
+});
+
+const selectiveLayers = restrictedLayers +
+  "\nrestrict-selective ae.utils.jsonrpc ae.net.jsonrpc* ae.net.http.responseex: " + jsonModule +
+  "\nrestrict-symbols ae.utils.jsonrpc ae.net.jsonrpc: parseRequest parseRequests parseResponse parseResponses";
+const selectiveImports = ["ae.utils.jsonrpc", "ae.net.jsonrpc", "ae.net.jsonrpc.codec", "ae.net.http.responseex"];
+const selectiveFixtures = selectiveImports.map((target) => "import " + target + " : Symbol;").join("\n");
+
+function checkSelectiveImports(body) {
+  return checkLayering([
+    fixture("cydo.base.worker", selectiveFixtures + "\n" + body),
+    jsonWrapper,
+  ], selectiveLayers, "").diagnostics;
+}
+
+test("permits selective RPC imports and renaming individual symbols", () => {
+  const body = selectiveImports.map((target) => "import " + target + " : Alias = Symbol, Other;").join("\n");
+  assert.deepEqual(checkSelectiveImports(body), []);
+});
+
+for (const [description, body, line] of [
+  ["whole-module", "import ae.utils.jsonrpc;", 6],
+  ["static", "static import ae.net.jsonrpc;", 6],
+  ["renamed module", "import rpc = ae.net.jsonrpc.binding;", 6],
+  ["renamed selective", "import rpc = ae.net.jsonrpc.http : Symbol;", 6],
+  ["multi-module", "import std.stdio, ae.net.http.responseex, std.range : empty;", 6],
+  ["scoped", "void work() {\n  import ae.net.jsonrpc.codec;\n}", 7],
+  ["unittest", "unittest {\n  import ae.net.jsonrpc.ndjson;\n}", 7],
+]) {
+  test("requires selective RPC imports for " + description, () => {
+    const target = body.match(/ae\.[\w.]+/)[0];
+    assert.deepEqual(checkSelectiveImports(body), [
+      workerPath + ":" + line + ": layering: cydo.base.worker imports " + target +
+        ", which requires an unrenamed selective import outside " + jsonModule,
+    ]);
+  });
+}
+
+test("allows a selective RPC import in a literal and rejects a module binding", () => {
+  assert.deepEqual(checkSelectiveImports('mixin("import ae.net.jsonrpc : Symbol;");'), []);
+  assert.deepEqual(checkSelectiveImports('mixin("import rpc = ae.net.jsonrpc;");'), [
+    workerPath + ":6: layering: literal contains a restricted import of ae.net.jsonrpc",
+  ]);
+});
+
+for (const target of ["ae.utils.jsonrpc", "ae.net.jsonrpc"]) {
+  for (const symbol of ["parseRequest", "parseRequests", "parseResponse", "parseResponses"]) {
+    test("rejects " + symbol + " from " + target, () => {
+      assert.deepEqual(checkSelectiveImports("import " + target + " : " + symbol + ";"), [
+        workerPath + ":6: layering: cydo.base.worker imports restricted symbol " + symbol + " from " + target,
+      ]);
+    });
+  }
+}
+
+test("reports the imported symbol in a renamed RPC selective binding", () => {
+  assert.deepEqual(checkSelectiveImports(
+    "unittest {\n  import ae.utils.jsonrpc : Req = JsonRpcRequest, P = parseRequest;\n}",
+  ), [
+    workerPath + ":7: layering: cydo.base.worker imports restricted symbol parseRequest from ae.utils.jsonrpc",
+  ]);
+});
+
+test("rejects a borrowing helper imported in a mixin literal", () => {
+  assert.deepEqual(checkSelectiveImports('mixin("import ae.net.jsonrpc : P = parseResponse;");'), [
+    workerPath + ":6: layering: cydo.base.worker imports restricted symbol parseResponse from ae.net.jsonrpc",
+  ]);
+});
+
+test("allows safe RPC symbols and only checks their original names", () => {
+  assert.deepEqual(checkSelectiveImports(
+    "import ae.utils.jsonrpc : parseRequest = JsonRpcRequest, formatBatch;\n" +
+    "import ae.net.jsonrpc : Response = JsonRpcResponse;",
+  ), []);
 });
