@@ -4142,11 +4142,6 @@ class App
 		derivedTextJobs.discardInFlightSuggestions(tid);
 	}
 
-	package(cydo.server) static Watermark historyWatermark(HistoryAccess access)
-	{
-		return access.isDriverServed ? Watermark.driverServed() : watermarkFromPath(access.path);
-	}
-
 	/// Returns true when the reset already emitted a task reload (unavailable
 	/// history), so the caller must not emit a redundant one.
 	package(cydo.server) bool resetHistoryWatermarkAfterExit(int tid)

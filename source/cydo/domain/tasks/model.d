@@ -19,7 +19,7 @@ import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial,
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
-import cydo.agent.contract : HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
+import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
@@ -250,6 +250,11 @@ public:
     @property ulong maxBytes() const pure nothrow @safe @nogc { return bytes_; }
     /// True when reset() will transition into the deferred state.
     @property bool isDeferred() const pure nothrow @safe @nogc { return deferred_; }
+}
+
+Watermark historyWatermark(HistoryAccess access)
+{
+	return access.isDriverServed ? Watermark.driverServed() : watermarkFromPath(access.path);
 }
 
 /// Convenience: snapshot an optional on-disk JSONL into a Watermark.

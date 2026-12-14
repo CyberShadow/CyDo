@@ -1440,7 +1440,7 @@ version (unittest)
 			auto access = HistoryAccess(fileAgent, fileProfile, task.agentSessionId, path);
 			resolution = TaskHistoryResolution.access(access);
 			fixture.resolveHistoryWith((int) => resolution);
-			task.history.reset(App.historyWatermark(access));
+			task.history.reset(historyWatermark(access));
 
 			app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 				getTask: &app.lookupTask,

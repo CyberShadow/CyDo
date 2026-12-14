@@ -968,7 +968,7 @@ unittest
 
 	auto history = &app.tasks[tid].history;
 	assert(history.generation == generation + 1);
-	assert(history.watermark == App.historyWatermark(app.resolveTaskHistory(tid).requireAccess()));
+	assert(history.watermark == historyWatermark(app.resolveTaskHistory(tid).requireAccess()));
 	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
 }
 
@@ -1109,7 +1109,7 @@ unittest
 	auto offers = app.persistence.loadImportableIdentities();
 	assert(offers.length == 1 && offers[0].tid == tid);
 	assert(app.importableScanRecords_[tid].scanGeneration == 1);
-	assert(app.tasks[tid].history.watermark == App.historyWatermark(
+	assert(app.tasks[tid].history.watermark == historyWatermark(
 		app.resolveTaskHistory(tid).requireAccess()));
 	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
 }
