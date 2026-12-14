@@ -2,11 +2,14 @@ module cydo.workflow.history.last_work;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
+import std.datetime.stopwatch : StopWatch;
+import std.logger : errorf, infof;
 import std.typecons : Nullable;
 
 import ae.utils.time.types : AbsTime;
 
-import cydo.agent.contract : Agent;
+import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
+import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.platform.reverse_lines : foreachLineReverse;
 
 Nullable!AbsTime lastWorkRecordTime(Agent agent, string path)
@@ -14,6 +17,60 @@ Nullable!AbsTime lastWorkRecordTime(Agent agent, string path)
 	Nullable!AbsTime result;
 	foreachLineReverse(path, line => (result = agent.workRecordTime(line)).isNull);
 	return result;
+}
+
+/// Fill lastActive for rows persisted before it was recorded at work boundaries.
+/// Logs a summary when it recovered anything.
+void recoverLastActive(
+	scope void delegate(scope void delegate(ref TaskData)) forEachTask,
+	scope TaskHistoryResolution delegate(int tid) resolveHistory,
+	scope void delegate(int tid, long lastActive) persistLastActive)
+{
+	StopWatch sw;
+	sw.start();
+	size_t recovered, scanned;
+	forEachTask((ref TaskData td) {
+		if (td.lastActive != 0)
+			return;
+
+		++recovered;
+		auto resolution = resolveHistory(td.tid);
+		auto lastActive = td.createdAt;
+		final switch (resolution.kind)
+		{
+			case TaskHistoryResolutionKind.access:
+				auto access = resolution.requireAccess();
+				if (!access.isDriverServed)
+				{
+					auto path = access.path;
+					++scanned;
+					Nullable!AbsTime workTime;
+					try
+						workTime = lastWorkRecordTime(access.agent, path);
+					catch (Exception e)
+					{
+						errorf("last_active recovery for task %d failed: %s", td.tid, e.msg);
+						td.lastActive = td.createdAt;
+						return;
+					}
+					if (!workTime.isNull)
+						lastActive = workTime.get.stdTime;
+				}
+				break;
+			case TaskHistoryResolutionKind.noSession:
+				break;
+			case TaskHistoryResolutionKind.orphanAgent:
+			case TaskHistoryResolutionKind.missingResource:
+			case TaskHistoryResolutionKind.unavailable:
+				td.lastActive = td.createdAt;
+				return;
+		}
+		persistLastActive(td.tid, lastActive);
+		td.lastActive = lastActive;
+	});
+	if (recovered != 0)
+		infof("Recovered last_active for %d tasks (%d transcripts scanned) in %d ms",
+			recovered, scanned, sw.peek.total!"msecs");
 }
 
 unittest

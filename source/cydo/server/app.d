@@ -67,7 +67,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 	HistoryEventPipelineHost, LocalUserProvenance;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
-import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, TaskResource, UnavailableHistory, UnavailableHistoryKind;
+import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.runtime.logging : installRobustLogger;
@@ -225,10 +225,7 @@ class App
 		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
-			forEachTask: (scope void delegate(ref TaskData) visit) {
-				foreach (ref td; tasks)
-					visit(td);
-			},
+			forEachTask: &forEachTask,
 			taskAlive: &taskAlive,
 			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
@@ -305,10 +302,7 @@ class App
 			taskPrompts: taskPrompts,
 			persistence: () => &persistence,
 			getTask: tid => &tasks[tid],
-			forEachTask: (scope void delegate(ref TaskData) visit) {
-				foreach (ref td; tasks)
-					visit(td);
-			},
+			forEachTask: &forEachTask,
 			createTask: (workspace, projectPath, agentName, entryPoint) =>
 				createTask(workspace, projectPath, agentName, entryPoint),
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
@@ -370,10 +364,7 @@ class App
 			historyPipeline: () => historyPipeline,
 			taskSessionRunner: () => taskSessionRunner,
 			getTask: &lookupTask,
-			forEachTask: (scope void delegate(ref TaskData) visit) {
-				foreach (ref td; tasks)
-					visit(td);
-			},
+			forEachTask: &forEachTask,
 			putTask: (int tid, TaskData td) { tasks[tid] = move(td); },
 			configureHistoryDriver: &configureHistoryDriver,
 			resolveTaskHistory: &resolveTaskHistory,
@@ -1261,45 +1252,19 @@ class App
 		taskTypeSubscriptions.connectionClosed(ws);
 	}
 
+	private void forEachTask(scope void delegate(ref TaskData) visit)
+	{
+		foreach (ref td; tasks)
+			visit(td);
+	}
+
 	package(cydo.server) void loadPersistedTasks()
 	{
 		// Load persisted tasks (metadata only — history loaded on demand)
 		auto imageMetadata = persistence.loadDraftImageMetadata();
 		foreach (row; persistence.loadTasks())
 		{
-			auto td = TaskData(row.tid, row.workspace, row.projectPath);
-			td.agentSessionId = row.agentSessionId;
-			td.description = row.description;
-			td.firstSubmissionAccepted = row.firstSubmissionAccepted;
-			td.paused = row.paused;
-			td.entryPoint = row.entryPoint;
-			td.taskType = row.taskType;
-			td.agentName = row.agentName;
-			td.parentTid = row.parentTid;
-			if (row.resourceKind.length)
-			{
-				import std.conv : to;
-				td.resource = TaskResource(row.resourceKind.to!TaskResourceKind, row.resourceId);
-				td.resourceToolUseId = row.resourceToolUseId;
-			}
-			td.relationType = row.relationType;
-			td.creatorTid = row.creatorTid;
-			td.worktreeTid = row.worktreeTid;
-			td.taskStartHead = row.taskStartHead;
-			td.title = row.title;
-			td.overrides = jsonParse!TaskOverrides(row.overrides);
-			td.status = parseTaskStatus(row.status);
-			td.archived = row.archived;
-			td.draft = row.draft;
-			td.draftImages = imageMetadata.get(row.tid, null);
-			td.resultText = row.resultText;
-			td.createdAt = row.createdAt;
-			td.lastActive = row.lastActive;
-			td.naggedYieldGates = row.naggedYieldGates;
-			if (row.yielded)
-				td.turns.yield();
-			td.needsAttention = row.needsAttention;
-			td.titleGenDone = td.resource.isVirtual || row.title.length > 0;
+			auto td = loadedTask(row, imageMetadata.get(row.tid, null));
 			if (!td.resource.isVirtual)
 				configureHistoryDriver(td);
 			auto rowTid = row.tid;
@@ -1336,57 +1301,9 @@ class App
 
 	package(cydo.server) void recoverLastActive()
 	{
-		import std.datetime.stopwatch : StopWatch;
-		import ae.utils.time.types : AbsTime;
-		import cydo.workflow.history.last_work : lastWorkRecordTime;
+		import cydo.workflow.history.last_work : recover = recoverLastActive;
 
-		// Recover rows from before last_active was persisted at work boundaries.
-		StopWatch sw;
-		sw.start();
-		size_t recovered, scanned;
-		foreach (ref td; tasks)
-		{
-			if (td.lastActive != 0)
-				continue;
-
-			++recovered;
-			auto resolution = resolveTaskHistory(td.tid);
-			auto lastActive = td.createdAt;
-			final switch (resolution.kind)
-			{
-				case TaskHistoryResolutionKind.access:
-					auto access = resolution.requireAccess();
-					if (!access.isDriverServed)
-					{
-						auto path = access.path;
-						++scanned;
-						Nullable!AbsTime workTime;
-						try
-							workTime = lastWorkRecordTime(access.agent, path);
-						catch (Exception e)
-						{
-							errorf("last_active recovery for task %d failed: %s", td.tid, e.msg);
-							td.lastActive = td.createdAt;
-							continue;
-						}
-						if (!workTime.isNull)
-							lastActive = workTime.get.stdTime;
-					}
-					break;
-				case TaskHistoryResolutionKind.noSession:
-					break;
-				case TaskHistoryResolutionKind.orphanAgent:
-				case TaskHistoryResolutionKind.missingResource:
-				case TaskHistoryResolutionKind.unavailable:
-					td.lastActive = td.createdAt;
-					continue;
-			}
-			persistence.setLastActive(td.tid, lastActive);
-			td.lastActive = lastActive;
-		}
-		if (recovered != 0)
-			infof("Recovered last_active for %d tasks (%d transcripts scanned) in %d ms",
-				recovered, scanned, sw.peek.total!"msecs");
+		recover(&forEachTask, &resolveTaskHistory, &persistence.setLastActive);
 	}
 
 	private string unavailableShownTaskReason(int tid)

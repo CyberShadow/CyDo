@@ -27,7 +27,7 @@ import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
-import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
+import cydo.domain.storage.persistence : LoadedHistory, Persistence, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 
 import cydo.mcp : McpResult;
@@ -152,6 +152,45 @@ unittest
 	assert(cast(string) TaskStatus.failed == "failed");
 	assert(cast(string) TaskStatus.importable == "importable");
 	assertThrown!Exception(parseTaskStatus("unknown"));
+}
+
+/// The in-memory task for a persisted row, before history and runtime wiring.
+TaskData loadedTask(const ref Persistence.TaskRow row, DraftImage[] draftImages)
+{
+	auto td = TaskData(row.tid, row.workspace, row.projectPath);
+	td.agentSessionId = row.agentSessionId;
+	td.description = row.description;
+	td.firstSubmissionAccepted = row.firstSubmissionAccepted;
+	td.paused = row.paused;
+	td.entryPoint = row.entryPoint;
+	td.taskType = row.taskType;
+	td.agentName = row.agentName;
+	td.parentTid = row.parentTid;
+	if (row.resourceKind.length)
+	{
+		import std.conv : to;
+		td.resource = TaskResource(row.resourceKind.to!TaskResourceKind, row.resourceId);
+		td.resourceToolUseId = row.resourceToolUseId;
+	}
+	td.relationType = row.relationType;
+	td.creatorTid = row.creatorTid;
+	td.worktreeTid = row.worktreeTid;
+	td.taskStartHead = row.taskStartHead;
+	td.title = row.title;
+	td.overrides = jsonParse!TaskOverrides(row.overrides);
+	td.status = parseTaskStatus(row.status);
+	td.archived = row.archived;
+	td.draft = row.draft;
+	td.draftImages = draftImages;
+	td.resultText = row.resultText;
+	td.createdAt = row.createdAt;
+	td.lastActive = row.lastActive;
+	td.naggedYieldGates = row.naggedYieldGates;
+	if (row.yielded)
+		td.turns.yield();
+	td.needsAttention = row.needsAttention;
+	td.titleGenDone = td.resource.isVirtual || row.title.length > 0;
+	return td;
 }
 
 string checkoutCwdForProject(string projectPath, string repoPath, string worktreePath)
