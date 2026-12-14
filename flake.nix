@@ -1267,6 +1267,16 @@
               ${lib.optionalString (stem == "pi-driver") ''
               cp -r "$PI_CODING_AGENT_DIR" /tmp/pi-alt-home
               ''}
+              ${lib.optionalString (stem == "pi-user-setup") ''
+              mkdir -p "$PI_CODING_AGENT_DIR/skills/probe"
+              cat > "$PI_CODING_AGENT_DIR/skills/probe/SKILL.md" <<'PI_SKILL'
+              ---
+              name: probe
+              description: Pi harness skill catalog sentinel
+              ---
+              Pi harness expanded skill body sentinel
+              PI_SKILL
+              ''}
               ''}
 
               export MOCK_ANTHROPIC_CAPTURE=/tmp/mock-anthropic-requests.ndjson

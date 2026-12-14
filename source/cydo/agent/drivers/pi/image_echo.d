@@ -290,19 +290,25 @@ private bool matchImages(const(Image)[] submitted, const(MessageContent)[] block
 	return block.mimeType == "image/png" && matchImages(submitted[1 .. $], blocks[1 .. $], hints[1 .. $]);
 }
 
-package void enforceEchoMatches(string message, const(Image)[] submitted, const(MessageContent)[] blocks)
+package enum EchoMismatch { none, text, images }
+
+package EchoMismatch echoMismatch(string message, const(Image)[] submitted, const(MessageContent)[] blocks)
 {
-	enum mismatch = "Pi user echo differs from the submitted prompt";
-	enforce(blocks.length && blocks[0].type == "text" && !blocks[1 .. $].any!(b => b.type != "image")
-		&& blocks[0].text.startsWith(message), mismatch);
+	if (!blocks.length || blocks[0].type != "text" || !blocks[0].text.startsWith(message))
+		return EchoMismatch.text;
 	auto suffix = blocks[0].text[message.length .. $];
 	string[] hints;
 	if (suffix.length)
 	{
-		enforce(suffix.length > 2 && suffix.startsWith("\n\n"), mismatch);
+		if (!suffix.startsWith("\n\n"))
+			return EchoMismatch.text;
+		if (suffix.length == 2)
+			return EchoMismatch.images;
 		hints = suffix[2 .. $].split("\n");
 	}
-	enforce(matchImages(submitted, blocks[1 .. $], hints), mismatch);
+	auto images = blocks[1 .. $];
+	return !images.any!(b => b.type != "image") && matchImages(submitted, images, hints)
+		? EchoMismatch.none : EchoMismatch.images;
 }
 
 @("Pi image echo uses oriented dimensions and JavaScript fixed-point rounding")
@@ -339,7 +345,6 @@ unittest
 {
 	import cydo.foundation.json : jsonParse;
 	import cydo.agent.drivers.pi.rpc : classify, messageBlocks, Prompt, RecordType;
-	import std.exception : assertThrown;
 	import std.string : lineSplitter;
 
 	auto lines = import("pi/rpc-image-ambiguous.ndjson").lineSplitter;
@@ -353,8 +358,9 @@ unittest
 			continue;
 		auto blocks = messageBlocks(record.message.content);
 		assert(blocks.length == 3 && prompt.images.length == 2);
-		enforceEchoMatches(prompt.message, prompt.images, blocks);
-		assertThrown!Exception(enforceEchoMatches(prompt.message, prompt.images, blocks[0 .. 2]));
+		assert(echoMismatch(prompt.message, prompt.images, blocks) == EchoMismatch.none);
+		assert(echoMismatch(prompt.message, prompt.images, blocks[0 .. 2]) == EchoMismatch.images);
+		assert(echoMismatch("different prompt", prompt.images, blocks) == EchoMismatch.text);
 		checked = true;
 		break;
 	}

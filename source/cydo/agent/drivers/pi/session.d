@@ -4,7 +4,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.pi.rpc;
-import cydo.agent.drivers.pi.image_echo : enforceEchoMatches;
+import cydo.agent.drivers.pi.image_echo : echoMismatch, EchoMismatch;
 import cydo.agent.drivers.pi.translate : translateCompaction, translateMessage, turnResult;
 import cydo.agent.drivers.pi.tree : extendsLeaf;
 import cydo.agent.process : AgentProcess, ExecFailure, ProcessEnding;
@@ -20,6 +20,18 @@ import std.file : exists;
 import std.path : dirName;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
+
+private final class PiMessageRewritten : Exception
+{
+	enum explanation = "Pi rewrote this message (a /skill: or prompt-template command, or an extension input hook). CyDo can't track rewritten messages yet; see docs/PI.md.";
+	string raw;
+
+	this(string raw)
+	{
+		super(explanation);
+		this.raw = raw;
+	}
+}
 
 private struct PiConnection
 {
@@ -61,6 +73,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private DefaultsProbe defaultsProbe;
 	private void delegate() finishOwnerExit, reapedHandler;
 	private SessionEnding ending;
+	private PiMessageRewritten rewriteFailure;
 	private EndMode requestedEnd;
 	private string startupError, startupStderr;
 	private enum Phase { starting, running, retired }
@@ -154,12 +167,22 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			if (stderrHandler)
 				stderrHandler(line);
 		};
-		process.onLineHandlerError = (source, error) => failProtocol(error.msg);
+		process.onLineHandlerError = (source, error) => onLineHandlerError(error);
 		process.onEnding = (cause, reason) {
 			if (phase == Phase.running)
-				beginEnding(cause == ProcessEnding.reaped ? EndingCause.exited : EndingCause.lost, reason);
+				output.afterHeld(() => beginEnding(cause == ProcessEnding.reaped ? EndingCause.exited : EndingCause.lost, reason));
 		};
 		process.onExit = (status) => processExited(status, cleanup);
+	}
+
+	private void onLineHandlerError(Exception error)
+	{
+		if (rewriteFailure)
+			return;
+		if (auto rewrite = cast(PiMessageRewritten) error)
+			failUserSetup(rewrite);
+		else
+			failProtocol(error.msg);
 	}
 
 	private void processExited(int status, void delegate() cleanup)
@@ -171,10 +194,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		if (phase == Phase.starting)
 			startupError = startupStderr.length ? startupStderr : "Pi exited before completing startup";
 		phase = Phase.retired;
-		beginEnding(cause, startupError);
+		output.afterHeld(() => beginEnding(cause, startupError));
 		auto unanswered = pending;
 		pending = null;
-		auto failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
+		Exception failure = rewriteFailure;
+		if (failure is null)
+			failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
 		foreach (command; unanswered)
 			command.complete(Record.init, failure);
 		if (manualCompaction !is null)
@@ -449,6 +474,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void writeRpc(T)(T command, void delegate(Record, Exception) complete)
 	{
+		if (rewriteFailure)
+		{
+			complete(Record.init, rewriteFailure);
+			return;
+		}
 		command.id = (++serial).to!string;
 		pending[command.id] = Command(cast(string) command.type, complete);
 		try
@@ -606,6 +636,14 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		// Pi reports text pushes and removals separately from echo delivery.
 		echoes ~= submission;
 		writeRpc(submission.prompt, (record, failure) {
+			if (rewriteFailure)
+			{
+				inFlight = null;
+				abort = AbortState.none;
+				if (!submission.redelivery)
+					submission.receipt.reject(rewriteFailure);
+				return;
+			}
 			enforce(inFlight is submission, "Pi replied to a prompt that is not in flight");
 			try
 			{
@@ -662,6 +700,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		if (!submission.redelivery)
 		{
 			submission.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+			// Order same-read events and endings after the caller commits acceptance.
+			output.hold(submission.barrier);
 			output.commit(submission.barrier);
 		}
 	}
@@ -711,6 +751,27 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		const wasIdle = idle;
 		scope (exit) notifyIdleChanged(wasIdle);
+		if (rewriteFailure)
+		{
+			// Finish outstanding commands as failed without processing reply
+			// payloads or tracking events from a run we can no longer follow.
+			@JSONPartial static struct ReplyHead
+			{
+				string type;
+				@JSONOptional string id;
+				@JSONOptional string command;
+			}
+			auto reply = jsonParse!ReplyHead(raw);
+			if (reply.type == "response")
+				if (auto ptr = reply.id in pending)
+					if (ptr.type == reply.command)
+					{
+						auto command = *ptr;
+						pending.remove(reply.id);
+						command.complete(Record.init, rewriteFailure);
+					}
+			return;
+		}
 		auto parsed = classify(raw);
 		if (!parsed.known)
 		{
@@ -776,7 +837,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			{
 				enforce(runActive, "Pi started a user echo without a run");
 				enforce(echoId.length == 0, "Pi started a second user echo");
-				matchEcho(record.message);
+				matchEcho(record.message, raw);
 				echoId = randomUUID().toString();
 				auto events = translateMessage(record.message, echoId, raw);
 				auto start = jsonParse!ItemStartedEvent(events[0].translated);
@@ -799,7 +860,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			if (record.message.role == "user")
 			{
 				enforce(echoId.length > 0, "Pi ended a user echo without starting it");
-				matchEcho(record.message);
+				matchEcho(record.message, raw);
 				echoes = echoes[1 .. $];
 				echoId = null;
 				confirmFirstJournal();
@@ -830,7 +891,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 						"Pi omitted a streamed tool call from message_end: " ~ tool.id);
 			break;
 		case RecordType.queue_update:
-			updateReportedQueue(record.steering, record.followUp);
+			updateReportedQueue(record.steering, record.followUp, raw);
 			break;
 		case RecordType.extension_ui_request:
 			connection.send(toJson(ExtensionUiCancellation(id: parsed.extensionUiRequest.id)));
@@ -982,6 +1043,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		// dispatched. Advance this cursor only through a published compaction.
 		historyCheck = historyCheck.then(() => request!EntriesReply(GetEntries(since: compactionsThrough)))
 			.then((batch) {
+				if (rewriteFailure)
+					return;
 				enforce(extendsLeaf(compactionsThrough, batch), "Pi entries no longer extend the compaction cursor");
 				auto matches = batch.entries.find!(entry => entry.type == "compaction"
 					&& entry.firstKeptEntryId == result.firstKeptEntryId
@@ -997,7 +1060,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			});
 	}
 
-	private void updateReportedQueue(string[] steering, string[] followUp)
+	private void updateReportedQueue(string[] steering, string[] followUp, string raw)
 	{
 		enum mismatch = "Pi queue snapshot does not follow from CyDo's submissions";
 		enforce(!followUp.length, "Pi reported a follow-up queue without a submission");
@@ -1008,8 +1071,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			clearing = QueueClear.reported;
 			return;
 		}
-		if (inFlight !is null && !inFlight.queuePushReported && steering == reported ~ inFlight.prompt.message)
+		if (inFlight !is null && !inFlight.queuePushReported && steering.length == reported.length + 1
+			&& steering[0 .. $ - 1] == reported)
 		{
+			if (steering[$ - 1] != inFlight.prompt.message)
+				throw new PiMessageRewritten(raw);
 			reported = steering;
 			inFlight.queuePushReported = true;
 			return;
@@ -1025,12 +1091,15 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		reported = steering;
 	}
 
-	private void matchEcho(AgentMessage message)
+	private void matchEcho(AgentMessage message, string raw)
 	{
 		enforce(echoes.length > 0 && echoes[0].accepted, "Pi echoed an unaccepted prompt");
 		auto prompt = echoes[0].prompt;
 		auto blocks = messageBlocks(message.content);
-		enforceEchoMatches(prompt.message, prompt.images, blocks);
+		auto mismatch = echoMismatch(prompt.message, prompt.images, blocks);
+		if (mismatch == EchoMismatch.text)
+			throw new PiMessageRewritten(raw);
+		enforce(mismatch == EchoMismatch.none, "Pi user echo differs from the submitted prompt");
 	}
 
 	private void stream(AssistantEvent event, string raw)
@@ -1097,17 +1166,29 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void emit(T)(T event, string raw = null)
 	{
-		output.publish(TranslatedEvent(toJson(event), raw));
+		if (!rewriteFailure)
+			output.publish(TranslatedEvent(toJson(event), raw));
 	}
 	private void unknown(string message, string raw)
 	{
-		output.publish(TranslatedEvent(makeUnrecognizedEvent(message), raw));
+		if (!rewriteFailure)
+			output.publish(TranslatedEvent(makeUnrecognizedEvent(message), raw));
 	}
 	private void warn(string subject, string body, string raw = null)
 	{
 		emit(AgentNoticeEvent(severity: TaskDiagnosticSeverity.warning, subject: subject,
 			body: markdownLiteral(body)), raw);
 	}
+	private void failUserSetup(PiMessageRewritten failure)
+	{
+		rewriteFailure = failure;
+		output.publish(TranslatedEvent(toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: "Pi rewrote a CyDo message", body: failure.msg)), failure.raw));
+		if (unregisteredJournalPath.length)
+			journalRegistrationPending = true;
+		loseSession(failure.msg);
+	}
+
 	private void failProtocol(string error)
 	{
 		unknown(error, null);
@@ -1118,8 +1199,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			beginEnding(EndingCause.startupFailed, error);
 		}
 		else if (phase == Phase.running)
-			beginEnding(EndingCause.lost, error);
+			return loseSession(error);
 		connection.closeInput();
+	}
+	private void loseSession(string reason)
+	{
+		connection.closeInput();
+		output.afterHeld(() => beginEnding(EndingCause.lost, reason));
 	}
 	private void abandonTools()
 	{
@@ -1140,11 +1226,16 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			else if (finishingTurn())
 				queued ~= submission;
 		}
-		ending.notify(reason);
+		// Browser End and Kill set the internal state immediately, but the
+		// runner must observe any acceptance already queued for publication first.
+		if (cause == EndingCause.requested)
+			output.afterHeld(() => ending.notify(reason));
+		else
+			ending.notify(reason);
 	}
 	private bool canWrite()
 	{
-		return !connection.inputClosed() && !connection.exited();
+		return !rewriteFailure && !connection.inputClosed() && !connection.exited();
 	}
 
 	private void requestAbort()
@@ -1432,7 +1523,7 @@ version (unittest)
 			auto framing = new LineBufferedAdapter(source, "\n");
 			size_t index;
 			framing.handleReadData = (data) {
-				session.receive(cast(string) data.toGC());
+				receiveWithLineHandler(this, cast(string) data.toGC(), false);
 				afterLine(index++);
 			};
 			// Feed every frame through the production LF splitter in one read.
@@ -1799,6 +1890,266 @@ version (unittest)
 		}
 	}
 
+	private void receiveWithLineHandler(FakePi test, string raw, bool drain = true)
+	{
+		try
+			test.session.receive(raw);
+		catch (Exception error)
+			test.session.onLineHandlerError(error);
+		if (drain)
+			drainNextTicks();
+	}
+
+	private void assertRewriteDiagnostic(FakePi test, string raw)
+	{
+		enum body = "Pi rewrote this message (a /skill: or prompt-template command, or an extension input hook). CyDo can't track rewritten messages yet; see docs/PI.md.";
+		auto diagnostics = test.events.filter!(event => translatedEventHead(event.translated).type == "cydo/task_diagnostic").array;
+		assert(diagnostics.length == 1 && diagnostics[0].raw == raw);
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(diagnostics[0].translated);
+		assert(diagnostic.severity == TaskDiagnosticSeverity.error && diagnostic.subject == "Pi rewrote a CyDo message"
+			&& diagnostic.body == body);
+		assert(test.countEvents("agent/unrecognized") == 0 && test.closes == 1);
+	}
+
+	@("Pi ends and registers a fresh journal when stock RPC rewrites the opener")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+		import std.string : lineSplitter;
+
+		auto scratch = TestDir("pi-rewritten-journal");
+		auto lines = import("pi/rpc-rewrite-started.ndjson").lineSplitter.array;
+		foreach (id; ["1", "2", "3"])
+		{
+			auto promptIndex = lines.countUntil!(line => line.startsWith(`{"type":"prompt"`)
+				&& jsonParse!Prompt(line).id == id);
+			assert(promptIndex >= 0);
+			auto run = lines[promptIndex .. $];
+			auto echo = run[2 .. $].countUntil!(line => line.startsWith(`{"type":"message_start"`)
+				&& classify(line).record.message.role == "user") + 2;
+			assert(echo >= 2);
+
+			auto journal = buildPath(scratch.path, id ~ ".jsonl");
+			auto test = new FakePi(SessionConfig.init, journal);
+			string registered;
+			test.session.onNativeSessionPersisted = (sessionId) { registered = sessionId; };
+			EndingCause[] endings;
+			test.session.onEnding = (cause, reason) { endings ~= cause; };
+			test.finishStartup();
+			auto receipts = test.replay(run[0 .. echo].join("\n"));
+			bool accepted;
+			receipts[0].then((result) { accepted = result == AgentSubmissionReceipt.appServerAccepted; }).ignoreResult();
+			drainNextTicks();
+			assert(accepted);
+			auto writes = test.writes.length;
+			receiveWithLineHandler(test, run[echo]);
+			receiveWithLineHandler(test, run[echo + 1]);
+			assertRewriteDiagnostic(test, run[echo]);
+			assert(endings == [EndingCause.lost] && test.writes.length == writes && !registered.length);
+			write(journal, "first entry");
+			test.exit(0);
+			assert(registered == "session");
+		}
+	}
+
+	@("Pi commits same-read opener acceptance before rewrite or protocol loss")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+		import std.string : lineSplitter;
+
+		auto scratch = TestDir("pi-batched-rewrite");
+		auto lines = import("pi/rpc-rewrite-started.ndjson").lineSplitter.array;
+		foreach (id; ["1", "2", "3"])
+		foreach (scenario; ["rewrite", "queued", "protocol"])
+		{
+			auto promptIndex = lines.countUntil!(line => line.startsWith(`{"type":"prompt"`)
+				&& jsonParse!Prompt(line).id == id);
+			assert(promptIndex >= 0);
+			auto run = lines[promptIndex .. $];
+			auto echo = run[2 .. $].countUntil!(line => line.startsWith(`{"type":"message_start"`)
+				&& classify(line).record.message.role == "user") + 2;
+			assert(echo >= 2);
+
+			auto journal = buildPath(scratch.path, id ~ "-" ~ scenario ~ ".jsonl");
+			auto test = new FakePi(SessionConfig.init, journal);
+			test.finishStartup();
+			string registered;
+			test.session.onNativeSessionPersisted = (sessionId) { registered = sessionId; };
+			string[] order;
+			test.session.onEnding = (cause, reason) {
+				assert(cause == EndingCause.lost);
+				order ~= "ending";
+			};
+			test.submitCapturePrompt(jsonParse!Prompt(run[0])).then((receipt) {
+				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+				order ~= "accepted";
+			}).ignoreResult();
+			auto command = test.command;
+			auto writes = test.writes.length;
+			if (scenario != "rewrite")
+				test.send("queued but never dispatched").except((Exception error) {
+					assert(error.msg == "Pi session closed before sending the prompt");
+					order ~= "rejected";
+				}).ignoreResult();
+
+			auto batch = [FakePi.replyLine(command, classify(run[1]).record.data.json)] ~ run[2 .. echo];
+			if (scenario == "protocol")
+				batch ~= abortedSettlement;
+			else
+				batch ~= run[echo .. echo + 2];
+			test.receiveBatch(batch, (index) {
+				assert(order.length == 0 && test.writes.length == writes);
+				assert(test.countEvents("cydo/task_diagnostic") == 0);
+				assert(test.countEvents("agent/unrecognized") == 0);
+				if (index == echo - 1)
+					assert(test.closes == 1);
+			});
+			drainNextTicks();
+			assert(order == (scenario == "rewrite" ? ["accepted", "ending"] : ["accepted", "ending", "rejected"]));
+			assert(test.writes.length == writes);
+			if (scenario == "protocol")
+				assert(test.countEvents("agent/unrecognized") == 1 && test.countEvents("cydo/task_diagnostic") == 0);
+			else
+			{
+				assertRewriteDiagnostic(test, run[echo]);
+				assert(registered is null);
+				write(journal, "first entry");
+			}
+			test.exit(0);
+			if (scenario != "protocol")
+				assert(registered == "session");
+		}
+	}
+
+	@("Pi rejects the receipt for a rewritten steering push without reporting it twice")
+	unittest
+	{
+		import std.string : lineSplitter;
+
+		auto lines = import("pi/rpc-rewrite-steer.ndjson").lineSplitter.array;
+		auto opener = lines.countUntil!(line => line.startsWith(`{"type":"prompt"`));
+		auto push = lines.countUntil!(line => line.startsWith(`{"type":"queue_update"`));
+		assert(opener >= 0 && push > opener);
+		auto test = new FakePi;
+		EndingCause[] endings;
+		test.session.onEnding = (cause, reason) { endings ~= cause; };
+		test.finishStartup();
+		auto receipts = test.replay(lines[opener .. push].join("\n"));
+		receipts[0].ignoreResult();
+		// The capture places stdin immediately before the reply. In flight, the
+		// prompt is already submitted when Pi pushes the rewritten queue.
+		auto receipt = test.submitCapturePrompt(jsonParse!Prompt(lines[push + 1]));
+		Exception rejected;
+		receipt.except((Exception error) { rejected = error; }).ignoreResult();
+		receiveWithLineHandler(test, lines[push]);
+		assertRewriteDiagnostic(test, lines[push]);
+		assert(endings == [EndingCause.lost] && rejected is null);
+
+		auto reply = classify(lines[push + 2]).record;
+		assert(reply.command == "prompt" && reply.success);
+		receiveWithLineHandler(test, FakePi.replyLine(test.command, reply.data.json));
+		auto rewrite = cast(PiMessageRewritten) rejected;
+		assert(rewrite !is null && rewrite.raw == lines[push]);
+		foreach (line; lines[push + 3 .. $])
+			receiveWithLineHandler(test, line);
+		assertRewriteDiagnostic(test, lines[push]);
+	}
+
+	@("Pi rejects a queued reply already in flight when the opener is rewritten")
+	unittest
+	{
+		import std.string : lineSplitter;
+
+		auto opener = import("pi/rpc-rewrite-started.ndjson").lineSplitter.array;
+		auto steering = import("pi/rpc-rewrite-steer.ndjson").lineSplitter.array;
+		auto echo = opener.countUntil!(line => line.startsWith(`{"type":"message_start"`)
+			&& classify(line).record.message.role == "user");
+		auto push = steering.countUntil!(line => line.startsWith(`{"type":"queue_update"`));
+		assert(echo > 0 && push > 0);
+
+		foreach (ordering; ["push after echo", "push before echo", "EOF"])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			auto receipts = test.replay(opener[0 .. echo].join("\n"));
+			bool accepted;
+			receipts[0].then((result) { accepted = result == AgentSubmissionReceipt.appServerAccepted; }).ignoreResult();
+			drainNextTicks();
+			assert(accepted);
+			auto prompt = jsonParse!Prompt(steering[push + 1]);
+			Exception rejected;
+			test.submitCapturePrompt(prompt).except((Exception error) { rejected = error; }).ignoreResult();
+			auto command = test.command;
+
+			auto snapshot = classify(steering[push]).record;
+			snapshot.steering[0] = prompt.message;
+			auto queueUpdate = toJson(snapshot);
+			if (ordering == "push before echo")
+				receiveWithLineHandler(test, queueUpdate);
+			receiveWithLineHandler(test, opener[echo]);
+			assert(rejected is null);
+			auto rewrite = test.session.rewriteFailure;
+			assert(rewrite !is null && rewrite.raw == opener[echo]);
+			if (ordering == "push after echo")
+				receiveWithLineHandler(test, queueUpdate);
+			if (ordering != "EOF")
+			{
+				auto reply = classify(steering[push + 2]).record;
+				assert(reply.command == "prompt" && reply.success);
+				receiveWithLineHandler(test, FakePi.replyLine(command, reply.data.json));
+				assert(rejected is rewrite);
+			}
+			test.exit(0);
+			assert(rejected is rewrite);
+			assertRewriteDiagnostic(test, opener[echo]);
+		}
+	}
+
+	@("Pi keeps image hint mismatches and two-entry removals as protocol failures")
+	unittest
+	{
+		import std.array : replace;
+		import std.json : parseJSON;
+		import std.string : lineSplitter;
+
+		auto lines = import("pi/rpc-image-queued.ndjson").lineSplitter.array;
+		auto prompt = jsonParse!Prompt(lines[0]);
+		auto emptyHint = parseJSON(lines[2]);
+		emptyHint["message"]["content"].array[0]["text"] = prompt.message ~ "\n\n";
+		foreach (altered; [lines[2].replace("by 2.05", "by 2.04"), emptyHint.toString()])
+		{
+			assert(altered != lines[2]);
+			auto image = new FakePi;
+			image.finishStartup();
+			image.start("active prompt");
+			image.submitCapturePrompt(prompt).ignoreResult();
+			image.event(lines[1]);
+			image.reply("prompt", steered);
+			image.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
+			receiveWithLineHandler(image, altered);
+			assert(image.countEvents("agent/unrecognized") == 1 && image.countEvents("cydo/task_diagnostic") == 0);
+		}
+
+		auto queue = new FakePi;
+		queue.finishStartup();
+		queue.start("run");
+		queue.send("A").ignoreResult();
+		queue.event(`{"type":"queue_update","steering":["A"],"followUp":[]}`);
+		queue.reply("prompt", steered);
+		queue.send("B").ignoreResult();
+		queue.event(`{"type":"queue_update","steering":["A","B"],"followUp":[]}`);
+		queue.reply("prompt", steered);
+		enum capturedRemoval = `{"type":"queue_update","steering":["B"],"followUp":[]}`;
+		auto twoRemoved = capturedRemoval.replace(`["B"]`, "[]");
+		receiveWithLineHandler(queue, twoRemoved);
+		assert(queue.countEvents("agent/unrecognized") == 1 && queue.countEvents("cydo/task_diagnostic") == 0);
+	}
+
 	@("Pi rejects each noncanonical image outcome without rejecting its unmodified capture")
 	unittest
 	{
@@ -1808,7 +2159,7 @@ version (unittest)
 		import std.json : JSONValue, parseJSON;
 		import std.string : lineSplitter;
 
-		void check(string capture, void delegate(ref JSONValue[]) mutate)
+		void check(string capture, void delegate(ref JSONValue[]) mutate, bool rewritten = false)
 		{
 			auto lines = capture.lineSplitter.array;
 			bool changed;
@@ -1830,7 +2181,8 @@ version (unittest)
 			auto test = new FakePi;
 			test.finishStartup();
 			auto error = collectException(test.replay(lines.join("\n") ~ "\n"));
-			assert(error !is null && error.msg == "Pi user echo differs from the submitted prompt",
+			assert(error !is null && (rewritten ? cast(PiMessageRewritten) error !is null
+				: error.msg == "Pi user echo differs from the submitted prompt"),
 				error is null ? "Pi accepted the modified capture" : error.msg);
 		}
 
@@ -1846,7 +2198,7 @@ version (unittest)
 		check(mixedCapture, (ref JSONValue[] blocks) { blocks[0]["text"] = blocks[0]["text"].str.replace("4096x64", "4096x65"); });
 		check(aliasCapture, (ref JSONValue[] blocks) { blocks[1]["mimeType"] = "image/jpg"; });
 		check(aliasCapture, (ref JSONValue[] blocks) { blocks[1]["data"] = "A" ~ blocks[1]["data"].str[1 .. $]; });
-		check(mixedCapture, (ref JSONValue[] blocks) { blocks[0]["text"] = blocks[0]["text"].str.replace("\n\n", "\n"); });
+		check(mixedCapture, (ref JSONValue[] blocks) { blocks[0]["text"] = blocks[0]["text"].str.replace("\n\n", "\n"); }, true);
 		check(ambiguousCapture, (ref JSONValue[] blocks) {
 			auto hints = blocks[0]["text"].str.lineSplitter.array;
 			swap(hints[2], hints[3]);
@@ -1972,7 +2324,7 @@ version (unittest)
 		test.finishStartup();
 		test.start("run");
 		test.send("A").ignoreResult();
-		expectPiViolation(test, `{"type":"queue_update","steering":["B"],"followUp":[]}`,
+		expectPiViolation(test, `{"type":"queue_update","steering":["B","C"],"followUp":[]}`,
 			"Pi queue snapshot does not follow from CyDo's submissions");
 		expectPiViolation(test, `{"type":"queue_update","steering":["A"],"followUp":["B"]}`,
 			"Pi reported a follow-up queue without a submission");
@@ -2018,6 +2370,24 @@ version (unittest)
 				: collectException(test.reply("prompt", `{"disposition":` ~ toJson(disposition) ~ "}"));
 			assert(error !is null && error.msg == expected, error is null ? "Pi accepted the reply" : error.msg);
 		}
+	}
+
+	@("Pi treats a queued receipt ahead of its push as a protocol loss")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.start("opener");
+		Exception rejected;
+		test.send("steering").except((Exception error) { rejected = error; }).ignoreResult();
+		EndingCause[] endings;
+		test.session.onEnding = (cause, reason) { endings ~= cause; };
+		test.receiveBatch([FakePi.replyLine(test.command, steered)], (index) {
+			assert(test.closed && test.countEvents("agent/unrecognized") == 1);
+		});
+		drainNextTicks();
+		assert(rejected !is null && rejected.msg == "Pi queued a prompt without reporting its queue push");
+		assert(endings == [EndingCause.lost] && test.countEvents("cydo/task_diagnostic") == 0);
 	}
 
 	@("Pi graceful End and Cancel complete startup without registering a journal")
@@ -3050,6 +3420,7 @@ version (unittest)
 				break;
 			case "exit":
 				test.exit(1);
+				assert(test.session.ending.cause == EndingCause.exited);
 				assert(rejected == "Pi exited before replying" && test.session.echoes.length == 0);
 				break;
 			default:

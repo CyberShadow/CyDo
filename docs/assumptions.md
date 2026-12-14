@@ -65,6 +65,14 @@ Cases listed under "Must be handled" are real and in scope.
 - **A rewind marker follows its `rewind_conversation` response** on stdout,
   and at most one rewind is in flight at a time.
 
+## Pi
+
+**Nothing rewrites CyDo's messages.** Pi echoes and queues every message
+CyDo sends verbatim, apart from its own image notes. Pi's `/skill:` and
+prompt-template expansion of a CyDo-sent message, and extension `input`
+hooks that transform it, are unsupported. The driver ends the session with
+an explanatory error when it sees one.
+
 ## Must be handled
 
 - Arbitrary delay between the agent writing/emitting and CyDo consuming stdout

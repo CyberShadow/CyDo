@@ -14,8 +14,9 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
-import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule, ProcessLaunch, ResolvedSandbox;
-import cydo.runtime.launch.sandbox_paths : SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
+import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
+	NativeProfileSupportGrant, NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
+import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import std.algorithm.searching : endsWith;
 import std.array : join;
 import std.conv : to;
@@ -28,8 +29,10 @@ import std.typecons : Nullable;
 import std.uuid : randomUUID;
 
 private enum nativeTools = ["read", "bash", "edit", "write"];
-private enum isolationFlags = ["--no-approve", "--no-extensions", "--no-mcp",
+private enum backgroundIsolationFlags = ["--no-approve", "--no-extensions", "--no-mcp",
 	"--no-skills", "--no-prompt-templates"];
+
+private enum rpcSessionFlags = ["--no-extensions", "--no-mcp", "--no-prompt-templates"];
 
 final class PiAgent : Agent
 {
@@ -73,7 +76,10 @@ final class PiAgent : Agent
 	@property AgentDriver driver() { return AgentDriver.pi; }
 	@property NativeHistoryRule nativeHistoryRule()
 	{
-		return NativeHistoryRule(AgentDriver.pi, "PI_CODING_AGENT_DIR", ".pi/agent", []);
+		return NativeHistoryRule(AgentDriver.pi, "PI_CODING_AGENT_DIR", ".pi/agent", [
+			NativeProfileSupportRequirement(".agents/skills", PathAccess.ro, "Pi user skills",
+				grant: NativeProfileSupportGrant.readVisibleIfPresent),
+		]);
 	}
 	string unavailableReason(const ref ResolvedSandbox sandbox)
 	{
@@ -184,7 +190,7 @@ final class PiAgent : Agent
 		auto tools = nativeTools.dup;
 		foreach (tool; config.includeTools)
 			tools ~= "mcp__cydo__" ~ tool;
-		args ~= isolationFlags ~ ["-e", extension, "--tools", tools.join(","),
+		args ~= rpcSessionFlags ~ ["-e", extension, "--tools", tools.join(","),
 			"--append-system-prompt", prompt];
 		return RpcLaunch(args, tools, sessionDir, resumePath, correction, extension, prompt);
 	}
@@ -228,7 +234,7 @@ final class PiAgent : Agent
 	private static AgentProcess launchDefaultsProbe(ProcessLaunch launch)
 	{
 		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
-			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ isolationFlags;
+			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ backgroundIsolationFlags;
 		return new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, args,
 			launch.bwrapIndex), workDir: launch.workDir, logName: "pi-defaults");
 	}
@@ -261,7 +267,7 @@ final class PiAgent : Agent
 	{
 		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
 			"--agent-dir", launch.nativeHistoryProfile.root,
-			"--print", "--no-session", "--no-tools", "--no-context-files"] ~ isolationFlags;
+			"--print", "--no-session", "--no-tools", "--no-context-files"] ~ backgroundIsolationFlags;
 		if (spec.model.length)
 			args ~= ["--model", spec.model];
 		if (spec.effort.length)
@@ -404,7 +410,7 @@ unittest
 	auto first = agent.prepareRpcLaunch(12, null, launch, config);
 	assert(first.args == ["/bin/pi", "--mode", "rpc", "--agent-dir", profile.root,
 		"--session-dir", buildPath(profile.root, "sessions", "--workspace-job-wt--"),
-		"--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]
+		"--no-extensions", "--no-mcp", "--no-prompt-templates"]
 		~ ["-e", first.extension, "--tools", "read,bash,edit,write,mcp__cydo__Ask,mcp__cydo__Answer",
 			"--append-system-prompt", first.prompt]);
 	assert(readText(first.prompt) == config.appendSystemPrompt);
@@ -523,8 +529,8 @@ SH", "pi-launch", argvFile, state]);
 			import std.exception : assertThrown;
 
 			auto probeArgs = readText(argvFile ~ ".probe").splitLines();
-			assert(probeArgs == ["/bin/pi", "--mode", "rpc", "--agent-dir", scratch.path, "--no-session"]
-				~ isolationFlags);
+			assert(probeArgs == ["/bin/pi", "--mode", "rpc", "--agent-dir", scratch.path, "--no-session",
+				"--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]);
 			assert(initialized == "resume" && registered == "resume" && !session.startupFailure.length,
 				session.startupFailure);
 			remove(journal);
@@ -567,6 +573,63 @@ unittest
 			assert(!paths.exact(required).isNull && !paths.exact(required).get.requirement.isNull);
 		assert(env["PATH"] == runtime ~ ":" ~ bin ~ ":" ~ runtime);
 	}
+}
+
+@("Pi launch makes existing skills in the rendered child HOME read-visible")
+unittest
+{
+	import cydo.foundation.testing : ScopedEnv, TestDir;
+	import cydo.runtime.config : SandboxConfig;
+	import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
+	import cydo.runtime.launch.sandbox_renderer : prepareProcessLaunch;
+	import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
+	import cydo.runtime.launch.types : AgentSandboxConfig, RuntimeDirBase;
+	import std.file : rmdir, setAttributes, write;
+
+	auto scratch = TestDir("pi-sandbox-skills");
+	auto home = ScopedEnv(["HOME": scratch.path, "PI_CODING_AGENT_DIR": null]);
+	auto hostSkills = buildPath(scratch.path, ".agents", "skills");
+	auto alternateHome = buildPath(scratch.path, "child-home");
+	auto alternateSkills = buildPath(alternateHome, ".agents", "skills");
+	auto pi = buildPath(scratch.path, "pi");
+	auto fakeBwrap = buildPath(scratch.path, "bwrap");
+	auto runtime = TestDir("pi-sandbox-runtime");
+	mkdirRecurse(hostSkills);
+	mkdirRecurse(alternateSkills);
+	write(pi, "");
+	write(fakeBwrap, "");
+	setAttributes(pi, 0x1c0);
+
+	auto agent = new PiAgent;
+	auto sandboxAgent = AgentSandboxConfig(configureSandbox: &agent.configureSandbox, agentName: "pi");
+	auto rule = agent.nativeHistoryRule;
+	void check(string configuredHome, string expectedSkills, string absentSkills)
+	{
+		auto config = SandboxConfig(env: ["PATH": scratch.path]);
+		if (configuredHome !is null)
+			config.env["HOME"] = configuredHome;
+		auto sandbox = resolveSandbox(SandboxConfig.init, config, SandboxConfig.init, sandboxAgent, "");
+		assert(sandbox.paths.exact(alternateSkills).isNull && sandbox.paths.exact(hostSkills).isNull);
+		sandbox.bwrapCandidates = [fakeBwrap];
+		sandbox.isolate_filesystem = true;
+		sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
+		auto profile = resolveNativeHistoryProfile(sandbox, rule);
+		auto launch = prepareProcessLaunch(sandbox, rule, profile, "");
+		scope (exit)
+			foreach (tempFile; launch.sandbox.tempFiles)
+				if (exists(tempFile))
+					remove(tempFile);
+		if (configuredHome !is null)
+			assert(launch.sandbox.env["HOME"] == alternateHome);
+		if (expectedSkills !is null)
+			assert(launch.sandbox.paths.exact(expectedSkills).get.requirement.get.access == PathAccess.ro);
+		assert(launch.sandbox.paths.exact(absentSkills).isNull);
+	}
+	foreach (configuredHome; [alternateHome, "{{ env.HOME }}/child-home", "~/child-home"])
+		check(configuredHome, alternateSkills, hostSkills);
+	check(null, hostSkills, alternateSkills);
+	rmdir(alternateSkills);
+	check(alternateHome, null, alternateSkills);
 }
 
 @("Pi MCP bridge distinguishes late cancelled replies from unknown responses")

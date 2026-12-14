@@ -1097,6 +1097,7 @@ enum BrowserSubmissionRejectionKind : string
 	session_ended = "session_ended",
 }
 
+@WireSemantics("When Pi rewrites a submitted message, CyDo retains one cydo/task_diagnostic and ends the session. A rewritten steer and any submissions still awaiting acceptance are rejected.")
 @WireSemantics(`Terminal disposition for a browser submission. The sender receives it, and some rejections are also sent to other subscribers. correlation_id identifies the create_task request or message nonce. tid is included when nonnegative, even if the task does not exist. Rejection for sending before subscribing to task history reserves the nonce for that task for the lifetime of the server process.`)
 struct BrowserSubmissionRejectedEvent
 {
@@ -2445,6 +2446,7 @@ struct TaskHistoryBoundaryReplacedEnvelope
 	@TSType("AgnosticEvent") JSONFragment event;
 }
 
+@WireSemantics("Pi's started reply accepts the opening submission. If the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic.")
 @WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.

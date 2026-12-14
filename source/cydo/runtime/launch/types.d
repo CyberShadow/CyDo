@@ -110,12 +110,23 @@ enum NativeProfileSupportScope
 	defaultProfileOnly,
 }
 
+/// How materialization grants a home support path.
+enum NativeProfileSupportGrant
+{
+	/// Require `access` at the exact path whether or not it exists.
+	exact,
+	/// Only when the path exists on the host, make it read-visible without
+	/// narrowing a writable ancestor. `access` must be `PathAccess.ro`.
+	readVisibleIfPresent,
+}
+
 struct NativeProfileSupportRequirement
 {
 	string homeRelativePath;
 	PathAccess access;
 	string purpose;
 	NativeProfileSupportScope scope_;
+	NativeProfileSupportGrant grant;
 }
 
 struct NativeHistoryRule

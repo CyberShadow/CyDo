@@ -15,6 +15,7 @@ import core.sys.posix.unistd : X_OK, access;
 
 import ae.sys.file : realPath;
 
+import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.control_directory : prepareControlDirectory;
 import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
@@ -25,7 +26,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, Plan
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
-	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
+	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
 
 /// Look up an env value from the prepared launch environment, falling back to
 /// the backend process environment when the sandbox did not override it.
@@ -406,10 +407,20 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 	{
 		if (profile.rootFromEnv && requirement.scope_ == NativeProfileSupportScope.defaultProfileOnly)
 			continue;
-		sandbox.paths.require(buildPath(home.value, requirement.homeRelativePath),
-			requirement.access,
-			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
-				rule.profileEnvName, requirement.purpose));
+		auto path = buildPath(home.value, requirement.homeRelativePath);
+		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+			rule.profileEnvName, requirement.purpose);
+		final switch (requirement.grant)
+		{
+		case NativeProfileSupportGrant.exact:
+			sandbox.paths.require(path, requirement.access, origin);
+			break;
+		case NativeProfileSupportGrant.readVisibleIfPresent:
+			enforce(requirement.access == PathAccess.ro, "Read-visible home support paths require read-only access");
+			if (existingPathAttributes(path) != 0)
+				sandbox.paths.requireReadVisible(path, origin);
+			break;
+		}
 	}
 }
 
@@ -2290,4 +2301,102 @@ unittest // An explicitly device-mounted native history directory stays writable
 
 	materializeNativeHistoryProfile(sandbox, rule, profile);
 	assert(sandbox.paths.exact(profileRoot).get.effectiveMode == PathMode.dev);
+}
+
+
+unittest // Optional read-visible home support preserves an existing writable ancestor.
+{
+	import std.exception : assertThrown;
+	import std.file : remove, symlink;
+
+	auto scratch = TestDir("sr-home-support");
+	auto home = scratch.sub("home");
+	auto skills = buildPath(home, "x", "skills");
+	auto rule = rendererTestNativeHistoryRule();
+	rule.homeSupportRequirements = [NativeProfileSupportRequirement("x/skills", PathAccess.ro, "test skills",
+		grant: NativeProfileSupportGrant.readVisibleIfPresent)];
+	ResolvedSandbox absent;
+	absent.env["HOME"] = home;
+	auto profile = rendererTestNativeHistoryProfile(absent, rule, scratch.sub("profile"));
+
+	materializeNativeHistoryProfile(absent, rule, profile);
+	assert(absent.paths.exact(skills).isNull);
+
+	mkdirRecurse(dirName(skills));
+	symlink(buildPath(home, "missing"), skills);
+	materializeNativeHistoryProfile(absent, rule, profile);
+	assert(absent.paths.exact(skills).isNull);
+	remove(skills);
+
+	mkdirRecurse(skills);
+	ResolvedSandbox present;
+	present.env["HOME"] = home;
+	materializeNativeHistoryProfile(present, rule, profile);
+	auto view = present.paths.exact(skills).get;
+	assert(view.requirement.get.access == PathAccess.ro && view.effectiveMode == PathMode.ro);
+
+	ResolvedSandbox writable;
+	writable.env["HOME"] = home;
+	writable.paths.set(home, PathMode.rw,
+		SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "renderer", home));
+	materializeNativeHistoryProfile(writable, rule, profile);
+	assert(writable.paths.exact(skills).isNull);
+
+	rule.homeSupportRequirements[0].access = PathAccess.rw;
+	assertThrown!Exception(materializeNativeHistoryProfile(writable, rule, profile));
+}
+
+
+unittest // A read-only target grant makes optional linked home support usable.
+{
+	import std.algorithm : any, find;
+	import std.exception : collectException;
+	import std.file : symlink;
+	import std.range : empty, front;
+
+	auto scratch = TestDir("sr-linked-home-support");
+	auto home = realPath(scratch.sub("home"));
+	auto target = realPath(scratch.sub("physical-skills"));
+	auto skills = buildPath(home, ".agents", "skills");
+	mkdirRecurse(dirName(skills));
+	symlink(target, skills);
+	assert(realPath(skills) == target);
+
+	auto rule = rendererTestNativeHistoryRule();
+	rule.homeSupportRequirements = [NativeProfileSupportRequirement(".agents/skills", PathAccess.ro, "test skills",
+		grant: NativeProfileSupportGrant.readVisibleIfPresent)];
+	ResolvedSandbox sandbox;
+	sandbox.env["HOME"] = home;
+	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, scratch.sub("profile"));
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "renderer", "sandbox.paths");
+	auto planWithSupport(ResolvedSandbox configured)
+	{
+		materializeNativeHistoryProfile(configured, rule, profile);
+		return planMounts(configured.paths, null, null);
+	}
+
+	sandbox.paths.set(target, PathMode.rw, origin);
+	auto conflict = collectException(planWithSupport(sandbox));
+	assert(conflict !is null && conflict.msg.canFind("sandbox mount planning ambiguity at destination " ~ target));
+	// Replace the effective writable declaration at the target itself.
+	sandbox.paths.set(target, PathMode.ro, origin);
+	auto readonlyTarget = planWithSupport(sandbox);
+	auto mount = readonlyTarget.mounts.find!(m => m.destination == target);
+	assert(!mount.empty && mount.front.source == target && mount.front.mode == PathMode.ro);
+	assert(readonlyTarget.symlinks.canFind(PlannedSandboxSymlink(skills, target)));
+
+	ResolvedSandbox writableHome;
+	writableHome.env["HOME"] = home;
+	writableHome.paths.set(home, PathMode.rw, origin);
+	auto hiddenTarget = planWithSupport(writableHome);
+	assert(!hiddenTarget.mounts.any!(m => m.destination == target));
+	writableHome.paths.set(target, PathMode.ro, origin);
+	auto visibleTarget = planWithSupport(writableHome);
+	mount = visibleTarget.mounts.find!(m => m.destination == target);
+	assert(!mount.empty && mount.front.source == target && mount.front.mode == PathMode.ro);
+	auto homeBind = visibleTarget.mounts.find!(m => m.destination == home);
+	assert(!homeBind.empty && homeBind.front.source == home && homeBind.front.mode == PathMode.rw);
+	// The HOME bind exposes the host symlink, so no separate link is needed.
+	assert(!visibleTarget.symlinks.any!(link => link.location == skills));
+	assert(readLink(skills) == target);
 }

@@ -88,7 +88,10 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 
 	// Agent requirements run after declarations and task read-only processing.
 	// Agent sandbox setup sees the merged config env so binary/path resolution
-	// can honor sandbox.env overrides such as PATH.
+	// can honor sandbox.env overrides such as PATH. Render the driver's
+	// additions and skip evaluating any configured values it replaced.
+	// HOME-relative launch requirements use the rendered child environment
+	// through NativeHistoryRule.homeSupportRequirements.
 	agent.configureSandbox(result.paths, result.env);
 	requireCydoBinary(result.paths);
 
@@ -924,6 +927,35 @@ unittest
 	assert(resolved.env["AGENT_ADDED"] == "present");
 	assert(resolved.gitName == "Agent Type Name");
 	assert(resolved.gitEmail == "workspace@example.com");
+}
+
+unittest // The resolver renders environment values added by the driver.
+{
+	auto scratch = TestDir("sandbox-driver-env");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env) {
+		env["ADDED_TILDE"] = "~/bin";
+		env["ADDED_TEMPLATE"] = "{{ env.HOME }}/t";
+	});
+	auto resolved = resolveSandbox(SandboxConfig.init, SandboxConfig.init, SandboxConfig.init, agent, "");
+	assert(resolved.env["ADDED_TILDE"] == scratch.path ~ "/bin");
+	assert(resolved.env["ADDED_TEMPLATE"] == scratch.path ~ "/t");
+}
+
+unittest // The resolver does not render a configured value replaced by the driver.
+{
+	auto scratch = TestDir("sandbox-overridden-env");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto forced = `{{ read_file("` ~ buildPath(scratch.path, "missing") ~ `") }}`;
+	enum kept = "{{ env.HOME }}/k";
+	auto global = SandboxConfig(env: ["FORCED": forced, "KEPT": kept]);
+	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env) {
+		assert(env["FORCED"] == forced && env["KEPT"] == kept);
+		env["FORCED"] = "0";
+	});
+	auto resolved = resolveSandbox(global, SandboxConfig.init, SandboxConfig.init, agent, "");
+	assert(resolved.env["FORCED"] == "0");
+	assert(resolved.env["KEPT"] == scratch.path ~ "/k");
 }
 
 unittest // The default leaves Git's name and email unset.

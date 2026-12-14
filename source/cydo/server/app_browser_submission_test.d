@@ -3767,6 +3767,83 @@ unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.resetAfterReply);
 @("A Copilot browser acceptance exception propagates and leaves confirmed exit deliverable")
 unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.acceptanceException); }
 
+@("The App accepts a Pi browser opener rewritten in the same stdout read")
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.drivers.pi.rpc : classify, Prompt, RecordType;
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.protocol : translatedEventHead;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.algorithm : countUntil, startsWith;
+	import std.array : array;
+	import std.string : lineSplitter;
+
+	auto scratch = TestDir("pi-browser-acceptance");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "pi";
+	task.status = TaskStatus.alive;
+	auto agent = new PiAgent;
+	app.runtimeState.testAgentsByName["pi"] = agent;
+	AgentConfig config;
+	config.driver = SetInfo!AgentDriver(AgentDriver.pi, true);
+	app.runtimeState.testConfig.agents["pi"] = config;
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		setAgentSessionId: &app.persistence.setAgentSessionId,
+		transitionTaskFrom: &app.taskLifecycle.transitionTask,
+		hasLiveBatchOwner: (int id) => false,
+	);
+	configureControllableSessionHost(host, agent);
+	host.touchAndPersistLastActive = &app.touchAndPersistLastActive;
+	host.shuttingDown = () => app.shuttingDown;
+	string[] publications;
+	host.broadcastTask = (int id, TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
+			publications ~= fixture.submissionMessages.length == 1 ? "after acceptance" : "before acceptance";
+	};
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	auto peer = new FakePi(SessionConfig.init, buildPath(scratch.path, "new.jsonl"));
+	runner.installControllableSession(tid, peer.session, agent, NativeHistoryProfile(AgentDriver.pi, scratch.path), "");
+	peer.finishStartup();
+	auto lines = import("pi/rpc-rewrite-started.ndjson").lineSplitter.array;
+	auto prompt = jsonParse!Prompt(lines[0]);
+	auto echo = lines.countUntil!(line => line.startsWith(`{"type":"message_start"`)
+		&& classify(line).record.message.role == "user");
+	assert(echo > 1);
+	auto claim = task.turns.claim(TurnPurpose.userWork);
+	SubmissionOutcome[] outcomes;
+	app.sendTaskMessage(tid, peer.session, claim, [ContentBlock("text", prompt.message)],
+		nonce: "pi-rewrite-opener", source: MessageSource.user, browserOriginated: true, submitter: fixture.socket)
+		.then((SubmissionOutcome outcome) {
+			outcomes ~= outcome;
+		}).ignoreResult();
+	drainNextTicks();
+	assert(peer.command.type == "prompt" && peer.command.message == prompt.message,
+		outcomes.length && outcomes[0].rejection ? outcomes[0].rejection.msg : "Pi prompt was not sent");
+	peer.receiveBatch([FakePi.replyLine(peer.command, classify(lines[1]).record.data.json)] ~ lines[2 .. echo + 2],
+		(index) {});
+	drainNextTicks();
+
+	assert(outcomes.length == 1 && outcomes[0].rejection is null,
+		outcomes.length && outcomes[0].rejection ? outcomes[0].rejection.msg : "missing browser submission outcome");
+	assert(claim.accepted && runner.sessionEnding(tid));
+	assert(fixture.submissionMessages.length == 1 && fixture.submissionMessages[0].canFind(`"agent_acked":true`));
+	assert(publications == ["after acceptance"]);
+	app.shuttingDown = true;
+	peer.exit(0);
+}
+
 @("A Copilot native echo retires the accepted browser prompt before the turn finishes")
 unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.delivered); }
 

@@ -31,6 +31,8 @@ profile in `settings.json`, `auth.json`, and `models.json`.
 | `rpc-image-ambiguous.ndjson` | 62225 `pi-round4/ambiguous/provenance/rpc-image-ambiguous/`, recorded with `node record-ambiguous.mjs <pinned-pi> <output>` using the 62465 recorder and default resize profile |
 | `rpc-queue-duplicate-race.ndjson` | 62225 `pi-round5/duplicate-rpc/provenance/rpc-queue-duplicate-race/`, task 62497 sequence recorded with `node record-duplicate-race.mjs <pinned-pi> <output>`; the new duplicate push arrives while Pi normalizes the retained 6200×6200 PNG |
 | `rpc-startup-placeholder.ndjson` | 62225 `pi-round5/placeholder/invocation.json`, three unmodified stdout replies recorded with `node record-placeholder.mjs <pinned-pi> <output>` and an empty disposable Pi profile |
+| `rpc-rewrite-started.ndjson` | 66739 `probe.py`, `modifier.ndjson` and `modifier.stdin.ndjson`, stock Pi 1.8.0 with `--no-session`. Includes input hook, skill and template expansions. Catalog notifications omitted and stdin prompts inserted before their replies. |
+| `rpc-rewrite-steer.ndjson` | 66739 `probe.py`, `steer.ndjson` and `steer.stdin.ndjson`, stock Pi 1.8.0 with `--no-session`. Includes a rewritten steer during Bash. Catalog notifications omitted and stdin prompts inserted before their replies. |
 
 Both round-seven captures used `node record-round7.mjs <pinned-pi> <output>`.
 

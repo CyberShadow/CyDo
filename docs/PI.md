@@ -70,12 +70,48 @@ used to sign in. Pi stores sessions in
 `<profile>/sessions/--<encoded cwd>--/`. CyDo resumes the original session
 file, so keep the profile at a stable path.
 
-Pi reads context files such as `AGENTS.md` and `CLAUDE.md`. CyDo disables
-Pi's discovery of extensions, MCP servers, skills and prompt templates
-and loads its bundled extension for CyDo workflow tools. Sessions have
+Pi reads context files such as `AGENTS.md` and `CLAUDE.md` and adds the
+skills it discovers to the model's skill catalog. The model can read the
+skill files when it needs them. CyDo makes `~/.agents/skills` readable in
+the sandbox when the directory exists.
+
+A symlink at `~/.agents/skills` can cause a mount-planning error if its
+target is declared `rw` in `sandbox.paths`. Change that target's existing
+grant to `ro` if Pi only needs to read it. If HOME itself is mounted
+`rw` and the symlink points outside HOME, Pi cannot see the target
+unless it is mounted separately. Add a `ro` entry for the target in
+`sandbox.paths` to make the skills readable while HOME stays writable.
+
+Pi honors saved project trust from `<profile>/trust.json`. With the same
+profile, run `pi` in the directory where the CyDo task actually runs, or
+in an ancestor directory you want to trust, and approve that directory.
+A task worktree can live outside the original checkout. Pi's RPC mode
+never prompts for trust.
+
+CyDo disables discovery of extensions, MCP servers and prompt templates.
+It loads its bundled extension for CyDo workflow tools. Sessions have
 Pi's native read, bash, edit and write tools and the CyDo tools allowed by
 the task type. CyDo uses the git identity `Pi <noreply@earendil.com>` for
 sandboxed Pi agents.
+
+## Messages Pi rewrites
+
+If Pi expands a `/skill:name` command sent from CyDo, CyDo shows
+“Pi rewrote a CyDo message” and ends the session. A rewritten message
+that started a turn stays in Pi's session. When you resume, the conversation
+continues from the expanded text.
+
+CyDo rejects a rewritten steer and returns the original text to the
+composer. During shutdown, Pi can dequeue the steer at the tool-turn
+boundary and save the expanded text in its journal. Check the conversation
+after resuming before you resend the steer, since resending it can
+duplicate it.
+
+CyDo correlates each submission with the text Pi echoes or queues. Pi's RPC
+provides neither the client message ID nor the prepared-text report that
+would allow CyDo to track rewritten input. Pi's ACP protocol provides
+prepared-text reporting. Prompt templates stay disabled, so `/name`
+reaches the model as literal text.
 
 ## Support matrix
 
@@ -91,6 +127,9 @@ sandboxed Pi agents.
 | Importing existing Pi sessions | ✘ |
 | Live model and effort switching | ✔ Between turns. End the task before clearing an explicitly set model or effort. On resume, Pi applies the profile default for each cleared setting. |
 | Pi-native subagents and background commands | ✘ |
+| Your Pi skills (model-invoked) | ✔ |
+| `/skill:` commands sent from CyDo | ✘ |
+| Prompt templates | ✘ CyDo cannot track template expansion. `/name` reaches the model literally. |
 
 ## Interrupt and queued messages
 

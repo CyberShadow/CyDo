@@ -7,6 +7,9 @@ import cydo.protocol : TranslatedEvent;
 /// The App attaches its acceptance continuation directly to the driver promise
 /// (see server/app.d). FIFO callSoon puts it ahead of the barrier commit, and
 /// ae drains all next ticks before polling I/O, so later echoes pass through.
+/// Hold a submission's barrier when fulfilling its receipt, then commit it.
+/// Sequence driver-detected endings through afterHeld so the App commits
+/// earlier receipts before observing the ending.
 /// An event reaching the head without a sink is discarded. Held events use the
 /// sink installed when they are released.
 /// Events use publish or publishEcho. Positional effects use afterHeld, and
