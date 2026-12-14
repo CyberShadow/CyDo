@@ -78,8 +78,12 @@ export function outlineAnswerText(
 }
 
 function outlineUserBadge(flags: Parameters<typeof messageBadges>[0]) {
-  return messageBadges(flags).find(
-    ({ class: name }) => name === "steering" || name === "synthetic",
+  const badges = messageBadges(flags);
+  return (
+    badges.find((badge) => badge.nativeOrigin) ??
+    badges.find(
+      ({ class: name }) => name === "steering" || name === "synthetic",
+    )
   );
 }
 
@@ -203,6 +207,7 @@ function projectPrefixEntry(entry: HistoryOutlineEntry) {
                   type: "user",
                   isSteering: entry.steering,
                   isSynthetic: entry.synthetic,
+                  nativeOrigin: entry.native_origin,
                 })
               : undefined,
           cydoLabel: entry.label || undefined,

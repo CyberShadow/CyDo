@@ -469,6 +469,7 @@ private:
     int[] base_;
     int[] rowBases_;
     EventFacts[] facts_;
+    Nullable!string[size_t] nativeUserOrigins_;
     OutlineUserBody*[] outlineUsers_;
     bool hasSessionInit_;
     int[size_t] anchorBases_;
@@ -547,6 +548,11 @@ public:
         return facts_;
     }
 
+    package(cydo) Nullable!string nativeUserOriginAt(size_t seq) const
+    {
+        return nativeUserOrigins_.get(seq, Nullable!string.init);
+    }
+
     package(cydo) int primaryBaseAt(size_t seq) const
     {
         return base_[seq];
@@ -579,6 +585,8 @@ private:
             auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &persistedUserUuid);
             base = indexed.base;
             facts_ ~= indexed.facts;
+            if (!indexed.nativeOrigin.isNull)
+                nativeUserOrigins_[seq] = indexed.nativeOrigin;
             outlineUsers_ ~= null;
             if (indexed.consumption != UserConsumption.confirm)
                 userConsumption_[seq] = indexed.consumption;
@@ -850,9 +858,9 @@ public:
     void replaceAt(size_t i, Data event)
     {
         assert(isLoaded, "HistoryStore.replaceAt requires loaded state");
-        enforce(facts_[i].kind != EventKind.userConsumed ||
+        enforce((facts_[i].kind != EventKind.userConsumed && facts_[i].kind != EventKind.userOrigin) ||
             event.unsafeContents == history_[i].unsafeContents,
-            "History replacement must preserve user consumption");
+            "History replacement must preserve user updates");
         event.enter((scope const(ubyte)[] bytes) {
             auto envelope = cast(const(char)[]) bytes;
             enforce(ReferenceIndex.classify(envelope) == facts_[i],
@@ -955,6 +963,7 @@ public:
         base_ = null;
         rowBases_ = null;
         facts_ = null;
+        nativeUserOrigins_ = null;
         outlineUsers_ = null;
         hasSessionInit_ = false;
         anchorBases_ = null;

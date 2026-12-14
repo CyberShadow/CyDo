@@ -255,6 +255,81 @@ describe("MessageList top-edge badges", () => {
     expect(wrapper.querySelector(".message .meta-badge")).toBeNull();
   });
 
+  it.each([
+    ["parent_agent", "parent agent"],
+    ["peer", "peer"],
+    ["coordinator", "coordinator"],
+    ["task-notification", "task notification"],
+    ["subagent", "subagent"],
+    ["future-origin", "future-origin"],
+  ])("renders the native origin badge for %s", (nativeOrigin, label) => {
+    const root = renderMessages([
+      {
+        id: "native-user",
+        type: "user",
+        isMeta: nativeOrigin === "coordinator",
+        isSynthetic:
+          nativeOrigin !== "parent_agent" && nativeOrigin !== "coordinator",
+        nativeOrigin,
+        content: [{ type: "text", text: "Continue the task." }],
+      },
+    ]);
+    expect(
+      Array.from(
+        root.querySelectorAll(".meta-badge"),
+        (badge) => badge.textContent,
+      ),
+    ).toEqual([label]);
+  });
+
+  it.each([
+    { kinds: ["task-notification"] },
+    { kinds: ["task notification"] },
+    { kinds: ["task-notification", "task notification"] },
+  ])("collapses origin aliases in meta kinds $kinds", ({ kinds }) => {
+    const root = renderMessages([
+      {
+        id: "notification",
+        type: "user",
+        isMeta: true,
+        metaKinds: [...kinds, "agents_md.instructions"],
+        nativeOrigin: "task-notification",
+        content: [{ type: "text", text: "The child task finished." }],
+      },
+    ]);
+    expect(
+      Array.from(
+        root.querySelectorAll(".meta-badge"),
+        (badge) => badge.textContent,
+      ),
+    ).toEqual(["agents_md.instructions", "task notification"]);
+  });
+
+  it.each([
+    { isMeta: false, label: "synthetic" },
+    { isMeta: true, label: "meta" },
+  ])(
+    "keeps the generic $label badge for an empty origin",
+    ({ isMeta, label }) => {
+      const root = renderMessages([
+        {
+          id: "native-user",
+          type: "user",
+          isMeta,
+          isSynthetic: !isMeta,
+          nativeOrigin: "",
+          content: [{ type: "text", text: "Continue the task." }],
+        },
+      ]);
+      expect(
+        Array.from(
+          root.querySelectorAll(".meta-badge"),
+          (badge) => badge.textContent,
+        ),
+      ).toEqual([label]);
+    },
+  );
+
   it("renders one ordered row of badges for an assistant message", () => {
     const root = renderMessages([
       {
@@ -301,6 +376,26 @@ describe("MessageList top-edge badges", () => {
 
     expect(root.textContent).toContain(cydoMeta.label);
     expect(root.querySelector(".meta-badge")).toBeNull();
+  });
+
+  it("renders only the native origin badge on a CyDo-styled user row", () => {
+    const root = renderMessages([
+      {
+        ...steering,
+        isMeta: true,
+        metaKinds: ["agents_md.instructions"],
+        isSynthetic: true,
+        cydoMeta: { label: "Nudge", severity: "info" },
+        nativeOrigin: "parent_agent",
+      },
+    ]);
+    expect(root.textContent).toContain("Nudge");
+    expect(
+      Array.from(
+        root.querySelectorAll(".meta-badge"),
+        (badge) => badge.textContent,
+      ),
+    ).toEqual(["parent agent"]);
   });
 
   it("omits the badge row for a plain message", () => {

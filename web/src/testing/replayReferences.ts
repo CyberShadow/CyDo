@@ -3,6 +3,7 @@ import {
   isRootSubmissionClaim,
   isUserEcho,
   matchesHistoryConsumption,
+  matchesHistoryUserOrigin,
   matchesHistoryReceipt,
   matchesUserEcho,
 } from "../historyReferenceTargets";
@@ -17,6 +18,7 @@ interface UserRow {
   position: number;
   uuid?: string;
   nativeSubmission?: string;
+  originSubmission?: string;
   nonce?: string;
   correlation?: string;
   expectedNative?: string;
@@ -103,7 +105,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
         nonce: browserNonce,
         correlation: correlationId,
         nativeSubmission: nativeUuid,
-
+        originSubmission: nativeUuid,
         sidechain: false,
         pending: true,
         provisional: true,
@@ -163,6 +165,8 @@ export function replayReferenceRecorder(configuredDriver = "") {
             nonce: event.browser_nonce,
             correlation: event.correlation_id,
             nativeSubmission: event.native_submission_uuid,
+            originSubmission:
+              event.native_submission_uuid ?? previous?.originSubmission,
             parent: event.parent_tool_use_id,
             sidechain: event.is_sidechain === true,
             pending: event.pending === true || echoPending,
@@ -178,6 +182,13 @@ export function replayReferenceRecorder(configuredDriver = "") {
               }
             : undefined;
         }
+        case "user_message/origin":
+          return {
+            base:
+              firstUser((row) =>
+                matchesHistoryUserOrigin(row.uuid, row.originSubmission, event),
+              )?.seq ?? null,
+          };
         case "user_message/consumed": {
           const row = firstUser((row) => matchesHistoryConsumption(row, event));
           if (!row) return { base: null };
@@ -196,7 +207,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
               row.provisional = !!event.native_uuid;
             }
             if (event.consumed_as === "steering")
-              row.nativeSubmission = event.native_uuid;
+              row.nativeSubmission = row.originSubmission = event.native_uuid;
           }
           return { base: row.seq };
         }

@@ -15,7 +15,7 @@ export function ResourceTaskNotice({
   missing = false,
   onInterrupt,
 }: {
-  task: Pick<TaskState, "tid" | "resourceKind" | "parentTid">;
+  task: Pick<TaskState, "tid" | "resourceKind" | "parentTid" | "capabilities">;
   missing?: boolean;
   onInterrupt?: () => void;
 }) {
@@ -39,7 +39,9 @@ export function ResourceTaskNotice({
       {owner !== undefined && (
         <TaskLink tid={owner} layout="chip" testId="resource-owner-link" />
       )}
-      {!missing && <span>{owner !== undefined ? ", " : " · "}read-only</span>}
+      {!missing && !task.capabilities?.send && !task.capabilities?.draft && (
+        <span>{owner !== undefined ? ", " : " · "}read-only</span>
+      )}
       {onInterrupt && (
         <button class="btn btn-stop" onClick={onInterrupt}>
           Interrupt

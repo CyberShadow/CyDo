@@ -462,6 +462,7 @@ export function composer(task: TaskState) {
     : undefined;
   return {
     canCompose: canCompose(task),
+    capabilities: caps,
     suggestionSendAllowed:
       task.publishedReplay?.suggestionSendAllowed ??
       canTaskActivateSuggestion(task),

@@ -18,7 +18,7 @@ enum EventKind : ubyte
 {
     other, userStart, assistantStart, textStart, toolStart, itemDelta, itemOutputDelta, itemCompleted,
     itemResult, itemDenied, itemAbandoned, turnDelta, turnStop, turnResult, userConsumed,
-    receipt, sessionInit, sessionMetadata
+    receipt, sessionInit, sessionMetadata, userOrigin
 }
 
 enum UserConsumption : ubyte { confirm, remove, steering }
@@ -84,7 +84,7 @@ static assert(EventFacts.sizeof == 2);
 @JSONPartial private struct Probe
 {
     string type, item_type, item_id, tool_use_id, task_id, run_id;
-    Nullable!string parent_tool_use_id;
+    Nullable!string parent_tool_use_id, native_origin;
     string uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
     string consumed_as, agent, setup_anchor, name, tool_server, delta_type;
     JSONFragment input, content, tool_result, text;
@@ -134,6 +134,7 @@ private EventFacts eventFacts(ref const Envelope envelope) pure
     case "item/abandoned": kind = EventKind.itemAbandoned; break;
     case "turn/delta": kind = EventKind.turnDelta; break;
     case "user_message/consumed": kind = EventKind.userConsumed; break;
+    case "user_message/origin": kind = EventKind.userOrigin; break;
     case "": if (envelope.unconfirmedUserEvent.json.length) kind = EventKind.receipt; break;
     case "turn/stop": kind = EventKind.turnStop; break;
     case "turn/result": kind = EventKind.turnResult; break;
@@ -307,7 +308,7 @@ struct ReferenceIndex
     {
         size_t id, seq;
         DisplayOrder order;
-        string uuid, nativeSubmission, nonce, correlation, parent, expectedNative;
+        string uuid, nativeSubmission, originSubmission, nonce, correlation, parent, expectedNative;
         bool pending, provisional, sidechain, echoPending, hasParent;
         Positioned position() const
         {
@@ -316,7 +317,7 @@ struct ReferenceIndex
     }
 
     private enum Identity { uuid, submission, nonce, correlation, expected, unboundNonce }
-    private enum Match { scoped, pending, global, receipt }
+    private enum Match { scoped, pending, global, receipt, origin }
 
     private struct UserKey
     {
@@ -371,6 +372,7 @@ struct ReferenceIndex
         echoKeys(Match.scoped);
         if (user.pending || user.provisional) echoKeys(Match.pending);
         add(Identity.uuid, Match.global, user.uuid);
+        add(Identity.uuid, Match.origin, user.uuid, user.originSubmission);
         add(Identity.nonce, Match.global, user.nonce);
         if (!user.hasParent && !user.sidechain)
         {
@@ -468,6 +470,7 @@ struct ReferenceIndex
             return Base(cast(int) users[previous].seq);
 
         addUser(User(seq: seq, order: DisplayOrder(seq), nativeSubmission: receipt.native_uuid,
+            originSubmission: receipt.native_uuid,
             nonce: receipt.browser_nonce, correlation: receipt.correlation_id,
             pending: true, provisional: true));
         return Base(missing);
@@ -499,6 +502,7 @@ struct ReferenceIndex
         auto order = stream ? DisplayOrder(*stream, seq) : DisplayOrder(seq);
         auto base = Base(row: stream ? cast(int) *stream : absent);
         User echo = User(seq: seq, order: order, uuid: e.uuid, nativeSubmission: e.native_submission_uuid,
+            originSubmission: e.native_submission_uuid,
             nonce: e.browser_nonce, correlation: e.correlation_id,
             parent: parent, pending: e.pending, sidechain: e.is_sidechain,
             hasParent: !e.parent_tool_use_id.isNull);
@@ -519,6 +523,8 @@ struct ReferenceIndex
             echo.echoPending = e.is_replay && row.pending;
             echo.pending = echo.echoPending;
             base.echoPending = echo.echoPending;
+            if (e.native_submission_uuid is null)
+                echo.originSubmission = row.originSubmission;
             echo.id = row.id;
             updateUser(users[previous], echo);
             base.primary = cast(int) row.seq;
@@ -534,6 +540,7 @@ struct ReferenceIndex
         Base base;
         EventFacts facts;
         UserConsumption consumption;
+        Nullable!string nativeOrigin;
     }
 
     static EventFacts classify(scope const(char)[] raw)
@@ -551,6 +558,9 @@ struct ReferenceIndex
         auto envelope = jsonParse!Envelope(raw);
         CommitResult result;
         result.facts = eventFacts(envelope);
+        if (result.facts.kind == EventKind.userStart || result.facts.kind == EventKind.userConsumed ||
+            result.facts.kind == EventKind.userOrigin)
+            result.nativeOrigin = envelope.event.native_origin;
         result.base = commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid, result.consumption);
         return result;
     }
@@ -755,6 +765,11 @@ struct ReferenceIndex
                 if (!owner.isNull) return cast(int) owner.get;
                 if (auto start = key in standaloneRuns) return cast(int) *start;
                 return missing;
+            case "user_message/origin":
+            {
+                const id = firstUser(Identity.uuid, Match.origin, e.uuid, e.native_uuid);
+                return id == missing ? missing : cast(int) users[id].seq;
+            }
             case "user_message/consumed":
                 int id = missing;
                 findFirst(id, Identity.uuid, Match.global, e.uuid);
@@ -780,7 +795,7 @@ struct ReferenceIndex
                 if (e.consumed_as == "steering")
                 {
                     consumption = UserConsumption.steering;
-                    row.nativeSubmission = e.native_uuid;
+                    row.nativeSubmission = row.originSubmission = e.native_uuid;
                 }
                 updateUser(users[id], row);
                 return target;

@@ -16,6 +16,14 @@ const cases: [
   ],
   ["meta", { isMeta: true }, [{ class: "meta", label: "meta" }]],
   [
+    "meta with an empty kind",
+    { isMeta: true, isCompactSummary: true, metaKinds: [""] },
+    [
+      { class: "compact-summary", label: "compact summary" },
+      { class: "meta", label: "meta" },
+    ],
+  ],
+  [
     "ordered meta kinds",
     {
       isMeta: true,

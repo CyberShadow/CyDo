@@ -29,7 +29,7 @@ import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
 import { AssistantMessage } from "./AssistantMessage";
 import { UserImage, UserMessage } from "./UserMessage";
-import { MessageBadges } from "./MessageBadges";
+import { MessageBadges, messageBadges } from "./MessageBadges";
 import { CopyButton, CodePre } from "./CopyButton";
 import { useDevMode } from "../devMode";
 import { Markdown } from "./Markdown";
@@ -715,14 +715,24 @@ const MessageView = memo(
     let inner;
     let badgeRow = null;
     switch (msg.type) {
-      case "user":
+      case "user": {
         inner = msg.cydoMeta ? (
           <SystemUserMessage message={msg} />
         ) : (
           <UserMessage message={msg} />
         );
-        if (!msg.cydoMeta) badgeRow = <MessageBadges message={msg} />;
+        const badges = messageBadges(msg);
+        badgeRow = (
+          <MessageBadges
+            badges={
+              msg.cydoMeta
+                ? badges.filter((badge) => badge.nativeOrigin)
+                : badges
+            }
+          />
+        );
         break;
+      }
       case "diagnostic": {
         const body = msg.content
           .filter((block) => block.type === "text")
@@ -732,7 +742,7 @@ const MessageView = memo(
         break;
       }
       case "assistant":
-        badgeRow = <MessageBadges message={msg} />;
+        badgeRow = <MessageBadges badges={messageBadges(msg)} />;
         inner = (
           <AssistantMessage
             topLevelSuggestionActions

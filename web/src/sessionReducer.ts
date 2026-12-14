@@ -458,6 +458,29 @@ function reduceCompactBoundary(
 
 // History targets
 
+function applyOutlinePrefixUserOrigin(
+  b: WriteBatch,
+  s: SessionState,
+  origin: number,
+  nativeOrigin: string,
+  steering = false,
+): SessionState {
+  const index = s.outlinePrefix.findIndex(
+    (entry) => entry.kind === "user" && entry.origin === origin,
+  );
+  if (index === -1) return s;
+  const entry = s.outlinePrefix[index]!;
+  const prefix = b.array(s.outlinePrefix);
+  prefix[index] = {
+    ...entry,
+    native_origin: nativeOrigin,
+    steering: entry.steering || steering,
+  };
+  const next = b.object(s);
+  next.outlinePrefix = prefix;
+  return next;
+}
+
 function dropOutlinePrefix(
   b: WriteBatch,
   s: SessionState,
@@ -1609,6 +1632,7 @@ function reduceItemStartedUserMessage(
       pending: true,
       isSidechain: event.is_sidechain,
       isSynthetic: event.is_synthetic || undefined,
+      nativeOrigin: event.native_origin,
       localCommandRecovery,
       isMeta: event.is_meta || undefined,
       metaKinds: event.meta_kinds,
@@ -1643,6 +1667,7 @@ function reduceItemStartedUserMessage(
     content: displayBlocks,
     isSidechain: event.is_sidechain,
     isSynthetic: event.is_synthetic || undefined,
+    nativeOrigin: event.native_origin ?? reconciled?.nativeOrigin,
     localCommandRecovery,
     isMeta: event.is_meta || undefined,
     metaKinds: event.meta_kinds,
@@ -1712,7 +1737,15 @@ function reduceUserMessageConsumed(
     return event.consumed_as === "cancelled" ||
       (replacesEnqueue && event.uuid.startsWith("enqueue-"))
       ? dropOutlinePrefix(b, s, "origin", base!, true)
-      : s;
+      : event.native_origin != null
+        ? applyOutlinePrefixUserOrigin(
+            b,
+            s,
+            base!,
+            event.native_origin,
+            event.consumed_as === "steering",
+          )
+        : s;
   }
   const resolved = resolveUserRow(
     s,
@@ -1736,6 +1769,7 @@ function reduceUserMessageConsumed(
   upgraded.pending = undefined;
   upgraded.ackState = undefined;
   upgraded.echoPending = undefined;
+  upgraded.nativeOrigin = event.native_origin ?? upgraded.nativeOrigin;
   if (upgraded.isProvisional) {
     if (event.native_uuid) upgraded.expectedNativeUuid = event.native_uuid;
     else {
@@ -2584,9 +2618,25 @@ function reduceEvent(
 
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg, refs!.base as number | null);
-    case "user_message/origin":
-      // The server links this by UUID for abbreviation. The browser has no consumer.
-      return s;
+    case "user_message/origin": {
+      const base = refs!.base as number | null;
+      if (classifyBase(s, base) === "outside")
+        return applyOutlinePrefixUserOrigin(b, s, base!, msg.native_origin);
+      const resolved = resolveUserRow(
+        s,
+        base,
+        (row) => row.uuid === msg.uuid,
+        "user message for native origin",
+      );
+      if (!resolved) return s;
+      const { index } = resolved;
+      const next = b.object(s);
+      next.messages = b.array(next.messages);
+      const row = b.object(next.messages[index]!);
+      row.nativeOrigin = msg.native_origin;
+      next.messages[index] = row;
+      return next;
+    }
 
     case "item/delta":
       return reduceItemDelta(b, s, msg, refs!.base as number | null);

@@ -1202,7 +1202,7 @@ struct ItemStartedEvent
 	@JSONOptional string uuid;
 	@WireSemantics(`Native submission identity for matching a user echo to an earlier submission or receipt.`)
 	@JSONOptional string native_submission_uuid;
-	@WireSemantics(`Agent-provided origin kind for a user message.`)
+	@WireSemantics(`Agent-provided nonhuman origin kind for a user message. OpenCode emits "parent_agent" for a user row written by the parent agent into a native child session.`)
 	@JSONOptional string native_origin;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool native_uuid_ambiguous;
@@ -1318,6 +1318,7 @@ struct UserMessageConsumedEvent
 	@JSONOptional string correlation_id;
 	@WireSemantics("The native identity of the consumption echo, when available. History can match the row by its original UUID or by this alias.")
 	@JSONOptional string native_uuid;
+	@WireSemantics(`Agent-provided nonhuman origin kind for the consumed user message, with the same values as ItemStartedEvent.native_origin.`)
 	@JSONOptional string native_origin;
 }
 
@@ -1327,6 +1328,7 @@ struct UserMessageOriginEvent
 	string type = "user_message/origin";
 	string uuid;
 	string native_uuid;
+	@WireSemantics(`Agent-provided nonhuman origin kind for the confirmed user message, with the same values as ItemStartedEvent.native_origin.`)
 	string native_origin;
 }
 
@@ -1873,6 +1875,8 @@ struct HistoryOutlineEntry
 	bool synthetic;
 	@JSONOptional int question_count;
 	@JSONOptional Nullable!int row;
+	@WireSemantics(`Agent-provided nonhuman origin of an unloaded user entry. The browser does not inherit it from an unloaded predecessor when projecting a loaded echo.`)
+	@JSONOptional string native_origin;
 }
 
 @WireSemantics(`A request_history reply opens with task_history_start, then sends sequenced replay frames and history_operations when available, and closes the replay window with task_history_end. Buffered frames and supplemental state can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
@@ -2402,6 +2406,7 @@ root text/thinking/tool start: confirmed_bases  confirmed echo origins          
 user echo: base                     user row in the same parent scope           new row
 receipt with identity: base         root user row                               new row
 user_message/consumed: base         user row by uuid or correlation nonce       unknown row
+user_message/origin: base           stored user row by uuid and native submission uuid unknown row
 ask item start/completion: ask      decoded questions                           no
 ask item result: ask                decoded answers and optional comment        no
 agent/context: base                 tool or message identified by owner         no

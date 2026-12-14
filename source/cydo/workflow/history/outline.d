@@ -40,6 +40,7 @@ private struct User
 {
 	DisplayOrder order;
 	bool pending, hidden, steering, synthetic;
+	string nativeOrigin;
 }
 
 @JSONPartial private struct Ask
@@ -237,8 +238,12 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			if (base.primary >= 0)
 			{
 				user.steering |= !pending && facts.isReplayUser && users[base.primary].steering;
+				// A loaded browser echo cannot inherit from an unloaded predecessor.
+				if (!pending) user.nativeOrigin = users[base.primary].nativeOrigin;
 				users.remove(base.primary);
 			}
+			auto nativeOrigin = history.nativeUserOriginAt(seq);
+			if (!nativeOrigin.isNull) user.nativeOrigin = nativeOrigin.get;
 			users[origin] = user;
 			break;
 
@@ -252,7 +257,14 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				auto user = &users[base.primary];
 				user.pending = false;
 				user.steering |= consumption == UserConsumption.steering;
+				auto nativeOrigin = history.nativeUserOriginAt(seq);
+				if (!nativeOrigin.isNull) user.nativeOrigin = nativeOrigin.get;
 			}
+			break;
+
+		case EventKind.userOrigin:
+			if (auto user = base.primary in users)
+				user.nativeOrigin = history.nativeUserOriginAt(seq).get;
 			break;
 
 		case EventKind.turnStop:
@@ -340,7 +352,8 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		if (user.pending || user.hidden) continue;
 		auto body = selectVisibleUser(history, origin, replayUserMeta);
 		entries ~= OrderedEntry(user.order, HistoryOutlineEntry(origin, HistoryOutlineKind.user,
-			body.text, body.label, body.labelIsPreview, user.steering, user.synthetic));
+			body.text, body.label, body.labelIsPreview, user.steering, user.synthetic,
+			native_origin: user.nativeOrigin));
 	}
 	foreach (origin, block; blocks)
 	{

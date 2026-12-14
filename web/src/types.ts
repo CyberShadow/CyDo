@@ -105,6 +105,7 @@ export interface DisplayMessage {
   /** The agent withdrew this response (turn/retracted); kept on display. */
   retracted?: boolean;
   isSynthetic?: boolean;
+  nativeOrigin?: ItemStartedEvent["native_origin"];
   localCommandRecovery?: ItemStartedEvent["local_command_recovery"];
   isMeta?: boolean;
   /** Agent-reported kinds of a meta message, shown as badges. */

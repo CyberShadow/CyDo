@@ -11,7 +11,11 @@ import { Markdown } from "./Markdown";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ToolCall } from "./ToolCall";
 import { toolInput } from "../toolInput";
-import { MessageBadges, isSyntheticAssistant } from "./MessageBadges";
+import {
+  MessageBadges,
+  isSyntheticAssistant,
+  messageBadges,
+} from "./MessageBadges";
 import { UserMessage } from "./UserMessage";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { StickyScroll } from "./StickyScroll";
@@ -65,7 +69,7 @@ function NestedMessageWrapper({
         <SourceView msg={msg} tid={tid} />
       ) : (
         <>
-          <MessageBadges message={msg} />
+          <MessageBadges badges={messageBadges(msg)} />
           {children}
         </>
       )}

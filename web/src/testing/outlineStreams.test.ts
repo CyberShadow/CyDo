@@ -108,6 +108,7 @@ function captureStream({ name, driver, operations, stored }: Stream) {
         label_is_preview: entry.cydoLabelIsPreview ?? false,
         steering: kind === "user" && !!row.isSteering,
         synthetic: kind === "user" && !!row.isSynthetic,
+        native_origin: kind === "user" ? row.nativeOrigin : undefined,
         question_count: entry.questionCount ?? 0,
         row: block ? row.originSeq : undefined,
       },
@@ -406,6 +407,75 @@ it.each(receiptCases)("$stream.name", ({ stream, expected }) => {
   ]);
 });
 
+const nativeOriginCases = (
+  [
+    ["start", "peer"],
+    ["consumption", "coordinator"],
+    ["late update", "task-notification"],
+  ] as const
+).map(([source, nativeOrigin]) => {
+  const events: AgnosticEvent[] = [
+    {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "queued-42",
+      uuid: "enqueue-42",
+      text: "Native user message",
+      ...(source === "start"
+        ? { native_origin: nativeOrigin }
+        : { pending: true }),
+    },
+  ];
+  if (source === "consumption") {
+    events.push({
+      type: "user_message/consumed",
+      uuid: "enqueue-42",
+      native_uuid: "native-42",
+      consumed_as: "steering",
+      native_origin: nativeOrigin,
+    });
+  }
+  if (source === "late update") {
+    events.push(
+      {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "echo-42",
+        uuid: "echo-42",
+        native_submission_uuid: "enqueue-42",
+        text: "Native user message",
+      },
+      {
+        type: "user_message/origin",
+        uuid: "echo-42",
+        native_uuid: "enqueue-42",
+        native_origin: nativeOrigin,
+      },
+    );
+  }
+  return {
+    stream: {
+      name: `native origin from ${source}`,
+      driver: "claude" as const,
+      operations: fixtureOperations(
+        events.map((event, seq) => ({ seq, event })),
+        "claude",
+      ),
+    },
+    nativeOrigin,
+    origin: source === "late update" ? 1 : 0,
+  };
+});
+
+it.each(nativeOriginCases)(
+  "$stream.name",
+  ({ stream, nativeOrigin, origin }) => {
+    expect(captureStream(stream).entries).toMatchObject([
+      { kind: "user", origin, native_origin: nativeOrigin },
+    ]);
+  },
+);
+
 it("adds an outline entry when a textless start receives its first delta", () => {
   expect(captureStream(textStream).entries).toContainEqual(
     expect.objectContaining({ kind: "agent", text: "started by delta" }),
@@ -572,6 +642,7 @@ it("captures raw outline entries from full reference-stream replays", () => {
     },
     ...normalizationCases.map(({ stream }) => stream),
     ...receiptCases.map(({ stream }) => stream),
+    ...nativeOriginCases.map(({ stream }) => stream),
     textStream,
   ];
   const captured = streams.map(captureStream);

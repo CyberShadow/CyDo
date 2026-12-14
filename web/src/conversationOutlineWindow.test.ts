@@ -80,6 +80,60 @@ describe("windowed conversation overview", () => {
     },
   );
 
+  it("uses the same native origin badge on unloaded and loaded user entries", () => {
+    const prefix = replayStart(makeTaskState(1), 20, [
+      {
+        ...prefixEntry(2, "user"),
+        steering: true,
+        synthetic: true,
+        native_origin: "peer",
+      },
+    ]);
+    const loaded = reduceMessage(
+      makeTaskState(1),
+      {
+        ...echo,
+        is_steering: true,
+        is_synthetic: true,
+        native_origin: "peer",
+      },
+      2,
+      undefined,
+      { base: null },
+    );
+
+    const badge = outline(loaded)[0]?.badge;
+    expect(badge).toMatchObject({ label: "peer", nativeOrigin: true });
+    expect(outline(prefix)[0]?.badge).toEqual(badge);
+  });
+
+  it.each<AgnosticEvent>([
+    {
+      type: "user_message/consumed",
+      uuid: "enqueue-42",
+      native_uuid: "native-42",
+      consumed_as: "steering",
+      native_origin: "task-notification",
+    },
+    {
+      type: "user_message/origin",
+      uuid: "enqueue-42",
+      native_uuid: "native-42",
+      native_origin: "task-notification",
+    },
+  ])("updates the unloaded user badge on $type", (event) => {
+    const initial = replayStart(makeTaskState(1), 20, [
+      { ...prefixEntry(2, "user"), steering: true },
+      { ...prefixEntry(3, "user"), steering: true },
+    ]);
+    const reduced = reduceMessage(initial, event, 25, undefined, { base: 2 });
+
+    expect(outline(reduced)).toMatchObject([
+      { origin: 2, badge: { label: "task notification", nativeOrigin: true } },
+      { origin: 3, badge: { label: "steering" } },
+    ]);
+  });
+
   it("replaces the prefix on a reset and replaces it again on expansion", () => {
     const initial = replayStart(makeTaskState(1), 20, [
       prefixEntry(5, "user"),

@@ -81,6 +81,7 @@ export function historyReferenceTargets(
     case "agent/unrecognized":
     case "cydo/task_diagnostic":
       return { row_base: { kind: "row", nullable: true } };
+    case "user_message/origin":
     case "user_message/consumed":
       return { base: { kind: "user", nullable: true } };
     case "agent/context":
@@ -156,6 +157,14 @@ export function matchesHistoryConsumption(
     sameHistoryIdentity(row.uuid, event.uuid) ||
     sameHistoryIdentity(row.nonce, event.correlation_id)
   );
+}
+
+export function matchesHistoryUserOrigin(
+  uuid: string | undefined,
+  nativeSubmission: string | undefined,
+  event: { uuid: string; native_uuid: string },
+): boolean {
+  return uuid === event.uuid && nativeSubmission === event.native_uuid;
 }
 
 export function matchesEchoIdentity(

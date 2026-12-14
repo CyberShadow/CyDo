@@ -4,7 +4,16 @@ interface MessageBadge {
   class: string;
   label: string;
   title?: string;
+  nativeOrigin?: true;
 }
+
+const nativeOriginLabels = new Map([
+  ["parent_agent", "parent agent"],
+  ["peer", "peer"],
+  ["coordinator", "coordinator"],
+  ["task-notification", "task notification"],
+  ["subagent", "subagent"],
+]);
 
 export function isSyntheticAssistant(
   msg: Pick<DisplayMessage, "model">,
@@ -22,6 +31,7 @@ export function messageBadges(
     | "isSteering"
     | "removed"
     | "isSynthetic"
+    | "nativeOrigin"
     | "isSidechain"
     | "model"
     | "retracted"
@@ -29,15 +39,22 @@ export function messageBadges(
 ): MessageBadge[] {
   const badges: MessageBadge[] = [];
   if (msg.type === "user") {
+    const origin = msg.nativeOrigin;
+    const originLabel = origin && (nativeOriginLabels.get(origin) ?? origin);
+    const originBadge: MessageBadge | undefined = originLabel
+      ? { class: "meta meta-kind", label: originLabel, nativeOrigin: true }
+      : undefined;
     if (msg.isCompactSummary) {
       badges.push({ class: "compact-summary", label: "compact summary" });
     }
     if (msg.isMeta) {
-      if (msg.metaKinds?.length) {
-        for (const kind of msg.metaKinds) {
+      const beforeMetaKinds = badges.length;
+      for (const kind of msg.metaKinds ?? []) {
+        if (kind && kind !== origin && kind !== originLabel) {
           badges.push({ class: "meta meta-kind", label: kind });
         }
-      } else {
+      }
+      if (!originBadge && badges.length === beforeMetaKinds) {
         badges.push({ class: "meta", label: "meta" });
       }
     } else if (msg.isSteering) {
@@ -46,7 +63,9 @@ export function messageBadges(
     if (msg.removed) {
       badges.push({ class: "removed", label: "not delivered" });
     }
-    if (
+    if (originBadge) {
+      badges.push(originBadge);
+    } else if (
       msg.isSynthetic &&
       !msg.isMeta &&
       !msg.isSteering &&
@@ -72,8 +91,7 @@ export function messageBadges(
   return badges;
 }
 
-export function MessageBadges({ message }: { message: DisplayMessage }) {
-  const badges = messageBadges(message);
+export function MessageBadges({ badges }: { badges: MessageBadge[] }) {
   if (badges.length === 0) return null;
 
   return (

@@ -2971,6 +2971,45 @@ it("explains browse-only access on failed, non-resumable tasks", () => {
   expect(root.textContent).toContain(BROWSE_ONLY_REASON);
 });
 
+it("renders an enabled composer for an interactive virtual task", () => {
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    session({
+      alive: true,
+      historyLoaded: true,
+      parentTid: 1,
+      resourceKind: "codex_thread",
+      capabilities: { ...testTaskCapabilities, send: true, draft: true },
+    }),
+  );
+
+  const input = root.querySelector<HTMLTextAreaElement>(".input-textarea");
+  expect(input?.disabled).toBe(false);
+});
+
+it.each([
+  { send: true, draft: false },
+  { send: false, draft: true },
+])(
+  "omits read-only from the resource notice with send=$send and draft=$draft",
+  ({ send, draft }) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      session({
+        alive: true,
+        historyLoaded: true,
+        parentTid: 1,
+        resourceKind: "codex_thread",
+        capabilities: { ...testTaskCapabilities, send, draft },
+      }),
+    );
+
+    const notice = root.querySelector(".resume-bar");
+    expect(notice?.textContent).toContain("Codex child thread");
+    expect(notice?.textContent).not.toContain("read-only");
+  },
+);
+
 it("shows the read-only resource notice and links to the whole-session owner", () => {
   const owner = makeTaskState(1, false, false, "Original session");
   const parent = {

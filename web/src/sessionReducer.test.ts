@@ -915,6 +915,38 @@ describe("history boundary replacement", () => {
   });
 });
 
+it.each([
+  { isReplay: false, pending: false },
+  { isReplay: true, pending: false },
+  { isReplay: true, pending: true },
+])(
+  "preserves native origin on a user row (replay=$isReplay, pending=$pending)",
+  ({ isReplay, pending }) => {
+    const event: ItemStartedEvent = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "native-user",
+      uuid: "native-user",
+      content: [{ type: "text", text: "Continue the task." }],
+      native_origin: "parent_agent",
+      is_replay: isReplay,
+      pending,
+    };
+
+    const next = reduceMessage(
+      makeState(),
+      event,
+      7,
+      undefined,
+      pending ? undefined : { base: null },
+    );
+
+    expect(next.messages).toEqual([
+      expect.objectContaining({ type: "user", nativeOrigin: "parent_agent" }),
+    ]);
+  },
+);
+
 describe("live user echo reconciliation", () => {
   const prompt = "reconcile this replayed user message";
   const correlationId = "replay-correlation";
@@ -1685,6 +1717,61 @@ describe("queue history reducer", () => {
       }),
     ]);
   });
+
+  it.each(["consumption", "late update"] as const)(
+    "applies native origin to an in-place steering row from a %s",
+    (source) => {
+      const state = reduceMessage(
+        makeState(),
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "queued",
+          uuid: "enqueue-42",
+          pending: true,
+        },
+        1,
+      );
+      const consumed = reduceMessage(
+        state,
+        {
+          type: "user_message/consumed",
+          uuid: "enqueue-42",
+          native_uuid: "notification-42",
+          consumed_as: "steering",
+          ...(source === "consumption" && {
+            native_origin: "task-notification",
+          }),
+        },
+        2,
+        undefined,
+        { base: 1 },
+      );
+      const next =
+        source === "consumption"
+          ? consumed
+          : reduceMessage(
+              consumed,
+              {
+                type: "user_message/origin",
+                uuid: "enqueue-42",
+                native_uuid: "notification-42",
+                native_origin: "task-notification",
+              },
+              3,
+              undefined,
+              { base: 1 },
+            );
+
+      expect(next.messages).toEqual([
+        expect.objectContaining({
+          id: state.messages[0]?.id,
+          isSteering: true,
+          nativeOrigin: "task-notification",
+        }),
+      ]);
+    },
+  );
 
   it("replaces a provisional enqueue bubble with its canonical text and image echo", () => {
     const image = {

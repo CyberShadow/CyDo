@@ -1564,6 +1564,7 @@ const ComposerArea = memo(function ComposerArea({
             tid,
             resourceKind: task.resourceKind,
             parentTid: task.parentTid,
+            capabilities: task.capabilities,
           }}
           onInterrupt={
             task.canInterrupt && connectionStatus === "connected"

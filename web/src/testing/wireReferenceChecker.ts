@@ -6,6 +6,7 @@ import {
   isHistoryItemTarget,
   isRootSubmissionClaim,
   matchesHistoryConsumption,
+  matchesHistoryUserOrigin,
   matchesHistoryReceipt,
   matchesUserEcho,
   sameHistoryIdentity,
@@ -56,6 +57,7 @@ interface WireUser {
   uuid?: string;
   nonce?: string;
   nativeSubmission?: string;
+  originSubmission?: string;
   correlation?: string;
   parent?: string;
   sidechain?: boolean;
@@ -196,9 +198,16 @@ export function createWireReferenceChecker(configuredDriver = "") {
                 ? (row) => matchesHistoryReceipt(row, receipt)
                 : userStart(event)
                   ? (row) => matchesUserEcho(row, event, driver)
-                  : (row) =>
-                      event?.type === "user_message/consumed" &&
-                      matchesHistoryConsumption(row, event),
+                  : event?.type === "user_message/origin"
+                    ? (row) =>
+                        matchesHistoryUserOrigin(
+                          row.uuid,
+                          row.originSubmission,
+                          event,
+                        )
+                    : (row) =>
+                        event?.type === "user_message/consumed" &&
+                        matchesHistoryConsumption(row, event),
             )
           : undefined;
 
@@ -331,6 +340,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
           provisional: true,
           nonce: frame.browser_nonce,
           nativeSubmission: frame.native_uuid,
+          originSubmission: frame.native_uuid,
           correlation: frame.correlation_id,
         });
       switch (event?.type) {
@@ -344,6 +354,10 @@ export function createWireReferenceChecker(configuredDriver = "") {
               !!event.is_replay &&
               !!users.get(base)?.pending;
             if (echoPending) expectedEchoPending = true;
+            const inheritedSubmission =
+              typeof base === "number"
+                ? users.get(base)!.originSubmission
+                : undefined;
             if (typeof base === "number") users.delete(base);
             users.set(seq, {
               position: event.is_meta
@@ -354,6 +368,8 @@ export function createWireReferenceChecker(configuredDriver = "") {
               uuid: event.uuid,
               nonce: event.browser_nonce,
               nativeSubmission: event.native_submission_uuid,
+              originSubmission:
+                event.native_submission_uuid ?? inheritedSubmission,
               correlation: event.correlation_id,
               parent: event.parent_tool_use_id,
               sidechain: event.is_sidechain,
@@ -417,7 +433,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
                 row.provisional = !!event.native_uuid;
               }
               if (event.consumed_as === "steering")
-                row.nativeSubmission = event.native_uuid;
+                row.nativeSubmission = row.originSubmission = event.native_uuid;
             }
           }
           break;

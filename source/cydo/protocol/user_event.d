@@ -78,7 +78,7 @@ package(cydo) string messageText(P)(const ref P event)
 @JSONPartial package(cydo) struct UserEventInput
 {
 	string type, item_type;
-	@JSONOptional JSONFragment meta;
+	@JSONOptional JSONFragment meta, native_origin;
 	mixin MessageTextFields;
 	@JSONOptional bool isCompactSummary, is_replay, is_steering;
 }

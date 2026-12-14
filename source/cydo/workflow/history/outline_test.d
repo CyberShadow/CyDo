@@ -57,6 +57,7 @@ private struct OutlineFixture
 		bool label_is_preview, steering, synthetic;
 		int question_count;
 		@JSONOptional Nullable!int row;
+		@JSONOptional string native_origin;
 	}
 
 	string name, driver;
@@ -132,7 +133,7 @@ unittest
 		{
 			auto captured = OutlineFixture.Entry(entry.origin, entry.kind.to!string, entry.text,
 				entry.label, entry.label_is_preview, entry.steering, entry.synthetic,
-				entry.question_count, entry.row);
+				entry.question_count, entry.row, entry.native_origin);
 			assert(captured == fixture.entries[i],
 				format("%s, entry %s: got %s, expected %s",
 					fixture.name, i, captured, fixture.entries[i]));
@@ -156,6 +157,46 @@ unittest
 				format("%s, cut %s", fixture.name, cut));
 		}
 	}
+}
+
+@("History outline carries native user origins through the replay cut")
+unittest
+{
+	enum prefix = [
+		`{"type":"item/started","item_type":"user_message","uuid":"direct","text":"Direct","native_origin":"peer"}`,
+		`{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"text":"Typed consumption"}`,
+		`{"type":"item/started","item_type":"user_message","uuid":"enqueue-2","pending":true,"text":"Queued"}`,
+		`{"type":"item/started","item_type":"user_message","uuid":"echo-2","native_submission_uuid":"enqueue-2","text":"Late origin"}`,
+	];
+	enum updates = [
+		`{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"steering","native_uuid":"command-1","native_origin":"coordinator"}`,
+		`{"type":"user_message/origin","uuid":"echo-2","native_uuid":"command-1","native_origin":"subagent"}`,
+		`{"type":"user_message/origin","uuid":"enqueue-other","native_uuid":"enqueue-2","native_origin":"subagent"}`,
+	];
+	enum matching = `{"type":"user_message/origin","uuid":"echo-2","native_uuid":"enqueue-2","native_origin":"task-notification"}`;
+	auto history = emptyHistory("claude");
+	void append(string event)
+	{
+		history.appendLive(Data((`{"event":` ~ event ~ "}").representation), null);
+	}
+	auto normalizer = outlineNormalizer();
+	auto replayMeta = (ref const UserEventInput event) => normalizer.replayMetaJson(event);
+
+	foreach (event; prefix ~ updates)
+		append(event);
+
+	auto before = historyOutline(history, prefix.length, replayMeta);
+	assert(before.length == 3);
+	assert(before[0].origin == 0 && before[0].native_origin == "peer");
+	assert(before[1].origin == 1 && before[1].native_origin == "coordinator");
+	assert(before[2].origin == 3 && before[2].native_origin is null);
+
+	append(matching);
+	assert(history.baseAt(history.length - 1).primary == 3);
+	auto after = historyOutline(history, prefix.length, replayMeta);
+	assert(after.length == 3);
+	assert(after[0 .. 2] == before[0 .. 2]);
+	assert(after[2].origin == 3 && after[2].native_origin == "task-notification");
 }
 
 @("A cold outline cut only opens payloads needed by the prefix")

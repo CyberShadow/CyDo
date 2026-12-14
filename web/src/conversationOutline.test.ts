@@ -25,6 +25,36 @@ describe("conversation overview", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "keeps the native origin badge on a synthetic user entry (steering=%s)",
+    (isSteering) => {
+      const entries = conversationOutline({
+        messages: [
+          { ...prompt, isSynthetic: true, isSteering, nativeOrigin: "peer" },
+        ],
+        blocks: new Map(),
+      });
+      expect(entries).toMatchObject([
+        { preview: "Question", badge: { label: "peer", nativeOrigin: true } },
+      ]);
+    },
+  );
+
+  it("retains the steering badge on a CyDo-styled user entry without an origin", () => {
+    const entries = conversationOutline({
+      messages: [
+        { ...prompt, isSteering: true, cydoMeta: { label: "Restart nudge" } },
+      ],
+      blocks: new Map(),
+    });
+    expect(entries).toMatchObject([
+      {
+        cydoLabel: "Restart nudge",
+        badge: { class: "steering", label: "steering" },
+      },
+    ]);
+  });
+
   it("uses the CyDo label separately from the result preview and text badge", () => {
     const entries = conversationOutline({
       messages: [
