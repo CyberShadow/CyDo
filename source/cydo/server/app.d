@@ -1,6 +1,5 @@
 module cydo.server.app;
 
-
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 
 import core.lifetime : move;
@@ -36,6 +35,7 @@ mixin SSLUseLib;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
+import cydo.server.task_type_subscriptions : TaskTypeSubscriptions, TaskTypeSubscriptionsHost;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
@@ -60,8 +60,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
-	buildTaskTypesList,
-	buildTaskTypesListForProject, buildWorkspacesList;
+	buildWorkspacesList;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
 	HistoryEventPipelineHost, LocalUserProvenance;
@@ -130,7 +129,7 @@ import cydo.foundation.system.framing : validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	wrapKnownSystemMessage,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
-import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
+import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
 import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState;
@@ -174,7 +173,7 @@ class App
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
 	package(cydo.server) SessionSteering sessionSteering;
-	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
+	package(cydo.server) TaskTypeSubscriptions taskTypeSubscriptions;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) TaskData[int] tasks;
 	package(cydo.server) int[TaskResource][int] resourceTasks;
@@ -327,6 +326,14 @@ class App
 			submitCreatedTaskMessage: &submitCreatedTaskMessage,
 			submitInitialMessage: (tid, blocks, source) => submitInitialMessage(tid, blocks, source),
 		));
+		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
+		taskTypeSubscriptions = new TaskTypeSubscriptions(TaskTypeSubscriptionsHost(
+			runtimeState: runtimeState,
+			taskSettings: taskSettings,
+			notices: notices,
+			taskTypeCatalog: () => taskTypeCatalog,
+			sendTo: &clientHub.sendTo,
+		));
 		sessionSteering = new SessionSteering(SessionSteeringHost(
 			runtimeState: runtimeState,
 			taskList: taskList,
@@ -352,7 +359,6 @@ class App
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			failFast: e => failFast(e),
 		));
-		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
 				historyPipeline.appendAndBroadcastTaskEvent(tid, ev);
@@ -547,7 +553,7 @@ class App
 			withMutationTransaction: &withTaskMutationTransaction,
 			reconcileImportableTasks: &reconcileImportableTasks,
 			broadcastWorkspaces: &broadcastDiscoveryWorkspaces,
-			workspacesDiscovered: &broadcastTaskTypeLists,
+			workspacesDiscovered: &taskTypeSubscriptions.broadcastAll,
 			broadcastScanStatus: &broadcastDiscoveryScanStatus,
 			deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
 				string sessionId) {
@@ -1274,7 +1280,7 @@ class App
 		clientHub.add(ws);
 		ws.send(Data(runtimeState.serverStatusMessage().representation));
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
-		serveTaskTypes(ws, "", "");
+		taskTypeSubscriptions.serve(ws, "", "");
 		ws.send(Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
 		auto taskListPackets = taskList.buildCurrentTasksListPackets(ws);
 		foreach (packet; taskListPackets)
@@ -1290,22 +1296,7 @@ class App
 	{
 		draftSync.connectionClosed(ws, reason, type);
 		clientHub.remove(ws);
-		foreach (projectPath; taskTypeSubscribers.keys)
-		{
-			auto workspaces = &taskTypeSubscribers[projectPath];
-			foreach (workspace; workspaces.keys)
-			{
-				auto subscribers = &(*workspaces)[workspace];
-				(*subscribers).remove(ws);
-				if (subscribers.length == 0)
-				{
-					(*workspaces).remove(workspace);
-					notices.reportEntryAgentErrors(workspace, projectPath, null);
-				}
-			}
-			if (workspaces.length == 0)
-				taskTypeSubscribers.remove(projectPath);
-		}
+		taskTypeSubscriptions.connectionClosed(ws);
 	}
 
 	package(cydo.server) void loadPersistedTasks()
@@ -1988,7 +1979,7 @@ class App
 			case WsRequestType.set_entry_point:  taskSettings.setEntryPoint(ws, json); break;
 			case WsRequestType.set_agent_name:   taskSettings.setAgentName(ws, json); break;
 			case WsRequestType.set_draft_selection: taskSettings.setDraftSelection(ws, json); break;
-			case WsRequestType.request_task_types: handleRequestTaskTypesMsg(ws, json); break;
+			case WsRequestType.request_task_types: taskTypeSubscriptions.request(ws, json); break;
 			default: break;
 		}
 	}
@@ -5287,7 +5278,7 @@ class App
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent));
 		publishTaskConfigChanges(before, snapshots);
-		broadcastTaskTypeLists();
+		taskTypeSubscriptions.broadcastAll();
 		runtimeState.broadcastServerStatus();
 		infof("Config reloaded successfully");
 	}
@@ -5308,7 +5299,7 @@ class App
 		auto before = capturePublishedTaskConfig();
 		taskTypeCatalog.reloadProject(projectPath);
 		publishTaskConfigChanges(before);
-		broadcastTaskTypesForPath(projectPath);
+		taskTypeSubscriptions.broadcastForPath(projectPath);
 	}
 
 	package(cydo.server) void onUserTaskTypesChanged()
@@ -5319,7 +5310,7 @@ class App
 		{
 			taskTypeCatalog.reloadProjects();
 			publishTaskConfigChanges(before);
-			broadcastTaskTypeLists();
+			taskTypeSubscriptions.broadcastAll();
 		}
 	}
 
@@ -5337,41 +5328,6 @@ class App
 		return true;
 	}
 
-	package(cydo.server) string taskTypesSnapshot(string workspace, string projectPath)
-	{
-		auto types = taskTypeCatalog.getTaskTypesForProject(projectPath);
-		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(projectPath);
-		auto settings = taskSettings.resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath));
-		string[] errors;
-		auto snapshot = projectPath.length
-			? buildTaskTypesListForProject(projectPath, types, entryPoints, workspace, config, errors, settings)
-			: buildTaskTypesList(types, entryPoints, config.default_task_type, workspace, config, errors, settings);
-		notices.reportEntryAgentErrors(workspace, projectPath, errors);
-		return snapshot;
-	}
-
-	private void serveTaskTypes(WebSocketAdapter ws, string workspace, string projectPath)
-	{
-		taskTypeSubscribers[projectPath][workspace][ws] = true;
-		clientHub.sendTo(ws, Data(taskTypesSnapshot(workspace, projectPath).representation));
-	}
-
-	private void broadcastTaskTypesForPath(string projectPath)
-	{
-		foreach (workspace, subscribers; taskTypeSubscribers.get(projectPath, null))
-		{
-			auto payload = Data(taskTypesSnapshot(workspace, projectPath).representation);
-			foreach (ws; subscribers.keys)
-				clientHub.sendTo(ws, payload);
-		}
-	}
-
-	package(cydo.server) void broadcastTaskTypeLists()
-	{
-		foreach (projectPath; taskTypeSubscribers.keys)
-			broadcastTaskTypesForPath(projectPath);
-	}
-
 	private void handleRefreshWorkspacesMsg()
 	{
 		auto before = capturePublishedTaskConfig();
@@ -5379,7 +5335,7 @@ class App
 		taskTypeCatalog.reloadProjects();
 		discoveryService.refresh(config);
 		publishTaskConfigChanges(before);
-		broadcastTaskTypeLists();
+		taskTypeSubscriptions.broadcastAll();
 	}
 
 	private void touchTask(int tid)
@@ -5646,23 +5602,6 @@ class App
 	{
 		import ae.utils.json : toJson;
 		clientHub.sendTo(ws, Data(toJson(FocusHintMessage("focus_hint", fromTid, toTid)).representation));
-	}
-
-	package(cydo.server) void handleRequestTaskTypesMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		string projectPath;
-		if (json.project_path.length)
-		{
-			try
-				projectPath = canonicalProjectPath(json.project_path);
-			catch (Exception)
-			{
-				ws.send(Data(toJson(ErrorMessage("error",
-					"Project path must be an existing directory")).representation));
-				return;
-			}
-		}
-		serveTaskTypes(ws, json.workspace, projectPath);
 	}
 }
 

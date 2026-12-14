@@ -749,7 +749,7 @@ YAML");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
 		definitions, name => agentMembers(app.config, name));
 
-	auto snapshot = parseJSON(app.taskTypesSnapshot("local", project));
+	auto snapshot = parseJSON(app.taskTypeSubscriptions.snapshot("local", project));
 	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeKey("local")
 		~ ":" ~ encodeNoticeKey(project);
 	auto notice = noticeId in app.notices;
@@ -1282,7 +1282,7 @@ EOS");
 			"small": ModelSpec(ModelSpecFields("haiku", "low")),
 			"pool-preview": ModelSpec(agree ? ModelSpecFields("opus", "high") : ModelSpecFields("haiku", "low")),
 		]);
-		auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypesSnapshot("local", null));
+		auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
 		auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
 		assert(entry.length > 0);
 		auto preview = entry[0].settings_defaults["pool"];
@@ -1334,7 +1334,7 @@ EOS");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
 		name => agentMembers(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
-	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypesSnapshot("local", null));
+	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
 	import std.algorithm : find;
 	auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
 	assert(entry.length > 0);

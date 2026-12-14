@@ -715,7 +715,7 @@ unittest // A cold project publishes its load error and clears it after repair.
 	{
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		fixture.app.handleRequestTaskTypesMsg(socket, WsMessage(project_path: fixture.project));
+		fixture.app.taskTypeSubscriptions.request(socket, WsMessage(project_path: fixture.project));
 	}
 
 	fixture.assertLoadNotice(fixture.projectNoticeId,

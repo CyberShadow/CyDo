@@ -4175,7 +4175,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
-		workspacesDiscovered: &app.broadcastTaskTypeLists,
+		workspacesDiscovered: &app.taskTypeSubscriptions.broadcastAll,
 		reportDiscoveryFailures: &app.notices.reportDiscoveryFailures,
 		reportImportFailures: &app.notices.reportImportFailures,
 	));
