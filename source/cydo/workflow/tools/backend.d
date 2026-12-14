@@ -22,7 +22,7 @@ import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.session : SubmissionOutcome;
+import cydo.agent.session : SubmissionOutcome, submissionRejectionKind;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
@@ -35,6 +35,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
 import cydo.agent.session : AgentSession, BackgroundWork, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
+import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -47,13 +48,14 @@ import cydo.foundation.text.title : truncateTitle;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
@@ -80,6 +82,7 @@ struct WorkflowToolsHost
 	TaskSessionRunner delegate() taskSessionRunner;
 	DerivedTextJobs delegate() derivedTextJobs;
 	bool delegate(const TaskData*) isSingletonTask;
+	void delegate(int tid, NaggedYieldGates) persistYieldGatesNagged;
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
 	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
@@ -2018,6 +2021,85 @@ public:
 				// The session is gone, and with it the work and the question.
 				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
 			}).except(&failFast).ignoreResult();
+	}
+
+	void markYieldGateNagged(int tid, YieldGate gate)
+	{
+		auto task = requireTask(tid, "Yield-gate nag requires a live task");
+		auto nagged = task.naggedYieldGates;
+		nagged.mark(gate);
+		host_.persistYieldGatesNagged(tid, nagged);
+		task.naggedYieldGates = nagged;
+	}
+
+	void requestYieldGateRetry(int tid, YieldGateFinding finding)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null)
+			return;
+		KnownSystemMessageKind kind;
+		string templatePath;
+		string failureDiagnostic;
+		final switch (finding.gate)
+		{
+		case YieldGate.outputs:
+			kind = KnownSystemMessageKind.missingRequiredOutputs;
+			templatePath = "gates/missing_outputs.md";
+			failureDiagnostic = "Failed to request missing outputs";
+			break;
+		case YieldGate.diskCleanup:
+			kind = KnownSystemMessageKind.diskCleanupRequest;
+			templatePath = "gates/disk_cleanup.md";
+			failureDiagnostic = "Failed to request disk cleanup";
+			break;
+		case YieldGate.worktreeBranch:
+			kind = KnownSystemMessageKind.worktreeBranchRequest;
+			templatePath = "gates/worktree_branch.md";
+			failureDiagnostic = "Failed to request worktree branch switch";
+			break;
+		}
+		auto vars = finding.vars;
+		if (finding.gate == YieldGate.outputs)
+			vars["missing_outputs"] = finding.detail;
+		auto owner = task.turns.endRequested ? host_.sessionForTask(tid) : null;
+		auto runner = host_.taskSessionRunner();
+		auto claim = runner.claimTurn(tid, TurnPurpose.gate, owner !is null);
+		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			runner.wakeSession(wakeTid, write, owner: owner),
+			tid, (AgentSession target) {
+			string body;
+			try
+				body = host_.readPromptFile(templatePath, requireTask(tid, "Gate retry task disappeared before submission").projectPath, vars);
+			catch (Exception e)
+				return resolve(SubmissionOutcome(e));
+			auto msg = wrapKnownSystemMessage(host_.systemKeyword(), kind, body);
+			auto outputsMeta = host_.buildKnownSystemMessageMeta(kind, null, null, null);
+			return host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
+				outputsMeta, null, null);
+		}).then((SubmissionOutcome outcome) {
+			scope(success)
+				if (owner is null || host_.sessionForTask(tid) is owner)
+					runner.settleClaim(tid, claim, outcome);
+			auto e = outcome.rejection;
+			bool canCloseOwner = owner !is null && !host_.shuttingDown() && runner.canWrite(tid, owner);
+			scope(success)
+				if (canCloseOwner && e !is null)
+					runner.endTask(tid);
+			if (e is null || outcome.cancelled || (owner !is null
+				&& (!canCloseOwner || submissionRejectionKind(e) != BrowserSubmissionRejectionKind.delivery_failed)))
+				return;
+			auto failed = enforce(host_.getTask(tid), "Gate retry task disappeared during submission");
+			if (failed.status == TaskStatus.failed)
+				return;
+			assert(failed.status == TaskStatus.active || failed.status == TaskStatus.alive
+				|| failed.status == TaskStatus.waiting);
+			assert((failed.turns.yielded && hasLiveBatchOwner(tid))
+				|| owner !is null);
+			failed.error = failureNote(e.msg, failureDiagnostic);
+			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
+			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
+			host_.broadcastTaskUpdate(tid);
+		}).except(&failFast).ignoreResult();
 	}
 
 	bool sendPendingChildAnswerReminder(int tid, AgentSession target)

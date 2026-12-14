@@ -823,6 +823,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			canReceiveAsk: (int tid) => canReceiveAsk,
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 			taskSessionRunner: () => app.taskSessionRunner,
+			persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
 			derivedTextJobs: () => app.derivedTextJobs,
 			isSingletonTask: &app.taskCreation.isSingletonTask,
 			persistNeedsAttention: &app.persistence.setNeedsAttention,
@@ -1435,6 +1436,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		taskSessionRunner: () => fixture.app.taskSessionRunner,
+		persistYieldGatesNagged: &fixture.app.persistence.setYieldGatesNagged,
+		sessionForTask: &fixture.app.sessionForTask,
+		canWrite: (tid, session) => fixture.app.taskSessionRunner.canWrite(tid, session),
+		appendTaskDiagnostic: (tid, subject, body) =>
+			fixture.app.historyPipeline.appendTaskDiagnostic(tid, subject, body),
 		derivedTextJobs: () => fixture.app.derivedTextJobs,
 		isSingletonTask: &fixture.app.taskCreation.isSingletonTask,
 		persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
@@ -1473,7 +1479,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					throw new Exception("missing answer reminder template");
 				return vars["question"];
 			}
-			if (path == "prompts/background_work_reminder.md")
+			if (path == "prompts/background_work_reminder.md" || path.startsWith("gates/"))
 				return fixture.app.taskPrompts.readPromptFile(path, projectPath, vars);
 			return vars["message"];
 		},
@@ -1491,7 +1497,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		broadcastTaskUpdate: &fixture.app.taskList.broadcastTaskUpdate,
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-			string[string] vars, string bodyVar) => "",
+			string[string] vars, string bodyVar) =>
+			(kind == KnownSystemMessageKind.missingRequiredOutputs
+				|| kind == KnownSystemMessageKind.diskCleanupRequest
+				|| kind == KnownSystemMessageKind.worktreeBranchRequest)
+				? fixture.app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar)
+				: "",
 		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) =>
 			fixture.app.sendTaskMessage(tid, target, claim, blocks, broadcastContent, meta, nonce, acceptedSubmissionMutation: commit),
@@ -1561,10 +1572,10 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			++branchProbes;
 			return fixture.app.taskSessionRunner.checkWorktreeBranchGate(tid);
 		},
-		markYieldGateNagged: &fixture.app.markYieldGateNagged,
+		markYieldGateNagged: (tid, gate) => fixture.app.workflowTools.markYieldGateNagged(tid, gate),
 		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 			++yieldWakes;
-			fixture.app.requestYieldGateRetry(tid, finding);
+			fixture.app.workflowTools.requestYieldGateRetry(tid, finding);
 		},
 		hasPendingChildQuestion: &fixture.app.workflowTools.hasPendingChildQuestion,
 		failPresentedChildQuestions: &fixture.app.workflowTools.failPresentedChildQuestions,
@@ -2708,7 +2719,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.persistence.addTaskDep(fixture.tid, createdTid, 1, 0);
 				app.workflowTools.rebuildWaits();
 				assert(app.workflowTools.hasLiveBatchOwner(createdTid));
-				app.requestYieldGateRetry(createdTid, YieldGateFinding(YieldGate.outputs, "missing report"));
+				app.workflowTools.requestYieldGateRetry(createdTid, YieldGateFinding(YieldGate.outputs, "missing report"));
 				expected = "main report\n\nNote added after a pre-yield check: side text";
 				break;
 			default:
@@ -4696,6 +4707,20 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 	string[] results;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		taskSessionRunner: () => app.taskSessionRunner,
+		derivedTextJobs: () => app.derivedTextJobs,
+		isSingletonTask: &app.taskCreation.isSingletonTask,
+		persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
+		readPromptFile: &app.taskPrompts.readPromptFile,
+		systemKeyword: () => app.config.system_keyword,
+		buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
+			app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
+		sendTaskMessage: (tid, target, claim, blocks, broadcast, meta, nonce, commit) =>
+			app.sendTaskMessage(tid, target, claim, blocks, broadcast, meta, nonce, acceptedSubmissionMutation: commit),
+		appendTaskDiagnostic: (tid, subject, body) =>
+			app.historyPipeline.appendTaskDiagnostic(tid, subject, body),
+		sendKnownSystemMessage: (tid, target, claim, kind, body) =>
+			app.sendKnownSystemMessage(tid, target, claim, kind, body),
 		canReceiveAsk: (int tid) => true,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		sessionForTask: &app.sessionForTask,
@@ -4712,9 +4737,6 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
-		systemKeyword: () => "SYSTEM",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-			string[string] vars, string bodyVar) => "{}",
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 			string meta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == parent && blocks.length == 1);
@@ -4730,7 +4752,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	task.resultText = "main report";
 	task.turns.yield();
 	app.persistence.setYieldedOutcome(child, task.resultText);
-	app.markYieldGateNagged(child, YieldGate.outputs);
+	app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
 
 	bool launchFails = retry == RejectedYieldRetry.launchFailure || retry == RejectedYieldRetry.blankLaunchFailure;
 	bool endDuringLaunch = retry == RejectedYieldRetry.endDuringLaunch || holdDuringLaunch;
@@ -4792,7 +4814,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 
 		assert(app.workflowTools.hasLiveBatchOwner(child));
 		assert(app.taskSessionRunner.pauseUnavailable(task, null) is null);
-		app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.diskCleanup, "excess scratch usage"));
+		app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.diskCleanup, "excess scratch usage"));
 		drainNextTicks();
 		assert(session.sendCalls == 1 && task.turns.busy && !task.turns.turnOpen);
 		assert(app.taskSessionRunner.pauseTask(child) == "Task is starting");
@@ -4828,8 +4850,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	}
 	else if (endDuringLaunch)
 	{
-		app.markYieldGateNagged(child, YieldGate.worktreeBranch);
-		app.markYieldGateNagged(child, YieldGate.diskCleanup);
+		app.workflowTools.markYieldGateNagged(child, YieldGate.worktreeBranch);
+		app.workflowTools.markYieldGateNagged(child, YieldGate.diskCleanup);
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		auto transition = app.taskSessionRunner.makeProcessQueueSF(child);
@@ -4888,7 +4910,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		drainNextTicks();
 		assert(claim.accepted && task.turns.turnOpen);
 	}
-	app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+	app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
 	if (resultBeforeRefusal)
 	{
 		agent.session.result(false, "parallel result");

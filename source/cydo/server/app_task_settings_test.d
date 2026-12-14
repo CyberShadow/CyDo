@@ -651,7 +651,14 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
-	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
+	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
+		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
+		taskSessionRunner: () => fixture.app.taskSessionRunner,
+		sessionForTask: &fixture.app.sessionForTask,
+		shuttingDown: () => fixture.app.shuttingDown,
+		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+	));
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int tid) => tid in fixture.app.tasks,
 		persistStatus: &fixture.app.persistence.setLifecycleStatus,
@@ -661,7 +668,7 @@ unittest
 	task.processQueue = new TaskProcessQueue(
 		(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
 		ProcessState.Dead);
-	fixture.app.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing"));
+	fixture.app.workflowTools.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing"));
 	drainNextTicksAndDueTimers();
 	assert(task.processQueue.alivePending);
 

@@ -444,9 +444,21 @@ unittest
 				td.resultText = "main report";
 				td.turns.yield();
 				app.persistence.setYieldedOutcome(child, td.resultText);
-				app.markYieldGateNagged(child, YieldGate.outputs);
+				app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 				app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					taskSessionRunner: () => app.taskSessionRunner,
+					sessionForTask: &app.sessionForTask,
+					readPromptFile: &app.taskPrompts.readPromptFile,
+					systemKeyword: () => app.config.system_keyword,
+					buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
+						app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
+					sendTaskMessage: (tid, target, claim, blocks, broadcast, meta, nonce, commit) =>
+						app.sendTaskMessage(tid, target, claim, blocks, broadcast, meta, nonce, acceptedSubmissionMutation: commit),
+					appendTaskDiagnostic: (tid, subject, body) =>
+						app.historyPipeline.appendTaskDiagnostic(tid, subject, body),
+					broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
+					onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 					persistTaskDepResult: &app.persistence.setTaskDepResult,
@@ -465,7 +477,7 @@ unittest
 					transitionTaskFrom: &app.transitionTask,
 					recordChildTerminal: &app.workflowTools.recordChildTerminal,
 				));
-				app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+				app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
 			}
 			drainNextTicks();
 			assert(fixture.session.sendCalls == 1);

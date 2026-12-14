@@ -81,8 +81,7 @@ import cydo.domain.agents.pool_selection : MemberFacts;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
+import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -579,6 +578,7 @@ class App
 			taskSessionRunner: () => taskSessionRunner,
 			derivedTextJobs: () => derivedTextJobs,
 			isSingletonTask: &taskCreation.isSingletonTask,
+			persistYieldGatesNagged: &persistence.setYieldGatesNagged,
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
 			validateNewTaskPoolModel: (w, a, d) => taskSettings.validateNewTaskPoolModel(w, a, d),
 			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
@@ -941,8 +941,8 @@ class App
 			persistResultText: (int tid, string resultText) {
 				persistence.setResultText(tid, resultText);
 			},
-			markYieldGateNagged: &markYieldGateNagged,
-			requestYieldGateRetry: &requestYieldGateRetry,
+			markYieldGateNagged: &workflowTools.markYieldGateNagged,
+			requestYieldGateRetry: &workflowTools.requestYieldGateRetry,
 			spawnContinuation: &workflowTools.spawnContinuation,
 			spawnOnYieldContinuation: &workflowTools.spawnOnYieldContinuation,
 			emitTaskReload: (int tid) {
@@ -4083,83 +4083,6 @@ class App
 		else if (previousHistoryMode != historyOperationsPublisher.servedHistoryMode(tid))
 			historyOperationsPublisher.schedule(tid);
 		return reloadEmitted;
-	}
-
-	package(cydo.server) void markYieldGateNagged(int tid, YieldGate gate)
-	{
-		auto nagged = tasks[tid].naggedYieldGates;
-		nagged.mark(gate);
-		persistence.setYieldGatesNagged(tid, nagged);
-		tasks[tid].naggedYieldGates = nagged;
-	}
-
-	package(cydo.server) void requestYieldGateRetry(int tid, YieldGateFinding finding)
-	{
-		if (tid !in tasks)
-			return;
-		KnownSystemMessageKind kind;
-		string templatePath;
-		string failureDiagnostic;
-		final switch (finding.gate)
-		{
-		case YieldGate.outputs:
-			kind = KnownSystemMessageKind.missingRequiredOutputs;
-			templatePath = "gates/missing_outputs.md";
-			failureDiagnostic = "Failed to request missing outputs";
-			break;
-		case YieldGate.diskCleanup:
-			kind = KnownSystemMessageKind.diskCleanupRequest;
-			templatePath = "gates/disk_cleanup.md";
-			failureDiagnostic = "Failed to request disk cleanup";
-			break;
-		case YieldGate.worktreeBranch:
-			kind = KnownSystemMessageKind.worktreeBranchRequest;
-			templatePath = "gates/worktree_branch.md";
-			failureDiagnostic = "Failed to request worktree branch switch";
-			break;
-		}
-		auto vars = finding.vars;
-		if (finding.gate == YieldGate.outputs)
-			vars["missing_outputs"] = finding.detail;
-		auto owner = tasks[tid].turns.endRequested ? sessionForTask(tid) : null;
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.gate, owner !is null);
-		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write, owner: owner),
-			tid, (AgentSession target) {
-			string body;
-			try
-				body = taskPrompts.readPromptFile(templatePath, tasks[tid].projectPath, vars);
-			catch (Exception e)
-				return resolve(SubmissionOutcome(e));
-			auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
-			auto outputsMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-				kind);
-			return sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
-				outputsMeta);
-		}).then((SubmissionOutcome outcome) {
-			scope(success)
-				if (owner is null || sessionForTask(tid) is owner)
-					taskSessionRunner.settleClaim(tid, claim, outcome);
-			auto e = outcome.rejection;
-			bool canCloseOwner = owner !is null && !shuttingDown && taskSessionRunner.canWrite(tid, owner);
-			scope(success)
-				if (canCloseOwner && e !is null)
-					taskSessionRunner.endTask(tid);
-			if (e is null || outcome.cancelled || (owner !is null
-				&& (!canCloseOwner || submissionRejectionKind(e) != BrowserSubmissionRejectionKind.delivery_failed)))
-				return;
-			auto failed = enforce(tid in tasks, "Gate retry task disappeared during submission");
-			if (failed.status == TaskStatus.failed)
-				return;
-			assert(failed.status == TaskStatus.active || failed.status == TaskStatus.alive
-				|| failed.status == TaskStatus.waiting);
-			assert((failed.turns.yielded && workflowTools.hasLiveBatchOwner(tid))
-				|| owner !is null);
-			failed.error = failureNote(e.msg, failureDiagnostic);
-			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
-			historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
-			taskList.broadcastTaskUpdate(tid);
-		}).except(&failFast).ignoreResult();
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
