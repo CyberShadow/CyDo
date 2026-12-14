@@ -959,7 +959,8 @@ unittest
 	{
 		drainNextTicks();
 		auto task = &fixture.app.tasks[tid];
-		assert(task.status == TaskStatus.failed && rowFor(tid).resultText == launchFailure);
+		assert(task.status == TaskStatus.pending && task.error == launchFailure);
+		assert(rowFor(tid).resultText == launchFailure);
 		assert(task.history.length == 1);
 		auto storedEvent = jsonParse!TestPublicationProbe(task.history.lastEventContents()).event;
 		assert(jsonParse!TestDiagnosticProbe(storedEvent.json).subject == "Failed to resume session");

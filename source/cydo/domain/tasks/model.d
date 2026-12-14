@@ -2712,6 +2712,16 @@ bool runStateFromOwnerHost(TaskResourceKind kind) pure
 	}
 }
 
+struct OutboxLifecycle
+{
+	bool scheduled;
+	bool starting;
+	bool wakePending;
+	AgentSession owned;
+	AgentSession ending;
+	ulong stopEpoch;
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -2818,6 +2828,11 @@ struct TaskData
 	long draftRev;
 	DraftImage[] draftImages;
 	OutboxItem[] outbox;
+	Nullable!OutboxItem sending;
+	bool sendingReceiptAccepted;
+	OutboxLifecycle outboxLifecycle;
+	bool[string] drainedOutboxIds;
+	AgentSession nativeIdOnStartOwner;
 
 	void updateComposer(string text, string site, string detail = null)
 	{
@@ -2832,7 +2847,13 @@ struct TaskData
 		import std.algorithm : map;
 		import std.array : array;
 
-		return outbox.map!(item => OutboxEntry(item.id, item.text, item.images,
+		OutboxEntry[] entries;
+		if (!sending.isNull)
+		{
+			auto item = sending.get;
+			entries ~= OutboxEntry(item.id, item.text, item.images, OutboxItemState.sending);
+		}
+		return entries ~ outbox.map!(item => OutboxEntry(item.id, item.text, item.images,
 			OutboxItemState.queued)).array;
 	}
 

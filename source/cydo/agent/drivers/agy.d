@@ -1275,9 +1275,18 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			return reject!AgentSubmissionReceipt(new Exception("Antigravity session input is closed"));
 
 		auto receipt = new Promise!AgentSubmissionReceipt;
-		pendingPrompts_ ~= QueuedPrompt(content.dup, correlationId, receipt);
-		notifyInputState();
-		onNextTick(socketManager, { advance(); });
+		auto prompt = QueuedPrompt(content.dup, correlationId, receipt);
+		if (inputState == InputState.ready)
+		{
+			dispatchPrompt(prompt);
+			notifyInputState();
+		}
+		else
+		{
+			pendingPrompts_ ~= prompt;
+			notifyInputState();
+			onNextTick(socketManager, { advance(); });
+		}
 		return receipt;
 	}
 
@@ -1384,8 +1393,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		// App acceptance also publishes a provisional history row. Queue it
 		// before the echo barrier so Pause holds that row while writes proceed.
 		output_.afterHeld({
-			prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
-			output_.commit(barrier);
+			// A ready send writes inline, before the App attaches to its receipt.
+			onNextTick(socketManager, {
+				prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				output_.commit(barrier);
+			});
 		});
 		ItemStartedEvent userEv;
 		userEv.item_id = format("user-%s", prompt.correlationId.length ? prompt.correlationId : "msg");
@@ -3469,6 +3481,24 @@ SH", "agy-peer"]), null, launch.workDir, "agy-peer", handler, options);
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(heldReaped && exits == [-9]);
+}
+
+@("Ready Antigravity writes the prompt before End can close input")
+unittest
+{
+	auto dir = TestDir("agy-ready-write");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.session.inputState == InputState.ready);
+	f.session.sendMessage([ContentBlock("text", "first sealed prompt")], "probe-id").ignoreResult();
+	const writesAtReturn = f.methods.dup;
+	f.session.end(EndMode.finishTurn);
+	f.conn.feed(`{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`);
+	f.finish();
+	assert(writesAtReturn == ["session/new", "session/prompt"]);
 }
 
 version (unittest) private final class AgyLifecycleFixture

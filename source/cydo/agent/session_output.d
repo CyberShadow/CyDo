@@ -88,11 +88,13 @@ package(cydo.agent) final class SessionOutput
 			sink_(event);
 	}
 
+	@property bool idle() const { return !flushing_ && !hasHeldOutput; }
+
 	/// Run once everything published has been delivered and the App has
 	/// returned from its handlers. Multiple requests for the same action coalesce.
 	void whenIdle(void delegate() action)
 	{
-		if (!flushing_ && held.length == 0)
+		if (idle)
 			return action();
 		assert(idleAction_ is null || idleAction_ == action,
 			"SessionOutput coalesces a single idle action");

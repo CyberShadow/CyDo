@@ -1957,7 +1957,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		if (!sessionReady_)
 			return InputState.starting;
 		return ledger.mayDispatchNew(alive_, sessionReady_, inputClosed, core.runOpen)
-			&& !ending_.begun && !output_.hasHeldOutput ? InputState.ready : InputState.busy;
+			&& !ending_.begun && output_.idle ? InputState.ready : InputState.busy;
 	}
 
 	@property void onInputStateChanged(void delegate() callback)
@@ -3499,9 +3499,9 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"native-answer","timestamp":"2026-07-24T00:00:01Z","type":"tool.execution_start","data":{"toolCallId":"answer","toolName":"cydo-Answer","arguments":{"qid":1,"message":"done"}}}}}`);
 	}
 
-	void event(string type, string id, string data = "{}")
+	void event(string type, string id, string data = "{}", bool ephemeral = false)
 	{
-		auto event = historyTestEvent(type, id, data, type == "session.idle",
+		auto event = historyTestEvent(type, id, data, ephemeral || type == "session.idle",
 			type == "session.idle" ? (session.core.lastDurableId.length ? session.core.lastDurableId : "startup") : null);
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":`
 			~ toJson(event) ~ "}}");

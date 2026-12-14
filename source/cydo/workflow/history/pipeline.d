@@ -224,6 +224,7 @@ class HistoryEventPipeline
 		Vec!PendingHistory pending;
 		bool[WebSocketAdapter] deferredResourceReloads;
 		WebSocketAdapter[string] bufferedOrigins;
+		HistoryLoaded submissionSettled;
 		bool completingDriverLoad;
 		bool draining;
 	}
@@ -311,6 +312,19 @@ class HistoryEventPipeline
 	void whenHistoryLoaded(int tid, HistoryLoaded dg, void delegate(string) fail)
 	{
 		enqueueHistory(tid, dg, null, null, fail);
+	}
+
+	/// Finish after live publication and any replays holding the buffered receipt.
+	void afterSubmissionHistory(int tid, HistoryLoaded settled)
+	{
+		if (auto entry = tid in historyQueues_)
+		{
+			auto queue = *entry;
+			assert(queue.submissionSettled is null);
+			queue.submissionSettled = settled;
+		}
+		else
+			settled();
 	}
 
 	TaskHistoryResolution resolveResource(int tid, bool invalidate = false)
@@ -429,6 +443,8 @@ class HistoryEventPipeline
 			if (queue.pending.length == 0)
 			{
 				historyQueues_.remove(tid);
+				if (queue.submissionSettled !is null)
+					queue.submissionSettled();
 				if (auto td = host_.getTask(tid))
 				{
 					td.history.onReset = null;

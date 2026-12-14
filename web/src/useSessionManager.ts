@@ -93,6 +93,7 @@ import { makeTaskState } from "./types";
 import {
   applyAgentUsage,
   applyTaskControl,
+  updatesComposer,
   hasHistoryBoundary,
   assertHistorySync,
   frameOrigin,
@@ -2235,7 +2236,11 @@ export function useTaskManager(
       liveStates.set(task.uuid, updated);
 
       let result: ReturnType<typeof applyDraftEvent> | undefined;
-      if (!tombstoneTidToEditorRef.current.has(tid) && receipt.kind !== "own") {
+      if (
+        updatesComposer(msg) &&
+        !tombstoneTidToEditorRef.current.has(tid) &&
+        receipt.kind !== "own"
+      ) {
         const owner = controlledOwnerByTidRef.current.get(tid);
         if (
           owner &&

@@ -109,7 +109,8 @@ final class TaskSettings
 	}
 
 	string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
-		string description, string* errorField, ModelSpec* resolvedModel = null)
+		string description, string* errorField, ModelSpec* resolvedModel = null,
+		bool renderFirstPrompt = true)
 	{
 		validateSettingsWorkspace(td.workspace);
 		auto entryPoints = host.entryPointsForProject(td.projectPath);
@@ -127,16 +128,19 @@ final class TaskSettings
 				{
 					auto source = resolvePromptSource(def, dirs,
 						ep is null ? null : ep.prompt_template, replacement.prompt_template);
-					string[string] extraVars;
-					if (td.parentTid == 0 && td.entryPoint.length > 0)
+					if (renderFirstPrompt)
 					{
-						if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
+						string[string] extraVars;
+						if (td.parentTid == 0 && td.entryPoint.length > 0)
 						{
-							extraVars["singleton"] = singleton.name;
-							extraVars["steward_domain"] = singleton.steward_domain.strip;
+							if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
+							{
+								extraVars["singleton"] = singleton.name;
+								extraVars["steward_domain"] = singleton.steward_domain.strip;
+							}
 						}
+						renderPromptSource(description, source, output, extraVars);
 					}
-					renderPromptSource(description, source, output, extraVars);
 				}
 				else
 				{

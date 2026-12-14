@@ -198,17 +198,16 @@ harnessTest(
         () => existsSync(started) && client.tasks.get(tid)?.turnWorking === true
       );
       const cursor = client.frames.length;
-      const correlation = client.sendMessage(tid, skillCommand, [], {
-        expectRejection: true,
-      });
-      await client.waitFor("rewritten steer is rejected", () =>
-        client.rawFrames.some((raw) => {
-          const frame = raw as { type?: string; correlation_id?: string };
-          return (
-            frame.type === "cydo/submission_rejected" &&
-            frame.correlation_id === correlation
-          );
-        })
+      const correlation = client.sendMessage(tid, skillCommand);
+      await client.waitFor("rewritten steer returns to the composer", () =>
+        client.frames.slice(cursor).some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "draft_updated" &&
+            frame.tid === tid &&
+            frame.op === "return" &&
+            frame.prefix === skillCommand,
+        ),
       );
       await waitForRewriteExit(client, tid, cursor);
       assert.ok(

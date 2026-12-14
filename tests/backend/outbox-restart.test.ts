@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { rmSync, writeFileSync } from "node:fs";
 import { harnessTest } from "../lib/harness";
+
+const workspace = "/tmp/cydo-test-workspace";
+const launcher = `${workspace}/outbox-restart-agent`;
+const hold = `${launcher}.hold`;
 
 const png = Uint8Array.from(
   Buffer.from(
@@ -10,66 +15,97 @@ const png = Uint8Array.from(
 
 harnessTest(
   "sealed items return to the composer after a backend restart",
-  {},
-  async ({ client, agentType, backend }) => {
-    const tid = await client.createTask(agentType);
-    const draft = await client.waitFor("inert draft task", () =>
-      client.tasks.get(tid),
-    );
-    const { image } = await client.uploadDraftImage(
-      tid,
-      crypto.randomUUID(),
-      "photo.png",
-      "image/png",
-      png,
-    );
-
-    const first = client.seal(tid, draft.draftRev, "a", [image.id]);
-    const firstSeal = await client.waitFor("first sealed item", () => {
-      const task = client.tasks.get(tid);
-      return task?.outbox[0]?.id === first ? task : undefined;
-    });
-    const second = client.seal(tid, firstSeal.draftRev, "b");
-    const queued = await client.waitFor("both sealed items", () => {
-      const task = client.tasks.get(tid);
-      return task?.outbox[1]?.id === second ? task : undefined;
-    });
-    assert.deepEqual(
-      queued.outbox.map((item) => item.id),
-      [first, second],
-    );
-    assert.deepEqual(queued.outbox[0]!.images, [image]);
-    assert.deepEqual(queued.serverDraftImages.images, []);
-
-    client.disconnect();
-    await backend.restart();
-    await client.reconnect();
-
-    const returned = await client.waitFor("restored composer", () => {
-      const task = client.tasks.get(tid);
-      return task?.serverDraft === "a\n\nb" ? task : undefined;
-    });
-    assert.deepEqual(returned.outbox, []);
-    assert.deepEqual(returned.serverDraftImages.images, [image]);
-
-    client.subscribeHistory(tid);
-    const returnedDiagnostic = (task: typeof returned) =>
-      task.messages.filter(
-        (message) =>
-          message.diagnostic?.subject === "Message returned to the composer",
+  {
+    cydoConfig(agentType) {
+      const executable =
+        process.env[`CYDO_${agentType.toUpperCase()}_BIN`] ?? agentType;
+      writeFileSync(
+        launcher,
+        `#!/bin/sh
+until [ ! -f "${hold}" ]; do sleep 0.05; done
+exec '${executable.replaceAll("'", "'\\''")}' "$@"
+`,
+        { mode: 0o755 },
       );
-    await client.waitFor(
-      "startup return diagnostic",
-      () => returnedDiagnostic(client.tasks.get(tid)!).length === 1,
-    );
-    const reloaded = await client.reloadHistory(tid);
-    const diagnostics = returnedDiagnostic(reloaded);
-    assert.equal(diagnostics.length, 1);
-    assert.deepEqual(diagnostics[0]!.content, [
-      {
-        type: "text",
-        text: "The server restarted before the message was sent",
-      },
-    ]);
+      return `default_agent: ${agentType}
+workspaces:
+  local:
+    root: ${workspace}
+agents:
+  ${agentType}:
+    driver: ${agentType}
+    sandbox:
+      env:
+        CYDO_${agentType.toUpperCase()}_BIN: ${launcher}
+`;
+    },
+  },
+  async ({ client, agentType, backend }) => {
+    writeFileSync(hold, "");
+    try {
+      const tid = await client.createTask(agentType);
+      const draft = await client.waitFor("inert draft task", () =>
+        client.tasks.get(tid),
+      );
+      const { image } = await client.uploadDraftImage(
+        tid,
+        crypto.randomUUID(),
+        "photo.png",
+        "image/png",
+        png,
+      );
+
+      const first = client.seal(tid, draft.draftRev, "a", [image.id]);
+      const firstSeal = await client.waitFor("first sealed item", () => {
+        const task = client.tasks.get(tid);
+        return task?.outbox[0]?.id === first ? task : undefined;
+      });
+      const second = client.seal(tid, firstSeal.draftRev, "b");
+      const queued = await client.waitFor("both sealed items", () => {
+        const task = client.tasks.get(tid);
+        return task?.outbox[1]?.id === second ? task : undefined;
+      });
+      assert.deepEqual(
+        queued.outbox.map((item) => item.id),
+        [first, second],
+      );
+      assert.deepEqual(queued.outbox[0]!.images, [image]);
+      assert.deepEqual(queued.serverDraftImages.images, []);
+
+      client.disconnect();
+      await backend.crash();
+      rmSync(hold);
+      await backend.start();
+      await client.reconnect();
+
+      const returned = await client.waitFor("restored composer", () => {
+        const task = client.tasks.get(tid);
+        return task?.serverDraft === "a\n\nb" ? task : undefined;
+      });
+      assert.deepEqual(returned.outbox, []);
+      assert.deepEqual(returned.serverDraftImages.images, [image]);
+
+      client.subscribeHistory(tid);
+      const returnedDiagnostic = (task: typeof returned) =>
+        task.messages.filter(
+          (message) =>
+            message.diagnostic?.subject === "Message returned to the composer",
+        );
+      await client.waitFor(
+        "startup return diagnostic",
+        () => returnedDiagnostic(client.tasks.get(tid)!).length === 1,
+      );
+      const reloaded = await client.reloadHistory(tid);
+      const diagnostics = returnedDiagnostic(reloaded);
+      assert.equal(diagnostics.length, 1);
+      assert.deepEqual(diagnostics[0]!.content, [
+        {
+          type: "text",
+          text: "The server restarted before the message was sent",
+        },
+      ]);
+    } finally {
+      rmSync(hold, { force: true });
+    }
   },
 );

@@ -2768,6 +2768,7 @@ function handleGeminiGenerateContent(req, res) {
           isToolOutput,
           effort: variant?.effort ?? null,
           priorUserTextBlocks,
+          contents,
           route: "cloud-code",
           routeModel: model,
         }) + "\n",

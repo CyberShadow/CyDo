@@ -245,7 +245,26 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const prompt = 'Please reply with "subscription-ready"';
-    const tid = await client.createTask(agentType, prompt);
+    const correlation_id = crypto.randomUUID();
+    client["send"]({
+      type: "create_task",
+      agent_name: agentType,
+      entry_point: "agentic",
+      workspace: "local",
+      project_path: "/tmp/cydo-test-workspace",
+      correlation_id,
+      content: [{ type: "text", text: prompt }],
+    });
+    const tid = await client.waitFor("legacy atomic task creation", () => {
+      for (const frame of client.frames)
+        if (
+          "type" in frame &&
+          frame.type === "task_created" &&
+          frame.correlation_id === correlation_id
+        )
+          return frame.tid;
+      return undefined;
+    });
     const originFrames = () => taskWireFrames(client, tid);
     await client.waitFor("first receipt", () =>
       originFrames().find((frame) => "unconfirmedUserEvent" in frame),
@@ -268,8 +287,12 @@ harnessTest(
     try {
       await other.waitForTaskList();
       const rejectedText = "Unsubscribed message must never be stored";
-      const nonce = other.sendMessage(tid, rejectedText, [], {
-        expectRejection: true,
+      const nonce = crypto.randomUUID();
+      other["send"]({
+        type: "message",
+        tid,
+        correlation_id: nonce,
+        content: [{ type: "text", text: rejectedText }],
       });
       const rejection = await other.waitForOne("unsubscribed rejection", () =>
         taskWireFrames(other, tid).filter(

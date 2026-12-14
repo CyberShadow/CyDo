@@ -89,21 +89,24 @@ final class SessionSteering
 		}
 
 		resumeBrowserTask(tid, tid >= 0 ? host.getTask(tid) : null, host.isArchiveTransitioning(tid),
-			host.taskLaunchRefusal, host.taskSessionRunner(), host.historyPipeline(), &reply, {
-				auto current = host.getTask(tid);
-				const reopensChild = host.reopensForUser(current);
-				if (current.status != TaskStatus.alive)
-					host.transitionTaskFrom(tid, [TaskStatus.pending, TaskStatus.active,
-						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-						TaskStatus.alive, TaskNotificationChange.clearAttention);
-				if (reopensChild)
-					host.getTask(tid).turns.reopenForUser();
-				try
-					host.generateSuggestions(tid);
-				catch (Exception e)
-					warningf("Error generating suggestions: %s", e.msg);
-				host.pumpWorkflow(tid);
-			});
+			host.taskLaunchRefusal, host.taskSessionRunner(), host.historyPipeline(), &reply, () => onResumeGranted(tid));
+	}
+
+	void onResumeGranted(int tid)
+	{
+		auto current = host.getTask(tid);
+		const reopensChild = host.reopensForUser(current);
+		if (current.status != TaskStatus.alive)
+			host.transitionTaskFrom(tid, [TaskStatus.pending, TaskStatus.active,
+				TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+				TaskStatus.alive, TaskNotificationChange.clearAttention);
+		if (reopensChild)
+			host.getTask(tid).turns.reopenForUser();
+		try
+			host.generateSuggestions(tid);
+		catch (Exception e)
+			warningf("Error generating suggestions: %s", e.msg);
+		host.pumpWorkflow(tid);
 	}
 
 	void closeStdin(WsMessage json)

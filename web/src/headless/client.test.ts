@@ -897,3 +897,89 @@ it("ignores a reload for an unknown task and rejects explicit requests for it", 
   expect(socket.sentFrames()).toEqual([]);
   expect(client.tasks.has(5)).toBe(false);
 });
+
+it.each(["removed attachment", "stale revision"] as const)(
+  "handles a seal conflict caused by a %s",
+  async (cause) => {
+    const client = new HarnessClient();
+    const socket = completeHandshake(sockets[0]!);
+    const tid = 1;
+    const task = makeTaskState(tid);
+    const images = ["first.png", "second.png"].map((name) => ({
+      id: crypto.randomUUID(),
+      name,
+      media_type: "image/png",
+    }));
+    task.draftRev = 3;
+    task.serverDraftImages = { images, seq: 2 };
+    client.tasks.set(tid, task);
+
+    const text = "Describe both images";
+    const imageIds = images.map(({ id }) => id);
+    const itemId = client.sendMessage(
+      tid,
+      text,
+      imageIds.map((id) => ({ type: "draft_image", id })),
+    );
+    const first = client.sentFrames[0]!;
+    expect(first).toMatchObject({
+      type: "seal_draft",
+      base_rev: 3,
+      item_id: itemId,
+      text,
+      image_ids: imageIds,
+    });
+
+    if (cause === "removed attachment") {
+      socket.receive({
+        type: "draft_images_updated",
+        tid,
+        draft_images: { images: [images[1]!], seq: 2 },
+      });
+    } else {
+      socket.receive({
+        type: "draft_updated",
+        tid,
+        rev: 4,
+        op: "set",
+        text: "New composer text",
+      });
+    }
+    socket.receive({
+      type: "task_write_result",
+      tid,
+      correlation_id: first.correlation_id,
+      error: "draft_conflict",
+    });
+    await vi.advanceTimersByTimeAsync(25);
+
+    if (cause === "removed attachment") {
+      expect(socket.sentFrames()).toHaveLength(1);
+      expect(() => {
+        client.assertHealthy();
+      }).toThrow(
+        "An attachment was removed from the composer before the message could be sealed",
+      );
+    } else {
+      const retry = client.sentFrames[1]!;
+      expect(retry).toMatchObject({
+        type: "seal_draft",
+        tid,
+        base_rev: 4,
+        item_id: itemId,
+        text,
+        image_ids: imageIds,
+        composer: "New composer text",
+      });
+      expect(retry.correlation_id).not.toBe(first.correlation_id);
+      socket.receive({
+        type: "task_write_result",
+        tid,
+        correlation_id: retry.correlation_id,
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(socket.sentFrames()).toHaveLength(2);
+      client.assertHealthy();
+    }
+  },
+);

@@ -588,11 +588,15 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			}
 		auto message = text.join("\n");
 		submission.prompt.message = message.length ? message : "";
+		const dispatchNow = inputState == InputState.ready;
 		const wasIdle = idle;
 		queued ~= submission;
+		if (dispatchNow)
+			sendNext();
+		else
+			ready.then(() => output.whenIdle(&sendNext), (Exception error) {}).ignoreResult();
 		notifyIdleChanged(wasIdle);
 		notifyInputState();
-		ready.then(() => output.whenIdle(&sendNext), (Exception error) {}).ignoreResult();
 		return submission.receipt;
 	}
 

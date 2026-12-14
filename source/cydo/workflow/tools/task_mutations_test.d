@@ -149,6 +149,7 @@ unittest
 		auto task = TaskData(tid, "local", root);
 		task.taskType = "runner";
 		task.description = "Exercise undo ordering";
+		task.firstSubmissionAccepted = true;
 		task.agentName = "claude";
 		task.agentSessionId = "session";
 		task.status = TaskStatus.active;

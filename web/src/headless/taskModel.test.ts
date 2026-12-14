@@ -6,7 +6,7 @@ import {
   measureBatchCopies,
   receiptAndCancellation,
 } from "../test-support/receiptCopyWorkload";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_FINGERPRINT,
   type ItemStartedEvent,
@@ -26,6 +26,43 @@ function userMessage(text: string): ItemStartedEvent {
 }
 
 describe("TaskModel", () => {
+  it.each(["drain", "sent"] as const)(
+    "keeps a local composer clear through an outbox %s update",
+    (op) => {
+      const model = new TaskModel();
+      const tid = 1;
+      const draft = "Previously saved composer";
+      const item = { id: "sealed-item", text: "Sealed prompt", images: [] };
+      const before = [
+        { ...item, state: op === "drain" ? "queued" : "sending" } as const,
+      ];
+      const after =
+        op === "drain" ? [{ ...item, state: "sending" } as const] : [];
+      model.applyControl({
+        type: "task_updated",
+        task: taskListEntry({ tid, draft, draft_rev: 1, outbox: before }),
+      });
+      const { uuid } = model.tasks.get(tid)!;
+      model.draftStore.ensure(uuid, draft);
+      model.draftStore.write(uuid, "");
+
+      model.applyControl({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op,
+        text: draft,
+        outbox: after,
+      });
+
+      expect(model.tasks.get(tid)?.outbox).toEqual(after);
+      const save = vi.fn(() => true);
+      model.draftStore.save(uuid, save);
+      expect(model.draftStore.read(uuid)).toBe("");
+      expect(save).toHaveBeenCalledExactlyOnceWith("");
+    },
+  );
+
   it("finds child IDs by both parent and relation", () => {
     const model = new TaskModel();
     model.applyControl(

@@ -1581,7 +1581,7 @@ unittest
 				taskAgent: &app.taskAgent)));
 			binding = SessionBinding(session, new ClaudeCodeAgent);
 		}
-		override const(SessionBinding)* sessionBinding(int tid)
+		override SessionBinding* sessionBinding(int tid)
 		{
 			return tid == owner ? &binding : null;
 		}

@@ -28,7 +28,10 @@ harnessTest(
               frame.type === "task_created" &&
               frame.correlation_id === correlationId
             )
-              return client.tasks.get(frame.tid)?.status === "failed";
+              return (
+                client.tasks.get(frame.tid)?.status === "pending" &&
+                client.tasks.get(frame.tid)?.serverDraft === "Reply with ready"
+              );
           }
         },
       );

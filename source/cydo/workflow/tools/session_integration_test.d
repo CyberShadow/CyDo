@@ -289,6 +289,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			tasks[1].taskType = "runner";
 			tasks[1].agentName = "claude";
 			tasks[1].status = TaskStatus.active;
+			tasks[1].firstSubmissionAccepted = true;
 			if (bothNagged)
 			{
 				auto mask = tasks[1].naggedYieldGates;
@@ -385,6 +386,12 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						turnReports ~= json["result"].str;
 				},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
+					if (subject == "Conversation not saved")
+					{
+						assert(tasks[tid].firstSubmissionAccepted && !tasks[tid].agentSessionId.length);
+						assert(body.canFind("The agent stopped before it saved this conversation"));
+						return;
+					}
 					diagnostics ~= subject;
 					diagnosticBodies ~= body;
 					if (memoryExitAfterFailure || firstFailure == FirstFailureProbe.memoryExit)
@@ -544,6 +551,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				persistence.setRelationType(1, "subtask");
 				tasks[2] = TaskData(2, "local", fixture.linkedCheckout);
 				tasks[2].status = TaskStatus.active;
+				tasks[2].firstSubmissionAccepted = true;
 				tasks[1].parentTid = 2;
 				tasks[1].relationType = "subtask";
 			}
@@ -609,6 +617,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				runner.wakeSession(1, (AgentSession target) {
 					// Model the user message committing when the driver accepts it.
 					tasks[1].status = TaskStatus.active;
+					tasks[1].firstSubmissionAccepted = true;
 					persistence.setLifecycleStatus(1, TaskStatus.active, originalReport);
 					tasks[1].turns.accept(claim);
 					return resolve();
@@ -866,6 +875,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				tasks[2].taskType = "runner";
 				tasks[2].agentName = "claude";
 				tasks[2].status = TaskStatus.active;
+				tasks[2].firstSubmissionAccepted = true;
 				if (subtask)
 				{
 					tasks[2].parentTid = 1;
@@ -1704,6 +1714,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					foreach (attempt; 0 .. 2)
 					{
 						tasks[1].status = TaskStatus.active;
+						tasks[1].firstSubmissionAccepted = true;
 						runner.resumeTask(1).ignoreResult();
 						drainNextTicks();
 						agent.session.result();
@@ -1718,6 +1729,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				else
 					outputsPresent = false;
 				tasks[1].status = TaskStatus.active;
+				tasks[1].firstSubmissionAccepted = true;
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
 				agent.session.result();
@@ -2724,6 +2736,7 @@ unittest
 	{
 		auto parent = TaskData(1, "local", "");
 		parent.status = TaskStatus.waiting;
+		parent.firstSubmissionAccepted = true;
 		auto child = TaskData(2, "local", "");
 		child.status = TaskStatus.completed;
 		auto session = new YieldGateTestSession;

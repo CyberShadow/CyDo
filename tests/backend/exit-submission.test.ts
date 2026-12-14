@@ -18,11 +18,11 @@ harnessTest(
     await client.waitForHistory();
 
     const cursor = client.sentFrames.length;
-    let nonce: string | undefined;
+    let itemId: string | undefined;
     client.onTaskEvent = (eventTid, event) => {
       if (eventTid !== tid || event.type !== "process/exit") return;
       client.onTaskEvent = undefined;
-      nonce = client.sendMessage(tid, 'Please reply with "after-exit"');
+      itemId = client.sendMessage(tid, 'Please reply with "after-exit"');
     };
     client.killTask(tid, "task");
 
@@ -34,9 +34,9 @@ harnessTest(
         (frame) => frame.type === "request_history",
       );
       if (request < 0) return false;
-      assert.ok(nonce);
+      assert.ok(itemId);
       const message = sent.findIndex(
-        (frame) => frame.type === "message" && frame.correlation_id === nonce,
+        (frame) => frame.type === "seal_draft" && frame.item_id === itemId,
       );
       assert.ok(message >= 0 && message < request, JSON.stringify(sent));
       return true;

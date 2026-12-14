@@ -7,6 +7,7 @@ import std.exception : enforce;
 import std.string : representation;
 import std.typecons : Nullable;
 import cydo.agent.session : AgentSession, InputState;
+import cydo.agent.drivers.codex : CodexSession;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
@@ -19,6 +20,13 @@ import cydo.web.snapshots : buildTaskEntry, buildTasksList, TaskListPlacement;
 import cydo.workflow.discovery.service : NativeSessionOwners;
 
 package(cydo):
+
+private Nullable!InputState snapshotInputState(AgentSession session)
+{
+	if (auto codex = cast(CodexSession) session)
+		return Nullable!InputState(codex.publishedInputState);
+	return session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState);
+}
 
 struct TaskListScope
 {
@@ -201,7 +209,7 @@ final class TaskList
 				host.usageAgent(tid), availability.nonOfferBrowseOnly,
 				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid),
 				host.pauseUnavailable(td),
-				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
+				snapshotInputState(session),
 				session !is null && td.sessionEndPending);
 		}
 		return entries;
@@ -283,7 +291,7 @@ final class TaskList
 			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), session !is null && session.alive, canKill,
 				effectiveCwd, agent, host.usageAgent(tid), availability.nonOfferBrowseOnly,
 				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason,
-				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
+				snapshotInputState(session),
 				session !is null && td.sessionEndPending))).representation));
 	}
 

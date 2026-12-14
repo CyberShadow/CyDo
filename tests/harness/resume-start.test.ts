@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { sendWhileBackendStopped } from "../lib/backend-commands";
 import { harnessTest } from "../lib/harness";
 import { defaultBackendDbPath, queryLiveBackendDb } from "../lib/history";
 
@@ -63,29 +62,6 @@ harnessTest(
     assert.equal(latestSnapshot.task.input_state, "ready");
   },
 );
-
-async function sendWhileBackendStopped<T>(
-  client: HarnessClient,
-  pid: number,
-  send: () => T,
-): Promise<T> {
-  // Put the requests on one socket before the backend can grant a wake.
-  process.kill(pid, "SIGSTOP");
-  try {
-    await client.waitFor("backend paused before reading commands", () =>
-      /^State:\s+T/m.test(readFileSync(`/proc/${pid}/status`, "utf8")),
-    );
-    const requests = send();
-    await client.waitFor(
-      "requests written to the socket",
-      () => client["socket"]!.bufferedAmount === 0,
-    );
-    await delay(50);
-    return requests;
-  } finally {
-    process.kill(pid, "SIGCONT");
-  }
-}
 
 async function assertQueuedResumeCancelled(
   client: HarnessClient,
@@ -233,12 +209,15 @@ harnessTest(
         () => {
           const stale = beginResume(client, tid);
           client.killTask(tid, "subtree");
-          const nonce = client.sendMessage(
+          const nonce = crypto.randomUUID();
+          client["send"]({
+            type: "message",
             tid,
-            "Please reply with fenced-browser-marker",
-            [],
-            { expectRejection: true },
-          );
+            correlation_id: nonce,
+            content: [
+              { type: "text", text: "Please reply with fenced-browser-marker" },
+            ],
+          });
           const joined = beginResume(client, tid);
           if (stop === "task Kill") client.killTask(tid, "task");
           else client.closeStdin(tid);

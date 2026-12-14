@@ -1258,6 +1258,9 @@ public:
 					: "Task " ~ to!string(targetTid) ~ " cannot receive questions";
 				return resolve(McpResult(reason, true));
 			}
+			if (!answerer.firstSubmissionAccepted)
+				return resolve(McpResult("Task " ~ to!string(targetTid)
+					~ " has not started yet; it cannot receive questions until its first message is accepted", true));
 			if (!host_.placementsShareWorkspace(asker.workspace, asker.projectPath, answerer.workspace, answerer.projectPath))
 				return resolve(McpResult("Ask target must be in the same workspace (caller="
 					~ workspaceLabel(asker) ~ ", target="
@@ -1372,7 +1375,7 @@ public:
 			request = host_.readPromptFile("prompts/singleton_request.md", projectPath, vars);
 		catch (Exception e)
 			return resolve(McpResult(e.msg, true));
-		return (existing ? resolve(existing) : host_.singletonForTask(callerTid, target)).then(
+		return host_.singletonForTask(callerTid, target).then(
 			(int targetTid) {
 				if (cancellation.cancelled)
 					return resolve(McpResult(cancelled, true));
@@ -2994,7 +2997,7 @@ public:
 		if (host_.shuttingDown())
 			return false;
 		auto td = host_.getTask(tid);
-		if (td is null || td.treeKilled)
+		if (td is null || td.treeKilled || !td.firstSubmissionAccepted)
 			return false;
 		auto session = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		if (td.paused && session is null)
@@ -4028,11 +4031,13 @@ version (unittest)
 			tasks[1].taskType = "parent";
 			tasks[1].agentName = "fake";
 			tasks[1].status = TaskStatus.active;
+			tasks[1].firstSubmissionAccepted = true;
 			tasks[2] = TaskData(2, "local", projectPath);
 			tasks[2].taskType = "child";
 			tasks[2].agentName = "fake";
 			tasks[2].parentTid = 1;
 			tasks[2].status = TaskStatus.active;
+			tasks[2].firstSubmissionAccepted = true;
 
 		}
 
@@ -4324,6 +4329,7 @@ unittest
 	f.tasks[1].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 
 	McpResult[] first, second;
@@ -4370,6 +4376,7 @@ unittest
 	f.tasks[1].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	f.createHeldBatch(b, 1, [2]);
 
@@ -4420,6 +4427,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 		f.integratorTid = 3;
 		auto b = f.makeBackend();
@@ -4483,6 +4491,30 @@ version (unittest) private McpResult awaitCreateTaskResult(Promise!McpResult pen
 	drainNextTicks();
 	assert(results.length == 1);
 	return results[0];
+}
+
+@("The mailbox pump will not deliver already-queued work to an unaccepted task")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto backend = f.makeBackend();
+	f.tasks[2].turns.observeTurn();
+	backend.handleAsk("1", new RecordingEnricher, "queued for task 2", 2, new ToolCallCancellation)
+		.ignoreResult();
+	drainNextTicks();
+	assert(backend.describeWait(2).queued_events == 1 && f.wakeCalls == 0);
+
+	f.tasks[2].firstSubmissionAccepted = false;
+	f.tasks[2].turns.closeTurnForTest();
+	assert(!backend.pump(2));
+	drainNextTicks();
+	assert(backend.describeWait(2).queued_events == 1 && f.wakeCalls == 0);
+
+	f.tasks[2].firstSubmissionAccepted = true;
+	assert(backend.pump(2));
+	drainNextTicks();
+	assert(f.wakeCalls == 1 && f.sendCalls == 1);
 }
 
 unittest
@@ -5062,7 +5094,7 @@ version (unittest) package(cydo) final class RestartRoutingTestRunner : TaskSess
 			new CodexAgent);
 	}
 
-	override const(SessionBinding)* sessionBinding(int tid) { return &route; }
+	override SessionBinding* sessionBinding(int tid) { return &route; }
 }
 
 @("refusing a first child prompt closes the idle failed session")
@@ -5178,12 +5210,15 @@ unittest
 		assert(f.persistence.createTask("local", f.projectPath) == 2);
 		f.persistence.setStatus(1, "waiting");
 		f.persistence.setStatus(2, "active");
+		f.persistence.recordFirstSubmission(1, "parent prompt");
+		f.persistence.recordFirstSubmission(2, "child prompt");
 		f.createHeldBatch(f.makeBackend(), 1, [2]);
 		f.tasks.clear();
 		foreach (row; f.persistence.loadTasks())
 		{
 			f.tasks[row.tid] = TaskData(row.tid, row.workspace, row.projectPath);
 			f.tasks[row.tid].status = cast(TaskStatus) row.status;
+			f.tasks[row.tid].firstSubmissionAccepted = row.firstSubmissionAccepted;
 		}
 		auto b = assertRestart(f, [1], [], []);
 		assert(f.tasks[1].status == TaskStatus.waiting && f.tasks[1].turns.quiescent);
@@ -5373,6 +5408,7 @@ unittest
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].parentTid = 2;
 		f.tasks[3].status = TaskStatus.completed;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[3].resultText = "successor result";
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		f.persistence.replaceTaskDepChild(2, 2, 3);
@@ -5665,6 +5701,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 		f.integratorTid = 3;
 		auto b = f.makeBackend();
@@ -5956,6 +5993,7 @@ unittest
 		f.tasks[2].resultText = firstResult;
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.completed;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[3].resultText = secondResult;
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		f.persistence.addTaskDep(1, 3, 2, 1);
@@ -6032,6 +6070,7 @@ unittest
 		assert(!b.pump(1), caseName);
 		f.tasks[4] = TaskData(4, "local", f.tasks[1].projectPath);
 		f.tasks[4].status = TaskStatus.active;
+		f.tasks[4].firstSubmissionAccepted = true;
 		f.createHeldBatch(b, 1, [4]);
 		f.tasks[4].resultText = "new result after refusal";
 		assert(b.finalizeCompletedSubTask(4), caseName);
@@ -6049,6 +6088,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		auto first = f.createHeldBatch(b, 1, [2]);
@@ -6202,8 +6242,10 @@ unittest
 		f.tasks[2].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
+		f.tasks[4].firstSubmissionAccepted = true;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		bool firstResolved, secondResolved;
@@ -6255,6 +6297,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult outcome, retry;
@@ -6375,6 +6418,7 @@ unittest
 		{
 			f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 			f.tasks[3].status = TaskStatus.active;
+			f.tasks[3].firstSubmissionAccepted = true;
 			b.handleAsk("3", new RecordingEnricher, "parallel follow up", 2, new ToolCallCancellation).then((McpResult r) {
 				otherAskResult = r;
 				otherAskOutcomes++;
@@ -6487,6 +6531,7 @@ unittest
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].parentTid = 2;
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		bool grandparentDone, parentDone, askDone, answerDone;
 		McpResult grandparentResult, parentResult, askResult, answerResult;
@@ -6559,6 +6604,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		b.handleAsk("3", new RecordingEnricher, "first", 1, new ToolCallCancellation).ignoreResult();
@@ -6600,6 +6646,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -6666,6 +6713,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		b.handleAsk("3", new RecordingEnricher, "held question", 1, new ToolCallCancellation).ignoreResult();
@@ -6693,6 +6741,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult presented;
@@ -6862,8 +6911,10 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
+		f.tasks[4].firstSubmissionAccepted = true;
 		f.tasks[2].turns.observeTurn();
 		f.wakeGate = new Promise!void;
 		auto b = f.makeBackend();
@@ -6918,8 +6969,10 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
+		f.tasks[4].firstSubmissionAccepted = true;
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].turns.observeTurn();
 		f.wakeGate = new Promise!void;
@@ -6972,6 +7025,7 @@ unittest
 		{
 			f.tasks[tid] = TaskData(tid, "local", f.projectPath);
 			f.tasks[tid].status = TaskStatus.active;
+			f.tasks[tid].firstSubmissionAccepted = true;
 			f.tasks[tid].turns.observeTurn();
 		}
 		f.tasks[2].turns.observeTurn();
@@ -7000,6 +7054,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 
 		auto handle = f.createHeldBatch(b, 1, [2]);
@@ -7028,6 +7083,7 @@ unittest
 		f.tasks[2].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "already presented", 2, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
@@ -7054,6 +7110,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "accepted question", 2, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
@@ -7108,6 +7165,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 
 		auto firstBatch = f.createHeldBatch(b, 1, [2]);
@@ -7274,6 +7332,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[3].turns.observeTurn();
 		f.tasks[1].status = TaskStatus.completed;
 		f.tasks[1].turns.observeTurn();
@@ -7302,6 +7361,7 @@ unittest
 	{
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[3].turns.observeTurn();
 	}
 
@@ -8193,6 +8253,7 @@ unittest
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].parentTid = 2;
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	b.host_.sessionForTask = (int tid) => null;
 	b.host_.canWrite = (int tid, AgentSession target) => true;
@@ -8335,6 +8396,7 @@ unittest
 	f.tasks[2].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	McpResult[] results;
 	b.awaitEvent(2, new RecordingEnricher).then((McpResult r) { results ~= r; }).ignoreResult();
@@ -8372,6 +8434,7 @@ unittest
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].parentTid = 1;
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 
 		auto handle = f.createHeldBatch(b, 1, [2, 3]);
@@ -8496,6 +8559,7 @@ unittest
 		f.tasks[2].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		QuestionResult[] presented;
 		McpResult childAnswer;
@@ -10023,6 +10087,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		b.handleAsk("2", new RecordingEnricher, "first question", 1, new ToolCallCancellation).ignoreResult();
@@ -10242,6 +10307,7 @@ unittest
 	f.tasks[1].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	b.handleAsk("2", new RecordingEnricher, "first question", 1, new ToolCallCancellation).ignoreResult();
 	McpResult first;
@@ -10350,6 +10416,7 @@ unittest
 	f.tasks[3].taskType = "child";
 	f.tasks[3].parentTid = 1;
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	string[] reminders;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
@@ -10407,6 +10474,7 @@ unittest
 	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	f.tasks[3].parentTid = 1;
 	auto b = f.makeBackend();
 	f.createHeldBatch(b, 1, [3]);
@@ -10704,6 +10772,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 	{
 		f.tasks[tid] = TaskData(tid, "local", f.tasks[1].projectPath);
 		f.tasks[tid].status = TaskStatus.active;
+		f.tasks[tid].firstSubmissionAccepted = true;
 	}
 	f.tasks[3].parentTid = 1;
 	f.tasks[2].relationType = "subtask";
@@ -11082,6 +11151,7 @@ unittest
 	task.status = TaskStatus.active;
 	f.tasks[3] = TaskData(3, "local", task.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto backend = f.makeBackend();
 	void delegate(int) replyThenExit;
 	auto original = makeCodexSubmissionSessionForTest(2, replyThenExit);
@@ -11162,6 +11232,7 @@ version (unittest) private void testMailboxInputClosed(bool queued, bool batch, 
 		{
 			f.tasks[tid] = TaskData(tid, "local", f.tasks[1].projectPath);
 			f.tasks[tid].status = TaskStatus.active;
+			f.tasks[tid].firstSubmissionAccepted = true;
 		}
 		f.tasks[tid].turns.observeTurn();
 	}
@@ -11392,6 +11463,7 @@ unittest
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	f.tasks[1].turns.observeTurn(); // Keep the terminal pump from draining the queue.
 	auto b = f.makeBackend();
 	auto firstBatch = f.createHeldBatch(b, 1, [2]);
@@ -12198,6 +12270,7 @@ unittest
 	{
 		f.tasks[tid] = TaskData(tid, "local", f.projectPath);
 		f.tasks[tid].status = TaskStatus.active;
+		f.tasks[tid].firstSubmissionAccepted = true;
 	}
 	f.tasks[1].turns.observeTurn();
 	f.tasks[4].turns.observeTurn();
@@ -12276,6 +12349,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = scenario == Scenario.ready ? TaskStatus.completed : TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		void delegate(int) onExit;
 		auto session = makeCodexSubmissionSessionForTest(1, onExit);
@@ -12397,6 +12471,7 @@ unittest
 	f.tasks[1].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	auto call = new RecordingEnricher;
 	McpResult[] results;
@@ -12423,6 +12498,7 @@ unittest
 	auto settledEvents = call.events.dup;
 	f.tasks[4] = TaskData(4, "local", f.projectPath);
 	f.tasks[4].status = TaskStatus.active;
+	f.tasks[4].firstSubmissionAccepted = true;
 	b.handleAsk("4", new RecordingEnricher, "after the result", 1, new ToolCallCancellation).ignoreResult();
 	drainNextTicks();
 	assert(call.events == settledEvents);
@@ -12440,6 +12516,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
+		f.tasks[3].firstSubmissionAccepted = true;
 		auto b = f.makeBackend();
 		McpResult question;
 		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2), LaunchedTask(3)], new ToolCallCancellation)
@@ -12492,6 +12569,7 @@ unittest
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
 	foreach (tid; [1, 2, 3])
 		f.tasks[tid].turns.observeTurn();
 	auto b = f.makeBackend();
@@ -12563,6 +12641,7 @@ unittest
 	{
 		f.tasks[tid] = TaskData(tid, "local", f.projectPath);
 		f.tasks[tid].status = TaskStatus.active;
+		f.tasks[tid].firstSubmissionAccepted = true;
 	}
 	auto b = f.makeBackend();
 	McpResult result;
@@ -12629,7 +12708,7 @@ unittest
 		CydoItemEnrichedEvent(target_tid: 2),
 		waitingEnrichment(CarrierWait(null, [WaitingQuestion(question.qid, 2)], 0)),
 	]);
-	assert(f.singletonForTaskCalls == 0);
+	assert(f.singletonForTaskCalls == 1);
 	auto delivery = awaitCreateTaskResult(backend.handleAnswer("2", new RecordingEnricher,
 		question.qid, "landed"));
 	assert(!delivery.isError && !answer.isError && parseMailboxIncomingEvent!AnswerResult(answer).message == "landed");
@@ -12813,6 +12892,7 @@ unittest
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
 	f.tasks[4] = TaskData(4, "local", f.projectPath);
 	f.tasks[4].status = TaskStatus.active;
+	f.tasks[4].firstSubmissionAccepted = true;
 	auto b = f.makeBackend();
 	f.createHeldBatch(b, 1, [2, 3]);
 	b.handleAsk("1", new RecordingEnricher, "outstanding question", 4,
@@ -12903,6 +12983,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		{
 			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
 			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
+			f.tasks[tid].firstSubmissionAccepted = true;
 			f.tasks[tid].status = TaskStatus.active;
 			f.persistence.setStatus(tid, "active");
 		}
@@ -13040,6 +13121,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		runner.resumeTask(t).ignoreResult();
 		drainNextTicks();
 		auto originalSession = agent.session;
+		task.agentSessionId = "carrierless-idle-session";
 		task.launch.sandbox.sharedTmpPath = host.resolveSharedTmpPath(t);
 		int answererSettles;
 		b.host_.resettleIdle = (int tid) {
@@ -14887,6 +14969,7 @@ unittest
 			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
 			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
 			f.tasks[tid].status = TaskStatus.active;
+			f.tasks[tid].firstSubmissionAccepted = true;
 			f.persistence.setStatus(tid, "active");
 		}
 		auto task = root in f.tasks;
@@ -15036,6 +15119,7 @@ unittest
 			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
 			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
 			f.tasks[tid].status = TaskStatus.active;
+			f.tasks[tid].firstSubmissionAccepted = true;
 			f.persistence.setStatus(tid, "active");
 		}
 		auto task = root in f.tasks;
@@ -15152,6 +15236,7 @@ unittest
 				assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
 				f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
 				f.tasks[tid].status = TaskStatus.active;
+				f.tasks[tid].firstSubmissionAccepted = true;
 				f.persistence.setStatus(tid, "active");
 			}
 			auto task = root in f.tasks;

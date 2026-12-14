@@ -1714,6 +1714,7 @@ unittest
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "test";
 	fixture.session.acceptsImages = true;
+	fixture.session.starting = true;
 	auto stored = fixture.uploadTestDraftPng(tid, "00000000-0000-4000-8000-000000000201");
 	app.handleWsMessage(fixture.socket, format!`{"type":"seal_draft","tid":%d,"base_rev":0,"item_id":"5918f840-5977-46be-add3-6cd803747609","text":"","image_ids":["%s"],"composer":"","correlation_id":"seal-image"}`(tid, stored.id));
 	assert(app.tasks[tid].outbox.length == 1 && app.tasks[tid].outbox[0].images == [stored]);
@@ -1873,16 +1874,24 @@ unittest
 	app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, "question for pending task", target, new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
+	assert(results.length == 1 && results[0].isError
+		&& results[0].text.canFind("cannot receive questions until its first message is accepted"));
+	assert(app.persistence.loadQuestions().length == 0);
+
+	results = null;
+	app.tasks[target].status = TaskStatus.completed;
+	app.tasks[target].firstSubmissionAccepted = true;
+	app.tasks[target].paused = true;
+	app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, "question for stopped task", target, new ToolCallCancellation)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
 	auto questions = app.persistence.loadQuestions();
 	assert(questions.length == 1);
 	assert(questions[0].askerTid == asker && questions[0].answererTid == target);
-	assert(questions[0].text == "question for pending task");
+	assert(questions[0].text == "question for stopped task");
 	assert(results.length == 0);
 
-	WsMessage deletion;
-	deletion.type = "delete_task";
-	deletion.tid = target;
-	app.handleDeleteTaskMsg(deletion);
+	app.deleteWorkflowTask(target);
 	drainNextTicks();
 
 	assert(target !in app.tasks);
@@ -4183,6 +4192,59 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 @("A failed Copilot browser send followed by a pre-echo internal failure leaves the task idle")
 unittest { testQueuedCopilotSubmissionFailure(true); }
 
+@("Copilot rejection after the SDK reply returns an outbox item before settlement")
+unittest
+{
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : DraftUpdatedMessage;
+	import std.typecons : nullable;
+
+	foreach (warning; [false, true])
+	{
+		auto scratch = TestDir("copilot-outbox-rejection");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto task = fixture.tid in app.tasks;
+		auto copilot = new TestCopilotEchoOrder(false);
+		copilot.reject();
+		drainNextTicksAndDueTimers();
+		app.taskSessionRunner = new GatedSubmissionRunner(app, copilot.session, false,
+			TaskSessionRunnerHost(
+				touchAndPersistLastActive: &app.touchAndPersistLastActive,
+				onTaskTurnCompletedAlive: &app.workflowTools.onTaskTurnCompletedAlive,
+			));
+		task.agentName = "test";
+		app.runtimeState.testConfig.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
+		app.runtimeState.testAgentsByName["test"] = new TestCopilotPromptAgent;
+
+		enum item = "521faa1a-fcb0-46c7-b817-cf90fffc0ccd";
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: task.tid, item_id: item, text: "blocked prompt",
+			base_rev: nullable(task.draftRev))));
+		drainNextTicksAndDueTimers();
+		auto reply = copilot.success();
+		reply.result = jsonParse!(typeof(reply.result))(`{"messageId":"blocked-id"}`);
+		copilot.connection.respond(copilot.connection.takeRequest("session.send"), reply);
+		drainNextTicksAndDueTimers();
+		assert(task.sending.get.id == item && app.persistence.loadOutbox().length == 1);
+		assert(fixture.submissionMessages.length == 0 && !task.draft.length);
+
+		copilot.event(warning ? "session.warning" : "session.error", "failed",
+			`{"warningType":"policy_blocked","originatingMessageId":"blocked-id","message":"Blocked"}`,
+			warning);
+		drainNextTicksAndDueTimers();
+		assert(task.sending.isNull && app.persistence.loadOutbox().length == 0);
+		assert(task.draft == "blocked prompt" && fixture.submissionMessages.length == 0);
+		string[] operations;
+		foreach (frame; fixture.socket.sent)
+			if (jsonParse!TestPublicationProbe(frame).type == "draft_updated")
+				operations ~= jsonParse!DraftUpdatedMessage(frame).op.json.idup;
+		assert(operations == [`"seal"`, `"drain"`, `"return"`]);
+	}
+}
+
 @("Invalidating a Copilot receipt settles once without recovering its later terminal as a draft")
 unittest { testQueuedCopilotSubmissionFailure(false, true); }
 
@@ -4413,6 +4475,8 @@ unittest
 @("Startup returns every persisted item to the composer before any task resumes")
 unittest
 {
+	import std.algorithm : find;
+
 	auto scratch = TestDir("outbox-startup");
 	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "tasks.sqlite"), scratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -4427,7 +4491,10 @@ unittest
 		if (index == 1)
 			app.persistence.setArchived(tid, true);
 		if (index == 2)
+		{
 			app.persistence.setTaskPaused(tid, true);
+			app.persistence.setAgentSessionId(tid, "unaccepted-legacy-session");
+		}
 		if (status == "alive")
 		{
 			app.persistence.recordFirstSubmission(tid, "accepted");
@@ -4474,6 +4541,10 @@ unittest
 	}, () => app.resumeInFlightTasks(false));
 	drainNextTicks();
 	assert(resumed == [tids[$ - 1]]);
+	auto normalized = &app.tasks[tids[2]];
+	assert(normalized.status == TaskStatus.pending && normalized.agentSessionId.length == 0);
+	auto row = app.persistence.loadTasks().find!(row => row.tid == normalized.tid)[0];
+	assert(row.status == "pending" && row.agentSessionId.length == 0);
 	foreach (tid; tids[0 .. $ - 1])
 	{
 		assert(!app.tasks[tid].processQueue.alivePending);

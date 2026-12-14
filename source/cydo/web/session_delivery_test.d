@@ -123,6 +123,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			assert(persistence.createTask("local", fixture.linkedCheckout) == tid);
 			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
 			tasks[tid].status = TaskStatus.active;
+			tasks[tid].firstSubmissionAccepted = true;
 		}
 		persistence.setStatus(2, "active");
 		auto child = 2 in tasks;
@@ -412,6 +413,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			child.parentTid = 1;
 			child.relationType = "subtask";
 			child.status = row.status.parseTaskStatus;
+			child.firstSubmissionAccepted = row.firstSubmissionAccepted;
 			child.resultText = row.resultText;
 			child.naggedYieldGates = row.naggedYieldGates;
 			if (row.yielded)
@@ -1256,6 +1258,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	task.agentName = "claude";
 	task.agentSessionId = resumeId;
 	task.status = initialStatus;
+	task.firstSubmissionAccepted = resumeId.length > 0 || initialStatus != TaskStatus.pending;
+	const draft = !task.firstSubmissionAccepted;
 	auto sandbox = unrestrictedLaunchTestSandbox();
 	sandbox.env["PATH"] = "/usr/bin:/bin";
 	auto credentialPath = buildPath(fixture.root, "missing-credential");
@@ -1427,7 +1431,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		else
 			drainNextTicks();
 		assert(agent.sessions.length == 1 && agent.resumeId == resumeId);
-		assert(task.status == (initialStatus == TaskStatus.pending
+		assert(task.status == (initialStatus == TaskStatus.pending && !draft
 			? TaskStatus.active : initialStatus));
 		publications.length = 0;
 		auto session = agent.sessions[0];
@@ -1464,24 +1468,28 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			assert(rejected is null);
 	}
 
-	assert(task.status == TaskStatus.failed);
+	const statusAfterExit = draft ? TaskStatus.pending : TaskStatus.failed;
+	assert(task.status == statusAfterExit);
 	assert(task.error == failure && task.resultText == failure);
 	string[] expectedPublications;
 	if (!failDuringCreate && !missingCredential)
 	{
-		auto startedStatus = initialStatus == TaskStatus.pending ? TaskStatus.active : initialStatus;
+		auto startedStatus = initialStatus == TaskStatus.pending && !draft ? TaskStatus.active : initialStatus;
 		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:mapped";
 		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:stopped";
 		if (resumeId.length == 0)
 			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound:stopped";
 	}
-	expectedPublications ~= initialStatus == TaskStatus.failed
-		? "result:" ~ failure : "status:failed:" ~ failure;
-	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure
-		~ (resumeId.length > 0 ? ":bound" : ":unbound") ~ ":stopped";
+	if (!draft || !genericExit || failDuringCreate || missingCredential)
+		expectedPublications ~= initialStatus == TaskStatus.failed || draft
+			? "result:" ~ failure : "status:failed:" ~ failure;
+	if (!draft || failure.length || !genericExit || failDuringCreate || missingCredential)
+		expectedPublications ~= "snapshot:" ~ cast(string) statusAfterExit ~ ":" ~ failure ~ ":" ~ failure
+			~ (resumeId.length > 0 ? ":bound" : ":unbound") ~ ":stopped";
 	assert(publications == expectedPublications,
 		format!"Expected publications %s, got %s"(expectedPublications, publications));
-	assert(terminalOutcomes == [TaskStatus.failed]);
+	assert(terminalOutcomes == (draft && genericExit && !failDuringCreate && !missingCredential && !stoppedByUser
+		? [] : [statusAfterExit]));
 	assert(historyReloads == 1 && historyUnsubscriptions == (genericExit ? 0 : 1));
 	assert(ws.sent.length == 1);
 	assert(jsonParse!TaskReloadMessage(ws.sent[0]).reason == TaskReloadReason.exit);

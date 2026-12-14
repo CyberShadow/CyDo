@@ -54,6 +54,7 @@ struct TaskCreationHost
 final class TaskCreation
 {
 	private TaskCreationHost host;
+	private Promise!int[int] singletonStarts;
 
 	this(TaskCreationHost host)
 	{
@@ -172,7 +173,8 @@ final class TaskCreation
 					proposed.agentName = agentName;
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
-					error = host.taskSettings.validateOverridesForTask(&proposed, json.overrides, extractContentText(blocks), &errorField);
+					error = host.taskSettings.validateOverridesForTask(&proposed, json.overrides,
+						extractContentText(blocks), &errorField, renderFirstPrompt: json.draft.json is null || blocks.length > 0);
 				}
 			}
 			catch (Exception e)
@@ -261,7 +263,8 @@ final class TaskCreation
 	Promise!int singletonForTask(int callerTid, string name)
 	{
 		if (auto found = findExistingSingleton(callerTid, name))
-			return resolve(found);
+			return startSingletonForRequest(found, name, host.taskPrompts.readPromptFile(
+				"prompts/singleton_started_by_request.md", host.getTask(found).projectPath, null));
 		auto caller = host.getTask(callerTid);
 		if (auto refusal = taskCreationRefusal(config, caller.workspace, caller.projectPath))
 			return reject!int(new Exception(refusal));
@@ -295,12 +298,32 @@ final class TaskCreation
 		host.taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
 			projectPath, 0, ""));
 		host.taskList.broadcastTaskUpdate(tid);
-		return host.submitInitialMessage(tid, [ContentBlock("text", prompt)],
-			MessageSource.harness).then((SubmissionOutcome outcome) {
-				enforce(outcome.rejection is null, format!"Could not start singleton %s (task %d): %s"(
-					name, tid, host.getTask(tid).error));
-				return tid;
-			});
+		return startSingletonForRequest(tid, name, prompt);
+	}
+
+	private Promise!int startSingletonForRequest(int tid, string name, lazy string prompt)
+	{
+		if (auto starting = tid in singletonStarts)
+			return *starting;
+		if (host.getTask(tid).firstSubmissionAccepted)
+			return resolve(tid);
+
+		Promise!SubmissionOutcome submission;
+		try
+			submission = host.submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
+		catch (Exception e)
+			return reject!int(e);
+		auto start = submission.then((SubmissionOutcome outcome) {
+			singletonStarts.remove(tid);
+			if (auto failure = outcome.rejection)
+				throw new Exception(format!"Could not start singleton %s (task %d): %s"(name, tid, failure.msg));
+			return tid;
+		}, delegate int(Exception e) {
+			singletonStarts.remove(tid);
+			throw e;
+		});
+		singletonStarts[tid] = start;
+		return start;
 	}
 
 	bool isSingletonTask(const TaskData* td)
@@ -378,6 +401,7 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 		3: TaskData(3, "main", "/outside/project"),
 	];
 	tasks[2].entryPoint = "service";
+	tasks[2].firstSubmissionAccepted = true;
 	auto creation = new TaskCreation(TaskCreationHost(
 		runtimeState: state,
 		getTask: tid => &tasks[tid],
@@ -483,4 +507,53 @@ unittest // Creation requires a known workspace and a project inside its root wh
 
 	assert(unresolvedProjectRefusal(config, "/workspace/project") is null);
 	assert(unresolvedProjectRefusal(config, "/workspace-other/project") == outsideWorkspaceReason);
+}
+
+@("Concurrent singleton Requests join one bootstrap and can retry a failed attempt")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, repositoryTestPath;
+	import cydo.server.task_prompts : TaskPromptsHost;
+
+	TaskData[int] tasks = [
+		1: TaskData(1, "main", "/workspace/project"),
+		2: TaskData(2, "main", "/workspace/project"),
+	];
+	tasks[2].entryPoint = "service";
+	Promise!SubmissionOutcome[] attempts;
+	auto creation = new TaskCreation(TaskCreationHost(
+		taskPrompts: new TaskPrompts(TaskPromptsHost(
+			promptSearchPath: (string) => [repositoryTestPath("defs")])),
+		getTask: tid => &tasks[tid],
+		forEachTask: (scope void delegate(ref TaskData) visit) {
+			foreach (ref task; tasks)
+				visit(task);
+		},
+		submitInitialMessage: (int tid, ContentBlock[] blocks, MessageSource source) {
+			assert(tid == 2 && source == MessageSource.harness && blocks.length == 1);
+			auto attempt = new Promise!SubmissionOutcome;
+			attempts ~= attempt;
+			return attempt;
+		},
+	));
+	string[] errors;
+	auto first = creation.singletonForTask(1, "service");
+	auto second = creation.singletonForTask(1, "service");
+	assert(first is second && attempts.length == 1);
+	foreach (start; [first, second])
+		start.except((Exception error) { errors ~= error.msg; return 0; }).ignoreResult();
+	attempts[0].fulfill(SubmissionOutcome(new Exception("launch failed")));
+	drainNextTicks();
+	assert(errors == ["Could not start singleton service (task 2): launch failed",
+		"Could not start singleton service (task 2): launch failed"] && attempts.length == 1);
+
+	int started;
+	creation.singletonForTask(1, "service").then((int tid) { started = tid; }).ignoreResult();
+	assert(attempts.length == 2);
+	tasks[2].firstSubmissionAccepted = true;
+	attempts[1].fulfill(SubmissionOutcome());
+	drainNextTicks();
+	assert(started == 2);
+	creation.singletonForTask(1, "service").ignoreResult();
+	assert(attempts.length == 2);
 }

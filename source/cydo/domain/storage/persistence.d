@@ -7,7 +7,7 @@ import std.typecons : Nullable;
 import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
-import cydo.protocol : DraftImage;
+import cydo.protocol : DraftImage, TaskStatus;
 
 package(cydo) ubyte[32] draftHash(string text)
 {
@@ -525,6 +525,28 @@ struct Persistence
 			.exec(description, tid);
 	}
 
+	void recordFirstSubmission(int tid, string description, string sessionId, string status)
+	{
+		db.stmt!"UPDATE tasks SET description = COALESCE(?, ''), first_submission_accepted = 1, status = ?, agent_session_id = COALESCE(?, agent_session_id) WHERE tid = ?"
+			.exec(description, status, sessionId, tid);
+	}
+
+	void normalizeUnacceptedDraft(int tid, bool accepted, ref TaskStatus status, ref string sessionId)
+	{
+		if (accepted || status == TaskStatus.importable)
+			return;
+		if (sessionId.length)
+		{
+			setAgentSessionId(tid, null);
+			sessionId = null;
+		}
+		if (status == TaskStatus.active || status == TaskStatus.alive || status == TaskStatus.waiting)
+		{
+			status = TaskStatus.pending;
+			setStatus(tid, "pending");
+		}
+	}
+
 	void setStatus(int tid, string status)
 	{
 		db.stmt!"UPDATE tasks SET status = ? WHERE tid = ?".exec(status, tid);
@@ -760,10 +782,23 @@ struct Persistence
 			.exec(itemSeq, tid, id);
 	}
 
+	void deleteOutboxItem(long seq)
+	{
+		db.stmt!"DELETE FROM outbox_items WHERE seq = ?".exec(seq);
+	}
+
+	void consumeOutboxItem(long seq)
+	{
+		transaction({
+			db.stmt!"DELETE FROM draft_images WHERE item_seq = ?".exec(seq);
+			deleteOutboxItem(seq);
+		});
+	}
+
 	void returnOutboxItem(long seq)
 	{
 		db.stmt!"UPDATE draft_images SET item_seq = NULL WHERE item_seq = ?".exec(seq);
-		db.stmt!"DELETE FROM outbox_items WHERE seq = ?".exec(seq);
+		deleteOutboxItem(seq);
 	}
 
 	OutboxItem[][int] loadOutbox()

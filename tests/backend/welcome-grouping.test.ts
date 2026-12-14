@@ -43,8 +43,8 @@ harnessTest(
         workspace: "local",
         project_path: projectPath,
         agent_name: agentType,
-        content: [{ type: "text", text: 'Please reply with "OK"' }],
       });
+      client.sendMessage(stoppedTid, 'Please reply with "OK"');
       await client.waitFor("first turn finished", () =>
         client.tasks
           .get(stoppedTid)

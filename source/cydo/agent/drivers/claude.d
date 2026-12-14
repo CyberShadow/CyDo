@@ -3870,6 +3870,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			{
 				@JSONOptional string startup_failure_reason;
 				@JSONOptional string[] errors;
+				@JSONOptional bool is_error;
 			}
 
 			turnProcessing_ = false;
@@ -3886,10 +3887,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				emitEvent(TranslatedEvent(translated, rawLine));
 				return;
 			}
-			if (result.startup_failure_reason.length > 0)
+			const refusedResume = resumeSessionId_ !is null && !controlInitialized
+				&& result.is_error && result.errors.length > 0;
+			if (result.startup_failure_reason.length > 0 || refusedResume)
 			{
-				startupFailure_ = "Claude refused to start (" ~ result.startup_failure_reason
-					~ "): " ~ result.errors.join("\n\n");
+				auto reason = result.startup_failure_reason.length > 0
+					? "Claude refused to start (" ~ result.startup_failure_reason ~ ")"
+					: "Claude refused to resume";
+				startupFailure_ = reason ~ ": " ~ result.errors.join("\n\n");
 				startupFailureResult_ = TranslatedEvent(translated, rawLine, lineReceiptTs_);
 				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
@@ -9171,6 +9176,36 @@ unittest
 	assert(report.translated == normalizeTurnResult(invalidConfigStartupResult));
 	assert(parseJSON(report.translated)["startup_failure_reason"].str == "config_file_invalid");
 	assert(report.ts.stdTime > 0);
+}
+
+@("Claude retains a resume refusal without a startup failure code")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.algorithm.searching : canFind;
+
+	enum id = "48004e41-75b9-4793-982d-ad41d49ed3e2";
+	enum failure = "No conversation found with session ID: " ~ id;
+	enum result = `{"type":"result","subtype":"error_during_execution","is_error":true,`
+		~ `"session_id":"` ~ id ~ `","errors":["` ~ failure ~ `"]}`;
+	auto session = new ClaudeCodeSession("claude", resumeSessionId: id, wrapperPrefix:
+		["sh", "-c", `printf '%s\n' "$1"; exit 1`, "resume-refusal", result]);
+	auto guard = HangGuard("Claude resume refusal and natural exit", { session.process.kill(); });
+	scope (exit) guard.cancel();
+	EndingCause[] endings;
+	session.onEnding = (EndingCause cause, string reason) {
+		endings ~= cause;
+		assert(reason.canFind(failure));
+	};
+	session.onExit = (int status) { guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(endings == [EndingCause.startupFailed]);
+	assert(session.startupFailure == "Claude refused to resume: " ~ failure);
+	assert(session.startupFailureReport.raw == result);
+	assert(session.startupFailureReport.translated.canFind(failure));
 }
 
 version (unittest) package(cydo) ClaudeCodeSession claudeStartupRefusalAfterReapForTest(string release)

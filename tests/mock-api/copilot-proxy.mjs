@@ -188,6 +188,7 @@ function handleChatCompletions(socket, body) {
   }
 
   log(`chat completions userText=${JSON.stringify(userText)}`);
+  log(`chat completions requestMessages=${JSON.stringify(messages)}`);
 
   const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
   const intent = userText !== null

@@ -52,6 +52,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto task = &f.tasks[1];
 		task.status = TaskStatus.active;
+		task.firstSubmissionAccepted = true;
 		auto backend = f.makeBackend();
 		MailboxEvent event;
 		BatchHandle batch;

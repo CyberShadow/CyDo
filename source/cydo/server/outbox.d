@@ -2,16 +2,25 @@ module cydo.server.outbox;
 
 import std.algorithm : any, canFind, filter, map;
 import std.array : array, join, replace;
+import std.logger : errorf;
 import std.string : strip, stripLeft, stripRight;
 import std.typecons : nullable;
 
+import ae.net.http.websocket : WebSocketAdapter;
 import cydo.foundation.json : JSONFragment, toJson;
+import ae.utils.promise : Promise, reject, resolve;
 
+import cydo.agent.session : AgentSession, InputState, MessageSource, SubmissionOutcome;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
-import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : DraftImageList, DraftOperation, DraftUpdatedMessage, WsMessage;
+import cydo.domain.task_types.definition : UserEntryPointDef;
+import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
+import cydo.protocol : ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
+	WsMessage, extractContentText;
+import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
+import cydo.server.task_prompts : TaskPrompts;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
-import cydo.server.draft_images : validDraftId;
+import cydo.workflow.sessions.task_runner : TaskSessionRunner;
+import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure;
 
 package(cydo):
 
@@ -28,6 +37,25 @@ struct OutboxHost
 	Persistence* persistence;
 	void delegate(string payload) broadcast;
 	void delegate(int tid, string subject, string body, bool publish) diagnostic;
+	TaskData* delegate(int tid) lookup;
+	void delegate(void delegate()) nextTick;
+	string delegate(int tid) refusal;
+	TaskSessionRunner delegate() runner;
+	void delegate(int tid) materialize;
+	void delegate(int tid) resumeGranted;
+	SubmissionOutcome delegate(int tid, scope void delegate()) prepareLaunchPrompt;
+	const(UserEntryPointDef)* delegate(TaskData* task) entryPoint;
+	TaskPrompts delegate() prompts;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, TurnClaim claim,
+		const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string meta,
+		string nonce, bool isContextBootstrap, void delegate(TaskData*) accepted,
+		MessageSource source, bool browserOriginated, WebSocketAdapter submitter, bool outboxSubmission) send;
+	bool delegate(int tid, bool resumeWait) activateRunningTurn;
+	void delegate(int tid, string text) titleAcceptedSubmission;
+	void delegate(int tid) publishTask;
+	void delegate(int tid, void delegate()) afterSubmissionHistory;
+	void delegate(TaskData* task, string text, const string[] images) clearLegacyDraft;
+	bool delegate(const(TaskData)* task) reopensForUser;
 }
 
 final class Outbox
@@ -43,7 +71,8 @@ final class Outbox
 	{
 		auto composerImages = task.draftImages;
 		if (request.base_rev.isNull || request.base_rev.get != task.draftRev
-			|| !validDraftId(request.item_id) || host.persistence.hasOutboxItem(request.item_id)
+			|| !validDraftId(request.item_id) || request.item_id in task.drainedOutboxIds
+			|| host.persistence.hasOutboxItem(request.item_id)
 			|| request.image_ids.any!(id => !composerImages.any!(image => image.id == id)))
 			return "draft_conflict";
 		if (!request.text.strip.length && !request.image_ids.length)
@@ -77,20 +106,418 @@ final class Outbox
 			publish(task, DraftOperation.recall, request.correlation_id, prefix);
 			return null;
 		}
-		return "already_returned";
+		return request.item_id in task.drainedOutboxIds ? "already_sent" : "already_returned";
 	}
 
 	void returnAll(ref TaskData task, string reason, bool startup = false)
 	{
-		if (!task.outbox.length)
+		returnOutbox(task, reason, includeSending: true, startup: startup);
+	}
+
+	private void returnOutbox(ref TaskData task, string reason, bool includeSending, bool startup = false)
+	{
+		const returnSending = includeSending && !task.sending.isNull && !task.sendingReceiptAccepted;
+		auto items = returnSending ? [task.sending.get] ~ task.outbox : task.outbox;
+		if (!items.length)
 			return;
-		auto prefix = task.outbox.map!(item => normalizeNewlines(item.text).strip)
+		auto prefix = items.map!(item => normalizeNewlines(item.text).strip)
 			.filter!(text => text.length).join("\n\n");
-		returnItems(task, task.outbox, prefix, startup ? "startup-return" : "return");
+		returnItems(task, items, prefix, startup ? "startup-return" : "return");
+		if (returnSending)
+			task.sending.nullify();
 		task.outbox = null;
 		if (!startup)
 			publish(task, DraftOperation.returned, null, prefix, reason);
 		host.diagnostic(task.tid, "Message returned to the composer", reason, !startup);
+		if (!startup)
+			schedule(task.tid);
+	}
+
+	private enum Phase { stopped, starting, open, ending }
+
+	private struct Observation
+	{
+		Phase phase;
+		AgentSession session;
+	}
+
+	private Observation observe(ref TaskData task, bool removingSession = false)
+	{
+		auto lifecycle = &task.outboxLifecycle;
+		auto runner = host.runner();
+		auto session = runner.sessionForTask(task.tid);
+		if (session is null)
+		{
+			lifecycle.owned = lifecycle.ending = null;
+			return Observation(lifecycle.starting || task.processQueue.alivePending
+				? Phase.starting : Phase.stopped);
+		}
+
+		if (lifecycle.owned !is session)
+			lifecycle.owned = null;
+		const open = !removingSession && runner.canWrite(task.tid, session)
+			&& !task.turns.endRequested && !task.sessionKilled;
+		if (lifecycle.ending !is session && !open)
+		{
+			lifecycle.ending = session;
+			cancelQueuedForStop(task);
+		}
+		return Observation(lifecycle.ending is session ? Phase.ending : Phase.open, session);
+	}
+
+	void beforeSeal(ref TaskData task)
+	{
+		observe(task);
+	}
+
+	private void cancelQueuedForStop(ref TaskData task)
+	{
+		++task.outboxLifecycle.stopEpoch;
+		returnOutbox(task, "The agent stopped", includeSending: false);
+	}
+
+	void stopRequested(int tid)
+	{
+		if (auto task = host.lookup(tid))
+			cancelQueuedForStop(*task);
+	}
+
+	void sessionRemoving(int tid)
+	{
+		if (auto task = host.lookup(tid))
+			observe(*task, removingSession: true);
+	}
+
+	void launchFailed(int tid, string reason)
+	{
+		if (auto task = host.lookup(tid))
+			returnAll(*task, reason);
+	}
+
+	void lifecycleChanged(int tid)
+	{
+		auto task = host.lookup(tid);
+		if (task is null || (!task.outbox.length && task.sending.isNull && task.outboxLifecycle.owned is null
+			&& task.outboxLifecycle.ending is null))
+			return;
+		observe(*task);
+		if (task.outbox.length || task.outboxLifecycle.owned !is null)
+			schedule(tid);
+	}
+
+	private void finishAcceptedSending(ref TaskData task)
+	{
+		assert(task.sendingReceiptAccepted);
+		task.sendingReceiptAccepted = false;
+		task.sending.nullify();
+		publish(task, DraftOperation.sent, null);
+		schedule(task.tid);
+	}
+
+	void schedule(int tid)
+	{
+		auto task = host.lookup(tid);
+		if (task is null || task.outboxLifecycle.scheduled)
+			return;
+		task.outboxLifecycle.scheduled = true;
+		host.nextTick({
+			if (auto current = host.lookup(tid))
+			{
+				current.outboxLifecycle.scheduled = false;
+				pump(*current);
+			}
+		});
+	}
+
+	private void pump(ref TaskData task)
+	{
+		const tid = task.tid;
+		auto observation = observe(task);
+		if (!task.sending.isNull)
+			return;
+
+		final switch (observation.phase)
+		{
+		case Phase.ending, Phase.starting:
+			return;
+		case Phase.stopped:
+			if (!task.outbox.length)
+				return;
+			if (auto reason = host.refusal(tid))
+			{
+				returnAll(task, reason);
+				return;
+			}
+			start(tid, task);
+			return;
+		case Phase.open:
+			auto session = observation.session;
+			if (!task.outbox.length)
+			{
+				if (task.outboxLifecycle.owned is session && !task.firstSubmissionAccepted
+					&& !task.turns.submissionPending
+					&& !host.runner().sessionBinding(tid).promptSubmitted)
+					host.runner().requestDead(tid).ignoreResult();
+				return;
+			}
+			if (auto reason = host.refusal(tid))
+			{
+				returnAll(task, reason);
+				return;
+			}
+			if (session.inputState != InputState.ready || task.outboxLifecycle.wakePending)
+				return;
+			task.outboxLifecycle.wakePending = true;
+			host.runner().wakeSession(tid, target => grantDrain(tid, target), onRejected: (Exception error) {
+				if (auto current = host.lookup(tid))
+				{
+					current.outboxLifecycle.wakePending = false;
+					auto observed = observe(*current);
+					if (observed.phase == Phase.open && observed.session is session)
+						returnAll(*current, error.msg);
+				}
+			}, owner: session, userReopen: true).ignoreResult();
+		}
+	}
+
+	private void start(int tid, ref TaskData task)
+	{
+		task.outboxLifecycle.starting = true;
+		const stopEpoch = task.outboxLifecycle.stopEpoch;
+		startForOutbox(tid, {
+			if (auto current = host.lookup(tid))
+			{
+				auto observed = observe(*current);
+				if (!current.firstSubmissionAccepted)
+					current.outboxLifecycle.owned = observed.session;
+				schedule(tid);
+			}
+		}).then({
+			if (auto current = host.lookup(tid))
+			{
+				current.outboxLifecycle.starting = false;
+				schedule(tid);
+			}
+		}, (Exception error) {
+			if (auto current = host.lookup(tid))
+			{
+				current.outboxLifecycle.starting = false;
+				observe(*current);
+				if (current.outboxLifecycle.stopEpoch == stopEpoch)
+					returnAll(*current, error.msg);
+				else
+					schedule(tid);
+			}
+		}).ignoreResult();
+	}
+
+	private Promise!void grantDrain(int tid, AgentSession target)
+	{
+		auto task = host.lookup(tid);
+		assert(task !is null);
+		task.outboxLifecycle.wakePending = false;
+		auto observation = observe(*task);
+		if (!task.outbox.length || !task.sending.isNull || observation.phase != Phase.open
+			|| observation.session !is target || target.inputState != InputState.ready)
+		{
+			schedule(tid);
+			return resolve();
+		}
+		if (auto reason = host.refusal(tid))
+		{
+			returnAll(*task, reason);
+			return resolve();
+		}
+		auto item = task.outbox[0];
+		if (item.images.length && !target.supportsImages)
+		{
+			returnAll(*task, "This agent does not support image attachments");
+			return resolve();
+		}
+		task.outbox = task.outbox[1 .. $];
+		task.sending = nullable(item);
+		task.drainedOutboxIds[item.id] = true;
+		publish(*task, DraftOperation.drain, null);
+		return submitOutboxItem(tid, target, item).then((SubmissionOutcome outcome) {
+			auto current = host.lookup(tid);
+			if (current is null)
+				return;
+			if (outcome.rejection !is null)
+			{
+				returnAll(*current, outcome.rejection.msg);
+				return;
+			}
+
+			host.persistence.consumeOutboxItem(item.seq);
+			current.sendingReceiptAccepted = true;
+			host.afterSubmissionHistory(tid, {
+				if (auto task = host.lookup(tid))
+					if (!task.sending.isNull && task.sending.get.id == item.id)
+						finishAcceptedSending(*task);
+			});
+		});
+	}
+
+	private Promise!void startForOutbox(int tid, void delegate() onGrant)
+	{
+		auto task = host.lookup(tid);
+		const resume = task.firstSubmissionAccepted;
+		try
+		{
+			if (resume && !task.agentSessionId.length)
+				throw new Exception("This task has no saved session to resume");
+			host.runner().preflightRetryableTaskLaunch(tid);
+			if (!resume)
+				host.materialize(tid);
+		}
+		catch (Exception failure)
+		{
+			host.runner().reportLaunchFailure(tid, failure);
+			return reject!void(failure);
+		}
+		return host.runner().startTask(tid, {
+			if (resume)
+				host.resumeGranted(tid);
+			onGrant();
+		}, userReopen: true);
+	}
+
+	private Promise!SubmissionOutcome submitOutboxItem(int tid, AgentSession owner, OutboxItem item)
+	{
+		auto task = host.lookup(tid);
+		ContentBlock[] blocks;
+		if (item.text.length)
+			blocks ~= ContentBlock("text", item.text);
+		foreach (image; item.images)
+		{
+			auto stored = host.persistence.loadDraftImage(tid, image.id).get;
+			blocks ~= draftImageSubmissionBlock(stored.meta, stored.data);
+		}
+		auto message = blocks;
+		string meta;
+		if (!task.firstSubmissionAccepted)
+		{
+			auto preparation = prepareInitialUserPrompt(tid, task, blocks, item.text, message, meta);
+			if (preparation.rejection !is null)
+				return resolve(preparation);
+		}
+		auto claim = host.runner().claimTurn(tid, TurnPurpose.mainWork);
+		claim.bindPurpose(host.reopensForUser(task) ? TurnPurpose.userWork : TurnPurpose.mainWork);
+		if (!task.firstSubmissionAccepted)
+			recordFirstSubmission(task, task.description.length ? task.description : item.text, owner);
+		return host.send(tid, owner, claim, message, blocks, meta, item.id,
+			meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text),
+			MessageSource.user, true, null, true).then((SubmissionOutcome outcome) {
+			host.runner().settleClaim(tid, claim, outcome);
+			return outcome;
+		});
+	}
+
+	struct PreparedBrowserSubmission
+	{
+		ContentBlock[] message;
+		string meta;
+		void delegate(TaskData*) commit;
+		SubmissionOutcome preparation;
+	}
+
+	PreparedBrowserSubmission prepareBrowserSubmission(TaskData* td, int tid,
+		ContentBlock[] blocks,
+		string draftAtSubmission, const string[] draftImagesAtSubmission)
+	{
+		auto textContent = extractContentText(blocks);
+
+		auto messageToSend = blocks;
+		string userMsgMeta;
+		auto firstSubmission = !td.firstSubmissionAccepted;
+		if (firstSubmission)
+		{
+			auto preparation = prepareInitialUserPrompt(tid, td, blocks, textContent, messageToSend, userMsgMeta,
+				preflight: true);
+			if (preparation.rejection !is null)
+				return PreparedBrowserSubmission(preparation: preparation);
+			try
+				host.materialize(tid);
+			catch (WorktreePreparationFailure e)
+				return PreparedBrowserSubmission(preparation: SubmissionOutcome(e));
+		}
+		void commitAcceptedBrowserSubmission(TaskData* accepted)
+		{
+			commitAcceptedUserMessage(accepted, textContent);
+			host.clearLegacyDraft(accepted, draftAtSubmission, draftImagesAtSubmission);
+		}
+		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);
+	}
+
+	SubmissionOutcome prepareInitialUserPrompt(int tid, TaskData* td, ContentBlock[] blocks,
+		string textContent, ref ContentBlock[] messageToSend, ref string userMsgMeta, bool preflight = false)
+	{
+		SubmissionOutcome preparation;
+		try
+			preparation = host.prepareLaunchPrompt(tid, {
+				if (preflight)
+					host.runner().preflightRetryableTaskLaunch(tid);
+				string entryPointTemplate;
+				if (td.entryPoint.length > 0)
+				{
+					auto ep = host.entryPoint(td);
+					if (ep !is null)
+						entryPointTemplate = ep.prompt_template;
+				}
+				host.prompts().renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
+					messageToSend, userMsgMeta);
+			});
+		catch (Exception e)
+		{
+			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
+			preparation = SubmissionOutcome(e);
+		}
+		return preparation;
+	}
+
+	private void commitAcceptedUserMessage(TaskData* accepted, string textContent)
+	{
+		const tid = accepted.tid;
+		recordAcceptedDescription(accepted, textContent);
+		// A waiting task resumes when a tool result is delivered or
+		// assistant work is observed.
+		host.activateRunningTurn(tid, false);
+		host.titleAcceptedSubmission(tid, textContent);
+	}
+
+	void recordAcceptedDescription(TaskData* task, string text)
+	{
+		if (!task.firstSubmissionAccepted)
+			recordFirstSubmission(task, task.description.length == 0 ? text : task.description);
+		else if (task.description.length == 0 && text.length > 0)
+		{
+			host.persistence.setDescription(task.tid, text);
+			task.description = text;
+		}
+	}
+
+	void recordFirstSubmission(TaskData* task, string description, AgentSession outboxOwner = null)
+	{
+		const tid = task.tid;
+		if (!task.agentSessionId.length)
+		{
+			if (outboxOwner is null)
+				task.agentSessionId = host.runner().confirmedNativeSessionId(tid);
+			else if (auto binding = host.runner().liveHistoryBinding(tid, outboxOwner))
+				task.agentSessionId = binding.sessionId;
+		}
+		if (!task.agentSessionId.length)
+			task.nativeIdOnStartOwner = outboxOwner;
+		const promote = outboxOwner !is null || task.status == TaskStatus.pending || task.status == TaskStatus.failed;
+		const status = promote ? TaskStatus.active : task.status;
+		host.persistence.recordFirstSubmission(tid, description, task.agentSessionId, cast(string) status);
+		task.description = description;
+		task.firstSubmissionAccepted = true;
+		if (task.status != status)
+		{
+			task.status = status;
+			host.publishTask(tid);
+		}
 	}
 
 	void recoverFailedCopilotSubmission(TaskData* task, string nonce, HistoryEventPipeline historyPipeline)

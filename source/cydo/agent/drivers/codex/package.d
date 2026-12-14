@@ -3350,9 +3350,12 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return InputState.starting;
 		if (inputClosed)
 			return InputState.busy;
-		return canDrainMessages && !pendingMessages_.length && !output_.hasHeldOutput
+		return canDrainMessages && !pendingMessages_.length && output_.idle
 			? InputState.ready : InputState.busy;
 	}
+
+	/// Snapshots can be emitted from the output sink while the queue flushes.
+	@property InputState publishedInputState() { return inputStateObserver_.published; }
 
 	@property void onInputStateChanged(void delegate() callback)
 	{

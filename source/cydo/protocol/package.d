@@ -1887,7 +1887,7 @@ unittest
 	@JSONRequired string correlation_id;
 }
 
-@WireSemantics("Remove a queued item, prepend its text, move its images back in upload order and increment the composer revision. Recall does not require agent capability. An absent item returns already_returned.")
+@WireSemantics("Remove a queued item, prepend its text, move its images back in upload order and increment the composer revision. Recall does not require agent capability. An item that began draining returns already_sent. Any other absent item returns already_returned.")
 @JSONPartial struct RecallOutboxItemRequest
 {
 	@JSONRequired string type = "recall_outbox_item";
@@ -1981,6 +1981,7 @@ struct PermissionPromptTimeoutCancelledMessage
 
 enum TaskStatus : string
 {
+	@WireSemantics("A draft stays pending during startup until its first message is written.")
 	pending = "pending",
 	active = "active",
 	alive = "alive",

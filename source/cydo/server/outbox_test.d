@@ -9,10 +9,12 @@ import std.json : JSONType, parseJSON;
 import ae.net.http.websocket : WebSocketAdapter;
 import cydo.foundation.json : JSONFragment, jsonParse;
 
+import cydo.agent.contract : Agent;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.testing : TestDir;
 import cydo.protocol : DraftImage, DraftUpdatedMessage, OutboxEntry, OutboxItemState, WsMessage;
+import cydo.server.app_test_support : GatedSubmissionFixture, TestCodexPromptAgent, TestPublicationProbe;
 import cydo.server.draft_images : DraftImageService;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.outbox : Outbox, OutboxHost;
@@ -43,7 +45,7 @@ private final class Fixture
 				assert(tid == task.tid);
 				assert(subject == "Message returned to the composer");
 				diagnostics ~= reason;
-			}));
+			}, (int tid) => &task, (void delegate()) {}));
 	}
 
 	void addImage(DraftImage image)
@@ -251,4 +253,1128 @@ unittest
 
 	fixture.task = TaskData(fixture.store.createTask(), "", "");
 	assert(fixture.outbox.seal(fixture.task, fixture.request(firstId, "reused")) is null);
+}
+
+@("Outbox waits for readiness, writes only the head, and returns a rejected write before queued items")
+unittest { checkDrainReceipts(false, false); }
+
+@("A receipt rejected after exit returns its item and the queue sealed during ending")
+unittest { checkDrainReceipts(true, false); }
+
+@("Three seals made during startup drain in order as each receipt and readiness turn settle")
+unittest { checkDrainReceipts(false, true); }
+
+private void checkDrainReceipts(bool ending, bool succeeds)
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.agent.session : AgentSubmissionReceipt, InputState;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskStatus;
+	import cydo.server.app_test_support : GatedSubmissionRunner, GatedSubmissionSession;
+
+	class Session : GatedSubmissionSession
+	{
+		InputState state = InputState.starting;
+		override @property InputState inputState() { return state; }
+	}
+
+	auto scratch = TestDir("outbox-drain");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+	auto session = new Session;
+	auto runner = new GatedSubmissionRunner(app, session);
+	app.taskSessionRunner = runner;
+
+	void seal(string id, string text)
+	{
+		import cydo.foundation.json : toJson;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: id, text: text,
+			base_rev: nullable(task.draftRev))));
+	}
+
+	enum recalledId = "88988661-37ab-4894-8a3c-e0b3591a4196";
+	seal(firstId, "first");
+	seal(secondId, "second");
+	seal(recalledId, "recalled");
+	drainNextTicks();
+	assert(session.sendCalls == 0 && task.outbox.length == 3);
+	assert(task.status == TaskStatus.pending);
+	if (!succeeds)
+		assert(app.outbox.recall(*task, WsMessage(item_id: recalledId)) is null);
+	session.state = InputState.busy;
+	app.outbox.lifecycleChanged(tid);
+	drainNextTicks();
+	assert(session.sendCalls == 0);
+
+	session.state = InputState.ready;
+	app.outbox.lifecycleChanged(tid);
+	drainNextTicks();
+	assert(session.correlations == [firstId]);
+	assert(task.sending.get.id == firstId && task.outbox.length == (succeeds ? 2 : 1));
+	assert(app.outbox.recall(*task, WsMessage(item_id: firstId)) == "already_sent");
+	auto row = app.persistence.loadTasks()[0];
+	assert(row.status == "active" && row.firstSubmissionAccepted && row.description == "first");
+	if (succeeds)
+	{
+		auto order = [firstId, secondId, recalledId];
+		foreach (index, id; order)
+		{
+			assert(session.correlations == order[0 .. index + 1]);
+			assert(task.sending.get.id == id);
+			session.state = InputState.busy;
+			session.accept(index, AgentSubmissionReceipt.localEnqueued);
+			drainNextTicks();
+			assert(task.sending.isNull && session.sendCalls == index + 1);
+			session.state = InputState.ready;
+			app.outbox.lifecycleChanged(tid);
+			drainNextTicks();
+		}
+		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
+		assert(task.draft.length == 0 && task.draftRev == 3);
+		assert(fixture.submissionMessages.length == 3);
+		return;
+	}
+	if (ending)
+	{
+		task.ending = true;
+		app.outbox.lifecycleChanged(tid);
+		assert(task.outbox.length == 0 && task.draft == "second\n\nrecalled");
+		enum afterEndId = "19982a2a-0b1c-4a95-9973-9eb3c52f0fab";
+		import cydo.foundation.json : toJson;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: afterEndId, text: "after End",
+			composer: task.draft, base_rev: nullable(task.draftRev))));
+		drainNextTicks();
+		assert(task.outbox.length == 1 && session.sendCalls == 1);
+		runner.binding.session = null;
+		task.ending = false;
+		app.outbox.lifecycleChanged(tid);
+	}
+	session.reject(0, "write rejected");
+	drainNextTicks();
+	assert(task.sending.isNull && task.outbox.length == 0);
+	const prefix = ending ? "first\n\nafter End" : "first";
+	assert(task.draft == prefix ~ "\n\nsecond\n\nrecalled");
+	assert(app.persistence.loadOutbox().length == 0);
+	assert(session.correlations == [firstId]);
+}
+
+@("Recall wins after the owner-bound drain wake is queued")
+unittest
+{
+	import ae.net.asockets : DisconnectType, onNextTick, socketManager;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto scratch = TestDir("outbox-queued-wake-recall");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: task.tid, item_id: firstId, text: "recall head",
+		base_rev: nullable(task.draftRev))));
+	onNextTick(socketManager, {
+		assert(task.outboxLifecycle.wakePending && task.processQueue.alivePending && fixture.session.sendCalls == 0);
+		assert(app.outbox.recall(*task, WsMessage(item_id: firstId)) is null);
+	});
+	drainNextTicks();
+	assert(!task.outboxLifecycle.wakePending && !task.processQueue.alivePending);
+	assert(fixture.session.sendCalls == 0 && task.draft == "recall head");
+}
+
+@("Busy non-steering input holds a draft while steering input writes during the turn")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.agent.session : AgentSubmissionReceipt, InputState;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.server.app_test_support : GatedSubmissionRunner, GatedSubmissionSession;
+
+	class TurnSession : GatedSubmissionSession
+	{
+		TaskData* task;
+		bool supportsSteering;
+		override @property InputState inputState()
+		{
+			return task.turns.turnOpen && !supportsSteering ? InputState.busy : InputState.ready;
+		}
+	}
+
+	foreach (steering; [false, true])
+	{
+		auto scratch = TestDir("outbox-mid-turn");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto task = fixture.tid in app.tasks;
+		auto session = new TurnSession;
+		session.task = task;
+		session.supportsSteering = steering;
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		task.turns.observeTurn();
+
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: task.tid, item_id: firstId, text: "mid-turn",
+			base_rev: nullable(task.draftRev))));
+		drainNextTicks();
+		assert(task.turns.turnOpen && session.sendCalls == cast(size_t) steering);
+		if (!steering)
+		{
+			assert(task.outbox.length == 1 && task.sending.isNull);
+			task.turns.closeTurnForTest();
+			app.outbox.lifecycleChanged(task.tid);
+			drainNextTicks();
+		}
+		assert(session.correlations == [firstId]);
+		session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(task.sending.isNull);
+	}
+}
+
+private auto outboxTestRunner(GatedSubmissionFixture fixture, Agent agent,
+	void delegate(int) spawnYield = null, void delegate() beforeLaunchSelection = null)
+{
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost, makeTestTaskSessionRunner,
+		TaskSessionRunnerHost;
+
+	auto app = fixture.app;
+	auto host = TaskSessionRunnerHost(
+		getTask: id => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
+		setAgentSessionId: &app.persistence.setAgentSessionId,
+		persistResultText: &app.persistence.setResultText,
+		resetHistoryWatermarkOnly: (int) {},
+		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+		pump: (int) => false,
+		hasLiveBatchOwner: (int) => false,
+		hasPendingChildQuestion: (int) => false,
+		recordChildTerminal: (int) => false,
+		spawnOnYieldContinuation: spawnYield,
+	);
+	configureControllableSessionHost(host, agent);
+	if (beforeLaunchSelection !is null)
+	{
+		auto select = host.taskAgent;
+		host.taskAgent = (const TaskData* task) {
+			beforeLaunchSelection();
+			return select(task);
+		};
+	}
+	host.publishTaskSnapshot = &app.outbox.lifecycleChanged;
+	host.taskLaunchFailed = &app.outbox.launchFailed;
+	host.taskStopRequested = &app.outbox.stopRequested;
+	host.sessionRemoving = &app.outbox.sessionRemoving;
+	return makeTestTaskSessionRunner(host);
+}
+
+@("A failed Resume returns a seal deferred during startup without launching again")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : Promise;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskStatus;
+	import cydo.server.app_test_support : assertTaskWriteResult;
+
+	auto scratch = TestDir("outbox-resume-failure");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.agentSessionId = "saved-session";
+	task.status = TaskStatus.completed;
+	app.persistence.recordFirstSubmission(tid, task.description, task.agentSessionId, "completed");
+	enum failure = "synchronous Resume launch failure";
+
+	// Let the outbox observe the pending Resume before the runner attempts its launch.
+	auto allowLaunch = new Promise!void;
+	size_t launches;
+	bool launching;
+	auto runner = outboxTestRunner(fixture, new TestCodexPromptAgent, null, {
+		if (launching)
+		{
+			launching = false;
+			throw new Exception(failure);
+		}
+	});
+	runner.host_.transitionTaskFrom = &app.taskLifecycle.transitionTask;
+	app.taskSessionRunner = runner;
+	auto transition = runner.makeProcessQueueSF(tid);
+	task.processQueue = new TaskProcessQueue((ProcessState state) {
+		++launches;
+		return allowLaunch.then({
+			launching = true;
+			return transition(state);
+		});
+	});
+	task.processQueue.observePendingChanges(() => app.schedulePauseAvailability(tid));
+
+	auto resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
+	app.handleWsMessage(fixture.socket, toJson(resume));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "deferred prompt",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(task.processQueue.alivePending && launches == 1);
+	assert(task.outboxEntries() == [OutboxEntry(firstId, "deferred prompt", [], OutboxItemState.queued)]);
+
+	fixture.socket.sent = null;
+	allowLaunch.fulfill();
+	drainNextTicks();
+	bool replied, returned;
+	foreach (frame; fixture.socket.sent)
+	{
+		auto head = jsonParse!TestPublicationProbe(frame);
+		if (head.type == "task_write_result")
+		{
+			assertTaskWriteResult(frame, resume, failure);
+			replied = true;
+		}
+		if (head.type == "draft_updated")
+		{
+			auto update = jsonParse!DraftUpdatedMessage(frame);
+			assert(update.op.json == `"return"` && update.reason == failure);
+			assert(update.text == "deferred prompt" && update.outbox.get.length == 0);
+			returned = true;
+		}
+	}
+	assert(replied && returned, "Failed Resume did not return the deferred seal");
+	assert(launches == 1 && runner.sessionForTask(tid) is null && !task.processQueue.alivePending);
+	assert(app.persistence.loadOutbox().length == 0);
+}
+
+@("A draft install stays pending and native ID persistence waits for first acceptance")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskStatus;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum Scenario { idBeforeWrite, idAfterWrite, upgradedCompleted }
+	foreach (scenario; [Scenario.idBeforeWrite, Scenario.idAfterWrite, Scenario.upgradedCompleted])
+	{
+		const idBeforeWrite = scenario == Scenario.idBeforeWrite;
+		const upgradedCompleted = scenario == Scenario.upgradedCompleted;
+		auto scratch = TestDir("outbox-first-id");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "test";
+		task.firstSubmissionAccepted = false;
+		task.description = "";
+		task.status = TaskStatus.pending;
+
+		auto agent = new TestCodexPromptAgent;
+		auto runner = outboxTestRunner(fixture, agent);
+		app.taskSessionRunner = runner;
+		if (upgradedCompleted)
+		{
+			app.persistence.setStatus(tid, "completed");
+			app.persistence.setAgentSessionId(tid, "stale-legacy-id");
+			auto legacy = app.persistence.loadTasks()[0];
+			assert(!legacy.firstSubmissionAccepted);
+			task.status = TaskStatus.completed;
+			task.agentSessionId = legacy.agentSessionId;
+			app.persistence.normalizeUnacceptedDraft(tid, legacy.firstSubmissionAccepted,
+				task.status, task.agentSessionId);
+			assert(app.persistence.loadTasks()[0].agentSessionId.length == 0);
+		}
+		runner.installControllableSession(tid, fixture.session, agent,
+			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+		assert(task.status == (upgradedCompleted ? TaskStatus.completed : TaskStatus.pending));
+		assert(app.persistence.loadTasks()[0].status == (upgradedCompleted ? "completed" : "pending"));
+
+		enum sessionId = "outbox-native-id";
+		if (idBeforeWrite)
+		{
+			fixture.session.emitNativeSessionStarted(sessionId);
+			fixture.session.emitNativeSessionPersisted(sessionId);
+			assert(task.agentSessionId.length == 0 && app.persistence.loadTasks()[0].agentSessionId.length == 0);
+		}
+		import ae.sys.database : selectValue;
+		app.persistence.db.db.exec("CREATE TEMP TABLE first_write (complete INTEGER);"
+			~ "CREATE TEMP TRIGGER audit_first_write AFTER UPDATE OF first_submission_accepted,"
+			~ " status, description, agent_session_id ON tasks"
+			~ " WHEN OLD.first_submission_accepted IS NOT NEW.first_submission_accepted"
+			~ " OR OLD.status IS NOT NEW.status OR OLD.description IS NOT NEW.description"
+			~ " OR OLD.agent_session_id IS NOT NEW.agent_session_id"
+			~ " BEGIN INSERT INTO first_write VALUES (NEW.first_submission_accepted = 1"
+			~ " AND NEW.status = 'active' AND NEW.description = 'first'"
+			~ (idBeforeWrite ? " AND NEW.agent_session_id = 'outbox-native-id'" : " AND NEW.agent_session_id IS NULL")
+			~ "); END;");
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: firstId, text: "first",
+			base_rev: nullable(task.draftRev))));
+		drainNextTicks();
+		assert(fixture.session.correlations == [firstId]);
+		assert(app.persistence.db.stmt!"SELECT COUNT(*) FROM first_write".iterate().selectValue!int == 1);
+		assert(app.persistence.db.stmt!"SELECT complete FROM first_write".iterate().selectValue!int == 1,
+			"The first outbox write did not persist active status with the acceptance while its receipt was pending");
+		auto row = app.persistence.loadTasks()[0];
+		assert(row.firstSubmissionAccepted && row.status == "active" && row.description == "first");
+		assert(row.agentSessionId == (idBeforeWrite ? sessionId : null));
+		if (!idBeforeWrite)
+		{
+			fixture.session.emitNativeSessionStarted(sessionId);
+			assert(app.persistence.loadTasks()[0].agentSessionId == sessionId);
+		}
+		fixture.session.reject(0, "test receipt rejected");
+		drainNextTicks();
+	}
+}
+
+@("An item sealed before an admission blocker returns with the current refusal")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum Blocker { pause, archive, undo, agent }
+	foreach (blocker; [Blocker.pause, Blocker.archive, Blocker.undo, Blocker.agent])
+	{
+		auto scratch = TestDir("outbox-blocker");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "test";
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: firstId, text: "sealed",
+			base_rev: nullable(task.draftRev))));
+		string reason;
+		final switch (blocker)
+		{
+		case Blocker.pause:
+			task.paused = true;
+			reason = "Task is paused";
+			break;
+		case Blocker.archive:
+			task.archiving = true;
+			reason = "Task is being archived";
+			break;
+		case Blocker.undo:
+			task.beginNativeUndoBackup((int) {});
+			reason = "Native undo is in progress and this message was not sent";
+			break;
+		case Blocker.agent:
+			task.agentName = "unavailable";
+			reason = "Unknown configured agent: unavailable";
+			break;
+		}
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 0 && task.draft == "sealed" && task.outbox.length == 0);
+		assert(app.persistence.loadOutbox().length == 0);
+		import std.algorithm : any;
+		import std.conv : to;
+		assert(fixture.socket.sent.any!((frame) {
+			if (jsonParse!TestPublicationProbe(frame).type != "draft_updated")
+				return false;
+			auto update = jsonParse!DraftUpdatedMessage(frame);
+			return update.op.json == `"return"` && update.reason == reason;
+		}), reason ~ " absent from the draft return frame: " ~ fixture.socket.sent.to!string);
+	}
+}
+
+
+@("Recalling the last sealed item ends its never-accepted startup")
+unittest { checkOutboxStartup(false); }
+
+@("A startup exit after input closes returns the outbox without retrying")
+unittest { checkOutboxStartup(true); }
+
+@("Recalling the last item stays pending even when its task type has on_yield")
+unittest { checkOutboxStartup(false, true); }
+
+@("A synchronous outbox launch failure returns the draft and does not retry")
+unittest { checkOutboxStartup(false, false, true); }
+
+private void checkOutboxStartup(bool startupFails, bool withOnYield = false, bool synchronousFailure = false)
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : resolve;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskStatus;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.app_test_support : GatedSubmissionSession;
+
+	auto scratch = TestDir("outbox-recall-start");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+	if (withOnYield)
+	{
+		import std.file : write;
+		import std.path : buildPath;
+		import cydo.domain.task_types.catalog : TaskTypeCatalog;
+		import cydo.foundation.testing : repositoryTestPath;
+
+		auto definitions = buildPath(scratch.path, "task-types.yaml");
+		write(definitions, "task_types:\n"
+			~ "  outbox_yielding:\n    model_class: large\n"
+			~ "    on_yield:\n      task_type: blank\n      prompt_template: prompts/blank.md\n");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+			definitions, (string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+		task.taskType = "outbox_yielding";
+		task.entryPoint = "";
+	}
+	int successors;
+	size_t launches;
+	bool launching;
+	auto agent = new TestCodexPromptAgent;
+	void delegate() failLaunch;
+	if (synchronousFailure)
+		failLaunch = {
+			if (launching)
+			{
+				++launches;
+				throw new Exception("synchronous test launch failure");
+			}
+		};
+	auto runner = outboxTestRunner(fixture, agent, (int) { ++successors; }, failLaunch);
+	app.taskSessionRunner = runner;
+	auto transition = runner.makeProcessQueueSF(tid);
+	auto replacement = new GatedSubmissionSession;
+	if (synchronousFailure)
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			launching = true;
+			scope (exit) launching = false;
+			return transition(state);
+		});
+	else
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Dead)
+				return transition(state);
+			auto session = launches++ == 0 ? fixture.session : replacement;
+			runner.installControllableSession(tid, session, agent,
+				NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+			return resolve(ProcessState.Alive);
+		});
+	fixture.session.starting = true;
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "recall me",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	if (synchronousFailure)
+	{
+		assert(launches == 1 && runner.sessionForTask(tid) is null && task.status == TaskStatus.pending);
+		assert(task.error == "synchronous test launch failure" && task.draft == "recall me");
+		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
+
+		import cydo.server.task_creation : TaskCreation, TaskCreationHost;
+		import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+		import cydo.protocol : ContentBlock;
+		task.entryPoint = "service";
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Dead)
+				return transition(state);
+			++launches;
+			runner.installControllableSession(tid, replacement, agent,
+				NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+			return resolve(ProcessState.Alive);
+		});
+		auto creation = new TaskCreation(TaskCreationHost(
+			taskPrompts: app.taskPrompts,
+			getTask: id => id in app.tasks,
+			forEachTask: (scope void delegate(ref TaskData) visit) { visit(*task); },
+			submitInitialMessage: (int id, ContentBlock[] blocks, MessageSource source) =>
+				app.submitInitialMessage(id, blocks, source),
+		));
+		int started;
+		creation.singletonForTask(tid, "service").then((int id) { started = id; }).ignoreResult();
+		drainNextTicks();
+		assert(launches == 2 && replacement.sendCalls == 1 && !replacement.inputClosed);
+		replacement.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(started == tid && task.firstSubmissionAccepted && !replacement.inputClosed);
+		return;
+	}
+	assert(runner.sessionForTask(tid) is fixture.session);
+	assert(task.status == TaskStatus.pending && task.outbox.length == 1);
+	if (startupFails)
+	{
+		fixture.session.closed_ = true;
+		app.outbox.lifecycleChanged(tid);
+		drainNextTicks();
+		assert(launches == 1 && task.outbox.length == 0 && task.draft == "recall me"
+			&& fixture.session.sendCalls == 0);
+
+		fixture.session.startupFailure_ = "agent exited before startup completed";
+		fixture.session.deliverServerExit(127);
+		drainNextTicks();
+		assert(launches == 1 && runner.sessionForTask(tid) is null && task.status == TaskStatus.pending);
+		assert(task.error == fixture.session.startupFailure_ && task.draft == "recall me");
+		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
+		return;
+	}
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "recall_outbox_item", tid: tid, item_id: firstId)));
+	drainNextTicks();
+	assert(fixture.session.closed_ && fixture.session.sendCalls == 0);
+	assert(task.draft == "recall me" && !task.outbox.length && task.status == TaskStatus.pending);
+	if (withOnYield)
+	{
+		fixture.session.deliverServerExit(0);
+		drainNextTicks();
+		assert(successors == 0 && launches == 1 && app.tasks.length == 1);
+		assert(task.status == TaskStatus.pending && task.taskType == "outbox_yielding");
+		return;
+	}
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: secondId, text: "after End",
+		composer: task.draft, base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(task.outbox.length == 1 && launches == 1);
+	fixture.session.deliverServerExit(0);
+	drainNextTicks();
+	assert(runner.sessionForTask(tid) is replacement && launches == 2);
+	assert(replacement.correlations == [secondId] && task.draft == "recall me");
+	replacement.reject(0, "test receipt rejected");
+	drainNextTicks();
+	assert(task.draft == "after End\n\nrecall me");
+}
+
+private enum LifecycleBoundary { closedThenEnd, closedThenSeal, refusalAtGrant, closedAtGrant, endBeforeMapping }
+
+@("Outbox observes stop and refusal at every lifecycle boundary")
+unittest
+{
+	import core.exception : AssertError;
+	import std.conv : to;
+	import std.stdio : stderr;
+
+	int failures;
+	foreach (boundary; [LifecycleBoundary.closedThenEnd, LifecycleBoundary.closedThenSeal,
+		LifecycleBoundary.refusalAtGrant, LifecycleBoundary.closedAtGrant, LifecycleBoundary.endBeforeMapping])
+	{
+		try checkLifecycleBoundary(boundary);
+		catch (AssertError e)
+		{
+			stderr.writeln(boundary.to!string, ": ", e.msg);
+			++failures;
+		}
+	}
+	assert(!failures, "Outbox lifecycle boundary failures");
+}
+
+private void checkLifecycleBoundary(LifecycleBoundary boundary)
+{
+	import ae.net.asockets : DisconnectType, onNextTick, socketManager;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : resolve;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskStatus, TaskWriteResultMessage;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.app_test_support : GatedSubmissionSession;
+
+	auto scratch = TestDir("outbox-lifecycle");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	auto agent = new TestCodexPromptAgent;
+	auto runner = outboxTestRunner(fixture, agent);
+	app.taskSessionRunner = runner;
+	task.agentName = "test";
+	task.firstSubmissionAccepted = boundary == LifecycleBoundary.closedAtGrant;
+	task.description = "";
+	task.status = task.firstSubmissionAccepted ? TaskStatus.active : TaskStatus.pending;
+	auto replacement = new GatedSubmissionSession;
+	auto transition = runner.makeProcessQueueSF(tid);
+	int launches;
+	task.processQueue = new TaskProcessQueue((ProcessState state) {
+		if (state == ProcessState.Dead)
+			return transition(state);
+		if (task.processQueue.deadPending)
+			return resolve(ProcessState.Alive);
+		auto session = launches++ == 0 ? fixture.session : replacement;
+		runner.installControllableSession(tid, session, agent,
+			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+		return resolve(ProcessState.Alive);
+	});
+	if (boundary == LifecycleBoundary.closedAtGrant)
+	{
+		runner.installControllableSession(tid, fixture.session, agent,
+			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+		task.processQueue = new TaskProcessQueue(transition, ProcessState.Alive);
+	}
+	else
+		fixture.session.starting = boundary != LifecycleBoundary.endBeforeMapping;
+
+	void seal(string id, string text)
+	{
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: id, text: text, correlation_id: id,
+			composer: task.draft, base_rev: nullable(task.draftRev))));
+	}
+	void end() { app.sessionSteering.closeStdin(WsMessage(tid: tid)); }
+	string[] returnReasons()
+	{
+		string[] reasons;
+		foreach (frame; fixture.socket.sent)
+			if (jsonParse!TestPublicationProbe(frame).type == "draft_updated")
+			{
+				auto update = jsonParse!DraftUpdatedMessage(frame);
+				if (update.op.json == `"return"`)
+					reasons ~= update.reason;
+			}
+		return reasons;
+	}
+	seal(firstId, "A");
+	if (boundary == LifecycleBoundary.closedAtGrant)
+	{
+		bool grantQueued;
+		onNextTick(socketManager, {
+			grantQueued = task.outboxLifecycle.wakePending && task.processQueue.alivePending;
+			fixture.session.closed_ = true;
+		});
+		drainNextTicks();
+		assert(grantQueued && fixture.session.sendCalls == 0, "F4 did not close input with a wake queued");
+		assert(task.draft == "A" && task.outbox.length == 0
+			&& returnReasons() == ["The agent stopped"], "F4 left the closed-input backlog queued");
+		return;
+	}
+	if (boundary == LifecycleBoundary.endBeforeMapping)
+	{
+		bool cancelledBeforeMapping, returnedImmediately;
+		onNextTick(socketManager, {
+			cancelledBeforeMapping = runner.sessionForTask(tid) is null && task.processQueue.alivePending;
+			end();
+			returnedImmediately = task.draft == "A" && returnReasons() == ["The agent stopped"];
+			seal(secondId, "B");
+		});
+		drainNextTicks();
+		assert(cancelledBeforeMapping && returnedImmediately, "F5 did not return A before startup");
+		assert(launches == 1 && fixture.session.correlations == [secondId]
+			&& returnReasons() == ["The agent stopped"], "F5 lost the post-End seal");
+		fixture.session.reject(0, "test complete");
+		drainNextTicks();
+		return;
+	}
+
+	drainNextTicks();
+	assert(launches == 1 && runner.sessionForTask(tid) is fixture.session);
+	if (boundary == LifecycleBoundary.refusalAtGrant)
+	{
+		bool grantQueued;
+		fixture.session.starting = false;
+		app.outbox.lifecycleChanged(tid);
+		onNextTick(socketManager, {
+			grantQueued = task.outboxLifecycle.wakePending && task.processQueue.alivePending;
+			task.paused = true;
+		});
+		drainNextTicks();
+		assert(grantQueued && fixture.session.sendCalls == 0, "F3 did not refuse at the queued grant");
+		assert(task.draft == "A" && returnReasons() == ["Task is paused"], "F3 did not return the refused draft");
+		assert(fixture.session.closed_ && task.status == TaskStatus.pending, "F3 left the unused session open");
+		return;
+	}
+	fixture.session.closed_ = true;
+	if (boundary == LifecycleBoundary.closedThenEnd)
+	{
+		end();
+		assert(task.draft == "A" && !task.outbox.length && fixture.session.sendCalls == 0
+			&& returnReasons() == ["The agent stopped"], "F1 left the backlog queued after End");
+	}
+	seal(secondId, "B");
+	if (boundary == LifecycleBoundary.closedThenSeal)
+	{
+		auto reply = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
+		assert(task.draft == "A" && !task.outbox.length && returnReasons() == ["The agent stopped"]
+			&& reply.error == "draft_conflict", "F2 did not return A before checking B's composer revision");
+		seal(secondId, "B");
+	}
+	assert(task.draft == "A" && task.outbox.length == 1 && task.outbox[0].id == secondId
+		&& returnReasons() == ["The agent stopped"], "Post-stop seal did not preserve the returned draft");
+	task.ending = true;
+	app.outbox.lifecycleChanged(tid);
+	drainNextTicks();
+	assert(task.draft == "A" && task.outbox.length == 1);
+	fixture.session.deliverServerExit(0);
+	drainNextTicks();
+	assert(launches == 2 && replacement.correlations == [secondId]
+		&& returnReasons() == ["The agent stopped"]);
+	replacement.reject(0, "test complete");
+	drainNextTicks();
+}
+
+@("An accepted outbox item stays sending until its buffered history row publishes")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : Promise;
+	import cydo.agent.contract : DriverHistory, HistoryAccess, TaskHistoryResolution;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : RequestHistory;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto scratch = TestDir("outbox-buffered-receipt");
+	auto read = new Promise!DriverHistory;
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path,
+		(int tid, HistoryAccess access) => read);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.agentSessionId = "outbox-buffered-thread";
+	auto access = HistoryAccess.driverServed(cast(TestCodexPromptAgent) app.runtimeState.registeredAgent("test"),
+		NativeHistoryProfile(AgentDriver.codex, scratch.path), task.agentSessionId);
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+	task.history.reset(Watermark.driverServed());
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "buffered prompt",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(task.sending.get.id == firstId && task.sendingReceiptAccepted);
+	assert(fixture.submissionMessages.length == 0 && app.persistence.loadOutbox().length == 0);
+	assert(task.history.isLoading);
+	app.handleRequestHistory(fixture.socket, RequestHistory(tid: tid, start_before: 0));
+	task.ending = true;
+	app.outbox.lifecycleChanged(tid);
+	drainNextTicks();
+	assert(task.outboxLifecycle.ending is fixture.session && task.sending.get.id == firstId && task.sendingReceiptAccepted);
+
+	fixture.socket.sent = null;
+	read.fulfill(DriverHistory.init);
+	drainNextTicks();
+	import std.algorithm : countUntil;
+	import cydo.foundation.json : jsonParse;
+	auto published = fixture.socket.sent.countUntil!(frame =>
+		jsonParse!TestPublicationProbe(frame).unconfirmedUserEvent.json.length > 0);
+	auto sent = fixture.socket.sent.countUntil!(frame =>
+		jsonParse!TestPublicationProbe(frame).type == "draft_updated");
+	assert(published >= 0 && sent > published);
+	assert(task.sending.isNull && task.draft.length == 0);
+}
+
+
+@("Legacy Claude submission waits for persistence after replacing an unsaved outbox session")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import ae.utils.promise : resolve;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock, TaskStatus;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.app_test_support : GatedSubmissionSession, TestClaudePromptAgent;
+
+	auto scratch = TestDir("legacy-native-id");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+
+	auto agent = new TestClaudePromptAgent;
+	auto runner = outboxTestRunner(fixture, agent);
+	runner.host_.transitionTaskFrom = &app.taskLifecycle.transitionTask;
+	app.taskSessionRunner = runner;
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	auto replacement = new GatedSubmissionSession;
+	auto transition = runner.makeProcessQueueSF(tid);
+	task.processQueue = new TaskProcessQueue((ProcessState state) {
+		if (state == ProcessState.Dead)
+			return transition(state);
+		runner.installControllableSession(tid, replacement, agent, profile, null);
+		return resolve(ProcessState.Alive);
+	}, ProcessState.Alive);
+	runner.installControllableSession(tid, fixture.session, agent, profile, null);
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "outbox Claude prompt",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(fixture.session.correlations == [firstId]);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].firstSubmissionAccepted);
+	assert(app.persistence.loadTasks()[0].agentSessionId.length == 0);
+
+	fixture.session.deliverServerExit(1);
+	drainNextTicks();
+	assert(runner.sessionForTask(tid) is null && app.persistence.loadTasks()[0].agentSessionId.length == 0);
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "message", tid: tid, correlation_id: secondId,
+		content: JSONFragment(toJson([ContentBlock("text", "legacy Claude prompt")])))));
+	drainNextTicks();
+	assert(runner.sessionForTask(tid) is replacement && replacement.correlations == [secondId]);
+	replacement.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	auto accepted = app.persistence.loadTasks()[0];
+	assert(accepted.firstSubmissionAccepted && accepted.status == "active");
+	assert(accepted.agentSessionId.length == 0);
+
+	enum nativeId = "legacy-native-session";
+	replacement.emitNativeSessionStarted(nativeId);
+	auto initialized = app.persistence.loadTasks()[0];
+	replacement.emitNativeSessionPersisted(nativeId);
+	auto persisted = app.persistence.loadTasks()[0];
+	assert(initialized.agentSessionId.length == 0,
+		"Legacy message made the task resumable before Claude confirmed native persistence");
+	assert(persisted.agentSessionId == nativeId);
+}
+
+
+@("Recalling the last sealed item preserves an in-flight singleton Request bootstrap")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : resolve;
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock, TaskStatus;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.task_creation : TaskCreation, TaskCreationHost;
+
+	auto scratch = TestDir("singleton-recall");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.entryPoint = "service";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+
+	auto agent = new TestCodexPromptAgent;
+	auto runner = outboxTestRunner(fixture, agent);
+	app.taskSessionRunner = runner;
+	auto transition = runner.makeProcessQueueSF(tid);
+	task.processQueue = new TaskProcessQueue((ProcessState state) {
+		if (state == ProcessState.Dead)
+			return transition(state);
+		runner.installControllableSession(tid, fixture.session, agent,
+			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+		return resolve(ProcessState.Alive);
+	});
+	fixture.session.starting = true;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(task.outbox.length == 1 && fixture.session.sendCalls == 0);
+
+	auto creation = new TaskCreation(TaskCreationHost(
+		taskPrompts: app.taskPrompts,
+		getTask: id => id in app.tasks,
+		forEachTask: (scope void delegate(ref TaskData) visit) { visit(*task); },
+		submitInitialMessage: (int id, ContentBlock[] blocks, MessageSource source) =>
+			app.submitInitialMessage(id, blocks, source),
+	));
+	int started;
+	string failure;
+	creation.singletonForTask(tid, "service").then((int id) { started = id; },
+		(Exception error) { failure = error.msg; }).ignoreResult();
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1 && fixture.session.sources == [MessageSource.harness]);
+	assert(!task.firstSubmissionAccepted && !fixture.session.inputClosed);
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "recall_outbox_item", tid: tid, item_id: firstId)));
+	drainNextTicks();
+	assert(task.draft == "user's unreleased draft");
+	assert(task.outbox.length == 0);
+	assert(!fixture.session.inputClosed,
+		"Recalling the last sealed item closed singleton input before its bootstrap receipt");
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(failure.length == 0, failure);
+	assert(started == tid, "The singleton Request did not complete after its bootstrap receipt");
+	assert(fixture.session.sources == [MessageSource.harness]);
+}
+
+
+@("An unpaused session accepts a new seal after subtree Kill fails")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.app_test_support : GatedSubmissionSession;
+
+	enum killFailure = "Scope kill write failed";
+	class KillFailureSession : GatedSubmissionSession
+	{
+		private bool frozen_;
+		override @property bool frozen() const { return frozen_; }
+		override @property string pauseUnavailable() const { return null; }
+		override void setFrozen(bool value) { frozen_ = value; }
+		override void signalScopeKill() { throw new Exception(killFailure); }
+	}
+
+	auto scratch = TestDir("outbox-subtree-kill-failure");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	auto agent = new TestCodexPromptAgent;
+	auto session = new KillFailureSession;
+	auto runner = outboxTestRunner(fixture, agent);
+	runner.host_.snapshotTaskIds = () => [task.tid];
+	runner.host_.pauseUnavailableReason = () => cast(string) null;
+	runner.host_.persistTaskPaused = &app.persistence.setTaskPaused;
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	runner.installControllableSession(tid, session, agent, NativeHistoryProfile(agent.driver, scratch.path), null);
+
+	assert(runner.pauseTask(tid) is null && task.paused && session.frozen);
+	assert(runner.killTaskTree(tid, (int) => true) == [killFailure]);
+	assert(task.paused && !task.sessionKilled && runner.sessionForTask(tid) is session);
+	assert(runner.unpauseTask(tid) is null && !task.paused && !session.frozen);
+
+	enum prompt = "Send after the failed Kill";
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: prompt,
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(session.correlations == [firstId], "The new seal did not reach the surviving session");
+	assert(session.contents == [[ContentBlock("text", prompt)]]);
+	session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(task.outbox.length == 0 && task.sending.isNull);
+}
+
+@("Recalling queued items preserves a singleton Request waiting for its write grant")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import ae.utils.promise : resolve;
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock, TaskStatus;
+	import cydo.runtime.config : AgentDriver;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.server.task_creation : TaskCreation, TaskCreationHost;
+
+	auto scratch = TestDir("singleton-recall-before-grant");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.entryPoint = "service";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+
+	auto agent = new TestCodexPromptAgent;
+	auto runner = outboxTestRunner(fixture, agent);
+	app.taskSessionRunner = runner;
+	auto transition = runner.makeProcessQueueSF(tid);
+	task.processQueue = new TaskProcessQueue((ProcessState state) {
+		if (state == ProcessState.Dead)
+			return transition(state);
+		runner.installControllableSession(tid, fixture.session, agent,
+			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
+		return resolve(ProcessState.Alive);
+	});
+	fixture.session.starting = true;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
+		base_rev: nullable(task.draftRev))));
+	drainNextTicks();
+	assert(runner.sessionForTask(tid) is fixture.session);
+	assert(task.outbox.length == 1 && fixture.session.sendCalls == 0);
+
+	auto creation = new TaskCreation(TaskCreationHost(
+		taskPrompts: app.taskPrompts,
+		getTask: id => id in app.tasks,
+		forEachTask: (scope void delegate(ref TaskData) visit) { visit(*task); },
+		submitInitialMessage: (int id, ContentBlock[] blocks, MessageSource source) =>
+			app.submitInitialMessage(id, blocks, source),
+	));
+	int started;
+	string failure;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: tid, item_id: secondId, text: "another draft",
+		base_rev: nullable(task.draftRev))));
+	creation.singletonForTask(tid, "service").then((int id) { started = id; },
+		(Exception error) { failure = error.msg; }).ignoreResult();
+	assert(task.processQueue.alivePending && fixture.session.sendCalls == 0);
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "recall_outbox_item", tid: tid, item_id: firstId)));
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "recall_outbox_item", tid: tid, item_id: secondId)));
+	drainNextTicks();
+	assert(task.draft == "another draft\n\nuser's unreleased draft");
+	assert(task.outbox.length == 0);
+	assert(!fixture.session.inputClosed, "Recall closed the session before singleton startup");
+	assert(fixture.session.sources == [MessageSource.harness],
+		"Only the independent singleton bootstrap should reach the agent");
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(failure.length == 0, failure);
+	assert(started == tid, "The singleton Request did not complete after its bootstrap receipt");
 }

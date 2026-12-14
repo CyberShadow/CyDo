@@ -73,13 +73,10 @@ export class HarnessClient {
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
-  private readonly sentMessageNonces = new Set<string>();
   private readonly heldHistoryReloads = new Map<number, boolean>();
   private readonly atomicCreates = new Set<string>();
-  private readonly createdTasks = new Map<
-    string,
-    { tid: number; accepted: boolean }
-  >();
+  private readonly createdTasks = new Map<string, number>();
+  private readonly pendingSeals = new Map<number, Promise<void>>();
   private failure?: Error;
   onTaskEvent?: (tid: number, event: TaskEventEnvelope["event"]) => void;
   private expectedServerError?: {
@@ -161,10 +158,6 @@ export class HarnessClient {
               base,
             ) => {
               if (this.historyRequests.isDeleted(tid)) return;
-              const created = this.createdTasks.get(
-                correlationId ?? browserNonce ?? "",
-              );
-              if (created?.tid === tid) created.accepted = true;
               this.model.applyUnconfirmed(
                 tid,
                 event,
@@ -190,14 +183,6 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
-    if (
-      msg.type === "cydo/submission_rejected" &&
-      this.sentMessageNonces.has(msg.correlation_id)
-    ) {
-      throw new Error(
-        `Submission ${msg.correlation_id} for task ${msg.tid} rejected (${msg.kind}): ${msg.reason}`,
-      );
-    }
     this.historyRequests.receive(msg);
     const historyTid =
       msg.type === "task_history_end" ||
@@ -233,10 +218,7 @@ export class HarnessClient {
         break;
       case "task_created": {
         if (msg.correlation_id)
-          this.createdTasks.set(msg.correlation_id, {
-            tid: msg.tid,
-            accepted: false,
-          });
+          this.createdTasks.set(msg.correlation_id, msg.tid);
         if (
           msg.correlation_id &&
           this.atomicCreates.delete(msg.correlation_id)
@@ -359,6 +341,13 @@ export class HarnessClient {
     if (!this.socket || !this.connected)
       throw new Error("WebSocket handshake is incomplete");
     const wire = JSON.stringify(frame);
+    if (
+      frame.type === "create_task" &&
+      frame.correlation_id &&
+      Array.isArray(frame.content) &&
+      frame.content.length
+    )
+      this.atomicCreates.add(frame.correlation_id);
     this.socket.send(wire);
     this.sent.push(JSON.parse(wire) as Readonly<Record<string, unknown>>);
   }
@@ -393,14 +382,36 @@ export class HarnessClient {
     );
   }
 
-  createTask(agentName: string, text?: string, entryPoint = "agentic") {
-    return this.submitTask({
+  async createTask(agentName: string, text?: string, entryPoint = "agentic") {
+    const tid = await this.submitTask({
       workspace: "local",
       project_path: "/tmp/cydo-test-workspace",
       agent_name: agentName,
       entry_point: entryPoint,
-      ...(text === undefined ? {} : { content: [{ type: "text", text }] }),
+      draft: text,
     });
+    if (text?.trim()) {
+      const cursor = this.frames.length;
+      const itemId = crypto.randomUUID();
+      await this.sealMessage(tid, itemId, text, [], true);
+      await this.waitFor("first outbox message in history", () => {
+        for (const frame of this.frames.slice(cursor)) {
+          if (
+            "type" in frame &&
+            frame.type === "draft_updated" &&
+            frame.tid === tid &&
+            frame.op === "return"
+          )
+            throw new Error(frame.reason);
+        }
+        return this.tasks
+          .get(tid)
+          ?.messages.some((message) => message.nonce === itemId)
+          ? true
+          : undefined;
+      });
+    }
+    return tid;
   }
 
   createDraftTask(
@@ -427,12 +438,10 @@ export class HarnessClient {
     agent_name: string;
     title?: string;
     entry_point?: string;
-    content?: ContentBlock[];
+    draft?: string;
   }) {
     const correlation_id = crypto.randomUUID();
     const cursor = this.frames.length;
-    const needsReceipt = (fields.content?.length ?? 0) > 0;
-    if (needsReceipt) this.atomicCreates.add(correlation_id);
     try {
       this.send({
         entry_point: "agentic",
@@ -440,24 +449,18 @@ export class HarnessClient {
         type: "create_task",
         correlation_id,
       });
-      return await this.waitFor(
-        needsReceipt ? "first submission receipt" : "task_created",
-        () => {
-          for (const frame of this.frames.slice(cursor)) {
-            if (
-              "type" in frame &&
-              frame.type === "cydo/submission_rejected" &&
-              frame.correlation_id === correlation_id
-            )
-              throw new Error(frame.reason);
-          }
-          const created = this.createdTasks.get(correlation_id);
-          if (created && (!needsReceipt || created.accepted))
-            return created.tid;
-        },
-      );
+      return await this.waitFor("task_created", () => {
+        for (const frame of this.frames.slice(cursor)) {
+          if (
+            "type" in frame &&
+            frame.type === "cydo/submission_rejected" &&
+            frame.correlation_id === correlation_id
+          )
+            throw new Error(frame.reason);
+        }
+        return this.createdTasks.get(correlation_id);
+      });
     } finally {
-      this.atomicCreates.delete(correlation_id);
       this.createdTasks.delete(correlation_id);
     }
   }
@@ -511,21 +514,97 @@ export class HarnessClient {
     return { error: result.error };
   }
 
-  sendMessage(
-    tid: number,
-    text: string,
-    attachments: ContentBlock[] = [],
-    options: { expectRejection?: boolean } = {},
-  ) {
-    const correlation_id = crypto.randomUUID();
-    if (!options.expectRejection) this.sentMessageNonces.add(correlation_id);
-    this.send({
-      type: "message",
-      tid,
-      content: [{ type: "text", text }, ...attachments],
-      correlation_id,
+  sendMessage(tid: number, text: string, attachments: ContentBlock[] = []) {
+    const itemId = crypto.randomUUID();
+    const images = attachments.map((attachment) => {
+      if (attachment.type !== "draft_image" || !attachment.id)
+        throw new Error("Expected an uploaded draft image");
+      return attachment.id;
     });
-    return correlation_id;
+    void this.sealMessage(tid, itemId, text, images).catch((error: unknown) => {
+      this.failure ??=
+        error instanceof Error ? error : new Error(String(error));
+    });
+    return itemId;
+  }
+
+  private sealMessage(
+    tid: number,
+    itemId: string,
+    text: string,
+    imageIds: string[],
+    clearComposer = false,
+  ) {
+    const previous = this.pendingSeals.get(tid);
+    const submit = () =>
+      this.commitSeal(tid, itemId, text, imageIds, clearComposer);
+    const pending = (
+      previous ? previous.then(submit, submit) : submit()
+    ).finally(() => {
+      if (this.pendingSeals.get(tid) === pending) this.pendingSeals.delete(tid);
+    });
+    this.pendingSeals.set(tid, pending);
+    return pending;
+  }
+
+  private async commitSeal(
+    tid: number,
+    itemId: string,
+    text: string,
+    imageIds: string[],
+    clearComposer: boolean,
+  ) {
+    for (;;) {
+      if (this.failure) throw this.failure;
+      const task = this.tasks.get(tid)!;
+      const baseRev = task.draftRev;
+      const correlation_id = crypto.randomUUID();
+      const cursor = this.frames.length;
+      this.send({
+        type: "seal_draft",
+        tid,
+        base_rev: baseRev,
+        item_id: itemId,
+        text,
+        image_ids: imageIds,
+        composer: clearComposer ? "" : (task.serverDraft ?? ""),
+        correlation_id,
+      } satisfies SealDraftRequest);
+      const result = await this.waitFor("seal result", () =>
+        this.frames
+          .slice(cursor)
+          .find(
+            (
+              frame,
+            ): frame is Extract<
+              ControlMessage,
+              { type: "task_write_result" }
+            > =>
+              "type" in frame &&
+              frame.type === "task_write_result" &&
+              frame.tid === tid &&
+              frame.correlation_id === correlation_id,
+          ),
+      );
+      if (result.error === "draft_conflict") {
+        const current = this.tasks.get(tid)!;
+        if (
+          imageIds.some(
+            (id) =>
+              !current.serverDraftImages.images.some(
+                (image) => image.id === id,
+              ),
+          )
+        ) {
+          throw new Error(
+            "An attachment was removed from the composer before the message could be sealed",
+          );
+        }
+        if (current.draftRev !== baseRev) continue;
+      }
+      if (result.error) throw new Error(result.error);
+      return;
+    }
   }
 
   setAgentName(tid: number, agentName: string) {

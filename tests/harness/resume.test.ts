@@ -1249,7 +1249,8 @@ harnessTest(
     else await expect(notice).toBeVisible();
 
     const reopenCursor = client.frames.length;
-    client.sendMessage(tid, 'reply with "follow-up-replied"');
+    const followUp = 'reply with "follow-up-replied"';
+    client.sendMessage(tid, followUp);
     const reopenedExit = () =>
       client.frames.slice(reopenCursor).flatMap((frame) =>
         "event" in frame &&
@@ -1262,6 +1263,37 @@ harnessTest(
       (await assistantText(view, /^follow-up-replied$/).count()) > 0 ||
       reopenedExit() !== undefined,
     );
+    if (reopenedExit() && (agentType === "claude" || agentType === "copilot")) {
+      const refusal =
+        agentType === "claude" ? /No conversation found/ : /has no saved events/;
+      await client.waitFor("resume refusal returns the follow-up", () => {
+        const task = client.tasks.get(tid);
+        return task?.serverDraft === followUp && refusal.test(task.error ?? "");
+      });
+      const returned = client.frames.slice(reopenCursor).filter(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "draft_updated" &&
+          frame.tid === tid &&
+          frame.op === "return",
+      );
+      assert.equal(returned.length, 1);
+      const reloadCursor = client.frames.length;
+      await client.reloadHistory(tid);
+      assert.ok(
+        client.frames.slice(reloadCursor).some((frame) => {
+          if (!("event" in frame) || frame.tid !== tid) return false;
+          const { event } = frame;
+          return (
+            (event.type === "cydo/task_diagnostic" && refusal.test(event.body)) ||
+            (event.type === "turn/result" &&
+              event.errors?.some((error) => refusal.test(error)))
+          );
+        }),
+        "Reloaded history should retain the launch refusal",
+      );
+      return;
+    }
     assert.equal(reopenedExit(), undefined, "process exited before replying");
     await expect(assistantText(view, /^follow-up-replied$/)).toBeVisible();
 

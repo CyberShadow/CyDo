@@ -464,6 +464,7 @@ private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 		auto task = tid in app.tasks;
 		task.agentName = "copilot";
 		task.status = TaskStatus.active;
+		task.firstSubmissionAccepted = true;
 		task.history.reset(Watermark.none());
 
 		auto agent = new CopilotAgent;

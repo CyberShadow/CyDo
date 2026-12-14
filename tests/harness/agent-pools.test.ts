@@ -43,9 +43,7 @@ const driver = parseTestAgent(process.env.CYDO_TEST_AGENT ?? "claude");
 const profile = (member: string) => `/tmp/pool-profile-${member}`;
 function poolConfig(reloaded = false, score = false) {
   const polling =
-    score && driver === "codex"
-      ? "    usage_polling_period: {turns: 1}\n"
-      : "";
+    score && driver === "codex" ? "    usage_polling_period: {turns: 1}\n" : "";
   return `default_agent: ${driver}
 workspaces:
   local: {root: ${workspace}}
@@ -455,16 +453,22 @@ harnessTest(
       [poolDraft, "rr"],
       [agentDraft, "removable"],
     ] as const) {
-      client.sendMessage(tid, "This draft needs a configured agent", [], {
-        expectRejection: true,
-      });
-      await client.waitFor("draft launch failure", () => {
-        const task = client.tasks.get(tid);
-        return (
-          task?.status === "failed" &&
-          task.error?.includes(`Unknown configured agent: ${name}`)
-        );
-      });
+      const current = client.tasks.get(tid)!;
+      const cursor = client.frames.length;
+      client.seal(tid, current.draftRev, "This draft needs a configured agent");
+      await client.waitFor("draft seal refused for a removed agent", () =>
+        client.frames
+          .slice(cursor)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_write_result" &&
+              frame.tid === tid &&
+              frame.error?.includes(`Unknown configured agent: ${name}`),
+          ),
+      );
+      assert.equal(client.tasks.get(tid)?.status, "pending");
+      assert.equal(client.tasks.get(tid)?.draftRev, current.draftRev);
       const correlation_id = crypto.randomUUID();
       client["send"]({
         type: "set_agent_name",
@@ -568,33 +572,28 @@ harnessTest(
       fresh.close();
     }
 
-    client.sendMessage(tid, "Resume this Codex task", [], {
-      expectRejection: true,
-    });
-    await client.waitFor("task refuses the replacement pool", () => {
-      const task = client.tasks.get(tid);
-      return (
-        task?.status === "failed" &&
-        task.error?.includes(
-          "Restore the original agent under this name in the config to resume its history.",
-        )
-      );
-    });
     const liveStatus = client.tasks.get(liveTid)?.status;
-    const since = client.rawFrames.length;
-    client.sendMessage(liveTid, "Try to use the old agent while it is live", [], {
-      expectRejection: true,
-    });
-    await client.waitFor("live task refuses the replacement pool", () =>
-      client.rawFrames.slice(since).some((raw) => {
-        const frame = raw as { type?: string; tid?: number; reason?: string };
-        return (
-          frame.type === "cydo/submission_rejected" &&
-          frame.tid === liveTid &&
-          frame.reason?.includes("Restore the original agent")
-        );
-      }),
-    );
+    for (const [target, text] of [
+      [tid, "Resume this Codex task"],
+      [liveTid, "Try to use the old agent while it is live"],
+    ] as const) {
+      const current = client.tasks.get(target)!;
+      const cursor = client.frames.length;
+      client.seal(target, current.draftRev, text);
+      await client.waitFor("seal refuses the replacement pool", () =>
+        client.frames
+          .slice(cursor)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_write_result" &&
+              frame.tid === target &&
+              frame.error?.includes("Restore the original agent"),
+          ),
+      );
+      assert.equal(client.tasks.get(target)?.draftRev, current.draftRev);
+      assert.deepEqual(client.tasks.get(target)?.outbox, []);
+    }
     assert.equal(client.tasks.get(liveTid)?.alive, true);
     assert.equal(client.tasks.get(liveTid)?.status, liveStatus);
 
@@ -633,8 +632,14 @@ async function setUsage(
       {
         plan_type: weeklyOnly ? "pro" : "plus",
         rate_limit: codexUsageLimits(
-          codexUsageWindow(primary, weeklyOnly ? 10080 : 300, now + resetSeconds),
-          weeklyOnly ? null : codexUsageWindow(secondary ?? 0, 10080, now + 604_800),
+          codexUsageWindow(
+            primary,
+            weeklyOnly ? 10080 : 300,
+            now + resetSeconds,
+          ),
+          weeklyOnly
+            ? null
+            : codexUsageWindow(secondary ?? 0, 10080, now + 604_800),
         ),
         credits: null,
         additional_rate_limits: null,
@@ -686,7 +691,8 @@ harnessTest(
   async ({ client, agentType, backend }) => {
     setupProfiles(agentType, backend);
     const primaryId = agentType === "claude" ? "five_hour" : "codex:primary";
-    const secondaryId = agentType === "claude" ? "seven_day" : "codex:secondary";
+    const secondaryId =
+      agentType === "claude" ? "seven_day" : "codex:secondary";
     for (const member of ["a", "b"]) {
       const token = `pool-token-${member}`;
       if (agentType === "claude") configureOAuth(profile(member), token);

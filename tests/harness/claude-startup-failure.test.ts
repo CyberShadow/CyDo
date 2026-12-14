@@ -28,13 +28,20 @@ harnessTest(
     const configPath = join(profile, ".claude.json");
     writeFileSync(configPath, "{");
 
-    const tid = await client.createTask(agentType, "Reply with ready");
-    await client.waitFor(
-      "Claude task fails at startup",
-      () => client.tasks.get(tid)?.status === "failed",
-    );
+    const prompt = "Reply with ready";
+    const tid = await client.createTask(agentType);
+    client.sendMessage(tid, prompt);
+    await client.waitFor("Claude startup failure returns the draft", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.status === "pending" &&
+        task.serverDraft === prompt &&
+        !task.alive &&
+        task.error?.includes("config_file_invalid")
+      );
+    });
+    await client.reloadHistory(tid);
 
-    // Failed startup restores the prompt into the input draft.
     const view = messageListView(client, tid);
     const result = view.locator(".result-message");
     async function expectRefusal() {

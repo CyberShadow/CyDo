@@ -546,6 +546,9 @@ struct TaskSessionRunnerHost
 	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
+	void delegate(int tid, string reason) taskLaunchFailed;
+	void delegate(int tid) taskStopRequested;
+	void delegate(int tid) sessionRemoving;
 	void delegate(int tid) pauseAvailabilityChanged;
 	void delegate(int tid) publishPauseChange;
 	void delegate(int tid) onTaskTurnCompletedAlive;
@@ -632,6 +635,7 @@ package(cydo) struct LiveHistoryBinding
 	// Prompt override authorization for this native session was resolved at launch.
 	bool allowPrivilegedTaskOverrides;
 	bool manualClaudeCompaction;
+	bool nativePersisted;
 }
 
 private struct LiveUsageBinding
@@ -823,6 +827,7 @@ class TaskSessionRunner
 		bool[TaskResource] reportedUnmappedResourceViolations;
 		Object resourceDiagnosticScope;
 		Promise!void startup;
+		bool promptSubmitted;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -1020,7 +1025,7 @@ class TaskSessionRunner
 	private void runEndGates(int tid)
 	{
 		auto task = requireTask(tid, "End gates require a live task");
-		if (task.turns.failed || task.nativeUndoBlocksDelivery)
+		if (!task.firstSubmissionAccepted || task.turns.failed || task.nativeUndoBlocksDelivery)
 			return endTask(tid);
 		if (auto scan = tid in endScans_)
 		{
@@ -1322,7 +1327,7 @@ class TaskSessionRunner
 		return binding.resourceDiagnosticScope;
 	}
 
-	const(SessionBinding)* sessionBinding(int tid)
+	SessionBinding* sessionBinding(int tid)
 	{
 		return tid in sessions_;
 	}
@@ -1330,7 +1335,14 @@ class TaskSessionRunner
 	final AgentSession sessionForTask(int tid)
 	{
 		auto binding = sessionBinding(tid);
-		return binding is null ? null : cast(AgentSession) binding.session;
+		return binding is null ? null : binding.session;
+	}
+
+	final void recordPromptSubmission(int tid, AgentSession owner)
+	{
+		auto binding = sessionBinding(tid);
+		assert(binding !is null && binding.session is owner);
+		binding.promptSubmitted = true;
 	}
 
 	private static AgentDriver resourceDriver(TaskResourceKind kind)
@@ -1560,6 +1572,12 @@ class TaskSessionRunner
 		return binding !is null && binding.owner is owner ? binding : null;
 	}
 
+	package(cydo) string confirmedNativeSessionId(int tid)
+	{
+		auto binding = tid in liveHistoryBindings_;
+		return binding !is null && binding.nativePersisted ? binding.sessionId : null;
+	}
+
 	string usageAgentForTask(int tid)
 	{
 		if (host_.usageAgentForSession is null)
@@ -1607,7 +1625,11 @@ class TaskSessionRunner
 		auto task = host_.getTask(tid);
 		const publish = !host_.shuttingDown() && task !is null;
 		auto previous = publish ? admitTask(*task).capabilities : TaskCapabilities.init;
+		if (publish && host_.sessionRemoving !is null)
+			host_.sessionRemoving(tid);
 		removeLiveHistoryBinding(tid);
+		if (task !is null && task.nativeIdOnStartOwner is binding.session)
+			task.nativeIdOnStartOwner = null;
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
 		if (!resourcesReleased)
@@ -2371,6 +2393,8 @@ public:
 	void requestTaskEnd(int tid)
 	{
 		auto task = requireTask(tid, "End requires a live task");
+		if (host_.taskStopRequested !is null)
+			host_.taskStopRequested(tid);
 		if (host_.shuttingDown() || task.turns.endRequested)
 		{
 			endTask(tid);
@@ -2578,6 +2602,8 @@ public:
 			requireTask(tid, "Task tree member must exist").fenceTree();
 		foreach (tid; members)
 		{
+			if (host_.taskStopRequested !is null)
+				host_.taskStopRequested(tid);
 			endSessionToolCalls(tid, sessionForTask(tid));
 			host_.abandonTreeWork(tid);
 		}
@@ -2598,6 +2624,8 @@ public:
 	string killTask(int tid, bool stopSupported)
 	{
 		auto task = requireTask(tid, "Task must exist to kill");
+		if (host_.taskStopRequested !is null)
+			host_.taskStopRequested(tid);
 		auto session = sessionForTask(tid);
 		return executeKill(task, session, killPlan(task, session, stopSupported));
 	}
@@ -3316,6 +3344,16 @@ public:
 
 	private void recordConfirmedNativeSession(int tid, TaskData* current, string sessionId)
 	{
+		if (!current.firstSubmissionAccepted)
+		{
+			if (auto binding = tid in liveHistoryBindings_)
+			{
+				assert(binding.sessionId == sessionId);
+				binding.nativePersisted = true;
+			}
+			return;
+		}
+		current.nativeIdOnStartOwner = null;
 		if (current.agentSessionId.length > 0)
 			enforce(current.agentSessionId == sessionId,
 				"Resumed native session ID does not match the persisted task ID");
@@ -3410,7 +3448,10 @@ public:
 			liveHistoryBindings_[tid] = LiveHistoryBinding(session, taskAgent,
 				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0,
 				launch.sessionConfig.agentName, launch.allowPrivilegedTaskOverrides);
-			publishNativeSessionOwnershipChange(sessionId);
+			if (current.nativeIdOnStartOwner is session)
+				recordConfirmedNativeSession(tid, current, sessionId);
+			else
+				publishNativeSessionOwnershipChange(sessionId);
 			if (taskAgent.driver == AgentDriver.claude || cast(NativeHistoryMutationSession) session !is null)
 				publishMappedSessionHistoryOperations(tid, session);
 			if (!host_.shuttingDown())
@@ -3830,10 +3871,11 @@ public:
 
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
-			const successor = !current.treeKilled && (current.pendingContinuation !is null || hasOnYield);
+			const successor = current.firstSubmissionAccepted && !current.treeKilled
+				&& (current.pendingContinuation !is null || hasOnYield);
 			bool userEnd = current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
 			auto cleanExit = !killed && !failedStartup && current.status != TaskStatus.failed
-				&& (exitCode == 0 || (!userEnd && (current.pendingContinuation !is null || hasOnYield)))
+				&& (exitCode == 0 || (!userEnd && successor))
 				&& !current.undoStopInProgress;
 			ProcessExitEvent ev;
 			ev.code = exitCode;
@@ -3963,6 +4005,11 @@ public:
 				if (memoryInterrupted)
 					current.error = current.treeKilled ? notice.reason() : memoryKillLimitError(notice);
 				applyUnexpectedExit(current);
+				if (!current.firstSubmissionAccepted && current.status == TaskStatus.pending)
+				{
+					host_.publishTaskSnapshot(tid);
+					return;
+				}
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 						TaskStatus.waiting], TaskStatus.failed,
@@ -4017,7 +4064,7 @@ public:
 
 		// Publish the task-owned launch profile even before the native ID arrives.
 		td.error = null;
-		if (td.status == TaskStatus.pending)
+		if (td.status == TaskStatus.pending && td.firstSubmissionAccepted)
 			host_.transitionTask(tid, TaskStatus.pending, TaskStatus.active,
 				TaskNotificationChange.preserve);
 		else
@@ -4034,7 +4081,8 @@ public:
 	private bool applyStoppedTaskStatus(int tid, TaskData* task, int exitCode,
 		void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) transition)
 	{
-		if (task.status == TaskStatus.failed || (task.status == TaskStatus.completed && !task.sessionKilled))
+		if ((!task.firstSubmissionAccepted && task.status == TaskStatus.pending)
+			|| task.status == TaskStatus.failed || (task.status == TaskStatus.completed && !task.sessionKilled))
 			return true;
 		auto targetStatus = exitCode == 0 && !task.sessionKilled && !task.turns.failed
 			? TaskStatus.completed : TaskStatus.failed;
@@ -4128,6 +4176,8 @@ public:
 		return (ProcessState goal) => processTransition(tid, goal).then((ProcessState state) => state, delegate ProcessState(Exception e) {
 			if (cast(SessionSubmissionCancelled) e)
 				throw e;
+			if (goal == ProcessState.Alive && host_.taskLaunchFailed !is null)
+				host_.taskLaunchFailed(tid, e.msg);
 			throw new TaskWakeFailed(e);
 		});
 	}
@@ -4585,7 +4635,7 @@ private:
 	/// A user-owned session has no automatic successor.
 	TaskTypeDef* currentOnYieldDef(const TaskData* td)
 	{
-		if (td.pendingContinuation !is null || td.turns.userOwned)
+		if (!td.firstSubmissionAccepted || td.pendingContinuation !is null || td.turns.userOwned)
 			return null;
 		auto typeDef = inheritedTaskTypeDef(td);
 		if (typeDef is null || typeDef.on_yield.task_type.length == 0)
@@ -4602,7 +4652,7 @@ private:
 		bool cleanExit)
 	{
 		auto pc = current.pendingContinuation;
-		if (!cleanExit || pc is null || pc.resultText.length == 0)
+		if (!current.firstSubmissionAccepted || !cleanExit || pc is null || pc.resultText.length == 0)
 			return;
 
 		// Must run while the live binding still exists (before it is removed
@@ -4673,7 +4723,7 @@ private:
 		auto td = requireTask(tid, "Task must exist when launch fails");
 		td.error = failureNote(message, subject);
 		applySessionFailure(td, message, subject);
-		if (td.status == TaskStatus.failed)
+		if (td.status == TaskStatus.failed || (!td.firstSubmissionAccepted && td.status == TaskStatus.pending))
 		{
 			host_.persistResultText(tid, td.resultText);
 			host_.publishTaskSnapshot(tid);
@@ -4701,7 +4751,7 @@ private:
 			~ e.classinfo.name ~ ": " ~ e.msg ~ "\n```";
 	}
 
-	private static string execFailureMessage(ExecFailure failure)
+	package(cydo) static string execFailureMessage(ExecFailure failure)
 	{
 		return "Failed to execute `" ~ failure.executable ~ "`: "
 			~ execErrorDescription(failure.errorNumber);
@@ -5946,7 +5996,7 @@ unittest
 				auto exited = __traits(getMember, session, "exitHandler");
 				session.onExit = (int status) {
 					exited(status);
-					classifiedAsEnd = task.exitRequested && task.status == TaskStatus.completed;
+					classifiedAsEnd = task.exitRequested && task.status == TaskStatus.pending;
 				};
 			}
 			session.onEnding = (EndingCause cause, string reason) {
@@ -5966,7 +6016,7 @@ unittest
 			if (userEnd)
 				assert(delivered && classifiedAsEnd && diagnostics == 0 && session.startupFailure.length > 0);
 			else
-				assert(diagnostics == 1 && task.status == TaskStatus.failed && task.error == session.startupFailure);
+				assert(diagnostics == 1 && task.status == TaskStatus.pending && task.error == session.startupFailure);
 			auto interrupt = jsonParse!ControlRequest(controls[0]);
 			assert(interrupt.type == "control_request" && interrupt.request.subtype == "interrupt");
 			assert(!exists(executable ~ ".term"));
@@ -6289,7 +6339,7 @@ unittest
 			socketManager.loop();
 			assert(cast(SessionSubmissionCancelled) rejection && diagnostics == 1);
 			assert(runner.sessionForTask(1) is null && task.sessionIncarnation == 1);
-			assert(task.status == TaskStatus.failed && task.error == failure);
+			assert(task.status == TaskStatus.pending && task.error == failure);
 		}, childScript: q"SCRIPT
 IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -8129,6 +8179,7 @@ version (unittest) void finishFollowUpSession(scope ref const(ScopedEnv) gitEnv,
 			host.currentConfig = () => config;
 			if (host.persistResultText is null)
 				host.persistResultText = (int tid, string resultText) {};
+			host.appendTaskDiagnostic = (int tid, string subject, string body) {};
 			host.pump = (int tid) => false;
 
 			assert(child.status == TaskStatus.active);
@@ -8935,11 +8986,11 @@ unittest
 				auto task = &tasks[1];
 				task.taskType = "runner";
 				task.agentName = "claude";
-				// Installing a session activates a pending task, and only
-				// publishes the others.
+				// Established workflow work can be accepted before its session installs.
 				auto initialStatus = site == Site.activate
 					? TaskStatus.pending : TaskStatus.active;
 				task.status = initialStatus;
+				task.firstSubmissionAccepted = true;
 				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 					unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
 				scope (exit) runner.cleanupTaskLaunch(task);
@@ -9654,6 +9705,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		task.agentName = "claude";
 		task.agentSessionId = nativeId;
 		task.status = status;
+		task.firstSubmissionAccepted = status != TaskStatus.pending;
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
 		if (startSession)
 		{
@@ -10019,7 +10071,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 		auto task = TaskData(tid, "local", "");
 		task.taskType = "worker";
 		task.agentName = name;
-		task.status = scenario.canFind("recovery") ? TaskStatus.active : TaskStatus.pending;
+		task.firstSubmissionAccepted = scenario.canFind("recovery") || scenario == "native history";
+		task.status = task.firstSubmissionAccepted ? TaskStatus.active : TaskStatus.pending;
 		if (scenario == "native history")
 		{
 			task.agentSessionId = "existing-history";
@@ -10066,6 +10119,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 				}
 				throw new Exception("Controlled launch failure");
 			},
+			persistResultText: &persistence.setResultText,
 			resetHistoryWatermarkOnly: (int id) {},
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				assert(from.canFind(task.status));
@@ -10086,7 +10140,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			}).ignoreResult();
 		drainNextTicks();
 
-		assert(task.status == TaskStatus.failed && subject == "Failed to resume session", scenario);
+		assert(task.status == (task.firstSubmissionAccepted ? TaskStatus.failed : TaskStatus.pending)
+			&& subject == "Failed to resume session", scenario);
 		final switch (scenario)
 		{
 			case "first launch":

@@ -8,6 +8,7 @@ import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   AgnosticEvent,
   ControlMessage,
+  DraftUpdatedMessage,
   HistoryBoundary,
   HistoryOperations,
   TaskCreatedMessage,
@@ -402,6 +403,10 @@ function applyHistoryOperations(
   return next;
 }
 
+export function updatesComposer(msg: DraftUpdatedMessage): boolean {
+  return msg.op !== "drain" && msg.op !== "sent";
+}
+
 export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
     case "title_update":
@@ -416,6 +421,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         throw new Error("Draft image sequence went backwards");
       return { ...task, serverDraftImages: msg.draft_images };
     case "draft_updated":
+      if (!updatesComposer(msg))
+        return { ...task, outbox: msg.outbox ?? task.outbox };
       return {
         ...task,
         serverDraft: msg.text || undefined,

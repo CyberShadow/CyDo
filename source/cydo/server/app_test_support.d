@@ -455,7 +455,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid));
 	}
 
-	override const(SessionBinding)* sessionBinding(int tid)
+	override SessionBinding* sessionBinding(int tid)
 	{
 		sessionForTaskLookups[tid]++;
 		if (binding.session is null || (deferSessionUntilAlive_ && tid !in launched_))
@@ -1170,6 +1170,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 		parent = app.persistence.createTask();
 		deleted = app.persistence.createTask();
 		app.tasks[parent] = TaskData(parent, "local", "/tmp/cydo-app-delete-batch");
+		app.tasks[parent].firstSubmissionAccepted = true;
 		addChild(deleted, 0);
 		if (hasSibling)
 		{
@@ -1770,7 +1771,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		assert("00000000-0000-4000-8000-000000000102" !in task.inFlightUiNonceLineage);
 		session.deliverServerExit(0);
 		drainNextTicks();
-		assert(task.status == TaskStatus.completed);
+		assert(task.status == TaskStatus.pending);
 		return;
 	}
 	if (scenario == "initial wake superseded")
@@ -1783,7 +1784,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	}
 	drainNextTicks();
 	assert(latestSession !is null && latestSession.gates.length == 1
-		&& task.status == TaskStatus.active);
+		&& task.status == TaskStatus.pending);
 
 	enum unsavedExitErrorNotice =
 		"The agent stopped before it saved this conversation. The earlier prompt was not delivered.";
@@ -2075,6 +2076,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto peer = app.persistence.createTask();
 				app.tasks[peer] = TaskData(peer, "test", projectPath);
 				app.tasks[peer].status = TaskStatus.active;
+				app.tasks[peer].firstSubmissionAccepted = true;
 				app.tasks[peer].turns.observeTurn();
 				app.liveToolCalls.openTask(createdTid);
 				McpResult[] replies;
@@ -4860,8 +4862,11 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	auto parent = app.persistence.createTask();
 	app.tasks[parent] = TaskData(parent, "local", root);
 	app.tasks[parent].status = TaskStatus.active;
+	app.tasks[parent].firstSubmissionAccepted = true;
+	app.tasks[child].status = TaskStatus.active;
 	app.tasks[child].projectPath = root;
 	app.tasks[child].parentTid = parent;
+	app.tasks[child].firstSubmissionAccepted = true;
 	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 	string[] results;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -5636,6 +5641,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
 			TaskSessionRunnerHost(
 				transitionTaskFrom: &app.transitionTask,
+				persistResultText: &app.persistence.setResultText,
 				recordChildTerminal: &app.workflowTools.recordChildTerminal,
 				appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
 			));
@@ -5649,7 +5655,8 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 				.then((SubmissionOutcome outcome) { rejection = outcome.rejection; }).ignoreResult();
 
 		drainNextTicks();
-		assert(task.status == TaskStatus.failed && task.error.canFind(removedTestAgentReason));
+		assert(task.status == (stoppedBound ? TaskStatus.failed : TaskStatus.pending)
+			&& task.error.canFind(removedTestAgentReason));
 		auto diagnostic = task.history.lastEventContents();
 		assert(diagnostic.canFind("Failed to resume session") && diagnostic.canFind(removedTestAgentReason));
 		assert(fixture.session.sendCalls == 0);

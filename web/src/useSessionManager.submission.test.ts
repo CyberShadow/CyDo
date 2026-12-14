@@ -7587,6 +7587,10 @@ describe("submission acknowledgement routing", () => {
       await bootstrapProject();
       const connection = testState.connection!;
       await act(() => connection.onControlMessage?.(tasksList([snapshot])));
+      const saveDraft = (
+        text: string,
+        trigger: Parameters<TaskManager["saveDraft"]>[2],
+      ) => manager!.saveDraft(tid, text, trigger);
       renderOrdinaryComposer = (published) => {
         const current = published.getByTid(tid);
         if (!current) return null;
@@ -7594,6 +7598,7 @@ describe("submission acknowledgement routing", () => {
         return h(InputBox, {
           tid,
           sessionId: current.uuid,
+          serverDraft: current.serverDraft,
           recoveredDrafts: current.recoveredDrafts,
           serverDraftImages: current.serverDraftImages,
           draftImageUploads,
@@ -7606,8 +7611,7 @@ describe("submission acknowledgement routing", () => {
           onSend: (text, attachments) => {
             return published.send(current.uuid, text, attachments);
           },
-          onSaveDraft: (text, trigger) =>
-            published.saveDraft(tid, text, trigger),
+          onSaveDraft: saveDraft,
         });
       };
       await renderManager();
@@ -7666,6 +7670,53 @@ describe("submission acknowledgement routing", () => {
         textarea().dispatchEvent(new Event("input", { bubbles: true }));
       });
     }
+
+    it.each(["drain", "sent"] as const)(
+      "keeps a pending composer clear through an outbox %s update",
+      async (op) => {
+        const draft = "Previously saved composer";
+        const item = { id: "sealed-item", text: "Sealed prompt", images: [] };
+        const before = [
+          { ...item, state: op === "drain" ? "queued" : "sending" } as const,
+        ];
+        const after =
+          op === "drain" ? [{ ...item, state: "sending" } as const] : [];
+        const connection = await openComposer({
+          ...taskWithImage,
+          draft,
+          draft_rev: 1,
+          outbox: before,
+        });
+        expect(textarea().value).toBe(draft);
+        expect(manager!.getByTid(tid)?.outbox).toEqual(before);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        await typePrompt("");
+        expect(connection.saveDraft).not.toHaveBeenCalled();
+
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "draft_updated",
+            tid,
+            rev: 1,
+            op,
+            text: draft,
+            outbox: after,
+          });
+        });
+        expect(manager!.getByTid(tid)?.outbox).toEqual(after);
+
+        await act(() => {
+          vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
+        });
+        expect(textarea().value).toBe("");
+        expect(connection.saveDraft).toHaveBeenCalledTimes(1);
+        expect(connection.saveDraft.mock.calls[0]?.slice(0, 3)).toEqual([
+          tid,
+          "",
+          "edit",
+        ]);
+      },
+    );
 
     function failWritesTo(...keys: string[]) {
       const setItem = localStorage.setItem.bind(localStorage);

@@ -83,9 +83,9 @@ test(
     execSync(
       `sqlite3 "${dbPath}" "` +
         `INSERT INTO tasks ` +
-        `(workspace, project_path, agent_type, agent_session_id, status, title, task_type) ` +
+        `(workspace, project_path, agent_type, agent_session_id, status, title, task_type, first_submission_accepted) ` +
         `VALUES ('local', '/tmp/cydo-test-workspace', 'nonexistent', ` +
-        `'fake-session-orphan', 'completed', 'orphan-agent-task', 'blank');"`,
+        `'fake-session-orphan', 'completed', 'orphan-agent-task', 'blank', 1);"`,
     );
 
     // Restart the backend with the pre-seeded row.
