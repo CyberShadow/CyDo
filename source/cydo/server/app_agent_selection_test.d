@@ -2,6 +2,7 @@ module cydo.server.app_agent_selection_test;
 
 version (unittest):
 
+import cydo.server.task_resources : ResourceDiscoveryOrigin;
 import cydo.server.task_creation : outsideWorkspaceReason;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
@@ -1863,12 +1864,12 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
 		closeToolCalls: (int tid) {},
-		discoverResource: &app.discoverLiveResourceTask,
-		releaseResourceRuns: &app.releaseResourceRuns,
+		discoverResource: &app.taskResources.discoverLive,
+		releaseResourceRuns: &app.taskResources.releaseRuns,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -1901,7 +1902,7 @@ unittest
 		~ `","turn":{"id":"root-turn","rootTurnId":"root-turn"}}}`);
 	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"prior","rootTurnId":"root-turn"}}}`);
 	completeCodexResourceTurnForTest(f.owner, "root-turn");
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	assert(f.hasThreadRoute(child.id));
 	auto finishOneShot = f.reserveOperation();
 	f.owner.end(EndMode.finishTurn);
@@ -1948,10 +1949,10 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
-		discoverResource: &app.discoverLiveResourceTask,
+		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -1980,7 +1981,7 @@ unittest
 	}
 
 	auto child = TaskResource(TaskResourceKind.codex_thread, childId);
-	auto childTid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto childTid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	assert(f.hasThreadRoute(childId));
 
 	// The root turn is known before the nested child starts.
@@ -1990,10 +1991,10 @@ unittest
 	receive(42);
 	receive(43);
 	auto grandchild = TaskResource(TaskResourceKind.codex_thread, grandchildId);
-	assert(!f.hasThreadRoute(grandchildId) && grandchild !in app.resourceTasks[owner]);
+	assert(!f.hasThreadRoute(grandchildId) && grandchild !in app.taskResources.testIndex[owner]);
 	receive(44);
 
-	auto tid = app.resourceTasks[owner][grandchild];
+	auto tid = app.taskResources.testIndex[owner][grandchild];
 	auto task = &app.tasks[tid];
 	assert(task.parentTid == childTid && f.hasThreadRoute(grandchildId));
 	assert(!task.history.liveNativeTurnIds.length && !task.history.resourceTail.holds);
@@ -2024,8 +2025,8 @@ unittest
 	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
@@ -2033,7 +2034,7 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
 		NativeHistoryProfile(AgentDriver.codex, "/profile"));
 	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
@@ -2070,10 +2071,10 @@ unittest
 	assert(owner == f.ownerTid);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
-		discoverResource: &app.discoverLiveResourceTask,
+		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2084,7 +2085,7 @@ unittest
 
 	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
 	f.status(child.id, "active");
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	auto route = cast(CodexSession) app.taskSessionRunner.resourceSessionForTask(app.tasks[tid]);
 	assert(route !is null && app.tasks[tid].isRunning(false));
 
@@ -2143,8 +2144,8 @@ unittest
 	auto profile = NativeHistoryProfile(AgentDriver.codex, root);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: &app.taskAgent,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
@@ -2276,10 +2277,10 @@ unittest
 		getTask: &app.lookupTask,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		taskTypeCatalog: app.taskTypeCatalog,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, f.agent),
-		discoverResource: &app.discoverLiveResourceTask,
+		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2302,7 +2303,7 @@ unittest
 	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
 	f.status(child.id, "active");
 	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"unseen","rootTurnId":"unseen"}}}`);
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false) && !task.history.resourceTail.holds);
 
@@ -2356,10 +2357,10 @@ unittest
 		makeCodexResourceOwnerForTest!CodexResourceOwnerForTest(owner, app.tasks[owner].agentSessionId);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
-		discoverResource: &app.discoverLiveResourceTask,
+		discoverResource: &app.taskResources.discoverLive,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		shuttingDown: () => false,
 	));
@@ -2368,7 +2369,7 @@ unittest
 
 	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
 	auto grandchild = TaskResource(TaskResourceKind.codex_thread, "grandchild");
-	auto tids = app.allocateResourceTasks(owner, [
+	auto tids = app.taskResources.allocate(owner, [
 		ResourceDiscovery(child, null, "Child"),
 		ResourceDiscovery(grandchild, child.id, "Grandchild"),
 	]);
@@ -2425,16 +2426,16 @@ unittest
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
-		discoverResource: &app.discoverLiveResourceTask,
+		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
 		publishTaskSnapshot: (int) {},
 		shuttingDown: () => false,
 	));
-	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	app.historyPipeline.whenHistoryLoaded(tid, () {});
 	drainNextTicks();
 	assert(reads == 1 && app.tasks[tid].history.needsResourceRecheck);
@@ -2442,7 +2443,7 @@ unittest
 	session = cast(CodexResourceOwnerForTest)
 		makeCodexResourceOwnerForTest!CodexResourceOwnerForTest(owner, app.tasks[owner].agentSessionId);
 	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent, profile);
-	assert(app.allocateResourceTasks(owner, [discovery]) == [tid]);
+	assert(app.taskResources.allocate(owner, [discovery]) == [tid]);
 	drainNextTicks();
 	assert(invalidations == 1 && reads == 2 && app.tasks[tid].history.isLoaded);
 	assert(!app.tasks[tid].history.needsResourceRecheck);
@@ -2486,8 +2487,8 @@ unittest
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
-		codexRunResources: &app.codexRunResources,
-		applyNativeRun: &app.applyNativeRun,
+		codexRunResources: &app.taskResources.codexRunTids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
@@ -2496,7 +2497,7 @@ unittest
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent, profile);
 	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	app.historyPipeline.whenHistoryLoaded(tid, () {});
 	drainNextTicks();
 	assert(reads == 1 && app.tasks[tid].history.isLoaded && !app.tasks[tid].history.needsResourceRecheck);
@@ -2506,7 +2507,7 @@ unittest
 	retireCodexResourceOwnerForTest(session);
 	assert(app.taskSessionRunner.sessionForTask(owner) is session);
 	auto discovered = TaskResource(TaskResourceKind.codex_thread, "new-child");
-	auto newTid = app.allocateResourceTasks(owner, [ResourceDiscovery(discovered, null, "New child")])[0];
+	auto newTid = app.taskResources.allocate(owner, [ResourceDiscovery(discovered, null, "New child")])[0];
 	assert(app.tasks[newTid].resource == discovered && discovered.id !in session.children);
 	assert(app.tasks[tid].history.isLoaded && app.tasks[tid].history.generation == generation);
 	assert(reads == 1);
@@ -3086,10 +3087,10 @@ unittest
 		subscribers: (int) => cast(WebSocketAdapter[]) null,
 	));
 	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, "cut");
-	auto discovered = app.discoverResourceTasks(owner, [ResourceDiscovery(resource, title: "Backup")],
-		App.ResourceDiscoveryOrigin.live);
+	auto discovered = app.taskResources.discover(owner, [ResourceDiscovery(resource, title: "Backup")],
+		ResourceDiscoveryOrigin.live);
 	assert(discovered.length == 1 && resource in discovered);
-	auto tid = app.resourceTasks[owner][resource];
+	auto tid = app.taskResources.testIndex[owner][resource];
 	auto task = app.lookupTask(tid);
 	app.historyPipeline.ensureHistoryLoaded(tid);
 	assert(task.history.isLoaded && !task.history.hasSessionInit);

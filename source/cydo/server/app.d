@@ -40,6 +40,7 @@ import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
+import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
@@ -62,11 +63,11 @@ import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList,
 	buildWorkspacesList;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
-import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventRetention,
+import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
-import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
+import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, TaskResource, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
@@ -131,8 +132,6 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 import cydo.agent.queue_operation : isQueueOperationType;
-import cydo.agent.session : NativeRunOutcome, NativeRunView;
-import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState;
 import cydo.protocol : RawHistorySource;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange;
@@ -173,10 +172,10 @@ class App
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
 	package(cydo.server) SessionSteering sessionSteering;
+	package(cydo.server) TaskResources taskResources;
 	package(cydo.server) TaskTypeSubscriptions taskTypeSubscriptions;
 	private bool[int] pendingHistoryOperations;
 	package(cydo.server) TaskData[int] tasks;
-	package(cydo.server) int[TaskResource][int] resourceTasks;
 	package(cydo.server) Persistence persistence;
 	package(cydo.server) TaskLifecycle taskLifecycle;
 	package(cydo.server) RuntimeState runtimeState;
@@ -358,6 +357,23 @@ class App
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			failFast: e => failFast(e),
+		));
+		taskResources = new TaskResources(TaskResourcesHost(
+			taskList: taskList,
+			persistence: () => &persistence,
+			historyPipeline: () => historyPipeline,
+			taskSessionRunner: () => taskSessionRunner,
+			getTask: &lookupTask,
+			forEachTask: (scope void delegate(ref TaskData) visit) {
+				foreach (ref td; tasks)
+					visit(td);
+			},
+			putTask: (int tid, TaskData td) { tasks[tid] = move(td); },
+			configureHistoryDriver: &configureHistoryDriver,
+			resolveTaskHistory: &resolveTaskHistory,
+			withMutationTransaction: &withTaskMutationTransaction,
+			broadcastTaskUpdates: &broadcastTaskUpdates,
+			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 		));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
@@ -794,7 +810,7 @@ class App
 		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			liveToolStarted: &liveToolCalls.toolStarted,
 			liveTurnEnded: &liveToolCalls.turnEnded,
-			discoverResources: &discoverFileResources,
+			discoverResources: &taskResources.discoverFromHistory,
 			resourceFeedActivity: &recordResourceFeedActivity,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
@@ -879,8 +895,7 @@ class App
 			publishPauseChange: (int tid) {
 				taskList.broadcastTaskUpdate(tid);
 				scheduleHistoryOperations(tid);
-				if (auto resources = tid in resourceTasks)
-					broadcastTaskUpdates((*resources).values);
+				broadcastTaskUpdates(taskResources.tids(tid));
 			},
 			runtimeBase: runtimeBase,
 			usageSessionStarted: &planUsageService.sessionStarted,
@@ -916,15 +931,15 @@ class App
 				historyPipeline.broadcastTask(tid, ev);
 			},
 			appendTaskEvent: &historyPipeline.appendTaskEvent,
-			discoverResource: &discoverLiveResourceTask,
-			codexRunResources: &codexRunResources,
-			applyNativeRun: &applyNativeRun,
+			discoverResource: &taskResources.discoverLive,
+			codexRunResources: &taskResources.codexRunTids,
+			applyNativeRun: &taskResources.applyNativeRun,
 			resourceHistoryStale: &historyPipeline.resourceHistoryStale,
-			appendResourceRows: &routeResourceMirrorRows,
-			deliverResourceRuns: &deliverResourceRuns,
-			releaseResourceRuns: &releaseResourceRuns,
+			appendResourceRows: &taskResources.routeMirrorRows,
+			deliverResourceRuns: &taskResources.deliverRuns,
+			releaseResourceRuns: &taskResources.releaseRuns,
 			appendResourceEvent: &historyPipeline.appendLive,
-			resourceOwnerBindingChanged: &refreshOwnerResourceHistory,
+			resourceOwnerBindingChanged: &taskResources.refreshOwnerHistory,
 			appendTaskDiagnostic: (int tid, string subject, string body) {
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
@@ -1369,7 +1384,7 @@ class App
 				td2.history.reset(wm);
 			}
 		}
-		initializeLoadedResources();
+		taskResources.initializeLoaded();
 	}
 
 	package(cydo.server) void recoverLastActive()
@@ -2063,13 +2078,7 @@ class App
 		int[] updates = [task.tid];
 		if (agentChanged)
 		{
-			if (auto resources = task.tid in resourceTasks)
-				foreach (resourceTid; *resources)
-				{
-					tasks[resourceTid].agentName = agentName;
-					historyPipeline.resolveResource(resourceTid);
-					updates ~= resourceTid;
-				}
+			updates ~= taskResources.inheritOwnerAgent(task.tid);
 			foreach (tid; updates)
 			{
 				configureHistoryDriver(tasks[tid]);
@@ -3164,7 +3173,7 @@ class App
 
 	package(cydo.server) void deleteWorkflowTask(int tid)
 	{
-		enforce(tid !in resourceTasks, "Task has virtual children");
+		enforce(!taskResources.tids(tid).length, "Task has virtual children");
 		clientHub.unsubscribeAll(tid);
 		workflowTools.onTaskTerminal(tid, true);
 		auto deleted = persistence.deleteTask(tid);
@@ -3849,455 +3858,6 @@ class App
 	package(cydo.server) TaskData* lookupTask(int tid)
 	{
 		return tid in tasks;
-	}
-
-	package(cydo.server) void initializeLoadedResources()
-	{
-		indexLoadedResources();
-		foreach (resources; resourceTasks)
-			foreach (tid; resources)
-				if (!tasks[tid].needsRewindDiscovery())
-					historyPipeline.resolveResource(tid);
-	}
-
-	package(cydo.server) void indexLoadedResources()
-	{
-		foreach (tid, ref task; tasks)
-		{
-			if (!task.resource.isVirtual)
-				continue;
-			enforce(task.agentSessionId.length == 0 && task.worktreeTid == 0,
-				"Virtual task must not own a session or use a worktree");
-			enforce(task.status == TaskStatus.completed || task.status == TaskStatus.failed,
-				"Virtual task requires a terminal persisted status");
-			enforce(task.resource.id.length != 0, "Virtual task requires a native resource id");
-			enforce(task.resource.kind != TaskResourceKind.claude_subagent || task.resourceToolUseId.length > 0,
-				"Claude subagent requires its launch tool-use ID");
-			auto owner = ownerTid(task, &lookupTask);
-			auto resources = &resourceTasks.require(owner);
-			enforce(task.resource !in *resources, "Duplicate virtual task resource");
-			(*resources)[task.resource] = tid;
-			task.agentName = tasks[owner].agentName;
-			configureHistoryDriver(task);
-		}
-	}
-
-	package(cydo.server) enum ResourceDiscoveryOrigin { historyReplay, live }
-
-	package(cydo.server) void discoverFileResources(int owner, ResourceDiscovery[] discoveries)
-	{
-		auto accepted = discoverResourceTasks(owner, discoveries, ResourceDiscoveryOrigin.historyReplay);
-		auto resources = owner in resourceTasks;
-		if (resources is null)
-			return;
-		auto agent = taskSessionRunner.taskAgent(owner);
-		if (agent is null || agent.driver != AgentDriver.claude)
-			return;
-		foreach (resource, tid; *resources)
-			if (resource.kind == TaskResourceKind.claude_pre_undo && resource !in accepted)
-			{
-				tasks[tid].resourceHistoryByteLimit.nullify();
-				tasks[tid].resourceMarkerAbsent = true;
-				historyPipeline.resolveResource(tid);
-			}
-	}
-
-	package(cydo.server) bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
-	{
-		auto accepted = discoverResourceTasks(owner, [discovery], ResourceDiscoveryOrigin.live);
-		auto resolved = discovery.resource in accepted;
-		if (resolved is null)
-			return false;
-		discovery = *resolved;
-		return true;
-	}
-
-	package(cydo.server) ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries,
-		ResourceDiscoveryOrigin origin)
-	{
-		import std.algorithm : canFind;
-		import std.traits : EnumMembers;
-
-		auto indexed = owner in resourceTasks;
-		ResourceDiscovery[TaskResource] candidates;
-		foreach (discovery; discoveries)
-			candidates[discovery.resource] = discovery;
-
-		string checkIdentity(ResourceDiscovery discovery)
-		{
-			auto resource = discovery.resource;
-			if (!resource.isVirtual || !resource.id.length || ![EnumMembers!TaskResourceKind].canFind(resource.kind)
-				|| !discovery.title.length || (resource.kind == TaskResourceKind.claude_subagent && !discovery.toolUseId.length))
-				return "Invalid launch identity.";
-			if (indexed !is null)
-				if (auto tid = resource in *indexed)
-				{
-					auto task = &tasks[*tid];
-					auto identity = resourceIdentity(*task, owner, &lookupTask);
-					if (discovery.parentId != identity.parentId || discovery.toolUseId != identity.toolUseId)
-						return "Launch identity changed.";
-				}
-			return null;
-		}
-
-		bool scanned;
-		string scanError;
-		void scanSidecars()
-		{
-			scanned = true;
-			try
-			{
-				auto resolution = resolveTaskHistory(owner);
-				if (resolution.kind == TaskHistoryResolutionKind.access)
-				{
-					auto access = resolution.requireAccess();
-					foreach (ancestor; access.agent.discoverResources(access, null))
-						if (ancestor.resource !in candidates || !candidates[ancestor.resource].toolUseId.length)
-							candidates[ancestor.resource] = ancestor;
-				}
-			}
-			catch (Exception failure)
-				scanError = failure.msg;
-		}
-
-		ResourceDiscovery[] batch;
-		ResourceDiscovery[TaskResource] accepted;
-		foreach (discovery; discoveries)
-		{
-			if (discovery.resource in accepted)
-				continue;
-			auto current = discovery;
-			auto scanClaudeSidecars = origin == ResourceDiscoveryOrigin.live
-				&& current.resource.kind == TaskResourceKind.claude_subagent;
-			if (scanClaudeSidecars && !current.toolUseId.length)
-			{
-				if (!scanned)
-					scanSidecars();
-				auto identity = candidates[current.resource];
-				if (!identity.toolUseId.length)
-				{
-					reportResourceDiscoveryFailure(owner, discovery,
-						scanError is null ? "Could not resolve launch metadata." : scanError, origin);
-					continue;
-				}
-				current.title = identity.title;
-				current.parentId = identity.parentId;
-				current.toolUseId = identity.toolUseId;
-				candidates[current.resource] = current;
-			}
-			ResourceDiscovery[] chain;
-			bool[TaskResource] seen;
-			string error;
-			while (true)
-			{
-				if ((error = checkIdentity(current)) !is null)
-					break;
-				chain ~= current;
-				if (current.parentId is null)
-					break;
-				seen[current.resource] = true;
-				auto parent = TaskResource(current.resource.kind, current.parentId);
-				if ((indexed !is null && parent in *indexed) || parent in accepted)
-					break;
-				if (parent in seen)
-				{
-					error = "Cycle in resource discoveries.";
-					break;
-				}
-				if (scanClaudeSidecars && parent !in candidates && !scanned)
-					scanSidecars();
-				auto ancestor = parent in candidates;
-				if (ancestor is null)
-				{
-					error = scanClaudeSidecars && scanError !is null
-						? scanError : "Could not resolve ancestor " ~ parent.id ~ ".";
-					break;
-				}
-				current = *ancestor;
-			}
-			if (error !is null)
-			{
-				reportResourceDiscoveryFailure(owner, discovery, error, origin);
-				continue;
-			}
-			foreach (entry; chain)
-			{
-				accepted[entry.resource] = entry;
-				batch ~= entry;
-			}
-		}
-		if (batch.length)
-			allocateResourceTasks(owner, batch);
-		return accepted;
-	}
-
-	private void reportResourceDiscoveryFailure(int owner, ResourceDiscovery discovery, string detail,
-		ResourceDiscoveryOrigin origin)
-	{
-		auto subject = TaskSessionRunner.resourceKindSubject(discovery.resource.kind);
-		auto message = makeTaskDiagnosticEventJson(subject ~ " discovery failed",
-			discovery.resource.id ~ ": " ~ detail);
-		auto retention = origin == ResourceDiscoveryOrigin.live
-			? HistoryEventRetention.task : HistoryEventRetention.generation;
-		reportResourceDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource), retention);
-	}
-
-	private void reportResourceDiagnostic(int owner, TaskResource resource, TranslatedEvent event,
-		HistoryEventRetention retention)
-	{
-		auto resources = owner in resourceTasks;
-		auto tid = resources is null ? null : resource in *resources;
-		if (tid is null)
-		{
-			if (taskSessionRunner.noteUnmappedResourceViolation(owner, resource))
-				historyPipeline.appendAndBroadcastTaskEvent(owner, event, retention: retention);
-		}
-		else if (auto scopeToken = taskSessionRunner.resourceDiagnosticScope(owner, resource))
-			historyPipeline.retainResourceDiagnostic(*tid, scopeToken, event);
-	}
-
-	package(cydo.server) int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
-	{
-		import std.datetime : Clock;
-		import std.traits : EnumMembers;
-		import std.algorithm : canFind;
-
-		auto ownerTask = enforce(owner in tasks, "Resource owner does not exist");
-		enforce(!ownerTask.resource.isVirtual && ownerTask.status != TaskStatus.importable,
-			"Resource owner must be a durable whole-session task");
-		enforce(taskSessionRunner.nativeSessionIdForOwnership(*ownerTask).length > 0,
-			"Resource owner must have a native session ID");
-		ResourceDiscovery[TaskResource] discoveries;
-		foreach (ref discovery; batch)
-		{
-			enforce(discovery.resource.isVirtual && discovery.resource.id.length != 0
-				&& [EnumMembers!TaskResourceKind].canFind(discovery.resource.kind),
-				"Discovery requires a kind and durable native id");
-			enforce(discovery.title.length > 0, "Resource discovery requires a title");
-			enforce(discovery.resource.kind != TaskResourceKind.claude_subagent || discovery.toolUseId.length > 0,
-				"Claude subagent requires its launch tool-use ID");
-			enforce(discovery.resource !in discoveries, "Duplicate resource discovery in batch");
-			discoveries[discovery.resource] = discovery;
-		}
-
-		auto indexedResources = owner in resourceTasks;
-		int* indexed(TaskResource resource)
-		{
-			return indexedResources is null ? null : resource in *indexedResources;
-		}
-
-		bool[TaskResource] visiting;
-		bool[TaskResource] validated;
-		TaskResource[] ordered;
-		void validate(TaskResource resource)
-		{
-			if (resource in validated)
-				return;
-			enforce(resource !in visiting, "Cycle in resource discoveries");
-			visiting[resource] = true;
-			auto discovery = discoveries[resource];
-			int parent = owner;
-			if (discovery.parentId !is null)
-			{
-				auto parentResource = TaskResource(resource.kind, discovery.parentId);
-				if (auto parentTid = indexed(parentResource))
-					parent = *parentTid;
-				else
-				{
-					enforce(parentResource in discoveries, "Missing parent resource discovery");
-					validate(parentResource);
-					parent = 0;
-				}
-			}
-			if (auto resourceTid = indexed(resource))
-			{
-				auto existing = &tasks[*resourceTid];
-				enforce(parent != 0 && existing.parentTid == parent, "Virtual task parent changed");
-				enforce(existing.resourceToolUseId == discovery.toolUseId, "Virtual task launch tool-use ID changed");
-			}
-			visiting.remove(resource);
-			validated[resource] = true;
-			ordered ~= resource;
-		}
-		foreach (ref discovery; batch)
-			validate(discovery.resource);
-		if (!ordered.length)
-			return null;
-
-		struct AppliedResource
-		{
-			int tid;
-			int parent;
-			TaskStatus status;
-			string relation;
-			bool created;
-			HistoryEventPipeline.ResourceRunUpdate run;
-		}
-
-		AppliedResource[TaskResource] applied;
-		withTaskMutationTransaction({
-			foreach (resource; ordered)
-			{
-				auto discovery = discoveries[resource];
-				int parent = owner;
-				if (discovery.parentId !is null)
-				{
-					auto parentResource = TaskResource(resource.kind, discovery.parentId);
-					if (auto parentTid = indexed(parentResource))
-						parent = *parentTid;
-					else
-						parent = applied[parentResource].tid;
-				}
-				auto existingTid = indexed(resource);
-				HistoryEventPipeline.ResourceRunUpdate run;
-				if (resource.kind == TaskResourceKind.codex_thread)
-					assert(discovery.runState == ResourceRunState.unknown);
-				else
-					run = historyPipeline.prepareResourceRun(
-						existingTid is null ? null : &tasks[*existingTid], discovery);
-				auto status = run.state == ResourceRunState.failed
-					? TaskStatus.failed : TaskStatus.completed;
-				if (existingTid !is null)
-				{
-					auto existingStatus = tasks[*existingTid].status;
-					if (run.state != ResourceRunState.finished
-						&& run.state != ResourceRunState.failed)
-						status = existingStatus;
-					if (existingStatus != status)
-						persistence.setStatus(*existingTid, status);
-					applied[resource] = AppliedResource(*existingTid, parent, status, run: run);
-				}
-				else
-				{
-					auto relation = resource.kind == TaskResourceKind.claude_pre_undo
-						? "undo-backup" : "native-subagent";
-					auto tid = persistence.allocateResourceTask(owner, parent, resource.kind, resource.id,
-						relation, discovery.title, status, discovery.toolUseId);
-					applied[resource] = AppliedResource(tid, parent, status, relation, true, run);
-				}
-			}
-		});
-
-		auto resources = &resourceTasks.require(owner);
-		int[] updates;
-		foreach (resource; ordered)
-		{
-			auto discovery = discoveries[resource];
-			auto row = applied[resource];
-			auto tid = row.tid;
-			if (row.created)
-			{
-				auto task = TaskData(tid, ownerTask.workspace, ownerTask.projectPath);
-				task.agentName = ownerTask.agentName;
-				task.parentTid = row.parent;
-				task.resource = resource;
-				task.resourceToolUseId = discovery.toolUseId;
-				task.relationType = row.relation;
-				task.title = discovery.title;
-				task.titleGenDone = true;
-				task.createdAt = task.lastActive = Clock.currStdTime;
-				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid), ProcessState.Dead);
-				configureHistoryDriver(task);
-				tasks[tid] = move(task);
-				(*resources)[resource] = tid;
-			}
-
-			auto task = &tasks[tid];
-			task.status = row.status;
-			task.resourceDirectInput = discovery.directInput;
-			task.resourceHistoryByteLimit = discovery.historyByteLimit;
-			task.resourceMarkerAbsent = false;
-			if (resource.kind != TaskResourceKind.codex_thread)
-				historyPipeline.applyResourceRun(tid, row.run);
-			else if (row.created)
-				taskSessionRunner.associateResource(owner, tid);
-
-			updates ~= tid;
-		}
-
-		int[] tids;
-		foreach (ref discovery; batch)
-			tids ~= (*resources)[discovery.resource];
-		foreach (tid; updates)
-			if (taskSessionRunner.attachResourceRoute(owner, tid))
-				historyPipeline.resourceRouteAttached(tid);
-		foreach (tid; updates)
-			historyPipeline.resolveResource(tid);
-		broadcastTaskUpdates(updates);
-		return tids;
-	}
-
-	package(cydo.server) int[] codexRunResources(int owner)
-	{
-		int[] tids;
-		if (auto resources = owner in resourceTasks)
-			foreach (resource, tid; *resources)
-				if (resource.kind == TaskResourceKind.codex_thread)
-					tids ~= tid;
-		return tids;
-	}
-
-	package(cydo.server) void applyNativeRun(int tid, NativeRunView view)
-	{
-		auto task = &tasks[tid];
-		assert(task.resource.kind == TaskResourceKind.codex_thread);
-		if (task.resourceNativeRun == view)
-			return;
-		task.resourceNativeRun = view;
-		if (!view.running && view.outcome != NativeRunOutcome.none)
-		{
-			auto status = view.outcome == NativeRunOutcome.failed ? TaskStatus.failed : TaskStatus.completed;
-			if (task.status != status)
-			{
-				persistence.setStatus(tid, status);
-				task.status = status;
-			}
-		}
-		taskList.broadcastTaskUpdate(tid);
-	}
-
-	package(cydo.server) void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
-	{
-		if (!rows.length)
-			return;
-		auto resources = owner in resourceTasks;
-		auto tid = resources is null ? null : resource in *resources;
-		if (tid !is null)
-		{
-			assert(tasks[*tid].resource == resource);
-			if (historyPipeline.appendResourceRows(*tid, rows))
-				return;
-		}
-		auto message = makeTaskDiagnosticEventJson("Claude subagent mirror rows dropped",
-			"Subagent " ~ resource.id ~ " sent transcript rows outside a live run.");
-		reportResourceDiagnostic(owner, resource, TranslatedEvent(message, rows[0]), HistoryEventRetention.task);
-	}
-
-	package(cydo.server) void deliverResourceRuns(int owner)
-	{
-		if (auto resources = owner in resourceTasks)
-			foreach (resource, tid; *resources)
-				if (resource.kind != TaskResourceKind.codex_thread)
-					historyPipeline.deliverResourceRun(tid);
-	}
-
-	package(cydo.server) void releaseResourceRuns(int owner)
-	{
-		if (auto resources = owner in resourceTasks)
-			foreach (resource, tid; *resources)
-				if (resource.kind != TaskResourceKind.codex_thread)
-					historyPipeline.releaseResourceRun(tid);
-	}
-
-	package(cydo.server) void refreshOwnerResourceHistory(int owner)
-	{
-		if (auto resources = owner in resourceTasks)
-		{
-			auto tids = (*resources).values;
-			foreach (tid; tids)
-				historyPipeline.resolveResource(tid);
-			broadcastTaskUpdates(tids);
-		}
 	}
 
 	package(cydo.server) void recordResourceFeedActivity(int tid)
@@ -5025,10 +4585,7 @@ class App
 		derivedTextJobs.invalidateSuggestions(tid);
 		clientHub.broadcast(toJson(TaskReloadMessage("task_reload", tid, reason,
 			undoAnchor)));
-		if (auto resources = tid in resourceTasks)
-			foreach (resource, child; *resources)
-				if (resource.kind == TaskResourceKind.claude_pre_undo)
-					historyPipeline.resolveResource(child, invalidate: true);
+		taskResources.invalidatePreUndoViews(tid);
 	}
 
 	package(cydo.server) string makeTaskDiagnosticEventJson(string subject, string body)

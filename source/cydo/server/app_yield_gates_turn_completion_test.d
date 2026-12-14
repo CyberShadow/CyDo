@@ -109,6 +109,7 @@ import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
+import cydo.server.task_resources : ResourceDiscoveryOrigin;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
@@ -1026,7 +1027,7 @@ unittest
 	auto app = makeResourceTestApp(scratch.path);
 	auto claude = new ClaudeCodeAgent;
 	auto owner = createResourceTestOwner(app);
-	auto tid = app.allocateResourceTasks(owner, [
+	auto tid = app.taskResources.allocate(owner, [
 		ResourceDiscovery(TaskResource(TaskResourceKind.claude_pre_undo, "cut"), title: "Pre-undo"),
 	])[0];
 	AgentConfig claudeConfig;
@@ -1090,7 +1091,7 @@ unittest
 		"parent", "Child");
 	auto parent = claudeResourceDiscovery("parent",
 		title: "Parent");
-	auto tids = app.allocateResourceTasks(owner, [child, parent]);
+	auto tids = app.taskResources.allocate(owner, [child, parent]);
 	assert(tids.length == 2 && tids[0] != tids[1]);
 	auto rows = app.persistence.loadTasks();
 	assert(rows.length == 3);
@@ -1105,10 +1106,10 @@ unittest
 
 	import std.exception : collectException;
 	child.toolUseId = "another-call";
-	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	auto error = collectException(app.taskResources.allocate(owner, [child]));
 	assert(error !is null && error.msg == "Virtual task launch tool-use ID changed");
 	child.toolUseId = null;
-	error = collectException(app.allocateResourceTasks(owner, [child]));
+	error = collectException(app.taskResources.allocate(owner, [child]));
 	assert(error !is null && error.msg == "Claude subagent requires its launch tool-use ID");
 }
 
@@ -1122,7 +1123,7 @@ unittest
 	auto owner = createResourceTestOwner(app);
 	auto child = claudeResourceDiscovery("child",
 		"missing", "Child");
-	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	auto error = collectException(app.taskResources.allocate(owner, [child]));
 	assert(error !is null && error.msg == "Missing parent resource discovery");
 	assert(app.persistence.loadTasks().length == 1);
 }
@@ -1144,9 +1145,9 @@ unittest
 	{
 		return claudeResourceDiscovery(id, parent, title, state);
 	}
-	auto existing = app.allocateResourceTasks(owner, [discovery("parent", "Parent"), discovery("existing", "Existing")])[1];
+	auto existing = app.taskResources.allocate(owner, [discovery("parent", "Parent"), discovery("existing", "Existing")])[1];
 	auto before = socket.sent.length;
-	auto index = app.resourceTasks[owner].dup;
+	auto index = app.taskResources.testIndex[owner].dup;
 	auto valid = discovery("valid", "Valid");
 	auto bad = discovery("bad", "Bad", "absent");
 	auto moved = discovery("existing", "Existing", "parent", ResourceRunState.failed);
@@ -1154,12 +1155,12 @@ unittest
 	auto untitled = discovery("untitled");
 	void reject(ResourceDiscovery[] batch, string message)
 	{
-		auto error = collectException(app.allocateResourceTasks(owner, batch));
+		auto error = collectException(app.taskResources.allocate(owner, batch));
 		assert(error !is null && error.msg.canFind(message));
 		auto rows = app.persistence.loadTasks();
 		assert(rows.length == 3 && rows.find!(row => row.tid == existing)[0].status == "completed");
 		assert(app.tasks.length == 3 && app.tasks[existing].status == TaskStatus.completed);
-		assert(app.resourceTasks[owner] == index && socket.sent.length == before);
+		assert(app.taskResources.testIndex[owner] == index && socket.sent.length == before);
 	}
 	reject([valid, bad], "Missing parent resource discovery");
 	reject([bad, valid], "Missing parent resource discovery");
@@ -1170,7 +1171,7 @@ unittest
 	app.persistence.db.db.exec("CREATE TRIGGER reject_resource BEFORE INSERT ON tasks "
 		~ "WHEN NEW.resource_id = 'blocked' BEGIN SELECT RAISE(ABORT, 'blocked resource'); END;");
 	reject([updated, valid, discovery("blocked", "Blocked")], "blocked resource");
-	assert(app.allocateResourceTasks(owner, [updated, valid]).length == 2);
+	assert(app.taskResources.allocate(owner, [updated, valid]).length == 2);
 }
 
 @("Resource reallocation rejects a changed parent")
@@ -1185,9 +1186,9 @@ unittest
 		title: "Parent");
 	auto child = claudeResourceDiscovery("child",
 		title: "Child");
-	auto tids = app.allocateResourceTasks(owner, [parent, child]);
+	auto tids = app.taskResources.allocate(owner, [parent, child]);
 	child.parentId = parent.resource.id;
-	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	auto error = collectException(app.taskResources.allocate(owner, [child]));
 	assert(error !is null && error.msg == "Virtual task parent changed");
 	assert(app.tasks[tids[1]].parentTid == owner);
 	assert(app.persistence.loadTasks().length == 3);
@@ -1206,7 +1207,7 @@ unittest
 	));
 	auto owner = app.createTask("local", "/repo");
 	auto discovery = claudeResourceDiscovery("child", title: "Child");
-	auto error = collectException(app.allocateResourceTasks(owner, [discovery]));
+	auto error = collectException(app.taskResources.allocate(owner, [discovery]));
 	assert(error !is null && error.msg == "Resource owner must have a native session ID");
 	assert(app.persistence.loadTasks().length == 1);
 
@@ -1220,7 +1221,7 @@ unittest
 		task.resource.kind = kind;
 		app.tasks[tid] = move(task);
 	}
-	app.indexLoadedResources();
+	app.taskResources.indexLoaded();
 
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -1232,9 +1233,9 @@ unittest
 	error = collectException(app.persistence.deleteTask(owner));
 	assert(error !is null && error.msg == "Task has virtual children");
 	assert(app.persistence.loadTasks().length == 3);
-	app.resourceTasks = null;
-	app.indexLoadedResources();
-	assert(app.resourceTasks[owner].length == 2);
+	app.taskResources.testIndex = null;
+	app.taskResources.indexLoaded();
+	assert(app.taskResources.testIndex[owner].length == 2);
 }
 
 @("Loaded virtual resources require a valid chain to a whole-session owner")
@@ -1246,19 +1247,19 @@ unittest
 	auto app = new App(configScratch.path);
 	app.tasks[1] = TaskData(1, "local", "/repo");
 	app.tasks[2] = loadedResource(2, 0, "child");
-	auto error = collectException(app.indexLoadedResources());
+	auto error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Virtual task requires a parent");
 
 	app.tasks[2].parentTid = 3;
-	error = collectException(app.indexLoadedResources());
+	error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Virtual task parent does not exist");
 
 	app.tasks[3] = loadedResource(3, 2, "parent");
-	error = collectException(app.indexLoadedResources());
+	error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Cycle in virtual task parent chain");
 
 	app.tasks[3].parentTid = 1;
-	app.indexLoadedResources();
+	app.taskResources.indexLoaded();
 }
 
 @("Loaded resource identities must be unique across branches of an owner")
@@ -1272,7 +1273,7 @@ unittest
 	app.tasks[2] = loadedResource(2, 1, "parent");
 	app.tasks[3] = loadedResource(3, 1, "repeated");
 	app.tasks[4] = loadedResource(4, 2, "repeated");
-	auto error = collectException(app.indexLoadedResources());
+	auto error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Duplicate virtual task resource");
 }
 
@@ -1287,12 +1288,12 @@ unittest
 	app.tasks[2] = loadedResource(2, 1, "child");
 
 	app.tasks[2].agentSessionId = "native-session";
-	auto error = collectException(app.indexLoadedResources());
+	auto error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Virtual task must not own a session or use a worktree");
 
 	app.tasks[2].agentSessionId = "";
 	app.tasks[2].worktreeTid = 1;
-	error = collectException(app.indexLoadedResources());
+	error = collectException(app.taskResources.indexLoaded());
 	assert(error !is null && error.msg == "Virtual task must not own a session or use a worktree");
 }
 
@@ -1307,7 +1308,7 @@ unittest
 	auto discovery = claudeResourceDiscovery("child",
 		title: "Child", runState: ResourceRunState.running);
 	discovery.runId = "child-run";
-	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
 	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init);
 	assert(entry.status == "active" && entry.isProcessing);
@@ -1356,7 +1357,7 @@ unittest
 	auto pooledOwner = createResourceTestOwner(app);
 	auto reader = new CodexChildRouteFixture("reader");
 	reader.status(resource.id, "active");
-	auto pooledTid = app.allocateResourceTasks(pooledOwner, [discovery])[0];
+	auto pooledTid = app.taskResources.allocate(pooledOwner, [discovery])[0];
 	assert(!app.tasks[pooledTid].isRunning(false));
 	app.archiveManager.handleSetArchived(null, pooledTid, true);
 	drainNextTicks();
@@ -1365,7 +1366,7 @@ unittest
 	plans = null;
 
 	auto claudeOwner = createResourceTestOwner(app);
-	auto claudeTid = app.allocateResourceTasks(claudeOwner, [
+	auto claudeTid = app.taskResources.allocate(claudeOwner, [
 		ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "claude-child"),
 			title: "Claude Child", runState: ResourceRunState.running, toolUseId: "tool", runId: "run")
 	])[0];
@@ -1374,7 +1375,7 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
 		NativeHistoryProfile(AgentDriver.codex));
 	f.status(resource.id, "active");
-	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto entry = buildTaskEntry(app.tasks[tid], 0, false, false, app.tasks[tid].projectPath, f.agent, "", false, 0, app.currentTaskCapabilities(app.tasks[tid]));
 	assert(entry.status == "active" && entry.isProcessing && !entry.capabilities.fork);
 	foreach (target; [claudeTid, claudeOwner, tid, owner])
@@ -1391,7 +1392,7 @@ unittest
 	assert(writes.length == 0 && plans.length == 0);
 
 	reader.status(resource.id, "idle");
-	assert(app.allocateResourceTasks(owner, [discovery]) == [tid]);
+	assert(app.taskResources.allocate(owner, [discovery]) == [tid]);
 	assert(app.tasks[tid].isRunning(false));
 	f.status(resource.id, "systemError");
 	assert(!app.tasks[tid].isRunning(false) && app.tasks[tid].status == TaskStatus.failed);
@@ -1423,7 +1424,7 @@ unittest
 	auto app = makeResourceTestApp(scratch.path);
 	auto owner = createResourceTestOwner(app);
 	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
-	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(resource, null, "Child")])[0];
+	auto tid = app.taskResources.allocate(owner, [ResourceDiscovery(resource, null, "Child")])[0];
 	auto first = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	auto second = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
 	auto profile = NativeHistoryProfile(AgentDriver.codex);
@@ -1512,7 +1513,7 @@ unittest
 	assert(plans.length == 0);
 	auto discovery = claudeResourceDiscovery("child",
 		title: "Child", runState: ResourceRunState.missing);
-	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
 	assert(task.agentSessionId.length == 0 && task.worktreeTid == 0);
 
@@ -1585,7 +1586,7 @@ unittest
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
-	bool discover(ref ResourceDiscovery discovery) { return app.discoverLiveResourceTask(owner, discovery); }
+	bool discover(ref ResourceDiscovery discovery) { return app.taskResources.discoverLive(owner, discovery); }
 	session.onResourceDiscovered = &discover;
 
 	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
@@ -1597,10 +1598,10 @@ unittest
 	enum capture = import("claude-virtual/nested-revival-lifecycle.jsonl");
 	auto frames = capture.jsonlRows.array;
 	auto originalLength = app.tasks[owner].history.length;
-	assert(owner !in app.resourceTasks);
+	assert(owner !in app.taskResources.testIndex);
 	session.translateTestLine(frames[3]);
 	session.translateTestLine(frames[$ - 1]);
-	assert(owner !in app.resourceTasks);
+	assert(owner !in app.taskResources.testIndex);
 	assert(app.tasks[owner].history.length == originalLength + 1);
 	@JSONPartial static struct MirrorProbe { JSONFragment[] entries; }
 	assert(app.tasks[owner].history.rawAt(originalLength)
@@ -1614,7 +1615,7 @@ unittest
 	session.onResourceDiscovered = &discover;
 	foreach (line; frames[3 .. $])
 		session.translateTestLine(line);
-	auto resources = app.resourceTasks[owner];
+	auto resources = app.taskResources.testIndex[owner];
 	assert(resources.length == 2);
 	auto parent = resources[TaskResource(TaskResourceKind.claude_subagent, parentId)];
 	auto child = resources[TaskResource(TaskResourceKind.claude_subagent, childId)];
@@ -1626,9 +1627,9 @@ unittest
 	write(buildPath(sidecarPath, "agent-sibling.meta.json"),
 		`{"description":"Sibling","agentType":"general-purpose","toolUseId":"sibling-launch"}`);
 	auto access = app.resolveTaskHistory(owner).requireAccess();
-	app.discoverResourceTasks(owner, access.agent.discoverResources(access, null),
-		App.ResourceDiscoveryOrigin.historyReplay);
-	resources = app.resourceTasks[owner];
+	app.taskResources.discover(owner, access.agent.discoverResources(access, null),
+		ResourceDiscoveryOrigin.historyReplay);
+	resources = app.taskResources.testIndex[owner];
 	assert(resources.length == 3);
 	auto sibling = resources[TaskResource(TaskResourceKind.claude_subagent, "sibling")];
 	assert(app.tasks[sibling].parentTid == owner);
@@ -1699,11 +1700,11 @@ unittest
 
 		auto session = new ClaudeCodeSession(SessionConfig.init, start.session_id);
 		session.onResourceDiscovered = (ref ResourceDiscovery discovery) =>
-			app.discoverLiveResourceTask(owner, discovery);
+			app.taskResources.discoverLive(owner, discovery);
 		JSONValue[] routed;
 		session.onResourceRows = (TaskResource target, string[] rows) {
-			assert(target == resource && owner in app.resourceTasks);
-			auto resources = app.resourceTasks[owner];
+			assert(target == resource && owner in app.taskResources.testIndex);
+			auto resources = app.taskResources.testIndex[owner];
 			auto child = resources[resource];
 			assert(app.tasks[child].parentTid == resources[ancestor]);
 			assert(app.tasks[child].resourceToolUseId == "toolu_mock_00002");
@@ -1714,7 +1715,7 @@ unittest
 		auto originalLength = app.tasks[owner].history.length;
 		session.translateTestLine(frames[0]);
 		session.translateTestLine(frames[1]);
-		assert(owner !in app.resourceTasks && !routed.length);
+		assert(owner !in app.taskResources.testIndex && !routed.length);
 		if (mode == "metadata")
 		{
 			session.translateTestLine(frames[2]);
@@ -1731,11 +1732,11 @@ unittest
 			if (mode == "sidecar")
 			{
 				assert(routed == beforeMetadata);
-				assert(app.tasks[app.resourceTasks[owner][resource]].resourceRunState == ResourceRunState.finished);
+				assert(app.tasks[app.taskResources.testIndex[owner][resource]].resourceRunState == ResourceRunState.finished);
 			}
 			else
 			{
-				assert(!routed.length && owner !in app.resourceTasks);
+				assert(!routed.length && owner !in app.taskResources.testIndex);
 				assert(app.tasks[owner].history.length == originalLength + 1);
 				assert(parseJSON(app.tasks[owner].history.rawAt(originalLength)) == beforeMetadata[0]);
 			}
@@ -1784,7 +1785,7 @@ unittest
 	auto task = loadedResource(tid, owner, "before-undo");
 	task.resource.kind = TaskResourceKind.claude_subagent;
 	task.agentName = "claude";
-	app.resourceTasks[owner] = [task.resource: tid];
+	app.taskResources.testIndex[owner] = [task.resource: tid];
 	app.tasks[tid] = move(task);
 
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -1953,8 +1954,8 @@ unittest
 			taskTypeCatalog: app.taskTypeCatalog,
 			closeToolCalls: (int) {},
 			shuttingDown: () => false,
-			resourceOwnerBindingChanged: &app.refreshOwnerResourceHistory,
-			releaseResourceRuns: &app.releaseResourceRuns,
+			resourceOwnerBindingChanged: &app.taskResources.refreshOwnerHistory,
+			releaseResourceRuns: &app.taskResources.releaseRuns,
 			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			broadcastHistoryOperations: (int) {},
 		));
@@ -2006,7 +2007,7 @@ unittest
 			discovery.runState = ResourceRunState.running;
 			discovery.runId = "exit-run";
 		}
-		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+		auto tid = app.taskResources.allocate(owner, [discovery])[0];
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing
 			== app.tasks[tid].resourceMissing);
 		import std.algorithm : count;
@@ -2055,15 +2056,15 @@ unittest
 			request(0);
 			assert(app.tasks[tid].resourceMissing);
 			discovery.runState = ResourceRunState.finished;
-			app.allocateResourceTasks(owner, [discovery]);
+			app.taskResources.allocate(owner, [discovery]);
 			request(1);
 			discovery.runState = ResourceRunState.missing;
-			app.allocateResourceTasks(owner, [discovery]);
+			app.taskResources.allocate(owner, [discovery]);
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
 			request(0);
 			discovery.runState = ResourceRunState.running;
 			discovery.runId = "child-run";
-			app.allocateResourceTasks(owner, [discovery]);
+			app.taskResources.allocate(owner, [discovery]);
 			request(1);
 			assert(!app.tasks[tid].resourceMissing);
 		}
@@ -2166,7 +2167,7 @@ unittest
 			assertDiagnostic();
 			assert(app.tasks[tid].history.generation == generation);
 			discovery.runState = ResourceRunState.finished;
-			assert(app.allocateResourceTasks(owner, [discovery])[0] == tid);
+			assert(app.taskResources.allocate(owner, [discovery])[0] == tid);
 			request(1);
 			assert(app.tasks[tid].history.rawAt(0) == live);
 			assert(app.tasks[tid].history.generation != generation);
@@ -2199,8 +2200,8 @@ unittest
 			assert(row.tid == tid && row.resourceId == discovery.resource.id);
 			auto restored = loadedResource(tid, row.parentTid, row.resourceId);
 			app.tasks[tid] = move(restored);
-			app.resourceTasks = null;
-			app.initializeLoadedResources();
+			app.taskResources.testIndex = null;
+			app.taskResources.initializeLoaded();
 			auto packets = app.taskList.buildCurrentTasksListPackets(fixture.socket);
 			assert(app.tasks[tid].resourceMissing);
 			assert(packets[].any!(packet => jsonParse!TasksListMessage(packet).tasks.any!(entry =>
@@ -2322,18 +2323,18 @@ unittest
 			nested.runId = "nested-run";
 			discovery.runState = ResourceRunState.running;
 			discovery.runId = "child-run";
-			auto ids = app.allocateResourceTasks(owner, [discovery, nested]);
+			auto ids = app.taskResources.allocate(owner, [discovery, nested]);
 			auto grandchild = ids[1];
 			assert(ids[0] == tid && app.tasks[grandchild].parentTid == tid);
 			app.historyPipeline.ensureHistoryLoaded(tid);
 			app.historyPipeline.ensureHistoryLoaded(grandchild);
 			discovery.runState = ResourceRunState.finished;
-			app.allocateResourceTasks(owner, [discovery]);
+			app.taskResources.allocate(owner, [discovery]);
 			app.historyPipeline.ensureHistoryLoaded(tid);
 			assert(app.tasks[tid].history.length == 1 && app.tasks[grandchild].history.length == 1);
-			app.deliverResourceRuns(owner);
+			app.taskResources.deliverRuns(owner);
 			assert(app.tasks[tid].history.length == 2 && app.tasks[grandchild].history.length == 1);
-			app.releaseResourceRuns(owner);
+			app.taskResources.releaseRuns(owner);
 			assert(app.tasks[tid].history.length == 2 && app.tasks[grandchild].history.length == 2);
 		}
 		else if (scenario == "run state authority")
@@ -2345,7 +2346,7 @@ unittest
 			{
 				discovery.runState = state;
 				discovery.runId = runId;
-				assert(app.allocateResourceTasks(owner, [discovery])[0] == tid);
+				assert(app.taskResources.allocate(owner, [discovery])[0] == tid);
 				assert(app.tasks[tid].resourceRunState == expected);
 				auto entry = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 				assert(entry.tid == tid && entry.isProcessing == (expected == ResourceRunState.running));
@@ -2356,7 +2357,7 @@ unittest
 				submitRun(running, "first", running);
 				submitRun(finished, "first", finished);
 				submitRun(running, "first", finished);
-				app.deliverResourceRuns(owner);
+				app.taskResources.deliverRuns(owner);
 				submitRun(running, "first", finished);
 				submitRun(running, "revival", running);
 				submitRun(running, "first", running);
@@ -2364,7 +2365,7 @@ unittest
 				submitRun(finished, null, running);
 				submitRun(failed, null, running);
 				submitRun(finished, "revival", finished);
-				app.deliverResourceRuns(owner);
+				app.taskResources.deliverRuns(owner);
 				submitRun(running, "first", finished);
 			}
 
@@ -2373,13 +2374,13 @@ unittest
 			enum capture = import("claude-virtual/nested-revival-lifecycle.jsonl");
 			enum nativeAgentId = "a3663792fbd53334f";
 			enum nativeParentId = "a1d9b13e52d65fce9";
-			app.allocateResourceTasks(owner, [claudeResourceDiscovery(nativeParentId, title: "Parent")]);
+			app.taskResources.allocate(owner, [claudeResourceDiscovery(nativeParentId, title: "Parent")]);
 			auto session = new ClaudeCodeSession(SessionConfig.init, "a2da1062-38b2-432a-8b54-f39ce9259971");
 			int[] observedTasks;
 			session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
 				if (!discovery.toolUseId.length)
 					return false;
-				observedTasks ~= app.allocateResourceTasks(owner, [discovery]);
+				observedTasks ~= app.taskResources.allocate(owner, [discovery]);
 				return true;
 			};
 			auto frames = capture.jsonlRows.array;
@@ -2387,7 +2388,7 @@ unittest
 				session.translateTestLine(line);
 			assert(observedTasks.length == 2);
 			auto nativeTid = observedTasks[0];
-			app.deliverResourceRuns(owner);
+			app.taskResources.deliverRuns(owner);
 			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
 			session.translateTestLine(frames[3]);
 			assert(observedTasks.length == 3);
@@ -2401,7 +2402,7 @@ unittest
 			assert(app.tasks[nativeTid].resource.id == nativeAgentId);
 			assert(app.tasks[nativeTid].resourceRunState == ResourceRunState.finished);
 			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
-			app.deliverResourceRuns(owner);
+			app.taskResources.deliverRuns(owner);
 			assert(!app.tasks[nativeTid].history.resourceTail.holds);
 		}
 		else if (scenario == "diagnostic unavailable" || scenario == "diagnostic reset")
@@ -2412,7 +2413,7 @@ unittest
 			auto resolution = app.historyPipeline.resolveResource(tid);
 			assert(resolution.kind == (scenario == "diagnostic unavailable"
 				? TaskHistoryResolutionKind.unavailable : TaskHistoryResolutionKind.access));
-			app.routeResourceMirrorRows(owner, discovery.resource, [live]);
+			app.taskResources.routeMirrorRows(owner, discovery.resource, [live]);
 			assert(!app.tasks[tid].history.isLoaded);
 			if (scenario == "diagnostic unavailable")
 			{
@@ -2421,7 +2422,7 @@ unittest
 				agent.duringPath = null;
 			}
 			app.historyPipeline.resolveResource(tid, invalidate: true);
-			app.routeResourceMirrorRows(owner, discovery.resource, [prefix]);
+			app.taskResources.routeMirrorRows(owner, discovery.resource, [prefix]);
 			request(2);
 			auto history = &app.tasks[tid].history;
 			@JSONPartial static struct DiagnosticProbe { string type; string subject; }
@@ -2440,8 +2441,8 @@ unittest
 			auto taskCount = app.tasks.length;
 			foreach (_; 0 .. 2)
 			{
-				app.routeResourceMirrorRows(owner, missing, [live, prefix]);
-				app.routeResourceMirrorRows(owner, discovery.resource, [live, prefix]);
+				app.taskResources.routeMirrorRows(owner, missing, [live, prefix]);
+				app.taskResources.routeMirrorRows(owner, discovery.resource, [live, prefix]);
 			}
 			assert(app.tasks.length == taskCount && fixture.session.alive);
 			assert(app.tasks[owner].history.length == ownerHistory + 1);
@@ -2487,7 +2488,7 @@ unittest
 			write(path, prefix ~ "\n");
 			discovery.runState = ResourceRunState.finished;
 			auto start = fixture.socket.sent.length;
-			assert(app.allocateResourceTasks(owner, [discovery])[0] == tid);
+			assert(app.taskResources.allocate(owner, [discovery])[0] == tid);
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			assert(!app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
@@ -2524,7 +2525,7 @@ unittest
 	assert(markers.length == cuts.length);
 	app.tasks[owner].history.reset(Watermark.atBytes(capture.length));
 	app.historyPipeline.ensureHistoryLoaded(owner);
-	auto resources = app.resourceTasks[owner];
+	auto resources = app.taskResources.testIndex[owner];
 	assert(resources.length == cuts.length);
 	int[] views;
 	foreach (cut; cuts)
@@ -2533,7 +2534,7 @@ unittest
 	app.tasks[owner].history.reset(Watermark.atBytes(capture.length));
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	foreach (i, cut; cuts)
-		assert(app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)] == views[i]);
+		assert(app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)] == views[i]);
 
 	foreach (i, tid; views)
 	{
@@ -2649,7 +2650,7 @@ unittest
 	assert(markers.length == 2);
 	foreach (marker; markers)
 		assert(rewindSourceHost(task.history, marker.source) != size_t.max);
-	assert(tid !in app.resourceTasks && app.persistence.loadTasks().length == 1);
+	assert(tid !in app.taskResources.testIndex && app.persistence.loadTasks().length == 1);
 }
 
 @("A persisted Claude pre-undo view loads directly before its owner is opened")
@@ -2680,7 +2681,7 @@ unittest
 	task.resource = resource;
 	task.status = TaskStatus.completed;
 	app.tasks[tid] = move(task);
-	app.initializeLoadedResources();
+	app.taskResources.initializeLoaded();
 	assert(app.tasks[tid].needsRewindDiscovery() && !app.tasks[tid].resourceMissing);
 	assert(!app.tasks[owner].history.isLoaded);
 	app.historyPipeline.ensureHistoryLoaded(tid);
@@ -2704,7 +2705,7 @@ unittest
 	// A previously allocated view can exist before discovery provides its offset.
 	auto access = app.resolveTaskHistory(owner).requireAccess();
 	app.tasks[owner].history.reset(watermarkFromPath(access.path));
-	auto tids = app.allocateResourceTasks(owner, [
+	auto tids = app.taskResources.allocate(owner, [
 		ResourceDiscovery(TaskResource(TaskResourceKind.claude_pre_undo,
 			"7994d3bf-4ede-40ad-8a8f-af9f62ffa330"), title: "Before undo",
 			runState: ResourceRunState.finished),
@@ -2791,7 +2792,7 @@ unittest
 	auto access = app.resolveTaskHistory(owner.tid).requireAccess();
 	owner.history.reset(watermarkFromPath(access.path));
 	app.historyPipeline.ensureHistoryLoaded(owner.tid);
-	auto view = app.resourceTasks[owner.tid][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	auto view = app.taskResources.testIndex[owner.tid][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
 	assert(app.tasks[view].worktreeTid == 0);
 
 	// A later UPDATE must not be needed to make the new row usable.
@@ -2873,7 +2874,7 @@ unittest
 	auto access = app.resolveTaskHistory(owner).requireAccess();
 	app.tasks[owner].history.reset(watermarkFromPath(access.path));
 	app.historyPipeline.ensureHistoryLoaded(owner);
-	auto view = app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	auto view = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
 	app.historyPipeline.ensureHistoryLoaded(view);
 	bool contains(int tid, string text)
 	{
@@ -2933,7 +2934,7 @@ unittest
 	auto watermark = watermarkFromPath(app.resolveTaskHistory(owner).requireAccess().path);
 	app.tasks[owner].history.reset(watermark);
 	app.historyPipeline.ensureHistoryLoaded(owner);
-	auto view = app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	auto view = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
 	app.historyPipeline.ensureHistoryLoaded(view);
 	app.clientHub.subscribe(fixture.socket, view);
 	assert(app.tasks[view].history.isLoaded && app.clientHub.hasSubscribers(view));
@@ -2977,7 +2978,7 @@ unittest
 	write(access.path, capture[0 .. marker.offset + marker.source.length] ~ "\n");
 	app.tasks[owner].history.reset(watermarkFromPath(access.path));
 	app.historyPipeline.ensureHistoryLoaded(owner);
-	auto ownerView = app.resourceTasks[owner][resource];
+	auto ownerView = app.taskResources.testIndex[owner][resource];
 	app.historyPipeline.ensureHistoryLoaded(ownerView);
 	assert(!app.tasks[ownerView].resourceMissing);
 
@@ -3004,7 +3005,7 @@ unittest
 	(cast(ClaudeCodeAgent) agent).registerHistoryPath(backupSession, backupPath, access.profile);
 	app.taskSessionRunner.bindResourceTestOwner(backup.tid, new GatedSubmissionSession, agent, access.profile);
 	app.historyPipeline.ensureHistoryLoaded(backup.tid);
-	auto backupView = app.resourceTasks[backup.tid][resource];
+	auto backupView = app.taskResources.testIndex[backup.tid][resource];
 	assert(backupView != ownerView && app.tasks[backupView].parentTid == backup.tid);
 	auto backupViewAccess = app.resolveTaskHistory(backupView).requireAccess();
 	assert(backupViewAccess.path == backupPath && backupViewAccess.byteLimit.get == marker.offset);
@@ -3041,15 +3042,15 @@ unittest
 		ResourceDiscovery(child, null, "Child"),
 	];
 	auto historyLength = app.tasks[owner].history.length;
-	assert(app.discoverResourceTasks(owner, discoveries, App.ResourceDiscoveryOrigin.live).length == 2);
-	auto childTid = app.resourceTasks[owner][child];
-	auto grandchildTid = app.resourceTasks[owner][grandchild];
+	assert(app.taskResources.discover(owner, discoveries, ResourceDiscoveryOrigin.live).length == 2);
+	auto childTid = app.taskResources.testIndex[owner][child];
+	auto grandchildTid = app.taskResources.testIndex[owner][grandchild];
 	assert(app.tasks[childTid].parentTid == owner);
 	assert(app.tasks[grandchildTid].parentTid == childTid);
 
-	assert(app.discoverResourceTasks(owner, discoveries, App.ResourceDiscoveryOrigin.live).length == 2);
-	assert(app.resourceTasks[owner].length == 2 && app.persistence.loadTasks().length == 3);
-	assert(app.resourceTasks[owner][child] == childTid && app.resourceTasks[owner][grandchild] == grandchildTid);
+	assert(app.taskResources.discover(owner, discoveries, ResourceDiscoveryOrigin.live).length == 2);
+	assert(app.taskResources.testIndex[owner].length == 2 && app.persistence.loadTasks().length == 3);
+	assert(app.taskResources.testIndex[owner][child] == childTid && app.taskResources.testIndex[owner][grandchild] == grandchildTid);
 	assert(agent.scans == 0);
 	assert(app.tasks[owner].history.length == historyLength, "Discovery emitted an unexpected diagnostic");
 }
@@ -3073,9 +3074,9 @@ unittest
 	auto discovery = ResourceDiscovery(resource, "missing-parent", "Orphan");
 	auto history = &app.tasks[owner].history;
 	auto initialLength = history.length;
-	assert(app.discoverResourceTasks(owner, [discovery], App.ResourceDiscoveryOrigin.live).length == 0);
+	assert(app.taskResources.discover(owner, [discovery], ResourceDiscoveryOrigin.live).length == 0);
 	assert(agent.scans == 0);
-	assert(owner !in app.resourceTasks);
+	assert(owner !in app.taskResources.testIndex);
 	assert(history.length == initialLength + 1);
 	@JSONPartial static struct DiagnosticSubject { string subject; }
 	auto diagnostic = jsonParse!DiagnosticSubject(
@@ -3113,7 +3114,7 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		discoverResources: &app.discoverFileResources,
+		discoverResources: &app.taskResources.discoverFromHistory,
 		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
@@ -3138,7 +3139,7 @@ unittest
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	assert(task.history.isLoaded && runner.sessionForTask(owner) is null);
 	assert(countDiagnostic("Claude subagent discovery failed") == 1);
-	app.routeResourceMirrorRows(owner,
+	app.taskResources.routeMirrorRows(owner,
 		TaskResource(TaskResourceKind.claude_subagent, "unmapped"), ["mirror row"]);
 	assert(countDiagnostic("Claude subagent mirror rows dropped") == 1);
 
@@ -3175,7 +3176,7 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		discoverResources: &app.discoverFileResources,
+		discoverResources: &app.taskResources.discoverFromHistory,
 		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
@@ -3194,8 +3195,8 @@ unittest
 	auto watermark = watermarkFromPath(path);
 	task.history.reset(watermark);
 	app.historyPipeline.ensureHistoryLoaded(owner);
-	assert(!app.discoverLiveResourceTask(owner, discovery));
-	assert(owner !in app.resourceTasks);
+	assert(!app.taskResources.discoverLive(owner, discovery));
+	assert(owner !in app.taskResources.testIndex);
 
 	void assertDiagnostic()
 	{
