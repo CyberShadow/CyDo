@@ -42,6 +42,7 @@ describe("applyRecoveredInputDraft", () => {
     ]);
     const replaying = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 0,
       window_start: 0,

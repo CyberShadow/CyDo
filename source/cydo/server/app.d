@@ -781,9 +781,8 @@ class App
 			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
-			normalizeKnownSystemMessageMeta: (string translated, int tid) {
-				return systemMessageNormalizer.normalizeKnownSystemMessageMeta(translated, tid);
-			},
+			normalizeKnownSystemMessageMeta: &systemMessageNormalizer.normalizeKnownSystemMessageMeta,
+			replayMetaJson: &systemMessageNormalizer.replayMetaJson,
 			configuredAgentNames: () {
 				import std.array : array;
 				return config.agents.byKey.array;

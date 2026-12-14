@@ -306,6 +306,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   const history = client.waitForHistory().then(replayCompleted);
   newSocket.receive({
     type: "task_history_start",
+    outline: [],
     tid: 2,
     total: 1,
     window_start: 0,
@@ -346,6 +347,7 @@ it("replaces live messages with the empty replay", async () => {
   });
   socket.receive({
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 0,
     window_start: 0,
@@ -371,6 +373,7 @@ it("replaces live messages with the empty replay", async () => {
   const replay = client.reloadHistory(1);
   socket.receive({
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 0,
     window_start: 0,
@@ -502,6 +505,7 @@ it("returns the replay state even when a live message arrives before the next po
   const replayed = client.reloadHistory(1);
   socket.receive({
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 0,
     window_start: 0,
@@ -543,6 +547,7 @@ it("waits for the replay to end after a server-initiated task reload", async () 
   const history = client.waitForHistory().then(settled);
   socket.receive({
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 0,
     window_start: 0,
@@ -562,6 +567,7 @@ it("waits for the replay to end after a server-initiated task reload", async () 
 function startHistory(socket: MockWebSocket, tid: number, length: number) {
   socket.receive({
     type: "task_history_start",
+    outline: [],
     tid,
     total: length,
     window_start: 0,

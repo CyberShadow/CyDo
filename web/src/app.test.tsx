@@ -2478,6 +2478,7 @@ describe("project routes", () => {
     await actStep(() => {
       receive({
         type: "task_history_start",
+        outline: [],
         tid: stoppedTask.tid,
         total: 1,
         window_start: 0,

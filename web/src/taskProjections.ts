@@ -406,6 +406,7 @@ export function sessionChrome(task: TaskState) {
 export function outlineFrame(task: TaskState) {
   return {
     historyLoaded: task.historyLoaded,
+    outlinePrefix: task.outlinePrefix,
     historyWindowStart: task.historyWindowStart,
     historyBusy: historyBusy(task),
     historyReceived: task.historyReceived,

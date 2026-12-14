@@ -23,6 +23,8 @@ afterEach(async () => {
 const entries: ConversationOutlineEntry[] = [
   {
     key: "prompt",
+    origin: 1,
+    originKind: "user",
     messageKey: "prompt",
     kind: "user",
     preview: "Question",
@@ -30,6 +32,8 @@ const entries: ConversationOutlineEntry[] = [
   },
   {
     key: "text-1",
+    origin: 2,
+    originKind: "agent",
     messageKey: "reply",
     kind: "agent",
     preview: "Working",
@@ -37,6 +41,8 @@ const entries: ConversationOutlineEntry[] = [
   },
   {
     key: "text-2",
+    origin: 3,
+    originKind: "agent",
     messageKey: "reply",
     kind: "agent",
     preview: "Answer",
@@ -154,6 +160,8 @@ describe("ConversationOutline", () => {
       const onSelect = vi.fn();
       const question: ConversationOutlineEntry = {
         key: "ask",
+        origin: 4,
+        originKind: "question",
         messageKey: "reply",
         blockKey: "ask",
         kind: "agent",
@@ -163,6 +171,8 @@ describe("ConversationOutline", () => {
       };
       const answer: ConversationOutlineEntry = {
         key: "ask:answer",
+        origin: 4,
+        originKind: "answer",
         messageKey: "reply",
         blockKey: "ask",
         kind: "user",

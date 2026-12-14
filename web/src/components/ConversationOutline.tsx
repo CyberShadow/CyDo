@@ -34,28 +34,38 @@ export function ConversationOutline({
   }, []);
 
   const listRef = useRef<HTMLOListElement>(null);
-  const expansionGeometry = useRef<{ top: number; height: number }>();
+  const expansionAnchor = useRef<{ key: string; top: number }>();
   const expanding = historyWindow?.expanding === true;
+
+  function captureAnchor(list: HTMLOListElement) {
+    expansionAnchor.current = undefined;
+    if (list.scrollTop <= 0) return;
+
+    const viewport = list.getBoundingClientRect();
+    for (const entry of list.children) {
+      const rect = entry.getBoundingClientRect();
+      if (rect.bottom <= viewport.top) continue;
+      if (rect.top >= viewport.bottom) break;
+      expansionAnchor.current = {
+        key: (entry as HTMLElement).dataset.outlineOrigin!,
+        top: rect.top,
+      };
+      break;
+    }
+  }
+
   useLayoutEffect(() => {
     const list = listRef.current!;
     if (expanding) {
-      expansionGeometry.current = {
-        top: list.getBoundingClientRect().top,
-        height: list.scrollHeight,
-      };
+      captureAnchor(list);
       return;
     }
-    const previous = expansionGeometry.current;
-    expansionGeometry.current = undefined;
-    if (!previous) return;
+    const anchor = expansionAnchor.current;
+    expansionAnchor.current = undefined;
+    if (!anchor) return;
 
-    const scroll = list.scrollTop;
-    const growth = list.scrollHeight - previous.height;
-    if (scroll <= 0 || growth <= 0) return;
-
-    // Load all removes the history row above the scrollport.
-    const delta = growth + (list.getBoundingClientRect().top - previous.top);
-    if (delta !== 0) list.scrollTop = scroll + delta;
+    const entry = list.querySelector(`[data-outline-origin="${anchor.key}"]`);
+    if (entry) list.scrollTop += entry.getBoundingClientRect().top - anchor.top;
   }, [expanding]);
 
   const contents = (
@@ -83,7 +93,12 @@ export function ConversationOutline({
       {!loading && historyWindow && historyWindow.start > 0 && (
         <HistoryWindowRow {...historyWindow} />
       )}
-      <ol ref={listRef}>
+      <ol
+        ref={listRef}
+        onScroll={(event) => {
+          if (expanding) captureAnchor(event.currentTarget);
+        }}
+      >
         {entries.map((entry) => {
           const user = entry.kind === "user";
           const preview = entry.preview || "(no text)";
@@ -99,6 +114,7 @@ export function ConversationOutline({
           return (
             <li
               key={entry.key}
+              data-outline-origin={`${entry.originKind}:${entry.origin}`}
               class={
                 user
                   ? "overview-user"
@@ -110,6 +126,7 @@ export function ConversationOutline({
               <button
                 class={user ? "user-message" : "assistant-message"}
                 type="button"
+                disabled={entry.messageKey === undefined}
                 onClick={() => {
                   onSelect(entry);
                 }}

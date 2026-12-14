@@ -258,7 +258,7 @@ it("omits suggestion delimiters from the assistant's outline preview", () => {
     messages: [message],
     blocks: new Map([[block.itemId, block]]),
   });
-  expect(outline.map((entry) => entry.preview)).toEqual(["Want me to do `x`?"]);
+  expect(outline.map((entry) => entry.preview)).toEqual(["Want me to do x?"]);
 });
 
 it.each([

@@ -268,7 +268,20 @@ test("keeps the visible reply stationary while loading earlier history", async (
 test("keeps visible overview entries stationary while loading earlier history", async ({
   page,
 }) => {
-  // Leave room to scroll 54 px with only the initial overview entries.
+  await checkOverviewExpansion(page, ["more", "all"]);
+});
+
+test("keeps the bottom overview entries stationary when loading all history", async ({
+  page,
+}) => {
+  await checkOverviewExpansion(page, ["all-at-bottom"]);
+});
+
+async function checkOverviewExpansion(
+  page: Page,
+  modes: readonly ("more" | "all" | "all-at-bottom")[],
+) {
+  // Leave room to scroll 54 px in the overview.
   await page.setViewportSize({ width: 1000, height: 350 });
   const historyRequests = await holdHistoryRequests(page);
   await openWindow(page);
@@ -278,20 +291,30 @@ test("keeps visible overview entries stationary while loading earlier history", 
   await page
     .getByRole("button", { name: "Conversation overview", exact: true })
     .click();
-  for (const action of ["more", "all"] as const) {
+  for (const mode of modes) {
+    const atBottom = mode === "all-at-bottom";
+    const action = mode === "more" ? "more" : "all";
     const button = overview.getByTestId(`history-load-${action}`);
     await expect(button).toBeEnabled();
     const list = overview.locator("ol");
-    const start = action === "more" ? 30 : 0;
+    // Scroll beyond the load row height so removing it can be compensated.
+    const start = action === "more" ? 30 : 90;
     await list.evaluate((element, start) => {
       element.scrollTop = start;
     }, start);
-    const beforeCount = await list.locator("li").count();
+    const unloaded = list.locator("li button:disabled").last();
+    await expect(unloaded).toBeVisible();
+    const earlierEntry = list.getByRole("button", {
+      name: (await unloaded.innerText()).trim(),
+      exact: true,
+    });
     historyRequests.hold();
     await button.click();
     await expect(overview.locator(".session-loading-progress")).toBeVisible();
-    const anchorText = await list.evaluate((element) => {
-      element.scrollTop += 24;
+    const anchorText = await list.evaluate((element, atBottom) => {
+      element.scrollTop = atBottom
+        ? element.scrollHeight
+        : element.scrollTop + 24;
       const viewport = element.getBoundingClientRect();
       return [...element.querySelectorAll("li.overview-final")]
         .find((item) => {
@@ -299,7 +322,7 @@ test("keeps visible overview entries stationary while loading earlier history", 
           return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
         })
         ?.textContent?.trim();
-    });
+    }, atBottom);
     expect(anchorText).toBeTruthy();
     const anchor = overview.getByRole("button", {
       name: anchorText!,
@@ -321,11 +344,11 @@ test("keeps visible overview entries stationary while loading earlier history", 
       });
     const before = await sample();
     await expect(anchor).toBeInViewport({ ratio: 1 });
-    expect(before.scrollTop).toBe(start + 24);
+    expect(before.scrollTop).toBe(
+      atBottom ? before.scrollHeight - before.height : start + 24,
+    );
     await historyRequests.release();
-    await expect
-      .poll(() => list.locator("li").count())
-      .toBeGreaterThan(beforeCount);
+    await expect(earlierEntry).toBeEnabled();
     if (action === "more") {
       await expect(button).toBeEnabled();
     } else {
@@ -333,7 +356,7 @@ test("keeps visible overview entries stationary while loading earlier history", 
     }
     const after = await sample();
     expect
-      .soft(after.y - before.y, `${action}: expansion moved the overview entry`)
+      .soft(after.y - before.y, `${mode}: expansion moved the overview entry`)
       .toBe(0);
   }
-});
+}

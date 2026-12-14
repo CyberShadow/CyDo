@@ -70,6 +70,7 @@ import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import {
   conversationOutline,
+  wholeTaskOutline,
   type ConversationOutlineEntry,
 } from "../conversationOutline";
 import { ConversationOutline } from "./ConversationOutline";
@@ -317,6 +318,7 @@ function SessionViewInner({
   const showOutline = isActive && outlineOpen;
   const selectOutlineEntry = useCallback(
     (entry: ConversationOutlineEntry) => {
+      if (entry.messageKey === undefined) return;
       const row = containerRef.current?.querySelector(
         `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
       );
@@ -1029,10 +1031,16 @@ const OutlineHost = memo(function OutlineHost({
   onClose: () => void;
 }) {
   const task = useTaskProjection(uuid, outlineFrame)!;
-  const { historyLoaded, messages, blocks } = task;
+  const { historyLoaded, messages, blocks, outlinePrefix } = task;
   const entries = useMemo(
-    () => (historyLoaded ? conversationOutline({ messages, blocks }) : []),
-    [historyLoaded, messages, blocks],
+    () =>
+      historyLoaded
+        ? wholeTaskOutline(
+            outlinePrefix,
+            conversationOutline({ messages, blocks }),
+          )
+        : [],
+    [historyLoaded, messages, blocks, outlinePrefix],
   );
   return (
     <ConversationOutline

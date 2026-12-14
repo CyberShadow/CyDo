@@ -31,6 +31,7 @@ it.each(["receipt", "duplicate"] as const)(
     });
     const start = beginTaskHistoryReplay(reset, {
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 9,

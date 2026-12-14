@@ -1070,7 +1070,11 @@ button.task-bar-title {
   padding: 3px 6px;
   cursor: pointer;
 }
-.conversation-overview li button:hover,
+.conversation-overview li button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.conversation-overview li button:hover:not(:disabled),
 .conversation-overview button:focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: -1px;

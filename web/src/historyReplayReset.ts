@@ -325,6 +325,7 @@ export function beginTaskHistoryReplay(
   return {
     ...resetTaskForHistoryReplay(task, message.total),
     historyWindowStart: message.window_start,
+    outlinePrefix: message.outline,
     historyLength: message.history_length,
     historyUserBeforeWindow: message.user_before_window,
   };

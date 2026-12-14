@@ -616,6 +616,7 @@ describe("task event batches", () => {
   function startHistory(total = replayEvents.length) {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total,
       window_start: 0,
@@ -774,6 +775,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid: survivorTid,
         total: 1,
         window_start: 0,
@@ -811,6 +813,7 @@ describe("task event batches", () => {
   function startWindow(windowStart: number, total: number) {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total,
       window_start: windowStart,
@@ -2244,6 +2247,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 2,
         window_start: 1,
@@ -2283,6 +2287,7 @@ describe("task event batches", () => {
       );
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 4,
         window_start: 0,
@@ -2344,6 +2349,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 1,
         window_start: 2,
@@ -2380,6 +2386,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 2,
         window_start: 0,
@@ -3465,6 +3472,7 @@ describe("task event batches", () => {
       await flush(() => {
         connection.onControlMessage({
           type: "task_history_start",
+          outline: [],
           tid,
           total: 3,
           window_start: 10,
@@ -3501,6 +3509,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 3,
         window_start: 0,

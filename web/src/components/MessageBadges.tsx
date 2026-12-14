@@ -6,11 +6,27 @@ interface MessageBadge {
   title?: string;
 }
 
-export function isSyntheticAssistant(msg: DisplayMessage): boolean {
+export function isSyntheticAssistant(
+  msg: Pick<DisplayMessage, "model">,
+): boolean {
   return msg.model === "<synthetic>";
 }
 
-export function messageBadges(msg: DisplayMessage): MessageBadge[] {
+export function messageBadges(
+  msg: Pick<
+    DisplayMessage,
+    | "type"
+    | "isCompactSummary"
+    | "isMeta"
+    | "metaKinds"
+    | "isSteering"
+    | "removed"
+    | "isSynthetic"
+    | "isSidechain"
+    | "model"
+    | "retracted"
+  >,
+): MessageBadge[] {
   const badges: MessageBadge[] = [];
   if (msg.type === "user") {
     if (msg.isCompactSummary) {

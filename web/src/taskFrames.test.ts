@@ -143,6 +143,7 @@ it("displays the configured driver after replaying init from the previous runtim
   );
   const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
+    outline: [],
     tid,
     total: 1,
     window_start: 0,
@@ -679,6 +680,7 @@ it("starts replay with an empty transcript and counts events carrying history bo
   });
   const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
+    outline: [],
     tid,
     total: 2,
     window_start: 0,
@@ -731,12 +733,13 @@ it("resets the transcript on reload and restores omitted prompts when the last F
   );
   const start = {
     type: "task_history_start",
+    outline: [],
     tid,
     total: 0,
     window_start: 0,
     history_length: 0,
     user_before_window: false,
-  } as const;
+  } satisfies Parameters<typeof applyTaskControl>[1];
   const end = { type: "task_history_end", tid } as const;
   const first = applyTaskControl(applyTaskControl(pending, start), end);
   expect(first).toMatchObject({
@@ -757,6 +760,7 @@ it("resets the transcript on reload and restores omitted prompts when the last F
 function finishEmptyHistory(task: TaskState): TaskState {
   const started = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
+    outline: [],
     tid,
     total: 0,
     window_start: 0,
@@ -789,6 +793,7 @@ it("does not end the live turn when replaying a historical result", () => {
     ),
     {
       type: "task_history_start",
+      outline: [],
       tid,
       total: 1,
       window_start: 0,

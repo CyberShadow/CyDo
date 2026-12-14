@@ -1,5 +1,5 @@
 import { ConversationOutline } from "../components/ConversationOutline";
-import { conversationOutline } from "../conversationOutline";
+import { conversationOutline, wholeTaskOutline } from "../conversationOutline";
 import type { TaskState } from "../types";
 import { hasDraftText } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
@@ -457,7 +457,10 @@ export function conversationOverviewView(client: HarnessClient, tid: number) {
   return new ProbeView(client.waitFor.bind(client), () =>
     renderToString(
       <ConversationOutline
-        entries={conversationOutline(client.tasks.get(tid)!)}
+        entries={wholeTaskOutline(
+          client.tasks.get(tid)!.outlinePrefix,
+          conversationOutline(client.tasks.get(tid)!),
+        )}
         onSelect={unexpectedInteraction}
         onClose={unexpectedInteraction}
       />,

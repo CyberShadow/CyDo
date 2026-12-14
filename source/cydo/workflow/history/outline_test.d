@@ -162,7 +162,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : historyStoreFullTraversals;
-	import cydo.workflow.history.outline : HistoryOutlineKind;
+	import cydo.protocol : HistoryOutlineKind;
 
 	enum prefix = [
 		`{"type":"item/started","item_type":"user_message","uuid":"original","text":"Original prompt"}`,
@@ -214,7 +214,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : historyStoreFullTraversals;
-	import cydo.workflow.history.outline : HistoryOutlineKind;
+	import cydo.protocol : HistoryOutlineKind;
 
 	enum frames = [
 		`{"browser_nonce":"client","unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true,"meta":{"label":"Receipt label","bodyVar":"body","vars":{"body":"Receipt body"}}}}`,

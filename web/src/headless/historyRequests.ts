@@ -1,10 +1,15 @@
 import { assertHistoryReplyPhase } from "../historyReplyPhase";
 
+export interface HistoryWindowOptions {
+  maxEvents?: number;
+  startBefore?: number;
+}
+
 interface HistoryRequest {
   outstanding: number;
   started: boolean;
   deleted?: true;
-  // Replies are atomic full replays on a FIFO socket. The server resets its
+  // Replies are atomic replays on a FIFO socket. The server resets its
   // store before broadcasting task_reload, which adds a replacement request.
   // The last outstanding reply therefore reflects the latest lineage known
   // to the client and is sent after the explicit request reaches the server.
@@ -14,7 +19,12 @@ interface HistoryRequest {
 export class HistoryRequests {
   private readonly requests = new Map<number, HistoryRequest>();
 
-  constructor(private readonly send: (tid: number) => void) {}
+  constructor(
+    private readonly send: (
+      tid: number,
+      options?: HistoryWindowOptions,
+    ) => void,
+  ) {}
 
   subscribe(tid: number) {
     if (!this.requests.has(tid)) this.sendRequest(tid);
@@ -25,9 +35,13 @@ export class HistoryRequests {
     this.sendRequest(tid);
   }
 
-  tryExplicitReload(tid: number, capture: (error?: string) => void): boolean {
+  tryExplicitReload(
+    tid: number,
+    capture: (error?: string) => void,
+    options?: HistoryWindowOptions,
+  ): boolean {
     if (this.requests.get(tid)?.outstanding) return false;
-    this.sendRequest(tid).capture = capture;
+    this.sendRequest(tid, options).capture = capture;
     return true;
   }
 
@@ -86,8 +100,9 @@ export class HistoryRequests {
     return request;
   }
 
-  private sendRequest(tid: number) {
-    this.send(tid);
+  private sendRequest(tid: number, options?: HistoryWindowOptions) {
+    if (options === undefined) this.send(tid);
+    else this.send(tid, options);
     return this.expectReply(tid);
   }
 }

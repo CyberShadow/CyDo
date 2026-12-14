@@ -29,6 +29,7 @@ const confirm = (
 ) => {
   const started = beginTaskHistoryReplay(task, {
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: events.length,
     window_start: start,

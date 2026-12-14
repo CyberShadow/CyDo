@@ -1,4 +1,8 @@
-import { stripSuggestionTags } from "./lib/suggestionTags";
+import { plainText } from "./lib/plainText";
+import type {
+  HistoryOutlineEntry,
+  HistoryOutlineKind,
+} from "./generated/protocol";
 import { messageBadges } from "./components/MessageBadges";
 import { readAskUserQuestion } from "./askUserQuestion";
 import type { Block, DisplayMessage, TaskState } from "./types";
@@ -15,30 +19,15 @@ export interface ConversationOutlineEntry {
   questionCount?: number;
   preview: string;
   key: string;
-  messageKey: string;
+  messageKey?: string;
+  origin: number;
+  originKind: HistoryOutlineKind;
   blockKey?: string;
   final: boolean;
 }
 
 export function outlinePreview(text: string): string {
-  let preview = "";
-  let points = 0;
-  let space = false;
-  for (const point of text) {
-    if (points === 80) break;
-    if (/\s/u.test(point)) {
-      space = points > 0;
-      continue;
-    }
-    if (space) {
-      preview += " ";
-      space = false;
-      if (++points === 80) break;
-    }
-    preview += point;
-    ++points;
-  }
-  return preview;
+  return plainText(outlineTextPrefix(text));
 }
 
 // Keep the raw history outline contract in sync with outline-text-vectors.json
@@ -88,6 +77,12 @@ export function outlineAnswerText(
     .join(" · ");
 }
 
+function outlineUserBadge(flags: Parameters<typeof messageBadges>[0]) {
+  return messageBadges(flags).find(
+    ({ class: name }) => name === "steering" || name === "synthetic",
+  );
+}
+
 const blockPreviews = new WeakMap<Block, string>();
 
 export function conversationOutline({
@@ -109,15 +104,16 @@ export function conversationOutline({
         continue;
 
       const cydoLabel = msg.cydoMeta?.label;
-      const body = outlinePreview(outlineUserBody(msg));
+      const body = outlineUserBody(msg);
+      const labelIsPreview = !!cydoLabel && isOutlineWhitespaceOnly(body);
       entries.push({
         kind: "user",
-        badge: messageBadges(msg).find(
-          ({ class: name }) => name === "steering" || name === "synthetic",
-        ),
+        origin: msg.originSeq ?? seq,
+        originKind: "user",
+        badge: outlineUserBadge(msg),
         cydoLabel,
-        cydoLabelIsPreview: !!cydoLabel && !body,
-        preview: body || outlinePreview(cydoLabel ?? ""),
+        cydoLabelIsPreview: labelIsPreview,
+        preview: outlinePreview(labelIsPreview ? cydoLabel : body),
         key: msg.id,
         messageKey: msg.id,
         final: false,
@@ -130,8 +126,11 @@ export function conversationOutline({
           const ask = readAskUserQuestion(block);
           if (!ask) continue;
           const { questions, answers, comment } = ask;
+          if (!questions.length) continue;
           entries.push({
             kind: "agent",
+            origin: block.originSeq!,
+            originKind: "question",
             questionCount: questions.length,
             preview: outlinePreview(questions[0]!.question),
             key,
@@ -140,15 +139,11 @@ export function conversationOutline({
             final: false,
           });
           if (!comment && !answers.some((answer) => answer !== null)) continue;
-          const preview = outlinePreview(
-            outlineAnswerParts(ask)
-              .map(outlinePreview)
-              .filter(Boolean)
-              .join(" · "),
-          );
           entries.push({
             kind: "user",
-            preview,
+            origin: block.originSeq!,
+            originKind: "answer",
+            preview: outlinePreview(outlineAnswerText(ask)),
             key: `${key}:answer`,
             messageKey: msg.id,
             blockKey: key,
@@ -159,12 +154,14 @@ export function conversationOutline({
         if (block.type !== "text") continue;
         let preview = blockPreviews.get(block);
         if (preview === undefined) {
-          preview = outlinePreview(stripSuggestionTags(block.text));
+          preview = outlinePreview(block.text);
           blockPreviews.set(block, preview);
         }
         if (!preview) continue;
         entries.push({
           kind: "agent",
+          origin: block.originSeq!,
+          originKind: "agent",
           preview,
           key,
           messageKey: msg.id,
@@ -174,9 +171,68 @@ export function conversationOutline({
       }
     }
   }
-  for (const [index, entry] of entries.entries()) {
-    entry.final =
-      entry.kind === "agent" && entries[index + 1]?.kind !== "agent";
+  return withFinal(entries);
+}
+
+const prefixProjections = new WeakMap<
+  readonly HistoryOutlineEntry[],
+  ConversationOutlineEntry[]
+>();
+const prefixEntryProjections = new WeakMap<
+  HistoryOutlineEntry,
+  ConversationOutlineEntry | null
+>();
+
+function projectPrefixEntry(entry: HistoryOutlineEntry) {
+  const cached = prefixEntryProjections.get(entry);
+  if (cached !== undefined) return cached;
+  const preview = plainText(entry.text);
+  const projected: ConversationOutlineEntry | null =
+    entry.kind === "agent" && !preview
+      ? null
+      : {
+          kind:
+            entry.kind === "user" || entry.kind === "answer" ? "user" : "agent",
+          origin: entry.origin,
+          originKind: entry.kind,
+          key: `outline-prefix:${entry.kind}:${entry.origin}`,
+          preview,
+          badge:
+            entry.kind === "user"
+              ? outlineUserBadge({
+                  type: "user",
+                  isSteering: entry.steering,
+                  isSynthetic: entry.synthetic,
+                })
+              : undefined,
+          cydoLabel: entry.label || undefined,
+          cydoLabelIsPreview: entry.label_is_preview,
+          questionCount:
+            entry.kind === "question" ? entry.question_count : undefined,
+          final: false,
+        };
+  prefixEntryProjections.set(entry, projected);
+  return projected;
+}
+
+// Compare the joined projection to full replay in
+// tests/harness/conversation-outline-window.test.ts.
+export function wholeTaskOutline(
+  prefix: readonly HistoryOutlineEntry[],
+  rows: readonly ConversationOutlineEntry[],
+): ConversationOutlineEntry[] {
+  let entries = prefixProjections.get(prefix);
+  if (entries === undefined) {
+    entries = prefix.map(projectPrefixEntry).filter((entry) => entry !== null);
+    prefixProjections.set(prefix, entries);
   }
-  return entries;
+  return withFinal([...entries, ...rows]);
+}
+
+function withFinal(entries: ConversationOutlineEntry[]) {
+  return entries.map((entry, index) => {
+    const final =
+      entry.kind === "agent" && entries[index + 1]?.kind !== "agent";
+    return final === entry.final ? entry : { ...entry, final };
+  });
 }

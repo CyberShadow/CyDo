@@ -73,7 +73,7 @@ function captureStream({ name, driver, operations, stored }: Stream) {
   );
   const rows = new Map(state.messages.map((row) => [row.id, row]));
   const entries = conversationOutline(state).flatMap((entry) => {
-    const row = rows.get(entry.messageKey)!;
+    const row = rows.get(entry.messageKey!)!;
     const block = entry.blockKey
       ? state.blocks.get(entry.blockKey)!
       : undefined;
@@ -98,7 +98,7 @@ function captureStream({ name, driver, operations, stored }: Stream) {
         : entry.questionCount
           ? ask!.questions[0]!.question
           : outlineAnswerText(ask!);
-    if (kind === "agent") expect(row.originSeq, name).toBeDefined();
+    if (block) expect(row.originSeq, name).toBeDefined();
     return [
       {
         origin,
@@ -109,7 +109,7 @@ function captureStream({ name, driver, operations, stored }: Stream) {
         steering: kind === "user" && !!row.isSteering,
         synthetic: kind === "user" && !!row.isSynthetic,
         question_count: entry.questionCount ?? 0,
-        row: kind === "agent" ? row.originSeq : undefined,
+        row: block ? row.originSeq : undefined,
       },
     ];
   });

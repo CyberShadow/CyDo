@@ -1,5 +1,14 @@
 import { MarkedAstBuilder } from "@incremark/core";
-import type { Html, Nodes, PhrasingContent } from "mdast";
+import { decodeString } from "micromark-util-decode-string";
+import type {
+  Definition,
+  Html,
+  ImageReference,
+  LinkReference,
+  Nodes,
+  PhrasingContent,
+  RootContent,
+} from "mdast";
 
 interface BlockToken {
   raw: string;
@@ -90,4 +99,43 @@ export class SuggestionMarkedAstBuilder extends CydoMarkedAstBuilder {
       });
     };
   }
+}
+
+export function referenceKey(
+  node: Definition | LinkReference | ImageReference,
+): string {
+  return (node.label ?? node.identifier).toLowerCase().replace(/\s+/g, " ");
+}
+
+export function collectDefinitions(
+  node: RootContent,
+  definitions: Map<string, Definition>,
+) {
+  if (node.type === "definition") {
+    const key = referenceKey(node);
+    if (!definitions.has(key)) definitions.set(key, node);
+  } else if ("children" in node) {
+    for (const child of node.children) collectDefinitions(child, definitions);
+  }
+}
+
+export function decodeCharacterReferences(value: string): string {
+  // Protect literal backslashes so the decoder only touches references.
+  return decodeString(value.replaceAll("\\", "\\\\"));
+}
+
+export function referenceSuffix(node: LinkReference | ImageReference): string {
+  switch (node.referenceType) {
+    case "shortcut":
+      return "";
+    case "collapsed":
+      return "[]";
+    case "full":
+      return `[${decodeString(node.label ?? node.identifier)}]`;
+  }
+}
+
+// Incremark keeps an image's alt text as written, including code spans.
+export function imageAltParts(alt: string): string[] {
+  return alt.split(/`([^`]+)`/);
 }

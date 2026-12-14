@@ -94,13 +94,14 @@ test("persists the docked overview, jumps to loaded entries and loads earlier hi
   await expect(loaded).toBeInViewport();
 
   await expect(firstMessage(page)).toHaveCount(0);
-  await expect(
-    pane.getByRole("button", { name: "outline-reply-4", exact: true }),
-  ).toHaveCount(0);
+  const earlierReply = pane.getByRole("button", {
+    name: "outline-reply-4",
+    exact: true,
+  });
+  await expect(earlierReply).toBeVisible({ timeout });
+  await expect(earlierReply).toBeDisabled();
   await pane.getByRole("button", { name: "Load more", exact: true }).click();
-  await expect(
-    pane.getByRole("button", { name: "outline-reply-4", exact: true }),
-  ).toBeVisible({ timeout });
+  await expect(earlierReply).toBeEnabled({ timeout });
   await pane.getByRole("button", { name: "Load all", exact: true }).click();
   const firstEntry = pane.locator("button", { hasText: firstPrompt });
   await expect(firstEntry).toBeVisible({ timeout });

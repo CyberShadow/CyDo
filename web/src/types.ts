@@ -1,6 +1,6 @@
 import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
-import type { AskData } from "./generated/protocol";
+import type { AskData, HistoryOutlineEntry } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
 //
@@ -432,6 +432,7 @@ export interface TaskState {
   /** Number of history events received so far during loading. */
   historyReceived?: number;
   historyWindowStart: number;
+  outlinePrefix: readonly HistoryOutlineEntry[];
   storedSubmissions?: StoredSubmissions;
   optimisticNonces?: ReadonlySet<string>;
   historyLength: number;
@@ -576,6 +577,7 @@ export function makeTaskState(
     msgIdCounter: 0,
     messageIdEpoch: 0,
     historyWindowStart: 0,
+    outlinePrefix: [],
     historyLength: 0,
     historyUserBeforeWindow: false,
     historyRequests: [],

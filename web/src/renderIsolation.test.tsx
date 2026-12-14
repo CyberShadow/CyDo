@@ -469,6 +469,7 @@ async function mountTranscript(
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total: historyLength,
       window_start: historyWindowStart,
@@ -953,6 +954,7 @@ it("updates only the owning row when nested completion shares its tool ID with e
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total: events.length,
       window_start: 0,
@@ -1390,6 +1392,7 @@ it("disables a sent suggestion immediately while older history is replaying", as
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total: 44,
       window_start: 0,
@@ -2019,6 +2022,7 @@ async function mountTwoTranscripts() {
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid: backgroundTid,
       total: 1,
       window_start: 0,
@@ -2273,6 +2277,7 @@ it("leaves an owner row idle when a later top-level row completes", async () => 
   await flushPublication(() => {
     connection.onControlMessage({
       type: "task_history_start",
+      outline: [],
       tid,
       total: events.length,
       window_start: 0,
@@ -2372,6 +2377,7 @@ async function mountPaneCapApp({ editable = false, taskCount = 5 } = {}) {
     flushPublication(() => {
       connection.onControlMessage({
         type: "task_history_start",
+        outline: [],
         tid: id,
         total: 1,
         window_start: 0,

@@ -73,6 +73,7 @@ export function replay(
   return append(
     beginTaskHistoryReplay(state, {
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: selected.filter((op) => op.kind !== "boundary").length,
       window_start: start,

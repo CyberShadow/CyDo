@@ -36,6 +36,7 @@ import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent
 	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, ErrorOperation;
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
+import cydo.protocol.user_event : UserEventInput;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
 import cydo.domain.tasks.model : PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
@@ -48,6 +49,7 @@ import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBound
 
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledSubmissionRecovery, unjournaledSubmissionRecovery;
+import cydo.workflow.history.outline : historyOutline;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
@@ -79,6 +81,7 @@ struct HistoryEventPipelineHost
 		reportUnavailableHistory;
 	string delegate(string translated, string agentName) injectAgentNameIntoSessionInit;
 	string delegate(string translated, int tid) normalizeKnownSystemMessageMeta;
+	string delegate(ref const UserEventInput event, int tid) replayMetaJson;
 	string[] delegate() configuredAgentNames;
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 	bool delegate(int tid) latchClaudeHistoryRejection;
@@ -208,6 +211,9 @@ class HistoryEventPipeline
 	this(HistoryEventPipelineHost host)
 	{
 		host_ = host;
+		version (unittest)
+			if (host_.replayMetaJson is null)
+				host_.replayMetaJson = (ref const UserEventInput event, int tid) => null;
 	}
 
 	/// Returns the resolution used to load history, or null when history was
@@ -1528,6 +1534,11 @@ class HistoryEventPipeline
 		selection.start();
 		auto window = selectReplayWindow(td.history, maxEvents, constraint);
 		selection.stop();
+		StopWatch outlineBuild;
+		outlineBuild.start();
+		auto outline = window.start ? historyOutline(td.history, window.start,
+			(ref const UserEventInput event) => host_.replayMetaJson(event, tid)) : null;
+		outlineBuild.stop();
 
 		const frames = window.context.length + len - window.start;
 		Data[] replay;
@@ -1544,9 +1555,9 @@ class HistoryEventPipeline
 		foreach (i; window.start .. len)
 			sendFrame(i);
 
-		infof("Replayed history for task %d (start %d/%d, %d context, %d frames, %d bytes, %d ms selection)",
+		infof("Replayed history for task %d (start %d/%d, %d context, %d frames, %d bytes, %d ms selection, %d μs outline)",
 			tid, window.start, len, window.context.length, frames, bytesSent,
-			selection.peek.total!"msecs");
+			selection.peek.total!"msecs", outlineBuild.peek.total!"usecs");
 
 		Nullable!HistoryOperations operations;
 		auto resolution = td.resource.isVirtual ? td.history.resourceResolution
@@ -1561,7 +1572,7 @@ class HistoryEventPipeline
 		// Prepare the full reply before opening the replay on the wire.
 		ws.send(Data(toJson(TaskHistoryStartMessage("task_history_start", tid,
 			cast(int) frames, cast(int) window.start, cast(int) len,
-			window.userBeforeWindow)).representation));
+			window.userBeforeWindow, outline)).representation));
 		foreach (frame; replay)
 			ws.send(frame);
 		ws.send(Data(toJson(TaskHistoryEndMessage("task_history_end", tid)).representation));
@@ -4384,6 +4395,12 @@ unittest
 @("A replay template read failure returns an error and reuses loaded driver history on retry")
 unittest
 {
+	assertHistoryTemplateReadRetry(false);
+	assertHistoryTemplateReadRetry(true);
+}
+
+version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
+{
 	import ae.net.asockets : DisconnectType;
 	import std.file : mkdirRecurse, rmdir, write;
 	import std.json : parseJSON;
@@ -4414,6 +4431,7 @@ unittest
 			return promptTemplateSource([scratch.path], name);
 		}));
 	pipeline.host_.normalizeKnownSystemMessageMeta = &normalizer.normalizeKnownSystemMessageMeta;
+	pipeline.host_.replayMetaJson = &normalizer.replayMetaJson;
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
@@ -4433,9 +4451,12 @@ unittest
 	auto user = `{"type":"item/started","item_type":"user_message","item_id":"follow-up","content":[{"type":"text","text":`
 		~ toJson(framed) ~ "}]}";
 
-	pipeline.handleRequestHistory(ws, tid);
+	pipeline.handleRequestHistory(ws, tid, windowed ? 1 : 0);
 	assert(fixture.reads.length == 1 && templateReads == 0 && ws.sent.length == 0);
-	fixture.reads[0].fulfill(DriverHistory([TranslatedEvent(prefix, null), TranslatedEvent(user, null)], 1));
+	enum tail = `{"type":"item/started","item_type":"user_message","item_id":"tail","content":[{"type":"text","text":"Later message"}]}`;
+	auto events = windowed ? [TranslatedEvent(user, null), TranslatedEvent(tail, null)]
+		: [TranslatedEvent(prefix, null), TranslatedEvent(user, null)];
+	fixture.reads[0].fulfill(DriverHistory(events, 1));
 	drainNextTicks();
 	assert(templateReads == 1);
 	assert(ws.sent.length == 1, "failed framing must send only the request error");
@@ -4453,17 +4474,28 @@ unittest
 	rmdir(templatePath);
 	write(templatePath, "Context: {{ message }}");
 	ws.sent = null;
-	pipeline.handleRequestHistory(ws, tid);
+	pipeline.handleRequestHistory(ws, tid, windowed ? 1 : 0);
 	drainNextTicks();
 
 	assert(fixture.reads.length == 1 && templateReads == 2);
-	assert(ws.sent.length == 5);
+	assert(ws.sent.length == (windowed ? 4 : 5));
 	auto start = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
-	assert(start.type == "task_history_start" && start.tid == tid && start.total == 2);
-	assert(parseJSON(ws.sent[1])["event"] == parseJSON(prefix));
-	auto replayed = parseJSON(ws.sent[2])["event"];
-	assert(replayed["item_id"].str == "follow-up");
-	assert(replayed["meta"]["vars"]["message"].str == body);
+	assert(start.type == "task_history_start" && start.tid == tid);
+	if (windowed)
+	{
+		assert(start.window_start == 1 && start.total == 1);
+		assert(start.outline.length == 1 && start.outline[0].origin == 0);
+		assert(start.outline[0].text == body);
+		assert(parseJSON(ws.sent[1])["event"] == parseJSON(tail));
+	}
+	else
+	{
+		assert(start.window_start == 0 && start.total == 2 && start.outline.length == 0);
+		assert(parseJSON(ws.sent[1])["event"] == parseJSON(prefix));
+		auto replayed = parseJSON(ws.sent[2])["event"];
+		assert(replayed["item_id"].str == "follow-up");
+		assert(replayed["meta"]["vars"]["message"].str == body);
+	}
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 }
 

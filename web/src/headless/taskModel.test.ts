@@ -122,6 +122,7 @@ describe("TaskModel", () => {
     model.requestHistory(2);
     model.applyControl({
       type: "task_history_start",
+      outline: [],
       tid: 2,
       total: 1,
       window_start: 0,
@@ -190,6 +191,7 @@ describe("TaskModel", () => {
     model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 0,
@@ -216,6 +218,7 @@ describe("TaskModel", () => {
     model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 0,
@@ -244,6 +247,7 @@ describe("TaskModel", () => {
     model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 0,
@@ -431,6 +435,7 @@ it.each([
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     model.applyControl({
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 0,
       window_start: 0,
@@ -682,6 +687,7 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
       model.requestHistory(tid);
       model.applyControl({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 2 * count,
         window_start: 0,

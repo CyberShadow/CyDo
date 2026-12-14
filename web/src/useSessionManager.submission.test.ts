@@ -466,6 +466,7 @@ function replyWithEmptyHistory(
 ): void {
   connection.onControlMessage?.({
     type: "task_history_start",
+    outline: [],
     tid,
     total: 0,
     window_start: 0,
@@ -1354,6 +1355,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({ type: "task_deleted", tid: 1 });
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid: 2,
         total: 1,
         window_start: 0,
@@ -2195,6 +2197,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid: 61,
         total: 1,
         window_start: 0,
@@ -6988,6 +6991,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onControlMessage?.({
           type: "task_history_start",
+          outline: [],
           tid,
           total: 1,
           window_start: 1,
@@ -7001,6 +7005,7 @@ describe("submission acknowledgement routing", () => {
         manager!.loadMoreHistory(tid);
         connection.onControlMessage?.({
           type: "task_history_start",
+          outline: [],
           tid,
           total: 2,
           window_start: 0,
@@ -7470,6 +7475,7 @@ describe("submission acknowledgement routing", () => {
         await act(() => {
           connection.onControlMessage?.({
             type: "task_history_start",
+            outline: [],
             tid,
             total: 1,
             window_start: 1,
@@ -7530,6 +7536,7 @@ describe("submission acknowledgement routing", () => {
           manager!.loadMoreHistory(tid);
           connection.onControlMessage?.({
             type: "task_history_start",
+            outline: [],
             tid,
             total: 2,
             window_start: 0,
@@ -9602,6 +9609,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid: 904,
         total: 0,
         window_start: 0,
@@ -9689,6 +9697,7 @@ describe("submission acknowledgement routing", () => {
       const events = generatedEvents(count, projection.agentName);
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid: 71,
         total: count,
         window_start: 0,
@@ -9913,6 +9922,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid,
         total: 1,
         window_start: 0,
@@ -11817,6 +11827,7 @@ describe("submission acknowledgement routing", () => {
       });
       connection.onControlMessage?.({
         type: "task_history_start",
+        outline: [],
         tid: 71,
         total: 1,
         window_start: 0,
@@ -12345,6 +12356,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onControlMessage?.({
           type: "task_history_start",
+          outline: [],
           tid: 71,
           total: 0,
           window_start: 0,

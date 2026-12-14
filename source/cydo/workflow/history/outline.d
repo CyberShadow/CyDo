@@ -1,31 +1,16 @@
 module cydo.workflow.history.outline;
 
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse;
 import cydo.domain.tasks.model : HistoryStore;
 import cydo.domain.tasks.outline_text : OutlineUserBody, TextPrefix, selectOutlineUser;
 package(cydo) import cydo.domain.tasks.outline_text : isOutlineWhitespaceOnly, outlineTextPrefix;
-import cydo.protocol : Base;
+import cydo.protocol : Base, HistoryOutlineEntry, HistoryOutlineKind;
 import cydo.protocol.user_event : UserEventInput;
 import cydo.protocol.references : DisplayOrder, EventFlag, EventKind, UserConsumption;
 import std.algorithm : sort;
 import std.typecons : Nullable, nullable;
 
 package(cydo):
-
-enum HistoryOutlineKind { user, agent, question, answer }
-
-struct HistoryOutlineEntry
-{
-	int origin;
-	HistoryOutlineKind kind;
-	string text;
-	@JSONOptional string label;
-	bool label_is_preview;
-	bool steering;
-	bool synthetic;
-	@JSONOptional int question_count;
-	@JSONOptional Nullable!int row;
-}
 
 private Payload readPayload(Payload, string field = "event")(ref HistoryStore history, size_t seq)
 {
@@ -184,6 +169,7 @@ private OutlineUserBody selectVisibleUser(ref HistoryStore history, size_t origi
 
 // Keep the fold in parity with the browser's full-replay capture in
 // web/src/testing/outlineStreams.test.ts, checked by outline_test.d.
+// Window parity is exercised by tests/harness/conversation-outline-window.test.ts.
 HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStart,
 	scope string delegate(ref const UserEventInput) replayUserMeta)
 {
@@ -363,9 +349,10 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		{
 			if (!block.questionCount) continue;
 			entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.question,
-				block.text.text, question_count: block.questionCount));
+				block.text.text, question_count: block.questionCount, row: nullable(block.row)));
 			if ((block.completed || block.row in completedRows) && !block.denied && block.hasAnswer)
-				entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.answer, block.answer));
+				entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.answer,
+					block.answer, row: nullable(block.row)));
 		}
 		else if (block.hasText)
 			entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.agent,

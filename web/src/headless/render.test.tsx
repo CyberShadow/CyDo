@@ -180,6 +180,7 @@ function taskAfterExitReload(
   );
   const replaying = applyTaskControl(reloading, {
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 0,
     window_start: 0,

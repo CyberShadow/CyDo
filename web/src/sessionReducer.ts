@@ -458,6 +458,26 @@ function reduceCompactBoundary(
 
 // History targets
 
+function dropOutlinePrefix(
+  b: WriteBatch,
+  s: SessionState,
+  field: "origin" | "row",
+  base: number,
+  user = false,
+): SessionState {
+  if (
+    !s.outlinePrefix.some(
+      (entry) => entry[field] === base && (!user || entry.kind === "user"),
+    )
+  )
+    return s;
+  const t = b.object(s);
+  t.outlinePrefix = s.outlinePrefix.filter(
+    (entry) => entry[field] !== base || (user && entry.kind !== "user"),
+  );
+  return t;
+}
+
 export function classifyBase(
   s: SessionState,
   base: number | null,
@@ -1538,7 +1558,10 @@ function reduceItemStartedUserMessage(
   const displayBlocks = blocks as AssistantContentBlock[];
   const eventNonce = event.browser_nonce;
   const eventCydoMeta = event.meta;
-  let state = s;
+  let state =
+    classifyBase(s, base) === "outside"
+      ? dropOutlinePrefix(b, s, "origin", base!, true)
+      : s;
   const scope = {
     parent: event.parent_tool_use_id,
     sidechain: event.is_sidechain,
@@ -1681,6 +1704,16 @@ function reduceUserMessageConsumed(
   event: UserMessageConsumedEvent,
   base: number | null,
 ): SessionState {
+  const replacesEnqueue =
+    event.consumed_as === "turn_start" &&
+    !!event.native_uuid &&
+    event.native_uuid !== event.uuid;
+  if (classifyBase(s, base) === "outside") {
+    return event.consumed_as === "cancelled" ||
+      (replacesEnqueue && event.uuid.startsWith("enqueue-"))
+      ? dropOutlinePrefix(b, s, "origin", base!, true)
+      : s;
+  }
   const resolved = resolveUserRow(
     s,
     base,
@@ -1689,14 +1722,12 @@ function reduceUserMessageConsumed(
   );
   if (!resolved) return s;
   const { index: idx, row: target } = resolved;
-  const canonicalFollows =
-    event.consumed_as === "turn_start" &&
-    event.native_uuid &&
-    event.native_uuid !== event.uuid &&
-    target.uuid?.startsWith("enqueue-");
   const t = b.object(s);
   t.messages = b.array(t.messages);
-  if (event.consumed_as === "cancelled" || canonicalFollows) {
+  if (
+    event.consumed_as === "cancelled" ||
+    (replacesEnqueue && target.uuid?.startsWith("enqueue-"))
+  ) {
     t.messages.splice(idx, 1);
     return t;
   }
@@ -1994,6 +2025,8 @@ function reduceItemAbandoned(
   event: ItemAbandonedEvent,
   base: number | null,
 ): SessionState {
+  if (classifyBase(s, base) === "outside")
+    return dropOutlinePrefix(b, s, "origin", base!);
   const target = resolveItemBase(s, event.item_id, base);
   if (target === undefined) return s;
   const { blockKey } = target;
@@ -2177,6 +2210,8 @@ function reduceTurnDelta(
   rowBase: number | null,
   seq?: number,
 ): SessionState {
+  if (event.is_sidechain && classifyBase(s, rowBase) === "outside")
+    s = dropOutlinePrefix(b, s, "row", rowBase!);
   const i = resolveStreamingRow(s, rowBase, event.parent_tool_use_id);
   // An empty or pre-window turn may have no streaming row.
   if (i < 0) return s;
@@ -2207,6 +2242,8 @@ function reduceTurnStop(
   rowBase: number | null,
   seq?: number,
 ): SessionState {
+  if (event.is_sidechain && classifyBase(s, rowBase) === "outside")
+    s = dropOutlinePrefix(b, s, "row", rowBase!);
   const i = resolveStreamingRow(s, rowBase, event.parent_tool_use_id);
   // Claude may abandon every block or end an empty retry.
   if (i < 0) return s;

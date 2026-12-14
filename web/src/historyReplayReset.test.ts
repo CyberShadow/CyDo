@@ -277,6 +277,7 @@ describe("history replay reset", () => {
     };
     const start = {
       type: "task_history_start" as const,
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 0,
@@ -391,6 +392,7 @@ describe("history replay reset", () => {
         { ...reloading, historyRequests: ["replace"] },
         {
           type: "task_history_start",
+          outline: [],
           tid: 1,
           total: 1,
           window_start: 0,
@@ -623,6 +625,7 @@ describe("history replay reset", () => {
       });
       const start = {
         type: "task_history_start" as const,
+        outline: [],
         tid: 1,
         total: 1,
         window_start: 0,
@@ -742,12 +745,13 @@ describe("history replay reset", () => {
     ]);
     const header = {
       type: "task_history_start",
+      outline: [],
       tid: 1,
       total: 1,
       window_start: 0,
       history_length: 1,
       user_before_window: false,
-    } as const;
+    } satisfies Parameters<typeof beginTaskHistoryReplay>[1];
     const first = beginTaskHistoryReplay(task, header);
     const next = beginTaskHistoryReplay(
       { ...first, messages: makeRichState().messages },
@@ -1137,12 +1141,13 @@ it("restores context when a suffix replay expands to include its owner", () => {
   } satisfies Parameters<typeof reduceMessage>[1];
   const header = {
     type: "task_history_start",
+    outline: [],
     tid: 1,
     total: 2,
     window_start: 1,
     history_length: 3,
     user_before_window: true,
-  } as const;
+  } satisfies Parameters<typeof beginTaskHistoryReplay>[1];
 
   const suffix = [next, record].reduce(
     (state, event, index) =>

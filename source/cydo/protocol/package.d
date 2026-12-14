@@ -1860,6 +1860,21 @@ enum TaskStatus : string
 	importable = "importable",
 }
 
+enum HistoryOutlineKind { user, agent, question, answer }
+
+struct HistoryOutlineEntry
+{
+	int origin;
+	HistoryOutlineKind kind;
+	string text;
+	@JSONOptional string label;
+	bool label_is_preview;
+	bool steering;
+	bool synthetic;
+	@JSONOptional int question_count;
+	@JSONOptional Nullable!int row;
+}
+
 @WireSemantics(`A request_history reply opens with task_history_start, then sends sequenced replay frames and history_operations when available, and closes the replay window with task_history_end. Buffered frames and supplemental state can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
@@ -1869,6 +1884,8 @@ struct TaskHistoryStartMessage
 	int window_start;
 	int history_length;
 	bool user_before_window;
+	@WireSemantics(`Entries for the unloaded prefix, folded through the replay snapshot. Empty when window_start is zero. Text is a raw prefix of at most 512 Unicode code points. Entry identity is kind and origin. Agent text, questions, and answers carry their owning assistant row for sidechain removal.`)
+	HistoryOutlineEntry[] outline;
 }
 
 struct TaskHistoryEndMessage

@@ -40,6 +40,7 @@ const undo = {
 function start(task: TaskState, windowStart = 0, total = 0): TaskState {
   return applyTaskControl(task, {
     type: "task_history_start",
+    outline: [],
     tid,
     total,
     window_start: windowStart,

@@ -13,6 +13,13 @@ import {
 } from "../lib/markdownSerialization";
 import { decodeString } from "micromark-util-decode-string";
 import {
+  collectDefinitions,
+  decodeCharacterReferences,
+  imageAltParts,
+  referenceKey,
+  referenceSuffix,
+} from "../lib/markdownParser";
+import {
   assembleRawHtml,
   isPhrasingNode,
   rootProvenance,
@@ -252,29 +259,6 @@ function isParent(
   node: RootContent | PhrasingContent,
 ): node is Parent & (RootContent | PhrasingContent) {
   return "children" in node;
-}
-
-function referenceKey(
-  node: Definition | LinkReference | ImageReference,
-): string {
-  return (node.label ?? node.identifier).toLowerCase().replace(/\s+/g, " ");
-}
-
-function collectDefinitions(
-  node: RootContent,
-  definitions: Map<string, Definition>,
-) {
-  if (node.type === "definition") {
-    const key = referenceKey(node);
-    if (!definitions.has(key)) definitions.set(key, node);
-  } else if ("children" in node) {
-    for (const child of node.children) collectDefinitions(child, definitions);
-  }
-}
-
-function decodeCharacterReferences(value: string): string {
-  // Protect literal backslashes so the decoder only touches references.
-  return decodeString(value.replaceAll("\\", "\\\\"));
 }
 
 // Incremark's marked engine exposes marked strings with references still encoded.
@@ -741,17 +725,6 @@ function InlineChildren({ nodes }: { nodes: PhrasingContent[] }): VNode {
   return <>{items}</>;
 }
 
-function referenceSuffix(node: LinkReference | ImageReference): string {
-  switch (node.referenceType) {
-    case "shortcut":
-      return "";
-    case "collapsed":
-      return "[]";
-    case "full":
-      return `[${decodeString(node.label ?? node.identifier)}]`;
-  }
-}
-
 // Render a single inline/phrasing node
 function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
   const markdown = useAnnotation(
@@ -1068,11 +1041,10 @@ function linkLabelText(node: RootContent | PhrasingContent): string {
   return isParent(node) ? node.children.map(linkLabelText).join("") : "";
 }
 
-// Incremark keeps an image's alt text as written, including code spans.
 function imageAltLabel(alt: string) {
-  return alt
-    .split(/`([^`]+)`/)
-    .map((part, index) => (index % 2 ? <code key={index}>{part}</code> : part));
+  return imageAltParts(alt).map((part, index) =>
+    index % 2 ? <code key={index}>{part}</code> : part,
+  );
 }
 
 function InlineLink({ node }: { node: FileLinkNode }) {

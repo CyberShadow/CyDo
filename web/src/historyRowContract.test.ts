@@ -446,6 +446,7 @@ it.each(
         const start = (task: TaskState) =>
           applyTaskControl(enqueueHistoryRequest(task, "replace"), {
             type: "task_history_start",
+            outline: [],
             tid: 1,
             total: split,
             window_start: cut,

@@ -21,7 +21,7 @@ import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
 import { hangTimeout } from "../test-support/hangTimeout";
-import { HistoryRequests } from "./historyRequests";
+import { HistoryRequests, type HistoryWindowOptions } from "./historyRequests";
 import { TaskModel } from "./taskModel";
 
 type ReceivedFrame =
@@ -83,8 +83,13 @@ export class HarnessClient {
   }
 
   private createHistoryRequests() {
-    return new HistoryRequests((tid) => {
-      this.send({ type: "request_history", tid });
+    return new HistoryRequests((tid, options) => {
+      this.send({
+        type: "request_history",
+        tid,
+        max_events: options?.maxEvents,
+        start_before: options?.startBefore,
+      });
       this.model.requestHistory(tid);
     });
   }
@@ -672,7 +677,14 @@ export class HarnessClient {
     this.historyRequests.subscribe(tid);
   }
 
-  async reloadHistory(tid: number, timeoutMs?: number) {
+  async reloadHistory(
+    tid: number,
+    optionsOrTimeout?: HistoryWindowOptions | number,
+  ) {
+    const timeoutMs =
+      typeof optionsOrTimeout === "number" ? optionsOrTimeout : undefined;
+    const options =
+      typeof optionsOrTimeout === "object" ? optionsOrTimeout : undefined;
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
@@ -686,11 +698,15 @@ export class HarnessClient {
         if (this.tasks.get(tid)?.uuid !== task.uuid)
           throw new Error(`Cannot reload history: task ${tid} was deleted`);
         if (!sent) {
-          sent = this.historyRequests.tryExplicitReload(tid, (message) => {
-            if (message === undefined)
-              snapshot = structuredClone(this.tasks.get(tid)!);
-            else failure = message;
-          });
+          sent = this.historyRequests.tryExplicitReload(
+            tid,
+            (message) => {
+              if (message === undefined)
+                snapshot = structuredClone(this.tasks.get(tid)!);
+              else failure = message;
+            },
+            options,
+          );
         }
         return snapshot;
       },
