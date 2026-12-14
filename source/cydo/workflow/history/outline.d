@@ -5,7 +5,7 @@ import cydo.domain.tasks.model : HistoryStore;
 import cydo.domain.tasks.outline_text : OutlineUserBody, TextPrefix, selectOutlineUser;
 package(cydo) import cydo.domain.tasks.outline_text : isOutlineWhitespaceOnly, outlineTextPrefix;
 import cydo.protocol : Base;
-import cydo.protocol.user_event : UserEventInput, replayedMeta;
+import cydo.protocol.user_event : UserEventInput;
 import cydo.protocol.references : DisplayOrder, EventFlag, EventKind, UserConsumption;
 import std.algorithm : sort;
 import std.typecons : Nullable, nullable;
@@ -154,8 +154,7 @@ private OutlineUserBody selectUserOrigin(ref HistoryStore history, size_t origin
 		auto event = readPayload!(UserEventInput, "unconfirmedUserEvent")(history, origin);
 		return selectOutlineUser(event, event.meta, true);
 	}
-	auto event = readPayload!UserEventInput(history, origin);
-	return selectOutlineUser(event, replayedMeta(event, replayUserMeta(event)));
+	return history.memoizedOutlineUser(origin, replayUserMeta);
 }
 
 private OutlineUserBody selectVisibleUser(ref HistoryStore history, size_t origin,

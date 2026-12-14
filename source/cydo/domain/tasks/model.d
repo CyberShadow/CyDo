@@ -26,6 +26,8 @@ import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, Brows
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
+import cydo.protocol.user_event : UserEventInput, replayedMeta;
+import cydo.domain.tasks.outline_text : OutlineUserBody, selectOutlineUser;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, Persistence, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -467,6 +469,7 @@ private:
     int[] base_;
     int[] rowBases_;
     EventFacts[] facts_;
+    OutlineUserBody*[] outlineUsers_;
     bool hasSessionInit_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
@@ -513,6 +516,32 @@ public:
         return userConsumption_.get(seq, UserConsumption.confirm);
     }
 
+    // History replies must fold before sending any frames, within the
+    // request's error handler. A template failure leaves this entry uncached.
+    package(cydo) ref const(OutlineUserBody) memoizedOutlineUser(size_t seq,
+        scope string delegate(ref const UserEventInput) replayUserMeta)
+    {
+        assert(facts_[seq].kind == EventKind.userStart);
+        if (outlineUsers_[seq] is null)
+        {
+            UserEventInput input;
+            this[seq].enter((scope const(ubyte)[] bytes) {
+                input = readReplayUser(cast(const(char)[]) bytes);
+            });
+            auto body = selectOutlineUser(input, replayedMeta(input, replayUserMeta(input)));
+            auto selection = new OutlineUserBody;
+            *selection = body;
+            outlineUsers_[seq] = selection;
+        }
+        return *outlineUsers_[seq];
+    }
+
+    private static UserEventInput readReplayUser(scope const(char)[] bytes)
+    {
+        @JSONPartial static struct Envelope { UserEventInput event; }
+        return jsonParse!Envelope(bytes).event;
+    }
+
     package(cydo) const(EventFacts)[] eventFacts() const
     {
         return facts_;
@@ -550,6 +579,7 @@ private:
             auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &persistedUserUuid);
             base = indexed.base;
             facts_ ~= indexed.facts;
+            outlineUsers_ ~= null;
             if (indexed.consumption != UserConsumption.confirm)
                 userConsumption_[seq] = indexed.consumption;
             hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
@@ -824,8 +854,12 @@ public:
             event.unsafeContents == history_[i].unsafeContents,
             "History replacement must preserve user consumption");
         event.enter((scope const(ubyte)[] bytes) {
-            enforce(ReferenceIndex.classify(cast(const(char)[]) bytes) == facts_[i],
+            auto envelope = cast(const(char)[]) bytes;
+            enforce(ReferenceIndex.classify(envelope) == facts_[i],
                 "History replacement must preserve event facts");
+            if (facts_[i].kind == EventKind.userStart)
+                enforce(readReplayUser(cast(const(char)[]) history_[i].unsafeContents) == readReplayUser(envelope),
+                    "History replacement must preserve user outline input");
         });
         history_[i] = event;
     }
@@ -921,6 +955,7 @@ public:
         base_ = null;
         rowBases_ = null;
         facts_ = null;
+        outlineUsers_ = null;
         hasSessionInit_ = false;
         anchorBases_ = null;
         launcherBases_ = null;
@@ -1078,6 +1113,7 @@ private:
         assert(base_.length == history_.length, "history/base length mismatch");
         assert(rowBases_.length == history_.length, "history/row base length mismatch");
         assert(facts_.length == history_.length, "history/facts length mismatch");
+        assert(outlineUsers_.length == history_.length, "history/outline user length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
         if (state_ == State.resourceDeferred || isLoadedResource)

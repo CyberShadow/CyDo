@@ -289,3 +289,80 @@ unittest
 	hasWindowedReplay |= check("Pi aborted tool", "pi", (new PiAgent).createHistoryReplay(), import("pi/aborted-tool.jsonl"));
 	assert(hasWindowedReplay);
 }
+
+@("Outline memo retries failed entries and is cleared by history resets")
+unittest
+{
+	import cydo.foundation.json : toJson;
+	import cydo.domain.storage.persistence : LoadedHistory;
+	import cydo.foundation.system.known_messages :
+		KnownSystemMessageKind, followUpFromParentSubject, wrapKnownSystemMessage;
+	import std.algorithm.mutation : move;
+	import std.exception : assertThrown, collectException;
+
+	enum start = `{"event":{"type":"item/started","item_type":"user_message","text":`;
+	auto reminder = wrapKnownSystemMessage("SYSTEM",
+		KnownSystemMessageKind.postCompactionTaskModeReminder, "Reminder");
+	auto followUp = wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.followUpFromParent,
+		"Context: Follow-up details", followUpFromParentSubject(1));
+	auto first = start ~ toJson(reminder) ~ "}}";
+	auto second = start ~ toJson(followUp) ~ "}}";
+
+	auto failure = new Exception("Test template I/O failure");
+	bool unavailable = true;
+	string templateText = "Context: {{ message }}";
+	size_t selections;
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		loadTemplateText: (string name, string project) {
+			assert(name == "prompts/follow_up_from_parent.md", name);
+			if (unavailable) throw failure;
+			return templateText;
+		}));
+	auto replayMeta = (ref const UserEventInput event) {
+		selections++;
+		return normalizer.replayMetaJson(event);
+	};
+	auto history = emptyHistory("claude");
+	history.reset(Watermark.atBytes(1));
+	history.appendLive(Data(second.representation), null);
+	void load()
+	{
+		LoadedHistory batch;
+		batch.history ~= Data(first.representation);
+		assert(history.load((ulong) => move(batch)));
+	}
+	load();
+	assert(history.length == 2 && selections == 0);
+
+	// The first entry remains valid. The entry that threw is tried again.
+	assert(collectException(historyOutline(history, history.length, replayMeta)) is failure);
+	assert(selections == 2);
+	unavailable = false;
+	auto entries = historyOutline(history, history.length, replayMeta);
+	assert(selections == 3 && entries.length == 2);
+	assert(entries[0].label == "Post-compaction task mode reminder");
+	assert(entries[1].label == "Follow-up from parent" && entries[1].text == "Follow-up details");
+	assert(historyOutline(history, history.length, replayMeta) == entries && selections == 3);
+
+	auto backfilled = second[0 .. $ - 2] ~ `,"history_boundary":{}}}`;
+	history.replaceAt(1, Data(backfilled.representation));
+	auto changed = second[0 .. $ - 2] ~ `,"params":{"item":{"text":"different"}}}}`;
+	assertThrown(history.replaceAt(1, Data(changed.representation)));
+	assert(historyOutline(history, history.length, replayMeta) == entries && selections == 3);
+
+	history.reload(Watermark.atBytes(1));
+	load();
+	assert(selections == 3);
+	auto reloaded = historyOutline(history, history.length, replayMeta);
+	assert(selections == 4 && reloaded.length == 1 && reloaded[0].label == entries[0].label);
+
+	history.reset(Watermark.none());
+	history.appendLive(Data(second.representation), null);
+	assert(selections == 4);
+	templateText = "Other: {{ message }}";
+	auto reset = historyOutline(history, history.length, replayMeta);
+	assert(selections == 5 && reset.length == 1);
+	assert(reset[0].label == entries[1].label && reset[0].label_is_preview);
+}

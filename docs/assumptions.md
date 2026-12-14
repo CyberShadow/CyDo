@@ -47,6 +47,11 @@ Cases listed under "Must be handled" are real and in scope.
   is unsupported. Affected task views may fail fast until their history
   reloads on session stop or server restart.
 
+## Prompt templates
+
+- **Existing prompt template files are readable.** An I/O error while reading
+  one during history replay is out of scope and fails the affected request.
+
 ## Claude transcript
 
 - **The mirror follows the file.** Claude appends rows to the session file
