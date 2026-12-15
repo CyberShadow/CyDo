@@ -798,12 +798,11 @@ unittest
 
 	auto expected = [pending, f.prefix, f.live];
 	f.assertEvents(expected);
-	assert(f.activity == expected.length);
+	assert(f.activity == 2); // appendLive + one activity for the settled load's live buffered rows.
 	tabs.assertReply(f.tid, requester.sent[1 .. $], expected);
 	assert(other.sent == [reload]);
 	pipeline.handleRequestHistory(other, f.tid);
 	tabs.assertReply(f.tid, other.sent[1 .. $], expected);
-
 }
 
 @("File resource resets announce every outcome before subscribers replay it")
