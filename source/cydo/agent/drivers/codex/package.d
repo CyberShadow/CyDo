@@ -569,34 +569,26 @@ class CodexAgent : DriverServedHistoryAgent
 						outcome.fulfill(ThreadForkOutcome(false, "",
 							"Could not release fork child subscription " ~ result.thread.id ~ detail));
 					}
-					// A fork is publishable only after unsubscribe succeeds. A
-					// release primitive for publishing after owner loss is deferred.
 					if (server.dead)
 						return failRelease(" because the Codex app-server exited");
-					auto release = server.unsubscribeThread(result.thread.id);
-					try
+					auto release = server.releaseUnroutedThread(result.thread.id);
+					assert(release !is null, "Fork child already has a Codex route");
+					if (!forkOwner.acceptsWork)
 					{
-						enforce(forkOwner.acceptsWork, "Codex fork parent exited");
-					}
-					catch (Exception e)
-					{
-						release.then((JsonRpcResponse response) {
-							if (response.isError)
-								warningf("thread/unsubscribe failed: %s", response.error.get.message);
-						}, (Exception releaseError) {
-							warningf("thread/unsubscribe failed: %s", releaseError.msg);
-						}).ignoreResult();
-						outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
+						release.ignoreResult();
+						outcome.fulfill(ThreadForkOutcome(false, "", "Codex fork parent exited"));
 						return;
 					}
-					release
-						.then((JsonRpcResponse unsubscribed) {
-							if (unsubscribed.isError)
-								return failRelease(": " ~ unsubscribed.error.get.message);
-							outcome.fulfill(ThreadForkOutcome(true, result.thread.id, ""));
-						}, (Exception e) {
-							failRelease(": " ~ e.msg);
-						}).ignoreResult();
+					release.then((ThreadRelease released) {
+						if (released.cause != ThreadRelease.Cause.unloaded)
+							return failRelease(" because the Codex app-server exited");
+						if (forkOwner.endingRequested)
+						{
+							outcome.fulfill(ThreadForkOutcome(false, "", "Codex fork parent exited"));
+							return;
+						}
+						outcome.fulfill(ThreadForkOutcome(true, result.thread.id, ""));
+					}).ignoreResult();
 				}, (Exception e) {
 					outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
 				}).ignoreResult();
@@ -1514,7 +1506,7 @@ unittest
 	import std.conv : to;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 
-	import cydo.foundation.testing : drainNextTicks;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	JsonRpcResponse threadResponse(string threadId)
 	{
@@ -1588,6 +1580,7 @@ unittest
 	JsonRpcResponse unsubscribed;
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
 	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	connection.receiveThreadClosed("fresh-thread");
 	drainNextTicks();
 	auto childConfig = sourceConfig;
 	auto fork = agent.forkSession(owner, 72, "source-thread",
@@ -1616,6 +1609,9 @@ unittest
 	assert(parseJSON(toJson(unsubscribe.params))["threadId"].str == "child-thread");
 	connection.respond(unsubscribe, unsubscribed);
 	drainNextTicks();
+	assert(!forkSettled);
+	connection.receiveThreadClosed("child-thread");
+	drainNextTicks();
 	assert(forkSettled && outcome.ok && outcome.threadId == "child-thread");
 
 	agent.forkSession(owner, 73, "source-thread", null,
@@ -1631,6 +1627,7 @@ unittest
 	connection.respond(backupRequest, threadResponse("backup-thread"));
 	drainNextTicks();
 	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	connection.receiveThreadClosed("backup-thread");
 	drainNextTicks();
 
 	bool userForkSettled;
@@ -1652,6 +1649,7 @@ unittest
 	drainNextTicks();
 	assert(!userForkSettled);
 	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	connection.receiveThreadClosed("user-fork-thread");
 	drainNextTicks();
 	assert(userForkSettled);
 
@@ -1702,12 +1700,14 @@ unittest
 	auto lateUnsubscribe = connection.takeRequest("thread/unsubscribe");
 	assert(parseJSON(toJson(lateUnsubscribe.params))["threadId"].str == "late-child-thread");
 	connection.respond(lateUnsubscribe, unsubscribed);
+	connection.receiveThreadClosed("late-child-thread");
 	drainNextTicks();
 	assert(!server.hasThreadRouteForTest("late-child-thread"));
 	assert(!disconnectedForkSettled);
 	connection.respond(forkReplyBeforeDisconnect, threadResponse("disconnected-child-thread"));
 	connection.peerDisconnected("app-server disconnected");
-	drainNextTicks();
+	server.confirmedExit(1);
+	drainNextTicksAndDueTimers();
 	assert(disconnectedForkSettled && forkReplyBeforeDisconnectSettled);
 }
 
@@ -3337,6 +3337,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	private @property bool acceptsWork() const { return alive_ && !closing_ && (server is null || !server.dead); }
+	private @property bool endingRequested() const { return ending_.begun && ending_.cause == EndingCause.requested; }
 	@property bool alive() { return alive_; }
 	private InputStateObserver inputStateObserver_;
 	@property InputState inputState()
@@ -6729,6 +6730,7 @@ unittest
 	JsonRpcResponse released;
 	released.result = SO.from(["status": "unsubscribed"]);
 	connection.respond(successfulRelease, released);
+	connection.receiveThreadClosed("released-child");
 	JsonRpcResponse refused;
 	refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest,
 		"unsubscribe refused by peer");
@@ -6747,8 +6749,7 @@ unittest
 	{
 		auto outcome = outcomes[tid];
 		assert(!outcome.ok && outcome.threadId.length == 0);
-		auto detail = tid == 2 ? ": JSON-RPC connection closed: test EOF"
-			: " because the Codex app-server exited";
+		auto detail = " because the Codex app-server exited";
 		assert(outcome.error == "Could not release fork child subscription " ~ childId
 			~ detail, outcome.error);
 	}
@@ -6757,7 +6758,7 @@ unittest
 	assert(outcomes[4].ok && outcomes[4].threadId == "released-child");
 	assert(!outcomes[5].ok && outcomes[5].threadId.length == 0);
 	assert(outcomes[5].error ==
-		"Could not release fork child subscription refused-child: unsubscribe refused by peer",
+		"Could not release fork child subscription refused-child because the Codex app-server exited",
 		outcomes[5].error);
 	assert(connection.sentMessages.length == 0, "retiring fork must not send unsubscribe");
 }
@@ -12188,4 +12189,144 @@ unittest
 	connection.receiveThreadClosed("cb-thread");
 	drainNextTicks();
 	assert(!session.alive && exits == [0]);
+}
+
+@("Live Codex forkSession waits for child release and checks parent acceptsWork at reply and settlement")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	JsonRpcResponse threadResponse(string id)
+	{
+		JsonRpcResponse response;
+		response.result = jsonParse!SO(`{"thread":{"id":"` ~ id ~ `"},"model":"model"}`);
+		return response;
+	}
+
+	ProcessLaunch launch;
+	SessionConfig config;
+	config.workDir = "/work";
+
+	// 1. notLoaded reply publishes the fork immediately.
+	{
+		auto f = new CodexChildRouteFixture("parent");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		launch.nativeHistoryProfile.driver = f.agent.driver;
+		ThreadForkOutcome[] outcomes;
+		f.agent.forkSession(f.owner, 2, "parent", null,
+			HistoryBoundaryKind.agent_turn, launch, config)
+			.then((ThreadForkOutcome o) { outcomes ~= o; }).ignoreResult();
+		f.connection.respond(f.connection.takeRequest("thread/fork"), threadResponse("child-not-loaded"));
+		drainNextTicks();
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		assert(jsonParse!ThreadUnsubscribeParams(toJson(unsub.params)).threadId == "child-not-loaded");
+		assert(outcomes.length == 0);
+		JsonRpcResponse notLoaded;
+		notLoaded.result = SO.from(["status": "notLoaded"]);
+		f.connection.respond(unsub, notLoaded);
+		drainNextTicks();
+		assert(outcomes.length == 1 && outcomes[0].ok && outcomes[0].threadId == "child-not-loaded");
+	}
+
+	// 2. Parent closes mid-release on a kept-alive server: does not publish the fork.
+	{
+		auto f = new CodexChildRouteFixture("parent");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		launch.nativeHistoryProfile.driver = f.agent.driver;
+		ThreadForkOutcome[] outcomes;
+		f.agent.forkSession(f.owner, 2, "parent", null,
+			HistoryBoundaryKind.agent_turn, launch, config)
+			.then((ThreadForkOutcome o) { outcomes ~= o; }).ignoreResult();
+		f.connection.respond(f.connection.takeRequest("thread/fork"), threadResponse("child-mid-close"));
+		drainNextTicks();
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		JsonRpcResponse ack;
+		ack.result = SO.from(["status": "unsubscribed"]);
+		f.connection.respond(unsub, ack);
+		drainNextTicks();
+		assert(outcomes.length == 0);
+
+		// Close parent while child release is still pending.
+		f.owner.end(EndMode.finishTurn);
+		f.connection.takeRequest("thread/unsubscribe"); // parent unsubscribe
+		assert(!f.owner.acceptsWork && f.server.state == AppServerProcess.State.ready);
+		f.connection.receiveThreadClosed("child-mid-close");
+		drainNextTicks();
+		assert(outcomes.length == 1 && !outcomes[0].ok && outcomes[0].threadId.length == 0
+			&& outcomes[0].error == "Codex fork parent exited", outcomes[0].error);
+		f.connection.receiveThreadClosed("parent");
+		drainNextTicks();
+	}
+
+	// 3. Parent already closed at reply time: still unsubscribes child and yields "Codex fork parent exited".
+	{
+		auto f = new CodexChildRouteFixture("parent");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		launch.nativeHistoryProfile.driver = f.agent.driver;
+		ThreadForkOutcome[] outcomes;
+		f.agent.forkSession(f.owner, 2, "parent", null,
+			HistoryBoundaryKind.agent_turn, launch, config)
+			.then((ThreadForkOutcome o) { outcomes ~= o; }).ignoreResult();
+		auto forkReq = f.connection.takeRequest("thread/fork");
+		f.owner.end(EndMode.finishTurn);
+		f.connection.takeRequest("thread/unsubscribe"); // parent unsubscribe
+		f.connection.receiveThreadClosed("parent");
+		drainNextTicks();
+		assert(!f.owner.alive && !f.owner.acceptsWork);
+
+		f.connection.respond(forkReq, threadResponse("child-after-close"));
+		drainNextTicks();
+		auto childUnsub = f.connection.takeRequest("thread/unsubscribe");
+		assert(jsonParse!ThreadUnsubscribeParams(toJson(childUnsub.params)).threadId == "child-after-close");
+		assert(outcomes.length == 1 && !outcomes[0].ok && outcomes[0].threadId.length == 0
+			&& outcomes[0].error == "Codex fork parent exited", outcomes[0].error);
+		f.connection.receiveThreadClosed("child-after-close");
+		drainNextTicks();
+	}
+
+	// 4. Server exit during child release wait yields app-server exited error.
+	{
+		auto f = new CodexChildRouteFixture("parent");
+		auto keepAlive = f.reserveOperation();
+		launch.nativeHistoryProfile.driver = f.agent.driver;
+		ThreadForkOutcome[] outcomes;
+		f.agent.forkSession(f.owner, 2, "parent", null,
+			HistoryBoundaryKind.agent_turn, launch, config)
+			.then((ThreadForkOutcome o) { outcomes ~= o; }).ignoreResult();
+		f.connection.respond(f.connection.takeRequest("thread/fork"), threadResponse("child-exit"));
+		drainNextTicks();
+		f.connection.takeRequest("thread/unsubscribe");
+		f.server.kill();
+		f.server.confirmedExit(137);
+		drainNextTicksAndDueTimers();
+		assert(outcomes.length == 1 && !outcomes[0].ok && outcomes[0].threadId.length == 0
+			&& outcomes[0].error == "Could not release fork child subscription child-exit because the Codex app-server exited",
+			outcomes[0].error);
+	}
+
+	// 5. Child thread/closed arrives, then parent terminates before continuations drain: must not publish.
+	{
+		auto f = new CodexChildRouteFixture("parent");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		launch.nativeHistoryProfile.driver = f.agent.driver;
+		ThreadForkOutcome[] outcomes;
+		f.agent.forkSession(f.owner, 2, "parent", null,
+			HistoryBoundaryKind.agent_turn, launch, config)
+			.then((ThreadForkOutcome o) { outcomes ~= o; }).ignoreResult();
+		f.connection.respond(f.connection.takeRequest("thread/fork"), threadResponse("child-term-race"));
+		drainNextTicks();
+		f.connection.takeRequest("thread/unsubscribe");
+
+		// Child unloads, then parent terminates in the same tick before continuations drain.
+		f.connection.receiveThreadClosed("child-term-race");
+		f.owner.end(EndMode.terminate);
+		f.server.confirmedExit(143);
+		drainNextTicksAndDueTimers();
+		assert(outcomes.length == 1 && !outcomes[0].ok && outcomes[0].threadId.length == 0
+			&& outcomes[0].error == "Codex fork parent exited", outcomes[0].error);
+	}
 }

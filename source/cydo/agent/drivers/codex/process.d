@@ -769,11 +769,6 @@ class AppServerProcess : NativeRunHost
 		return codec.sendRequest(req, onDispatched);
 	}
 
-	package Promise!JsonRpcResponse unsubscribeThread(string threadId)
-	{
-		return sendRequest("thread/unsubscribe", toJson(ThreadUnsubscribeParams(threadId)));
-	}
-
 	package bool hasPendingRelease(string threadId) const
 	{
 		return (threadId in releases_) !is null;

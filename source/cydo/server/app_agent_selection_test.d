@@ -2326,6 +2326,7 @@ unittest
 	JsonRpcResponse unsubscribed;
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
 	f.connection.respond(f.connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	f.connection.receiveThreadClosed("forked-child");
 	drainNextTicks();
 	assert(app.tasks[forkTid].agentSessionId == "forked-child", toJson(fixture.socket.sent));
 	foreach (row; app.persistence.loadTasks())

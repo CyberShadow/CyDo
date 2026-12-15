@@ -1359,6 +1359,7 @@
               git
               sqlite
             ] ++ lib.optional (kind == "ui" && stem == "auth") pkgs.which
+              ++ lib.optional (kind == "harness" && stem == "codex-thread-release") pkgs.util-linux
               ++ testRunner.inputs ++ extraNativeBuildInputs;
 
             CYDO_TEST_AGENT = agentType;
