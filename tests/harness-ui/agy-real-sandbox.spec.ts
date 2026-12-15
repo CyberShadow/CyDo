@@ -120,7 +120,6 @@ test.describe("explicit executable override", () => {
       await sendMessage(page, 'Please reply with "unexpected PATH fallback"');
       await expect(page.locator(".command-error-message")).toHaveText(
         "Failed to execute `" + executable + "`: No such file or directory",
-        { timeout: 20_000 },
       );
     },
   );

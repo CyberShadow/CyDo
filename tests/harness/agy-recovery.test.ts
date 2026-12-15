@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { blockedCommand } from "../lib/blocked-command";
 import {
   assertFirstPrompt,
@@ -268,7 +269,7 @@ harnessTest(
         cwd: backend.workDir,
         env: backend.env,
         encoding: "utf8",
-        timeout: 30_000,
+        timeout: hangTimeout,
       },
     );
     assert.ifError(result.error);
@@ -321,7 +322,7 @@ workspaces:
         cwd: backend.workDir,
         env: { ...backend.env, AGY_ADC_AUTH: "1" },
         encoding: "utf8",
-        timeout: 30_000,
+        timeout: hangTimeout,
       },
     );
     assert.ifError(result.error);

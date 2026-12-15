@@ -179,7 +179,7 @@ test(
       )
       .toBeLessThanOrEqual(outerBox.x);
 
-    await innerToggle.click({ timeout: 5000 });
+    await innerToggle.click();
     await expect(innerToggle).toHaveAttribute("title", "Show rendered");
     await innerToggle.click();
     await expect(innerToggle).toHaveAttribute("title", "Show source");

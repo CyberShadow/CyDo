@@ -99,7 +99,7 @@ async function killBackend(
     let expired = false;
     if (mode === "crash") {
       kill(-pgid);
-      if (await waitForExit(AbortSignal.timeout(escalationWait)))
+      if (await waitForExit(AbortSignal.timeout(hangTimeout)))
         throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
     } else {
       if (proc.exitCode === null && proc.signalCode === null)
