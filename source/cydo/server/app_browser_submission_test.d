@@ -4026,7 +4026,7 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 		WsMessage stop;
 		stop.tid = tid;
 		stop.scope_ = Nullable!KillScope(KillScope.task);
-		app.handleKillMsg(fixture.socket, stop);
+		app.sessionSteering.killTask(fixture.socket, stop);
 		assert(task.wasKilledByUser);
 	}
 

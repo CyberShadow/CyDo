@@ -3105,7 +3105,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (scenario == "end-reload-wire")
 				fixture.app.taskSessionRunner.endTask(createdTid);
 			else
-				fixture.app.handleKillMsg(fixture.socket, request);
+				fixture.app.sessionSteering.killTask(fixture.socket, request);
 			drainNextTicks();
 			assert(old.closes == (scenario == "end-reload-wire" ? 1 : 0));
 			assert(old.stops == (scenario == "end-reload-wire" ? 0 : 1));
@@ -3299,7 +3299,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.alive_ = false;
 			task.agentSessionId = "retired-owner-session";
 			fixture.app.runtimeState.testConfig.suggestions = false;
-			fixture.app.handleResumeMsg(fixture.socket, request);
+			fixture.app.sessionSteering.resumeTask(fixture.socket, request);
 			assert(task.processQueue.alivePending);
 		}
 
@@ -3315,7 +3315,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			submit(nonce);
 			assert(task.processQueue.alivePending);
 			if (scenario.endsWith("End"))
-				app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+				app.sessionSteering.closeStdin(WsMessage(tid: createdTid));
 			else
 			{
 				if (scenario.endsWith("reaped Kill"))
@@ -3323,12 +3323,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					old.reapedForTest = true;
 					old.reapedHandler();
 				}
-				app.handleKillMsg(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				app.sessionSteering.killTask(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(old.stops == (old.reapedForTest ? 0 : 1));
 			}
 			auto resumeRequest = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-supersession");
 			auto before = fixture.socket.sent.length;
-			app.handleResumeMsg(fixture.socket, resumeRequest);
+			app.sessionSteering.resumeTask(fixture.socket, resumeRequest);
 			assert(runner.sessionForTask(createdTid) is old);
 			old.deliverServerExit(0);
 			drainNextTicks();
@@ -3356,7 +3356,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
 				submit();
 				assert(task.processQueue.alivePending);
-				app.handleResumeMsg(fixture.socket, first);
+				app.sessionSteering.resumeTask(fixture.socket, first);
 				assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 				old.deliverServerExit(0);
 				drainNextTicks();
@@ -3368,19 +3368,19 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 			task.agentSessionId = "retired-owner-session";
 			auto second = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-second");
-			app.handleResumeMsg(fixture.socket, first);
-			app.handleResumeMsg(fixture.socket, second);
+			app.sessionSteering.resumeTask(fixture.socket, first);
+			app.sessionSteering.resumeTask(fixture.socket, second);
 			assert(task.processQueue.alivePending);
 			auto beforeStop = tab.sent.length;
 			if (scenario == "Kill cancels Resumes after reap")
 			{
 				old.reapedForTest = true;
 				old.reapedHandler();
-				app.handleKillMsg(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				app.sessionSteering.killTask(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(!task.sessionKilled && old.stops == 0);
 			}
 			else
-				app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+				app.sessionSteering.closeStdin(WsMessage(tid: createdTid));
 			old.deliverServerExit(0);
 			drainNextTicks();
 			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
@@ -3396,7 +3396,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					assert(row.status == "completed");
 			auto fresh = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-stop");
 			before = fixture.socket.sent.length;
-			app.handleResumeMsg(fixture.socket, fresh);
+			app.sessionSteering.resumeTask(fixture.socket, fresh);
 			drainNextTicks();
 			replies = resumeReplies(fixture.socket.sent[before .. $]);
 			assert(replies.length == 1 && latestSession !is old);
@@ -3422,7 +3422,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (manual)
 			{
 				fixture.app.runtimeState.testConfig.suggestions = false;
-				fixture.app.handleResumeMsg(fixture.socket, request);
+				fixture.app.sessionSteering.resumeTask(fixture.socket, request);
 				drainNextTicks();
 				assert(task.turns.userOwned, "Resume must take ownership of a finished child");
 			}
@@ -3555,7 +3555,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		else if (scenario == "kill before send")
 		{
 			old.exitsOnClose = true;
-			fixture.app.handleKillMsg(fixture.socket, request);
+			fixture.app.sessionSteering.killTask(fixture.socket, request);
 		}
 		else if (scenario != "crash supersedes send" && scenario != "shutdown wake"
 			&& !undoBeforeExit)
@@ -3608,7 +3608,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario == "restart nudge")
 			runner.resumeActiveTask(createdTid, true);
 		if (scenario == "kill after send")
-			fixture.app.handleKillMsg(fixture.socket, request);
+			fixture.app.sessionSteering.killTask(fixture.socket, request);
 		bool reset = scenario.canFind("reset") || undoBeforeExit;
 		if (scenario.canFind("reset"))
 			task.history.reset(Watermark.none());
@@ -5014,7 +5014,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			auto result = transition(state);
 			if (state == ProcessState.Alive)
 				onNextTick(socketManager, () {
-					app.handleCloseStdinMsg(WsMessage(tid: child));
+					app.sessionSteering.closeStdin(WsMessage(tid: child));
 					if (holdDuringLaunch)
 					{
 						assert(task.turns.endRequested && task.turns.busy);
@@ -5022,7 +5022,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 					}
 					else
 					{
-						app.handleCloseStdinMsg(WsMessage(tid: child));
+						app.sessionSteering.closeStdin(WsMessage(tid: child));
 						agent.session.exit(0);
 					}
 				});
@@ -5160,7 +5160,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			WsMessage stop;
 			stop.tid = child;
 			stop.scope_ = Nullable!KillScope(KillScope.task);
-			app.handleKillMsg(fixture.socket, stop);
+			app.sessionSteering.killTask(fixture.socket, stop);
 			assert(task.wasKilledByUser);
 		}
 		else
@@ -5947,13 +5947,13 @@ unittest
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "queued-resume");
 		auto live = WsMessage(type: "resume", tid: tid, correlation_id: "mapped-resume");
 		auto before = fixture.socket.sent.length;
-		app.handleResumeMsg(fixture.socket, first);
-		app.handleResumeMsg(fixture.socket, second);
+		app.sessionSteering.resumeTask(fixture.socket, first);
+		app.sessionSteering.resumeTask(fixture.socket, second);
 		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
 		drainNextTicks();
 		assert(launches == 1 && runner.sessionForTask(tid) is session);
 		assert(task.status == TaskStatus.alive && resumeReplies(fixture.socket.sent[before .. $]).length == 0);
-		app.handleResumeMsg(fixture.socket, live);
+		app.sessionSteering.resumeTask(fixture.socket, live);
 		drainNextTicks();
 		assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 
@@ -6113,7 +6113,7 @@ unittest
 
 	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "live-resume");
 	auto before = fixture.socket.sent.length;
-	app.handleResumeMsg(fixture.socket, request);
+	app.sessionSteering.resumeTask(fixture.socket, request);
 	drainNextTicks();
 	auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 	assert(replies.length == 1);
@@ -6154,14 +6154,14 @@ unittest
 
 		auto request = WsMessage(type: "resume", tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
 		auto before = fixture.socket.sent.length;
-		app.handleResumeMsg(fixture.socket, request);
+		app.sessionSteering.resumeTask(fixture.socket, request);
 		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
 		if (stop == "legacy disconnect")
 			fixture.socket.disconnectIfConnected("requester left", DisconnectType.requested);
 		if (stop == "kill")
-			app.handleKillMsg(fixture.socket, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
+			app.sessionSteering.killTask(fixture.socket, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
 		else
-			app.handleCloseStdinMsg(WsMessage(tid: tid));
+			app.sessionSteering.closeStdin(WsMessage(tid: tid));
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		if (stop == "legacy disconnect")

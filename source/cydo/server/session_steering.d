@@ -1,6 +1,7 @@
 module cydo.server.session_steering;
 
-import std.logger : errorf;
+import std.array : join;
+import std.logger : errorf, warningf;
 import std.string : representation;
 
 import ae.net.asockets : onNextTick, socketManager;
@@ -15,11 +16,13 @@ import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.session : AgentSession, MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
+import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessagePrefix, wrapKnownSystemMessage;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
+import cydo.server.task_resume : resumeBrowserTask;
 import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage,
-	RetryCommandInput, TranslatedEvent,
+	KillScope, RetryCommandInput, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -53,6 +56,14 @@ struct SessionSteeringHost
 	void delegate(int tid) activateRunningTurn;
 	void delegate(int tid, string subject, string reason) reportUnavailableAgent;
 	void delegate(Exception e) failFast;
+	bool delegate(int tid) isArchiveTransitioning;
+	bool delegate(const TaskData* td) reopensForUser;
+	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to, TaskNotificationChange) transitionTaskFrom;
+	void delegate(int tid) generateSuggestions;
+	void delegate(int tid) pumpWorkflow;
+	bool delegate(ref TaskData task) taskCanStop;
+	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
+	string delegate(ref const TaskData td) taskLaunchRefusal;
 }
 
 final class SessionSteering
@@ -65,6 +76,75 @@ final class SessionSteering
 	}
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
+
+	void resumeTask(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		void reply(string reason = null)
+		{
+			if (json.correlation_id.length)
+				host.finishTaskWrite(ws, json, reason);
+			else if (reason.length)
+				host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
+		}
+
+		resumeBrowserTask(tid, tid >= 0 ? host.getTask(tid) : null, host.isArchiveTransitioning(tid),
+			host.taskLaunchRefusal, host.taskSessionRunner(), host.historyPipeline(), &reply, {
+				auto current = host.getTask(tid);
+				const reopensChild = host.reopensForUser(current);
+				if (current.status != TaskStatus.alive)
+					host.transitionTaskFrom(tid, [TaskStatus.pending, TaskStatus.active,
+						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+						TaskStatus.alive, TaskNotificationChange.clearAttention);
+				if (reopensChild)
+					host.getTask(tid).turns.reopenForUser();
+				try
+					host.generateSuggestions(tid);
+				catch (Exception e)
+					warningf("Error generating suggestions: %s", e.msg);
+				host.pumpWorkflow(tid);
+			});
+	}
+
+	void closeStdin(WsMessage json)
+	{
+		auto tid = json.tid;
+		if (tid < 0 || host.getTask(tid) is null)
+			return;
+		host.taskSessionRunner().requestTaskEnd(tid);
+	}
+
+	void killTask(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		auto td = tid >= 0 ? host.getTask(tid) : null;
+		if (td is null)
+			return;
+		if (json.scope_.isNull)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
+			return;
+		}
+		string reason;
+		auto runner = host.taskSessionRunner();
+		auto snapshots = host.taskList.collectTaskUpdates(() {
+			final switch (json.scope_.get)
+			{
+			case KillScope.task:
+				reason = runner.killTask(tid, host.taskCanStop(*host.getTask(tid)));
+				break;
+			case KillScope.subtree:
+				reason = runner.killTaskTree(tid,
+					(int member) => member != tid || host.taskCanStop(*host.getTask(tid))).join("\n");
+				break;
+			}
+		});
+		foreach (changedTid; snapshots.keys)
+			if (host.getTask(changedTid) !is null)
+				host.taskList.broadcastTaskUpdate(changedTid);
+		if (reason)
+			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+	}
 
 	/// Withdraw a user message the agent has queued but not yet consumed.
 	/// On success every client drops the message (a "cancelled" queue

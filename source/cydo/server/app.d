@@ -43,7 +43,6 @@ import cydo.server.session_steering;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.idle_history_release : IdleHistoryRelease;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
-import cydo.server.task_resume : resumeBrowserTask;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
@@ -367,6 +366,14 @@ class App
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			failFast: e => failFast(e),
+			isArchiveTransitioning: &isArchiveTransitioning,
+			reopensForUser: &reopensForUser,
+			transitionTaskFrom: &transitionTask,
+			generateSuggestions: (tid) { derivedTextJobs.generateSuggestions(tid); },
+			pumpWorkflow: (tid) { workflowTools.pump(tid); },
+			taskCanStop: (ref TaskData task) => currentTaskCapabilities(task).stop,
+			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
+			taskLaunchRefusal: &taskLaunchRefusal,
 		));
 		taskResources = new TaskResources(TaskResourcesHost(
 			taskList: taskList,
@@ -1686,13 +1693,13 @@ class App
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
 			case WsRequestType.message:           handleUserMessage(ws, json); break;
-			case WsRequestType.resume:            handleResumeMsg(ws, json); break;
+			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
 			case WsRequestType.compact_task:      sessionSteering.compactTask(ws, json); break;
-			case WsRequestType.close_stdin:       handleCloseStdinMsg(json); break;
-			case WsRequestType.kill:              handleKillMsg(ws, json); break;
+			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json); break;
+			case WsRequestType.kill:              sessionSteering.killTask(ws, json); break;
 			case WsRequestType.dismiss_attention: handleDismissAttention(json); break;
 			case WsRequestType.fork_task:         handleForkTaskMsg(ws, json); break;
 			case WsRequestType.undo_task:         handleUndoTaskMsg(ws, json); break;
@@ -2626,35 +2633,6 @@ class App
 		return current.length ? current ~ "\n\n" ~ text : text;
 	}
 
-	package(cydo.server) void handleResumeMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		void reply(string reason = null)
-		{
-			if (json.correlation_id.length)
-				finishTaskWrite(ws, json, reason);
-			else if (reason.length)
-				clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
-		}
-
-		resumeBrowserTask(tid, tid in tasks, isArchiveTransitioning(tid), &taskLaunchRefusal,
-			taskSessionRunner, historyPipeline, &reply, {
-				auto current = &tasks[tid];
-				const reopensChild = reopensForUser(current);
-				if (current.status != TaskStatus.alive)
-					transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
-						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-						TaskStatus.alive, TaskNotificationChange.clearAttention);
-				if (reopensChild)
-					tasks[tid].turns.reopenForUser();
-				try
-					derivedTextJobs.generateSuggestions(tid);
-				catch (Exception e)
-					warningf("Error generating suggestions: %s", e.msg);
-				workflowTools.pump(tid);
-			});
-	}
-
 	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -2707,44 +2685,6 @@ class App
 		}, (Exception e) {
 			refuse("Could not move the tool call to the background: " ~ e.msg);
 		}).ignoreResult();
-	}
-
-	package(cydo.server) void handleCloseStdinMsg(WsMessage json)
-	{
-		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return;
-		taskSessionRunner.requestTaskEnd(tid);
-	}
-
-	package(cydo.server) void handleKillMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return;
-		if (json.scope_.isNull)
-		{
-			ws.send(Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
-			return;
-		}
-		string reason;
-		auto snapshots = taskList.collectTaskUpdates(() {
-			final switch (json.scope_.get)
-			{
-			case KillScope.task:
-				reason = taskSessionRunner.killTask(tid, currentTaskCapabilities(tasks[tid]).stop);
-				break;
-			case KillScope.subtree:
-				reason = taskSessionRunner.killTaskTree(tid,
-					(int member) => member != tid || currentTaskCapabilities(tasks[tid]).stop).join("\n");
-				break;
-			}
-		});
-		foreach (changedTid; snapshots.keys)
-			if (changedTid in tasks)
-				taskList.broadcastTaskUpdate(changedTid);
-		if (reason)
-			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 
 	private void handleDismissAttention(WsMessage json)

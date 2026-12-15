@@ -701,7 +701,7 @@ unittest
 		auto request = WsMessage(type: "resume", tid: fixture.tid, correlation_id: "resume");
 		auto status = task.status;
 		if (manualRecovery)
-			fixture.app.handleResumeMsg(fixture.socket, request);
+			fixture.app.sessionSteering.resumeTask(fixture.socket, request);
 		else
 			fixture.app.handleUserMessage(fixture.socket,
 				testBrowserSubmission(fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113"));
