@@ -1,7 +1,9 @@
 import {
   test,
   expect,
+  activeStatusBand,
   enterSession,
+  flushRendering,
   sendMessage,
   responseTimeout,
   assistantText,
@@ -90,8 +92,10 @@ test("sidebar re-renders are bounded during agent streaming", async ({
   await expect(page.locator(".assistant-message.streaming")).toHaveCount(0, {
     timeout,
   });
-  // Settle.
-  await page.waitForTimeout(300);
+  await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle", {
+    timeout,
+  });
+  await flushRendering(page);
 
   const result = await page.evaluate(() => {
     const t = (window as any).__renderTracker;

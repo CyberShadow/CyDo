@@ -2,7 +2,9 @@ import { liveBoundaryPatches } from "../lib/history-wire";
 import {
   test,
   expect,
+  activeStatusBand,
   enterSession,
+  flushRendering,
   sendMessage,
   responseTimeout,
   assistantText,
@@ -184,7 +186,14 @@ test(
     await expect(assistantText(page, "second response")).toBeVisible({
       timeout,
     });
-    await page.waitForTimeout(500);
+    await expect(activeStatusBand(page)).toHaveAttribute(
+      "data-status",
+      "idle",
+      {
+        timeout,
+      },
+    );
+    await flushRendering(page);
 
     // Collect results
     const result = await page.evaluate(() => {

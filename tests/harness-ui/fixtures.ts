@@ -124,6 +124,18 @@ export function activeStatusBand(page: Page) {
   return page.locator("[style*='display: contents'] .status-band");
 }
 
+/** Flush pending paint frames and Preact passive effects queued after them. */
+export async function flushRendering(page: Page) {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => setTimeout(resolve, 0));
+        });
+      }),
+  );
+}
+
 export async function killTask(
   view: Pick<Page, "getByRole">,
   scope: NonNullable<WsMessage["scope"]> = "task",

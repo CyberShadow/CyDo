@@ -2,6 +2,7 @@ import {
   test,
   expect,
   enterSession,
+  flushRendering,
   sendMessage,
   responseTimeout,
   assistantText,
@@ -140,7 +141,7 @@ test("switching sessions does not re-render every mounted SessionView", async ({
   await expect(oldestPane.locator(".message-list")).toHaveCount(1);
 
   // Final flush
-  await page.waitForTimeout(200);
+  await flushRendering(page);
 
   const result = await page.evaluate(() => {
     const t = (window as any).__renderTracker;
