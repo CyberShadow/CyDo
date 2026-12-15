@@ -613,6 +613,9 @@ struct ThreadListEntry
 	string id;
 	string parentThreadId;
 	CodexThreadStatus status;
+	/// Unix seconds (Codex app-server v2 Thread).
+	@JSONRequired long createdAt;
+	@JSONRequired long updatedAt;
 	@JSONOptional string agentNickname;
 	@JSONOptional Nullable!bool canAcceptDirectInput;
 	@JSONOptional string preview;

@@ -89,6 +89,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 			step!ThreadListResult(request("thread/list", toJson(params)),
 				(ThreadListResult page, JsonRpcResponse raw) {
 					auto source = page.data.length ? raw.source.idup : null;
+					import std.datetime.systime : unixTimeToStdTime;
 					foreach (entry; page.data)
 					{
 						resources ~= ResourceDiscovery(
@@ -97,7 +98,9 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 							title: codexChildTitle(entry.source.subAgent.thread_spawn.agent_path,
 								entry.preview, entry.agentNickname),
 							directInput: entry.canAcceptDirectInput,
-							discoverySource: source);
+							discoverySource: source,
+							createdAt: unixTimeToStdTime(entry.createdAt),
+							lastActive: unixTimeToStdTime(entry.updatedAt));
 					}
 					if (page.nextCursor.length > 0)
 						return readDescendants(page.nextCursor);
@@ -897,9 +900,14 @@ unittest
 		assert(discovery.runState == ResourceRunState.unknown && discovery.directInput.isNull);
 		resources[discovery.resource.id] = discovery;
 	}
+	import std.datetime.systime : unixTimeToStdTime;
 	assert(read.history.resources.length == 2);
 	assert(resources[child].parentId is null && resources[child].title == "SPIKE_CHILD");
+	assert(resources[child].createdAt == unixTimeToStdTime(1795947027)
+		&& resources[child].lastActive == unixTimeToStdTime(1795947028));
 	assert(resources[grandchild].parentId == child && resources[grandchild].title == "SPIKE_GRAND");
+	assert(resources[grandchild].createdAt == unixTimeToStdTime(1795947027)
+		&& resources[grandchild].lastActive == unixTimeToStdTime(1795947027));
 	assert(resources[grandchild].discoverySource == server.results[$ - 2]);
 	assert(resources[child].discoverySource == server.results[$ - 1]);
 }
@@ -915,11 +923,11 @@ unittest
 	auto server = new FakeAppServer;
 	server.results = [thread, emptyPage, emptyPage,
 		historyResponse(`{"data":[`
-		~ `{"id":"idle","parentThreadId":"root","status":{"type":"idle"},"canAcceptDirectInput":true,`
+		~ `{"id":"idle","parentThreadId":"root","status":{"type":"idle"},"createdAt":1000,"updatedAt":1001,"canAcceptDirectInput":true,`
 		~ `"agentNickname":"Ignored","preview":"first line\nsecond line"},`
-		~ `{"id":"failed","parentThreadId":"root","status":{"type":"systemError"},"canAcceptDirectInput":false,`
+		~ `{"id":"failed","parentThreadId":"root","status":{"type":"systemError"},"createdAt":1000,"updatedAt":1002,"canAcceptDirectInput":false,`
 		~ `"preview":"Ignored","source":{"subAgent":{"thread_spawn":{"agent_path":"/root/path_title"}}}},`
-		~ `{"id":"active","parentThreadId":"root","status":{"type":"active"},"agentNickname":"Busy"}`
+		~ `{"id":"active","parentThreadId":"root","status":{"type":"active"},"createdAt":1000,"updatedAt":1003,"agentNickname":"Busy"}`
 		~ `],"nextCursor":null}`)];
 	auto read = readWith(server, null, null, null, true, "root");
 	assert(read.failure is null, read.failure);
@@ -938,6 +946,25 @@ unittest
 		&& active.title == "Busy");
 }
 
+@("Codex thread/list rejects entries missing createdAt or updatedAt")
+unittest
+{
+	auto thread = metadataResponse(ThreadMetadata("root", "paginated", null,
+		"/work", "0.171.0", null, "openai", ""));
+	enum emptyPage = historyResponse(`{"data":[],"nextCursor":null}`);
+
+	foreach (payload; [
+		`{"data":[{"id":"child","parentThreadId":"root","status":{"type":"idle"},"updatedAt":1001}],"nextCursor":null}`,
+		`{"data":[{"id":"child","parentThreadId":"root","status":{"type":"idle"},"createdAt":1000}],"nextCursor":null}`,
+	])
+	{
+		auto server = new FakeAppServer;
+		server.results = [thread, emptyPage, emptyPage, historyResponse(payload)];
+		auto read = readWith(server, null, null, null, true, "root");
+		assert(read.failure !is null, "Expected missing thread/list timestamp to fail");
+	}
+}
+
 @("JSON ingress 7: Codex history owns descendant thread IDs")
 unittest
 {
@@ -949,7 +976,7 @@ unittest
 		"/work", "0.171.0", null, "openai", ""));
 	enum emptyPage = historyResponse(`{"data":[],"nextCursor":null}`);
 	auto payload = 'x'.repeat(1024 * 1024).array.idup;
-	auto frame = historyResponse(`{"data":[{"id":"child","parentThreadId":"root","preview":"`
+	auto frame = historyResponse(`{"data":[{"id":"child","parentThreadId":"root","createdAt":1000,"updatedAt":1001,"preview":"`
 		~ payload ~ `"}],"nextCursor":null}`);
 	auto frameBlock = GC.addrOf(frame.ptr);
 	assert(frameBlock !is null);

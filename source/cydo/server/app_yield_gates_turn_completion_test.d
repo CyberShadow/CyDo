@@ -3419,6 +3419,19 @@ unittest
 	assert(app.taskResources.testIndex[owner][child] == childTid && app.taskResources.testIndex[owner][grandchild] == grandchildTid);
 	assert(agent.scans == 0);
 	assert(app.tasks[owner].history.length == historyLength, "Discovery emitted an unexpected diagnostic");
+
+	import std.algorithm : find;
+	import std.datetime.systime : unixTimeToStdTime;
+	auto historical = TaskResource(TaskResourceKind.codex_thread, "historical-thread");
+	const createdAt = unixTimeToStdTime(1795947027);
+	const updatedAt = unixTimeToStdTime(1795947028);
+	assert(app.taskResources.discover(owner, [
+		ResourceDiscovery(historical, null, "Historical", createdAt: createdAt, lastActive: updatedAt),
+	], ResourceDiscoveryOrigin.historyReplay).length == 1);
+	const historicalTid = app.taskResources.testIndex[owner][historical];
+	auto historicalRow = app.persistence.loadTasks().find!(row => row.tid == historicalTid)[0];
+	assert(app.tasks[historicalTid].createdAt == createdAt && app.tasks[historicalTid].lastActive == updatedAt);
+	assert(historicalRow.createdAt == createdAt && historicalRow.lastActive == updatedAt);
 }
 
 @("An orphaned Codex discovery reports a Codex diagnostic")
