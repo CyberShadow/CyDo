@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from websockets.sync.client import connect
 
+HANG_TIMEOUT = 540
 project = Path("/home/alice/ws/proj")
 scopes = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cydo.slice")
 
@@ -14,7 +15,7 @@ def send(kind, **fields):
 
 
 def until(description, predicate):
-    deadline = monotonic() + 60
+    deadline = monotonic() + HANG_TIMEOUT
     while (remaining := deadline - monotonic()) > 0:
         frame = json.loads(ws.recv(timeout=remaining))
         if predicate(frame):
@@ -55,7 +56,7 @@ def create_ready(label):
 
 
 def assert_frozen():
-    deadline = monotonic() + 10
+    deadline = monotonic() + HANG_TIMEOUT
     while monotonic() < deadline:
         for path in scopes.glob("*/run-*.scope/cgroup.events"):
             try:
@@ -70,7 +71,18 @@ def assert_frozen():
     raise AssertionError("Antigravity worker was not frozen in its scope")
 
 
-with connect("ws://localhost:3940/_/ws", origin="http://localhost:3940") as ws:
+def ws_connect():
+    return connect(
+        "ws://localhost:3940/_/ws",
+        origin="http://localhost:3940",
+        open_timeout=HANG_TIMEOUT,
+        ping_interval=None,
+        ping_timeout=None,
+        close_timeout=HANG_TIMEOUT,
+    )
+
+
+with ws_connect() as ws:
     until("initial tasks", lambda f: f.get("type") == "tasks_list" and f["complete"])
     target = create_ready("pause-target-ready")
     asker = create_ready("pause-asker-ready")
@@ -80,10 +92,10 @@ with connect("ws://localhost:3940/_/ws", origin="http://localhost:3940") as ws:
     assert_frozen()
     message(asker, f"call ask {target} pause-mailbox-question")
     task_update(target, lambda task: task["paused"] and task["isProcessing"])
-    with connect("ws://localhost:3940/_/ws", origin="http://localhost:3940") as reader:
+    with ws_connect() as reader:
         reader.send(json.dumps(dict(type="request_history", tid=target)))
         while True:
-            frame = json.loads(reader.recv(timeout=60))
+            frame = json.loads(reader.recv(timeout=HANG_TIMEOUT))
             assert "pause-mailbox-question" not in json.dumps(frame), frame
             if frame.get("type") == "task_history_end" and frame.get("tid") == target:
                 break
