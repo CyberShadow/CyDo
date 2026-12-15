@@ -127,6 +127,43 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
   page,
   agentType,
 }) => {
+  // Record browser→server sends and server→browser receipts before page.goto so
+  // even if receipt + user_message/consumed arrive in one browser batch (before
+  // the DOM observer sees ack-2), we still assert the receipt frame itself.
+  let followUpNonce: string | undefined;
+  const receipts: Array<{ browser_nonce: string; agent_acked?: boolean }> = [];
+  page.on("websocket", (ws) => {
+    ws.on("framesent", ({ payload }) => {
+      try {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame?.type === "message" &&
+          typeof frame.correlation_id === "string" &&
+          JSON.stringify(frame.content ?? "").includes("stall session")
+        ) {
+          followUpNonce = frame.correlation_id;
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+    ws.on("framereceived", ({ payload }) => {
+      try {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame?.unconfirmedUserEvent &&
+          typeof frame.browser_nonce === "string"
+        ) {
+          receipts.push({
+            browser_nonce: frame.browser_nonce,
+            agent_acked: frame.agent_acked,
+          });
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+  });
 
   await enterSession(page);
 
@@ -135,6 +172,32 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
   await sendMessage(page, 'Please reply with "claude-ack3-ready"');
   await expect(assistantText(page, "claude-ack3-ready")).toBeVisible({
     timeout: responseTimeout(agentType),
+  });
+
+  // Observe the entire lifetime of the follow-up message from send through
+  // killSession so even a transient ack-2 class (cleared when Claude consumes
+  // the message or replays history on kill) is caught.
+  await page.evaluate(() => {
+    const w = window as Window & {
+      __cydoSawAck2?: boolean;
+      __cydoAck2Observer?: MutationObserver;
+    };
+    const check = () => {
+      if (document.querySelector(".user-message.ack-2")) {
+        w.__cydoSawAck2 = true;
+      }
+    };
+    w.__cydoSawAck2 = false;
+    check();
+    w.__cydoAck2Observer?.disconnect();
+    const observer = new MutationObserver(check);
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    w.__cydoAck2Observer = observer;
   });
 
   const input = page.locator(".input-textarea:visible").first();
@@ -150,21 +213,42 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
     })
     .first();
 
-  // By the time the DOM paints, the optimistic placeholder may still be
-  // ack-4 or may already have been upgraded to ack-3 by the backend echo.
-  await expect(bubble).toHaveClass(/ack-(3|4)/);
-
-  // Claude has no agent-ack signal — ack-2 must never appear. The bubble
-  // settles at ack-3 (submitted to the harness) until the queue records
-  // confirm consumption; the user_message/consumed confirmation (the agent
-  // dequeued the message into the request) then upgrades it to a plain
-  // confirmed message, even while the request itself is still in flight.
-  await expect(async () => {
-    const cls = (await bubble.getAttribute("class")) ?? "";
-    expect(cls).not.toMatch(/ack-2/);
-    expect(/ack-3/.test(cls) || !/ack-\d/.test(cls)).toBe(true);
-  }).toPass();
-  await page.waitForTimeout(3_000);
-  await expect(bubble).not.toHaveClass(/ack-2/);
+  // Never assert a transient ack-3/ack-4 or confirmed class: a stalled message
+  // legitimately stays at ack-3 (echoPending until assistant output arrives;
+  // see sessionReducer.ts) and its post-kill replay class depends on JSONL
+  // timing. Positive controls are that the bubble renders and the
+  // nonce-matched receipt frame arrives without agent_acked: true, while the
+  // DOM observer verifies ack-2 is never rendered through killSession.
+  await expect(bubble).toBeVisible();
+  await expect
+    .poll(
+      () =>
+        followUpNonce !== undefined &&
+        receipts.some((r) => r.browser_nonce === followUpNonce),
+    )
+    .toBe(true);
   await killSession(page, agentType);
+  const sawAck2 = await page.evaluate(() => {
+    const w = window as Window & {
+      __cydoSawAck2?: boolean;
+      __cydoAck2Observer?: MutationObserver;
+    };
+    w.__cydoAck2Observer?.disconnect();
+    return w.__cydoSawAck2 === true;
+  });
+  expect(followUpNonce, "follow-up message nonce must be recorded").toBeDefined();
+  const followUpReceipts = receipts.filter(
+    (r) => r.browser_nonce === followUpNonce,
+  );
+  expect(
+    followUpReceipts.length,
+    "receipt frame for the follow-up nonce must be observed",
+  ).toBeGreaterThan(0);
+  for (const receipt of followUpReceipts) {
+    expect(
+      receipt.agent_acked,
+      "Claude receipt frame must not carry agent_acked: true",
+    ).not.toBe(true);
+  }
+  expect(sawAck2, "Claude message must never render ack-2").toBe(false);
 });

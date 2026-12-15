@@ -353,17 +353,37 @@ test("backend deduplicates message sent twice with same nonce", async ({
     { tid, nonce, content },
   );
 
+  // Record server→browser frames before reload so we catch the backend's
+  // duplicate receipt for the replayed nonce.
+  const duplicateNonces: string[] = [];
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", ({ payload }) => {
+      try {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame?.type === "cydo/submission_duplicate" &&
+          typeof frame.browser_nonce === "string"
+        ) {
+          duplicateNonces.push(frame.browser_nonce);
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+  });
+
   // Reload so the outbox replayer fires with the same nonce.
   await page.reload();
   await page
     .locator(".sidebar-item .sidebar-label", { hasText: "dedupe-test" })
     .click();
 
-  // Wait for the task to be visible, then check no second reply arrives.
+  // Wait for the task to be visible and for the backend's terminal duplicate
+  // receipt, then assert no second reply was produced.
   await expect(assistantText(page, "dedupe-test").first()).toBeVisible({
     timeout: responseTimeout(agentType),
   });
-  await page.waitForTimeout(2_000);
+  await expect.poll(() => duplicateNonces).toContain(nonce);
   await expect(assistantText(page, "dedupe-test")).toHaveCount(1);
 });
 
