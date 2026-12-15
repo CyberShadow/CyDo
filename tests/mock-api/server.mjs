@@ -2901,7 +2901,50 @@ const cloudCodeResponses = {
     ],
   },
   "/v1internal:fetchUserInfo": {},
-  "/v1internal:retrieveUserQuotaSummary": {},
+  "/v1internal:retrieveUserQuotaSummary": {
+    groups: [
+      {
+        displayName: "Gemini Models",
+        buckets: [
+          {
+            bucketId: "gemini-weekly",
+            displayName: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0.9,
+            resetTime: new Date(
+              (Math.floor(Date.now() / 1000) + 6 * 86400) * 1000,
+            ).toISOString(),
+          },
+          {
+            bucketId: "gemini-5h",
+            displayName: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.95,
+            resetTime: new Date(
+              (Math.floor(Date.now() / 1000) + 4 * 3600) * 1000,
+            ).toISOString(),
+          },
+        ],
+      },
+      {
+        displayName: "Claude and GPT models",
+        buckets: [
+          {
+            bucketId: "3p-weekly",
+            displayName: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 1,
+          },
+          {
+            bucketId: "3p-5h",
+            displayName: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 1,
+          },
+        ],
+      },
+    ],
+  },
   "/v1internal:fetchAdminControls": {},
 };
 

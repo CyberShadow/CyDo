@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, renameSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -213,6 +219,84 @@ harnessTest(
       readFileSync(usageLog, "utf8"),
       /agent process spawned: agy-usage/,
     );
+  },
+);
+
+const defaultUsageHome = "/tmp/cydo-agy-default-home";
+
+// agy usage --json reports quota families on the default profile.
+harnessTest(
+  "agy reports quota usage for its default profile",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's default-profile usage polling and rendering",
+    cydoConfig: `
+default_agent: agy
+agents:
+  agy:
+    driver: agy
+    sandbox:
+      env:
+        HOME: ${defaultUsageHome}
+        ANTIGRAVITY_APP_DATA_DIR: ${defaultUsageHome}/.gemini/antigravity-cli
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    const sourceProfile = backend.env.ANTIGRAVITY_APP_DATA_DIR;
+    assert.ok(sourceProfile);
+    const defaultProfile = join(defaultUsageHome, ".gemini", "antigravity-cli");
+    mkdirSync(defaultProfile, { recursive: true });
+    copyFileSync(
+      join(sourceProfile, "antigravity-oauth-token"),
+      join(defaultProfile, "antigravity-oauth-token"),
+    );
+
+    const reply = "Antigravity Default Usage Marker";
+    const tid = await client.createTask(
+      agentType,
+      `Please reply with "${reply}"`,
+    );
+    await waitForReply(client, tid, reply);
+
+    const usageFrame = await client.waitFor(
+      "Antigravity default-profile usage frame",
+      () =>
+        client.frames.find(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "agent_usage" &&
+            frame.agent === agentType &&
+            (frame.rows.length > 0 || Boolean(frame.error)),
+        ),
+    );
+    assert.ok(usageFrame && "type" in usageFrame && usageFrame.type === "agent_usage");
+    assert.equal(usageFrame.error ?? "", "");
+    const expectedRows = [
+      { label: "Gemini Models (Week)", value: "10%", hasReset: true },
+      { label: "Gemini Models (5h)", value: "5%", hasReset: true },
+      { label: "Claude and GPT models (Week)", value: "0%", hasReset: false },
+      { label: "Claude and GPT models (5h)", value: "0%", hasReset: false },
+    ];
+    assert.deepEqual(
+      usageFrame.rows.map((r) => Boolean(r.resets_at)),
+      expectedRows.map((r) => r.hasReset),
+    );
+
+    const view = taskView(client, tid);
+    const rows = view.locator(".sidebar-account .account-usage-row");
+    await expect(rows).toHaveCount(expectedRows.length);
+    for (const [i, expected] of expectedRows.entries()) {
+      const row = rows.nth(i);
+      await expect(row.locator(".account-usage-label")).toHaveText(
+        expected.label,
+      );
+      await expect(row.locator(".account-usage-value")).toHaveText(
+        expected.value,
+      );
+    }
   },
 );
 
