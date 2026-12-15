@@ -297,14 +297,9 @@ package(cydo.agent) final class AgyUpdateTranslator
 			return out_;
 		}
 
+		// Titles are task metadata (NativeTitleSource), not transcript events.
 		case "session_info_update":
-		{
-			if (upd.title.length == 0)
-				return null;
-			SessionSummaryEvent ev;
-			ev.summary = upd.title;
-			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
-		}
+			return null;
 
 		// Antigravity emits these snapshots in response to config RPCs, but
 		// an older notification can arrive after a newer reply.
@@ -2156,11 +2151,13 @@ unittest
 	assert(flushed.length == 1);
 	assert(translatedEventAs!ItemCompletedEvent(flushed[0].translated).item_id == d1.item_id);
 
-	// Session info update -> session/summary
-	auto evs5 = tr.translate(JSONFragment(
-		`{"sessionUpdate":"session_info_update","title":"Read hello.txt"}`));
-	assert(evs5.length == 1);
-	assert(translatedEventAs!SessionSummaryEvent(evs5[0].translated).summary == "Read hello.txt");
+	// Session info updates are task metadata, not transcript events.
+	auto liveInfo = new AgyUpdateTranslator(false);
+	auto replayInfo = new AgyUpdateTranslator(true);
+	assert(liveInfo.translate(JSONFragment(
+		`{"sessionUpdate":"session_info_update","title":"Read hello.txt"}`)).length == 0);
+	assert(replayInfo.translate(JSONFragment(
+		`{"sessionUpdate":"session_info_update","title":"Read hello.txt"}`)).length == 0);
 
 	// Tool result prefers content text over rawOutput object
 	auto evs6 = tr.translate(JSONFragment(
@@ -3075,9 +3072,10 @@ unittest
 			f.conn.disconnect("owner test teardown");
 		socketManager.loop();
 	}
+	DriverHistory[] histories;
 	void observe(Promise!DriverHistory read)
 	{
-		read.then((DriverHistory) { resolved++; },
+		read.then((DriverHistory history) { resolved++; histories ~= history; },
 			(Exception e) { readError = e; }).ignoreResult();
 	}
 	observe(f.read(() => owner));
@@ -3092,10 +3090,14 @@ unittest
 		close(unexpectedLease);
 	assert(resolved == 0 && !owner.canKill && unexpectedLease < 0);
 
+	f.historyConn.feed(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"session_info_update","title":"Passive Title"}}}`);
 	f.reply("{}", f.historyConn);
 	assert(f.historyServer.state == AcpProcess.State.dead);
 	assert(f.spawns == [typeid(AgyHistoryLoadHandler), typeid(AgySession)]);
-	assert(resolved == 1 && f.methods == ["session/new"]);
+	assert(resolved == 1 && histories.length == 1 && f.methods == ["session/new"]);
+	foreach (ev; histories[0].events)
+		assert(translatedEventHead(ev.translated).type != "session/summary");
 	f.reply(`{"sessionId":"X"}`);
 	assert(resolved == 2 && readError is null);
 	owner.end(EndMode.finishTurn);

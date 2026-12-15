@@ -36,17 +36,6 @@ function semanticOutline(task: TaskState) {
 }
 
 async function expectWindowParity(client: HarnessClient, tid: number) {
-  if (client.tasks.get(tid)!.driver === "agy") {
-    // Antigravity can publish its initial native title after the turn completes.
-    await client.waitFor("Antigravity's session summary", () =>
-      client.frames.some(
-        (frame) =>
-          "event" in frame &&
-          frame.tid === tid &&
-          frame.event.type === "session/summary",
-      ),
-    );
-  }
   const full = await client.reloadHistory(tid);
   assert.equal(full.historyWindowStart, 0);
   assert.deepEqual(full.outlinePrefix, []);
