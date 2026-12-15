@@ -251,51 +251,41 @@ describe("ConversationOutline", () => {
     expect(button.getAttribute("title")).toBe("(no text)");
   });
 
-  it("shows expansion controls only while windowed and keeps loaded entries selectable", async () => {
+  it("disables only unloaded entries while history is busy", async () => {
     const root = roots.create();
     const onSelect = vi.fn();
-    const loadMore = vi.fn();
-    const loadAll = vi.fn();
-    const render = (start: number, expanding: boolean) => {
+    const unloaded = { ...entries[0]!, messageKey: undefined };
+    const loaded = entries[1]!;
+    const render = (historyBusy: boolean) => {
       roots.render(
         <ConversationOutline
-          entries={entries}
-          historyWindow={{ start, expanding, loadMore, loadAll }}
+          entries={[unloaded, loaded]}
+          historyBusy={historyBusy}
           onSelect={onSelect}
           onClose={vi.fn()}
         />,
         root,
       );
     };
-    const controls = () => [
-      ...root.querySelectorAll<HTMLButtonElement>(".history-window-row button"),
-    ];
-    render(0, false);
-    expect(controls()).toHaveLength(0);
+    const buttons = () => root.querySelectorAll<HTMLButtonElement>("ol button");
 
-    render(10, true);
-    expect(controls().map((button) => button.disabled)).toEqual([true, true]);
-    expect(
-      root.querySelector(".history-window-row .session-loading-progress"),
-    ).not.toBeNull();
-    await act(() => {
-      root.querySelector<HTMLButtonElement>("ol button")!.click();
-    });
-    expect(loadMore).not.toHaveBeenCalled();
-    expect(loadAll).not.toHaveBeenCalled();
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith(entries[0]);
-
-    render(10, false);
-    expect(controls().map((button) => button.textContent.trim())).toEqual([
-      "Load more",
-      "Load all",
+    render(true);
+    expect([...buttons()].map((button) => button.disabled)).toEqual([
+      true,
+      false,
     ]);
-    expect(controls().map((button) => button.disabled)).toEqual([false, false]);
     await act(() => {
-      controls()[0]!.click();
-      controls()[1]!.click();
+      buttons()[0]!.click();
+      buttons()[1]!.click();
     });
-    expect(loadMore).toHaveBeenCalledOnce();
-    expect(loadAll).toHaveBeenCalledOnce();
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(loaded);
+
+    onSelect.mockClear();
+    render(false);
+    expect(buttons()[0]!.disabled).toBe(false);
+    await act(() => {
+      buttons()[0]!.click();
+    });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(unloaded);
   });
 });

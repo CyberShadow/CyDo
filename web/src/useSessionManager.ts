@@ -368,6 +368,7 @@ export interface TaskManager {
     revertFiles: boolean,
   ) => void;
   undoPreview: (tid: number, anchor: string) => void;
+  expandHistory: (tid: number, maxEvents: number, startBefore: number) => void;
   loadMoreHistory: (tid: number) => void;
   loadAllHistory: (tid: number) => void;
   unsendMessage: (tid: number, nonce: string) => void;
@@ -1488,17 +1489,13 @@ export function useTaskManager(
   );
 
   const expandHistory = useCallback(
-    (tid: number, all: boolean) => {
+    (tid: number, maxEvents: number, startBefore: number) => {
       const task = findByTid(tid);
       if (!task || !task.historyLoaded || task.historyWindowStart === 0)
         throw new Error(
           `History expansion requires a loaded window for task ${tid}`,
         );
       if (historyBusy(task)) return;
-      const maxEvents = all
-        ? 0
-        : 2 * (task.historyLength - task.historyWindowStart);
-      const startBefore = all ? 0 : task.historyWindowStart;
       const workspace =
         task.status === "importable"
           ? (readBrowserRoute().workspace ?? "")
@@ -1518,13 +1515,18 @@ export function useTaskManager(
   );
   const loadMoreHistory = useCallback(
     (tid: number) => {
-      expandHistory(tid, false);
+      const task = findByTid(tid)!;
+      expandHistory(
+        tid,
+        2 * (task.historyLength - task.historyWindowStart),
+        task.historyWindowStart,
+      );
     },
     [expandHistory],
   );
   const loadAllHistory = useCallback(
     (tid: number) => {
-      expandHistory(tid, true);
+      expandHistory(tid, 0, 0);
     },
     [expandHistory],
   );
@@ -4718,6 +4720,7 @@ export function useTaskManager(
     fork,
     undo,
     undoPreview,
+    expandHistory,
     loadMoreHistory,
     loadAllHistory,
     unsendMessage,

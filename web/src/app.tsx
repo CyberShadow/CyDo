@@ -348,6 +348,7 @@ function AppContent() {
     fork,
     undo,
     undoPreview,
+    expandHistory,
     loadMoreHistory,
     loadAllHistory,
     unsendMessage,
@@ -981,6 +982,7 @@ function AppContent() {
                           onPromote={promote}
                           onFork={fork}
                           onUndo={undoPreview}
+                          onExpandHistory={expandHistory}
                           onLoadMoreHistory={loadMoreHistory}
                           onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}

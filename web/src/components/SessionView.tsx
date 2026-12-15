@@ -117,6 +117,11 @@ interface SessionViewProps {
   importWorkspaceLinks?: readonly { workspace: string; href: string }[];
   onFork: (tid: number, anchor: string) => void;
   onUndo: (tid: number, anchor: string) => void;
+  onExpandHistory?: (
+    tid: number,
+    maxEvents: number,
+    startBefore: number,
+  ) => void;
   onLoadMoreHistory?: (tid: number) => void;
   onLoadAllHistory?: (tid: number) => void;
   outlineOpen?: boolean;
@@ -258,6 +263,7 @@ function SessionViewInner({
   importWorkspaceLinks,
   onFork,
   onUndo,
+  onExpandHistory,
   onLoadMoreHistory,
   onLoadAllHistory,
   outlineOpen = false,
@@ -317,10 +323,10 @@ function SessionViewInner({
   const containerRef = useRef<HTMLDivElement>(null);
   const showOutline = isActive && outlineOpen;
   const selectOutlineEntry = useCallback(
-    (entry: ConversationOutlineEntry) => {
-      if (entry.messageKey === undefined) return;
+    (entry: ConversationOutlineEntry, deferred = false) => {
+      const messageKey = entry.messageKey!;
       const row = containerRef.current?.querySelector(
-        `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
+        `[data-outline-key="${CSS.escape(messageKey)}"]`,
       );
       const target =
         entry.blockKey === undefined || row?.classList.contains("show-source")
@@ -328,8 +334,10 @@ function SessionViewInner({
           : row?.querySelector(
               `[data-outline-key="${CSS.escape(entry.blockKey)}"]`,
             );
-      if (!target)
+      if (!target) {
+        if (deferred) return;
         throw new Error(`Missing conversation overview target: ${entry.key}`);
+      }
       target.scrollIntoView({ block: "start" });
       if (matchMedia("(max-width: 768px)").matches) onCloseOutline!();
     },
@@ -948,10 +956,8 @@ function SessionViewInner({
         {showOutline && (
           <OutlineHost
             uuid={uuid}
-            exportMode={exportMode}
             tid={tid}
-            onLoadMoreHistory={onLoadMoreHistory}
-            onLoadAllHistory={onLoadAllHistory}
+            onExpandHistory={onExpandHistory}
             onSelect={selectOutlineEntry}
             onClose={onCloseOutline!}
           />
@@ -1014,23 +1020,45 @@ function SessionViewInner({
 
 export const SessionView = memo(SessionViewInner);
 
+type PendingOutlineJump = Pick<
+  ConversationOutlineEntry,
+  "origin" | "originKind"
+> & {
+  messageIdEpoch: number;
+};
+
 const OutlineHost = memo(function OutlineHost({
   uuid,
-  exportMode,
   tid,
-  onLoadMoreHistory,
-  onLoadAllHistory,
+  onExpandHistory,
   onSelect,
   onClose,
-}: Pick<
-  Props,
-  "uuid" | "exportMode" | "onLoadMoreHistory" | "onLoadAllHistory"
-> & {
+}: Pick<Props, "uuid" | "onExpandHistory"> & {
   tid: number;
-  onSelect: (entry: ConversationOutlineEntry) => void;
+  onSelect: (entry: ConversationOutlineEntry, deferred?: boolean) => void;
   onClose: () => void;
 }) {
   const task = useTaskProjection(uuid, outlineFrame)!;
+  const store = useTaskStore();
+  const pendingOutlineJump = useRef<PendingOutlineJump | null>(null);
+  useLayoutEffect(() => {
+    const unsubscribe = store.subscribeTask(uuid)(() => {
+      const jump = pendingOutlineJump.current;
+      if (!jump) return;
+      const current = store.project(uuid, outlineFrame);
+      // A later expansion must not revive a jump whose request has failed.
+      if (
+        !current?.historyLoaded ||
+        current.messageIdEpoch !== jump.messageIdEpoch ||
+        (!current.historyBusy && current.historyWindowStart > jump.origin)
+      )
+        pendingOutlineJump.current = null;
+    });
+    return () => {
+      unsubscribe();
+      pendingOutlineJump.current = null;
+    };
+  }, [store, uuid]);
   const { historyLoaded, messages, blocks, outlinePrefix } = task;
   const entries = useMemo(
     () =>
@@ -1042,28 +1070,53 @@ const OutlineHost = memo(function OutlineHost({
         : [],
     [historyLoaded, messages, blocks, outlinePrefix],
   );
+  const scheduledJump = pendingOutlineJump.current;
+  // Let the replayed transcript paint before scrolling to its new rows.
+  useEffect(() => {
+    if (!scheduledJump || pendingOutlineJump.current !== scheduledJump) return;
+    // Preact can flush this effect before the outline renders a newer update.
+    const current = store.project(uuid, outlineFrame);
+    if (!current || current.historyBusy || current !== task) return;
+    pendingOutlineJump.current = null;
+    const { origin, originKind } = scheduledJump;
+    const entry = conversationOutline(current).find(
+      (entry) => entry.origin === origin && entry.originKind === originKind,
+    );
+    // A live echo or removal can eliminate the clicked identity.
+    if (entry) onSelect(entry, true);
+  }, [onSelect, scheduledJump, store, task, uuid]);
+
   return (
     <ConversationOutline
       entries={entries}
       loading={!historyLoaded}
-      historyWindow={
-        !exportMode && onLoadMoreHistory && onLoadAllHistory
-          ? {
-              start: task.historyWindowStart,
-              expanding: task.historyBusy,
-              received: task.historyReceived,
-              total: task.historyTotal,
-              loadMore: () => {
-                onLoadMoreHistory(tid);
-              },
-              loadAll: () => {
-                onLoadAllHistory(tid);
-              },
-            }
-          : undefined
-      }
-      onSelect={onSelect}
-      onClose={onClose}
+      historyBusy={task.historyBusy}
+      onSelect={(entry) => {
+        if (entry.messageKey !== undefined) {
+          pendingOutlineJump.current = null;
+          onSelect(entry);
+          return;
+        }
+        const { origin, originKind } = entry;
+        const current = store.project(uuid, outlineFrame)!;
+        if (
+          !current.historyLoaded ||
+          current.messageIdEpoch !== task.messageIdEpoch ||
+          current.historyBusy ||
+          current.historyWindowStart <= origin
+        )
+          return;
+        pendingOutlineJump.current = {
+          origin,
+          originKind,
+          messageIdEpoch: current.messageIdEpoch,
+        };
+        onExpandHistory!(tid, current.historyLength - origin, origin + 1);
+      }}
+      onClose={() => {
+        pendingOutlineJump.current = null;
+        onClose();
+      }}
     />
   );
 });

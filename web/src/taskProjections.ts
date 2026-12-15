@@ -409,8 +409,8 @@ export function outlineFrame(task: TaskState) {
     outlinePrefix: task.outlinePrefix,
     historyWindowStart: task.historyWindowStart,
     historyBusy: historyBusy(task),
-    historyReceived: task.historyReceived,
-    historyTotal: task.historyTotal,
+    historyLength: task.historyLength,
+    messageIdEpoch: task.messageIdEpoch,
     messages: task.messages,
     blocks: task.blocks,
   };

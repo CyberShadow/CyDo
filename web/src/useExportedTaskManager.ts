@@ -261,6 +261,7 @@ export function useExportedTaskManager(): TaskManager {
     fork: noop,
     undo: noop,
     undoPreview: noop,
+    expandHistory: noop,
     loadMoreHistory: noop,
     loadAllHistory: noop,
     unsendMessage: noop,

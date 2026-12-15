@@ -9,7 +9,7 @@ import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
-import type { ComponentProps } from "preact";
+import { options, type ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { mockMultiRangeSelection } from "../test-support/multiRangeSelection";
 import { ownedRoots } from "../test-support/preactAct";
@@ -24,6 +24,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import renderToString from "preact-render-to-string";
@@ -51,7 +52,10 @@ vi.hoisted(() => {
       disconnect() {}
     },
   );
-  vi.stubGlobal("CSS", { supports: () => false });
+  vi.stubGlobal("CSS", {
+    supports: () => false,
+    escape: (value: string) => value,
+  });
   vi.stubGlobal("matchMedia", () => ({
     matches: true,
     addEventListener() {},
@@ -248,6 +252,209 @@ it.each([
   expect(root.querySelector(".status-band")?.getAttribute("data-status")).toBe(
     status,
   );
+});
+
+it.each([
+  "loaded selection during replay",
+  "missing identity in the expansion",
+  "loaded selection after replay",
+  "unloaded selection after replay",
+  "history reset after replay",
+  "live removal after replay",
+  "a failed request followed by transcript expansion",
+])("resolves a pending overview jump after %s", async (action) => {
+  const matchMedia = window.matchMedia;
+  const desktopOverview = vi
+    .spyOn(window, "matchMedia")
+    .mockImplementation((query) =>
+      Object.assign(matchMedia(query), {
+        matches: query !== "(max-width: 768px)",
+      }),
+    );
+  const scrollDescriptor = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    "scrollIntoView",
+  );
+  const scrollTargets: (string | null)[] = [];
+  function scroll(this: Element) {
+    scrollTargets.push(this.getAttribute("data-outline-key"));
+  }
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scroll,
+  });
+  onTestFinished(() => {
+    desktopOverview.mockRestore();
+    if (scrollDescriptor)
+      Object.defineProperty(
+        Element.prototype,
+        "scrollIntoView",
+        scrollDescriptor,
+      );
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+
+  const root = roots.create();
+  const store = new TaskStore();
+  const uuid = crypto.randomUUID();
+  const onExpandHistory = vi.fn(() => {
+    const task = store.getTask(uuid)!;
+    store.publish([[uuid, { ...task, historyRequests: ["expand"] }]], "always");
+  });
+  const latest = {
+    id: "latest",
+    type: "user" as const,
+    seq: 10,
+    content: [{ type: "text" as const, text: "Latest prompt" }],
+  };
+  const earlier = {
+    ...latest,
+    id: "earlier",
+    seq: 4,
+    content: [{ type: "text" as const, text: "Earlier prompt" }],
+  };
+  const oldest = {
+    ...latest,
+    id: "oldest",
+    seq: 1,
+    content: [{ type: "text" as const, text: "Oldest prompt" }],
+  };
+  const prefix = [oldest, earlier].map((message) => ({
+    origin: message.seq,
+    kind: "user" as const,
+    text: message.content[0]!.text,
+    label_is_preview: false,
+    steering: false,
+    synthetic: false,
+  }));
+  roots.render(
+    session(
+      {
+        uuid,
+        historyLoaded: true,
+        historyLength: 20,
+        historyWindowStart: 10,
+        messages: [latest],
+        outlinePrefix: prefix,
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { outlineOpen: true, onCloseOutline: vi.fn(), onExpandHistory },
+      undefined,
+      store,
+    ),
+    root,
+  );
+
+  const overview = root.querySelector('[aria-label="Conversation overview"]')!;
+  const entry = (title: string) =>
+    overview.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!;
+  await act(() => {
+    entry("Earlier prompt").click();
+  });
+  expect(onExpandHistory).toHaveBeenCalledExactlyOnceWith(7, 16, 5);
+  expect(entry("Earlier prompt").disabled).toBe(true);
+  const publish = (update: Partial<TaskState>) => {
+    store.publish([[uuid, { ...store.getTask(uuid)!, ...update }]], "always");
+  };
+  const finishExpansion = (identitySurvives: boolean) => {
+    publish({
+      historyRequests: [],
+      historyWindowStart: 4,
+      messages: [{ ...earlier, seq: identitySurvives ? 4 : 7 }, latest],
+      outlinePrefix: prefix.slice(0, 1),
+    });
+  };
+
+  if (action === "loaded selection during replay") {
+    await act(() => {
+      entry("Latest prompt").click();
+    });
+    await act(() => {
+      finishExpansion(true);
+    });
+    expect(scrollTargets).toEqual(["latest"]);
+    return;
+  }
+  if (action === "missing identity in the expansion") {
+    await act(() => {
+      finishExpansion(false);
+    });
+    expect(entry("Earlier prompt").disabled).toBe(false);
+    expect(scrollTargets).toEqual([]);
+    return;
+  }
+
+  await act(() => {
+    // Hold Preact's passive scheduler while committing the expansion,
+    // then apply the next action before releasing the deferred scroll.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const { debounceRendering, requestAnimationFrame } = options;
+    const renders: (() => void)[] = [];
+    const effects: (() => void)[] = [];
+    options.debounceRendering = (flush) => renders.push(flush);
+    options.requestAnimationFrame = (flush) => effects.push(flush);
+    const flushRenders = () => {
+      while (renders.length) renders.shift()!();
+    };
+    try {
+      if (action === "a failed request followed by transcript expansion") {
+        publish({ historyRequests: [] });
+        publish({ historyRequests: ["expand"] });
+      }
+      finishExpansion(true);
+      flushRenders();
+      expect(root.querySelector('[data-outline-key="earlier"]')).not.toBeNull();
+      expect(entry("Earlier prompt").disabled).toBe(false);
+      expect(effects.length).toBeGreaterThan(0);
+      expect(scrollTargets).toEqual([]);
+
+      switch (action) {
+        case "loaded selection after replay":
+          entry("Latest prompt").click();
+          break;
+        case "unloaded selection after replay":
+          entry("Oldest prompt").click();
+          expect(onExpandHistory).toHaveBeenLastCalledWith(7, 19, 2);
+          break;
+        case "history reset after replay":
+          publish({
+            historyLoaded: false,
+            messageIdEpoch: 1,
+            outlinePrefix: [],
+            messages: [],
+          });
+          break;
+        case "live removal after replay":
+          publish({ messages: [latest] });
+          break;
+      }
+      flushRenders();
+      for (const flush of effects) flush();
+      effects.length = 0;
+      flushRenders();
+    } finally {
+      options.debounceRendering = debounceRendering;
+      options.requestAnimationFrame = requestAnimationFrame;
+      for (const flush of effects) requestAnimationFrame!(flush);
+    }
+  });
+  expect(scrollTargets).toEqual(
+    action === "loaded selection after replay" ? ["latest"] : [],
+  );
+  if (action === "unloaded selection after replay") {
+    await act(() => {
+      publish({
+        historyRequests: [],
+        historyWindowStart: 1,
+        messages: [oldest, earlier, latest],
+        outlinePrefix: [],
+      });
+    });
+    expect(scrollTargets).toEqual(["oldest"]);
+  }
 });
 
 it("hides stale overview entries during replacement replay", ({

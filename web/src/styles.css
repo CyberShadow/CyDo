@@ -1034,14 +1034,6 @@ button.task-bar-title {
   padding: 10px 12px;
   color: var(--text-dim);
 }
-.conversation-overview .history-window-row {
-  flex: none;
-  justify-content: flex-start;
-  border-bottom: 1px solid var(--border);
-}
-.conversation-overview .history-window-row > span {
-  flex-basis: 100%;
-}
 .conversation-overview ol {
   overflow-anchor: none;
   margin: 0;
@@ -2838,11 +2830,6 @@ button.task-bar-title {
 .history-window-row .btn {
   padding: 4px 8px;
   font-size: 0.8rem;
-}
-
-.conversation-overview .history-window-row .btn {
-  padding: 2px 6px;
-  font-size: inherit;
 }
 
 .history-window-row.expanding > :is(span, button) {

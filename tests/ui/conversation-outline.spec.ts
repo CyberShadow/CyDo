@@ -94,22 +94,51 @@ test("persists the docked overview, jumps to loaded entries and loads earlier hi
   await expect(loaded).toBeInViewport();
 
   await expect(firstMessage(page)).toHaveCount(0);
-  const earlierReply = pane.getByRole("button", {
-    name: "outline-reply-4",
-    exact: true,
-  });
+  // Decision 8 keeps the history controls in the transcript.
+  await expect(
+    pane.getByRole("button", { name: /^Load (more|all)$/ }),
+  ).toHaveCount(0);
+  const earlierReply = assistantText(page, "outline-reply-4");
+  await expect(earlierReply).toHaveCount(0);
+  await messages.getByTestId("history-load-more").click();
   await expect(earlierReply).toBeVisible({ timeout });
-  await expect(earlierReply).toBeDisabled();
-  await pane.getByRole("button", { name: "Load more", exact: true }).click();
-  await expect(earlierReply).toBeEnabled({ timeout });
-  await pane.getByRole("button", { name: "Load all", exact: true }).click();
+  await messages.getByTestId("history-load-all").click();
   const firstEntry = pane.locator("button", { hasText: firstPrompt });
   await expect(firstEntry).toBeVisible({ timeout });
-  await expect(
-    pane.getByRole("button", { name: "Load more", exact: true }),
-  ).toHaveCount(0);
+  await expect(messages.getByTestId("history-load-more")).toHaveCount(0);
   await firstEntry.click();
   await expect(firstMessage(page)).toBeInViewport({ timeout });
+});
+
+test("loads and scrolls to an unloaded overview entry", async ({
+  page,
+  agentType,
+}) => {
+  await page.setViewportSize({ width: 1400, height: 720 });
+  const timeout = responseTimeout(agentType);
+  await openWindow(
+    page,
+    timeout,
+    "outline-reply-5\n\n" + "Extra paragraph.\n\n".repeat(80) + "End.",
+  );
+  const messages = page.locator(".message-list:visible");
+  const target = messages
+    .getByTestId("assistant-text")
+    .filter({ hasText: "outline-reply-2" });
+  await expect(target).toHaveCount(0);
+  await toggle(page).click();
+  const entry = overview(page).getByRole("button", {
+    name: "outline-reply-2",
+    exact: true,
+  });
+  // Leave the transcript at the latest reply, below the jump target.
+  await messages.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await expect(entry).toBeEnabled();
+  await entry.click();
+  await expect(target).toBeInViewport({ ratio: 1, timeout });
+  await expect(entry).toBeEnabled({ timeout });
 });
 
 test("jumps to assistant replies in block and row source modes", async ({

@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
-import { HistoryWindowRow } from "./HistoryWindowRow";
 import closeIcon from "../icons/close.svg?raw";
 import cydoIcon from "../icons/cydo.svg?raw";
 import questionIcon from "../icons/question.svg?raw";
@@ -8,13 +7,13 @@ import { Modal } from "../overlay";
 
 export function ConversationOutline({
   entries,
-  historyWindow,
+  historyBusy = false,
   loading = false,
   onSelect,
   onClose,
 }: {
   entries: readonly ConversationOutlineEntry[];
-  historyWindow?: Parameters<typeof HistoryWindowRow>[0] & { start: number };
+  historyBusy?: boolean;
   loading?: boolean;
   onSelect: (entry: ConversationOutlineEntry) => void;
   onClose: () => void;
@@ -35,7 +34,6 @@ export function ConversationOutline({
 
   const listRef = useRef<HTMLOListElement>(null);
   const expansionAnchor = useRef<{ key: string; top: number }>();
-  const expanding = historyWindow?.expanding === true;
 
   function captureAnchor(list: HTMLOListElement) {
     expansionAnchor.current = undefined;
@@ -56,7 +54,7 @@ export function ConversationOutline({
 
   useLayoutEffect(() => {
     const list = listRef.current!;
-    if (expanding) {
+    if (historyBusy) {
       captureAnchor(list);
       return;
     }
@@ -66,7 +64,7 @@ export function ConversationOutline({
 
     const entry = list.querySelector(`[data-outline-origin="${anchor.key}"]`);
     if (entry) list.scrollTop += entry.getBoundingClientRect().top - anchor.top;
-  }, [expanding]);
+  }, [historyBusy]);
 
   const contents = (
     <>
@@ -90,13 +88,10 @@ export function ConversationOutline({
           Loading conversation…
         </p>
       )}
-      {!loading && historyWindow && historyWindow.start > 0 && (
-        <HistoryWindowRow {...historyWindow} />
-      )}
       <ol
         ref={listRef}
         onScroll={(event) => {
-          if (expanding) captureAnchor(event.currentTarget);
+          if (historyBusy) captureAnchor(event.currentTarget);
         }}
       >
         {entries.map((entry) => {
@@ -126,7 +121,7 @@ export function ConversationOutline({
               <button
                 class={user ? "user-message" : "assistant-message"}
                 type="button"
-                disabled={entry.messageKey === undefined}
+                disabled={entry.messageKey === undefined && historyBusy}
                 onClick={() => {
                   onSelect(entry);
                 }}

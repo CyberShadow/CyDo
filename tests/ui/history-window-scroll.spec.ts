@@ -281,7 +281,6 @@ async function checkOverviewExpansion(
   page: Page,
   modes: readonly ("more" | "all" | "all-at-bottom")[],
 ) {
-  // Leave room to scroll 54 px in the overview.
   await page.setViewportSize({ width: 1000, height: 350 });
   const historyRequests = await holdHistoryRequests(page);
   await openWindow(page);
@@ -291,26 +290,24 @@ async function checkOverviewExpansion(
   await page
     .getByRole("button", { name: "Conversation overview", exact: true })
     .click();
+  // Decision 8 keeps the history controls in the transcript.
+  const messages = page.locator(".message-list:visible");
+  const historyRow = messages.locator(".history-window-row");
+  const replies = messages.getByTestId("assistant-text");
+  const list = overview.locator("ol");
+
   for (const mode of modes) {
     const atBottom = mode === "all-at-bottom";
     const action = mode === "more" ? "more" : "all";
-    const button = overview.getByTestId(`history-load-${action}`);
+    const button = historyRow.getByTestId(`history-load-${action}`);
     await expect(button).toBeEnabled();
-    const list = overview.locator("ol");
-    // Scroll beyond the load row height so removing it can be compensated.
-    const start = action === "more" ? 30 : 90;
-    await list.evaluate((element, start) => {
-      element.scrollTop = start;
-    }, start);
-    const unloaded = list.locator("li button:disabled").last();
-    await expect(unloaded).toBeVisible();
-    const earlierEntry = list.getByRole("button", {
-      name: (await unloaded.innerText()).trim(),
-      exact: true,
+    await list.evaluate((element) => {
+      element.scrollTop = 30;
     });
+    const beforeCount = await replies.count();
     historyRequests.hold();
     await button.click();
-    await expect(overview.locator(".session-loading-progress")).toBeVisible();
+    await expect(historyRow.locator(".session-loading-progress")).toBeVisible();
     const anchorText = await list.evaluate((element, atBottom) => {
       element.scrollTop = atBottom
         ? element.scrollHeight
@@ -344,11 +341,16 @@ async function checkOverviewExpansion(
       });
     const before = await sample();
     await expect(anchor).toBeInViewport({ ratio: 1 });
-    expect(before.scrollTop).toBe(
-      atBottom ? before.scrollHeight - before.height : start + 24,
-    );
+    expect(before.scrollTop).toBeGreaterThan(0);
+    if (atBottom) {
+      expect(before.scrollTop).toBe(before.scrollHeight - before.height);
+    } else {
+      expect(before.scrollTop).toBeLessThan(
+        before.scrollHeight - before.height,
+      );
+    }
     await historyRequests.release();
-    await expect(earlierEntry).toBeEnabled();
+    await expect.poll(() => replies.count()).toBeGreaterThan(beforeCount);
     if (action === "more") {
       await expect(button).toBeEnabled();
     } else {

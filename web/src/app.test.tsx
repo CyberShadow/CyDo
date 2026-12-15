@@ -228,6 +228,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         undo: vi.fn(),
         undoPreview: vi.fn(),
         compactTask: vi.fn(),
+        expandHistory: vi.fn(),
         loadMoreHistory: vi.fn(),
         loadAllHistory: vi.fn(),
         unsendMessage: vi.fn(),
