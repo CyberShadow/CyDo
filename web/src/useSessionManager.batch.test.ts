@@ -96,6 +96,8 @@ const MockConnection = vi.hoisted(
       readonly requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
       readonly sendMessage = vi.fn<Connection["sendMessage"]>(() => true);
       readonly saveDraft = vi.fn<Connection["saveDraft"]>();
+      readonly sendAgentDialogResponse =
+        vi.fn<Connection["sendAgentDialogResponse"]>();
       readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();

@@ -26,7 +26,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -502,6 +502,7 @@ private struct Interruption
 
 struct TaskSessionRunnerHost
 {
+	void delegate(int, ExtensionDialogSession) attachExtensionDialogs;
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
 	void delegate(int, PlanUsageSource, string, AgentDriver) usageSessionStarted;
@@ -2377,7 +2378,8 @@ public:
 		}
 
 		auto queue = task.processQueue;
-		if (writableSession(tid) is null)
+		auto session = writableSession(tid);
+		if (session is null)
 		{
 			if (sessionForTask(tid) !is null && queue.mergePendingDeadIntent(task.sessionIncarnation,
 				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
@@ -2389,6 +2391,8 @@ public:
 
 		task.turns.requestEnd();
 		queue.supersedeQueuedUserWakes();
+		if (auto dialogs = cast(ExtensionDialogSession) session)
+			dialogs.cancelDialogsForEnd();
 		if (auto routes = tid in resourceSessions_)
 			foreach (child; (*routes).keys)
 				publishInputDependentRoute(tid, child);
@@ -3744,6 +3748,9 @@ public:
 
 		if (auto pi = cast(PiSession) session)
 			pi.onIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
+		if (auto dialogs = cast(ExtensionDialogSession) session)
+			if (host_.attachExtensionDialogs)
+				host_.attachExtensionDialogs(tid, dialogs);
 
 		auto sharedTmpRun = started.sharedTmpRun;
 		session.onExit = (int exitCode) {
@@ -7872,6 +7879,80 @@ unittest
 			assert(exitStatus == TaskStatus.failed);
 			drainNextTicks();
 			assert(agent.session.stdinCloses == 1);
+		});
+}
+
+version (unittest) private final class EndDialogTestSession : YieldGateTestSession, ExtensionDialogSession
+{
+	int cancellations;
+	@property void onDialogRequested(void delegate(AgentDialog) handler) {}
+	@property void onDialogSettled(void delegate(string) handler) {}
+	void respondDialog(string id, AgentDialogOutcome outcome) { assert(0); }
+	void expireDialog(string id) { assert(0); }
+	void cancelDialogsForEnd() { ++cancellations; }
+}
+
+version (unittest) private final class EndDialogTestAgent : ClaudeCodeAgent
+{
+	EndDialogTestSession session;
+
+	override AgentSession createSession(int tid, string resumeSessionId,
+		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
+	{
+		session = new EndDialogTestSession;
+		return session;
+	}
+}
+
+@("First End latches dialog cancellation only on a writable session")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (deadPending; [false, true])
+	withGitMetadataLaunchFixture(gitEnv, "cydo-end-with-dialog",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n  runner:\n    model_class: large\n");
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			auto task = &tasks[1];
+			task.taskType = "runner";
+			task.agentName = "claude";
+			task.status = TaskStatus.alive;
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
+			scope (exit) runner.cleanupTaskLaunch(task);
+			auto agent = new EndDialogTestAgent;
+			configureControllableSessionHost(runner.host_, agent);
+			runner.host_.hasLiveBatchOwner = (int tid) => false;
+			runner.host_.pump = (int tid) => false;
+			runner.host_.onTaskTurnCompletedAlive = (int tid) {};
+			runner.host_.sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
+			runner.host_.checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs);
+			runner.host_.checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
+			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			runner.resumeTask(1).ignoreResult();
+			drainNextTicks();
+
+			task.turns.observeTurn();
+			if (deadPending)
+			{
+				runner.requestDead(1, null, EndMode.terminate).ignoreResult();
+				assert(runner.writableSession(1) is null && runner.sessionForTask(1) is agent.session);
+				runner.requestTaskEnd(1);
+				assert(agent.session.cancellations == 0 && !task.turns.endRequested);
+				drainNextTicks();
+				assert(agent.session.endModes == [EndMode.terminate]);
+				return;
+			}
+			runner.requestTaskEnd(1);
+			assert(agent.session.cancellations == 1);
+			assert(task.turns.endRequested && !task.processQueue.deadPending && !agent.session.inputClosed);
+
+			task.naggedYieldGates.mark(YieldGate.diskCleanup);
+			agent.session.result();
+			drainNextTicks();
+			assert(agent.session.endModes == [EndMode.finishTurn]);
 		});
 }
 

@@ -2,6 +2,7 @@ import type { SuggestionOutcome } from "./ordinaryDraftStore";
 import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
 import type {
+  AgentDialogResponseRequest,
   RemoveDraftImagesRequest,
   RequestHistory,
   SetAskUserDraftRequest,
@@ -265,7 +266,7 @@ export class Connection {
     };
   }
 
-  private send(data: WsRequest): boolean {
+  private send(data: WsRequest | AgentDialogResponseRequest): boolean {
     if (this.status === "connected" && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(data));
       return true;
@@ -517,6 +518,10 @@ export class Connection {
       correlation_id: correlationId,
     };
     return this.send(request);
+  }
+
+  sendAgentDialogResponse(response: AgentDialogResponseRequest) {
+    return this.send(response);
   }
 
   sendAskUserResponse(tid: number, toolUseId: string, content: string) {

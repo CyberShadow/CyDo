@@ -1652,6 +1652,7 @@ enum WsRequestType : string
 	delete_task = "delete_task",
 	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
 	ask_user_response = "ask_user_response",
+	agent_dialog_response = "agent_dialog_response",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
 	permission_prompt_response = "permission_prompt_response",
@@ -1742,6 +1743,9 @@ struct WsMessage
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 	@JSONOptional Nullable!TaskOverrides selection_overrides;
 	@JSONOptional string instructions;
+	@JSONOptional string dialog_id;
+	@JSONOptional Nullable!AgentDialogResult outcome;
+	@JSONOptional string value;
 }
 
 @JSONPartial struct DeniedCall
@@ -2286,6 +2290,60 @@ struct TaskDeletedMessage
 	int tid;
 }
 
+enum AgentDialogKind : string
+{
+	select = "select",
+	confirm = "confirm",
+	input = "input",
+}
+
+enum AgentDialogResult : string
+{
+	value = "value",
+	confirmed = "confirmed",
+	declined = "declined",
+	cancelled = "cancelled",
+}
+
+private mixin template AgentDialogFields()
+{
+	string dialog_id;
+	AgentDialogKind kind;
+	string title;
+	@JSONOptional string message;
+	@JSONOptional string[] options;
+	@JSONOptional string placeholder;
+	@WireSemantics(`Absolute Unix deadline in milliseconds. Absent for an untimed dialog.`)
+	@JSONOptional long deadline_ms;
+}
+
+struct AgentDialogPayload
+{
+	mixin AgentDialogFields;
+}
+
+@WireSemantics(`A standalone agent_dialog frame changes the live queue head for a
+task. An empty dialog_id clears the form. History bundles carry the head in
+task_state.agent_dialog.`)
+struct AgentDialogMessage
+{
+	string type = "agent_dialog";
+	int tid;
+	mixin AgentDialogFields;
+}
+
+@WireSemantics(`Responds to the current head of the dialog queue. Stale IDs and
+outcomes incompatible with the dialog kind are ignored. A value is required
+for input and select, and may be empty for input.`)
+struct AgentDialogResponseRequest
+{
+	string type = "agent_dialog_response";
+	int tid;
+	string dialog_id;
+	@JSONRequired AgentDialogResult outcome;
+	@JSONOptional string value;
+}
+
 private mixin template AskUserQuestionFields()
 {
 	string tool_use_id;
@@ -2366,6 +2424,9 @@ of transient session status. Null uses the permission mode from session/init.`)
 	Nullable!long turn_working_ts;
 	Nullable!AskUserQuestionPayload ask_user_question;
 	Nullable!PermissionPromptPayload permission_prompt;
+	@WireSemantics(`The current extension dialog queue head, or null when the queue
+is empty. Standalone agent_dialog frames carry subsequent live changes.`)
+	Nullable!AgentDialogPayload agent_dialog;
 	Nullable!HistoryOperations history_operations;
 	Nullable!string suggestion_trace_id;
 }

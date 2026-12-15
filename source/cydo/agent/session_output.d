@@ -79,6 +79,15 @@ package(cydo.agent) final class SessionOutput
 		flush();
 	}
 
+	/// Deliver an event produced by an afterHeld action at that action's
+	/// position, before the next queued entry can change the sink's owner.
+	void publishInAction(TranslatedEvent event)
+	{
+		assert(flushing_);
+		if (sink_)
+			sink_(event);
+	}
+
 	/// Run once everything published has been delivered and the App has
 	/// returned from its handlers. Multiple requests for the same action coalesce.
 	void whenIdle(void delegate() action)

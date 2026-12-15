@@ -57,7 +57,7 @@ private struct PiConnection
 	void delegate() signalScopeKill;
 }
 
-final class PiSession : AgentSession, AbortedToolCallCorrection
+final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialogSession
 {
 	private PiConnection connection;
 	private void delegate() pauseAvailabilityChanged;
@@ -95,6 +95,23 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		Exception boundaryFailure;
 	}
 	private ManualCompaction manualCompaction;
+	private enum DialogRelay { open, cancelling, closed }
+	private DialogRelay dialogRelay;
+	private struct DialogRequest
+	{
+		string id, raw;
+		long deadlineMs;
+		bool editor;
+	}
+	private DialogRequest[] relayed;
+	private enum DialogAction { answer, cancel, expire }
+	private enum DialogOutcome { answered, dismissed, timedOut, withdrawn }
+	private void delegate(AgentDialog) dialogRequested;
+	private void delegate(string) dialogSettled;
+
+	@property void onDialogRequested(void delegate(AgentDialog) handler) { dialogRequested = handler; }
+	@property void onDialogSettled(void delegate(string) handler) { dialogSettled = handler; }
+
 	void delegate() onIdleChanged;
 	private void delegate(string) nativeStarted, nativePersisted, stderrHandler;
 	private void delegate(string, string) registerPath;
@@ -198,6 +215,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		if (phase == Phase.starting)
 			startupError = startupStderr.length ? startupStderr : "Pi exited before completing startup";
 		phase = Phase.retired;
+		closeDialogRelay();
 		output.afterHeld(() => beginEnding(cause, startupError));
 		auto unanswered = pending;
 		pending = null;
@@ -911,8 +929,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			updateReportedQueue(record.steering, record.followUp, raw);
 			break;
 		case RecordType.extension_ui_request:
-			connection.send(toJson(ExtensionUiCancellation(id: parsed.extensionUiRequest.id)));
-			unknown("Unexpected Pi extension UI request", raw);
+			receiveDialog(parsed.extensionUiRequest, raw);
 			break;
 		case RecordType.auto_retry_start:
 			warn("Pi is retrying", "Attempt " ~ record.attempt.to!string ~ " of "
@@ -1183,6 +1200,160 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		tool.pendingDeltas = null;
 	}
 
+	private void receiveDialog(ExtensionUiRequest request, string raw)
+	{
+		switch (request.method)
+		{
+		case "notify":
+			auto severity = request.notifyType.length
+				? request.notifyType.to!TaskDiagnosticSeverity : TaskDiagnosticSeverity.info;
+			emit(AgentNoticeEvent(severity: severity, subject: "Pi extension",
+				body: markdownLiteral(request.message)), raw);
+			return;
+		case "setStatus", "setWidget", "setTitle", "set_editor_text":
+			return;
+		default:
+			break;
+		}
+
+		if (phase == Phase.starting)
+		{
+			warn("Pi extension dialog during startup", "Pi cannot receive dialog responses during startup.", raw);
+			return;
+		}
+		const editor = request.method == "editor";
+		AgentDialog dialog;
+		if (!editor)
+		{
+			// Pi only schedules truthy timeouts. Node clamps delays outside its
+			// signed 32-bit timer range to 1 ms and truncates fractional delays.
+			// JSON.stringify encodes both NaN (untimed) and Infinity (timed)
+			// as null. Treat null as untimed so Pi can still receive an answer.
+			auto timeout = request.timeout.isNull ? 0 : request.timeout.get;
+			auto deadline = timeout == 0 ? 0
+				: agentDialogNowMs() + (timeout >= 1 && timeout <= int.max ? cast(int) timeout : 1);
+			dialog = AgentDialog(request.id, request.method.to!AgentDialogKind, request.title,
+				request.message, request.options, request.placeholder, deadline);
+		}
+		auto pending = DialogRequest(request.id, raw, dialog.deadlineMs, editor);
+		output.afterHeld(() => openDialog(pending, dialog));
+	}
+
+	void respondDialog(string id, AgentDialogOutcome outcome)
+	{
+		auto response = ExtensionUiResponse(id: id);
+		final switch (outcome.result)
+		{
+		case AgentDialogResult.value:
+			response.value = Nullable!string(outcome.value);
+			break;
+		case AgentDialogResult.confirmed, AgentDialogResult.declined:
+			response.confirmed = Nullable!bool(outcome.result == AgentDialogResult.confirmed);
+			break;
+		case AgentDialogResult.cancelled:
+			break;
+		}
+		output.afterHeld(() => settleRelayedDialog(id, outcome.result == AgentDialogResult.cancelled
+			? DialogAction.cancel : DialogAction.answer, response));
+	}
+
+	void expireDialog(string id)
+	{
+		output.afterHeld(() => settleRelayedDialog(id, DialogAction.expire));
+	}
+
+	void cancelDialogsForEnd()
+	{
+		latchDialogCancel();
+	}
+
+	private void latchDialogCancel()
+	{
+		if (dialogRelay == DialogRelay.open)
+			dialogRelay = DialogRelay.cancelling;
+		output.afterHeld(&settleRelayed);
+	}
+
+	private void closeDialogRelay()
+	{
+		if (dialogRelay == DialogRelay.closed)
+			return;
+		dialogRelay = DialogRelay.closed;
+		output.afterHeld(&settleRelayed);
+	}
+
+	private void openDialog(DialogRequest request, AgentDialog dialog)
+	{
+		if (request.editor || dialogRelay != DialogRelay.open)
+			return resolveDialog(request, DialogAction.cancel);
+		relayed ~= request;
+		if (dialogRequested)
+			dialogRequested(dialog);
+	}
+
+	private void settleRelayedDialog(string id, DialogAction action, ExtensionUiResponse answer = ExtensionUiResponse.init)
+	{
+		auto index = relayed.countUntil!(entry => entry.id == id);
+		if (index < 0)
+			return;
+		auto request = relayed[index];
+		relayed = relayed[0 .. index] ~ relayed[index + 1 .. $];
+		resolveDialog(request, action, answer);
+		if (dialogSettled)
+			dialogSettled(id);
+	}
+
+	private void settleRelayed()
+	{
+		while (relayed.length)
+			settleRelayedDialog(relayed[0].id, DialogAction.cancel);
+	}
+
+	/// Resolve each request once, using the current relay and deadline.
+	/// A write and its matching notice share one output position after
+	/// earlier acceptances and before exit. Run only inside an output action.
+	private void resolveDialog(DialogRequest request, DialogAction action,
+		ExtensionUiResponse answer = ExtensionUiResponse.init)
+	{
+		auto outcome = action == DialogAction.expire
+			|| (request.deadlineMs && agentDialogNowMs() >= request.deadlineMs) ? DialogOutcome.timedOut
+			: dialogRelay == DialogRelay.closed || !canWrite() ? DialogOutcome.withdrawn
+			: action == DialogAction.answer ? DialogOutcome.answered
+			: DialogOutcome.dismissed;
+		final switch (outcome)
+		{
+		case DialogOutcome.answered:
+			connection.send(toJson(answer));
+			break;
+		case DialogOutcome.dismissed:
+			connection.send(toJson(ExtensionUiResponse(id: request.id, cancelled: Nullable!bool(true))));
+			break;
+		case DialogOutcome.timedOut, DialogOutcome.withdrawn:
+			break;
+		}
+		output.publishInAction(TranslatedEvent(toJson(dialogNotice(request, outcome)), request.raw));
+	}
+
+	private static AgentNoticeEvent dialogNotice(DialogRequest request, DialogOutcome outcome) pure
+	{
+		if (request.editor)
+		{
+			assert(outcome == DialogOutcome.dismissed || outcome == DialogOutcome.withdrawn);
+			return AgentNoticeEvent(severity: TaskDiagnosticSeverity.warning, subject: "Pi extension editor unavailable",
+				body: outcome == DialogOutcome.dismissed ? "CyDo cancelled the extension editor."
+					: "The Pi session closed before CyDo could cancel the extension editor.");
+		}
+		string body;
+		final switch (outcome)
+		{
+		case DialogOutcome.answered: body = "Answered"; break;
+		case DialogOutcome.dismissed: body = "Dismissed"; break;
+		case DialogOutcome.timedOut: body = "Timed out"; break;
+		case DialogOutcome.withdrawn: body = "Withdrawn"; break;
+		}
+		return AgentNoticeEvent(severity: TaskDiagnosticSeverity.info, subject: "Pi extension dialog", body: body);
+	}
+
 	private void emit(T)(T event, string raw = null)
 	{
 		if (!rewriteFailure)
@@ -1223,6 +1394,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	}
 	private void loseSession(string reason)
 	{
+		closeDialogRelay();
 		connection.closeInput();
 		output.afterHeld(() => beginEnding(EndingCause.lost, reason));
 	}
@@ -1290,8 +1462,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	void interrupt()
 	{
-		if (!ending.begun && !inputClosed)
-			requestAbort();
+		output.afterHeld({
+			if (!ending.begun && !inputClosed)
+			{
+				settleRelayed();
+				requestAbort();
+			}
+		});
 	}
 	void end(EndMode mode)
 	{
@@ -1299,16 +1476,20 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		auto first = !ending.begun;
 		if (first || mode == EndMode.terminate)
 			requestedEnd = mode;
+		if (mode == EndMode.terminate)
+			closeDialogRelay();
+		else
+			latchDialogCancel();
 		beginEnding(EndingCause.requested, "Pi session ending");
 		final switch (mode)
 		{
-		case EndMode.cancelTurn:
-			if (first && !inputClosed)
-				requestAbort();
-			goto case EndMode.finishTurn;
-		case EndMode.finishTurn:
-			output.whenIdle(&sendNext);
-			closeWhenIdle();
+		case EndMode.cancelTurn, EndMode.finishTurn:
+			output.afterHeld({
+				if (mode == EndMode.cancelTurn && first && !inputClosed)
+					requestAbort();
+				output.whenIdle(&sendNext);
+				closeWhenIdle();
+			});
 			break;
 		case EndMode.terminate:
 			if (phase == Phase.starting)
@@ -1402,6 +1583,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	@property bool supportsImages() const { return true; }
 	bool kill()
 	{
+		closeDialogRelay();
 		signalScopeKill();
 		const probeKilled = defaultsProbe !is null && defaultsProbe.process.kill();
 		const ownerKilled = connection.kill();
@@ -3711,7 +3893,447 @@ PEER", "pi-peer", gate, state]);
 		assert(exited);
 	}
 
-	@("Pi cancels unexpected extension UI requests and retains unrecognized raw text")
+	private string[] uiDialogCapture()
+	{
+		import std.string : lineSplitter;
+
+		return import("pi/rpc-ui-dialogs.ndjson").lineSplitter.array;
+	}
+
+	@("Pi relays recorded dialogs and writes the recorded response shapes")
+	unittest
+	{
+		import std.datetime.systime : Clock;
+		import std.json : parseJSON;
+
+		auto test = new FakePi;
+		test.finishStartup();
+		auto lines = uiDialogCapture();
+		AgentDialog[] requested;
+		string[] settled;
+		test.session.onDialogRequested = (dialog) { requested ~= dialog; };
+		test.session.onDialogSettled = (id) { settled ~= id; };
+		auto before = Clock.currTime.toUnixTime * 1_000;
+		enum requestLines = [1, 2, 5, 7];
+		foreach (index; requestLines)
+			test.event(lines[index]);
+		assert(requested.length == 4);
+		auto select = requested[0];
+		assert(select.kind == AgentDialogKind.select && select.title == "Pick" && select.options == ["a", "b"]);
+		auto confirm = requested[1];
+		assert(confirm.kind == AgentDialogKind.confirm && confirm.title == "Continue?"
+			&& confirm.message == "Apply the change?");
+		assert(requested[2].kind == AgentDialogKind.confirm && requested[2].deadlineMs == 0);
+		auto input = requested[3];
+		assert(input.kind == AgentDialogKind.input && input.title == "Name" && input.placeholder == "Type a name");
+		auto after = (Clock.currTime.toUnixTime + 1) * 1_000;
+		foreach (dialog; [select, confirm, input])
+			assert(dialog.deadlineMs >= before + 5000 && dialog.deadlineMs < after + 5000);
+
+		auto outcomes = [AgentDialogOutcome(AgentDialogResult.value, "b"),
+			AgentDialogOutcome(AgentDialogResult.confirmed), AgentDialogOutcome(AgentDialogResult.declined),
+			AgentDialogOutcome(AgentDialogResult.value, "")];
+		auto writes = test.writes.length;
+		auto events = test.events.length;
+		foreach (i, outcome; outcomes)
+			test.session.respondDialog(requested[i].id, outcome);
+		drainNextTicks();
+		assert(test.writes.length == writes + 4 && test.events.length == events + 4);
+		foreach (i, responseIndex; [3, 4, 6, 8])
+		{
+			assert(parseJSON(test.writes[writes + i]) == parseJSON(lines[responseIndex]));
+			assert(settled[i] == requested[i].id);
+			auto event = test.events[events + i];
+			assert(event.raw == lines[requestLines[i]]);
+			assert(jsonParse!AgentNoticeEvent(event.translated).severity == TaskDiagnosticSeverity.info);
+		}
+		assert(settled.length == 4);
+
+		// Dismiss is also available on regular dialogs, including an empty input.
+		test.event(lines[7]);
+		test.session.respondDialog(input.id, AgentDialogOutcome(AgentDialogResult.cancelled));
+		drainNextTicks();
+		auto cancelled = parseJSON(lines[10]);
+		cancelled["id"] = input.id;
+		assert(test.writes.length == writes + 5 && parseJSON(test.writes[$ - 1]) == cancelled);
+		assert(settled.length == 5 && settled[$ - 1] == input.id);
+		assert(test.events.length == events + 5 && test.events[$ - 1].raw == lines[7]);
+	}
+
+	@("Pi handles recorded editor, timeout, notification and fire-and-forget UI requests")
+	unittest
+	{
+		import std.json : parseJSON;
+
+		auto test = new FakePi;
+		test.finishStartup();
+		auto lines = uiDialogCapture();
+		AgentDialog[] requested;
+		string[] settled;
+		test.session.onDialogRequested = (dialog) { requested ~= dialog; };
+		test.session.onDialogSettled = (id) { settled ~= id; };
+		auto writes = test.writes.length;
+		auto events = test.events.length;
+		test.event(lines[9]);
+		assert(test.writes.length == writes + 1 && test.events.length == events + 1);
+		assert(parseJSON(test.writes[$ - 1]) == parseJSON(lines[10]));
+		assert(test.events[$ - 1].raw == lines[9]);
+		assert(jsonParse!AgentNoticeEvent(test.events[$ - 1].translated).severity == TaskDiagnosticSeverity.warning);
+		assert(requested.length == 0 && settled.length == 0);
+
+		test.event(lines[11]);
+		assert(requested.length == 1 && requested[0].title == "Timeout" && requested[0].deadlineMs > 0);
+		test.session.expireDialog(requested[0].id);
+		drainNextTicks();
+		assert(settled == [requested[0].id] && test.writes.length == writes + 1);
+		assert(test.events.length == events + 2 && test.events[$ - 1].raw == lines[11]);
+		auto expired = jsonParse!AgentNoticeEvent(test.events[$ - 1].translated);
+		assert(expired.severity == TaskDiagnosticSeverity.info && expired.body == "Timed out");
+
+		test.event(lines[12]);
+		assert(test.events.length == events + 3 && test.events[$ - 1].raw == lines[12]);
+		assert(jsonParse!AgentNoticeEvent(test.events[$ - 1].translated).severity == TaskDiagnosticSeverity.warning);
+		foreach (line; lines[13 .. 17])
+			test.event(line);
+		assert(test.writes.length == writes + 1 && test.events.length == events + 3);
+		assert(requested.length == 1 && settled.length == 1);
+	}
+
+	@("Pi warns about the captured startup dialog without sending a reply")
+	unittest
+	{
+		import std.string : lineSplitter;
+
+		auto test = new FakePi;
+		test.session.onDialogRequested = (dialog) { assert(0, dialog.id); };
+		auto lines = import("pi/rpc-ui-startup.ndjson").lineSplitter.array;
+		auto writes = test.writes.length;
+		auto events = test.events.length;
+		test.event(lines[1]);
+		assert(test.writes.length == writes && test.events.length == events + 1);
+		auto notice = test.events[$ - 1];
+		assert(notice.raw == lines[1]);
+		assert(jsonParse!AgentNoticeEvent(notice.translated).severity == TaskDiagnosticSeverity.warning);
+	}
+
+	@("Pi catalog notification leaves the captured normal turn intact")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		auto lines = uiDialogCapture();
+		auto turn = lines[18 .. 35];
+		foreach (receipt; test.replay(turn.join("\n")))
+			receipt.ignoreResult();
+		assert(test.countEvents("agent/notice") == 1);
+		auto notice = test.events.find!(e => translatedEventHead(e.translated).type == "agent/notice")[0];
+		assert(notice.raw == lines[24]);
+		auto parsed = jsonParse!AgentNoticeEvent(notice.translated);
+		assert(parsed.severity == TaskDiagnosticSeverity.info && parsed.body.canFind("turn&#45;catalog"));
+		assert(test.countEvents("agent/unrecognized") == 0);
+		assert(test.countUserEchoes() == 1 && test.countEvents("turn/result") == 1);
+	}
+
+	@("Pi settles every extension dialog exactly once on every terminal path")
+	unittest
+	{
+		import std.format : format;
+		import std.json : JSONValue, parseJSON;
+		import std.string : lineSplitter;
+
+		enum Terminal { answer, dismiss, deadline, interrupt, finish, requestEnd, terminate, kill, exit, rewrite }
+		struct Case
+		{
+			size_t requestLine, replyLine;
+			AgentDialogOutcome answer;
+			bool editor;
+		}
+
+		auto lines = uiDialogCapture();
+		auto opener = import("pi/rpc-rewrite-started.ndjson").lineSplitter.array;
+		enum editorCancelled = "CyDo cancelled the extension editor.";
+		enum editorWithdrawn = "The Pi session closed before CyDo could cancel the extension editor.";
+		foreach (kind; [
+			Case(1, 3, AgentDialogOutcome(AgentDialogResult.value, "b")),
+			Case(2, 4, AgentDialogOutcome(AgentDialogResult.confirmed)),
+			Case(7, 8, AgentDialogOutcome(AgentDialogResult.value, "")),
+			Case(9, 10, AgentDialogOutcome.init, true),
+		])
+		foreach (terminal; [
+			Terminal.answer, Terminal.dismiss, Terminal.deadline, Terminal.interrupt, Terminal.finish,
+			Terminal.requestEnd, Terminal.terminate, Terminal.kill, Terminal.exit, Terminal.rewrite,
+		])
+		foreach (deferred; [false, true])
+		{
+			if (kind.editor && (terminal == Terminal.answer || terminal == Terminal.dismiss
+				|| terminal == Terminal.deadline || (!deferred && (terminal == Terminal.exit || terminal == Terminal.rewrite))))
+				continue;
+
+			auto test = new FakePi;
+			test.finishStartup();
+			const context = format("request line %s, %s, deferred=%s", kind.requestLine, terminal, deferred);
+			auto raw = lines[kind.requestLine];
+			auto id = classify(raw).extensionUiRequest.id;
+			auto later = lines[5];
+			auto laterId = classify(later).extensionUiRequest.id;
+			string[] order, requested, settled;
+			test.session.onDialogRequested = (dialog) { requested ~= dialog.id; };
+			test.session.onDialogSettled = (id) { settled ~= id; };
+			test.session.onExit = (status) { order ~= "exit"; };
+			test.session.onOutput = (event) {
+				test.events ~= event;
+				auto type = translatedEventHead(event.translated).type;
+				if (type == "cydo/task_diagnostic")
+					order ~= "diagnostic";
+				if (type == "agent/notice" && (event.raw == raw || event.raw == later))
+				{
+					auto notice = jsonParse!AgentNoticeEvent(event.translated);
+					bool editor = event.raw == raw && kind.editor;
+					assert(notice.severity == (editor ? TaskDiagnosticSeverity.warning : TaskDiagnosticSeverity.info), context);
+					assert(notice.subject == (editor ? "Pi extension editor unavailable" : "Pi extension dialog"), context);
+					order ~= notice.body;
+				}
+			};
+			void applyTerminal()
+			{
+				final switch (terminal)
+				{
+				case Terminal.answer: test.session.respondDialog(id, kind.answer); break;
+				case Terminal.dismiss:
+					test.session.respondDialog(id, AgentDialogOutcome(AgentDialogResult.cancelled));
+					break;
+				case Terminal.deadline: test.session.expireDialog(id); break;
+				case Terminal.interrupt: test.session.interrupt(); break;
+				case Terminal.finish: test.session.end(EndMode.finishTurn); break;
+				case Terminal.requestEnd: test.session.cancelDialogsForEnd(); break;
+				case Terminal.terminate: test.session.end(EndMode.terminate); break;
+				case Terminal.kill:
+					assert(test.session.kill());
+					assert(!test.closed && !test.exited, context);
+					break;
+				case Terminal.exit:
+					test.exited = true;
+					test.session.processExited(1, {});
+					break;
+				case Terminal.rewrite: receiveWithLineHandler(test, opener[6], false); break;
+				}
+			}
+
+			size_t writes;
+			if (deferred)
+			{
+				auto receipt = terminal == Terminal.rewrite
+					? test.submitCapturePrompt(jsonParse!Prompt(opener[0]))
+					: test.send("active prompt");
+				receipt.then((result) {
+					assert(result == AgentSubmissionReceipt.appServerAccepted, context);
+					order ~= "accepted";
+				}).ignoreResult();
+				writes = test.writes.length;
+				auto batch = [FakePi.replyLine(test.command, started), raw];
+				if (terminal == Terminal.rewrite)
+					batch = [batch[0], opener[2], raw, opener[6]];
+				test.receiveBatch(batch, (index) {
+					if (terminal != Terminal.rewrite && index == 1)
+						applyTerminal();
+					assert(order.length == 0 && test.writes.length == writes, context);
+				});
+				drainNextTicks();
+			}
+			else
+			{
+				if (terminal == Terminal.rewrite)
+					test.replay(opener[0 .. 6].join("\n"));
+				else
+					test.start("active prompt");
+				writes = test.writes.length;
+				if (!kind.editor)
+					test.event(raw);
+				applyTerminal();
+				if (kind.editor)
+					test.event(raw);
+				drainNextTicks();
+			}
+
+			if (terminal == Terminal.rewrite)
+			{
+				assertRewriteDiagnostic(test, opener[6]);
+				test.event(lines[12]);
+				assertRewriteDiagnostic(test, opener[6]);
+				test.exit(0);
+			}
+			if (terminal == Terminal.deadline || terminal == Terminal.terminate || terminal == Terminal.kill)
+				test.session.respondDialog(id, kind.answer);
+			if (terminal == Terminal.kill || terminal == Terminal.finish || terminal == Terminal.requestEnd)
+				test.event(later);
+
+			const latched = terminal == Terminal.finish || terminal == Terminal.requestEnd;
+			const closed = terminal == Terminal.terminate || terminal == Terminal.kill
+				|| terminal == Terminal.exit || terminal == Terminal.rewrite;
+			auto expectedIds = !kind.editor && !(deferred && (closed || latched)) ? [id] : [];
+			assert(requested == expectedIds && settled == expectedIds, context);
+			string[] expectedOrder = deferred ? ["accepted"] : [];
+			// A held request preceded the rewrite on stdout. A dialog that
+			// was already relayed instead withdraws as part of the loss.
+			if (terminal == Terminal.rewrite && !deferred)
+				expectedOrder ~= "diagnostic";
+			if (kind.editor)
+				expectedOrder ~= closed ? editorWithdrawn : editorCancelled;
+			else if (closed)
+				expectedOrder ~= "Withdrawn";
+			else if (terminal == Terminal.answer)
+				expectedOrder ~= "Answered";
+			else if (terminal == Terminal.deadline)
+				expectedOrder ~= "Timed out";
+			else
+				expectedOrder ~= "Dismissed";
+			if (terminal == Terminal.rewrite && deferred)
+				expectedOrder ~= "diagnostic";
+			if (latched || terminal == Terminal.kill)
+				expectedOrder ~= latched ? "Dismissed" : "Withdrawn";
+			if (terminal == Terminal.exit || terminal == Terminal.rewrite)
+				expectedOrder ~= "exit";
+			assert(order == expectedOrder, context ~ ": " ~ order.to!string);
+
+			JSONValue[] responses;
+			foreach (write; test.writes[writes .. $])
+			{
+				auto frame = parseJSON(write);
+				if (frame["type"].str == "extension_ui_response")
+					responses ~= frame;
+				else
+				{
+					assert(terminal == Terminal.interrupt && frame["type"].str == "abort", context);
+					if (!kind.editor)
+						assert(responses.length == 1, context);
+				}
+			}
+			JSONValue[] expectedResponses;
+			if (!closed && terminal != Terminal.deadline)
+			{
+				if (kind.editor || terminal == Terminal.answer)
+					expectedResponses ~= parseJSON(lines[kind.replyLine]);
+				else
+					expectedResponses ~= parseJSON(toJson(ExtensionUiResponse(id: id, cancelled: Nullable!bool(true))));
+			}
+			if (latched)
+				expectedResponses ~= parseJSON(toJson(ExtensionUiResponse(id: laterId, cancelled: Nullable!bool(true))));
+			assert(responses == expectedResponses, context);
+			if (terminal == Terminal.interrupt)
+				assert(test.writes.length == writes + responses.length + 1, context);
+			if (latched)
+			{
+				assert(!test.closed, context);
+				if (deferred)
+				{
+					test.event(agentStart);
+					test.echo("active prompt");
+				}
+				test.settle(false);
+				test.verifyHistory();
+				if (terminal == Terminal.requestEnd)
+					test.session.end(EndMode.finishTurn);
+				drainNextTicks();
+				assert(test.closed && test.closes == 1, context);
+			}
+		}
+	}
+
+	@("A held Pi dialog answer respects terminal state and its deadline at settlement")
+	unittest
+	{
+		auto raw = uiDialogCapture()[1];
+		auto id = classify(raw).extensionUiRequest.id;
+		foreach (terminal; ["kill", "terminate", "finish", "deadline"])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.event(raw);
+			bool accepted;
+			test.send("active prompt").then((result) { accepted = true; }).ignoreResult();
+			auto writes = test.writes.length;
+			auto events = test.events.length;
+			test.receiveBatch([FakePi.replyLine(test.command, started), agentStart], (index) {
+				if (index == 1)
+				{
+					test.session.respondDialog(id, AgentDialogOutcome(AgentDialogResult.value, "b"));
+					switch (terminal)
+					{
+					case "kill": assert(test.session.kill()); break;
+					case "terminate": test.session.end(EndMode.terminate); break;
+					case "finish": test.session.end(EndMode.finishTurn); break;
+					case "deadline": test.session.relayed[0].deadlineMs = agentDialogNowMs(); break;
+					default: assert(0);
+					}
+				}
+				assert(!accepted && test.writes.length == writes && test.events.length == events);
+			});
+			drainNextTicks();
+			assert(accepted);
+			auto notices = test.events[events .. $].filter!(event => event.raw == raw).array;
+			assert(notices.length == 1);
+			auto notice = jsonParse!AgentNoticeEvent(notices[0].translated);
+			assert(notice.body == (terminal == "finish" ? "Answered"
+				: terminal == "deadline" ? "Timed out" : "Withdrawn"));
+			assert(test.writes.length == writes + (terminal == "finish" ? 1 : 0));
+		}
+	}
+
+	@("Pi normalizes dialog timeout numbers as Node timers do")
+	unittest
+	{
+		import std.array : replace;
+
+		auto test = new FakePi;
+		test.finishStartup();
+		auto raw = uiDialogCapture()[11];
+		AgentDialog[] requested;
+		test.session.onDialogRequested = (dialog) { requested ~= dialog; };
+		foreach (wire, delay; ["-1": 1, "0.5": 1, "1.5": 1, "23.75": 23, "500": 500,
+			"2147483647": int.max, "2147483648": 1, "-2147483649": 1, "1e308": 1, "null": 0, "0": 0])
+		{
+			auto before = agentDialogNowMs();
+			test.event(raw.replace(`"timeout":500`, `"timeout":` ~ wire));
+			auto dialog = requested[$ - 1];
+			if (delay)
+				assert(dialog.deadlineMs >= before + delay && dialog.deadlineMs <= agentDialogNowMs() + delay);
+			else
+				assert(dialog.deadlineMs == 0);
+			test.session.expireDialog(dialog.id);
+		}
+		test.event(raw.replace(`,"timeout":500`, ""));
+		assert(requested[$ - 1].deadlineMs == 0);
+	}
+
+	@("Pi cancels subsequent dialog requests after the runner requests End")
+	unittest
+	{
+		import std.json : parseJSON;
+
+		auto test = new FakePi;
+		test.finishStartup();
+		auto lines = uiDialogCapture();
+		auto before = test.writes.length;
+		string[] requests, settlements;
+		test.session.onDialogRequested = (dialog) { requests ~= dialog.id; };
+		test.session.onDialogSettled = (id) { settlements ~= id; };
+		auto first = classify(lines[1]).extensionUiRequest.id;
+		auto second = classify(lines[5]).extensionUiRequest.id;
+		test.event(lines[1]);
+		test.session.cancelDialogsForEnd();
+		test.event(lines[5]);
+
+		assert(requests == [first]);
+		assert(settlements == [first]);
+		assert(test.writes.length == before + 2 && !test.closed);
+		foreach (i, id; [first, second])
+			assert(parseJSON(test.writes[before + i]) ==
+				parseJSON(toJson(ExtensionUiResponse(id: id, cancelled: Nullable!bool(true)))));
+		assert(test.events[$ - 1].raw == lines[5]);
+	}
+
+
+	@("Pi retains unrecognized raw text across LF framing and unknown UI methods")
 	unittest
 	{
 		auto test = new FakePi;
@@ -3727,9 +4349,11 @@ PEER", "pi-peer", gate, state]);
 		guard.assertNotFired();
 		assert(test.countEvents("agent/unrecognized") == 1);
 		assert(test.events[$ - 1].raw == unknown);
-		test.event("{\"type\":\"extension_ui_request\",\"id\":\"ui\",\"method\":\"confirm\",\"title\":\"fixture\",\"message\":\"confirm\"}");
-		assert(test.countEvents("agent/unrecognized") == 2);
-		assert(jsonParse!ExtensionUiCancellation(test.writes[$ - 1]).cancelled);
+		auto ui = `{"type":"extension_ui_request","id":"ui","method":"unknown"}`;
+		auto writes = test.writes.length;
+		test.event(ui);
+		assert(test.countEvents("agent/unrecognized") == 2 && test.events[$ - 1].raw == ui);
+		assert(test.writes.length == writes);
 	}
 
 	@("Pi rejects a captured no-credentials model after applying model selection")

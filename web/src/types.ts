@@ -1,6 +1,10 @@
 import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
-import type { AskData, HistoryOutlineEntry } from "./generated/protocol";
+import type {
+  AgentDialogMessage,
+  AskData,
+  HistoryOutlineEntry,
+} from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
 //
@@ -526,6 +530,7 @@ export interface TaskState {
   serverDraftImages: DraftImageList;
   overrides?: TaskOverrides;
   /** Pending AskUserQuestion from the agent, waiting for user response. */
+  pendingAgentDialog?: AgentDialogMessage | null;
   pendingAskUser?: {
     toolUseId: string;
     questions: AskQuestion[];

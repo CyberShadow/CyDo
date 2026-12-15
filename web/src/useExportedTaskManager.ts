@@ -283,6 +283,7 @@ export function useExportedTaskManager(): TaskManager {
     saveDraft: () => false,
     editAskUserDraft: noop,
     saveAskUserDraft: noop,
+    sendAgentDialogResponse: noop,
     sendAskUserResponse: noop,
     editPermissionDraft: noop,
     savePermissionDraft: noop,

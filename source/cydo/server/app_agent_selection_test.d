@@ -2736,7 +2736,7 @@ unittest
 		"set_task_type": A.configure, "set_entry_point": A.configure,
 		"set_agent_name": A.configure, "set_task_overrides": A.configure, "set_draft_selection": A.configure,
 		"permission_prompt_response": A.respond, "permission_prompt_cancel_timeout": A.respond,
-		"ask_user_response": A.respond, "set_ask_user_draft": A.respond,
+		"ask_user_response": A.respond, "agent_dialog_response": A.respond, "set_ask_user_draft": A.respond,
 		"set_permission_draft": A.respond, "approve_retry": A.approve_retry,
 		"set_archived": A.manage, "set_task_title": A.manage, "dismiss_attention": A.manage,
 		"delete_task": A.manage, "promote_task": A.promote,

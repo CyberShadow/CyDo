@@ -2875,6 +2875,19 @@ struct TaskData
 	package(cydo) ulong mailboxTerminalGeneration;
 	bool needsAttention = false;
 	bool hasPendingQuestion = false;
+
+	/// Acknowledging attention can clear the indicator while the prompt remains.
+	/// Return whether the cleared indicator should be persisted.
+	bool clearTaskNotification(bool dismissAttention = false)
+	{
+		if (!hasPendingQuestion)
+			notificationBody = "";
+		if (hasPendingQuestion && !dismissAttention)
+			return false;
+		needsAttention = false;
+		return true;
+	}
+
 	string lastSessionStatus;
 	string livePermissionMode;
 	long lastSessionStatusTs; // StdTime, 0 when unset

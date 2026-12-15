@@ -44,6 +44,7 @@ import cydo.server.history_operations_publisher : HistoryOperationsPublisher, Hi
 import cydo.server.idle_history_release : IdleHistoryRelease;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
+import cydo.server.client_prompts : ClientPrompts;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
@@ -97,9 +98,9 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -595,6 +596,7 @@ class App
 				},
 				loadTemplateText: &taskPrompts.loadTemplateText,
 			));
+		auto clientPrompts = new ClientPrompts(clientHub);
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			taskSessionRunner: () => taskSessionRunner,
 			liveToolCalls: liveToolCalls,
@@ -759,28 +761,12 @@ class App
 			persistDeleteQuestion: &persistence.deleteQuestion,
 			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
-			sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
-				string toolUseId, AskUserQuestionDraft draft) {
-				clientHub.sendToSubscribed(tid, Data(toJson(
-					AskUserQuestionMessage("ask_user_question", tid,
-						toolUseId, questions, draft)).representation));
-			},
-			clearAskUserQuestionPrompt: (int tid) {
-				clientHub.sendToSubscribed(tid, Data(toJson(
-					AskUserQuestionClearedMessage(tid: tid)).representation));
-			},
-			sendPermissionPrompt: (int tid, const PendingPermission pending) {
-				clientHub.sendToSubscribed(tid, Data(toJson(
-					permissionPromptMessage(tid, pending)).representation));
-			},
-			notifyPermissionPromptTimeoutCancelled: (int tid, string toolUseId) {
-				clientHub.sendToSubscribed(tid, Data(toJson(PermissionPromptTimeoutCancelledMessage(
-					"permission_prompt_timeout_cancelled", tid, toolUseId)).representation));
-			},
-			clearPermissionPrompt: (int tid) {
-				clientHub.sendToSubscribed(tid, Data(toJson(
-					PermissionPromptClearedMessage(tid: tid)).representation));
-			},
+			sendAskUserQuestionPrompt: &clientPrompts.sendAskUserQuestionPrompt,
+			clearAskUserQuestionPrompt: &clientPrompts.clearAskUserQuestionPrompt,
+			sendPermissionPrompt: &clientPrompts.sendPermissionPrompt,
+			notifyPermissionPromptTimeoutCancelled: &clientPrompts.notifyPermissionPromptTimeoutCancelled,
+			clearPermissionPrompt: &clientPrompts.clearPermissionPrompt,
+			sendAgentDialog: &clientPrompts.sendAgentDialog,
 			broadcastTaskCreated: &taskList.broadcastTaskCreated,
 			permissionSettings: &permissionSettings,
 			onNextTick: (void delegate() cb) {
@@ -875,6 +861,7 @@ class App
 			},
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			nativeTitleObserved: (int tid, string title) => derivedTextJobs.adoptNativeTitle(tid, title),
 			publishPauseChange: (int tid) {
@@ -1460,7 +1447,7 @@ class App
 		case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_task_overrides, WsRequestType.set_draft_selection:
 			return Nullable!TaskAction(TaskAction.configure);
 		case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
-			WsRequestType.ask_user_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+			WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
 			return Nullable!TaskAction(TaskAction.respond);
 		case WsRequestType.approve_retry:
 			return Nullable!TaskAction(TaskAction.approve_retry);
@@ -1711,6 +1698,7 @@ class App
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
 			case WsRequestType.ask_user_response: workflowTools.handleAskUserResponse(json); break;
+			case WsRequestType.agent_dialog_response: workflowTools.handleAgentDialogResponse(text); break;
 			case WsRequestType.set_ask_user_draft: draftSync.setAskUserDraft(ws, json); break;
 			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
 			case WsRequestType.permission_prompt_response: workflowTools.handlePermissionPromptResponse(json); break;
@@ -2058,6 +2046,7 @@ class App
 		auto prompts = workflowTools.pendingClientPrompts(tid);
 		state.ask_user_question = prompts.askUserQuestion;
 		state.permission_prompt = prompts.permissionPrompt;
+		state.agent_dialog = prompts.agentDialog;
 		if (config.dev_mode && td.suggestionTraceId.length)
 			state.suggestion_trace_id = td.suggestionTraceId;
 		return state;
@@ -2688,9 +2677,8 @@ class App
 		auto tid = json.tid;
 		if (tid >= 0 && tid in tasks)
 		{
-			tasks[tid].needsAttention = false;
-			persistence.setNeedsAttention(tid, false);
-			tasks[tid].notificationBody = "";
+			if (tasks[tid].clearTaskNotification(true))
+				persistence.setNeedsAttention(tid, false);
 			taskList.broadcastTaskUpdate(tid);
 		}
 	}
@@ -2981,9 +2969,8 @@ class App
 			if (browserOriginated)
 				accepted.recentNonces[nonce] = true;
 			touchAndPersistLastActive(tid);
-			accepted.needsAttention = false;
-			persistence.setNeedsAttention(tid, false);
-			accepted.notificationBody = "";
+			if (accepted.clearTaskNotification())
+				persistence.setNeedsAttention(tid, false);
 			derivedTextJobs.invalidateSuggestions(tid);
 			taskList.broadcastTaskUpdate(tid);
 			return SubmissionOutcome();

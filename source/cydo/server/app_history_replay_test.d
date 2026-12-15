@@ -1965,6 +1965,43 @@ version (unittest) private final class ResumeFixture
 	}
 }
 
+@("resuming task history restores the pending agent dialog head in task state")
+unittest
+{
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.protocol : AgentDialogMessage, AgentDialogPayload;
+
+	auto scratch = TestDir("resume-dialog");
+	auto f = new ResumeFixture(scratch.path);
+	scope(exit) f.close();
+	f.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in f.app.tasks,
+		sendAgentDialog: (AgentDialogMessage) {},
+		persistNeedsAttention: (int, bool) {},
+		touchTask: (int) {},
+		persistLastActive: (int, long) {},
+		broadcastTaskUpdate: (int) {},
+	));
+	f.pipeline.host_.taskState = &f.app.taskState;
+	auto pi = new FakePi;
+	pi.finishStartup();
+	f.app.workflowTools.attachExtensionDialogs(f.tid, pi.session);
+
+	auto start = f.open();
+	f.disconnectHistory();
+	pi.event(`{"type":"extension_ui_request","method":"select","id":"head","title":"Pick","options":["a","b"]}`);
+	pi.event(`{"type":"extension_ui_request","method":"confirm","id":"tail","title":"Confirm"}`);
+	auto point = ResumePoint(start.epoch, start.generation, start.history_length);
+	f.resume(point);
+
+	assert(f.ws.sent.length == 3);
+	assert(jsonParse!TaskHistoryResumeMessage(f.ws.sent[0]).type == "task_history_resume");
+	auto state = jsonParse!TaskStateMessage(f.ws.sent[1]);
+	assert(state.tid == f.tid && state.agent_dialog.get ==
+		AgentDialogPayload(dialog_id: "head", title: "Pick", options: ["a", "b"]));
+	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[2]).type == "task_history_end");
+}
+
 @("resume refreshes the unloaded outline after a late delta")
 unittest
 {

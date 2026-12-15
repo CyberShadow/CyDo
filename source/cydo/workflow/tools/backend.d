@@ -26,7 +26,7 @@ import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.session : SubmissionOutcome, submissionRejectionKind;
+import cydo.agent.session : AgentDialog, ExtensionDialogSession, SubmissionOutcome, submissionRejectionKind;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
@@ -53,7 +53,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -66,6 +66,7 @@ import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
 import cydo.workflow.tools.live_calls : LiveToolCalls;
+import cydo.workflow.tools.agent_dialogs : AgentDialogs;
 version (unittest) import cydo.workflow.tools.live_calls : LiveToolCallsHost;
 
 import cydo.workflow.workspace.worktree : worktreeBranchName;
@@ -198,6 +199,7 @@ struct WorkflowToolsHost
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
 	void delegate(int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft)
 		sendAskUserQuestionPrompt;
+	void delegate(AgentDialogMessage) sendAgentDialog;
 	void delegate(int tid) clearAskUserQuestionPrompt;
 	void delegate(int tid, const PendingPermission pending) sendPermissionPrompt;
 	void delegate(int tid) clearPermissionPrompt;
@@ -366,6 +368,7 @@ private:
 		AskUserQuestionDraft draft;
 	}
 	PendingAskUserQuestion[int] pendingAskUserQuestions_;
+	AgentDialogs agentDialogs_ = null;
 	struct QueuedPermissionPrompt
 	{
 		PermissionPrompt prompt;
@@ -938,10 +941,7 @@ public:
 		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId, draft);
 		host_.sendAskUserQuestionPrompt(tid, questions, toolUseId, draft);
 
-		td.needsAttention = true;
-		host_.persistNeedsAttention(tid, true);
-		td.hasPendingQuestion = true;
-		td.notificationBody = "Waiting for your answer";
+		updatePromptAttention(tid, td);
 		host_.touchTask(tid);
 		host_.persistLastActive(tid, td.lastActive);
 		host_.broadcastTaskUpdate(tid);
@@ -1822,13 +1822,11 @@ public:
 			result = McpResult.structured(toJson(value));
 		}
 
-		td.needsAttention = false;
-		host_.persistNeedsAttention(tid, false);
-		td.hasPendingQuestion = false;
-		td.notificationBody = "";
-
-		pending.promise.fulfill(result);
+		auto promise = pending.promise;
 		pendingAskUserQuestions_.remove(tid);
+		updatePromptAttention(tid, td);
+
+		promise.fulfill(result);
 		host_.clearAskUserQuestionPrompt(tid);
 		host_.broadcastTaskUpdate(tid);
 	}
@@ -1924,20 +1922,65 @@ public:
 	{
 		if (task !is null)
 		{
-			task.needsAttention = false;
-			host_.persistNeedsAttention(tid, false);
-			task.hasPendingQuestion = false;
-			task.notificationBody = "";
+			updatePromptAttention(tid, task);
 		}
 		host_.clearPermissionPrompt(tid);
 		if (task !is null)
 			host_.broadcastTaskUpdate(tid);
 	}
 
+	private void updatePromptAttention(int tid, TaskData* task)
+	{
+		auto permission = (tid in permissionPromptQueues_) !is null;
+		auto question = (tid in pendingAskUserQuestions_) !is null;
+		auto dialog = agentDialogs_ !is null && agentDialogs_.pending(tid);
+		task.hasPendingQuestion = permission || question || dialog;
+		task.needsAttention = task.hasPendingQuestion;
+		task.notificationBody = permission ? "Permission requested"
+			: task.hasPendingQuestion ? "Waiting for your answer" : "";
+		host_.persistNeedsAttention(tid, task.needsAttention);
+	}
+
+	void attachExtensionDialogs(int tid, ExtensionDialogSession session)
+	{
+		if (agentDialogs_ is null)
+			agentDialogs_ = new AgentDialogs;
+		session.onDialogRequested = (AgentDialog dialog) {
+			auto task = requireTask(tid, "Extension dialog requires a live task");
+			auto first = !agentDialogs_.pending(tid);
+			agentDialogs_.add(tid, session, dialog);
+			if (first)
+			{
+				host_.sendAgentDialog(agentDialogs_.head(tid));
+				updatePromptAttention(tid, task);
+				host_.touchTask(tid);
+				host_.persistLastActive(tid, task.lastActive);
+				host_.broadcastTaskUpdate(tid);
+			}
+		};
+		session.onDialogSettled = (string id) {
+			if (!agentDialogs_.remove(tid, id))
+				return;
+			auto task = host_.getTask(tid);
+			if (task is null)
+				return;
+			host_.sendAgentDialog(agentDialogs_.head(tid));
+			updatePromptAttention(tid, task);
+			host_.broadcastTaskUpdate(tid);
+		};
+	}
+
+	void handleAgentDialogResponse(string raw)
+	{
+		if (agentDialogs_ !is null)
+			agentDialogs_.respond(jsonParse!AgentDialogResponseRequest(raw));
+	}
+
 	struct PendingClientPrompts
 	{
 		Nullable!AskUserQuestionPayload askUserQuestion;
 		Nullable!PermissionPromptPayload permissionPrompt;
+		Nullable!AgentDialogPayload agentDialog;
 	}
 
 	PendingClientPrompts pendingClientPrompts(int tid)
@@ -1955,6 +1998,8 @@ public:
 			prompts.permissionPrompt = permissionPromptPayload(
 				PendingPermission(head.prompt, head.deadline, head.draft));
 		}
+		if (agentDialogs_ !is null && agentDialogs_.pending(tid))
+			prompts.agentDialog = agentDialogs_.headPayload(tid);
 		return prompts;
 	}
 
@@ -2066,7 +2111,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		if (!host_.isSingletonTask(td))
+		if (!td.hasPendingQuestion && !host_.isSingletonTask(td))
 		{
 			td.needsAttention = true;
 			host_.persistNeedsAttention(tid, true);
@@ -2323,10 +2368,7 @@ public:
 			askPending.promise.fulfill(McpResult(
 				"Session ended while waiting for user response", true));
 			pendingAskUserQuestions_.remove(tid);
-			td.needsAttention = false;
-			host_.persistNeedsAttention(tid, false);
-			td.hasPendingQuestion = false;
-			td.notificationBody = "";
+			updatePromptAttention(tid, td);
 		}
 	}
 
@@ -3305,10 +3347,7 @@ private:
 		}
 		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline, head.draft));
 
-		td.needsAttention = true;
-		host_.persistNeedsAttention(tid, true);
-		td.hasPendingQuestion = true;
-		td.notificationBody = "Permission requested";
+		updatePromptAttention(tid, td);
 		host_.touchTask(tid);
 		host_.persistLastActive(tid, td.lastActive);
 		host_.broadcastTaskUpdate(tid);

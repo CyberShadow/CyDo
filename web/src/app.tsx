@@ -373,6 +373,7 @@ function AppContent() {
     saveDraft,
     editAskUserDraft,
     saveAskUserDraft,
+    sendAgentDialogResponse,
     sendAskUserResponse,
     editPermissionDraft,
     savePermissionDraft,
@@ -1012,6 +1013,7 @@ function AppContent() {
                           onSetArchived={setArchived}
                           onAskUserDraftEdit={editAskUserDraft}
                           onAskUserDraftSave={saveAskUserDraft}
+                          onAgentDialogResponse={sendAgentDialogResponse}
                           onAskUserResponse={sendAskUserResponse}
                           onPermissionDraftEdit={editPermissionDraft}
                           onPermissionDraftSave={savePermissionDraft}

@@ -348,7 +348,8 @@ export function canTaskActivateSuggestion(
     !task.ending &&
     !(
       task.capabilities?.respond &&
-      (task.pendingAskUser ||
+      (task.pendingAgentDialog ||
+        task.pendingAskUser ||
         task.pendingPermission ||
         permissionAwaitingAgent(task))
     )
@@ -488,6 +489,7 @@ export function composer(task: TaskState) {
     serverDraftImages: task.serverDraftImages,
     status: task.status,
     uuid: task.uuid,
+    agentDialog: caps?.respond ? task.pendingAgentDialog : undefined,
     askToolUseId: ask?.toolUseId,
     askQuestions: ask?.questions,
     permissionToolUseId: permission?.toolUseId,

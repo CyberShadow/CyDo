@@ -13,6 +13,7 @@ export class MockConnection {
   requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
   setAskUserDraft = vi.fn<Connection["setAskUserDraft"]>();
   setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
+  sendAgentDialogResponse = vi.fn<Connection["sendAgentDialogResponse"]>();
   sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
   createTask = vi.fn<Connection["createTask"]>();
   sendMessage = vi.fn<Connection["sendMessage"]>();

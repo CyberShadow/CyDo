@@ -69,3 +69,19 @@ with `node record-pi-captures.mjs <pinned-pi> <output>`.
 | `rpc-retained-fresh-abort.ndjson` | 62735 `captures/rpc-retained-fresh-abort.ndjson`, C starts before retained A and B remains queued |
 | `rpc-retained-fresh-abort.session.jsonl` | 62735 `captures/rpc-retained-fresh-abort.session.jsonl`, native order run, C, A |
 | `rpc-retained-redrive.session.jsonl` | 62735 `captures/rpc-retained-redrive.session.jsonl`, native order run, A, B |
+
+## Extension UI relay captures
+
+| Fixture | Recorder and scenario |
+| --- | --- |
+| `rpc-ui-dialogs.ndjson` | `python3 tests/data/pi/record-ui-dialogs.py <pinned-pi> tests/data/pi/rpc-ui-dialogs.ndjson` from the repository root. Runs stock Pi 1.8.0 with a disposable profile and session directory, the repository's loopback Anthropic mock, and an explicit `-e` for the recorder's extension. Includes both RPC directions. |
+| `rpc-ui-startup.ndjson` | Task 66739's `probe.py`, `dialog-timeout.ndjson` and `dialog-timeout.stdin.ndjson`, stock Pi 1.8.0 with `--no-session`. The two original stdin lines go immediately after the startup select, before its timeout notification and the `get_state` reply. Both streams are otherwise verbatim. |
+
+In the dialog recording, `/relay-dialogs` opens a select and confirm
+concurrently. The client selects `b`, answers the two confirmations
+`true` and `false`, submits an empty input, and cancels the editor.
+The 500 ms select has no reply. A warning notification reports the
+observed outcomes, followed by `setStatus`, `setWidget`, `setTitle`
+and `set_editor_text`. An ordinary prompt follows with a catalog-style
+info notification during the turn, successful settlement and a
+`get_entries` exchange.

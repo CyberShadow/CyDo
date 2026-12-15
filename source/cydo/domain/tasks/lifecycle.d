@@ -153,21 +153,16 @@ struct TaskLifecycle
 		if (!isLegalTaskStatusTransition(td.status, to))
 			assert(false, "Illegal task status transition");
 
-		bool attentionChanged = notification == TaskNotificationChange.clearAttention
-			&& td.needsAttention;
+		bool attentionChanged = !td.hasPendingQuestion
+			&& notification == TaskNotificationChange.clearAttention && td.needsAttention;
 		const leftSleep = td.status == TaskStatus.sleeping && to != TaskStatus.sleeping;
 		td.status = to;
-		final switch (notification)
+		if (!td.hasPendingQuestion)
 		{
-		case TaskNotificationChange.preserve:
-			break;
-		case TaskNotificationChange.clearBody:
-			td.notificationBody = "";
-			break;
-		case TaskNotificationChange.clearAttention:
-			td.notificationBody = "";
-			td.needsAttention = false;
-			break;
+			if (notification != TaskNotificationChange.preserve)
+				td.notificationBody = "";
+			if (notification == TaskNotificationChange.clearAttention)
+				td.needsAttention = false;
 		}
 
 		persistStatus(tid, cast(string) to, td.resultText);
@@ -277,12 +272,14 @@ unittest
 	tasks[1].hasPendingQuestion = true;
 	lifecycle.transitionTask(1, TaskStatus.active, TaskStatus.waiting,
 		TaskNotificationChange.clearAttention);
-	assert(!tasks[1].needsAttention);
-	assert(tasks[1].notificationBody.length == 0);
+	assert(tasks[1].needsAttention);
+	assert(tasks[1].notificationBody == "notice");
 	assert(tasks[1].hasPendingQuestion);
-	assert(events == ["status:waiting", "attention", "snapshot"]);
+	assert(events == ["status:waiting", "snapshot"]);
 
 	events.length = 0;
+	tasks[1].hasPendingQuestion = false;
+	tasks[1].needsAttention = false;
 	tasks[1].notificationBody = "notice";
 	lifecycle.transitionTask(1, TaskStatus.waiting, TaskStatus.alive,
 		TaskNotificationChange.clearAttention);

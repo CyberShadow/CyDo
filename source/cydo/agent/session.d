@@ -2,6 +2,7 @@ module cydo.agent.session;
 
 import cydo.runtime.launch.types : MemoryKill;
 
+import std.datetime.systime : Clock, SysTime;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : JSONFragment;
@@ -9,7 +10,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
-import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, TranslatedEvent;
+import cydo.protocol : AgentDialogKind, AgentDialogResult, BrowserSubmissionRejectionKind, ContentBlock, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
@@ -90,6 +91,37 @@ struct BackgroundWork
 {
 	string id;          /// the agent's own handle for it
 	string description;
+}
+
+struct AgentDialog
+{
+	string id;
+	AgentDialogKind kind;
+	string title;
+	string message;
+	string[] options;
+	string placeholder;
+	long deadlineMs;
+}
+
+long agentDialogNowMs()
+{
+	return (Clock.currTime.stdTime - SysTime.fromUnixTime(0).stdTime) / 10_000;
+}
+
+struct AgentDialogOutcome
+{
+	AgentDialogResult result;
+	string value;
+}
+
+interface ExtensionDialogSession
+{
+	@property void onDialogRequested(void delegate(AgentDialog) handler);
+	@property void onDialogSettled(void delegate(string id) handler);
+	void respondDialog(string id, AgentDialogOutcome outcome);
+	void expireDialog(string id);
+	void cancelDialogsForEnd();
 }
 
 /// A session whose agent can be told, in its own conversation, that a tool

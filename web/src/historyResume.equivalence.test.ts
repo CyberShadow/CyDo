@@ -140,6 +140,7 @@ const snapshot = {
   turn_working_ts: null,
   ask_user_question: null,
   permission_prompt: null,
+  agent_dialog: null,
   history_operations: null,
 } as const;
 const end = { type: "task_history_end", tid } as const;

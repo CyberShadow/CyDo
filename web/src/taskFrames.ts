@@ -71,6 +71,7 @@ export const controlDisposition = {
   task_state: "task",
   undo_preview: "task",
   undo_result: "task",
+  agent_dialog: "task",
   ask_user_question: "task",
   ask_user_draft_updated: "task",
   permission_prompt: "task",
@@ -445,6 +446,9 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return applyHistoryOperations(
         {
           ...working,
+          pendingAgentDialog: msg.agent_dialog
+            ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
+            : null,
           suggestionTraceId: msg.suggestion_trace_id ?? undefined,
           livePermissionMode: msg.permission_mode ?? undefined,
           submittedPermission:
@@ -500,6 +504,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         undoResult: msg.output || task.undoResult,
       };
     }
+    case "agent_dialog":
     case "ask_user_question":
     case "permission_prompt":
     case "permission_prompt_timeout_cancelled":

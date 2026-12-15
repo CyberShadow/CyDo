@@ -311,6 +311,7 @@ vi.mock("./connection", () => {
       vi.fn<Connection["sendSuggestionOutcome"]>();
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
+    readonly sendAgentDialogResponse = vi.fn();
     readonly sendAskUserResponse = vi.fn();
 
     constructor() {
@@ -11834,6 +11835,7 @@ describe("submission acknowledgement routing", () => {
             turn_working_ts: working ? 2 : null,
             ask_user_question: null,
             permission_prompt: null,
+            agent_dialog: null,
             history_operations: null,
             permission_mode: null,
             suggestion_trace_id: null,
@@ -11957,6 +11959,7 @@ describe("submission acknowledgement routing", () => {
             turn_working_ts: working ? 2 : null,
             ask_user_question: null,
             permission_prompt: null,
+            agent_dialog: null,
             history_operations: null,
             permission_mode: null,
             suggestion_trace_id: null,

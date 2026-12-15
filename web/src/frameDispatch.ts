@@ -29,6 +29,7 @@ const controlMessageTypes = {
   undo_preview: true,
   undo_result: true,
   suggestion_trace: true,
+  agent_dialog: true,
   ask_user_question: true,
   ask_user_draft_updated: true,
   permission_prompt: true,
@@ -105,6 +106,7 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
     turn_working_ts,
     ask_user_question,
     permission_prompt,
+    agent_dialog,
     history_operations,
   } = raw;
   return (
@@ -123,6 +125,10 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
         (typeof prompt === "object" &&
           typeof (prompt as Record<string, unknown>).tool_use_id === "string"),
     ) &&
+    (agent_dialog === null ||
+      (typeof agent_dialog === "object" &&
+        typeof (agent_dialog as Record<string, unknown>).dialog_id ===
+          "string")) &&
     (history_operations === null || isHistoryOperations(history_operations))
   );
 }

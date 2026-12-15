@@ -250,6 +250,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         saveDraft: vi.fn(),
         editAskUserDraft: vi.fn(),
         saveAskUserDraft: vi.fn(),
+        sendAgentDialogResponse: vi.fn(),
         sendAskUserResponse: vi.fn(),
         editPermissionDraft: state.editPermissionDraft,
         savePermissionDraft: vi.fn(),

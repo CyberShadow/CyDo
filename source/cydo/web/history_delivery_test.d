@@ -268,6 +268,7 @@ unittest
 		"turn_working_ts":null,
 		"ask_user_question":null,
 		"permission_prompt":null,
+		"agent_dialog":null,
 		"history_operations":null,
 		"suggestion_trace_id":null
 	}`));

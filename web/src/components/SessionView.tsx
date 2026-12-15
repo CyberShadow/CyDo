@@ -84,6 +84,8 @@ import {
   canReplaceUnavailableAgent,
   taskAgentChoices,
 } from "./AgentPicker";
+import { AgentDialogForm } from "./AgentDialogForm";
+import type { AgentDialogResponseRequest } from "../generated/protocol";
 import { AskUserForm } from "./AskUserForm";
 import { PermissionPromptForm } from "./PermissionPromptForm";
 import { ResourceTaskNotice } from "./ResourceTaskNotice";
@@ -155,6 +157,7 @@ interface SessionViewProps {
     toolUseId: string,
     draft: AskUserQuestionDraft,
   ) => void;
+  onAgentDialogResponse?: (response: AgentDialogResponseRequest) => void;
   onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
   onPermissionDraftEdit: (
     tid: number,
@@ -281,6 +284,7 @@ function SessionViewInner({
   addToast,
   onAskUserDraftEdit,
   onAskUserDraftSave,
+  onAgentDialogResponse,
   onAskUserResponse,
   onPermissionPromptResponse,
   onPermissionDraftEdit,
@@ -1000,6 +1004,7 @@ function SessionViewInner({
         onSuggestionOutcome={onSuggestionOutcome}
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
+        onAgentDialogResponse={onAgentDialogResponse}
         onAskUserResponse={onAskUserResponse}
         onPermissionDraftEdit={onPermissionDraftEdit}
         onPermissionDraftSave={onPermissionDraftSave}
@@ -1284,6 +1289,7 @@ type ComposerAreaProps = Pick<
   | "onSuggestionOutcome"
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
+  | "onAgentDialogResponse"
   | "onAskUserResponse"
   | "onPermissionDraftEdit"
   | "onPermissionDraftSave"
@@ -1316,6 +1322,7 @@ const ComposerArea = memo(function ComposerArea({
   onSuggestionOutcome,
   onAskUserDraftEdit,
   onAskUserDraftSave,
+  onAgentDialogResponse,
   onAskUserResponse,
   onPermissionDraftEdit,
   onPermissionDraftSave,
@@ -1505,6 +1512,13 @@ const ComposerArea = memo(function ComposerArea({
         toolUseId={task.askToolUseId}
         questions={task.askQuestions!}
         insertTextRef={insertTextRef}
+      />
+    ) : task.agentDialog && onAgentDialogResponse && !exportMode ? (
+      <AgentDialogForm
+        key={task.agentDialog.dialog_id}
+        dialog={task.agentDialog}
+        disabled={connectionStatus !== "connected"}
+        onResponse={onAgentDialogResponse}
       />
     ) : exportMode || !task.canCompose ? null : (
       <>

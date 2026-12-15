@@ -43,12 +43,16 @@ export function applyPromptControl(
     ControlMessage,
     {
       type:
+        | "agent_dialog"
         | "ask_user_question"
         | "permission_prompt"
         | "permission_prompt_timeout_cancelled";
     }
   >,
 ): TaskState {
+  if (message.type === "agent_dialog")
+    return { ...task, pendingAgentDialog: message.dialog_id ? message : null };
+
   const { tool_use_id } = message;
   if (message.type === "permission_prompt_timeout_cancelled") {
     const pending = task.pendingPermission;

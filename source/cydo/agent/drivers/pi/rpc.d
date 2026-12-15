@@ -6,6 +6,7 @@ import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, 
 import std.algorithm.searching : all, canFind;
 import std.json : JSONType, parseJSON;
 import std.traits : EnumMembers;
+import std.typecons : Nullable;
 
 @JSONPartial private struct PackageManifest
 {
@@ -320,7 +321,7 @@ enum RecordType : string
 	@JSONOptional string message;
 	@JSONOptional string title;
 	@JSONOptional string[] options;
-	@JSONOptional int timeout;
+	@JSONOptional Nullable!double timeout = Nullable!double(0);
 	@JSONOptional string placeholder;
 	@JSONOptional string prefill;
 	@JSONOptional string notifyType;
@@ -333,11 +334,13 @@ enum RecordType : string
 	JSONExtras extras;
 }
 
-struct ExtensionUiCancellation
+struct ExtensionUiResponse
 {
 	string type = "extension_ui_response";
 	string id;
-	bool cancelled = true;
+	@JSONOptional Nullable!bool cancelled;
+	@JSONOptional Nullable!bool confirmed;
+	@JSONOptional Nullable!string value;
 }
 
 @JSONPartial struct CompactionResult

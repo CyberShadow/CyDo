@@ -100,6 +100,7 @@ export const taskStateFieldClasses = {
   publishedReplay: "connection",
   serverDraftImages: "catalog",
   overrides: "catalog",
+  pendingAgentDialog: "snapshot",
   pendingAskUser: "snapshot",
   pendingPermission: "snapshot",
   submittedPermission: "carried",

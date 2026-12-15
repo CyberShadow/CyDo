@@ -4108,6 +4108,9 @@ dialog.modal::backdrop {
 .ask-option-btn .ask-option-label {
   font-weight: 600;
 }
+.agent-dialog-form .ask-option-label {
+  white-space: break-spaces;
+}
 .ask-option-btn .ask-option-desc {
   color: var(--text-dim);
   font-size: 13px;

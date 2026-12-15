@@ -27,7 +27,11 @@ import {
   insertOptimisticUserInput,
 } from "./taskFrames";
 import { acknowledgePromptDraft } from "./promptControls";
-import { draftBannerMetadata, sessionChrome } from "./taskProjections";
+import {
+  composer,
+  draftBannerMetadata,
+  sessionChrome,
+} from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 
@@ -865,6 +869,39 @@ it("starts replay with an empty transcript and counts events carrying history bo
   expect(received.replacementEvents.get(1)).toEqual(event);
 });
 
+it("clears a pending Pi dialog when replacement history fails after reload", () => {
+  const loaded = applyTaskControl(
+    {
+      ...makeTaskState(tid),
+      driver: "pi",
+      alive: true,
+      historyLoaded: true,
+      capabilities: testTaskCapabilities,
+    },
+    {
+      type: "agent_dialog",
+      tid,
+      dialog_id: "input",
+      kind: "input",
+      title: "Name",
+    },
+  );
+  expect(composer(loaded).agentDialog?.dialog_id).toBe("input");
+
+  const reloading = applyTaskControl(loaded, {
+    type: "task_reload",
+    tid,
+    reason: "exit",
+  });
+  expect(composer(reloading).agentDialog).toBeUndefined();
+
+  const failed = settleHistoryRequestError(
+    enqueueHistoryRequest(reloading, "replace"),
+  );
+  expect(failed.historyLoaded).toBe(true);
+  expect(composer(failed).agentDialog).toBeUndefined();
+});
+
 it("resets the transcript on reload and restores omitted prompts when the last FIFO bundle settles", () => {
   const previous = reduceTaskEvent(
     {
@@ -931,6 +968,7 @@ const emptyTaskSnapshot = {
   turn_working_ts: null,
   ask_user_question: null,
   permission_prompt: null,
+  agent_dialog: null,
   history_operations: null,
 } satisfies Extract<ControlMessage, { type: "task_state" }>;
 
@@ -1054,12 +1092,19 @@ it("clears stale status, work, prompts and history operations from a null snapsh
     turn_working_ts: 1235,
     ask_user_question: snapshotQuestion,
     permission_prompt: snapshotPermission,
+    agent_dialog: {
+      dialog_id: "pick",
+      kind: "select",
+      title: "Pick",
+      options: ["a"],
+    },
     history_operations: { fork: { user: "jsonl" }, undo: {} },
   });
   expect(previous).toMatchObject({
     sessionStatus: "compacting",
     compactOutputChars: 37,
     turnWorking: true,
+    pendingAgentDialog: { dialog_id: "pick", type: "agent_dialog", tid },
     pendingAskUser: { toolUseId: "ask" },
     pendingPermission: { toolUseId: "permission" },
     historyOperations: { fork: { user: "jsonl" } },
@@ -1068,6 +1113,7 @@ it("clears stale status, work, prompts and history operations from a null snapsh
     sessionStatus: null,
     compactOutputChars: null,
     turnWorking: false,
+    pendingAgentDialog: null,
     pendingAskUser: null,
     pendingPermission: null,
     historyOperations: null,

@@ -1,3 +1,4 @@
+import type { AgentDialogResponseRequest } from "./generated/protocol";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import { browserSubmissionMessageId } from "./messageId";
@@ -414,6 +415,7 @@ export interface TaskManager {
     toolUseId: string,
     draft: AskUserQuestionDraft,
   ) => void;
+  sendAgentDialogResponse: (response: AgentDialogResponseRequest) => void;
   sendAskUserResponse: (
     tid: number,
     toolUseId: string,
@@ -3129,6 +3131,7 @@ export function useTaskManager(
           break;
         }
         case "draft_images_updated":
+        case "agent_dialog":
         case "ask_user_question":
         case "ask_user_draft_updated":
         case "permission_draft_updated":
@@ -4464,6 +4467,16 @@ export function useTaskManager(
     [],
   );
 
+  const sendAgentDialogResponse = useCallback(
+    (response: AgentDialogResponseRequest) => {
+      if (!connRef.current?.sendAgentDialogResponse(response)) return;
+      const task = findByTid(response.tid);
+      if (task?.pendingAgentDialog?.dialog_id === response.dialog_id)
+        commitTask(task.uuid, { ...task, pendingAgentDialog: null });
+    },
+    [commitTask],
+  );
+
   const sendAskUserResponse = useCallback(
     (tid: number, toolUseId: string, content: string) => {
       connRef.current?.sendAskUserResponse(tid, toolUseId, content);
@@ -4834,6 +4847,7 @@ export function useTaskManager(
     saveDraft,
     editAskUserDraft,
     saveAskUserDraft,
+    sendAgentDialogResponse,
     sendAskUserResponse,
     sendPermissionPromptResponse,
     editPermissionDraft,

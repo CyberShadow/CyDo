@@ -353,6 +353,7 @@ function resetTaskTimeline(
     livePermissionMode: undefined,
     turnWorking: false,
     historyOperations: null,
+    pendingAgentDialog: undefined,
     pendingAskUser: undefined,
     pendingPermission: undefined,
     historyCheckpoint: undefined,

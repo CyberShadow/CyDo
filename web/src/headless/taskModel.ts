@@ -187,6 +187,7 @@ export class TaskModel {
       case "undo_preview":
       case "undo_result":
       case "draft_images_updated":
+      case "agent_dialog":
       case "ask_user_question":
       case "ask_user_draft_updated":
       case "permission_draft_updated":
