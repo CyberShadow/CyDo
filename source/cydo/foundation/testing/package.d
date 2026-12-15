@@ -192,8 +192,8 @@ final class FixtureExitHandshake
 	}
 }
 
-package bool runExternalTests;
-package size_t externalTestsSkipped;
+package(cydo) bool runExternalTests;
+package(cydo) size_t externalTestsSkipped;
 
 bool externalTestsEnabled(string what, string file = __FILE__, size_t line = __LINE__)
 {

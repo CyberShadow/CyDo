@@ -1,4 +1,4 @@
-module cydo.foundation.testing.unittest_runner;
+module cydo.unittest_runner;
 
 version (unittest):
 

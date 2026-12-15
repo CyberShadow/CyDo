@@ -10,7 +10,7 @@
 # Allowlist entries may only be removed or downgraded from prod to test.
 
 layer entry
-  entry: cydo.main cydo.main_test cydo.foundation.testing.unittest_runner
+  entry: cydo.main cydo.main_test cydo.unittest_runner
 
 layer cli
   cli: cydo.cli*
