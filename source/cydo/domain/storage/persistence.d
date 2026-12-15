@@ -288,6 +288,11 @@ struct Persistence
 
 			// Migration 43: persist task pause across service restarts.
 			"ALTER TABLE tasks ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;",
+
+			// Migration 44: Claude virtual tasks stored their discovery time as activity.
+			// Reset to unknown; owner history discovery refills them from transcripts.
+			"UPDATE tasks SET created_at = 0, last_active = 0 " ~
+			"WHERE resource_kind IN ('claude_subagent', 'claude_pre_undo');",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -1010,7 +1015,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1114,7 +1119,8 @@ unittest
 		);
 		// Later migrations alter the tasks and task_deps tables.
 		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
-			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER);");
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER, " ~
+			"created_at INTEGER, last_active INTEGER);");
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 		legacy.db.exec("PRAGMA user_version = 22;");
 	}
@@ -1123,7 +1129,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1164,7 +1170,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1195,7 +1201,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1227,7 +1233,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1286,7 +1292,8 @@ unittest
 		auto legacy = Database(dbPath);
 		legacy.db.exec("CREATE TABLE tasks (" ~
 			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', parent_tid INTEGER, " ~
-			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', " ~
+			"created_at INTEGER, last_active INTEGER);");
 		legacy.db.exec("INSERT INTO tasks (tid, status) VALUES " ~
 			"(1, 'completed'), (2, 'completed'), (3, 'completed'), (4, 'completed'), " ~
 			"(5, 'failed'), (6, 'pending'), " ~
@@ -1340,7 +1347,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1476,7 +1483,8 @@ unittest
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER, batch_id INTEGER, ordinal INTEGER);");
 		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
 		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
-			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER);");
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER, " ~
+			"created_at INTEGER, last_active INTEGER);");
 		legacy.db.exec(questionsSchema);
 		legacy.db.exec(sessionMetaCacheSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
@@ -1639,7 +1647,8 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 			auto legacy = Database(path);
 			legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
-				"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER);");
+				"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER, " ~
+				"created_at INTEGER, last_active INTEGER);");
 			legacy.db.exec("CREATE TABLE auth_sessions ("
 				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
 				~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
@@ -1754,7 +1763,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 44);
+		assert(userVersion == 45);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1868,7 +1877,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [44]);
+	assert(versions == [45]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2027,7 +2036,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 44);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 45);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2069,7 +2078,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 44);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 45);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2188,7 +2197,7 @@ unittest
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Codex session', 1), " ~
 			"('claude', '/profiles/one', 'same-id', 2, '/workspace', 'Claude session', 1), " ~
 			"('copilot', '/profiles/one', 'same-id', 3, '/workspace', 'Copilot session', 0);");
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY); PRAGMA user_version = 42;");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, created_at INTEGER, last_active INTEGER, resource_kind TEXT NOT NULL DEFAULT ''); PRAGMA user_version = 42;");
 	}
 	scope (exit) remove(dbPath);
 
@@ -2196,7 +2205,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 44);
+	assert(userVersion == 45);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2235,4 +2244,44 @@ unittest
 		}
 		assert(!Persistence(path, Durability.fast).loadTasks()[0].paused);
 	}
+}
+
+@("Migration 44 resets discovery-time timestamps of Claude virtual tasks only")
+unittest
+{
+	import std.algorithm : find;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("migration44");
+	auto dbPath = buildPath(scratch.path, "cydo-migration44.sqlite");
+	int owner, subagent, preUndo, codexChild;
+	{
+		auto legacy = Persistence(dbPath, Durability.fast);
+		owner = legacy.createTask("local", "/repo", "claude");
+		legacy.setCreatedAt(owner, 1000);
+		legacy.setLastActive(owner, 2000);
+		subagent = legacy.allocateResourceTask(owner, owner, "claude_subagent", "sub-1",
+			"native-subagent", "Sub", "completed", 3000, 4000, "tool-1");
+		preUndo = legacy.allocateResourceTask(owner, owner, "claude_pre_undo", "cut-1",
+			"undo-backup", "Before undo", "completed", 5000, 6000);
+		codexChild = legacy.allocateResourceTask(owner, owner, "codex_thread", "thread-1",
+			"native-subagent", "Codex child", "completed", 7000, 8000);
+		legacy.db.db.exec("PRAGMA user_version = 44;");
+	}
+
+	auto persistence = Persistence(dbPath, Durability.fast);
+	int userVersion;
+	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
+		userVersion = value;
+	assert(userVersion == 45);
+
+	auto rows = persistence.loadTasks();
+	auto ownerRow = rows.find!(r => r.tid == owner)[0];
+	auto subagentRow = rows.find!(r => r.tid == subagent)[0];
+	auto preUndoRow = rows.find!(r => r.tid == preUndo)[0];
+	auto codexRow = rows.find!(r => r.tid == codexChild)[0];
+	assert(ownerRow.createdAt == 1000 && ownerRow.lastActive == 2000);
+	assert(subagentRow.createdAt == 0 && subagentRow.lastActive == 0);
+	assert(preUndoRow.createdAt == 0 && preUndoRow.lastActive == 0);
+	assert(codexRow.createdAt == 7000 && codexRow.lastActive == 8000);
 }

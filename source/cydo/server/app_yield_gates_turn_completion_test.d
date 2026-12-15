@@ -3434,6 +3434,120 @@ unittest
 	assert(historicalRow.createdAt == createdAt && historicalRow.lastActive == updatedAt);
 }
 
+@("Migration-zeroed Claude virtual rows survive startup recovery and refill on owner history load")
+unittest
+{
+	import std.algorithm : find;
+	import std.datetime : SysTime;
+	import std.path : dirName;
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import cydo.workflow.history.last_work : recoverLastActive;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum sessionId = "c52ee7be-ca44-4591-927e-25814c861168";
+	enum subId = "sub1";
+	enum subStart = "2026-11-29T10:11:00.000Z";
+	enum subEnd = "2026-11-29T10:12:30.000Z";
+	enum ownerLastActive = 123_456_789L;
+
+	auto markers = claudeRewindMarkers(capture);
+	assert(markers.length >= 1 && markers[0].firstWorkAt > 0 && markers[0].lastWorkAt >= markers[0].firstWorkAt);
+
+	auto scratch = TestDir("refill");
+	auto root = scratch.path;
+	auto dbPath = buildPath(root, "cydo.db");
+	auto ownerPath = buildPath(root, "projects", sessionId ~ ".jsonl");
+	auto subagentsDir = buildPath(root, "projects", sessionId, "subagents");
+	mkdirRecurse(subagentsDir);
+	write(ownerPath, capture);
+	write(buildPath(subagentsDir, "agent-" ~ subId ~ ".meta.json"),
+		`{"description":"Sub","agentType":"general-purpose","toolUseId":"tool-sub1","finished":true}`);
+	write(buildPath(subagentsDir, "agent-" ~ subId ~ ".jsonl"),
+		`{"type":"user","timestamp":"` ~ subStart ~ `","message":{"role":"user","content":"go"}}` ~ "\n"
+		~ `{"type":"assistant","timestamp":"` ~ subEnd ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n");
+
+	int owner, subTid, preUndoTid;
+	{
+		auto seed = Persistence(dbPath, Durability.fast);
+		owner = seed.createTask("local", root, "claude");
+		seed.setAgentSessionId(owner, sessionId);
+		seed.setLastActive(owner, ownerLastActive);
+		subTid = seed.allocateResourceTask(owner, owner, TaskResourceKind.claude_subagent, subId,
+			"native-subagent", "Sub", "completed", 0, 0, "tool-sub1");
+		preUndoTid = seed.allocateResourceTask(owner, owner, TaskResourceKind.claude_pre_undo, markers[0].cutUuid,
+			"undo-backup", markers[0].title, "completed", 0, 0);
+	}
+
+	auto app = makeResourceTestApp(root);
+	app.persistence = Persistence(dbPath, Durability.fast);
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+	agent.registerHistoryPath(sessionId, ownerPath, profile);
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		discoverResources: &app.taskResources.discoverFromHistory,
+		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
+		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		historyOperations: (int, Agent) => HistoryOperations.init,
+		onHistorySubscribed: (int) {},
+		broadcastHistoryOperations: (int) {},
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+	foreach (row; app.persistence.loadTasks())
+	{
+		auto td = TaskData(row.tid, row.workspace, row.projectPath);
+		td.agentName = row.agentName;
+		td.agentSessionId = row.agentSessionId;
+		td.parentTid = row.parentTid;
+		td.relationType = row.relationType;
+		td.title = row.title;
+		td.status = cast(TaskStatus) row.status;
+		td.createdAt = row.createdAt;
+		td.lastActive = row.lastActive;
+		if (row.resourceKind.length)
+			td.resource = TaskResource(cast(TaskResourceKind) row.resourceKind, row.resourceId);
+		td.resourceToolUseId = row.resourceToolUseId;
+		app.tasks[row.tid] = move(td);
+	}
+	app.taskResources.initializeLoaded();
+	app.taskSessionRunner.bindResourceTestOwner(owner, new GatedSubmissionSession, agent, profile);
+
+	// Startup recovery must leave zeroed virtual rows at 0.
+	recoverLastActive(
+		(scope void delegate(ref TaskData) visit) {
+			foreach (ref td; app.tasks)
+				visit(td);
+		},
+		&app.resolveTaskHistory,
+		(int tid, long lastActive) { app.persistence.setLastActive(tid, lastActive); },
+	);
+	assert(app.tasks[subTid].createdAt == 0 && app.tasks[subTid].lastActive == 0);
+	assert(app.tasks[preUndoTid].createdAt == 0 && app.tasks[preUndoTid].lastActive == 0);
+
+	// Loading the owner's history refills both virtual rows from transcripts without touching the owner.
+	app.tasks[owner].history.reset(watermarkFromPath(ownerPath));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+
+	const expectedSubStart = SysTime.fromISOExtString(subStart).stdTime;
+	const expectedSubEnd = SysTime.fromISOExtString(subEnd).stdTime;
+	auto rows = app.persistence.loadTasks();
+	auto ownerRow = rows.find!(r => r.tid == owner)[0];
+	auto subRow = rows.find!(r => r.tid == subTid)[0];
+	auto preUndoRow = rows.find!(r => r.tid == preUndoTid)[0];
+
+	assert(app.tasks[subTid].createdAt == expectedSubStart && app.tasks[subTid].lastActive == expectedSubEnd);
+	assert(subRow.createdAt == expectedSubStart && subRow.lastActive == expectedSubEnd);
+	assert(app.tasks[preUndoTid].createdAt == markers[0].firstWorkAt
+		&& app.tasks[preUndoTid].lastActive == markers[0].lastWorkAt);
+	assert(preUndoRow.createdAt == markers[0].firstWorkAt && preUndoRow.lastActive == markers[0].lastWorkAt);
+	assert(app.tasks[owner].lastActive == ownerLastActive && ownerRow.lastActive == ownerLastActive);
+}
+
 @("An orphaned Codex discovery reports a Codex diagnostic")
 unittest
 {
