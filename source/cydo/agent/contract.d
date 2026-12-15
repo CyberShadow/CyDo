@@ -480,6 +480,9 @@ struct ResourceDiscovery
 	string runId;
 	string discoverySource;
 	Nullable!ulong historyByteLimit;
+	/// Native work span in StdTime; 0 when unknown.
+	long createdAt;
+	long lastActive;
 }
 
 enum TaskHistoryResolutionKind

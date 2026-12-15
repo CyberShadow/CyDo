@@ -8,7 +8,7 @@ import std.file : write;
 import std.path : buildPath;
 
 import cydo.agent.contract : HistoryAccess, HistoryTarget, TaskHistoryResolution,
-	UnavailableHistory, UnavailableHistoryKind;
+	TaskResource, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.domain.tasks.model : TaskData;
@@ -95,4 +95,39 @@ unittest
 		PersistedActivity(48, workTime),
 		PersistedActivity(26, 105),
 	]);
+}
+
+@("recovery skips virtual rows")
+unittest
+{
+	auto kinds = [
+		TaskResource(TaskResourceKind.claude_subagent, "a"),
+		TaskResource(TaskResourceKind.claude_pre_undo, "u"),
+		TaskResource(TaskResourceKind.codex_thread, "t"),
+	];
+	auto tasks = new TaskData[kinds.length];
+	foreach (i, res; kinds)
+	{
+		auto task = TaskData(cast(int) (i + 1), "test-workspace", "/repo");
+		task.resource = res;
+		tasks[i] = move(task);
+	}
+
+	bool persisted;
+	recoverLastActive(
+		(scope void delegate(ref TaskData) visit) {
+			foreach (ref task; tasks)
+				visit(task);
+		},
+		delegate TaskHistoryResolution(int) {
+			assert(0, "Recovery must not resolve history for virtual rows");
+		},
+		(int, long) {
+			persisted = true;
+		},
+	);
+
+	assert(!persisted);
+	foreach (ref task; tasks)
+		assert(task.lastActive == 0);
 }

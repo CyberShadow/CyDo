@@ -436,21 +436,19 @@ struct Persistence
 	}
 
 	int allocateResourceTask(int ownerTid, int parentTid, string kind, string id,
-		string relationType, string title, string status, string toolUseId = null)
+		string relationType, string title, string status, long createdAt, long lastActive, string toolUseId = null)
 	{
-		import std.datetime : Clock;
 		import cydo.protocol : TaskResourceKind;
 		import std.exception : enforce;
 
 		enforce(kind != TaskResourceKind.claude_subagent || toolUseId.length > 0,
 			"Claude subagent requires its launch tool-use ID");
 
-		auto createdAt = Clock.currStdTime;
 		db.stmt!("INSERT INTO tasks (parent_tid, resource_kind, resource_id, resource_tool_use_id, relation_type, title, status, "
 			~ "workspace, project_path, agent_type, created_at, last_active) "
 			~ "SELECT ?, ?, ?, ?, ?, ?, ?, workspace, project_path, agent_type, ?, ? FROM tasks WHERE tid = ? "
 			~ "ON CONFLICT(parent_tid, resource_kind, resource_id) WHERE resource_kind != '' DO NOTHING")
-			.exec(parentTid, kind, id, toolUseId.length ? toolUseId : "", relationType, title, status, createdAt, createdAt, ownerTid);
+			.exec(parentTid, kind, id, toolUseId.length ? toolUseId : "", relationType, title, status, createdAt, lastActive, ownerTid);
 		foreach (int tid, string storedToolUseId;
 			db.stmt!"SELECT tid, resource_tool_use_id FROM tasks WHERE parent_tid = ? AND resource_kind = ? AND resource_id = ?"
 				.iterate(parentTid, kind, id))
@@ -2145,8 +2143,8 @@ unittest // Reallocating a resource returns its original task and preserves its 
 	auto persistence = Persistence(":memory:", Durability.fast);
 	auto owner = persistence.createTask("workspace", "project", "codex");
 	auto parent = persistence.createTask();
-	auto tid = persistence.allocateResourceTask(owner, parent, "review", "42", "resource", "Review 42", "completed");
-	assert(persistence.allocateResourceTask(owner, parent, "review", "42", "resource", "New title", "pending") == tid);
+	auto tid = persistence.allocateResourceTask(owner, parent, "review", "42", "resource", "Review 42", "completed", 100, 200);
+	assert(persistence.allocateResourceTask(owner, parent, "review", "42", "resource", "New title", "pending", 300, 400) == tid);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 3);

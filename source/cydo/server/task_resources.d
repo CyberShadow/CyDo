@@ -99,6 +99,8 @@ final class TaskResources
 		if (resolved is null)
 			return false;
 		discovery = *resolved;
+		discovery.createdAt = 0;
+		discovery.lastActive = 0;
 		return true;
 	}
 
@@ -106,12 +108,23 @@ final class TaskResources
 		ResourceDiscoveryOrigin origin)
 	{
 		import std.algorithm : canFind;
+		import std.datetime : Clock;
 		import std.traits : EnumMembers;
 
 		auto indexed = owner in byOwner;
 		ResourceDiscovery[TaskResource] candidates;
+		bool[TaskResource] liveBatch;
 		foreach (discovery; discoveries)
+		{
+			if (origin == ResourceDiscoveryOrigin.live)
+			{
+				assert(discovery.createdAt == 0 && discovery.lastActive == 0,
+					"Live resource discoveries carry no historical timestamps");
+				liveBatch[discovery.resource] = true;
+			}
 			candidates[discovery.resource] = discovery;
+		}
+		const liveNow = origin == ResourceDiscoveryOrigin.live ? Clock.currStdTime : 0;
 
 		string checkIdentity(ResourceDiscovery discovery)
 		{
@@ -132,6 +145,7 @@ final class TaskResources
 
 		bool scanned;
 		string scanError;
+		ResourceDiscovery[] sidecarDiscoveries;
 		void scanSidecars()
 		{
 			scanned = true;
@@ -142,8 +156,11 @@ final class TaskResources
 				{
 					auto access = resolution.requireAccess();
 					foreach (ancestor; access.agent.discoverResources(access, null))
+					{
+						sidecarDiscoveries ~= ancestor;
 						if (ancestor.resource !in candidates || !candidates[ancestor.resource].toolUseId.length)
 							candidates[ancestor.resource] = ancestor;
+					}
 				}
 			}
 			catch (Exception failure)
@@ -182,6 +199,13 @@ final class TaskResources
 			{
 				if ((error = checkIdentity(current)) !is null)
 					break;
+				if (current.resource in liveBatch)
+				{
+					if (indexed is null || current.resource !in *indexed)
+						current.createdAt = current.lastActive = liveNow;
+					else
+						current.createdAt = current.lastActive = 0;
+				}
 				chain ~= current;
 				if (current.parentId is null)
 					break;
@@ -216,8 +240,39 @@ final class TaskResources
 				batch ~= entry;
 			}
 		}
-		if (batch.length)
-			allocate(owner, batch);
+		TimestampRefill[] timestampRefills;
+		if (scanned && indexed !is null)
+		{
+			bool[TaskResource] refilled;
+			foreach (sidecar; sidecarDiscoveries)
+			{
+				if (sidecar.resource in refilled)
+					continue;
+				auto existingTid = sidecar.resource in *indexed;
+				if (existingTid is null)
+					continue;
+				auto existing = &this.task(*existingTid);
+				const needsRefill = (existing.createdAt == 0 && sidecar.createdAt != 0)
+					|| (existing.lastActive == 0 && sidecar.lastActive != 0);
+				if (!needsRefill || checkIdentity(sidecar) !is null)
+					continue;
+				refilled[sidecar.resource] = true;
+				if (sidecar.resource in accepted)
+				{
+					foreach (ref entry; batch)
+						if (entry.resource == sidecar.resource)
+						{
+							entry.createdAt = sidecar.createdAt;
+							entry.lastActive = sidecar.lastActive;
+							break;
+						}
+				}
+				else
+					timestampRefills ~= TimestampRefill(*existingTid, sidecar.createdAt, sidecar.lastActive);
+			}
+		}
+		if (batch.length || timestampRefills.length)
+			allocate(owner, batch, timestampRefills);
 		return accepted;
 	}
 
@@ -246,9 +301,15 @@ final class TaskResources
 			host.historyPipeline().retainResourceDiagnostic(*tid, scopeToken, event);
 	}
 
-	int[] allocate(int owner, ResourceDiscovery[] batch)
+	private struct TimestampRefill
 	{
-		import std.datetime : Clock;
+		int tid;
+		long createdAt;
+		long lastActive;
+	}
+
+	int[] allocate(int owner, ResourceDiscovery[] batch, TimestampRefill[] timestampRefills = null)
+	{
 		import std.traits : EnumMembers;
 		import std.algorithm : canFind;
 
@@ -311,7 +372,7 @@ final class TaskResources
 		}
 		foreach (ref discovery; batch)
 			validate(discovery.resource);
-		if (!ordered.length)
+		if (!ordered.length && !timestampRefills.length)
 			return null;
 
 		struct AppliedResource
@@ -322,6 +383,8 @@ final class TaskResources
 			string relation;
 			bool created;
 			HistoryEventPipeline.ResourceRunUpdate run;
+			long createdAt;
+			long lastActive;
 		}
 
 		AppliedResource[TaskResource] applied;
@@ -349,22 +412,42 @@ final class TaskResources
 					? TaskStatus.failed : TaskStatus.completed;
 				if (existingTid !is null)
 				{
-					auto existingStatus = this.task(*existingTid).status;
+					auto existing = &this.task(*existingTid);
+					auto existingStatus = existing.status;
 					if (run.state != ResourceRunState.finished
 						&& run.state != ResourceRunState.failed)
 						status = existingStatus;
 					if (existingStatus != status)
 						host.persistence().setStatus(*existingTid, status);
-					applied[resource] = AppliedResource(*existingTid, parent, status, run: run);
+					auto createdAt = existing.createdAt != 0 ? existing.createdAt : discovery.createdAt;
+					auto lastActive = existing.lastActive != 0 ? existing.lastActive : discovery.lastActive;
+					if (createdAt != existing.createdAt)
+						host.persistence().setCreatedAt(*existingTid, createdAt);
+					if (lastActive != existing.lastActive)
+						host.persistence().setLastActive(*existingTid, lastActive);
+					applied[resource] = AppliedResource(*existingTid, parent, status, run: run,
+						createdAt: createdAt, lastActive: lastActive);
 				}
 				else
 				{
 					auto relation = resource.kind == TaskResourceKind.claude_pre_undo
 						? "undo-backup" : "native-subagent";
 					auto tid = host.persistence().allocateResourceTask(owner, parent, resource.kind, resource.id,
-						relation, discovery.title, status, discovery.toolUseId);
-					applied[resource] = AppliedResource(tid, parent, status, relation, true, run);
+						relation, discovery.title, status, discovery.createdAt, discovery.lastActive,
+						discovery.toolUseId);
+					applied[resource] = AppliedResource(tid, parent, status, relation, true, run,
+						discovery.createdAt, discovery.lastActive);
 				}
+			}
+			foreach (ref refill; timestampRefills)
+			{
+				auto existing = &this.task(refill.tid);
+				refill.createdAt = existing.createdAt != 0 ? existing.createdAt : refill.createdAt;
+				refill.lastActive = existing.lastActive != 0 ? existing.lastActive : refill.lastActive;
+				if (refill.createdAt != existing.createdAt)
+					host.persistence().setCreatedAt(refill.tid, refill.createdAt);
+				if (refill.lastActive != existing.lastActive)
+					host.persistence().setLastActive(refill.tid, refill.lastActive);
 			}
 		});
 
@@ -385,7 +468,6 @@ final class TaskResources
 				task.relationType = row.relation;
 				task.title = discovery.title;
 				task.titleGenDone = true;
-				task.createdAt = task.lastActive = Clock.currStdTime;
 				task.processQueue = new TaskProcessQueue(host.taskSessionRunner().makeProcessQueueSF(tid), ProcessState.Dead);
 				host.configureHistoryDriver(task);
 				host.putTask(tid, move(task));
@@ -394,6 +476,8 @@ final class TaskResources
 
 			auto task = &this.task(tid);
 			task.status = row.status;
+			task.createdAt = row.createdAt;
+			task.lastActive = row.lastActive;
 			task.resourceDirectInput = discovery.directInput;
 			task.resourceHistoryByteLimit = discovery.historyByteLimit;
 			task.resourceMarkerAbsent = false;
@@ -413,6 +497,13 @@ final class TaskResources
 				host.historyPipeline().resourceRouteAttached(tid);
 		foreach (tid; updates)
 			host.historyPipeline().resolveResource(tid);
+		foreach (refill; timestampRefills)
+		{
+			auto task = &this.task(refill.tid);
+			task.createdAt = refill.createdAt;
+			task.lastActive = refill.lastActive;
+			updates ~= refill.tid;
+		}
 		host.broadcastTaskUpdates(updates);
 		return tids;
 	}

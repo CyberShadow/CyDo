@@ -199,7 +199,7 @@ private final class VirtualRouteHistoryFixture
 		auto resource = TaskResource(codex ? TaskResourceKind.codex_thread : TaskResourceKind.copilot_subagent,
 			"child");
 		const tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
-			"native-subagent", "Child", "completed");
+			"native-subagent", "Child", "completed", 0, 0);
 		auto child = TaskData(tid, "", app.tasks[owner].projectPath);
 		child.parentTid = owner;
 		child.status = TaskStatus.completed;

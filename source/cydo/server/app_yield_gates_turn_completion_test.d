@@ -1126,6 +1126,80 @@ unittest
 	assert(error !is null && error.msg == "Claude subagent requires its launch tool-use ID");
 }
 
+@("Resource allocation stores discovered timestamps in memory and SQLite")
+unittest
+{
+	import std.algorithm : find;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app, "local", "/repo");
+
+	auto dated = claudeResourceDiscovery("dated", title: "Dated");
+	dated.createdAt = 100;
+	dated.lastActive = 200;
+	auto unknown = claudeResourceDiscovery("unknown", title: "Unknown");
+
+	auto tids = app.taskResources.allocate(owner, [dated, unknown]);
+	assert(tids.length == 2);
+	auto rows = app.persistence.loadTasks();
+	auto datedRow = rows.find!(row => row.tid == tids[0])[0];
+	auto unknownRow = rows.find!(row => row.tid == tids[1])[0];
+
+	assert(app.tasks[tids[0]].createdAt == 100 && app.tasks[tids[0]].lastActive == 200);
+	assert(datedRow.createdAt == 100 && datedRow.lastActive == 200);
+	assert(app.tasks[tids[1]].createdAt == 0 && app.tasks[tids[1]].lastActive == 0);
+	assert(unknownRow.createdAt == 0 && unknownRow.lastActive == 0);
+}
+
+@("Rediscovery fills unknown timestamps and keeps known ones")
+unittest
+{
+	import std.algorithm : find;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app, "local", "/repo");
+
+	auto both = claudeResourceDiscovery("both", title: "Both");
+	both.createdAt = 10;
+	both.lastActive = 20;
+	auto partial = claudeResourceDiscovery("partial", title: "Partial");
+	partial.createdAt = 77;
+	partial.lastActive = 0;
+
+	auto tids = app.taskResources.allocate(owner, [both, partial]);
+	const bothTid = tids[0];
+	const partialTid = tids[1];
+
+	app.persistence.setCreatedAt(bothTid, 0);
+	app.persistence.setLastActive(bothTid, 0);
+	app.tasks[bothTid].createdAt = 0;
+	app.tasks[bothTid].lastActive = 0;
+
+	both.createdAt = 300;
+	both.lastActive = 400;
+	partial.createdAt = 88;
+	partial.lastActive = 99;
+	app.taskResources.allocate(owner, [both, partial]);
+
+	auto rows = app.persistence.loadTasks();
+	auto bothRow = rows.find!(row => row.tid == bothTid)[0];
+	auto partialRow = rows.find!(row => row.tid == partialTid)[0];
+	assert(app.tasks[bothTid].createdAt == 300 && app.tasks[bothTid].lastActive == 400);
+	assert(bothRow.createdAt == 300 && bothRow.lastActive == 400);
+	assert(app.tasks[partialTid].createdAt == 77 && app.tasks[partialTid].lastActive == 99);
+	assert(partialRow.createdAt == 77 && partialRow.lastActive == 99);
+
+	both.createdAt = 500;
+	both.lastActive = 600;
+	app.taskResources.allocate(owner, [both]);
+	rows = app.persistence.loadTasks();
+	bothRow = rows.find!(row => row.tid == bothTid)[0];
+	assert(app.tasks[bothTid].createdAt == 300 && app.tasks[bothTid].lastActive == 400);
+	assert(bothRow.createdAt == 300 && bothRow.lastActive == 400);
+}
+
 @("Resource allocation rejects a parent absent from storage and the batch")
 unittest
 {
@@ -1228,7 +1302,7 @@ unittest
 	foreach (kind; [TaskResourceKind.claude_subagent, TaskResourceKind.claude_pre_undo])
 	{
 		auto tid = app.persistence.allocateResourceTask(owner, owner, kind, "child",
-			"native-subagent", "Child", "completed",
+			"native-subagent", "Child", "completed", 0, 0,
 			kind == TaskResourceKind.claude_subagent ? "tool-child" : null);
 		auto task = loadedResource(tid, owner, "child");
 		task.resource.kind = kind;
@@ -1648,6 +1722,88 @@ unittest
 	assert(app.tasks[sibling].parentTid == owner);
 	assert(app.tasks[owner].history.length == originalLength + 2);
 	assert(app.tasks[owner].history.rawAt(originalLength + 1) == orphan);
+}
+
+@("Live resource discovery stamps new rows and leaves ancestors and existing rows untouched")
+unittest
+{
+	import std.algorithm : find;
+	import std.datetime : Clock;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "a2da1062-38b2-432a-8b54-f39ce9259971";
+	enum parentId = "a1d9b13e52d65fce9";
+	enum childId = "a3663792fbd53334f";
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+
+	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
+	write(ownerPath, "");
+	auto sidecarPath = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecarPath);
+	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".meta.json"),
+		`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch","finished":true}`);
+	write(buildPath(sidecarPath, "agent-" ~ childId ~ ".meta.json"),
+		`{"parentAgentId":"` ~ parentId ~ `","description":"Child","agentType":"general-purpose","toolUseId":"child-launch"}`);
+
+	auto liveChild = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, childId),
+		title: "Child",
+		runState: ResourceRunState.running,
+		runId: "run-1",
+	);
+	const before = Clock.currStdTime;
+	assert(app.taskResources.discoverLive(owner, liveChild));
+	const after = Clock.currStdTime;
+
+	auto resources = app.taskResources.testIndex[owner];
+	const parentTid = resources[TaskResource(TaskResourceKind.claude_subagent, parentId)];
+	const childTid = resources[TaskResource(TaskResourceKind.claude_subagent, childId)];
+	auto rows = app.persistence.loadTasks();
+	auto parentRow = rows.find!(row => row.tid == parentTid)[0];
+	auto childRow = rows.find!(row => row.tid == childTid)[0];
+
+	assert(app.tasks[childTid].createdAt == app.tasks[childTid].lastActive);
+	assert(app.tasks[childTid].createdAt >= before && app.tasks[childTid].createdAt <= after);
+	assert(childRow.createdAt == app.tasks[childTid].createdAt && childRow.lastActive == app.tasks[childTid].lastActive);
+	assert(app.tasks[parentTid].createdAt == 0 && app.tasks[parentTid].lastActive == 0);
+	assert(parentRow.createdAt == 0 && parentRow.lastActive == 0);
+
+	// Live revival of an existing row with unknown timestamps leaves it at 0/0.
+	auto reviveParent = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, parentId),
+		title: "Parent",
+		runState: ResourceRunState.running,
+		toolUseId: "parent-launch",
+		runId: "run-2",
+	);
+	assert(app.taskResources.discoverLive(owner, reviveParent));
+	rows = app.persistence.loadTasks();
+	parentRow = rows.find!(row => row.tid == parentTid)[0];
+	assert(app.tasks[parentTid].createdAt == 0 && app.tasks[parentTid].lastActive == 0);
+	assert(parentRow.createdAt == 0 && parentRow.lastActive == 0);
 }
 
 @("Nested Claude transcript rows wait for allocation and preserve native order")
@@ -2688,7 +2844,7 @@ unittest
 	app.tasks[owner].history.reset(watermarkFromPath(access.path));
 	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid);
 	auto tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
-		"undo-backup", "Before undo", "completed");
+		"undo-backup", "Before undo", "completed", 0, 0);
 	auto task = TaskData(tid, "local", root);
 	task.parentTid = owner;
 	task.resource = resource;
@@ -3055,11 +3211,23 @@ unittest
 		ResourceDiscovery(child, null, "Child"),
 	];
 	auto historyLength = app.tasks[owner].history.length;
+	import std.algorithm : find;
+	import std.datetime : Clock;
+	const before = Clock.currStdTime;
 	assert(app.taskResources.discover(owner, discoveries, ResourceDiscoveryOrigin.live).length == 2);
+	const after = Clock.currStdTime;
 	auto childTid = app.taskResources.testIndex[owner][child];
 	auto grandchildTid = app.taskResources.testIndex[owner][grandchild];
 	assert(app.tasks[childTid].parentTid == owner);
 	assert(app.tasks[grandchildTid].parentTid == childTid);
+	auto persistedRows = app.persistence.loadTasks();
+	foreach (tid; [childTid, grandchildTid])
+	{
+		auto row = persistedRows.find!(r => r.tid == tid)[0];
+		assert(app.tasks[tid].createdAt == app.tasks[tid].lastActive);
+		assert(app.tasks[tid].createdAt >= before && app.tasks[tid].createdAt <= after);
+		assert(row.createdAt == app.tasks[tid].createdAt && row.lastActive == app.tasks[tid].lastActive);
+	}
 
 	assert(app.taskResources.discover(owner, discoveries, ResourceDiscoveryOrigin.live).length == 2);
 	assert(app.taskResources.testIndex[owner].length == 2 && app.persistence.loadTasks().length == 3);

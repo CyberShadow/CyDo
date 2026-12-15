@@ -20,6 +20,8 @@ Nullable!AbsTime lastWorkRecordTime(Agent agent, string path)
 }
 
 /// Fill lastActive for rows persisted before it was recorded at work boundaries.
+/// Virtual rows take their timestamps from native discovery and live activity;
+/// 0 means unknown and is never recovered here.
 /// Logs a summary when it recovered anything.
 void recoverLastActive(
 	scope void delegate(scope void delegate(ref TaskData)) forEachTask,
@@ -30,6 +32,8 @@ void recoverLastActive(
 	sw.start();
 	size_t recovered, scanned;
 	forEachTask((ref TaskData td) {
+		if (td.resource.isVirtual)
+			return;
 		if (td.lastActive != 0)
 			return;
 

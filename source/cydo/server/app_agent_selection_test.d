@@ -2227,7 +2227,7 @@ unittest
 
 	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
 	auto tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
-		"native-subagent", "Child", "completed");
+		"native-subagent", "Child", "completed", 0, 0);
 	auto child = TaskData(tid, "", ownerTask.projectPath);
 	child.parentTid = owner;
 	child.resource = resource;
