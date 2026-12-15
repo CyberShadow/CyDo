@@ -946,6 +946,21 @@ public:
 
 	private struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
 
+	package(cydo) bool holdsAcceptedReceipt(string nonce)
+	{
+		import cydo.protocol : UnconfirmedUserEventEnvelope;
+		if (isLoaded)
+			return references_.hasPendingUserNonce(nonce);
+		foreach (index; bufferedReceiptIndices_)
+		{
+			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(
+				cast(const(char)[]) pendingEvents_[index].unsafeContents);
+			if (receipt.browser_nonce == nonce)
+				return true;
+		}
+		return false;
+	}
+
 	private RetainedEvent[] takeRetainedReceipts()
 	{
 		RetainedEvent[] retained;
@@ -2691,6 +2706,20 @@ struct TaskData
 	bool postUndoSuggestionOwed;
 	VisibleTurnAnchors visibleTurnAnchors;
 	bool compactionReminderInFlight;
+
+	void releaseUiNonceLease(string nonce, ulong lineage,
+		BrowserSubmissionRejectionKind kind = BrowserSubmissionRejectionKind.init, string reason = null)
+	{
+		if (nonce.length > 0)
+			if (auto leasedLineage = nonce in inFlightUiNonceLineage)
+				if (*leasedLineage == lineage)
+				{
+					if (kind == BrowserSubmissionRejectionKind.session_ended
+						|| kind == BrowserSubmissionRejectionKind.history_cancelled)
+						cancelledNonces[nonce] = BrowserSubmissionRejection(kind, reason);
+					inFlightUiNonceLineage.remove(nonce);
+				}
+	}
 
 	void clearSubmissionCorrelationState()
 	{

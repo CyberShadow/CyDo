@@ -2470,6 +2470,7 @@ struct TaskHistoryBoundaryReplacedEnvelope
 
 @WireSemantics("Pi's started reply accepts the opening submission. If the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic.")
 @WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
+@WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the browser receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.
 Browser message submissions carry their required correlation UUID here.

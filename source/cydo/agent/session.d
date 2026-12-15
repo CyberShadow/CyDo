@@ -333,8 +333,11 @@ interface AgentSession
 	/// steer and reports whether the native endpoint accepts images.
 	/// After fulfilling a send, emit the canonical user echo with its
 	/// correlation_id and a stable native uuid. The echo may be emitted in
-	/// the same callback that fulfils the send. Report consumption using
-	/// that uuid or correlation when applicable.
+	/// the same callback that fulfils the send. Emit user_message/consumed
+	/// for a routed send only after its canonical echo, keyed by the echo's
+	/// uuid or correlation. Convey steering on the echo with is_steering
+	/// or through that consumption event. The core detects only
+	/// correlation-keyed consumption before acceptance is committed.
 	/// Input closes before the single onEnding callback or when owner input
 	/// closes. end detaches the route and leads to onExit. Other route
 	/// callbacks cease on end or exit, except late permission withdrawals.

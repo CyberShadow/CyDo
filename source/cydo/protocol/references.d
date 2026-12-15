@@ -476,6 +476,11 @@ struct ReferenceIndex
         return Base(missing);
     }
 
+    package(cydo) bool hasPendingUserNonce(string nonce)
+    {
+        return firstUser(Identity.nonce, Match.pending, nonce) != missing;
+    }
+
     private int matchingEcho(Probe e, string parent, bool sidechain)
     {
         auto match = e.native_submission_uuid.length ? Match.scoped : Match.pending;

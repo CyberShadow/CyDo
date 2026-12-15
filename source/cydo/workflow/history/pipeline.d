@@ -144,9 +144,17 @@ private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outco
 	return result;
 }
 
+package(cydo) string withBrowserNonce(string translated, string nonce)
+{
+	return translated[0 .. $ - 1] ~ `,"browser_nonce":` ~ toJson(nonce) ~ `}`;
+}
+
 class HistoryEventPipeline
 {
 	package(cydo) HistoryEventPipelineHost host_;
+	private alias RouteReceiptAcceptance = void delegate();
+	private RouteReceiptAcceptance[string][int] routeReceiptAcceptances_;
+
 	private struct DriverLoad
 	{
 		ulong generation;
@@ -1686,7 +1694,8 @@ class HistoryEventPipeline
 	{
 		string type;
 		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status, delta_type;
-		@JSONOptional bool is_meta, is_steering, pending, is_sidechain;
+		@JSONOptional string correlation_id;
+		@JSONOptional bool is_meta, is_steering, pending, is_sidechain, is_replay;
 		@JSONOptional JSONFragment content;
 	}
 
@@ -1814,12 +1823,49 @@ class HistoryEventPipeline
 		}
 	}
 
+	void awaitRouteReceipt(int tid, string correlation, void delegate() accept)
+	{
+		auto acceptances = &routeReceiptAcceptances_.require(tid);
+		assert(correlation !in *acceptances);
+		(*acceptances)[correlation] = accept;
+	}
+
+	bool takeRouteReceipt(int tid, string correlation)
+	{
+		auto acceptances = tid in routeReceiptAcceptances_;
+		if (acceptances is null || !(*acceptances).remove(correlation))
+			return false;
+		if ((*acceptances).length == 0)
+			routeReceiptAcceptances_.remove(tid);
+		return true;
+	}
+
 	void appendLive(int tid, TranslatedEvent event)
 	{
+		auto probe = translatedEventAs!LiveEventProbe(event.translated);
+		const canonicalEcho = probe.type == "item/started" && probe.item_type == "user_message"
+			&& !probe.is_meta && !probe.pending && !probe.is_replay && probe.correlation_id.length;
+		// Commit before reading the destination generation. Acceptance may
+		// resolve the resource again and synchronously reset its history.
+		if (auto acceptances = tid in routeReceiptAcceptances_)
+			if (auto registered = probe.correlation_id in *acceptances)
+			{
+				assert(probe.type != "user_message/consumed",
+					"Route reported user message consumption before its canonical echo");
+				if (canonicalEcho)
+				{
+					auto accept = *registered;
+					takeRouteReceipt(tid, probe.correlation_id);
+					accept();
+				}
+			}
+
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
 		if (task.history.resourceResolution.kind != TaskHistoryResolutionKind.access)
 			return;
+		if (canonicalEcho && task.history.holdsAcceptedReceipt(probe.correlation_id))
+			event.translated = withBrowserNonce(event.translated, probe.correlation_id);
 		auto payload = JSONFragment(event.translated);
 		auto ts = event.ts.stdTime;
 		auto envelope = Data(toJson(TaskEventEnvelope(tid, ts, payload)).representation);
