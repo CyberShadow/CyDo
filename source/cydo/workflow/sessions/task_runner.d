@@ -458,6 +458,18 @@ struct SandboxedCommandResult
 	string stderr;
 }
 
+struct OperationLaunch
+{
+	ProcessLaunch launch;
+	bool owned;
+
+	void release()
+	{
+		if (owned)
+			launchSandbox.cleanup(launch.sandbox);
+	}
+}
+
 enum maxMemoryKillResumes = 3;
 
 struct MemoryKillNotice
@@ -2721,13 +2733,7 @@ public:
 
 	/// Use the live session's launch while one runs, else a launch built from
 	/// the current configuration for this one command.
-	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command)
-	{
-		return runSandboxedCommand(tid, command, tempDir());
-	}
-
-	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
-		lazy string prefixTempDir)
+	OperationLaunch acquireOperationLaunch(int tid, lazy string prefixTempDir = tempDir())
 	{
 		auto td = requireTask(tid, "Task not found");
 		enforce(td.status != TaskStatus.importable, "The task is importable");
@@ -2736,15 +2742,28 @@ public:
 			? buildTaskSessionLaunch(tid, host_.taskAgent(td), inheritedTaskTypeDef(td),
 				LaunchOwnership.operation, prefixTempDir: prefixTempDir).processLaunch
 			: td.launch;
+		return OperationLaunch(launch, owned);
+	}
+
+	/// Use the live session's launch while one runs, else a launch built from
+	/// the current configuration for this one command.
+	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command)
+	{
+		return runSandboxedCommand(tid, command, tempDir());
+	}
+
+	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
+		lazy string prefixTempDir)
+	{
+		auto op = acquireOperationLaunch(tid, prefixTempDir);
 
 		AgentProcess child;
 		try
-			child = new AgentProcess(launch.sandboxPrefix ~ command, null, null,
+			child = new AgentProcess(op.launch.sandboxPrefix ~ command, null, null,
 				noStdin: true, mode: FramingMode.raw);
 		catch (Exception e)
 		{
-			if (owned)
-				launchSandbox.cleanup(launch.sandbox);
+			op.release();
 			return reject!SandboxedCommandResult(e);
 		}
 
@@ -2759,8 +2778,7 @@ public:
 			stderr.put(line);
 		};
 		child.onExit = (int status) {
-			if (owned)
-				launchSandbox.cleanup(launch.sandbox);
+			op.release();
 			result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
 		};
 		return result;
