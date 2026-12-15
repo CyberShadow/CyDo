@@ -29,6 +29,9 @@ function log(message) {
 }
 
 const PORT = parseInt(process.env.MOCK_API_PORT || "9000", 10);
+const OPENCODE_PORT = process.env.MOCK_OPENCODE_PORT
+  ? parseInt(process.env.MOCK_OPENCODE_PORT, 10)
+  : undefined;
 let msgCounter = 0;
 let toolCounter = 0;
 let respCounter = 0;
@@ -354,7 +357,39 @@ function streamRefusalResponse(res, text, model) {
   res.end();
 }
 
+function isOpencodeRequest(res) {
+  return opencodeServer !== undefined && res.socket?.server === opencodeServer;
+}
+
 function anthropicTool(res, name, input) {
+  if (isOpencodeRequest(res)) {
+    if (typeof name !== "string" || name.length === 0)
+      throw new Error("Missing tool name in OpenCode fixture response");
+    switch (name) {
+      case "Bash": {
+        const shellInput = { command: input.command };
+        if (input.background) shellInput.background = true;
+        if (input.timeout !== undefined) shellInput.timeout = input.timeout;
+        return { name: "shell", input: shellInput };
+      }
+      case "Read":
+        return { name: "read", input: { path: input.file_path } };
+      case "Write":
+        return { name: "write", input: { path: input.file_path, content: input.content } };
+      case "Edit":
+        return {
+          name: "edit",
+          input: {
+            path: input.file_path,
+            oldString: input.old_string,
+            newString: input.new_string,
+          },
+        };
+      default:
+        if (name.startsWith("mcp__cydo__")) return { name, input };
+        throw new Error(`Unsupported OpenCode fixture tool: ${name}`);
+    }
+  }
   if (!piServer || res.socket?.server !== piServer) return { name, input };
   if (typeof name !== "string" || name.length === 0)
     throw new Error("Missing tool name in Pi fixture response");
@@ -530,7 +565,7 @@ function streamEagerAskThenSlowToolResponse(res, askInput, model) {
       caller: { type: "direct" },
     },
   });
-  const bashInput = JSON.stringify(piServer && res.socket?.server === piServer ? bash.input : {
+  const bashInput = JSON.stringify((piServer && res.socket?.server === piServer) || isOpencodeRequest(res) ? bash.input : {
     ...bash.input,
     // Long description → many small input_json_delta chunks. The asker must
     // demonstrably keep streaming turn work between the Ask dispatch and the
@@ -2219,6 +2254,35 @@ function handleMessages(req, res) {
       return;
     }
 
+    if (isOpencodeRequest(res)) {
+      const lastUser = messages.findLast((m) => m.role === "user");
+      const rawBlocks =
+        typeof lastUser?.content === "string"
+          ? [{ type: "text", text: lastUser.content }]
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content
+            : [];
+      const bgDoneNotice =
+        rawBlocks.length === 1 &&
+        rawBlocks[0]?.type === "text" &&
+        typeof rawBlocks[0].text === "string" &&
+        (() => {
+          const trimmed = rawBlocks[0].text.trim();
+          const open = /^<background-result(?=\s|>)([^>]*)>/.exec(trimmed);
+          if (!open || !trimmed.endsWith("</background-result>")) return false;
+          if (!/(?:^|\s)kind="shell"(?=\s|$)/.test(open[1])) return false;
+          const inner = trimmed.slice(open[0].length, -"</background-result>".length);
+          if (inner.includes("<background-result") || inner.includes("</background-result>")) {
+            return false;
+          }
+          return inner.split("\n").some((line) => line.trim() === "bg-done");
+        })();
+      if (bgDoneNotice) {
+        streamTextResponse(res, "Background command finished: bg-done", model);
+        return;
+      }
+    }
+
     const intent = matchPattern(userText, messageBlocks);
     if (images.length && intent.type === "text") {
       const details = images.map(({ source }) => {
@@ -2351,11 +2415,15 @@ function handleMessages(req, res) {
         model,
       );
     } else if (intent.type === "shell" || intent.type === "background_shell") {
+      const shellInput = { command: intent.command, description: "Running command" };
+      if (intent.type === "background_shell" && isOpencodeRequest(res)) {
+        shellInput.background = true;
+      }
       const respond = () =>
         streamToolUseResponse(
           res,
           "Bash",
-          { command: intent.command, description: "Running command" },
+          shellInput,
           model,
         );
       if (intent.delay) {
@@ -3237,6 +3305,13 @@ const piServer = MOCK_PI_TLS_CERT && MOCK_PI_TLS_KEY
   : undefined;
 piServer?.listen(9002, "127.0.0.1", () => {
   log("Mock Pi API listening on https://127.0.0.1:9002");
+});
+const opencodeServer = OPENCODE_PORT !== undefined
+  ? createServer(handleRequest)
+  : undefined;
+opencodeServer?.listen(OPENCODE_PORT, "127.0.0.1", () => {
+  const actualPort = opencodeServer.address().port;
+  log(`Mock OpenCode API listening on http://127.0.0.1:${actualPort}`);
 });
 
 monitorEventLoop(log);
