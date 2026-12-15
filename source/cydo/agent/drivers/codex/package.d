@@ -2120,7 +2120,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 				enforce(result.thread.id.length > 0, method ~ " returned an empty thread id");
 				scope (exit)
 					if (threadId.length == 0)
-						server.releaseUnroutedThread(result.thread.id);
+						if (auto release = server.releaseUnroutedThread(result.thread.id))
+							release.ignoreResult();
 				enforce(resumeId.length == 0 || result.thread.id == resumeId,
 					"thread/resume returned a different thread id");
 				if (!closing_)
@@ -3179,7 +3180,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		abandonPendingCorrection();
 		rejectRouteReadiness();
 		if (threadId.length > 0)
-			server.unregisterSession(threadId, &onServerExit);
+			if (auto release = server.unregisterSession(threadId, &onServerExit))
+				release.ignoreResult();
 		if (ownerKind_ != RouteOwnerKind.child)
 			server.unregisterSessionByTid(tid, &onServerExit);
 		observedTurn_ = ObservedTurn.init;

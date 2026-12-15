@@ -58,6 +58,7 @@ package struct CodexServerOwner
 	void delegate(TurnStartedParams) noteTurnStarted;
 	bool delegate(TurnCompletedParams) noteTurnCompleted;
 	void delegate() settleStoppedTrees;
+	void delegate(ThreadIdParams) noteThreadClosed;
 }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +97,9 @@ package interface ICodexServer
 
 	@RPCName("thread/compacted")
 	Promise!void threadCompacted(ThreadIdParams params);
+
+	@RPCName("thread/closed")
+	Promise!void threadClosed(ThreadIdParams params);
 
 	@RPCName("thread/started")
 	Promise!void threadStarted(IgnoredParams params);
@@ -393,6 +397,12 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
+	Promise!void threadClosed(ThreadIdParams params)
+	{
+		owner.noteThreadClosed(params);
+		return resolve();
+	}
+
 	Promise!void threadStarted(IgnoredParams params) { return resolve(); }
 	Promise!void threadStatusChanged(ThreadStatusChangedParams params)
 	{
@@ -604,4 +614,28 @@ unittest // A typed usage push reaches every route, including rejection on inval
 		assert(reports[index].length == 1);
 		assert(errors[index].length == 1 && errors[index][0].canFind("utilization"));
 	}
+}
+
+@("CodexServerRouter dispatches thread/closed to noteThreadClosed without unrecognized events")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	string[] closedThreads;
+	TranslatedEvent[] emitted;
+	CodexSessionRouteTarget route;
+	route.emitTranslatedEvent = (TranslatedEvent event) { emitted ~= event; };
+	CodexServerOwner owner;
+	owner.sessionForThread = (string) => route;
+	owner.allSessions = () => [route];
+	owner.noteThreadClosed = (ThreadIdParams params) { closedThreads ~= params.threadId; };
+	auto router = new CodexServerRouter(owner);
+	bool dispatched;
+	router.dispatch(codexWireRequest(`{"method":"thread/closed","params":{"threadId":"t-1"}}`))
+		.then((JsonRpcResponse response) {
+			assert(!response.isError);
+			dispatched = true;
+		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+	assert(dispatched && closedThreads == ["t-1"] && emitted.length == 0);
 }

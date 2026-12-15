@@ -32,6 +32,13 @@ import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, Nati
 // Each app-server has one task owner and can host that task’s operation routes.
 // ---------------------------------------------------------------------------
 
+package struct ThreadRelease
+{
+	enum Cause { unloaded, shutdown, serverExit }
+	Cause cause;
+	int status;
+}
+
 /// Startup opens readiness. Retirement stops new RPCs and evicts the owner.
 /// Only confirmed exit,
 /// deferred behind codec continuations, closes readiness and notifies routes.
@@ -41,7 +48,7 @@ class AppServerProcess : NativeRunHost
 	private AgentProcess process;
 	private AgentRpcCodec codec;
 	private CodexServerRouter router;
-	private enum Retirement { transport, startupFailure, shutdown, kill }
+	private enum Retirement { transport, startupFailure, shutdown, terminate, kill }
 	private Retirement retirement_;
 	private bool exitQueued_;
 	private void delegate() releaseStartupGate_;
@@ -51,6 +58,7 @@ class AppServerProcess : NativeRunHost
 
 	// Thread routing: threadId → session (populated after thread/start response)
 	private CodexSessionRouteTarget[string] sessions;
+	private Promise!ThreadRelease[string] releases_;
 	// Task ID → session (populated at session creation, before thread/start)
 	private CodexSessionRouteTarget[int] sessionsByTid;
 	// A stopped-source fork owns a real private CodexSession while it resumes
@@ -392,7 +400,7 @@ class AppServerProcess : NativeRunHost
 	{
 		return new CodexServerRouter(CodexServerOwner(&sessionForThread, &allSessions,
 			&onLoginCompleted, () => inputClosed, &noteThreadStatus, &noteTurnStarted,
-			&noteTurnCompleted, &settleStoppedTrees));
+			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed));
 	}
 
 	private Promise!JsonRpcResponse handleServerRequest(JsonRpcRequest request)
@@ -510,16 +518,17 @@ class AppServerProcess : NativeRunHost
 		}
 	}
 
-	void unregisterSession(string threadId, void delegate(int) ownerExit)
+	Promise!ThreadRelease unregisterSession(string threadId, void delegate(int) ownerExit)
 	{
 		auto route = threadId in sessions;
 		if (route is null || route.onServerExit != ownerExit)
-			return;
+			return null;
 		// Send before removing the last route, which can stop the server.
-		releaseThreadSubscription(threadId);
+		auto release = releaseThread(threadId);
 		sessions.remove(threadId);
 		settleStoppedTrees();
 		shutdownIfUnrouted();
+		return release;
 	}
 
 	private bool acceptsTaskTid(int tid)
@@ -606,7 +615,10 @@ class AppServerProcess : NativeRunHost
 	{
 		if (process !is null)
 			process.terminate();
-		shutdown();
+		// Upgrade shutdown so a terminate during release reports the real exit status.
+		if (retirement_ == Retirement.shutdown)
+			retirement_ = Retirement.terminate;
+		retire(Retirement.terminate);
 	}
 	@property string pauseUnavailable() const
 	{
@@ -762,20 +774,46 @@ class AppServerProcess : NativeRunHost
 		return sendRequest("thread/unsubscribe", toJson(ThreadUnsubscribeParams(threadId)));
 	}
 
-	package void releaseUnroutedThread(string threadId)
+	package bool hasPendingRelease(string threadId) const
 	{
-		if (threadId !in sessions)
-			releaseThreadSubscription(threadId);
+		return (threadId in releases_) !is null;
 	}
 
-	private void releaseThreadSubscription(string threadId)
+	package Promise!ThreadRelease releaseUnroutedThread(string threadId)
 	{
-		unsubscribeThread(threadId).then((JsonRpcResponse response) {
-			if (response.isError)
-				warningf("thread/unsubscribe failed: %s", response.error.get.message);
-		}, (Exception e) {
-			warningf("thread/unsubscribe failed: %s", e.msg);
-		}).ignoreResult();
+		return threadId in sessions ? null : releaseThread(threadId);
+	}
+
+	private Promise!ThreadRelease releaseThread(string threadId)
+	{
+		auto release = releases_.get(threadId, null);
+		if (release !is null)
+			return release;
+		assert(state_ != State.dead);
+		release = releases_[threadId] = new Promise!ThreadRelease;
+		if (!dead)
+			sendRequest("thread/unsubscribe", toJson(ThreadUnsubscribeParams(threadId)))
+				.then((JsonRpcResponse response) {
+					if (response.getResult!ThreadUnsubscribeResult().status
+						== ThreadUnsubscribeResult.Status.notLoaded && releases_.get(threadId, null) is release)
+						noteThreadClosed(ThreadIdParams(threadId));
+				}).except((Exception e) {
+					if (!(dead && retirement_ == Retirement.shutdown))
+						warningf("thread/unsubscribe failed: %s", e.msg);
+				}).ignoreResult();
+		return release;
+	}
+
+	private void noteThreadClosed(ThreadIdParams params)
+	{
+		if (dead)
+			return;
+		if (auto pending = params.threadId in releases_)
+		{
+			auto release = *pending;
+			releases_.remove(params.threadId);
+			release.fulfill(ThreadRelease.init);
+		}
 	}
 
 	// ---- Initialization handshake ----
@@ -906,6 +944,12 @@ class AppServerProcess : NativeRunHost
 				session.onServerExit(status);
 		if (killed)
 			closeReadiness();
+		auto releases = releases_;
+		releases_ = null;
+		auto cause = retirement_ == Retirement.shutdown
+			? ThreadRelease.Cause.shutdown : ThreadRelease.Cause.serverExit;
+		foreach (release; releases)
+			release.fulfill(ThreadRelease(cause, status));
 	}
 
 	package CodexSessionRouteTarget sessionForThread(string threadId)
@@ -1526,4 +1570,150 @@ unittest
 	connection.respond(request, refused);
 	drainNextTicks();
 	assert(!finished && error == "submission failed");
+}
+
+@("Codex releaseThread deduplicates requests and settles on thread/closed or notLoaded")
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+
+	assertThrown!Exception(jsonParse!ThreadUnsubscribeResult(`{"status":"bogus"}`));
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto opTid = server.reserveOperationRouteTid();
+	scope (exit) server.cancelOperationRouteReservation(opTid);
+
+	TranslatedEvent[] emitted;
+	CodexSessionRouteTarget route;
+	route.onServerExit = (int) {};
+	route.emitTranslatedEvent = (TranslatedEvent event) { emitted ~= event; };
+	server.registerSessionByTid(1, route);
+
+	// An unrequested thread/closed produces no unrecognized event on any route.
+	connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"unrequested"}}`);
+	drainNextTicks();
+	assert(emitted.length == 0);
+
+	// Deduplication: second call returns the same promise and sends no second request.
+	auto p1 = server.releaseThread("t-unsub");
+	auto p2 = server.releaseThread("t-unsub");
+	assert(p1 is p2 && server.hasPendingRelease("t-unsub"));
+	auto req1 = connection.takeRequest("thread/unsubscribe");
+	assert(jsonParse!ThreadUnsubscribeParams(toJson(req1.params)).threadId == "t-unsub");
+	assert(connection.sentMessages.length == 0);
+
+	ThreadRelease[] settled1;
+	p1.then((ThreadRelease r) { settled1 ~= r; }).ignoreResult();
+
+	// Status "unsubscribed" leaves the release pending.
+	JsonRpcResponse unsubscribed;
+	unsubscribed.result = SO.from(["status": "unsubscribed"]);
+	connection.respond(req1, unsubscribed);
+	drainNextTicks();
+	assert(settled1.length == 0 && server.hasPendingRelease("t-unsub"));
+
+	// A thread/closed for a different thread does not settle it.
+	connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"other"}}`);
+	drainNextTicks();
+	assert(settled1.length == 0 && server.hasPendingRelease("t-unsub") && emitted.length == 0);
+
+	// A thread/closed for the matching thread settles it as unloaded.
+	connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"t-unsub"}}`);
+	drainNextTicks();
+	assert(settled1 == [ThreadRelease(ThreadRelease.Cause.unloaded, 0)]);
+	assert(!server.hasPendingRelease("t-unsub"));
+
+	// Status "notSubscribed" leaves the release pending until thread/closed.
+	ThreadRelease[] settledNotSub;
+	server.releaseThread("t-notsub").then((ThreadRelease r) { settledNotSub ~= r; }).ignoreResult();
+	auto reqNotSub = connection.takeRequest("thread/unsubscribe");
+	JsonRpcResponse notSub;
+	notSub.result = SO.from(["status": "notSubscribed"]);
+	connection.respond(reqNotSub, notSub);
+	drainNextTicks();
+	assert(settledNotSub.length == 0 && server.hasPendingRelease("t-notsub"));
+	connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"t-notsub"}}`);
+	drainNextTicks();
+	assert(settledNotSub == [ThreadRelease(ThreadRelease.Cause.unloaded, 0)]);
+
+	// An error reply leaves the release pending until thread/closed.
+	ThreadRelease[] settledErr;
+	server.releaseThread("t-err").then((ThreadRelease r) { settledErr ~= r; }).ignoreResult();
+	auto reqErr = connection.takeRequest("thread/unsubscribe");
+	JsonRpcResponse refused;
+	refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "refused");
+	connection.respond(reqErr, refused);
+	drainNextTicks();
+	assert(settledErr.length == 0 && server.hasPendingRelease("t-err"));
+	connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"t-err"}}`);
+	drainNextTicks();
+	assert(settledErr == [ThreadRelease(ThreadRelease.Cause.unloaded, 0)]);
+
+	// Status "notLoaded" settles immediately as unloaded.
+	ThreadRelease[] settledNotLoaded;
+	server.releaseThread("t-notloaded").then((ThreadRelease r) { settledNotLoaded ~= r; }).ignoreResult();
+	auto reqNotLoaded = connection.takeRequest("thread/unsubscribe");
+	JsonRpcResponse notLoaded;
+	notLoaded.result = SO.from(["status": "notLoaded"]);
+	connection.respond(reqNotLoaded, notLoaded);
+	drainNextTicks();
+	assert(settledNotLoaded == [ThreadRelease(ThreadRelease.Cause.unloaded, 0)]);
+	assert(!server.hasPendingRelease("t-notloaded"));
+
+	server.unregisterSessionByTid(1, route.onServerExit);
+	assert(emitted.length == 0);
+}
+
+@("Codex releaseThread ignores thread/closed while retiring and settles on confirmed exit")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	// shutdown() -> ignores thread/closed, settles as shutdown on confirmedExit(0).
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		ThreadRelease[] settled;
+		server.releaseThread("t-shut").then((ThreadRelease r) { settled ~= r; }).ignoreResult();
+		connection.takeRequest("thread/unsubscribe");
+		server.shutdown();
+		assert(server.state == AppServerProcess.State.retiring);
+		connection.receiveNotification(`{"method":"thread/closed","params":{"threadId":"t-shut"}}`);
+		drainNextTicks();
+		assert(settled.length == 0 && server.hasPendingRelease("t-shut"));
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(settled == [ThreadRelease(ThreadRelease.Cause.shutdown, 0)]);
+		assert(!server.hasPendingRelease("t-shut"));
+	}
+
+	// kill() -> settles as serverExit with injected status.
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		ThreadRelease[] settled;
+		server.releaseThread("t-kill").then((ThreadRelease r) { settled ~= r; }).ignoreResult();
+		connection.takeRequest("thread/unsubscribe");
+		assert(server.kill());
+		server.confirmedExit(137);
+		drainNextTicksAndDueTimers();
+		assert(settled == [ThreadRelease(ThreadRelease.Cause.serverExit, 137)]);
+	}
+
+	// terminate() -> settles as serverExit with injected status.
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		ThreadRelease[] settled;
+		server.releaseThread("t-term").then((ThreadRelease r) { settled ~= r; }).ignoreResult();
+		connection.takeRequest("thread/unsubscribe");
+		server.terminate();
+		server.confirmedExit(143);
+		drainNextTicksAndDueTimers();
+		assert(settled == [ThreadRelease(ThreadRelease.Cause.serverExit, 143)]);
+	}
 }

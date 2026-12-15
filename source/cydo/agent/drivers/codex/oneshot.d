@@ -151,7 +151,8 @@ private final class CodexOneShotOperation
 			return;
 		settled = true;
 		if (threadId.length)
-			server.unregisterSession(threadId, &onServerExit);
+			if (auto release = server.unregisterSession(threadId, &onServerExit))
+				release.ignoreResult();
 		server.unregisterSessionByTid(routeTid, &onServerExit);
 		if (error is null)
 			result.fulfill(text);

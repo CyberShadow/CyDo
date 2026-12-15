@@ -171,6 +171,12 @@ struct ThreadUnsubscribeParams
 	string threadId;
 }
 
+struct ThreadUnsubscribeResult
+{
+	enum Status { unsubscribed, notLoaded, notSubscribed }
+	Status status;
+}
+
 @RPCFlatten @JSONPartial
 struct ThreadRevertParams
 {
