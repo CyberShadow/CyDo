@@ -13,6 +13,7 @@ import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import outlineIcon from "../icons/outline.svg?raw";
 import hamburgerIcon from "../icons/hamburger.svg?raw";
+import continueIcon from "../icons/continue.svg?raw";
 import pauseIcon from "../icons/pause.svg?raw";
 import endIcon from "../icons/session-end.svg?raw";
 import killIcon from "../icons/session-kill.svg?raw";
@@ -252,7 +253,7 @@ export const SystemBanner = memo(function SystemBanner({
         paused ? "Paused — click to resume" : (pauseUnavailable ?? "Pause")
       }
     >
-      {actionIcon(pauseIcon)}
+      {actionIcon(paused ? continueIcon : pauseIcon)}
     </button>
   );
   const archive = !alive && onSetArchived && (
@@ -424,16 +425,19 @@ export const SystemBanner = memo(function SystemBanner({
       ) : (
         <>
           {pause && <span class="task-bar-desktop">{pause}</span>}
-          {!paused && alive && !ending && onCloseStdin && (
+          {alive && !ending && onCloseStdin && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}
               aria-label={endRequested ? "End now" : "End"}
               aria-pressed={!!endRequested}
+              disabled={paused}
               title={
-                endRequested
-                  ? "Ending when it finishes — click to end now (Ctrl+Shift+E)"
-                  : "End session gracefully (Ctrl+Shift+E)"
+                paused
+                  ? "Task is paused"
+                  : endRequested
+                    ? "Ending when it finishes — click to end now (Ctrl+Shift+E)"
+                    : "End session gracefully (Ctrl+Shift+E)"
               }
             >
               {actionIcon(endIcon)}

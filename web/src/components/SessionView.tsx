@@ -872,7 +872,13 @@ function SessionViewInner({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onKill={handleKill}
-        onCloseStdin={task.canStop ? handleCloseStdin : undefined}
+        onCloseStdin={
+          // The server clears stop capability while paused. Keep End visible
+          // to hold Pause in place. Until the backend reports per-action
+          // unavailability reasons, agents without stop support show a
+          // disabled End only while paused.
+          task.canStop || task.paused ? handleCloseStdin : undefined
+        }
         titleSavePending={titleSavePending}
         onSetTitle={
           onSetTaskTitle && !exportMode && task.canManage

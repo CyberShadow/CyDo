@@ -267,6 +267,46 @@ describe("task bar", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps End in the task bar when paused and endRequested=%s",
+    (endRequested) => {
+      const root = roots.create();
+      const props = {
+        tid: 42,
+        alive: true,
+        canKill: true,
+        canPause: true,
+        endRequested,
+        onPause: vi.fn(),
+        onUnpause: vi.fn(),
+        onCloseStdin: vi.fn(),
+        onKill: vi.fn(),
+      };
+      const lifecycleButtons = () =>
+        Array.from(
+          root.querySelectorAll<HTMLButtonElement>(
+            '.task-bar button[class^="btn-banner-"]',
+          ),
+          (button) => [button.getAttribute("aria-label"), button.disabled],
+        );
+      const endLabel = endRequested ? "End now" : "End";
+
+      roots.render(bar(props), root);
+      expect(lifecycleButtons()).toEqual([
+        ["Pause", false],
+        [endLabel, false],
+        ["Kill", false],
+      ]);
+
+      roots.render(bar({ ...props, paused: true }), root);
+      expect(lifecycleButtons()).toEqual([
+        ["Pause", false],
+        [endLabel, true],
+        ["Kill", false],
+      ]);
+    },
+  );
+
   describe.each(["desktop", "mobile"])("%s pause controls", (layout) => {
     async function renderActions(props: BarProps) {
       const root = roots.create();
@@ -366,7 +406,6 @@ describe("task bar", () => {
       );
 
       expect(root.querySelector('[role="status"]')).toBeNull();
-      expect(root.querySelector(".btn-banner-end")).toBeNull();
       expect(root.querySelector(".btn-banner-resume")).toBeNull();
       expect(root.querySelector(".btn-banner-stop") !== null).toBe(canKill);
       const pauses =

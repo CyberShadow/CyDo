@@ -179,7 +179,9 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   expect(
     root.querySelector(".btn-banner-stop")?.getAttribute("aria-label"),
   ).toBe("Kill");
-  expect(root.querySelector(".btn-banner-end")).toBeNull();
+  const end = root.querySelector<HTMLButtonElement>(".btn-banner-end")!;
+  expect(end.disabled).toBe(true);
+  expect(end.title).toBe("Task is paused");
   const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
   expect(draft.disabled).toBe(false);
   expect(draft.readOnly).toBe(false);
@@ -208,6 +210,7 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   expect(draft.value).toBe("Draft written during pause");
 
   display(false);
+  expect(end.disabled).toBe(false);
   expect(send.disabled).toBe(false);
   await pressEnter();
   expect(onSend).toHaveBeenCalledExactlyOnceWith(
