@@ -451,6 +451,13 @@ export class HarnessClient {
     }
   }
 
+  setTaskTitle(tid: number, title: string) {
+    return this.writeTaskSettings(tid, {
+      type: "set_task_title",
+      title,
+    });
+  }
+
   setTaskType(tid: number, taskType: string) {
     return this.writeTaskSettings(tid, {
       type: "set_task_type",
@@ -468,6 +475,7 @@ export class HarnessClient {
   private async writeTaskSettings(
     tid: number,
     write:
+      | (Pick<Required<WsRequest>, "title"> & { type: "set_task_title" })
       | (Pick<Required<WsRequest>, "task_type"> & { type: "set_task_type" })
       | (Pick<Required<WsRequest>, "overrides"> & {
           type: "set_task_overrides";

@@ -1035,7 +1035,9 @@ workspaces: {}
 ## Purpose: Uses the title an agent gives its own conversation as the task
 ##   title instead of generating one with a separate completion. Applies to
 ##   agents whose driver reports such a title; other agents keep CyDo's
-##   generated title. An empty prompts/generate-title.md turns off automatic
+##   generated title. Antigravity reports one; Claude, Codex, Copilot and Pi
+##   use CyDo's generated title. Antigravity still makes its own title request
+##   when this is false. An empty prompts/generate-title.md turns off automatic
 ##   titles entirely; a customized one applies only where CyDo generates the
 ##   title. Changes apply to tasks whose first message is accepted afterwards.
 ## Type: Boolean.

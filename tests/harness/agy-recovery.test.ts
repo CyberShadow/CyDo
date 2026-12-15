@@ -333,12 +333,21 @@ workspaces:
   },
 );
 
-// Exercises agy's shared native conversations and one-shot cleanup.
+// Exercises agy's shared native conversations, global native_titles opt-out, and one-shot cleanup.
+const titleOptOutLog = "/tmp/agy-recovery-title-opt-out.log";
 harnessTest(
   "title generation leaves no importable conversation behind",
   {
     only: ["agy"],
     because: "Checks agy's app-data layout and one-shot cleanup",
+    backendLogPath: titleOptOutLog,
+    cydoConfig: `default_agent: agy
+native_titles: false
+log_level: trace
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
   },
   async ({ client, agentType, backend }) => {
     const profile = backend.env.ANTIGRAVITY_APP_DATA_DIR;
@@ -354,6 +363,28 @@ harnessTest(
       "generated title",
       () => client.tasks.get(tid)?.title === title,
     );
+    assert.match(
+      readFileSync(titleOptOutLog, "utf8"),
+      /agent process spawned: agy-oneshot/,
+    );
+    const prefix = `[agy-${tid}] < `;
+    await client.waitFor("Antigravity reports its native title frame", () => {
+      if (!existsSync(titleOptOutLog)) return false;
+      return readFileSync(titleOptOutLog, "utf8")
+        .split("\n")
+        .filter((line) => line.includes(prefix))
+        .some((line) => {
+          const rpc = JSON.parse(
+            line.slice(line.indexOf(prefix) + prefix.length),
+          );
+          return (
+            rpc.method === "session/update" &&
+            rpc.params?.update?.sessionUpdate === "session_info_update"
+          );
+        });
+    });
+    await client.reloadHistory(tid);
+    assert.equal(client.tasks.get(tid)?.title, title);
 
     const { sessionId } = lookupTaskSession(tid);
     client.disconnect();

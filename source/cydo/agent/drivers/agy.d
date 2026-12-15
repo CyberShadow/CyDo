@@ -28,12 +28,12 @@ import cydo.agent.acp;
 import cydo.agent.drivers.agy_lifecycle;
 import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
-	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
+	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
 import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
-	PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
+	NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -619,7 +619,7 @@ unittest
 	assert(completed);
 }
 
-final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession
+final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession, NativeTitleSource
 {
 	mixin ResourceSessionCallbacks;
 	private struct QueuedPrompt
@@ -655,6 +655,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate() onWorkerSpawned_;
 	private void delegate(string) onNativeSessionStarted_;
 	private void delegate(string) onNativeSessionPersisted_;
+	private void delegate(string) onNativeTitle_;
 	private string persistedSessionId_;
 	private void delegate(string) onStderr_;
 	private void delegate(int) onExit_;
@@ -1251,6 +1252,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (persistedSessionId_.length && callback)
 			callback(persistedSessionId_);
 	}
+	@property void onNativeTitle(void delegate(string) callback) { onNativeTitle_ = callback; }
+	private void reportNativeTitle(string title)
+	{
+		output_.afterHeld({
+			if (onNativeTitle_)
+				onNativeTitle_(title);
+		});
+	}
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property void onExit(void delegate(int status) dg) { onExit_ = dg; }
 	@property void onToolCallsClosed(void delegate() callback) { onToolCallsClosed_ = callback; }
@@ -1431,6 +1440,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			resumedHistoryEvents_ ~= replayTranslator_.translate(upd, raw);
 			return;
 		case AgyAdmission.metadata:
+			if (upd.sessionUpdate == "session_info_update")
+			{
+				if (upd.title.length > 0)
+					reportNativeTitle(upd.title);
+				return;
+			}
 			auto op = lifecycle_.outstanding;
 			if (!op.isNull && op.get == AgyOp.resumeLoad)
 				resumedHistoryEvents_ ~= replayTranslator_.translate(upd, raw);
@@ -1701,7 +1716,7 @@ private final class AgyOneShotHandler : AgyPassiveSessionHandler
 // AgyAgent — Agent + DriverServedHistoryAgent for Google Antigravity (`agy`).
 // ---------------------------------------------------------------------------
 
-final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent
+final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent, NativeTitleAgent
 {
 	private ModelSpec[string] modelAliases_;
 	private string systemKeyword_ = "SYSTEM";
@@ -4087,4 +4102,99 @@ unittest
 	assert(f.server.state == AcpProcess.State.dead && f.exits.length == 1);
 	assert(f.published("cydo/task_diagnostic").length == 1);
 	f.assertLeaseFree();
+}
+
+@("Antigravity reports native titles on fresh and resumed sessions after prompt acceptance without summary events")
+unittest
+{
+	// 1. Fresh session: nonempty title fires once, absent/empty titles do not, and no session/summary is published.
+	{
+		auto dir = TestDir("agy-native-title-fresh");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X"}`);
+
+		string[] titles;
+		auto session = cast(AgySession) f.session;
+		assert(session !is null);
+		session.onNativeTitle = (string title) { titles ~= title; };
+
+		f.session.sendMessage([ContentBlock("text", "hello")]).ignoreResult();
+		socketManager.loop();
+		assert(f.methods == ["session/new", "session/prompt"]);
+
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"session_info_update","title":"T"}}}`);
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"session_info_update","title":""}}}`);
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"session_info_update","title":null}}}`);
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"session_info_update"}}}`);
+		socketManager.loop();
+
+		assert(titles == ["T"]);
+		assert(f.published("session/summary").length == 0);
+
+		f.reply(`{"stopReason":"end_turn"}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+
+	// 2. Ordering: a title frame fed in the same tick as prompt dispatch reaches onNativeTitle after the receipt continuation.
+	{
+		auto dir = TestDir("agy-native-title-order");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X"}`);
+
+		string[] order;
+		auto session = cast(AgySession) f.session;
+		assert(session !is null);
+		session.onNativeTitle = (string title) { order ~= "title:" ~ title; };
+
+		auto receipt = f.session.sendMessage([ContentBlock("text", "hello")]);
+		receipt.then((AgentSubmissionReceipt) { order ~= "accepted"; }).ignoreResult();
+		// sendMessage schedules advance() on tick 1, which schedules dispatchPrompt() on tick 2.
+		// Feed the title frame on tick 2 right after dispatchPrompt(), before tick 3 runs the receipt continuation.
+		onNextTick(socketManager, {
+			onNextTick(socketManager, {
+				f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"session_info_update","title":"Early"}}}`);
+			});
+		});
+		socketManager.loop();
+
+		assert(order == ["accepted", "title:Early"], format("Unexpected order: %s", order));
+		f.reply(`{"stopReason":"end_turn"}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+
+	// 3. resumeLoad: titles during session/load and late replay after load reply both report without summary rows.
+	{
+		auto dir = TestDir("agy-native-title-resume");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start("R");
+		socketManager.loop();
+		assert(f.methods == ["session/load"]);
+
+		string[] titles;
+		auto session = cast(AgySession) f.session;
+		assert(session !is null);
+		session.onNativeTitle = (string title) { titles ~= title; };
+
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"session_info_update","title":"DuringLoad"}}}`);
+		f.reply(`{}`);
+		f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"session_info_update","title":"LateReplay"}}}`);
+		socketManager.loop();
+
+		assert(titles == ["DuringLoad", "LateReplay"]);
+		assert(f.published("session/summary").length == 0);
+		foreach (ev; session.resumedHistoryEvents_)
+			assert(translatedEventHead(ev.translated).type != "session/summary");
+
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
 }

@@ -264,8 +264,8 @@ workspaces:
       );
       await waitForReply(client, tid, reply);
       await client.waitFor(
-        "the title one-shot completes",
-        () => client.tasks.get(tid)?.title === reply,
+        "the native title arrives",
+        () => client.tasks.get(tid)?.title === `Native: ${reply}`,
       );
     }
     await scanNativeSessions(client);
@@ -285,8 +285,11 @@ workspaces:
       (task) => task.status === "importable",
     );
     assert.deepEqual(
-      offers.map((task) => task.title),
-      ["Test Conversation", "Test Conversation"],
+      offers.map((task) => task.title).sort(),
+      [
+        "Native: Another Native Conversation",
+        "Native: Antigravity Import Marker",
+      ],
     );
     const listingLog = readFileSync(importLog, "utf8");
     assert.equal(
@@ -359,8 +362,8 @@ harnessTest(
       );
       await waitForReply(client, tid, reply);
       await client.waitFor(
-        "the title one-shot completes",
-        () => client.tasks.get(tid)?.title === reply,
+        "the native title arrives",
+        () => client.tasks.get(tid)?.title === `Native: ${reply}`,
       );
     }
 

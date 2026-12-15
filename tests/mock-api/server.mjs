@@ -2602,7 +2602,25 @@ function handleGeminiGenerateContent(req, res) {
 
     // Antigravity runs a background title-generator call alongside user turns.
     if (systemText.includes("conversation title generator")) {
-      send([{ text: "Test Conversation" }]);
+      const agyNativeTitle = (text) => {
+        if (!text) return "Test Conversation";
+        const replyMatch = text.match(/reply with "([^"]*)"/i);
+        if (replyMatch) return `Native: ${replyMatch[1]}`;
+        const sysMatch = text.match(
+          /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/,
+        );
+        const body = (sysMatch ? sysMatch[1] : text)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 60);
+        return `Native: ${body}`;
+      };
+      const respond = () => send([{ text: agyNativeTitle(userText) }]);
+      if (userText?.includes("hold native title")) {
+        holdResponseUntilFile(res, "agy-native-title.release", respond);
+      } else {
+        respond();
+      }
       return;
     }
 
