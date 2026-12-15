@@ -2,7 +2,6 @@ import { toolResult } from "../../web/src/headless/renderedTools";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   expect,
   rescope,
@@ -402,15 +401,19 @@ harnessTest(
     await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
     const beforeResumeRestart = backend.pid;
-    await restart(client, backend, tid);
+    const restored = await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeResumeRestart, "backend must restart");
+    assert.equal(
+      restored.get(tid)?.isProcessing,
+      false,
+      "idle task must not be processing after restart",
+    );
     // master resume.spec.ts:336
     // master resume.spec.ts:337
     // strengthen: S3 master resume.spec.ts:337
     view = await openRestoredTask(client, tid, "restart-alive");
     // master resume.spec.ts:342
     await expect(assistantText(view, "restart-alive")).toBeVisible();
-    await delay(5_000);
     assert.equal(client.systemMessages(tid, "Restart nudge").length, 0);
     // master resume.spec.ts:349
     await expect(view.locator(".message.assistant-message")).toHaveCount(1);
@@ -826,7 +829,13 @@ harnessTest(
       priorReplies,
       1,
     );
-    await delay(3_000);
+    // sendPreparedKnownSystemMessage moves the waiting parent to active
+    // (app.d:4028) and turn completion publishes an intermediate active,
+    // non-processing snapshot before settleIdle pumps the mailbox
+    // (task_runner.d:3425-3428,4176-4181). Only after pump() finds nothing
+    // queued does onTurnIdle transition the parent to alive
+    // (tools/backend.d:2076-2079).
+    await client.waitForTurnIdle(parent, (t) => t.status === "alive");
     // master resume.spec.ts:656
     await expect(view.locator(".message.assistant-message")).toHaveCount(2);
   },
