@@ -1,4 +1,4 @@
-import { existsSync, rmSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import {
   test,
   expect,
@@ -138,20 +138,74 @@ test("kill stops codex background command before delayed side effect", { tag: "@
 
   await enterSession(page);
 
-  const marker = `/tmp/cydo-codex-kill-marker-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`;
+  const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const marker = `/tmp/cydo-codex-kill-marker-${suffix}.txt`;
+  const release = `/tmp/cydo-codex-kill-release-${suffix}.txt`;
+  const pidfile = `/tmp/cydo-codex-kill-pid-${suffix}.txt`;
   rmSync(marker, { force: true });
+  rmSync(release, { force: true });
+  rmSync(pidfile, { force: true });
 
-  await sendMessage(
-    page,
-    `run background command sh -c "sleep 6; touch ${marker}"`,
-  );
+  try {
+    // Single-quote the inner sh script so $$ is expanded by the inner writer
+    // shell (not Codex's outer wrapper shell), and exec touch so the same PID
+    // performs the side effect.
+    await sendMessage(
+      page,
+      `run background command sh -c 'echo $$ > ${pidfile}; while [ ! -e ${release} ]; do sleep 0.1; done; exec touch ${marker}'`,
+    );
 
-  await expect(page.locator(".tool-call")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
+    await expect(page.locator(".tool-call")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
 
-  await killSession(page, agentType);
-  await page.waitForTimeout(8_000);
-  expect(existsSync(marker)).toBe(false);
-  rmSync(marker, { force: true });
+    // Wait for the inner writer shell to publish its own PID and confirm it is
+    // indeed the inner shell (its cmdline contains the release path).
+    let writerPid = 0;
+    await expect
+      .poll(() => {
+        if (!existsSync(pidfile)) return 0;
+        const text = readFileSync(pidfile, "utf8");
+        if (!/^\d+\n$/.test(text)) return 0;
+        writerPid = Number(text.trim());
+        return writerPid;
+      })
+      .toBeGreaterThan(0);
+    expect(
+      readFileSync(`/proc/${writerPid}/cmdline`, "utf8"),
+      "pidfile must identify the inner writer shell",
+    ).toContain(release);
+
+    await killSession(page, agentType);
+    // Release the hold so any surviving writer runs `exec touch` and exits
+    // promptly instead of hanging until hangTimeout.
+    writeFileSync(release, "");
+    await expect.poll(() => isProcessAlive(writerPid)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  } finally {
+    rmSync(pidfile, { force: true });
+    rmSync(release, { force: true });
+    rmSync(marker, { force: true });
+  }
 });
+
+function procState(pid: number): string | null {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return null;
+    throw error;
+  }
+  const rparen = stat.lastIndexOf(")");
+  if (rparen === -1 || rparen + 2 >= stat.length) {
+    throw new Error(`Malformed /proc/${pid}/stat: ${JSON.stringify(stat)}`);
+  }
+  return stat[rparen + 2]!;
+}
+
+function isProcessAlive(pid: number): boolean {
+  const state = procState(pid);
+  return state !== null && state !== "Z" && state !== "X";
+}
