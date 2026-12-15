@@ -22,6 +22,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : as;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.queue : popFrontClearing;
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
@@ -483,7 +484,7 @@ class HistoryEventPipeline
 				else if (continuationFailure is null)
 					continuationFailure = failure;
 			}
-			queue.pending = queue.pending[1 .. $];
+			popFrontClearing(queue.pending);
 		}
 		if (continuationFailure !is null)
 			throw continuationFailure;
@@ -6819,4 +6820,25 @@ unittest
 	auto nested = jsonParse!TurnStopEvent(historyEvent(fixture.task.history[1]));
 	assert(root.uuid == "root-reply" && root.history_boundary == result.turnBoundary);
 	assert(nested.parent_tool_use_id == "tool" && !nested.history_boundary.anchor.length);
+}
+
+@("HistoryQueue clears dequeued entries from its backing array while paused on a later load")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture;
+	int ran;
+	f.pipeline.whenHistoryLoaded(f.tid, () {
+		ran++;
+		f.task.history.reset(Watermark.driverServed());
+	});
+	f.pipeline.whenHistoryLoaded(f.tid, () { ran++; });
+	auto backing = f.pipeline.historyQueues_[f.tid].pending;
+	assert(backing.length == 2 && backing[0].continuation !is null && backing[1].continuation !is null);
+
+	f.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+
+	assert(ran == 1 && f.reads.length == 2);
+	assert(f.pipeline.historyQueues_[f.tid].pending.length == 1);
+	assert(backing[0] == typeof(backing[0]).init);
 }

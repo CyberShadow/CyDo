@@ -23,6 +23,7 @@ import std.datetime : Clock;
 import std.logger : tracef;
 
 import cydo.foundation.json : toJson;
+import cydo.foundation.queue : removeAtClearing;
 import ae.utils.time.types : AbsTime;
 
 import cydo.mcp : ToolCallCancellation;
@@ -210,7 +211,6 @@ final class LiveToolCalls
 
 	void settle(LiveToolCall call)
 	{
-		import std.algorithm.mutation : remove;
 		import std.algorithm.searching : countUntil;
 
 		assert(!call.settled_);
@@ -219,7 +219,7 @@ final class LiveToolCalls
 		{
 			auto index = session.admitted.countUntil(call);
 			assert(index >= 0);
-			session.admitted = session.admitted.remove(index);
+			removeAtClearing(session.admitted, cast(size_t) index);
 			call.session_ = null;
 		}
 	}

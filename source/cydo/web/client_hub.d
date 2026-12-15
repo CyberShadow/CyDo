@@ -3,7 +3,6 @@ module cydo.web.client_hub;
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
 version (unittest) import ae.net.asockets : DisconnectType;
 
-import std.algorithm : remove;
 import std.string : representation;
 import std.typecons : Nullable;
 
@@ -43,7 +42,13 @@ class ClientHub
 
 	void remove(WebSocketAdapter ws)
 	{
-		clients = clients.remove!(c => c is ws);
+		import std.algorithm : countUntil;
+
+		auto index = clients.countUntil!(c => c is ws);
+		if (index >= 0)
+			clients = clients.length > 1
+				? clients[0 .. cast(size_t) index] ~ clients[cast(size_t) index + 1 .. $]
+				: null;
 		if (auto subs = ws in clientSubscriptions)
 			foreach (tid, ref entry; *subs)
 				deactivate(tid, entry);
@@ -299,4 +304,26 @@ unittest
 	assert(ended == [7]);
 	hub.forgetTask(7);
 	assert(ended == [7]);
+}
+
+@("Disconnecting the first client during broadcast still delivers once to the survivor")
+unittest
+{
+	auto hub = new ClientHub;
+	TestWebSocket first;
+	first = new TestWebSocket((string) {
+		first.disconnect("broken pipe", DisconnectType.error);
+	});
+	first.handleDisconnect = (string, DisconnectType) { hub.remove(first); };
+	auto survivor = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	scope (exit) survivor.disconnectIfConnected("test complete", DisconnectType.requested);
+	hub.add(first);
+	hub.add(survivor);
+	auto before = hub.clients;
+
+	hub.broadcast(`{"type":"ping"}`);
+	assert(survivor.sent == [`{"type":"ping"}`]);
+	assert(hub.snapshotClients() == [survivor]);
+	assert(hub.clients.ptr !is before.ptr);
 }

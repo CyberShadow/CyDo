@@ -1,3 +1,3 @@
-Release memory from dequeued task, session, and image-conversion entries
+Release memory from removed task, session, permission, and converter queue entries
 
-Dequeuing entries from internal task wake queues, agent session queues, and the HEIC converter queue previously left references in the backing array until reallocation, keeping large message payloads and uploaded image bytes alive after sends completed. Dequeued slots are now cleared immediately so memory is freed sooner.
+Removing entries from internal task wake queues, permission prompt queues, history queues, agent session queues, and the HEIC converter queue previously left references in array backing blocks until reallocation, keeping large message payloads, tool inputs, process handles, and uploaded image bytes alive after operations completed. Vacated slots are now cleared immediately so memory is freed sooner.

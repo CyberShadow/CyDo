@@ -1,6 +1,7 @@
 module cydo.workflow.workspace.tree_turns;
 
 import ae.utils.promise : Promise, resolve;
+import cydo.foundation.queue : popFrontClearing;
 
 package(cydo):
 
@@ -34,8 +35,7 @@ final class TreeTurns
 			waiting_.remove(rootTid);
 		else
 		{
-			auto next = (*queue)[0];
-			*queue = (*queue)[1 .. $];
+			auto next = popFrontClearing(*queue);
 			next.fulfill();
 		}
 	}

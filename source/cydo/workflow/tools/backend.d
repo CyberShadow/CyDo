@@ -20,6 +20,7 @@ import std.typecons : Nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.queue : popFrontClearing, removeAtClearing, removeIfClearing;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
@@ -948,7 +949,6 @@ public:
 	Promise!McpResult handleBash(string callerTid, string command)
 	{
 		import std.conv : to;
-		import std.algorithm : remove;
 
 		int tid;
 		try
@@ -980,7 +980,7 @@ public:
 
 		auto promise = new Promise!McpResult;
 		terminal.onExit = () {
-			activeTerminals_ = activeTerminals_.remove!(t => t is terminal);
+			removeIfClearing!(t => t is terminal)(activeTerminals_);
 			auto output = terminal.output();
 			promise.fulfill(McpResult(output, terminal.exitCode() != 0));
 		};
@@ -1026,7 +1026,7 @@ public:
 		scope string delegate() passwdShell)
 	{
 		import core.time : seconds;
-		import std.algorithm : canFind, remove;
+		import std.algorithm : canFind;
 		import std.conv : to;
 		import std.file : exists, isDir;
 		import std.path : isAbsolute;
@@ -1116,7 +1116,7 @@ public:
 			}
 			activeTerminals_ ~= terminal;
 			terminal.onExit = () {
-				activeTerminals_ = activeTerminals_.remove!(t => t is terminal);
+				removeIfClearing!(t => t is terminal)(activeTerminals_);
 				if (settled)
 					return;
 				timer.cancel();
@@ -1654,8 +1654,7 @@ public:
 				settleHead(tid, decision);
 			else
 			{
-				import std.algorithm.mutation : remove;
-				*queue = (*queue).remove(index);
+				removeAtClearing(*queue, index);
 				entry.promise.fulfill(decision);
 			}
 			return;
@@ -1904,8 +1903,7 @@ public:
 	{
 		cancelPermissionPromptTimeout(tid);
 		auto queue = tid in permissionPromptQueues_;
-		auto promise = (*queue)[0].promise;
-		*queue = (*queue)[1 .. $];
+		auto promise = popFrontClearing(*queue).promise;
 		if ((*queue).length > 0)
 			showHead(tid);
 		else
@@ -14743,4 +14741,33 @@ unittest
 	drainNextTicks();
 	assertCancelled(rebuilt);
 	assert(restored.wakeCalls == 0 && restored.sentTids.length == 0);
+}
+
+@("Permission prompt queue clears dequeued and cancelled entries from its backing array")
+unittest
+{
+	import core.time : Duration;
+
+	auto scratch = TestDir("cydo-perm-queue-clear-");
+	auto f = new BatchInvariantFixture(scratch.path);
+	enum tid = 1;
+	f.tasks[tid] = TaskData(tid, "default", scratch.path);
+	f.tasks[tid].status = TaskStatus.active;
+	auto b = f.makeBackend();
+
+	b.promptUserForPermission(tid, PermissionPrompt("tool-1", "Bash", JSONFragment(`{"cmd":"large"}`)), Duration.zero).ignoreResult();
+	b.promptUserForPermission(tid, PermissionPrompt("tool-2", "Bash", JSONFragment(`{"cmd":"second"}`)), Duration.zero).ignoreResult();
+	b.promptUserForPermission(tid, PermissionPrompt("tool-3", "Bash", JSONFragment(`{"cmd":"third"}`)), Duration.zero).ignoreResult();
+
+	auto backing = b.permissionPromptQueues_[tid];
+	assert(backing.length == 3 && backing[0].promise !is null && backing[2].promise !is null);
+
+	b.withdrawToolPermissionPrompt(tid, "tool-3");
+	assert(b.permissionPromptQueues_[tid].length == 2);
+	assert(backing[2] == typeof(backing[2]).init);
+
+	b.settleHead(tid, PermissionDecision(true));
+	assert(b.permissionPromptQueues_[tid].length == 1
+		&& b.permissionPromptQueues_[tid][0].prompt.toolUseId == "tool-2");
+	assert(backing[0] == typeof(backing[0]).init);
 }
