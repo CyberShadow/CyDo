@@ -688,6 +688,7 @@ unittest
 			receive(null, false);
 			task.ending = true;
 			session.end(EndMode.finishTurn);
+			eof();
 			break;
 		case Scenario.ack:
 			receive(null, true);

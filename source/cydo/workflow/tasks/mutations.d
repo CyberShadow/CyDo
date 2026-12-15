@@ -964,7 +964,7 @@ private:
 		return NativeHistoryOwner(
 			(void delegate(AgentSession) ready, void delegate(Exception) failed)
 				=> operation.routeReady.then((CodexSession owner) { ready(owner); }, failed),
-			() { operation.closeStdin(); }, null, operation);
+			() { operation.closeStdin(); }, operation.closed, operation);
 	}
 
 	private static NativeHistoryOwner openCopilotHistoryOwner(TaskMutationService service,
@@ -1044,7 +1044,8 @@ private:
 
 	void beginNativeHistoryFork(MutationReplySocket ws, int tid, HistoryAccess source,
 		HistoryBoundary boundary, string prompt, const(NativeHistoryMutation)* mutation, AgentSession forkOwner,
-		void delegate() closeOwner, HistoryOperationLaunchContext destination, void delegate() release)
+		void delegate() closeOwner, HistoryOperationLaunchContext destination, void delegate() release,
+		Promise!void closeSettled = null)
 	{
 		NativeHistoryChildSpec childSpec;
 		childSpec.titleSuffix = " (fork)";
@@ -1062,6 +1063,8 @@ private:
 				host_.broadcastTaskUpdate(childTid);
 				host_.broadcastFocusHint(tid, childTid);
 			},
+			null,
+			closeSettled,
 		);
 	}
 
@@ -1084,7 +1087,8 @@ private:
 		HistoryAccess source, HistoryBoundary boundary, const(NativeHistoryMutation)* mutation,
 		AgentSession forkOwner, void delegate() closeOwner,
 		NativeHistoryChildSpec childSpec, HistoryOperationLaunchContext destination,
-		NativeHistoryChildMaterialized onMaterialized, void delegate(Exception) onFailure = null)
+		NativeHistoryChildMaterialized onMaterialized, void delegate(Exception) onFailure = null,
+		Promise!void closeSettled = null)
 	{
 		import std.datetime : Clock;
 
@@ -1119,13 +1123,21 @@ private:
 			if (settled)
 				return;
 			settled = true;
-			scope (exit) reportNativeOperationFailure(ws, tid,
-				childSpec.failurePrefix ~ ": " ~ message, onFailure);
 			try
 				cleanupFailure();
 			catch (Exception e)
 				if (onFailure !is null)
 					message ~= "; child cleanup failed: " ~ e.msg;
+			void finishFailure()
+			{
+				reportNativeOperationFailure(ws, tid,
+					childSpec.failurePrefix ~ ": " ~ message, onFailure);
+			}
+			if (closeSettled is null)
+				finishFailure();
+			else
+				closeSettled.then(&finishFailure, (Exception) => finishFailure())
+					.except(&failFastNativeUndo).ignoreResult();
 		}
 
 		auto td = host_.getTask(tid);
@@ -1133,8 +1145,13 @@ private:
 		{
 			if (onFailure)
 				fail("Task not found");
-			else if (closeOwner)
-				closeOwner();
+			else
+			{
+				if (closeOwner)
+					closeOwner();
+				if (closeSettled)
+					closeSettled.ignoreResult();
+			}
 			return;
 		}
 		assert(forkOwner !is null || mutation.coldFork !is null,
@@ -1226,7 +1243,19 @@ private:
 					if (closeOwner)
 						closeOwner();
 					settled = true;
-					onMaterialized(childTid, sourceWorkspace, sourceProjectPath);
+					void finishMaterialized()
+					{
+						try
+							onMaterialized(childTid, sourceWorkspace, sourceProjectPath);
+						catch (Exception e)
+							reportNativeOperationFailure(ws, tid,
+								childSpec.failurePrefix ~ ": " ~ e.msg, onFailure);
+					}
+					if (closeSettled is null)
+						finishMaterialized();
+					else
+						closeSettled.then(&finishMaterialized, (Exception) => finishMaterialized())
+							.except(&failFastNativeUndo).ignoreResult();
 				}
 				catch (Exception e)
 				{
@@ -1258,7 +1287,7 @@ private:
 		childSpec.emptyTitle = "(pre-undo)";
 		childSpec.relationType = "undo-backup";
 		childSpec.failurePrefix = "Undo failed: pre-undo backup";
-		void materialize(AgentSession forkOwner, void delegate() closeOwner)
+		void materialize(AgentSession forkOwner, void delegate() closeOwner, Promise!void closeSettled)
 		{
 			materializeNativeHistoryChild(ws, tid, source, HistoryBoundary(null, HistoryBoundaryKind.agent_turn),
 				mutation, forkOwner, closeOwner, childSpec, destination,
@@ -1277,11 +1306,11 @@ private:
 					try continueUndo();
 					catch (Exception e)
 						onFailure(e);
-				}, onFailure);
+				}, onFailure, closeSettled);
 		}
 		if (owner !is null || mutation.coldFork !is null)
 		{
-			materialize(owner, null);
+			materialize(owner, null, null);
 			return;
 		}
 		withNativeHistoryOperation(ws, tid, source, sourceLaunch, mutation, childSpec.failurePrefix,
@@ -1292,7 +1321,7 @@ private:
 	/// it over once its route is ready. The receiver closes the operation.
 	void withNativeHistoryOperation(MutationReplySocket ws, int tid, HistoryAccess source,
 		NativeHistorySource sourceLaunch, const(NativeHistoryMutation)* mutation, string failurePrefix,
-		void delegate(AgentSession owner, void delegate() closeOwner) run,
+		void delegate(AgentSession owner, void delegate() closeOwner, Promise!void closeSettled) run,
 		void delegate(Exception) onFailure = null)
 	{
 		void fail(string message)
@@ -1312,10 +1341,14 @@ private:
 			return;
 		}
 		operation.whenReady((AgentSession owner) {
-			run(owner, operation.close);
+			run(owner, operation.close, operation.closeSettled);
 		}, null).except((Exception e) {
-			scope(exit) fail(e.msg);
 			operation.close();
+			if (operation.closeSettled is null)
+				fail(e.msg);
+			else
+				operation.closeSettled.then(() { fail(e.msg); }, (Exception) { fail(e.msg); })
+					.except(&failFastNativeUndo).ignoreResult();
 		}).ignoreResult();
 	}
 
@@ -1488,8 +1521,9 @@ private:
 				if (mutation.coldFork !is null)
 					return beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, null, null, destination, release);
 				withNativeHistoryOperation(ws, tid, source, sourceLaunch, mutation,
-					"Fork failed", (AgentSession owner, void delegate() closeOwner) {
-						beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, closeOwner, destination, release);
+					"Fork failed", (AgentSession owner, void delegate() closeOwner, Promise!void closeSettled) {
+						beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, closeOwner,
+							destination, release, closeSettled);
 					});
 			}
 			if (host_.sessionForTask(tid) is null)
@@ -5842,7 +5876,7 @@ unittest
 		{
 			service.withNativeHistoryOperation(MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); }),
 				tid, access, captured, AgentDriver.codex in TaskMutationService.nativeHistoryMutations,
-				"Fork failed", (AgentSession, void delegate()) { assert(0); });
+				"Fork failed", (AgentSession, void delegate(), Promise!void) { assert(0); });
 		}
 		auto configured = config.agents["codex"];
 		config.agents.remove("codex");
@@ -6683,4 +6717,95 @@ unittest
 	service.forkNativeHistory(MutationReplySocket((Data data) { reply = cast(string) data.toGC(); }),
 		tid, "before:prompt", access, AgentDriver.copilot in TaskMutationService.nativeHistoryMutations);
 	assert(jsonParse!ErrorMessage(reply).message == "Fork failed: Test child admission refusal");
+}
+
+@("Stopped Codex undo backup waits for its private source operation to close before continuing")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcResponse;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture, CodexForkSourceOwner;
+	import cydo.foundation.json : SerializedObject, jsonParse;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	alias SO = SerializedObject!(immutable char);
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	const tid = persistence.createTask("ws", "/project", "codex");
+	auto backupFixture = new CodexChildRouteFixture("source-thread");
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	auto access = HistoryAccess.driverServed(backupFixture.agent, profile, "source-thread");
+
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "ws", "/project");
+	tasks[tid].agentName = "codex";
+	tasks[tid].agentSessionId = "source-thread";
+	tasks[tid].title = "Original";
+	tasks[tid].status = TaskStatus.completed;
+
+	auto backupOp = new CodexForkSourceOperation(ProcessLaunch.init);
+	bool backupActive = true;
+	backupOp.activate(() { backupActive = false; }, null);
+	backupOp.attachOwner(new CodexForkSourceOwner(backupFixture.owner, "source-thread"));
+
+	bool continued, failed;
+	string[] replies;
+	TaskMutationServiceHost host;
+	host.persistence = () => &persistence;
+	host.getTask = (int id) => id in tasks;
+	host.putTask = (int id, TaskData td) { tasks[id] = move(td); };
+	host.deleteTask = (int id) { tasks.remove(id); };
+	host.setRelationType = (int, string) {};
+	host.setTitle = (int, string) {};
+	host.setAgentSessionId = (int, string) {};
+	host.makeProcessQueueSF = (int) => null;
+	host.emitTaskReload = (int, TaskReloadReason, string) {};
+	host.broadcastTaskCreated = (TaskCreatedMessage) {};
+	host.broadcastTaskUpdate = (int) {};
+	host.historySourceAgent = (const TaskData*) => testTaskAgent("codex", backupFixture.agent);
+	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
+		TaskSessionLaunch launch;
+		launch.processLaunch.nativeHistoryProfile = profile;
+		launch.sessionConfig.workDir = "/work";
+		return launch;
+	};
+	host.openCodexForkSourceOperation = (int value, const ref HistoryAccess source, NativeHistorySource) {
+		assert(value == tid && source.sessionId == "source-thread");
+		return backupOp;
+	};
+
+	auto service = makeTestTaskMutationService(host);
+	HistoryOperationLaunchContext destination;
+	destination.history.profile = profile;
+	service.backUpNativeHistory(
+		MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); }),
+		tid, access, AgentDriver.codex in TaskMutationService.nativeHistoryMutations,
+		null, destination, NativeHistorySource.init,
+		() {
+			assert(!backupActive, "continueUndo ran while backup fork source operation was still active");
+			continued = true;
+		},
+		(Exception) { failed = true; });
+	drainNextTicks();
+
+	// Complete the backup thread/fork and release the backup child thread.
+	JsonRpcResponse forkReply;
+	forkReply.result = jsonParse!SO(`{"thread":{"id":"backup-child"},"model":"model"}`);
+	backupFixture.connection.respond(backupFixture.connection.takeRequest("thread/fork"), forkReply);
+	drainNextTicks();
+	JsonRpcResponse unsubscribed;
+	unsubscribed.result = SO.from(["status": "unsubscribed"]);
+	backupFixture.connection.respond(backupFixture.connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	backupFixture.connection.receiveThreadClosed("backup-child");
+	drainNextTicks();
+
+	// Source owner unsubscribe was sent and server is retiring, but process has not exited yet.
+	backupFixture.connection.takeRequest("thread/unsubscribe");
+	assert(backupActive, "backup source operation must remain active until confirmed exit");
+	assert(!continued && !failed && replies.length == 0);
+
+	// Confirmed exit releases the backup source operation and only then invokes continueUndo.
+	backupFixture.server.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	assert(!backupActive && continued && !failed && replies.length == 0);
 }

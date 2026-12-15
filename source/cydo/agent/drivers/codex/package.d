@@ -48,6 +48,7 @@ import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
 public import cydo.agent.drivers.codex.process : AppServerProcess;
+import cydo.agent.drivers.codex.process : ThreadRelease;
 import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCodexPermissionsInstructionsText;
 public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
@@ -1685,11 +1686,12 @@ unittest
 	auto forkReplyBeforeDisconnect = connection.takeRequest("thread/fork");
 
 	operation.closeStdin();
-	assert(!owner.alive && !server.dead);
+	assert(owner.alive && !server.dead);
 	assert(!server.hasThreadRouteForTest("source-thread"));
 	auto sourceUnsubscribe = connection.takeRequest("thread/unsubscribe");
 	assert(parseJSON(toJson(sourceUnsubscribe.params))["threadId"].str == "source-thread");
 	connection.respond(sourceUnsubscribe, unsubscribed);
+	connection.receiveThreadClosed("source-thread");
 
 	connection.respond(lateForkRequest, threadResponse("late-child-thread"));
 	drainNextTicks();
@@ -2092,6 +2094,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	package void startThread(string method, string params, string resumeId, string workDir)
 	{
 		assert(alive_ && !closing_ && !startupOutstanding_ && threadId.length == 0);
+		assert(method != "thread/resume" || !server.hasPendingRelease(resumeId),
+			"Cannot resume a Codex thread that is still releasing on this app-server");
 		startupOutstanding_ = true;
 		void failed(Exception e)
 		{
@@ -2120,8 +2124,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 				enforce(result.thread.id.length > 0, method ~ " returned an empty thread id");
 				scope (exit)
 					if (threadId.length == 0)
-						if (auto release = server.releaseUnroutedThread(result.thread.id))
-							release.ignoreResult();
+						unroutedRelease_ = server.releaseUnroutedThread(result.thread.id);
 				enforce(resumeId.length == 0 || result.thread.id == resumeId,
 					"thread/resume returned a different thread id");
 				if (!closing_)
@@ -2129,7 +2132,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			}
 			catch (Exception e)
 				return failed(e);
-			if (closing_ && !server.dead)
+			if (closing_ && !server.dead && !drainingTree_)
 				finishClose(0);
 		}, &failed).ignoreResult();
 	}
@@ -3115,6 +3118,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	}
 
 	private bool drainingTree_;
+	private bool finishingClose_;
+	private Promise!ThreadRelease unroutedRelease_;
 
 	private void settleClosingTree()
 	{
@@ -3124,7 +3129,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private void closeThread()
 	{
-		if (!alive_ || server.dead || drainingTree_)
+		if (!alive_ || server.dead || drainingTree_ || finishingClose_)
 			return;
 		closing_ = true;
 		rejectQueuedMessages(new Exception("Codex session closed before accepting message submission"));
@@ -3176,15 +3181,33 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	}
 	private void finishClose(int status)
 	{
+		if (finishingClose_ || !alive_)
+			return;
+		finishingClose_ = true;
 		closeThreadWork("Codex session closed");
 		abandonPendingCorrection();
 		rejectRouteReadiness();
-		if (threadId.length > 0)
-			if (auto release = server.unregisterSession(threadId, &onServerExit))
-				release.ignoreResult();
+		auto release = threadId.length > 0
+			? server.unregisterSession(threadId, &onServerExit) : unroutedRelease_;
+		unroutedRelease_ = null;
 		if (ownerKind_ != RouteOwnerKind.child)
 			server.unregisterSessionByTid(tid, &onServerExit);
 		observedTurn_ = ObservedTurn.init;
+		if (release is null)
+			reportClose(status);
+		else
+			release.then((ThreadRelease released) {
+				if (released.cause == ThreadRelease.Cause.serverExit
+					|| (released.cause == ThreadRelease.Cause.shutdown
+						&& status == 0 && (released.status != 0 || !server.memoryKill.isNull)))
+					onServerExit(released.status);
+				else
+					reportClose(status);
+			}).ignoreResult();
+	}
+
+	private void reportClose(int status)
+	{
 		updateThreadIdle(() { alive_ = false; });
 		assert(ending_.begun);
 		auto cb = exitHandler_;
@@ -3313,7 +3336,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
-	private @property bool acceptsWork() const { return alive_ && (server is null || !server.dead); }
+	private @property bool acceptsWork() const { return alive_ && !closing_ && (server is null || !server.dead); }
 	@property bool alive() { return alive_; }
 	private InputStateObserver inputStateObserver_;
 	@property InputState inputState()
@@ -3755,6 +3778,11 @@ version (unittest) package(cydo) final class TestCodexConnection : IConnection
 		sentMessages ~= cast(string) message;
 	}
 	alias send = IConnection.send;
+
+	void receiveThreadClosed(string threadId)
+	{
+		receiveNotification(`{"method":"thread/closed","params":` ~ toJson(ThreadIdParams(threadId)) ~ "}");
+	}
 
 	JsonRpcRequest takeRequest(string expectedMethod)
 	{
@@ -5068,7 +5096,7 @@ unittest // A steer echo with the client message ID holds the completed turn unt
 version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
 {
 	import std.algorithm : canFind;
-	import cydo.foundation.testing : drainNextTicks;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto test = new TestCodexEchoOrder;
 	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
@@ -5083,6 +5111,8 @@ version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
 		test.connection.respond(test.request, test.success());
 	}
 	drainNextTicks();
+	test.server.confirmedExit(0);
+	drainNextTicksAndDueTimers();
 	assert(!test.connection.sentMessages.canFind!(message =>
 		message.canFind(`"method":"turn/start"`) || message.canFind(`"method":"turn/steer"`)),
 		"Codex sent a queued submission before close: " ~ toJson(test.connection.sentMessages));
@@ -5358,7 +5388,7 @@ unittest // A sink installed before release receives the entire held batch.
 
 unittest // The diagnostic callback can re-enter after the echo match.
 {
-	import cydo.foundation.testing : drainNextTicks;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import std.algorithm : canFind;
 
 	auto test = new TestCodexEchoOrder("turn/start", false);
@@ -5382,6 +5412,8 @@ unittest // The diagnostic callback can re-enter after the echo match.
 	test.connection.respond(test.request, test.success());
 	test.complete();
 	drainNextTicks();
+	test.server.confirmedExit(0);
+	drainNextTicksAndDueTimers();
 	assert(test.rejections.length == 0);
 	assert(test.order == ["diagnostic", "accepted", "echo", "Answer", "exit"],
 		toJson(test.order));
@@ -7302,11 +7334,15 @@ unittest
 			prematureExits ~= label ~ ": orphan route";
 		if (prematureExits.canFind(label))
 			return;
-		assert(!session.alive && exits.length == 1);
 		if (end == End.attachReply)
 		{
 			auto release = connection.takeRequest("thread/unsubscribe");
 			assert(jsonParse!ThreadUnsubscribeParams(toJson(release.params)).threadId == threadId);
+			assert(session.alive && exits.length == 0);
+			JsonRpcResponse notLoaded;
+			notLoaded.result = SO.from(["status": "notLoaded"]);
+			connection.respond(release, notLoaded);
+			drainNextTicks();
 			if (resumeId.length != 0)
 			{
 				auto next = cast(CodexSession) agent.createSession(1, resumeId, launch, config);
@@ -7315,6 +7351,7 @@ unittest
 				assert(next.alive && server.hasThreadRouteForTest(threadId));
 			}
 		}
+		assert(!session.alive && exits == [end == End.startupFailure ? 1 : 0]);
 		assert(connection.sentMessages.length == 0);
 		if (end != End.serverExit)
 		{
@@ -7705,12 +7742,16 @@ unittest
 		response.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"test-model"}`);
 		connection.respond(request, response);
 		drainNextTicksAndDueTimers();
-		if (action == AfterClose.kill)
+		assert(exits.length == 0 && session.alive && session.canKill);
+		if (action == AfterClose.reply)
 		{
-			assert(exits.length == 0);
-			server.confirmedExit(0);
+			connection.takeRequest("thread/unsubscribe");
+			connection.receiveThreadClosed("thread");
 			drainNextTicksAndDueTimers();
+			assert(exits.length == 0 && session.alive && session.canKill);
 		}
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
 		assert(exits == [0]);
 	}
 }
@@ -7804,6 +7845,8 @@ version (unittest) private void checkPooledCodexCloseOnHeldResult(string method,
 		test.complete();
 		test.connection.respond(test.request, test.success());
 	}
+	drainNextTicks();
+	test.connection.receiveThreadClosed("echo-order");
 	drainNextTicks();
 	assert(!test.server.dead);
 	assert(!test.connection.sentMessages.canFind!(msg => msg.canFind(`"method":"turn/start"`) || msg.canFind(`"method":"turn/steer"`)),
@@ -8436,6 +8479,8 @@ unittest
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
 	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
 	drainNextTicksAndDueTimers();
+	connection.receiveThreadClosed(detached.currentThreadId);
+	drainNextTicksAndDueTimers();
 	assert(!detached.alive && live.alive && !owner.dead);
 
 	struct RequestParams
@@ -8994,6 +9039,66 @@ SH", "test-codex", release]));
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(resumePending && exits == [137]);
+}
+
+version (linux)
+@("Codex preserves memoryKill attribution when OOM kills the app-server during clean shutdown")
+unittest
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+	import std.file : mkdir, write;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": "", "OPENAI_API_KEY": ""]);
+	auto scratch = TestDir("codex-shutdown-oom");
+	enum scopePath = "/run-app-server.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	auto events = dir ~ "/memory.events.local";
+	write(events, "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+		read -r request || exit 10
+		case "$request" in *'"method":"initialize"'*'"id":1'*) ;; *) exit 11 ;; esac
+		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+		read -r request || exit 12
+		case "$request" in *'"method":"thread/start"'*) ;; *) exit 13 ;; esac
+		printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"oom-thread"},"model":"test-model"}}'
+		read -r request || exit 14
+		case "$request" in *'"method":"thread/unsubscribe"'*) ;; *) exit 15 ;; esac
+		exit 137
+SH", "test-codex"]));
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+	agent.beginSession(server, session, 1, null, ProcessLaunch.init, SessionConfig.init);
+
+	server.startProcess(null);
+	auto child = __traits(getMember, server, "process");
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("Codex clean shutdown with memoryKill", &fixture.kill);
+	scope (exit) guard.cancel();
+	bool ended;
+	session.onRouteReady = {
+		attachMemoryScopeFixture(child, scratch.path, scopePath, {
+			write(events, "oom 1\noom_kill 1\n");
+			ended = true;
+			session.end(EndMode.finishTurn);
+		});
+	};
+	int[] exits;
+	Nullable!MemoryKill observedMemoryKill;
+	session.onExit = (int status) {
+		guard.cancel();
+		exits ~= status;
+		observedMemoryKill = session.memoryKill;
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(ended && exits == [137]);
+	assert(!observedMemoryKill.isNull && observedMemoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
 }
 
 version (linux) version (unittest)
@@ -9577,6 +9682,11 @@ unittest
 			}
 		}
 		drainNextTicksAndDueTimers();
+		if (scenario.stop == Stop.end || scenario.input == Input.closeOnAccept)
+		{
+			server.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+		}
 		assert(exits == [0] && order[$ - 1] == "exit");
 		assert(session.compaction_.isNull && !session.threadIdle);
 		foreach (ready; availability[beforeEnding .. $])
@@ -10737,15 +10847,20 @@ version (unittest) package(cydo) void completeCodexResourceTurnForTest(CodexSess
 		`{"method":"turn/completed","params":` ~ toJson(complete) ~ "}")).ignoreResult();
 }
 
-@("End closes a quiescent Codex tree synchronously")
+@("End unsubscribes a quiescent Codex tree synchronously and waits for closure")
 unittest
 {
+	import cydo.foundation.testing : drainNextTicks;
+
 	auto f = new CodexChildRouteFixture("owner");
 	auto keepAlive = f.reserveOperation();
 	scope (exit) keepAlive();
 	bool exited;
 	f.owner.onExit = (int) { exited = true; };
 	f.owner.end(EndMode.finishTurn);
+	assert(!exited && f.owner.alive && !f.hasThreadRoute("owner"));
+	f.connection.receiveThreadClosed("owner");
+	drainNextTicks();
 	assert(exited && !f.owner.alive);
 	f.connection.takeRequest("thread/unsubscribe");
 	assert(f.connection.sentMessages.length == 0);
@@ -10754,6 +10869,8 @@ unittest
 @("A late V2 result item cannot delay End after the owner turn completed")
 unittest
 {
+	import cydo.foundation.testing : drainNextTicks;
+
 	auto f = new CodexChildRouteFixture("owner");
 	auto keepAlive = f.reserveOperation();
 	scope (exit) keepAlive();
@@ -10770,6 +10887,8 @@ unittest
 	assert(!f.owner.observedTurn_.id.length && !f.owner.turnInProgress);
 
 	f.owner.end(EndMode.finishTurn);
+	f.connection.receiveThreadClosed("owner");
+	drainNextTicks();
 	assert(!f.owner.alive);
 	f.connection.takeRequest("thread/unsubscribe");
 	assert(f.connection.sentMessages.length == 0);
@@ -10806,6 +10925,8 @@ unittest
 
 	f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"child",`
 		~ `"turn":{"id":"child-turn","status":"completed"}}}`);
+	drainNextTicks();
+	f.connection.receiveThreadClosed("owner");
 	drainNextTicks();
 	assert(exited && !f.owner.alive && !f.hasThreadRoute("child"));
 	f.connection.takeRequest("thread/unsubscribe");
@@ -10852,6 +10973,8 @@ unittest
 		f.router.dispatch(codexWireRequest(
 			`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams(member, Turn(turn, "interrupted"))) ~ "}")).ignoreResult();
 		drainNextTicks();
+		f.connection.receiveThreadClosed("owner");
+		drainNextTicks();
 		assert(exited && !f.owner.alive && !f.hasThreadRoute("owner"));
 		assert(jsonParse!TurnResultEvent(f.output[member][$ - 1].translated).end_reason == "interrupted");
 		assert(f.server.state == AppServerProcess.State.ready);
@@ -10861,7 +10984,7 @@ unittest
 
 version (unittest) private void checkEndDuringCodexTurnStart(bool runningChild)
 {
-	import cydo.foundation.testing : drainNextTicks;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import cydo.protocol : ItemStartedEvent, TurnResultEvent;
 
 	auto f = new CodexChildRouteFixture("owner");
@@ -10963,13 +11086,20 @@ version (unittest) private void checkEndDuringCodexTurnStart(bool runningChild)
 		f.connection.respond(start, oneShotPoolResult(`{"turn":{"id":"root"}}`));
 		drainNextTicks();
 	}
-	assert(exited && !f.owner.alive && !f.hasThreadRoute("owner"));
+	assert(!exited && f.owner.alive && !f.hasThreadRoute("owner"));
+	if (runningChild)
+	{
+		assert(f.server.state == AppServerProcess.State.retiring);
+		f.server.confirmedExit(0);
+	}
+	else
+		f.connection.receiveThreadClosed("owner");
+	drainNextTicksAndDueTimers();
+	assert(exited && !f.owner.alive);
 	auto unsubscribe = f.connection.takeRequest("thread/unsubscribe");
 	assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "owner");
 	if (runningChild)
 	{
-		unsubscribe = f.connection.takeRequest("thread/unsubscribe");
-		assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "child");
 		assert(!f.hasThreadRoute("child"));
 	}
 	else
@@ -11024,6 +11154,8 @@ unittest
 	f.connection.respond(start, reply);
 	drainNextTicks();
 	assert(submission.acceptedCount == 0 && submission.rejectedCount == 1);
+	f.connection.receiveThreadClosed("owner");
+	drainNextTicks();
 	assert(!f.owner.alive && !f.hasThreadRoute("owner") && f.results("owner").length == 0);
 	f.connection.takeRequest("thread/unsubscribe");
 	assert(f.connection.sentMessages.length == 0);
@@ -11070,6 +11202,8 @@ unittest
 	f.connection.respond(request, reply);
 
 	f.status("child", "idle");
+	drainNextTicks();
+	f.connection.receiveThreadClosed("owner");
 	drainNextTicks();
 	assert(!f.owner.alive && f.server.state == AppServerProcess.State.ready);
 	f.connection.takeRequest("thread/unsubscribe");
@@ -11221,6 +11355,8 @@ unittest
 			drainNextTicks();
 		}
 		assert(outcome.acceptedCount == 1 && outcome.rejectedCount == 0);
+		f.connection.receiveThreadClosed("owner");
+		drainNextTicks();
 		assert(!f.owner.alive && !f.hasThreadRoute("owner"));
 		assert(f.output["owner"][$ - 1].turnBoundary.anchor.length == 0);
 		f.connection.takeRequest("thread/unsubscribe");
@@ -11253,6 +11389,8 @@ unittest
 	assert(f.output["owner"].length == outputCount && f.connection.sentMessages.length == 0);
 
 	replayCodexCompletion(f, "owner", "B");
+	drainNextTicks();
+	f.connection.receiveThreadClosed("owner");
 	drainNextTicks();
 	assert(!f.owner.alive && !f.hasThreadRoute("owner"));
 	assert(f.output["owner"][$ - 1].turnBoundary.anchor.length == 0);
@@ -11289,6 +11427,8 @@ unittest
 	f.status("owner", "idle");
 	replayCodexCompletion(f, "owner", "root", "completed");
 	f.owner.end(EndMode.finishTurn);
+	drainNextTicks();
+	f.connection.receiveThreadClosed("owner");
 	drainNextTicks();
 	assert(!f.owner.alive && !f.hasThreadRoute("owner") && f.hasThreadRoute("title"));
 	f.connection.takeRequest("thread/unsubscribe");
@@ -11757,6 +11897,8 @@ unittest
 			drainNextTicks();
 		}
 		assert(outcome.acceptedCount == 1 && outcome.rejectedCount == 0);
+		f.connection.receiveThreadClosed("owner");
+		drainNextTicks();
 		assert(!f.owner.alive && !f.hasThreadRoute("owner"));
 		f.connection.takeRequest("thread/unsubscribe");
 		assert(f.connection.sentMessages.length == 0);
@@ -11790,4 +11932,260 @@ unittest
 	assert(turnId == "turn-id");
 	assert(GC.addrOf(turnId.ptr) !is dispatchedBlock, "Codex turn ID aliases the codec parse buffer");
 	assert(GC.addrOf(turnId.ptr) !is frameBlock, "Codex turn ID aliases the JSON-RPC frame");
+}
+
+@("Retiring Codex session stays killable, propagates non-zero shutdown status, and handles Kill/terminate")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	enum Stop { plainClean, plainCrash, plainStartError, kill, terminate }
+	foreach (stop; [Stop.plainClean, Stop.plainCrash, Stop.plainStartError, Stop.kill, Stop.terminate])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		int[] exits;
+		f.owner.onExit = (int status) { exits ~= status; };
+		if (stop == Stop.plainStartError)
+			f.owner.threadStartError_ = new Exception("synthetic start error");
+
+		f.owner.end(EndMode.finishTurn);
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		JsonRpcResponse ack;
+		ack.result = SO.from(["status": "unsubscribed"]);
+		f.connection.respond(unsub, ack);
+		assert(f.server.state == AppServerProcess.State.retiring);
+		f.connection.receiveThreadClosed("owner");
+		drainNextTicks();
+		assert(f.owner.alive && f.owner.canKill && exits.length == 0);
+
+		final switch (stop)
+		{
+		case Stop.plainClean:
+			f.server.confirmedExit(0);
+			f.server.confirmedExit(99);
+			drainNextTicksAndDueTimers();
+			assert(exits == [0]);
+			break;
+		case Stop.plainCrash:
+			f.server.confirmedExit(137);
+			f.server.confirmedExit(99);
+			drainNextTicksAndDueTimers();
+			assert(exits == [137]);
+			break;
+		case Stop.plainStartError:
+			f.server.confirmedExit(0);
+			f.server.confirmedExit(99);
+			drainNextTicksAndDueTimers();
+			assert(exits == [1]);
+			break;
+		case Stop.kill:
+			assert(f.owner.kill());
+			f.server.confirmedExit(137);
+			f.server.confirmedExit(99);
+			drainNextTicksAndDueTimers();
+			assert(exits == [137]);
+			break;
+		case Stop.terminate:
+			f.owner.end(EndMode.terminate);
+			f.server.confirmedExit(143);
+			f.server.confirmedExit(99);
+			drainNextTicksAndDueTimers();
+			assert(exits == [143]);
+			break;
+		}
+		assert(!f.owner.alive && !f.owner.canKill);
+	}
+}
+
+@("Kept-alive Codex session waits for thread/closed, notLoaded, or mid-wait server retirement")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	// Case 1: thread/closed on kept-alive server.
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		int[] exits;
+		f.owner.onExit = (int status) { exits ~= status; };
+		f.owner.end(EndMode.finishTurn);
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		JsonRpcResponse ack;
+		ack.result = SO.from(["status": "unsubscribed"]);
+		f.connection.respond(unsub, ack);
+		drainNextTicks();
+		assert(f.owner.alive && exits.length == 0 && f.server.state == AppServerProcess.State.ready);
+		f.connection.receiveThreadClosed("owner");
+		drainNextTicks();
+		assert(!f.owner.alive && exits == [0] && f.server.state == AppServerProcess.State.ready);
+	}
+
+	// Case 2: notLoaded reply on kept-alive server.
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		int[] exits;
+		f.owner.onExit = (int status) { exits ~= status; };
+		f.owner.end(EndMode.finishTurn);
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		JsonRpcResponse notLoaded;
+		notLoaded.result = SO.from(["status": "notLoaded"]);
+		f.connection.respond(unsub, notLoaded);
+		drainNextTicks();
+		assert(!f.owner.alive && exits == [0] && f.server.state == AppServerProcess.State.ready);
+	}
+
+	// Case 3: cancelling last operation reservation mid-wait retires the server.
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		int[] exits;
+		f.owner.onExit = (int status) { exits ~= status; };
+		f.owner.end(EndMode.finishTurn);
+		f.connection.takeRequest("thread/unsubscribe");
+		drainNextTicks();
+		assert(f.owner.alive && exits.length == 0 && f.server.state == AppServerProcess.State.ready);
+		keepAlive();
+		assert(f.server.state == AppServerProcess.State.retiring);
+		f.server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(!f.owner.alive && exits == [0]);
+	}
+}
+
+@("Closing Codex session rejects forkSession during drainingTree_ and release, and guards same-server re-resume")
+unittest
+{
+	import std.exception : assertThrown, collectException;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile.driver = f.agent.driver;
+	SessionConfig config;
+	config.workDir = "/tmp";
+
+	// Start an active turn so End enters drainingTree_.
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/started","params":{"threadId":"owner","turn":{"id":"turn-1","rootTurnId":"turn-1","status":"inProgress"}}}`))
+		.ignoreResult();
+	drainNextTicks();
+	f.owner.end(EndMode.finishTurn);
+	assert(f.owner.drainingTree_ && f.owner.alive && !f.owner.acceptsWork);
+	auto err = collectException(f.agent.forkSession(f.owner, 2, "owner", null,
+		HistoryBoundaryKind.agent_turn, launch, config));
+	assert(err !is null && err.msg == "Codex native fork requires a live parent session",
+		err is null ? "expected exception" : err.msg);
+
+	// Complete the turn so End enters the release phase.
+	f.router.dispatch(codexWireRequest(
+		`{"method":"turn/completed","params":` ~ toJson(TurnCompletedParams("owner", Turn("turn-1", "completed"))) ~ "}"))
+		.ignoreResult();
+	drainNextTicks();
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.owner.finishingClose_ && f.owner.alive && !f.owner.acceptsWork);
+	err = collectException(f.agent.forkSession(f.owner, 2, "owner", null,
+		HistoryBoundaryKind.agent_turn, launch, config));
+	assert(err !is null && err.msg == "Codex native fork requires a live parent session",
+		err is null ? "expected exception" : err.msg);
+
+	// Same-server re-resume while the thread has a pending release fails the assertion.
+	auto replacement = f.agent.makeSession(f.server, 1, config, RouteOwnerKind.task);
+	assertThrown!AssertError(replacement.startThread("thread/resume", `{"threadId":"owner"}`, "owner", "/tmp"));
+	f.server.unregisterSessionByTid(1, &replacement.onServerExit);
+
+	f.connection.receiveThreadClosed("owner");
+	drainNextTicks();
+	assert(!f.owner.alive);
+}
+
+@("CodexForkSourceOwner.onClosed fires only after thread release or confirmed exit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	// Kept-alive server: waits for thread/closed.
+	{
+		auto f = new CodexChildRouteFixture("source-thread");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		auto sourceOwner = new CodexForkSourceOwner(f.owner, "source-thread");
+		sourceOwner.routeReady.ignoreResult();
+		bool closed;
+		sourceOwner.onClosed = { closed = true; };
+		sourceOwner.closeStdin();
+		auto unsub = f.connection.takeRequest("thread/unsubscribe");
+		JsonRpcResponse ack;
+		ack.result = SO.from(["status": "unsubscribed"]);
+		f.connection.respond(unsub, ack);
+		drainNextTicks();
+		assert(!closed && f.owner.alive);
+		f.connection.receiveThreadClosed("source-thread");
+		drainNextTicks();
+		assert(closed && !f.owner.alive);
+	}
+
+	// Retiring server: waits for confirmedExit.
+	{
+		auto f = new CodexChildRouteFixture("source-thread");
+		auto sourceOwner = new CodexForkSourceOwner(f.owner, "source-thread");
+		sourceOwner.routeReady.ignoreResult();
+		bool closed;
+		sourceOwner.onClosed = { closed = true; };
+		sourceOwner.closeStdin();
+		f.connection.takeRequest("thread/unsubscribe");
+		f.connection.receiveThreadClosed("source-thread");
+		drainNextTicks();
+		assert(!closed && f.owner.alive);
+		f.server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(closed && !f.owner.alive);
+	}
+}
+
+@("Ending a Codex session from a startup callback waits for thread/closed and exits once")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto opTid = server.reserveOperationRouteTid();
+	scope (exit) server.cancelOperationRouteReservation(opTid);
+
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+	session.onLiveTurn = (string) {};
+	int[] exits;
+	session.onExit = (int status) { exits ~= status; };
+	bool callbackRan;
+	session.onNativeSessionStarted = (string id) {
+		assert(id == "cb-thread");
+		callbackRan = true;
+		session.end(EndMode.finishTurn);
+	};
+
+	agent.beginSession(server, session, 1, null, ProcessLaunch.init, SessionConfig.init);
+	drainNextTicks();
+	auto startReq = connection.takeRequest("thread/start");
+	JsonRpcResponse startResp;
+	startResp.result = jsonParse!SO(`{"thread":{"id":"cb-thread"},"model":"test-model"}`);
+	connection.respond(startReq, startResp);
+	drainNextTicks();
+
+	assert(callbackRan);
+	auto unsub = connection.takeRequest("thread/unsubscribe");
+	assert(jsonParse!ThreadUnsubscribeParams(toJson(unsub.params)).threadId == "cb-thread");
+	assert(session.alive && exits.length == 0,
+		"session must stay alive waiting for thread/closed after ending in startup callback");
+
+	connection.receiveThreadClosed("cb-thread");
+	drainNextTicks();
+	assert(!session.alive && exits == [0]);
 }

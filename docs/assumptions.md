@@ -78,6 +78,16 @@ prompt-template expansion of a CyDo-sent message, and extension `input`
 hooks that transform it, are unsupported. The driver ends the session with
 an explanatory error when it sees one.
 
+## Codex
+
+- **Thread release happens before `thread/closed`.** Codex releases a
+  thread's writer lock before emitting `thread/closed`.
+- **App-server exit releases all locks.** Once `codex app-server` exits, all
+  writer locks held by that process are free.
+- **Omitted `thread/closed` waits for process exit.** Codex may omit
+  `thread/closed` when an unload fails; CyDo waits for app-server exit
+  rather than timing out.
+
 ## Must be handled
 
 - Arbitrary delay between the agent writing/emitting and CyDo consuming stdout

@@ -1978,18 +1978,20 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 		assert(f.connection.sentMessages.length == 0);
 	else
 	{
+		auto expected = path == CodexChildTeardown.close
+			? ["child", "owner"] : ["child", "grandchild", "owner"];
 		string[] released;
-		foreach (i; 0 .. 3)
+		foreach (id; expected)
 		{
 			auto request = f.connection.takeRequest("thread/unsubscribe");
 			released ~= jsonParse!ThreadUnsubscribeParams(toJson(request.params)).threadId;
 		}
-		assert(released.sort().release == ["child", "grandchild", "owner"]);
+		assert(released.sort().release == expected);
 		assert(f.connection.sentMessages.length == 0);
 	}
 }
 
-@("Closing an owner unsubscribes its child and grandchild before shutdown")
+@("Closing an owner reaps any remaining child routes")
 unittest
 {
 	checkCodexChildRouteTeardown(CodexChildTeardown.close);

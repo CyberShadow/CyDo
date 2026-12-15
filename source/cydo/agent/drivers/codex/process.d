@@ -966,7 +966,7 @@ class AppServerProcess : NativeRunHost
 
 	private void shutdownIfUnrouted()
 	{
-		if (sessions.length == 0 && sessionsByTid.length == 0
+		if (sessionsByTid.length == 0
 			&& operationRouteReservations_.length == 0)
 			shutdown();
 	}
@@ -1716,4 +1716,39 @@ unittest
 		drainNextTicksAndDueTimers();
 		assert(settled == [ThreadRelease(ThreadRelease.Cause.serverExit, 143)]);
 	}
+}
+
+@("AppServerProcess retires when only child thread routes remain")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	CodexSessionRouteTarget ownerRoute;
+	ownerRoute.onServerExit = (int) {};
+	int[] childExits;
+	CodexSessionRouteTarget childRoute;
+	childRoute.onServerExit = (int status) { childExits ~= status; };
+
+	server.registerSessionByTid(1, ownerRoute);
+	server.registerSession("owner-thread", ownerRoute);
+	server.registerSession("child-thread", childRoute);
+	auto opTid = server.reserveOperationRouteTid();
+
+	// Unregistering the owner task route leaves the operation reservation keeping it ready.
+	auto release = server.unregisterSession("owner-thread", ownerRoute.onServerExit);
+	assert(release !is null);
+	release.ignoreResult();
+	server.unregisterSessionByTid(1, ownerRoute.onServerExit);
+	assert(server.state == AppServerProcess.State.ready);
+	assert(server.hasThreadRouteForTest("child-thread"));
+
+	// Cancelling the last operation reservation retires the server even though child-thread is still routed.
+	server.cancelOperationRouteReservation(opTid);
+	assert(server.state == AppServerProcess.State.retiring);
+	server.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	assert(childExits == [0]);
 }

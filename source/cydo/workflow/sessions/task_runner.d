@@ -638,6 +638,7 @@ private:
 	string driverName_;
 	void delegate() releasedHandler_;
 	void delegate() closingHandler_;
+	Promise!void closed_;
 	bool closedByUser_;
 
 protected:
@@ -657,6 +658,12 @@ protected:
 		launchSandbox.cleanup(launch_.sandbox);
 		if (releasedHandler_)
 			releasedHandler_();
+		if (closed_ !is null)
+		{
+			auto p = closed_;
+			closed_ = null;
+			p.fulfill();
+		}
 	}
 
 public:
@@ -685,6 +692,15 @@ public:
 	{
 		closedByUser_ = true;
 		closeStdin();
+	}
+
+	@property Promise!void closed()
+	{
+		if (released_)
+			return resolve();
+		if (closed_ is null)
+			closed_ = new Promise!void;
+		return closed_;
 	}
 
 	@property abstract bool acceptsClose() const;

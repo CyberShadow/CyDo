@@ -1977,6 +1977,7 @@ unittest
 	assert(f.hasThreadRoute(child.id));
 	auto finishOneShot = f.reserveOperation();
 	f.owner.end(EndMode.finishTurn);
+	f.connection.receiveThreadClosed(ownerThread);
 	drainNextTicksAndDueTimers();
 	assert(!f.hasThreadRoute(child.id) && f.server.state == AppServerProcess.State.ready);
 
