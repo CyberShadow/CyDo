@@ -51,10 +51,9 @@ agents:
     const ownerTid = await client.createTask(
       agentType,
       "spawn child reply with child-wire-probe",
-      undefined,
       "blank",
     );
-    await client.waitForTurnIdle(ownerTid, undefined, (task) =>
+    await client.waitForTurnIdle(ownerTid, (task) =>
       task.messages.some((message) => message.type === "result"),
     );
     const owner = client.tasks.get(ownerTid);
@@ -81,7 +80,6 @@ agents:
     assert.ok(childTid !== null);
     await client.waitForTurnIdle(
       childTid,
-      undefined,
       (task) => task.messages.some((message) => message.type === "result"),
     );
     const childIdle = client.tasks.get(childTid);

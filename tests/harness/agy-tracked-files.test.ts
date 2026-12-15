@@ -25,7 +25,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const command = "printf %s default-policy-ok";
     const tid = await client.createTask(agentType, `run command ${command}`);
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((message) => message.type === "result"),
     );
     const task = client.tasks.get(tid)!;
@@ -98,7 +98,6 @@ workspaces:
       turns++;
       await client.waitForTurnIdle(
         tid,
-        undefined,
         (task) =>
           task.messages.filter((m) => m.type === "result").length === turns,
       );
@@ -128,7 +127,7 @@ workspaces:
       );
     }
 
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((message) => message.type === "result"),
     );
     turns++;
@@ -185,7 +184,7 @@ harnessTest(
       agentType,
       "edit file tracked-no-diff.txt replace before with AFTER",
     );
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((message) => message.type === "result"),
     );
     assert.equal(readFileSync(path, "utf8"), "header\nAFTER\nfooter\n");
@@ -200,7 +199,6 @@ harnessTest(
     );
     await client.waitForTurnIdle(
       tid,
-      undefined,
       (task) =>
         task.messages.filter((message) => message.type === "result").length ===
         2,
@@ -274,7 +272,6 @@ harnessTest(
     );
     await client.waitForTurnIdle(
       tid,
-      undefined,
       (task) =>
         task.messages.filter((message) => message.type === "result").length ===
         3,

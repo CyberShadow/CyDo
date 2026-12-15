@@ -133,7 +133,7 @@ harnessTest(
       );
     };
     await expectAnswers();
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
 
     const passed = view.locator('[data-testid="assistant-text"]', {
       hasText: "context-check-passed",
@@ -148,7 +148,7 @@ harnessTest(
         `check context contains ${Buffer.from(needle).toString("base64")}`,
       );
       await expect(passed).toHaveCount(index + 1);
-      await client.waitForTurnIdle(tid, 540_000);
+      await client.waitForTurnIdle(tid);
     }
 
     client.disconnect();
@@ -188,7 +188,7 @@ harnessTest(
       },
       agentType === "copilot" ? 2 : undefined,
     );
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
   },
 );
 

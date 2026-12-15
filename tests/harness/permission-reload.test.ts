@@ -28,7 +28,7 @@ const options = {
 
 async function warmClaude(client: HarnessClient) {
   const tid = await client.createTask("reload-alias", 'reply with "warmup"');
-  await client.waitForTurnIdle(tid, undefined, (task) =>
+  await client.waitForTurnIdle(tid, (task) =>
     [...task.blocks.values()].some(
       (block) => block.type === "text" && block.text.trim() === "warmup",
     ),
@@ -164,7 +164,7 @@ harnessTest(
 
     const reply = "the mapped Claude process answered";
     client.sendMessage(tid, `reply with "${reply}"`);
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       [...task.blocks.values()].some(
         (block) => block.type === "text" && block.text.trim() === reply,
       ),

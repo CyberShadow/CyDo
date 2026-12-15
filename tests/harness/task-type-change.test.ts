@@ -13,7 +13,7 @@ const codexRefusal =
   "Agent 'codex' can't receive a new system prompt when its session resumes, so this task's type can't change.";
 
 async function stoppedBlank(client: HarnessClient, agent: string) {
-  const tid = await client.createTask(agent, firstPrompt, undefined, "blank");
+  const tid = await client.createTask(agent, firstPrompt, "blank");
   await expect(
     assistantText(taskView(client, tid), "before-type-change"),
   ).toBeVisible();

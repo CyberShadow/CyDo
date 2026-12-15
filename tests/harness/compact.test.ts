@@ -370,7 +370,6 @@ agents:
       const tid = await client.createTask(
         configuredCompactAgent,
         `Please reply with "${initialReply}"`,
-        undefined,
         "sysprompt_mode_a",
       );
       const view = taskView(client, tid);
@@ -722,7 +721,6 @@ harnessTest(
             )
           );
         },
-        5_000,
       );
     } finally {
       process.kill(claudePid, "SIGCONT");
@@ -801,7 +799,6 @@ for (const { title, entryPoint, target } of [
       const tid = await client.createTask(
         agentType,
         `Please reply with "${initialReply}"`,
-        undefined,
         entryPoint,
       );
       const view = messageListView(client, tid);
@@ -909,7 +906,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       `Please reply with "${initialReply}"`,
-      undefined,
       "sysprompt_mode_a",
     );
     const view = taskView(client, tid);
@@ -985,7 +981,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       `Please reply with "${initialReply}"`,
-      undefined,
       "sysprompt_mode_a",
     );
     const view = taskView(client, tid);
@@ -1037,7 +1032,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       `Please reply with "${initialReply}"`,
-      undefined,
       "sysprompt_mode_a",
     );
     const view = taskView(client, tid);

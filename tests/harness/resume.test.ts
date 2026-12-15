@@ -519,7 +519,7 @@ harnessTest(
       }
       return undefined;
     });
-    await client.waitForTurnIdle(parent, 540_000);
+    await client.waitForTurnIdle(parent);
     client.sendMessage(parent, `call answer ${qid} restart-reply`);
     // master resume.spec.ts:474
     await expect(
@@ -530,7 +530,7 @@ harnessTest(
     // master resume.spec.ts:477
     // strengthen: S3 master resume.spec.ts:477
     view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
-    await client.waitForTurnIdle(parent, 540_000);
+    await client.waitForTurnIdle(parent);
 
     const updateStart = client.frames.length;
     client.sendMessage(parent, `call ask ${child} restart-follow-up`);

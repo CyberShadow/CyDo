@@ -35,7 +35,6 @@ harnessTest(
     );
     await client.waitForTurnIdle(
       tid,
-      15_000,
       (task) => !!findReply(task, bootstrap),
     );
 
@@ -53,7 +52,7 @@ harnessTest(
         findReply(task, recoveredText, before);
 
       client.sendMessage(tid, prompt);
-      await client.waitForTurnIdle(tid, 15_000, (task) => {
+      await client.waitForTurnIdle(tid, (task) => {
         const recovered = findRecovered(task);
         return (
           !!recovered && !!historyBoundaryOf(recovered, task.replacementEvents)

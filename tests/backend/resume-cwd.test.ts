@@ -48,7 +48,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       "run command pwd",
-      undefined,
       "test_create_worktree",
     );
     await checkResumeCwd(client, tid, backend.wsDir, async () => {
@@ -76,7 +75,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       "run command pwd",
-      undefined,
       "isolated",
     );
     const checkout = join(

@@ -282,7 +282,7 @@ harnessTest(
       agentType,
       "run command echo reference-tool",
     );
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((row) => row.type === "assistant"),
     );
 

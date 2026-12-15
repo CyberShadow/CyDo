@@ -21,7 +21,7 @@ const overview = (task: TaskState) =>
   }));
 
 async function waitForReply(client: HarnessClient, tid: number, reply: string) {
-  await client.waitForTurnIdle(tid, undefined, (task) =>
+  await client.waitForTurnIdle(tid, (task) =>
     [...task.blocks.values()].some(
       (block) => block.type === "text" && block.text.trim() === reply,
     ),

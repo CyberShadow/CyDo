@@ -8,7 +8,7 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, 'Please reply with "OK"');
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((message) => message.type === "assistant"),
     );
 

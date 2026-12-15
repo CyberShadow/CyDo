@@ -33,7 +33,7 @@ function transcript(task: TaskState) {
 }
 
 async function waitForReply(client: HarnessClient, tid: number, reply: string) {
-  await client.waitForTurnIdle(tid, undefined, (task) =>
+  await client.waitForTurnIdle(tid, (task) =>
     transcript(task).some(
       ({ role, text }) => role === "assistant" && text === reply
     )
@@ -134,7 +134,6 @@ task_types:
     const tid = await client.createTask(
       "pi",
       undefined,
-      undefined,
       "skill-test"
     );
     unlinkSync(types);
@@ -191,7 +190,6 @@ harnessTest(
     const tid = await client.createTask(
       "pi",
       `run command ${command}`,
-      undefined,
       "direct"
     );
     try {

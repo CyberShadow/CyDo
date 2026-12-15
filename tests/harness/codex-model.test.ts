@@ -90,7 +90,6 @@ harnessTest(
     client.sendMessage(tid, "hello");
     await client.waitForTurnIdle(
       tid,
-      undefined,
       (task) =>
         Boolean(task.sessionInfo) &&
         client.frames.some(
@@ -105,7 +104,7 @@ harnessTest(
 
     const cursor = client.frames.length;
     client.sendMessage(tid, "codex-model-reroute-probe");
-    await client.waitForTurnIdle(tid, undefined, () =>
+    await client.waitForTurnIdle(tid, () =>
       client.frames
         .slice(cursor)
         .some(
@@ -123,7 +122,7 @@ harnessTest(
     const nextPrompt = "codex model after reroute";
     const nextCursor = client.frames.length;
     client.sendMessage(tid, nextPrompt);
-    await client.waitForTurnIdle(tid, undefined, () =>
+    await client.waitForTurnIdle(tid, () =>
       client.frames
         .slice(nextCursor)
         .some(

@@ -186,7 +186,7 @@ harnessTest(
       agentType,
       "copilot text before tool 7dcc",
     );
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       hasText(task, "Done."),
     );
 
@@ -239,7 +239,7 @@ harnessTest(
       agentType,
       `Please reply with "${before}"`,
     );
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       hasText(task, before),
     );
     client.sendMessage(tid, "stall session verify-midstream-hold");

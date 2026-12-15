@@ -116,7 +116,6 @@ harnessTest(
     await client.waitFor(
       "idle waiting row appears",
       async () => (await waiting.count()) > 0,
-      15_000,
     );
     await expect(waiting).toContainText("0 of 2 finished");
     await expect(waiting.locator(waitTaskLink)).toHaveCount(2);
@@ -237,7 +236,6 @@ harnessTest(
     );
     await client.waitForTurnIdle(
       parent,
-      undefined,
       (task) => task.status === "alive",
     );
     const settled = client.tasks.get(parent);

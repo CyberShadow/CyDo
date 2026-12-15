@@ -32,7 +32,6 @@ harnessTest(
       const owner = await client.createTask(
         agentType,
         `spawn child run held-question gate ${gate}`,
-        undefined,
         "blank",
       );
       await client.waitFor("gated child command", () =>
@@ -46,7 +45,7 @@ harnessTest(
               .some((block) => JSON.stringify(block.input).includes(gate)),
         ),
       );
-      await client.waitForTurnIdle(owner, undefined, (task) =>
+      await client.waitForTurnIdle(owner, (task) =>
         [...task.blocks.values()].some(
           (block) =>
             block.type === "text" && block.text.trim() === "spawn child done",
@@ -64,7 +63,7 @@ harnessTest(
 
       const reply = "OWNER_SECOND_REPLY";
       client.sendMessage(owner, `reply with "${reply}"`);
-      await client.waitForTurnIdle(owner, undefined, (task) =>
+      await client.waitForTurnIdle(owner, (task) =>
         [...task.blocks.values()].some(
           (block) => block.type === "text" && block.text.trim().includes(reply),
         ),
@@ -116,7 +115,6 @@ harnessTest(
       const owner = await client.createTask(
         agentType,
         `spawn child run background command until test -f '${gate}'; do sleep 0.1; done; printf 'LATE_%s' CHILD_OUTPUT`,
-        undefined,
         "blank",
       );
       const child = await client.waitFor(
@@ -133,19 +131,19 @@ harnessTest(
               : [],
           )[0],
       );
-      await client.waitForTurnIdle(child, undefined, (task) =>
+      await client.waitForTurnIdle(child, (task) =>
         [...task.blocks.values()].some(
           (block) => block.type === "text" && block.text.trim() === "Done.",
         ),
       );
-      await client.waitForTurnIdle(owner, undefined, (task) =>
+      await client.waitForTurnIdle(owner, (task) =>
         [...task.blocks.values()].some(
           (block) =>
             block.type === "text" && block.text.trim() === "spawn child done",
         ),
       );
       client.sendMessage(owner, "follow up with child");
-      await client.waitForTurnIdle(child, undefined, (task) =>
+      await client.waitForTurnIdle(child, (task) =>
         [...task.blocks.values()].some(
           (block) =>
             block.type === "text" && block.text.trim() === "Second child reply",
@@ -185,10 +183,9 @@ harnessTest(
       const owner = await client.createTask(
         agentType,
         `run background command until test -f '${gate}'; do sleep 0.1; done; printf 'LATE_%s' ROOT_OUTPUT`,
-        undefined,
         "blank",
       );
-      await client.waitForTurnIdle(owner, undefined, (task) =>
+      await client.waitForTurnIdle(owner, (task) =>
         [...task.blocks.values()].some(
           (block) => block.type === "text" && block.text.trim() === "Done.",
         ),
@@ -201,7 +198,7 @@ harnessTest(
 
       const reply = "ROOT_SECOND_REPLY";
       client.sendMessage(owner, `reply with "${reply}"`);
-      await client.waitForTurnIdle(owner, undefined, (task) =>
+      await client.waitForTurnIdle(owner, (task) =>
         [...task.blocks.values()].some(
           (block) => block.type === "text" && block.text.trim() === reply,
         ),

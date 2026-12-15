@@ -39,7 +39,6 @@ async function waitForSuccessfulTurn(
   assert.ok(!result.event.is_error, JSON.stringify(result.event));
   await client.waitForTurnIdle(
     tid,
-    undefined,
     (task) => task.alive && Boolean(task.usageAgent),
   );
   const agent = client.tasks.get(tid)?.usageAgent;

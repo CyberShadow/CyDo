@@ -5,6 +5,7 @@ import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
 import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
 import { makeTaskState } from "../types";
 import { fixtureEventStream } from "../testing/isolatedEventFixtures";
+import { hangTimeout } from "../test-support/hangTimeout";
 import { HarnessClient } from "./client";
 
 const sockets: MockWebSocket[] = [];
@@ -473,10 +474,10 @@ it("returns one match and times out on zero", async () => {
   await expect(client.waitForOne("element", () => ["match"])).resolves.toBe(
     "match",
   );
-  const check = expect(
-    client.waitForOne("element", () => [], 50),
-  ).rejects.toThrow("Timed out waiting for element");
-  await vi.advanceTimersByTimeAsync(50);
+  const check = expect(client.waitForOne("element", () => [])).rejects.toThrow(
+    "Timed out waiting for element",
+  );
+  await vi.advanceTimersByTimeAsync(hangTimeout);
   await check;
 });
 
@@ -725,7 +726,7 @@ it("rejects a deleted task’s pending reload while another task finishes replay
   historyReply(socket, 1);
   await client.waitForHistory();
 
-  const reload = client.reloadHistory(1, 100);
+  const reload = client.reloadHistory(1);
   expect(socket.sentFrames()).toEqual([
     { type: "request_history", tid: 1 },
     { type: "request_history", tid: 1 },

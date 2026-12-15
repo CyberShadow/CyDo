@@ -77,14 +77,13 @@ test -f "${release}"
       client.interrupt(tid);
       await client.waitForTurnIdle(
         tid,
-        hangTimeout,
         (task) => computeStatusClass(task) === "alive",
       );
 
       // Let the CLI finish acknowledging the interrupt before starting Bash.
       const primer = "replacement-primer";
       client.sendMessage(tid, primer);
-      await client.waitForTurnIdle(tid, hangTimeout, (task) => {
+      await client.waitForTurnIdle(tid, (task) => {
         const primerIndex = task.messages.findIndex(
           (message) =>
             message.type === "user" &&

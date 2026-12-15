@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  type HarnessClient,
+  WaitTimeoutError,
+} from "../../web/src/headless/client";
 import { expect, type ProbeView } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
@@ -16,13 +20,40 @@ import {
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
-const socketAssertionTimeout = 540_000;
-
 // Retry the same assertions as Playwright's toPass, retaining the last
-// assertion's diagnostic at the deadline.
-function retrySocketAssertion(error: unknown, deadline: number) {
-  if (!(error instanceof assert.AssertionError) || Date.now() >= deadline)
+// AssertionError only when the outer waitFor hits its hang deadline.
+async function waitForSocketAssertion(
+  client: HarnessClient,
+  label: string,
+  check: () => void | Promise<void>,
+) {
+  let lastFailure: assert.AssertionError | undefined;
+  let callbackError: unknown;
+  let hasCallbackError = false;
+  try {
+    await client.waitFor(label, async () => {
+      try {
+        await check();
+        return true;
+      } catch (error) {
+        if (error instanceof assert.AssertionError) {
+          lastFailure = error;
+          return undefined;
+        }
+        callbackError = error;
+        hasCallbackError = true;
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (
+      error instanceof WaitTimeoutError &&
+      !(hasCallbackError && Object.is(error, callbackError)) &&
+      lastFailure
+    )
+      throw lastFailure;
     throw error;
+  }
 }
 
 function userPrompt(turn: string) {
@@ -57,76 +88,70 @@ harnessTest(
     // master undo-claude-live-middle.spec.ts:213
     await endTask(client, tid);
 
-    const deadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:214
-    await client.waitFor(
+    await waitForSocketAssertion(
+      client,
       "canonical boundary replacements",
       function assertCanonicalBoundaries() {
-        try {
-          const replacements = frames.filter(
+        const replacements = frames.filter(
+          (frame) =>
+            frame?.type === "task_history_boundary_replaced" &&
+            typeof frame?.seq === "number" &&
+            typeof frame?.event?.history_boundary?.anchor === "string",
+        );
+        // master undo-claude-live-middle.spec.ts:221
+        assert.ok(replacements.length > 0);
+        // master undo-claude-live-middle.spec.ts:222
+        assert.equal(
+          new Set(replacements.map((frame) => frame.seq)).size,
+          replacements.length,
+        );
+        // master undo-claude-live-middle.spec.ts:230
+        assert.deepEqual(
+          new Set(
+            replacements.map((frame) => frame.event.history_boundary.kind),
+          ),
+          new Set(
+            userBoundaryAtEmission ? ["agent_turn"] : ["user", "agent_turn"],
+          ),
+        );
+        const targetUsers = (liveFrames ?? frames).filter(
+          (frame) =>
+            frame?.type !== "task_history_boundary_replaced" &&
+            frame?.event?.type === "item/started" &&
+            frame?.event?.item_type === "user_message" &&
+            !frame?.event?.is_meta &&
+            !frame?.event?.is_synthetic &&
+            !frame?.event?.pending &&
+            (frame?.event?.history_boundary?.kind === "user") ===
+              userBoundaryAtEmission &&
+            frame?.event?.content?.length === 1 &&
+            frame.event.content[0]?.text === targetPrompt,
+        );
+        // master undo-claude-live-middle.spec.ts:248
+        assert.equal(targetUsers.length, 1);
+        const targetSeq = targetUsers[0]?.seq;
+        // master undo-claude-live-middle.spec.ts:250
+        assert.equal(
+          replacements.filter(
             (frame) =>
-              frame?.type === "task_history_boundary_replaced" &&
-              typeof frame?.seq === "number" &&
-              typeof frame?.event?.history_boundary?.anchor === "string",
-          );
-          // master undo-claude-live-middle.spec.ts:221
-          assert.ok(replacements.length > 0);
-          // master undo-claude-live-middle.spec.ts:222
-          assert.equal(
-            new Set(replacements.map((frame) => frame.seq)).size,
-            replacements.length,
-          );
-          // master undo-claude-live-middle.spec.ts:230
-          assert.deepEqual(
-            new Set(
-              replacements.map((frame) => frame.event.history_boundary.kind),
-            ),
-            new Set(
-              userBoundaryAtEmission ? ["agent_turn"] : ["user", "agent_turn"],
-            ),
-          );
-          const targetUsers = (liveFrames ?? frames).filter(
-            (frame) =>
-              frame?.type !== "task_history_boundary_replaced" &&
-              frame?.event?.type === "item/started" &&
-              frame?.event?.item_type === "user_message" &&
-              !frame?.event?.is_meta &&
-              !frame?.event?.is_synthetic &&
-              !frame?.event?.pending &&
-              (frame?.event?.history_boundary?.kind === "user") ===
-                userBoundaryAtEmission &&
-              frame?.event?.content?.length === 1 &&
-              frame.event.content[0]?.text === targetPrompt,
-          );
-          // master undo-claude-live-middle.spec.ts:248
-          assert.equal(targetUsers.length, 1);
-          const targetSeq = targetUsers[0]?.seq;
-          // master undo-claude-live-middle.spec.ts:250
-          assert.equal(
-            replacements.filter(
+              frame.seq === targetSeq &&
+              frame.event.history_boundary.kind === "user",
+          ).length,
+          userBoundaryAtEmission ? 0 : 1,
+        );
+        for (const replacement of replacements) {
+          // master undo-claude-live-middle.spec.ts:258
+          assert.ok(
+            frames.some(
               (frame) =>
-                frame.seq === targetSeq &&
-                frame.event.history_boundary.kind === "user",
-            ).length,
-            userBoundaryAtEmission ? 0 : 1,
+                frame?.type !== "task_history_boundary_replaced" &&
+                frame?.seq === replacement.seq &&
+                !frame?.event?.history_boundary,
+            ),
           );
-          for (const replacement of replacements) {
-            // master undo-claude-live-middle.spec.ts:258
-            assert.ok(
-              frames.some(
-                (frame) =>
-                  frame?.type !== "task_history_boundary_replaced" &&
-                  frame?.seq === replacement.seq &&
-                  !frame?.event?.history_boundary,
-              ),
-            );
-          }
-          return true;
-        } catch (error) {
-          retrySocketAssertion(error, deadline);
         }
       },
-      socketAssertionTimeout + 1_000,
     );
 
     const reconnectStart = frames.length;
@@ -252,38 +277,31 @@ harnessTest(
     const preview = await previewUndo(client, tid, anchor);
     await confirmConversationUndo(client, tid, preview);
 
-    const userDeadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:390
-    await client.waitFor(
+    await waitForSocketAssertion(
+      client,
       "retained user-undo turns",
       async () => {
-        try {
-          const { userTexts, assistantTexts } =
-            await readVisibleTurnTexts(view);
-          const survivingUserTurns = turns.filter((turn) =>
-            userTexts.some(
-              (text) => text.includes(userPrompt(turn)) || text.includes(turn),
-            ),
-          );
-          const survivingAssistantTurns = turns.filter((turn) =>
-            assistantTexts.includes(turn),
-          );
-          // master undo-claude-live-middle.spec.ts:400
-          assert.equal(survivingUserTurns.length, 2);
-          // master undo-claude-live-middle.spec.ts:401
-          assert.equal(survivingAssistantTurns.length, 2);
-          await assertTurnPresence(view, ["live-one", "live-two"], true);
-          await assertTurnPresence(
-            view,
-            ["live-three", "live-four", "live-five"],
-            false,
-          );
-          return true;
-        } catch (error) {
-          retrySocketAssertion(error, userDeadline);
-        }
+        const { userTexts, assistantTexts } = await readVisibleTurnTexts(view);
+        const survivingUserTurns = turns.filter((turn) =>
+          userTexts.some(
+            (text) => text.includes(userPrompt(turn)) || text.includes(turn),
+          ),
+        );
+        const survivingAssistantTurns = turns.filter((turn) =>
+          assistantTexts.includes(turn),
+        );
+        // master undo-claude-live-middle.spec.ts:400
+        assert.equal(survivingUserTurns.length, 2);
+        // master undo-claude-live-middle.spec.ts:401
+        assert.equal(survivingAssistantTurns.length, 2);
+        await assertTurnPresence(view, ["live-one", "live-two"], true);
+        await assertTurnPresence(
+          view,
+          ["live-three", "live-four", "live-five"],
+          false,
+        );
       },
-      socketAssertionTimeout + 1_000,
     );
 
     // master undo-claude-live-middle.spec.ts:414
@@ -330,39 +348,29 @@ harnessTest(
     await waitForReplyBoundary(client, assistantTid, assistantView, "assistant-undo-later");
     const assistantPreview = await previewUndo(client, assistantTid, selected);
     await confirmConversationUndo(client, assistantTid, assistantPreview);
-    const assistantDeadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:445
-    await client.waitFor(
+    await waitForSocketAssertion(
+      client,
       "retained assistant-undo turns",
       async () => {
-        try {
-          await assertTurnPresence(
-            assistantView,
-            ["assistant-undo-prefix"],
-            true,
-          );
-          // master undo-claude-live-middle.spec.ts:447
-          await expect(
-            assistantView.locator(
-              ".message.user-message:visible:not(.pending):not(.meta-message)",
-              { hasText: "assistant-undo-selected" },
-            ),
-          ).toBeVisible();
-          // master undo-claude-live-middle.spec.ts:453
-          await expect(
-            assistantText(assistantView, "assistant-undo-selected"),
-          ).toHaveCount(0);
-          await assertTurnPresence(
-            assistantView,
-            ["assistant-undo-later"],
-            false,
-          );
-          return true;
-        } catch (error) {
-          retrySocketAssertion(error, assistantDeadline);
-        }
+        await assertTurnPresence(assistantView, ["assistant-undo-prefix"], true);
+        // master undo-claude-live-middle.spec.ts:447
+        await expect(
+          assistantView.locator(
+            ".message.user-message:visible:not(.pending):not(.meta-message)",
+            { hasText: "assistant-undo-selected" },
+          ),
+        ).toBeVisible();
+        // master undo-claude-live-middle.spec.ts:453
+        await expect(
+          assistantText(assistantView, "assistant-undo-selected"),
+        ).toHaveCount(0);
+        await assertTurnPresence(
+          assistantView,
+          ["assistant-undo-later"],
+          false,
+        );
       },
-      socketAssertionTimeout + 1_000,
     );
 
     // master undo-claude-live-middle.spec.ts:458

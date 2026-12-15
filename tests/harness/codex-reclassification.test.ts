@@ -29,13 +29,13 @@ harnessTest(
     const kept = "KEEP_BEFORE_ALIAS_RELOAD";
     const removed = "REMOVE_AFTER_ALIAS_RELOAD";
     const tid = await client.createTask("reload-alias", `reply with "${kept}"`);
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       [...task.blocks.values()].some(
         (block) => block.type === "text" && block.text.trim() === kept,
       ),
     );
     client.sendMessage(tid, `reply with "${removed}"`);
-    await client.waitForTurnIdle(tid, undefined, (task) =>
+    await client.waitForTurnIdle(tid, (task) =>
       [...task.blocks.values()].some(
         (block) => block.type === "text" && block.text.trim() === removed,
       ),

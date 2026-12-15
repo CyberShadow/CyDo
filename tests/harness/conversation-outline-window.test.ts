@@ -75,7 +75,7 @@ async function expectWindowParity(client: HarnessClient, tid: number) {
 }
 
 function waitForText(client: HarnessClient, tid: number, reply: string) {
-  return client.waitForTurnIdle(tid, undefined, (task) =>
+  return client.waitForTurnIdle(tid, (task) =>
     [...task.blocks.values()].some(
       (block) => block.type === "text" && block.text.trim() === reply,
     ),
@@ -130,7 +130,7 @@ harnessTest(
         .toolBlocks(tid, "cydo:AskUserQuestion")
         .find((block) => block.result),
     );
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
     await addTail(client, tid);
 
     const full = await expectWindowParity(client, tid);
@@ -163,7 +163,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       "spawn task run command echo outline-child",
-      undefined,
       "blank",
     );
     await client.waitFor("nested sub-agent row", () =>

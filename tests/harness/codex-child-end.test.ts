@@ -31,7 +31,6 @@ agents:
     const ownerTid = await client.createTask(
       agentType,
       `spawn child run held-question gate ${gate} codex-child-end-title-fixture`,
-      undefined,
       "blank",
     );
 
@@ -54,7 +53,6 @@ agents:
       assert.ok(childTid !== null);
       await client.waitForTurnIdle(
         ownerTid,
-        undefined,
         (task) =>
           task.alive &&
           [...task.blocks.values()].some(

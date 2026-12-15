@@ -399,7 +399,7 @@ harnessTest(
     await expect(
       assistantText(view, "SwitchMode to plan successful."),
     ).toBeVisible();
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
 
     if (agentType === "codex") {
       const first = captured!().find((request) =>
@@ -558,7 +558,7 @@ harnessTest(
       client.sendMessage(tid, `check context contains ${encodedNeedle}`);
       // master continuation.spec.ts:330
       await expect(assistantText(view, "context-check-failed")).toBeVisible();
-      await client.waitForTurnIdle(tid, 540_000);
+      await client.waitForTurnIdle(tid);
     }
   },
 );
@@ -579,7 +579,7 @@ harnessTest(
     await expect(
       assistantText(view, "SwitchMode to implement successful."),
     ).toBeVisible();
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
   },
 );
 
@@ -593,7 +593,7 @@ harnessTest(
     await expect(
       assistantText(view, "SwitchMode to plan successful."),
     ).toBeVisible();
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);
@@ -911,7 +911,6 @@ async function expectNativeSubagentRequest(
   const tid = await client.createTask(
     "codex",
     "spawn child",
-    undefined,
     "blank",
   );
   await expect(

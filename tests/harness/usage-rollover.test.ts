@@ -393,7 +393,6 @@ harnessTest(
     const tid = await client.createTask(agentName, "hello");
     await client.waitForTurnIdle(
       tid,
-      undefined,
       (task) =>
         task.alive &&
         client.frames.some(
@@ -519,7 +518,6 @@ harnessTest(
               frame.task.tid === tid &&
               frame.task.usage_model === updatedModel,
           ),
-      10_000,
     );
     assert.ok("type" in after && after.type === "task_updated");
     assert.equal(after.task.alive, false);
@@ -550,8 +548,8 @@ harnessTest(
       writeCodexChatgptProfile(backend.env.CODEX_HOME!);
     const initialModel = agentType === "claude" ? "sonnet" : codexInitialModel;
     const updatedModel = agentType === "claude" ? "fable" : codexUpdatedModel;
-    const tid = await client.createTask(agentType, "hello", undefined, "blank");
-    await client.waitForTurnIdle(tid, undefined, (task) => task.alive);
+    const tid = await client.createTask(agentType, "hello", "blank");
+    await client.waitForTurnIdle(tid, (task) => task.alive);
     client.killTask(tid, "task");
     await client.waitFor(`stopped task with ${initialModel} usage`, () => {
       const task = client.tasks.get(tid);
@@ -748,7 +746,7 @@ harnessTest(
 
     // The first prompt carries CyDo's session-start preface. Send the exact
     // mock trigger on the following turn.
-    const tid = await client.createTask(agentType, "hello", undefined, "blank");
+    const tid = await client.createTask(agentType, "hello", "blank");
     await waitForSuccessfulTurn(client, tid);
 
     const overloadTurn = client.frames.length;

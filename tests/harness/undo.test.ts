@@ -42,7 +42,7 @@ harnessTest(
     // master undo.spec.ts:171
     await expect(assistantText(view, later)).toBeVisible();
 
-    await client.waitForTurnIdle(tid, 540_000);
+    await client.waitForTurnIdle(tid);
     const selectedAnchor = await assistantUndoAnchor(
       client,
       tid,

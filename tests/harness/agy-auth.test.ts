@@ -26,7 +26,7 @@ function diagnosticBody(client: HarnessClient, tid: number) {
 }
 
 function waitForReply(client: HarnessClient, tid: number, reply: string) {
-  return client.waitForTurnIdle(tid, undefined, (task) =>
+  return client.waitForTurnIdle(tid, (task) =>
     [...task.blocks.values()].some(
       (block) => block.type === "text" && block.text.trim() === reply,
     ),
@@ -256,7 +256,6 @@ workspaces:
       const tid = await client.createTask(
         agentType,
         `Please reply with "${reply}"`,
-        undefined,
         "blank",
       );
       await waitForReply(client, tid, reply);
@@ -352,7 +351,6 @@ harnessTest(
       const tid = await client.createTask(
         agentType,
         `Please reply with "${reply}"`,
-        undefined,
         "blank",
       );
       await waitForReply(client, tid, reply);

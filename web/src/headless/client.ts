@@ -30,6 +30,13 @@ type ReceivedFrame =
   | Omit<TaskHistoryBoundaryReplacedEnvelope, "ts">
   | ControlMessage;
 
+export class WaitTimeoutError extends Error {
+  constructor(label: string) {
+    super(`Timed out waiting for ${label}`);
+    this.name = "WaitTimeoutError";
+  }
+}
+
 export class HarnessClient {
   private model = new TaskModel();
   private readonly priorDiagnostics = new Set<string>();
@@ -253,9 +260,8 @@ export class HarnessClient {
   async waitFor<T>(
     label: string | (() => string),
     find: () => T | undefined | false | Promise<T | undefined | false>,
-    timeoutMs = hangTimeout,
   ): Promise<T> {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + hangTimeout;
     while (Date.now() < deadline) {
       if (this.failure) throw this.failure;
       const sample = find();
@@ -263,25 +269,19 @@ export class HarnessClient {
       if (result !== undefined && result !== false) return result;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    throw new Error(
-      `Timed out waiting for ${typeof label === "string" ? label : label()}`,
-    );
+    throw new WaitTimeoutError(typeof label === "string" ? label : label());
   }
 
   /** Wait for one state or protocol observation and reject duplicates. */
-  waitForOne<T>(label: string, find: () => T[], timeoutMs?: number) {
-    return this.waitFor(
-      label,
-      () => {
-        const matches = find();
-        if (matches.length > 1)
-          throw new Error(
-            `Expected one match for ${label}, found ${matches.length}`,
-          );
-        return matches[0];
-      },
-      timeoutMs,
-    );
+  waitForOne<T>(label: string, find: () => T[]) {
+    return this.waitFor(label, () => {
+      const matches = find();
+      if (matches.length > 1)
+        throw new Error(
+          `Expected one match for ${label}, found ${matches.length}`,
+        );
+      return matches[0];
+    });
   }
 
   expectServerError(
@@ -323,17 +323,12 @@ export class HarnessClient {
 
   waitForTurnIdle(
     tid: number,
-    timeoutMs = hangTimeout,
     match: (task: TaskState) => boolean = () => true,
   ) {
-    return this.waitFor(
-      `task ${tid} finishes its turn`,
-      () => {
-        const task = this.tasks.get(tid);
-        return task !== undefined && !task.isProcessing && match(task);
-      },
-      timeoutMs,
-    );
+    return this.waitFor(`task ${tid} finishes its turn`, () => {
+      const task = this.tasks.get(tid);
+      return task !== undefined && !task.isProcessing && match(task);
+    });
   }
 
   private send(frame: WsRequest) {
@@ -374,22 +369,14 @@ export class HarnessClient {
     );
   }
 
-  createTask(
-    agentName: string,
-    text?: string,
-    timeoutMs?: number,
-    entryPoint = "agentic",
-  ) {
-    return this.submitTask(
-      {
-        workspace: "local",
-        project_path: "/tmp/cydo-test-workspace",
-        agent_name: agentName,
-        entry_point: entryPoint,
-        ...(text === undefined ? {} : { content: [{ type: "text", text }] }),
-      },
-      timeoutMs,
-    );
+  createTask(agentName: string, text?: string, entryPoint = "agentic") {
+    return this.submitTask({
+      workspace: "local",
+      project_path: "/tmp/cydo-test-workspace",
+      agent_name: agentName,
+      entry_point: entryPoint,
+      ...(text === undefined ? {} : { content: [{ type: "text", text }] }),
+    });
   }
 
   createDraftTask(
@@ -410,17 +397,14 @@ export class HarnessClient {
     this.send({ type: "refresh_workspaces" });
   }
 
-  private async submitTask(
-    fields: {
-      workspace: string;
-      project_path: string;
-      agent_name: string;
-      title?: string;
-      entry_point?: string;
-      content?: ContentBlock[];
-    },
-    timeoutMs?: number,
-  ) {
+  private async submitTask(fields: {
+    workspace: string;
+    project_path: string;
+    agent_name: string;
+    title?: string;
+    entry_point?: string;
+    content?: ContentBlock[];
+  }) {
     const correlation_id = crypto.randomUUID();
     const cursor = this.frames.length;
     const needsReceipt = (fields.content?.length ?? 0) > 0;
@@ -447,7 +431,6 @@ export class HarnessClient {
           if (created && (!needsReceipt || created.accepted))
             return created.tid;
         },
-        timeoutMs,
       );
     } finally {
       this.atomicCreates.delete(correlation_id);
@@ -677,41 +660,30 @@ export class HarnessClient {
     this.historyRequests.subscribe(tid);
   }
 
-  async reloadHistory(
-    tid: number,
-    optionsOrTimeout?: HistoryWindowOptions | number,
-  ) {
-    const timeoutMs =
-      typeof optionsOrTimeout === "number" ? optionsOrTimeout : undefined;
-    const options =
-      typeof optionsOrTimeout === "object" ? optionsOrTimeout : undefined;
+  async reloadHistory(tid: number, options?: HistoryWindowOptions) {
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
     let snapshot: TaskState | undefined;
     let failure: string | undefined;
     let sent = false;
-    return this.waitFor(
-      `history reload for tid ${tid}`,
-      () => {
-        if (failure !== undefined) throw new Error(failure);
-        if (this.tasks.get(tid)?.uuid !== task.uuid)
-          throw new Error(`Cannot reload history: task ${tid} was deleted`);
-        if (!sent) {
-          sent = this.historyRequests.tryExplicitReload(
-            tid,
-            (message) => {
-              if (message === undefined)
-                snapshot = structuredClone(this.tasks.get(tid)!);
-              else failure = message;
-            },
-            options,
-          );
-        }
-        return snapshot;
-      },
-      timeoutMs,
-    );
+    return this.waitFor(`history reload for tid ${tid}`, () => {
+      if (failure !== undefined) throw new Error(failure);
+      if (this.tasks.get(tid)?.uuid !== task.uuid)
+        throw new Error(`Cannot reload history: task ${tid} was deleted`);
+      if (!sent) {
+        sent = this.historyRequests.tryExplicitReload(
+          tid,
+          (message) => {
+            if (message === undefined)
+              snapshot = structuredClone(this.tasks.get(tid)!);
+            else failure = message;
+          },
+          options,
+        );
+      }
+      return snapshot;
+    });
   }
 
   async waitForHistory() {

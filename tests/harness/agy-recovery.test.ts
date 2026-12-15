@@ -30,7 +30,7 @@ function waitForRunningCommand(client: HarnessClient, tid: number) {
 }
 
 function waitForReply(client: HarnessClient, tid: number, reply: string) {
-  return client.waitForTurnIdle(tid, undefined, (task) =>
+  return client.waitForTurnIdle(tid, (task) =>
     [...task.blocks.values()].some(
       (block) => block.type === "text" && block.text.trim() === reply,
     ),
@@ -110,7 +110,7 @@ harnessTest(
             frame.event.subtype === "interrupted",
         ),
       );
-      await client.waitForTurnIdle(tid, undefined, (task) => task.alive);
+      await client.waitForTurnIdle(tid, (task) => task.alive);
       const reply = "Agy remains available after Stop";
       client.sendMessage(tid, `Please reply with "${reply}"`);
       await waitForReply(client, tid, reply);

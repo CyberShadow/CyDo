@@ -27,7 +27,6 @@ harnessTest(
         client.toolBlocks(child, "cydo:Ask").some((block) => !block.result) &&
         client.tasks.get(parent)?.status === "waiting" &&
         client.tasks.get(parent)?.isProcessing === false,
-      15_000,
     );
     await client.reloadHistory(child);
     await expect(childMessages.locator(waitingRow)).toHaveCount(0);
@@ -44,7 +43,6 @@ harnessTest(
     await client.waitFor(
       "restart restores the child's idle waiting row",
       async () => (await waiting.count()) > 0,
-      15_000,
     );
     const question = waiting.locator('[data-testid="cydo-waiting-question"]');
     await expect(question).toContainText("Answer to question");
@@ -59,7 +57,6 @@ harnessTest(
     await client.waitFor(
       "restored question is answered and child completes",
       () => client.tasks.get(child)?.status === "completed",
-      15_000,
     );
     await client.waitForTurnIdle(child);
     await client.reloadHistory(child);
