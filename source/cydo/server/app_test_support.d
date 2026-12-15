@@ -809,6 +809,10 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			devMode: () => true,
 			isUserFacingTask: (int tid) => true,
 			hasSubscribers: (int tid) { ++suggestionChecks; return false; },
+			persistTitle: (int lookupTid, string title) {
+				app.persistence.setTitle(lookupTid, title);
+			},
+			broadcastTitleUpdate: &app.broadcastTitleUpdate,
 			loadPromptTemplate: (int lookupTid, string relativePath) {
 				assert(relativePath == "prompts/generate-title.md");
 				titlePromptReads++;

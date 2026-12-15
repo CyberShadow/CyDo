@@ -369,7 +369,8 @@ version (linux) unittest
 	}
 	assertKeys!ProjectDiscoveryConfig(at(root, ["workspaces", "example-project", "project_discovery"]));
 	assertKeys!PermissionsConfig(at(root, ["permissions"]));
-	assertKeys!AgentConfig(at(root, ["agents", "custom-codex"]), ["permissions", "usage_polling_period"]);
+	assertKeys!AgentConfig(at(root, ["agents", "custom-codex"]),
+		["permissions", "usage_polling_period", "native_titles"]);
 	assertKeys!AgentConfig(at(root, ["agents", "claude-auto"]), ["sandbox", "model_aliases"]);
 	assertKeys!ModelSpecFields(at(root, ["agents", "custom-codex", "model_aliases", "large"]));
 	assert(config.workspaces[0].sandbox.isolate_filesystem.set);
@@ -669,6 +670,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	auto configExamples = specimen(configTemplate, "workspaces: {}");
 	auto config = parseYamlConfigString!CydoConfig(configExamples.complete, "config.yaml");
 	resolveConfig(config);
+	assert(config.native_titles);
 	enum workspaceName = "example-project";
 	assert(effectiveDefaultAgentName(config) == "claude");
 	assert(effectiveDefaultAgentName(config, workspaceName) == "claude");

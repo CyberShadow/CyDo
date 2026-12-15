@@ -23,9 +23,10 @@ import std.utf : byDchar;
 import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 
-import cydo.agent.contract : Agent;
+import cydo.agent.contract : Agent, NativeTitleAgent;
 import cydo.domain.tasks.model : TaskData;
 import cydo.domain.task_types.definition : substituteVars;
+import cydo.foundation.text.title : normalizeNativeTitle, truncateTitle;
 import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, parseSuggestionOutput,
 	suggestionModelClass, suggestionTemplatePath;
 
@@ -35,6 +36,7 @@ struct DerivedTextJobsHost
 	/// Whether suggestion generation is enabled at all (config `suggestions`).
 	/// Gating here stops the backend one-shots themselves, not just the display.
 	bool delegate() suggestionsEnabled;
+	bool delegate(int tid) nativeTitlesEnabled;
 	bool delegate(int tid) isUserFacingTask;
 	int[] delegate() snapshotTaskIds;
 	Agent delegate(int tid) taskAgent;
@@ -70,7 +72,9 @@ public:
 		closed_ = true;
 		foreach (tid; host_.snapshotTaskIds())
 		{
-			host_.getTask(tid).titleGenHandle = null;
+			auto td = host_.getTask(tid);
+			td.titleGenHandle = null;
+			td.nativeTitlePending = false;
 			discardInFlightSuggestions(tid);
 		}
 	}
@@ -80,7 +84,38 @@ public:
 		auto td = host_.getTask(tid);
 		assert(td !is null);
 		td.titleGenHandle = null;
+		td.nativeTitlePending = false;
 		td.titleGenDone = true;
+	}
+
+	/// Title an accepted text submission of an untitled task: publish the
+	/// provisional title, then await the session's native title or generate one.
+	void titleAcceptedSubmission(int tid, string userMessage)
+	{
+		auto td = host_.getTask(tid);
+		assert(td !is null);
+		if (td.title.length != 0 || userMessage.length == 0)
+			return;
+		td.title = truncateTitle(userMessage, 80);
+		host_.persistTitle(tid, td.title);
+		host_.broadcastTitleUpdate(tid, td.title);
+		generateTitle(tid, userMessage);
+	}
+
+	void adoptNativeTitle(int tid, string nativeTitle)
+	{
+		auto td = host_.getTask(tid);
+		assert(td !is null);
+		if (!td.nativeTitlePending)
+			return;
+		auto title = normalizeNativeTitle(nativeTitle);
+		if (title is null)
+			return;
+		td.nativeTitlePending = false;
+		td.titleGenDone = true;
+		td.title = title;
+		host_.persistTitle(tid, title);
+		host_.broadcastTitleUpdate(tid, title);
 	}
 
 	void discardInFlightSuggestions(int tid)
@@ -109,7 +144,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		if (td.titleGenDone || td.titleGenHandle !is null)
+		if (td.titleGenDone || td.titleGenHandle !is null || td.nativeTitlePending)
 			return;
 
 		auto msg = userMessage.length > 500 ? userMessage[0 .. 500] : userMessage;
@@ -127,6 +162,11 @@ public:
 		catch (TaskAgentUnavailable e)
 		{
 			host_.reportUnavailableAgent(tid, "Title generation skipped", e.msg);
+			return;
+		}
+		if (cast(NativeTitleAgent) agent !is null && host_.nativeTitlesEnabled(tid))
+		{
+			td.nativeTitlePending = true;
 			return;
 		}
 		auto titleHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
@@ -1240,4 +1280,202 @@ unittest
 	assert(fixture.broadcasts.length == 1 && fixture.agent.requests.length == 1);
 	fixture.agent.requests[0].fulfill(`["Shadow option"]`);
 	drainNextTicks();
+}
+
+@("Native title adoption replaces the one-shot and obeys opt-out, template, cancel, validation, and shutdown gates")
+unittest
+{
+	import std.array : join;
+	import std.range : repeat;
+	import ae.utils.promise : Promise;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : ProcessLaunch;
+
+	static class NativeTitleTestAgent : ClaudeCodeAgent, NativeTitleAgent
+	{
+		size_t oneShotCalls;
+
+		override Promise!string completeOneShot(string prompt, string modelClass,
+			ProcessLaunch launch, string workspace)
+		{
+			oneShotCalls++;
+			return new Promise!string;
+		}
+	}
+
+	// 1. Default reuse.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			nativeTitlesEnabled: (int tid) => true,
+			loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "First prompt");
+		assert(task.title == "First prompt");
+		assert(task.nativeTitlePending && !task.titleGenDone && task.titleGenHandle is null);
+		assert(agent.oneShotCalls == 0);
+		assert(persisted == ["First prompt"] && broadcast == ["First prompt"]);
+
+		jobs.adoptNativeTitle(1, " Native\nTitle ");
+		assert(task.title == "Native Title");
+		assert(!task.nativeTitlePending && task.titleGenDone);
+		assert(persisted == ["First prompt", "Native Title"]);
+		assert(broadcast == ["First prompt", "Native Title"]);
+
+		jobs.adoptNativeTitle(1, "Second Title");
+		assert(task.title == "Native Title");
+		assert(persisted.length == 2 && broadcast.length == 2);
+	}
+
+	// 2. Opt-out.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			nativeTitlesEnabled: (int tid) => false,
+			loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "Opt out prompt");
+		assert(agent.oneShotCalls == 1);
+		assert(!task.nativeTitlePending && task.titleGenHandle !is null);
+		jobs.adoptNativeTitle(1, "Ignored Native Title");
+		assert(task.title == "Opt out prompt");
+		assert(persisted == ["Opt out prompt"] && broadcast == ["Opt out prompt"]);
+	}
+
+	// 3. Empty template disables both strategies without consulting nativeTitlesEnabled.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			loadPromptTemplate: (int tid, string relativePath) => " ",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "Empty template prompt");
+		assert(task.title == "Empty template prompt");
+		assert(agent.oneShotCalls == 0);
+		assert(!task.nativeTitlePending && task.titleGenHandle is null);
+		jobs.adoptNativeTitle(1, "Ignored Native Title");
+		assert(task.title == "Empty template prompt");
+		assert(persisted == ["Empty template prompt"] && broadcast == ["Empty template prompt"]);
+	}
+
+	// 4. Manual edit while pending closes the window.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			nativeTitlesEnabled: (int tid) => true,
+			loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "Pending prompt");
+		assert(task.nativeTitlePending);
+		jobs.cancelTitleGeneration(1);
+		task.title = "Manual title";
+		assert(!task.nativeTitlePending && task.titleGenDone);
+		jobs.adoptNativeTitle(1, "Late Native Title");
+		assert(task.title == "Manual title");
+		assert(persisted == ["Pending prompt"] && broadcast == ["Pending prompt"]);
+	}
+
+	// 5. Invalid values keep the window open until a valid title arrives.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			nativeTitlesEnabled: (int tid) => true,
+			loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "Validation prompt");
+		jobs.adoptNativeTitle(1, "");
+		jobs.adoptNativeTitle(1, "x\x1by");
+		jobs.adoptNativeTitle(1, "a".repeat(200).join);
+		assert(task.nativeTitlePending && !task.titleGenDone);
+		assert(task.title == "Validation prompt");
+		assert(persisted.length == 1 && broadcast.length == 1);
+
+		jobs.adoptNativeTitle(1, "Valid Title");
+		assert(!task.nativeTitlePending && task.titleGenDone);
+		assert(task.title == "Valid Title");
+		assert(persisted == ["Validation prompt", "Valid Title"]);
+		assert(broadcast == ["Validation prompt", "Valid Title"]);
+	}
+
+	// 6. Shutdown clears the window.
+	{
+		auto task = TaskData(1, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		string[] persisted;
+		string[] broadcast;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => &task,
+			taskAgent: (int tid) => agent,
+			nativeTitlesEnabled: (int tid) => true,
+			snapshotTaskIds: () => [1],
+			loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
+			persistTitle: (int tid, string title) { persisted ~= title; },
+			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
+		));
+
+		jobs.titleAcceptedSubmission(1, "Shutdown prompt");
+		assert(task.nativeTitlePending);
+		jobs.close();
+		assert(!task.nativeTitlePending);
+		jobs.adoptNativeTitle(1, "After Shutdown");
+		assert(task.title == "Shutdown prompt");
+		assert(persisted.length == 1 && broadcast.length == 1);
+	}
+
+	// 7. Gates: preset nonempty title or empty userMessage do nothing.
+	{
+		auto preset = TaskData(1, "local", "/tmp");
+		preset.title = "Preset";
+		auto emptyMsg = TaskData(2, "local", "/tmp");
+		auto agent = new NativeTitleTestAgent;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => tid == 1 ? &preset : &emptyMsg,
+			taskAgent: (int tid) => agent,
+		));
+
+		jobs.titleAcceptedSubmission(1, "Ignored prompt");
+		assert(preset.title == "Preset" && !preset.nativeTitlePending && preset.titleGenHandle is null);
+		jobs.titleAcceptedSubmission(2, "");
+		assert(emptyMsg.title.length == 0 && !emptyMsg.nativeTitlePending && emptyMsg.titleGenHandle is null);
+		assert(agent.oneShotCalls == 0);
+	}
 }

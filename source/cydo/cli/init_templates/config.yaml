@@ -809,6 +809,16 @@ workspaces: {}
 #       turns: 1
 #       timespan: {minutes: 20}
 
+## native_titles
+## Purpose: Overrides the global native_titles for this agent. Set it on a
+##   pool's members.
+## Type: Boolean.
+## Default: Inherits the global setting.
+# agents:
+#   agy:
+#     driver: agy
+#     native_titles: false
+
 ## sandbox
 ## Purpose: Overrides sandbox settings for this agent.
 ## Type: Sandbox mapping.
@@ -924,6 +934,7 @@ workspaces: {}
 #     usage_polling_period:
 #       turns: 1
 #       timespan: {minutes: 20}
+#     native_titles: true
 #   codex:
 #     display_name: Codex
 #   custom-codex:
@@ -1019,6 +1030,17 @@ workspaces: {}
 ## Type: Boolean.
 ## Default: True. Title generation is separate.
 # suggestions: false
+
+## native_titles
+## Purpose: Uses the title an agent gives its own conversation as the task
+##   title instead of generating one with a separate completion. Applies to
+##   agents whose driver reports such a title; other agents keep CyDo's
+##   generated title. An empty prompts/generate-title.md turns off automatic
+##   titles entirely; a customized one applies only where CyDo generates the
+##   title. Changes apply to tasks whose first message is accepted afterwards.
+## Type: Boolean.
+## Default: True.
+# native_titles: false
 
 ## dev_mode
 ## Purpose: Enables development behavior in the server and UI.
@@ -1142,6 +1164,7 @@ workspaces: {}
 # default_agent: claude
 # default_task_type: direct
 # suggestions: false
+# native_titles: true
 # dev_mode: false
 # log_level: info
 # system_keyword: SYSTEM

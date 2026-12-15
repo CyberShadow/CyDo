@@ -463,6 +463,16 @@ interface LiveTurnSession
 	@property void onLiveTurn(void delegate(string id) callback);
 }
 
+/// Optional interface for sessions whose native agent assigns a conversation
+/// title. Reports every title the native agent assigns to the session's
+/// conversation, including titles replayed when a resumed session loads; the
+/// task layer decides eligibility. Calls are ordered after the acceptance
+/// continuation of any submission whose output precedes them.
+interface NativeTitleSource
+{
+	@property void onNativeTitle(void delegate(string title) callback);
+}
+
 /// Optional interface for sessions that consult CyDo's permission policy and
 /// interactive permission prompts. Routes request permission and pre-tool
 /// rulings only while attached. They may withdraw after detach and must

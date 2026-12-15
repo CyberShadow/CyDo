@@ -196,10 +196,16 @@ struct AgentConfig
 	@Optional ModelSpec[string] model_aliases;
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
+	@Optional SetInfo!bool native_titles;
 
 	UsagePollingPeriod effectiveUsagePollingPeriod(AgentDriver driver) const
 	{
 		return usage_polling_period.set ? usage_polling_period.value : defaultUsagePollingPeriod(driver).get;
+	}
+
+	bool effectiveNativeTitles(bool inherited) const
+	{
+		return native_titles.set ? native_titles.value : inherited;
 	}
 }
 
@@ -370,6 +376,9 @@ struct CydoConfig
 	/// Teach user-facing agents to mark likely replies as inline suggestion chips.
 	/// Also enables the suggestion shadow run in development mode.
 	@Optional bool suggestions = true;
+	/// Adopt the conversation title reported by a capable driver instead of
+	/// generating one with a separate completion.
+	@Optional bool native_titles = true;
 	@Optional bool dev_mode;
 	@Optional string log_level = "info";
 	@Optional UiConfig ui;
@@ -833,6 +842,8 @@ version (unittest)
 				tuple(prefix ~ "default_agent: true", "default_agent: Expected a value tagged !!str"),
 				tuple(prefix ~ "default_agent: !custom x", "default_agent: Expected a value tagged !!str"),
 				tuple(prefix ~ "suggestions: 1", "suggestions: Expected a value tagged !!bool"),
+				tuple(prefix ~ "native_titles: 1", "native_titles: Expected a value tagged !!bool"),
+				tuple(prefix ~ "agents: {a: {driver: agy, native_titles: yes}}", "Expected a value tagged !!bool"),
 				tuple(prefix ~ "ui: {history: {initial_events: true}}",
 					"ui.history.initial_events: Expected a value tagged !!int"),
 				tuple(prefix ~ "ui: {sidebar: {order: 0}}", "ui.sidebar.order: Expected a value tagged !!str"),
@@ -851,6 +862,42 @@ version (unittest)
 			auto config = loadConfig(configDir);
 			assert(config.default_agent == "5");
 			assert(config.ui.sidebar.order == SidebarOrder.newest_first);
+		});
+	}
+
+	unittest // native_titles defaults on and per-agent overrides inherit when unset or null.
+	{
+		withConfigFileFixture((string configDir, string path)
+		{
+			enum prefix = "workspaces: {}\n";
+			write(path, prefix ~ "agents: {x: {driver: agy}}\n");
+			auto defaults = loadConfig(configDir);
+			assert(defaults.native_titles);
+			assert(!defaults.agents["x"].native_titles.set);
+			assert(defaults.agents["x"].effectiveNativeTitles(defaults.native_titles));
+
+			write(path, prefix ~ "native_titles: false\nagents:\n"
+				~ "  inherited: {driver: agy}\n"
+				~ "  opted_in: {driver: agy, native_titles: true}\n"
+				~ "  null_override: {driver: agy, native_titles: ~}\n");
+			auto globalOff = loadConfig(configDir);
+			assert(!globalOff.native_titles);
+			assert(!globalOff.agents["inherited"].native_titles.set);
+			assert(!globalOff.agents["inherited"].effectiveNativeTitles(globalOff.native_titles));
+			assert(globalOff.agents["opted_in"].native_titles.set);
+			assert(globalOff.agents["opted_in"].effectiveNativeTitles(globalOff.native_titles));
+			assert(!globalOff.agents["null_override"].native_titles.set);
+			assert(!globalOff.agents["null_override"].effectiveNativeTitles(globalOff.native_titles));
+
+			write(path, prefix ~ "native_titles: true\nagents:\n"
+				~ "  opted_out: {driver: agy, native_titles: false}\n"
+				~ "  null_override: {driver: agy, native_titles: ~}\n");
+			auto globalOn = loadConfig(configDir);
+			assert(globalOn.native_titles);
+			assert(globalOn.agents["opted_out"].native_titles.set);
+			assert(!globalOn.agents["opted_out"].effectiveNativeTitles(globalOn.native_titles));
+			assert(!globalOn.agents["null_override"].native_titles.set);
+			assert(globalOn.agents["null_override"].effectiveNativeTitles(globalOn.native_titles));
 		});
 	}
 

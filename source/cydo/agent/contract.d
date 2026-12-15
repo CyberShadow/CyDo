@@ -323,6 +323,10 @@ interface Agent
 /// Driver whose ACP toolCallId is not propagated to MCP.
 interface UncorrelatedMcpAgent {}
 
+/// Driver whose sessions implement NativeTitleSource and, in CyDo's launch
+/// mode, assign a title to a fresh conversation themselves.
+interface NativeTitleAgent {}
+
 /// Build the exception for a failed one-shot, with a bounded agent diagnostic.
 Exception oneShotFailure(string summary, string detail)
 {

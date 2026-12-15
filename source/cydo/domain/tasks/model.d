@@ -2861,7 +2861,8 @@ struct TaskData
 	string resultText;    // result from the "result" event (canonical sub-task output)
 	string resultNote;        // note from the creatable_tasks edge, returned with result
 	PendingContinuation* pendingContinuation; // null when not set, consumed by onExit
-	bool titleGenDone; // true after LLM title generation completed
+	bool titleGenDone; // automatic titling settled (generated, adopted, or overridden)
+	bool nativeTitlePending; // awaiting native title from a NativeTitleAgent session
 	Promise!string titleGenHandle;   // prevent GC while running
 	Promise!string suggestGenHandle; // prevent GC while running
 	void delegate(TaskData*) pendingSuggestionRun;

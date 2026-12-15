@@ -136,7 +136,6 @@ import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.protocol : RawHistorySource;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange;
-import cydo.foundation.text.title : truncateTitle;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
 import cydo.workflow.workspace.worktree;
 class App
@@ -835,6 +834,8 @@ class App
 		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			suggestionsEnabled: () => config.suggestions,
+			nativeTitlesEnabled: (int tid) =>
+				config.agents[taskAgent(tid).name.require()].effectiveNativeTitles(config.native_titles),
 			isUserFacingTask: (int tid) {
 				auto td = tid in tasks;
 				return isUserFacingTask(taskTypeCatalog.getTaskTypesForProject(td.projectPath),
@@ -866,6 +867,7 @@ class App
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			pauseAvailabilityChanged: &schedulePauseAvailability,
+			nativeTitleObserved: (int tid, string title) => derivedTextJobs.adoptNativeTitle(tid, title),
 			publishPauseChange: (int tid) {
 				taskList.broadcastTaskUpdate(tid);
 				historyOperationsPublisher.schedule(tid);
@@ -1979,13 +1981,7 @@ class App
 		{
 			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
 				recordAcceptedDescription(accepted, textContent);
-			if (accepted.title.length == 0 && textContent.length > 0)
-			{
-				accepted.title = truncateTitle(textContent, 80);
-				persistence.setTitle(tid, accepted.title);
-				broadcastTitleUpdate(tid, accepted.title);
-				derivedTextJobs.generateTitle(tid, textContent);
-			}
+			derivedTextJobs.titleAcceptedSubmission(tid, textContent);
 		}
 		try
 			materializePendingTask(tid);
@@ -2595,13 +2591,7 @@ class App
 			// A waiting task resumes when a tool result is delivered or
 			// assistant work is observed.
 			activateRunningTurn(tid, false);
-			if (accepted.title.length == 0 && textContent.length > 0)
-			{
-				accepted.title = truncateTitle(textContent, 80);
-				persistence.setTitle(tid, accepted.title);
-				broadcastTitleUpdate(tid, accepted.title);
-				derivedTextJobs.generateTitle(tid, textContent);
-			}
+			derivedTextJobs.titleAcceptedSubmission(tid, textContent);
 			draftSync.clearOnAcceptance(*accepted, draftAtSubmission);
 			if (draftImagesAtSubmission.length > 0)
 				draftImages.remove(*accepted, draftImagesAtSubmission);
@@ -4099,7 +4089,7 @@ class App
 		historyPipeline.appendTaskEvent(tid, TranslatedEvent(toJson(ev), null));
 	}
 
-	private void broadcastTitleUpdate(int tid, string title)
+	package(cydo.server) void broadcastTitleUpdate(int tid, string title)
 	{
 		import cydo.foundation.json : toJson;
 		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));

@@ -821,10 +821,9 @@ string validateUserTitle(string title, bool isDraft, out string trimmed) pure
 	import std.algorithm : any;
 	import std.range : walkLength;
 	import std.utf : byDchar;
+	import cydo.foundation.text.title : isTitleControlChar;
 
-	// Unicode Cc (C0 and C1), Zl (line separator), and Zp (paragraph separator).
-	if (title.byDchar.any!(c => c <= 0x1F || (c >= 0x7F && c <= 0x9F)
-		|| c == '\u2028' || c == '\u2029'))
+	if (title.byDchar.any!isTitleControlChar)
 		return "Title must be a single line without control characters";
 	trimmed = title.strip();
 	if (!isDraft && trimmed.length == 0)
@@ -1420,4 +1419,25 @@ unittest // Running tasks and unsubmitted drafts refuse type changes without per
 	expectedError = "Choose an entry point to change a draft's type";
 	settings.setTaskType(socket, request);
 	assert(replies == 2 && task.taskType == "original");
+}
+
+unittest // Accepted native titles always satisfy started-task user title validation.
+{
+	import std.array : join;
+	import std.range : repeat;
+	import cydo.foundation.text.title : normalizeNativeTitle;
+
+	foreach (raw; [
+		"  Fix\tthe\n widget  ",
+		"a\u2028b",
+		"a\u2029b\u0085c",
+		"é".repeat(199).join,
+	])
+	{
+		auto normalized = normalizeNativeTitle(raw);
+		assert(normalized !is null);
+		string trimmed;
+		assert(validateUserTitle(normalized, false, trimmed) is null);
+		assert(trimmed == normalized);
+	}
 }

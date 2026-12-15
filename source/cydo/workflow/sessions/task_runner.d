@@ -20,7 +20,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
+import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
@@ -53,7 +53,7 @@ import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
-import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch;
+import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -602,6 +602,7 @@ struct TaskSessionRunnerHost
 	bool delegate(const TaskData* td) isSingletonTask;
 	bool delegate(int tid) hasOutstandingWork;
 	bool delegate(int tid, AgentSession target) breakWaitCycles;
+	void delegate(int tid, string title) nativeTitleObserved;
 	bool delegate() shuttingDown;
 	TaskTypeCatalog taskTypeCatalog;
 }
@@ -907,7 +908,10 @@ class TaskSessionRunner
 				host_.hasOutstandingWork = (int) => false;
 			if (host_.breakWaitCycles is null)
 				host_.breakWaitCycles = (int, AgentSession) => false;
+			if (host_.nativeTitleObserved is null)
+				host_.nativeTitleObserved = (int, string) {};
 		}
+		assert(host_.nativeTitleObserved !is null, "Task session runner requires nativeTitleObserved");
 	}
 
 	private void completeIdleSubtask(TaskData* task)
@@ -1622,6 +1626,7 @@ class TaskSessionRunner
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = profile;
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
+		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun));
 	}
 
@@ -3243,8 +3248,20 @@ public:
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		auto session = taskAgent.createSession(tid, resumeSessionId,
 			launch.processLaunch, launch.sessionConfig);
+		if (cast(NativeTitleAgent) taskAgent !is null && cast(NativeTitleSource) session is null)
+		{
+			session.end(EndMode.terminate);
+			validateSessionCapabilities(taskAgent, session);
+		}
 		return StartedTaskSession(session, taskAgent, launch, resumeSessionId,
 			rebindable(sharedBaseline), sharedTmpRun);
+	}
+
+	private static void validateSessionCapabilities(Agent taskAgent, AgentSession session)
+	{
+		if (cast(NativeTitleAgent) taskAgent !is null)
+			enforce(cast(NativeTitleSource) session !is null,
+				"A native-title agent created a session without a native title source");
 	}
 
 	version (unittest) package(cydo) void installControllableSession(int tid, AgentSession session,
@@ -3252,6 +3269,7 @@ public:
 	{
 		auto launch = TaskSessionLaunch(ProcessLaunch(nativeHistoryProfile: profile), SessionConfig.init);
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
+		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun));
 	}
 
@@ -3297,6 +3315,7 @@ public:
 		auto td = requireTask(tid, "Task must exist before installing session");
 		auto session = started.session;
 		auto taskAgent = started.agent;
+		validateSessionCapabilities(taskAgent, session);
 		auto launch = started.launch;
 		auto resumeSessionId = started.resumeSessionId;
 		if (auto binding = tid in liveHistoryBindings_)
@@ -3674,6 +3693,11 @@ public:
 			if (host_.usageSessionStarted !is null)
 				host_.usageSessionStarted(tid, source, td.agentName, taskAgent.driver);
 		}
+		if (auto source = cast(NativeTitleSource) session)
+			source.onNativeTitle = (string title) {
+				if (sessionForTask(tid) is session && !host_.shuttingDown())
+					host_.nativeTitleObserved(tid, title);
+			};
 		if (auto perm = cast(PermissionPromptSession) session)
 		{
 			perm.onToolPermissionRequest = (PermissionPrompt prompt,
@@ -9258,6 +9282,85 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	session.outputCallback(TranslatedEvent(toJson(SessionMetadataEvent(model: "claude-opus-4-8")), null));
 	assert(runner.usageModelForTask(tid) == "opus");
 	assert(publishedModels == [null, "sonnet", "opus"]);
+}
+
+unittest // Native title callbacks forward only for the task's current session while running.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	static class NativeTitleTestSession : YieldGateTestSession, NativeTitleSource
+	{
+		void delegate(string) nativeTitleCallback;
+
+		@property void onNativeTitle(void delegate(string) callback)
+		{
+			nativeTitleCallback = callback;
+		}
+	}
+
+	static class NativeTitleMarkerTestAgent : ClaudeCodeAgent, NativeTitleAgent {}
+
+	enum tid = 1;
+	auto scratch = TestDir("cydo-native-title-runner");
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "local", scratch.path);
+	tasks[tid].agentName = "claude";
+	tasks[tid].taskType = "worker";
+	tasks[tid].status = TaskStatus.active;
+	auto agent = new NativeTitleMarkerTestAgent;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", scratch.path);
+	configureControllableSessionHost(runner.host_, agent);
+	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	bool shuttingDown;
+	runner.host_.shuttingDown = () => shuttingDown;
+	string[] observed;
+	runner.host_.nativeTitleObserved = (int id, string title) {
+		assert(id == tid);
+		observed ~= title;
+	};
+
+	auto broken = collectException!Exception(runner.installControllableSession(
+		tid, new YieldGateTestSession, agent,
+		NativeHistoryProfile(AgentDriver.claude, scratch.path), ""));
+	assert(broken !is null
+		&& broken.msg.canFind("A native-title agent created a session without a native title source"));
+	assert(runner.sessionForTask(tid) is null);
+	assert(tasks[tid].sessionIncarnation == 0);
+
+	auto first = new NativeTitleTestSession;
+	runner.installControllableSession(tid, first, agent,
+		NativeHistoryProfile(AgentDriver.claude, scratch.path), "");
+	const firstIncarnation = tasks[tid].sessionIncarnation;
+	first.nativeTitleCallback("First title");
+	assert(observed == ["First title"]);
+
+	// Rejecting a broken replacement leaves the prior mapping and incarnation intact.
+	auto brokenReplacement = collectException!Exception(runner.installControllableSession(
+		tid, new YieldGateTestSession, agent,
+		NativeHistoryProfile(AgentDriver.claude, scratch.path), ""));
+	assert(brokenReplacement !is null
+		&& brokenReplacement.msg.canFind("A native-title agent created a session without a native title source"));
+	assert(runner.sessionForTask(tid) is first);
+	assert(tasks[tid].sessionIncarnation == firstIncarnation);
+	first.nativeTitleCallback("Still mapped");
+	assert(observed == ["First title", "Still mapped"]);
+
+	auto second = new NativeTitleTestSession;
+	runner.installControllableSession(tid, second, agent,
+		NativeHistoryProfile(AgentDriver.claude, scratch.path), "");
+	first.nativeTitleCallback("Stale title");
+	second.nativeTitleCallback("Replacement title");
+	assert(observed == ["First title", "Still mapped", "Replacement title"]);
+
+	shuttingDown = true;
+	second.nativeTitleCallback("Shutdown title");
+	assert(observed == ["First title", "Still mapped", "Replacement title"]);
 }
 
 version (unittest) package(cydo) void withShutdownTestSession(
