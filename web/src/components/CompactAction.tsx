@@ -5,7 +5,6 @@ interface Props {
   draft: string;
   onDraftChange: (draft: string) => void;
   disabled: boolean;
-  reasonId?: string;
   onCompact: (instructions: string) => void;
 }
 
@@ -15,7 +14,6 @@ export function CompactAction({
   onDraftChange,
   onCompact,
   disabled,
-  reasonId,
 }: Props) {
   const focusRef = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
@@ -35,19 +33,13 @@ export function CompactAction({
           class="text-input"
           placeholder="Focus (optional)"
           aria-label="Compaction focus"
-          aria-describedby={reasonId}
           disabled={disabled}
           value={draft}
           onInput={(event) => {
             onDraftChange(event.currentTarget.value);
           }}
         />
-        <button
-          type="submit"
-          class="btn"
-          disabled={disabled}
-          aria-describedby={reasonId}
-        >
+        <button type="submit" class="btn" disabled={disabled}>
           Compact
         </button>
       </form>

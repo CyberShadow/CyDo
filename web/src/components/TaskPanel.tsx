@@ -96,7 +96,6 @@ export function TaskPanel({
   const overlayRef = useOverlay();
   const titleInputId = useId();
   const compactStripId = useId();
-  const compactReasonId = useId();
   const [focusOpen, setFocusOpen] = useState(false);
   const [focusDraft, setFocusDraft] = useState("");
   const compactReady = !paused && compact?.ready;
@@ -129,7 +128,6 @@ export function TaskPanel({
                 type="button"
                 disabled={!compactReady}
                 title={compactReady ? undefined : compactReason}
-                aria-describedby={compactReady ? undefined : compactReasonId}
                 aria-expanded={compact.instructions ? focusOpen : undefined}
                 aria-controls={
                   compact.instructions && focusOpen ? compactStripId : undefined
@@ -166,16 +164,7 @@ export function TaskPanel({
             onDraftChange={setFocusDraft}
             onCompact={submitCompact}
             disabled={!compactReady}
-            reasonId={!compactReady ? compactReasonId : undefined}
           />
-        )}
-        {compact && submitCompact && !compactReady && (
-          <p
-            id={compactReasonId}
-            class="task-panel-compact-strip task-settings-note"
-          >
-            {compactReason}
-          </p>
         )}
       </header>
       <div class="task-panel-body">

@@ -212,11 +212,10 @@ test.describe("mobile task details", () => {
       "title",
       "Available while the task is running",
     );
-    const reason = panel.getByText("Available while the task is running", {
-      exact: true,
-    });
-    await expect(reason).toBeVisible();
+    await expect(
+      panel.getByText("Available while the task is running"),
+    ).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 420 });
-    await expectTaskSettingsScroll(panel, [compact, reason]);
+    await expectTaskSettingsScroll(panel, [compact]);
   });
 });

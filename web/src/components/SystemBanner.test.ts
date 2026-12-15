@@ -765,7 +765,7 @@ describe("task bar", () => {
     [true, "Available when the agent is idle"],
     [false, "Available while the task is running"],
   ] as const)(
-    "disables Compact for alive=%s and shows the reason",
+    "disables Compact for alive=%s and explains why only in the tooltip",
     async (alive, reason) => {
       const root = roots.create();
       const onCompact = vi.fn();
@@ -786,7 +786,8 @@ describe("task bar", () => {
       const button = headerCompact(root)!;
       expect(button.disabled).toBe(true);
       expect(button.title).toBe(reason);
-      expect(taskPanel(root).textContent).toContain(reason);
+      expect(taskPanel(root).textContent).not.toContain(reason);
+      expect(button.hasAttribute("aria-describedby")).toBe(false);
       await click(button);
       expect(compactionFocus(root)).toBeNull();
       expect(onCompact).not.toHaveBeenCalled();
