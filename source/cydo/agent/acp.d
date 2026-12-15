@@ -438,11 +438,15 @@ package(cydo.agent) struct AcpPermissionResponse
 	void delegate() onSent;
 }
 
-package(cydo.agent) interface AcpWorkerHandler
+package(cydo.agent) interface AcpSessionSink
 {
 	void handleSessionUpdate(const ref AcpSessionUpdate update, string raw);
-	void protocolFailure(string message, string raw);
 	AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string rawRequest);
+}
+
+package(cydo.agent) interface AcpWorkerHandler : AcpSessionSink
+{
+	void protocolFailure(string message, string raw);
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
@@ -566,6 +570,8 @@ class AcpProcess
 		string method;
 		void delegate(AcpReply) onReply;
 		bool provisionalLoad;
+		bool rootOpening;
+		string loadSessionId;
 	}
 
 	private Pending[long] pending_;
@@ -573,6 +579,9 @@ class AcpProcess
 
 	private AcpWorkerHandler handler_;
 	private string boundId_;
+	private AcpSessionSink[string] attached_;
+	private string loadingId_;
+	private bool rootOpening_;
 	private Nullable!(OpeningFrame[]) openingFrames_;
 	private AcpStartOptions options_;
 	private AcpInitializeResult initializeResult_;
@@ -723,6 +732,8 @@ class AcpProcess
 
 		auto pending = pending_;
 		pending_ = null;
+		loadingId_ = null;
+		rootOpening_ = false;
 		openingFrames_.nullify();
 		foreach (ref request; pending)
 			request.onReply(AcpReply(AcpReply.Kind.protocolError, SO.init,
@@ -739,6 +750,7 @@ class AcpProcess
 	private void dispatchRequest(JsonRpcRequest request, string line, ref int errorCode)
 	{
 		auto supported = request.method == "session/update" || request.method == "session/request_permission";
+		AcpSessionSink sink;
 		if (supported || request.method.startsWith("fs/", "terminal/"))
 		{
 			auto address = request.params.deserializeTo!SessionAddress();
@@ -748,7 +760,12 @@ class AcpProcess
 				openingFrames_.get ~= OpeningFrame(request, line);
 				return;
 			}
-			enforce(address.sessionId == boundId_, unroutedMessage(request.method, address.sessionId));
+			if (address.sessionId == boundId_)
+				sink = handler_;
+			else if (auto attached = address.sessionId in attached_)
+				sink = *attached;
+			else
+				throw new Exception(unroutedMessage(request.method, address.sessionId));
 		}
 		if (!supported)
 		{
@@ -761,13 +778,13 @@ class AcpProcess
 			enforce(request.isNotification, "ACP session/update must be a notification");
 			auto params = request.params.deserializeTo!AcpSessionUpdateParams();
 			enforce(params.update.sessionUpdate.length > 0, "Missing ACP sessionUpdate");
-			handler_.handleSessionUpdate(params.update, line);
+			sink.handleSessionUpdate(params.update, line);
 			return;
 		}
 
 		enforce(!request.isNotification, "ACP permission request omitted its id");
 		auto params = request.params.deserializeTo!AcpPermissionRequest();
-		auto permission = handler_.handlePermissionRequest(params, line);
+		auto permission = sink.handlePermissionRequest(params, line);
 		if (permission.pending is null)
 			sendResponse(JsonRpcResponse.success(request.id, permission.result));
 		else
@@ -796,8 +813,18 @@ class AcpProcess
 
 	private string unroutedMessage(string method, string id)
 	{
-		return "Antigravity sent " ~ method ~ " for session " ~ id ~ " while bound to "
+		import std.algorithm.sorting : sort;
+		import std.array : join;
+
+		auto msg = "Antigravity sent " ~ method ~ " for session " ~ id ~ " while bound to "
 			~ (boundId_.length > 0 ? boundId_ : "none");
+		if (attached_.length > 0)
+		{
+			auto ids = attached_.keys;
+			ids.sort();
+			msg ~= " (attached: " ~ ids.join(", ") ~ ")";
+		}
+		return msg;
 	}
 
 	private void dispatchReply(ref SO packet, string line)
@@ -832,10 +859,14 @@ class AcpProcess
 			if (pending.method == "session/load" && "sessionId" in reply.result)
 			{
 				auto sessionId = reply.result.deserializeTo!SessionAddress().sessionId;
-				enforce(sessionId == boundId_, unroutedMessage(pending.method, sessionId));
+				enforce(sessionId == pending.loadSessionId,
+					"Antigravity replied to session/load for session " ~ pending.loadSessionId
+						~ " with sessionId " ~ sessionId);
 			}
 		}
 
+		if (pending.loadSessionId.length > 0)
+			loadingId_ = null;
 		if (pending.provisionalLoad && reply.kind == AcpReply.Kind.error)
 			boundId_ = null;
 		if (pending.method == "session/new")
@@ -844,6 +875,8 @@ class AcpProcess
 			if (retirement_ == Retirement.protocolBroken)
 				return; // Opening-frame dispatch already settled the request.
 		}
+		if (pending.rootOpening)
+			rootOpening_ = false;
 		pending_.remove(id);
 		pending.onReply(reply);
 	}
@@ -874,6 +907,30 @@ class AcpProcess
 		enforce(boundId_.length == 0 && sessionId.length > 0 && !dead,
 			"Cannot bind ACP worker to session " ~ sessionId);
 		boundId_ = sessionId;
+	}
+
+	private void enforceAttachedMutationAllowed(string action)
+	{
+		enforce(!dead, "Cannot " ~ action ~ " session on a retiring or dead ACP worker");
+		enforce(state_ == State.ready, "Cannot " ~ action ~ " session before ACP handshake completes");
+		enforce(!rootOpening_, "Cannot " ~ action ~ " session while ACP root session is opening");
+		enforce(boundId_.length > 0, "Cannot " ~ action ~ " session before ACP root session is bound");
+	}
+
+	package(cydo.agent) void attachSession(string sessionId, AcpSessionSink sink)
+	{
+		enforceAttachedMutationAllowed("attach");
+		enforce(sessionId.length > 0 && sink !is null, "Invalid ACP attached session");
+		enforce(sessionId != boundId_, "Cannot attach the ACP root session " ~ sessionId);
+		enforce((sessionId in attached_) is null, "ACP session is already attached: " ~ sessionId);
+		attached_[sessionId] = sink;
+	}
+
+	package(cydo.agent) void detachSession(string sessionId)
+	{
+		enforceAttachedMutationAllowed("detach");
+		enforce((sessionId in attached_) !is null, "ACP session is not attached: " ~ sessionId);
+		attached_.remove(sessionId);
 	}
 
 	@property string boundSessionId() const { return boundId_; }
@@ -963,28 +1020,46 @@ class AcpProcess
 	void request(string method, string params, void delegate(AcpReply) onReply)
 	{
 		enforce(!inputClosed, "Antigravity ACP input is closed");
-		auto id = nextId_++;
 		bool provisionalLoad;
+		bool rootOpening;
+		string loadSessionId;
 		if (method == "session/new")
 		{
-			enforce(boundId_.length == 0 && openingFrames_.isNull, "ACP worker is already opening or bound");
+			enforce(boundId_.length == 0 && !rootOpening_, "ACP worker is already opening or bound");
 			openingFrames_ = (OpeningFrame[]).init;
+			rootOpening = true;
 		}
 		else if (method == "session/load")
 		{
+			enforce(loadingId_.length == 0, "ACP session/load already in flight for " ~ loadingId_);
+			enforce(!rootOpening_, "ACP worker is already opening");
 			auto address = jsonParse!SessionAddress(params);
+			enforce(address.sessionId.length > 0, "Empty ACP sessionId for session/load");
 			if (boundId_.length == 0)
 			{
-				enforce(openingFrames_.isNull, "ACP worker is already opening");
 				bindSession(address.sessionId);
 				provisionalLoad = true;
+				rootOpening = true;
 			}
+			else if (address.sessionId == boundId_)
+				rootOpening = true;
 			else
-				enforce(address.sessionId == boundId_, "Cannot load a different session in a bound ACP worker");
+				enforce((address.sessionId in attached_) !is null,
+					"Cannot load unattached session " ~ address.sessionId ~ " in a bound ACP worker");
+			loadingId_ = address.sessionId;
+			loadSessionId = address.sessionId;
 		}
-		if (method == "session/close")
+		else if (method == "session/close")
+		{
+			auto address = jsonParse!SessionAddress(params);
+			enforce(boundId_.length > 0 && address.sessionId == boundId_,
+				"Cannot close non-root ACP session " ~ address.sessionId);
 			sessionCloseSent_ = true;
-		pending_[id] = Pending(method, onReply, provisionalLoad);
+		}
+		if (rootOpening)
+			rootOpening_ = true;
+		auto id = nextId_++;
+		pending_[id] = Pending(method, onReply, provisionalLoad, rootOpening, loadSessionId);
 		writeRequest(method, params, SO(id));
 	}
 
@@ -1041,6 +1116,9 @@ class AcpProcess
 			startupError_ = new Exception(options_.serverLabel ~ " exited before its ACP handshake completed");
 		auto pending = pending_;
 		pending_ = null;
+		loadingId_ = null;
+		rootOpening_ = false;
+		attached_ = null;
 		openingFrames_.nullify();
 		foreach (ref request; pending)
 			request.onReply(AcpReply(AcpReply.Kind.lost));
@@ -1248,12 +1326,31 @@ version (unittest)
 		@property void handleBufferFlushed(BufferFlushedHandler value) { handleBufferFlushed_ = value; }
 	}
 
+	package(cydo.agent) final class TestAcpSessionSink : AcpSessionSink
+	{
+		const(AcpSessionUpdate)[] updates;
+		AcpPermissionRequest[] permissionRequests;
+		string permissionOptionId = "sink-allow";
+
+		void handleSessionUpdate(const ref AcpSessionUpdate update, string)
+		{
+			updates ~= update;
+		}
+
+		AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string)
+		{
+			permissionRequests ~= params;
+			return AcpPermissionResponse(AcpPermissionResult(AcpPermissionOutcome("selected", permissionOptionId)));
+		}
+	}
+
 	package(cydo.agent) final class TestAcpSessionHandler : AcpWorkerHandler
 	{
 		void notifyInputState() {}
 		const(AcpSessionUpdate)[] updates;
 		void delegate(const ref AcpSessionUpdate) onUpdate;
 		string[] unrouted;
+		string[] protocolFailureMessages;
 		int reaps;
 		AcpPermissionRequest[] permissionRequests;
 		string[] stderrLines;
@@ -1267,7 +1364,11 @@ version (unittest)
 			if (onUpdate !is null)
 				onUpdate(update);
 		}
-		void protocolFailure(string, string raw) { unrouted ~= raw; }
+		void protocolFailure(string message, string raw)
+		{
+			protocolFailureMessages ~= message;
+			unrouted ~= raw;
+		}
 		AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
 		{
 			permissionRequests ~= params;
@@ -1754,4 +1855,373 @@ unittest
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(exits == [23]);
+}
+
+@("ACP routes updates and permissions to attached sinks and retires on unknown sessions")
+unittest
+{
+	import std.string : indexOf;
+
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto handler = new TestAcpSessionHandler;
+	auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+	server.bindSession("R");
+
+	auto childSink = new TestAcpSessionSink;
+	server.attachSession("C", childSink);
+
+	// Attached session C update and permission go to C's sink, not the handler.
+	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"C","update":{"sessionUpdate":"usage_update","used":11}}}`);
+	assert(childSink.updates.length == 1 && childSink.updates[0].used == 11);
+	assert(handler.updates.length == 0);
+
+	conn.feed(`{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"C","toolCall":{"toolCallId":"c1","title":"Child cmd","kind":"execute"},"options":[{"optionId":"sink-allow","kind":"allow_once"}]}}`);
+	assert(childSink.permissionRequests.length == 1 && childSink.permissionRequests[0].toolCall.toolCallId == "c1");
+	assert(handler.permissionRequests.length == 0);
+	assert(conn.sent.length == 1);
+	auto childResp = jsonParse!JsonRpcResponse(conn.sent[0]);
+	assert(childResp.result.deserializeTo!AcpPermissionResult().outcome.optionId == "sink-allow");
+
+	// Root session R update and permission go to the handler, not C's sink.
+	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"usage_update","used":22}}}`);
+	assert(handler.updates.length == 1 && handler.updates[0].used == 22);
+	assert(childSink.updates.length == 1);
+
+	conn.feed(`{"jsonrpc":"2.0","id":11,"method":"session/request_permission","params":{"sessionId":"R","toolCall":{"toolCallId":"r1","title":"Root cmd","kind":"execute"},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}`);
+	assert(handler.permissionRequests.length == 1 && handler.permissionRequests[0].toolCall.toolCallId == "r1");
+	assert(childSink.permissionRequests.length == 1);
+	assert(conn.sent.length == 2);
+	auto rootResp = jsonParse!JsonRpcResponse(conn.sent[1]);
+	assert(rootResp.result.deserializeTo!AcpPermissionResult().outcome.optionId == "allow-once");
+
+	// Unknown session X retires the process with an unrouted diagnostic listing attached ids,
+	// and sends cancel + close for root R only.
+	enum unknownFrame = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"usage_update","used":33}}}`;
+	conn.feed(unknownFrame);
+	assert(server.state == AcpProcess.State.retiring);
+	assert(handler.unrouted == [unknownFrame]);
+	assert(handler.protocolFailureMessages.length == 1);
+	assert(handler.protocolFailureMessages[0].indexOf("while bound to R (attached: C)") >= 0);
+
+	assert(conn.sent.length == 4);
+	auto cancel = jsonParse!JsonRpcRequest(conn.sent[2]);
+	auto close = jsonParse!JsonRpcRequest(conn.sent[3]);
+	assert(cancel.isNotification && cancel.method == "session/cancel");
+	assert(!close.isNotification && close.method == "session/close");
+	assert(cancel.params["sessionId"].deserializeTo!string() == "R");
+	assert(close.params["sessionId"].deserializeTo!string() == "R");
+
+	server.confirmedExit(1);
+	assert(server.attached_.length == 0);
+	socketManager.loop();
+	assert(server.state == AcpProcess.State.dead);
+}
+
+@("ACP enforces one outstanding session/load and validates attached load replies")
+unittest
+{
+	import std.exception : assertThrown;
+
+	// Serialization and allowed targets.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler);
+		server.bindSession("R");
+		server.attachSession("C1", new TestAcpSessionSink);
+		server.attachSession("C2", new TestAcpSessionSink);
+
+		// Unattached session load throws without writing.
+		assertThrown(server.request("session/load", `{"sessionId":"U","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
+		assert(conn.sent.length == 0);
+
+		int c1Replies, c2Replies, rReplies;
+		server.request("session/load", `{"sessionId":"C1","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.result);
+			c1Replies++;
+			// Next load can be issued immediately from the reply callback.
+			server.request("session/load", `{"sessionId":"C2","cwd":"/work","mcpServers":[]}`, (AcpReply reply2) {
+				assert(reply2.kind == AcpReply.Kind.error);
+				c2Replies++;
+			});
+		});
+		assert(conn.sent.length == 1);
+
+		// Second load while C1 is outstanding throws without writing.
+		assertThrown(server.request("session/load", `{"sessionId":"C2","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
+		assertThrown(server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
+		assert(conn.sent.length == 1);
+
+		// Reply for C1 triggers C2 load.
+		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"C1"}}`);
+		assert(c1Replies == 1 && conn.sent.length == 2);
+		auto c2Req = jsonParse!JsonRpcRequest(conn.sent[1]);
+		assert(c2Req.method == "session/load" && c2Req.params["sessionId"].deserializeTo!string() == "C2");
+
+		// Error reply for C2 clears loadingId_ so a root load can proceed.
+		conn.feed(`{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"not found"}}`);
+		assert(c2Replies == 1);
+		server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.result);
+			rReplies++;
+		});
+		assert(conn.sent.length == 3);
+		conn.feed(`{"jsonrpc":"2.0","id":3,"result":{"sessionId":"R"}}`);
+		assert(rReplies == 1);
+	}
+
+	// Load reply whose sessionId differs from the requested attached id is a protocol failure.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		server.bindSession("R");
+		server.attachSession("C", new TestAcpSessionSink);
+
+		int failures;
+		server.request("session/load", `{"sessionId":"C","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.protocolError);
+			assert(cast(AcpProtocolFailure) reply.failure());
+			failures++;
+		});
+		assert(conn.sent.length == 1);
+
+		// Replying with root R instead of requested attached id C must fail protocol
+		// and name the requested id in the diagnostic.
+		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"R"}}`);
+		assert(failures == 1 && server.state == AcpProcess.State.retiring);
+		assert(handler.unrouted.length == 1);
+		assert(handler.protocolFailureMessages.length == 1);
+		import std.string : indexOf;
+		assert(handler.protocolFailureMessages[0].indexOf("for session C with sessionId R") >= 0);
+		assert(conn.sent.length == 3);
+		auto cancel = jsonParse!JsonRpcRequest(conn.sent[1]);
+		auto close = jsonParse!JsonRpcRequest(conn.sent[2]);
+		assert(cancel.method == "session/cancel" && cancel.params["sessionId"].deserializeTo!string() == "R");
+		assert(close.method == "session/close" && close.params["sessionId"].deserializeTo!string() == "R");
+		server.confirmedExit(1);
+		socketManager.loop();
+	}
+}
+
+@("ACP attachSession and detachSession fail fast across opening, handshake, and retirement")
+unittest
+{
+	import std.exception : assertThrown, collectException;
+	import std.string : indexOf;
+
+	void assertMessageContains(lazy void expr, string needle)
+	{
+		auto err = collectException(expr);
+		assert(err !is null, "Expected exception containing: " ~ needle);
+		assert(err.msg.indexOf(needle) >= 0, "Unexpected message: " ~ err.msg);
+	}
+
+	auto sink = new TestAcpSessionSink;
+
+	// Before ACP handshake completes (even if root were bound).
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler, AcpStartOptions.init, runHandshake: true);
+		server.bindSession("R");
+		assertMessageContains(server.attachSession("C", sink), "before ACP handshake completes");
+		assertMessageContains(server.detachSession("C"), "before ACP handshake completes");
+	}
+
+	// No root bound.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler);
+		assertMessageContains(server.attachSession("C", sink), "before ACP root session is bound");
+		assertMessageContains(server.detachSession("C"), "before ACP root session is bound");
+	}
+
+	// During session/new opening, including buffered opening-frame replay before reply callback.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		auto childSink = new TestAcpSessionSink;
+		bool replyCallbackRan, attachRejected, detachRejected;
+		handler.onUpdate = (const ref AcpSessionUpdate) {
+			assert(!replyCallbackRan);
+			auto attachErr = collectException(server.attachSession("early-child", childSink));
+			attachRejected = attachErr !is null && attachErr.msg.indexOf("while ACP root session is opening") >= 0;
+			auto detachErr = collectException(server.detachSession("early-child"));
+			detachRejected = detachErr !is null && detachErr.msg.indexOf("while ACP root session is opening") >= 0;
+		};
+		server.request("session/new", `{"cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			if (reply.kind == AcpReply.Kind.result)
+				replyCallbackRan = true;
+		});
+		assertMessageContains(server.attachSession("early-child", childSink), "while ACP root session is opening");
+		assertMessageContains(server.detachSession("early-child"), "while ACP root session is opening");
+
+		enum childUpdate = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"early-child","update":{"sessionUpdate":"usage_update","used":24}}}`;
+		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"usage_update","used":23}}}`);
+		conn.feed(childUpdate);
+		assert(handler.updates.length == 0 && childSink.updates.length == 0);
+
+		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"R"}}`);
+		assert(attachRejected && detachRejected);
+		assert(childSink.updates.length == 0);
+		assert(server.protocolBroken && handler.unrouted == [childUpdate]);
+		server.confirmedExit(1);
+		socketManager.loop();
+	}
+
+	// During provisional session/load opening.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler);
+		server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply) {});
+		assertMessageContains(server.attachSession("C", sink), "while ACP root session is opening");
+		assertMessageContains(server.detachSession("C"), "while ACP root session is opening");
+	}
+
+	// During bound root overlay session/load after session/new, and allowed once it settles
+	// (while attached-session loads do not block attach/detach).
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler);
+		bool overlaySettled;
+		server.request("session/new", `{"cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.result && server.boundSessionId == "R");
+			server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply overlayReply) {
+				assert(overlayReply.kind == AcpReply.Kind.result);
+				overlaySettled = true;
+				// Allowed once the root overlay load settles.
+				server.attachSession("C1", new TestAcpSessionSink);
+			});
+		});
+		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"R"}}`);
+		assert(!overlaySettled && conn.sent.length == 2);
+		assertMessageContains(server.attachSession("C1", sink), "while ACP root session is opening");
+		assertMessageContains(server.detachSession("C1"), "while ACP root session is opening");
+
+		conn.feed(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"R"}}`);
+		assert(overlaySettled && ("C1" in server.attached_) !is null);
+
+		// Attached-session load must NOT block attaching or detaching other sessions.
+		server.request("session/load", `{"sessionId":"C1","cwd":"/work","mcpServers":[]}`, (AcpReply) {});
+		server.attachSession("C2", new TestAcpSessionSink);
+		server.detachSession("C2");
+		conn.feed(`{"jsonrpc":"2.0","id":3,"result":{"sessionId":"C1"}}`);
+
+		// Bound root load while C1 is attached blocks detaching that already-attached id.
+		server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply) {});
+		assertMessageContains(server.detachSession("C1"), "while ACP root session is opening");
+		assert(("C1" in server.attached_) !is null);
+		conn.feed(`{"jsonrpc":"2.0","id":4,"result":{"sessionId":"R"}}`);
+	}
+
+	// Bound root: root id, duplicates, unknown detach, post-detach unrouted,
+	// and retiring/post-exit with an actually-attached id.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		server.bindSession("R");
+
+		assertThrown(server.attachSession("R", sink));
+		assertThrown(server.attachSession("", sink));
+		assertThrown(server.attachSession("C", null));
+		assertMessageContains(server.detachSession("unknown"), "not attached");
+		assertMessageContains(server.detachSession("R"), "not attached");
+
+		server.attachSession("C", sink);
+		assertThrown(server.attachSession("C", new TestAcpSessionSink));
+		server.attachSession("C-keep", new TestAcpSessionSink);
+
+		server.detachSession("C");
+		assertMessageContains(server.detachSession("C"), "not attached");
+
+		// After detach, a frame for C is unrouted and retires the process while C-keep is still in attached_.
+		enum frame = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"C","update":{"sessionUpdate":"usage_update","used":1}}}`;
+		conn.feed(frame);
+		assert(sink.updates.length == 0 && handler.unrouted == [frame]);
+		assert(server.state == AcpProcess.State.retiring);
+		assert(("C-keep" in server.attached_) !is null);
+
+		// While retiring (with C-keep still attached) and after exit, attach/detach fail on the dead guard.
+		assertMessageContains(server.attachSession("C2", sink), "retiring or dead");
+		assertMessageContains(server.detachSession("C-keep"), "retiring or dead");
+		assert(("C-keep" in server.attached_) !is null);
+		server.confirmedExit(1);
+		assert(server.attached_.length == 0);
+		socketManager.loop();
+		assert(server.state == AcpProcess.State.dead);
+		assertMessageContains(server.attachSession("C2", sink), "retiring or dead");
+		assertMessageContains(server.detachSession("C-keep"), "retiring or dead");
+	}
+}
+
+@("ACP rejects session/close for non-root sessions and preserves root retirement cleanup")
+unittest
+{
+	import std.exception : assertThrown;
+
+	// Unbound worker rejects session/close without writing.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler);
+		assertThrown(server.request("session/close", `{"sessionId":"R"}`, (AcpReply) {}));
+		assert(conn.sent.length == 0);
+	}
+
+	// With C attached, session/close for C or an unknown id throws without writing,
+	// and a subsequent malformed root update still writes cancel+close for R.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		server.bindSession("R");
+		server.attachSession("C", new TestAcpSessionSink);
+
+		assertThrown(server.request("session/close", `{"sessionId":"C"}`, (AcpReply) {}));
+		assertThrown(server.request("session/close", `{"sessionId":"unknown"}`, (AcpReply) {}));
+		assert(conn.sent.length == 0);
+
+		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{}}}`);
+		assert(server.protocolBroken && handler.unrouted.length == 1);
+		assert(conn.sent.length == 2);
+		auto cancel = jsonParse!JsonRpcRequest(conn.sent[0]);
+		auto close = jsonParse!JsonRpcRequest(conn.sent[1]);
+		assert(cancel.isNotification && cancel.method == "session/cancel");
+		assert(!close.isNotification && close.method == "session/close");
+		assert(cancel.params["sessionId"].deserializeTo!string() == "R");
+		assert(close.params["sessionId"].deserializeTo!string() == "R");
+
+		server.confirmedExit(1);
+		socketManager.loop();
+	}
+
+	// Root session/close is accepted and suppresses a duplicate close during retirement.
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		server.bindSession("R");
+		server.attachSession("C", new TestAcpSessionSink);
+
+		server.request("session/close", `{"sessionId":"R"}`, (AcpReply) {});
+		assert(conn.sent.length == 1);
+		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{}}}`);
+		assert(server.protocolBroken && conn.sent.length == 1);
+
+		server.confirmedExit(1);
+		socketManager.loop();
+	}
 }
