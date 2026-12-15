@@ -122,6 +122,228 @@
                 runHook postInstall
               '';
             };
+          opencode-cli =
+            let
+              # See docs/OPENCODE.md for the version bump procedure.
+              version = "2.5.1";
+              opencodeSrc = {
+                x86_64-linux = {
+                  url = "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${version}.tgz";
+                  hash = "sha256-FhnSJyoUMbL+NASmMNkWs1iXmvJN6Qix7fAQSPhJ4wg=";
+                };
+                aarch64-linux = {
+                  url = "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-${version}.tgz";
+                  hash = "sha256-ydQUJVOesl1VJw75erjqJCdfUz000usIznEB+0EgexQ=";
+                };
+              }.${system} or (throw "OpenCode CLI: unsupported system ${system}");
+              # Shared bounded server helper used by installPhase (to extract
+              # opencode-pty) and installCheckPhase (to verify shell + PTY).
+              runOpencodeShellHelper = ''
+                run_opencode_shell() {
+                  local run_dir="$1"
+                  local opencode_bin="$2"
+                  local shell_cmd="$3"
+                  local messages_out="$4"
+                  local expect_pty="$5"
+
+                  mkdir -p "$run_dir"/{home,data,config,cache,state,work}
+                  (
+                    set -euo pipefail
+                    export HOME="$run_dir/home"
+                    export XDG_DATA_HOME="$run_dir/data"
+                    export XDG_CONFIG_HOME="$run_dir/config"
+                    export XDG_CACHE_HOME="$run_dir/cache"
+                    export XDG_STATE_HOME="$run_dir/state"
+                    export OPENCODE_DISABLE_MODELS_FETCH=1
+                    export OPENCODE_DISABLE_AUTOUPDATE=1
+                    export OPENCODE_PASSWORD="nix-build-opencode-password"
+
+                    mkfifo "$run_dir/stdin" "$run_dir/stdout"
+                    # Open both FIFOs read-write in the parent first so neither
+                    # parent nor child can block on open().
+                    exec 3<>"$run_dir/stdin"
+                    exec 4<>"$run_dir/stdout"
+
+                    server_pid=""
+                    cleanup() {
+                      local rc=$?
+                      exec 3>&- 4>&-
+                      if [ -n "$server_pid" ]; then
+                        local waited=0
+                        while kill -0 "$server_pid" 2>/dev/null; do
+                          if [ "$waited" -ge 150 ]; then
+                            echo "opencode server (pid $server_pid) did not exit within 15s after closing stdin" >&2
+                            kill -TERM "$server_pid" 2>/dev/null || true
+                            sleep 1
+                            kill -KILL "$server_pid" 2>/dev/null || true
+                            wait "$server_pid" 2>/dev/null || true
+                            if [ "$rc" -eq 0 ]; then
+                              rc=1
+                            fi
+                            break
+                          fi
+                          sleep 0.1
+                          waited=$((waited + 1))
+                        done
+                        if [ "$waited" -lt 150 ]; then
+                          wait "$server_pid" || {
+                            local wait_rc=$?
+                            if [ "$rc" -eq 0 ]; then
+                              rc=$wait_rc
+                            fi
+                          }
+                        fi
+                      fi
+                      if [ "$rc" -ne 0 ] && [ -s "$run_dir/stderr.log" ]; then
+                        echo "--- opencode server stderr ---" >&2
+                        cat "$run_dir/stderr.log" >&2
+                      fi
+                      exit "$rc"
+                    }
+                    trap cleanup EXIT
+
+                    (
+                      cd "$run_dir/work"
+                      exec 3>&- 4>&-
+                      exec "$opencode_bin" serve --stdio --port 0
+                    ) <"$run_dir/stdin" >"$run_dir/stdout" 2>"$run_dir/stderr.log" &
+                    server_pid=$!
+
+                    ready_line=""
+                    ready_waited=0
+                    while ! IFS= read -r -t 1 ready_line <&4; do
+                      if ! kill -0 "$server_pid" 2>/dev/null; then
+                        echo "opencode server exited before printing readiness line" >&2
+                        exit 1
+                      fi
+                      ready_waited=$((ready_waited + 1))
+                      if [ "$ready_waited" -ge 30 ]; then
+                        echo "Timed out waiting 30s for readiness line from opencode serve --stdio" >&2
+                        exit 1
+                      fi
+                    done
+                    server_url="$(printf '%s\n' "$ready_line" | jq -er '.url')"
+
+                    session_id="$(curl -fsS --connect-timeout 10 --max-time 30 \
+                      -u "opencode:$OPENCODE_PASSWORD" \
+                      -H 'content-type: application/json' \
+                      -d "$(jq -nc --arg dir "$run_dir/work" '{location: {directory: $dir}}')" \
+                      "$server_url/api/session" | jq -er '.data.id')"
+
+                    curl -fsS --connect-timeout 10 --max-time 30 \
+                      -u "opencode:$OPENCODE_PASSWORD" \
+                      -H 'content-type: application/json' \
+                      -d "$(jq -nc --arg cmd "$shell_cmd" '{command: $cmd}')" \
+                      "$server_url/api/session/$session_id/shell"
+
+                    if [ -n "$messages_out" ]; then
+                      curl -fsS --connect-timeout 10 --max-time 30 \
+                        -u "opencode:$OPENCODE_PASSWORD" \
+                        "$server_url/api/session/$session_id/message" >"$messages_out"
+                    fi
+
+                    if [ "$expect_pty" = "1" ]; then
+                      # Confirm the patched opencode-pty daemon actually started (not
+                      # fallback) and did not re-extract into XDG_CACHE_HOME.
+                      find "$XDG_STATE_HOME/opencode/pty" -type f -name 'service.json' >"$run_dir/pty-services.list"
+                      mapfile -t pty_services <"$run_dir/pty-services.list"
+                      if [ "''${#pty_services[@]}" -lt 1 ]; then
+                        echo "opencode-pty daemon did not register service.json under $XDG_STATE_HOME/opencode/pty" >&2
+                        exit 1
+                      fi
+                      find "$XDG_CACHE_HOME" -type f -name 'opencode-pty' >"$run_dir/cached-pty.list"
+                      mapfile -t cached_pty <"$run_dir/cached-pty.list"
+                      if [ "''${#cached_pty[@]}" -ne 0 ]; then
+                        echo "opencode unexpectedly extracted opencode-pty into XDG_CACHE_HOME despite OPENCODE_PTY_BIN" >&2
+                        exit 1
+                      fi
+                      curl -fsS --connect-timeout 10 --max-time 30 \
+                        -u "opencode:$OPENCODE_PASSWORD" \
+                        -X POST \
+                        "$server_url/api/experimental/persistent-pty/shutdown" >/dev/null
+                    fi
+                  )
+                }
+              '';
+            in final.stdenv.mkDerivation {
+              pname = "opencode-cli";
+              inherit version;
+              src = final.fetchurl {
+                inherit (opencodeSrc) url hash;
+              };
+              nativeBuildInputs = [ final.patchelf final.makeWrapper final.curl final.jq ];
+              nativeInstallCheckInputs = [ final.curl final.jq ];
+              # Stripping corrupts Bun's appended payload.
+              dontStrip = true;
+              unpackPhase = ''
+                tar -xzf $src
+              '';
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 package/bin/opencode $out/bin/opencode
+                patchelf --set-interpreter ${final.stdenv.cc.bintools.dynamicLinker} \
+                  --set-rpath ${final.glibc}/lib \
+                  $out/bin/opencode
+
+                # Extract the embedded opencode-pty helper by triggering one shell call,
+                # then patchelf it and point OPENCODE_PTY_BIN at the patched binary.
+                ${runOpencodeShellHelper}
+                extract_dir="$TMPDIR/opencode-extract-pty"
+                run_opencode_shell "$extract_dir" "$out/bin/opencode" "true" "" 0
+
+                find "$extract_dir/cache/opencode/bin" -type f -name 'opencode-pty' >"$extract_dir/pty-bins.list"
+                mapfile -t pty_bins <"$extract_dir/pty-bins.list"
+                if [ "''${#pty_bins[@]}" -ne 1 ]; then
+                  echo "Expected exactly 1 extracted opencode-pty helper, found ''${#pty_bins[@]}" >&2
+                  exit 1
+                fi
+                install -Dm755 "''${pty_bins[0]}" $out/libexec/opencode-pty
+                patchelf --set-interpreter ${final.stdenv.cc.bintools.dynamicLinker} \
+                  --set-rpath ${final.glibc}/lib \
+                  $out/libexec/opencode-pty
+
+                wrapProgram $out/bin/opencode \
+                  --set-default OPENCODE_PTY_BIN "$out/libexec/opencode-pty"
+                runHook postInstall
+              '';
+              doInstallCheck = true;
+              installCheckPhase = ''
+                runHook preInstallCheck
+                check_dir="$TMPDIR/opencode-install-check"
+                mkdir -p "$check_dir"/{home,data}
+                version_out="$(HOME="$check_dir/home" XDG_DATA_HOME="$check_dir/data" "$out/bin/opencode" --version)"
+                if [ "$version_out" != "opencode v${version}" ]; then
+                  echo "Unexpected opencode --version output: '$version_out'" >&2
+                  exit 1
+                fi
+
+                ${runOpencodeShellHelper}
+                run_opencode_shell \
+                  "$check_dir" \
+                  "$out/bin/opencode" \
+                  "[ \"\$(readlink /proc/\$PPID/exe)\" = \"$out/libexec/opencode-pty\" ] && printf 'opencode-pty-%s\\n' ok" \
+                  "$check_dir/messages.json" \
+                  1
+
+                jq -e '
+                  [.data[] | select(.type == "shell")] as $shells |
+                  ($shells | length) == 1 and
+                  $shells[0].status == "exited" and
+                  $shells[0].exit == 0 and
+                  $shells[0].output.output == "opencode-pty-ok\n"
+                ' "$check_dir/messages.json" >/dev/null || {
+                  echo "Unexpected shell result in session messages:" >&2
+                  cat "$check_dir/messages.json" >&2
+                  if [ -s "$check_dir/stderr.log" ]; then
+                    echo "--- opencode server stderr ---" >&2
+                    cat "$check_dir/stderr.log" >&2
+                  fi
+                  exit 1
+                }
+
+                runHook postInstallCheck
+              '';
+            };
         })];
         config = {
           allowUnfree = true;
@@ -945,6 +1167,7 @@
         {
           inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen reference-parity codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           pi-cli = pkgs.callPackage ./nix/pi.nix {};
+          opencode-cli = pkgs.opencode-cli;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
