@@ -317,6 +317,19 @@ function getToolCallFilePaths(
       : null,
   );
 
+  addPath(
+    toolIs(
+      name,
+      driver,
+      toolServer,
+      "agy/read_file",
+      "agy/edit_file",
+      "agy/write_file",
+    ) && typeof input.Path === "string"
+      ? input.Path
+      : null,
+  );
+
   return paths;
 }
 
@@ -451,28 +464,138 @@ function renderSourceTreeCommand(
   );
 }
 
+interface ParsedReadRow {
+  prefix: string;
+  code: string;
+  terminator: string;
+}
+
+const agyShowingLinesRe = /^Showing lines (\d+)-(\d+) of (\d+)$/;
+const agyPartialReadRe =
+  /^Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes (\d+)-(\d+) of (\d+) in this line range(\.|, truncated at the \d+-byte limit\. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=\d+\.)$/;
+
+function isStrictPrefix(text: string, expected: string): boolean {
+  return (
+    text.length > 0 &&
+    text.length < expected.length &&
+    expected.startsWith(text)
+  );
+}
+
+/**
+ * Parse Antigravity read_file output, separating its leading range header and
+ * optional "(no newline at end of file)" footer from the file content, and
+ * stripping only guaranteed "<line>: " gutters.
+ * Returns null when the output is not a numbered read (e.g. "File is empty").
+ */
+function parseAgyReadFileResult(content: string): ParsedReadRow[] | null {
+  const firstNl = content.indexOf("\n");
+  if (firstNl === -1) return null;
+  const headerText = content.slice(0, firstNl);
+  const showingMatch = headerText.match(agyShowingLinesRe);
+  const partialMatch = showingMatch ? null : headerText.match(agyPartialReadRe);
+  if (!showingMatch && !partialMatch) return null;
+
+  const start = Number((showingMatch ?? partialMatch)![1]);
+  const end = Number((showingMatch ?? partialMatch)![2]);
+  const byteStart = partialMatch ? Number(partialMatch[4]) : 0;
+  const truncated = partialMatch !== null && partialMatch[7]!.startsWith(",");
+
+  let body = content.slice(firstNl + 1);
+  const noNewlineFooter = "\n(no newline at end of file)";
+  if (body.endsWith(noNewlineFooter)) {
+    body = body.slice(0, -noNewlineFooter.length);
+  }
+
+  const bodyRows = Array.from(splitOutputRows(body));
+
+  if (showingMatch || byteStart === 0) {
+    if (truncated && bodyRows.length > 1) {
+      const lastIdx = bodyRows.length - 1;
+      const last = bodyRows[lastIdx]!;
+      if (
+        last.terminator === "" &&
+        isStrictPrefix(last.text, `${start + lastIdx}: `)
+      ) {
+        bodyRows.pop();
+      }
+    }
+    return bodyRows.map(({ text, terminator }, i) => {
+      const expected = `${start + i}: `;
+      const prefix = text.startsWith(expected) ? expected : "";
+      return { prefix, code: text.slice(prefix.length), terminator };
+    });
+  }
+
+  // Partial read with byteStart > 0: agy formats "<line>: <text>" first and
+  // then slices by byte offset. Row 0 is genuinely ambiguous between a literal
+  // "N: " prefix and a generated gutter at a line boundary, so pass row 0
+  // verbatim; rows 1+ always begin after a newline at their generated gutters.
+  let row1Line: number | null = null;
+  if (bodyRows.length >= 2) {
+    const m = bodyRows[1]!.text.match(/^(\d+): /);
+    if (m) {
+      const n = Number(m[1]);
+      if (n > start && n <= end) row1Line = n;
+    }
+  }
+  if (truncated && bodyRows.length > 1) {
+    const lastIdx = bodyRows.length - 1;
+    const last = bodyRows[lastIdx]!;
+    if (last.terminator === "") {
+      if (row1Line !== null) {
+        if (isStrictPrefix(last.text, `${row1Line + (lastIdx - 1)}: `)) {
+          bodyRows.pop();
+        }
+      } else if (lastIdx === 1 && /^\d+:?$/.test(last.text)) {
+        for (let n = start + 1; n <= end; n++) {
+          if (isStrictPrefix(last.text, `${n}: `)) {
+            bodyRows.pop();
+            break;
+          }
+        }
+      }
+    }
+  }
+  return bodyRows.map(({ text, terminator }, i) => {
+    if (i === 0) return { prefix: "", code: text, terminator };
+    if (row1Line !== null) {
+      const expected = `${row1Line + (i - 1)}: `;
+      if (text.startsWith(expected)) {
+        return {
+          prefix: expected,
+          code: text.slice(expected.length),
+          terminator,
+        };
+      }
+    }
+    return { prefix: "", code: text, terminator };
+  });
+}
+
 function ReadResult({
   content,
   filePath,
   stripLineNumberGutter,
+  parsedRows,
 }: {
   content: string;
   filePath: string;
   stripLineNumberGutter: boolean;
+  parsedRows?: ParsedReadRow[];
 }) {
   const format = detectRenderableFormat(filePath);
   const lang = langFromPath(filePath);
 
   // Claude Read uses arrow or tab gutters; Copilot view uses dotted numbers.
-  const parsed = Array.from(
-    splitOutputRows(content),
-    ({ text, terminator }) => {
+  const parsed =
+    parsedRows ??
+    Array.from(splitOutputRows(content), ({ text, terminator }) => {
       const prefix = stripLineNumberGutter
         ? (text.match(/^(?:[^\S\r\n]*\d+[\u2192\t]|\d+\.[^\S\r\n])/)?.[0] ?? "")
         : "";
       return { prefix, code: text.slice(prefix.length), terminator };
-    },
-  );
+    });
 
   const codeOnly = parsed
     .map(({ code, terminator }) => code + terminator)
@@ -1802,12 +1925,17 @@ const agyRunCommandView: ToolInputView = (fields, { streaming }) => {
   const summary = fields.take("toolSummary", text);
   const isDaemon = fields.take("IsDaemon", oneOf(true));
   const unsandboxed = fields.take("BypassSandbox", oneOf(true));
+  const timeoutSeconds = fields.take("NotificationTimeoutSeconds", number);
+  fields.take("WaitMsBeforeAsync", number);
   return {
     subtitle: (
       <Fragment>
         {summary && subtitleText(summary)}
         {isDaemon && subtitleTag("daemon")}
         {unsandboxed && subtitleTag("unsandboxed")}
+        {timeoutTag(
+          timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined,
+        )}
       </Fragment>
     ),
     body: (
@@ -1825,6 +1953,7 @@ const agyReadFileView: ToolInputView = (fields) => {
   if (path === undefined) return null;
   const start = fields.take("StartLine", number);
   const end = fields.take("EndLine", number);
+  const byteOffset = fields.take("ByteOffset", number);
   const range =
     start !== undefined || end !== undefined
       ? `(${start ?? 1}–${end ?? ""})`
@@ -1834,6 +1963,7 @@ const agyReadFileView: ToolInputView = (fields) => {
       <Fragment>
         <PathDisplay path={path} />
         {range && subtitleText(range)}
+        {byteOffset !== undefined && subtitleText(`(byte ${byteOffset}+)`)}
       </Fragment>
     ),
   };
@@ -2743,7 +2873,10 @@ export const ToolCall = memo(
         : toolIs(name, driver, toolServer, "copilot/view", "pi/read") &&
             typeof input.path === "string"
           ? input.path
-          : null;
+          : toolIs(name, driver, toolServer, "agy/read_file") &&
+              typeof input.Path === "string"
+            ? input.Path
+            : null;
     const resultText = result ? extractResultText(result.content) : null;
     const cydoTaskItems = toolIs(
       name,
@@ -2756,8 +2889,14 @@ export const ToolCall = memo(
     )
       ? getCydoTaskResultItems(result)
       : null;
+    const agyReadRows =
+      toolIs(name, driver, toolServer, "agy/read_file") &&
+      resultText != null &&
+      !result!.isError
+        ? parseAgyReadFileResult(resultText)
+        : null;
     const useReadHighlight =
-      toolIs(
+      ((toolIs(
         name,
         driver,
         toolServer,
@@ -2765,9 +2904,10 @@ export const ToolCall = memo(
         "copilot/view",
         "pi/read",
       ) &&
-      filePath &&
-      resultText != null &&
-      !result!.isError;
+        resultText != null &&
+        !result!.isError) ||
+        agyReadRows !== null) &&
+      Boolean(filePath);
     const useExecCommandResult =
       toolIs(name, driver, toolServer, "codex/exec_command") &&
       resultText != null &&
@@ -2947,12 +3087,23 @@ export const ToolCall = memo(
           result.toolResult != null &&
           typeof result.toolResult === "object"
         ) {
-          if (
-            Array.isArray(result.toolResult)
-              ? result.toolResult.length > 0
-              : Object.keys(result.toolResult).length > 0
-          )
+          if (Array.isArray(result.toolResult)) {
+            if (result.toolResult.length > 0) return true;
+          } else if (useCommandExecutionResult) {
+            if (
+              Object.keys(
+                unknownToolResultFields(
+                  name,
+                  toolServer,
+                  driver,
+                  result.toolResult as Record<string, unknown>,
+                ),
+              ).length > 0
+            )
+              return true;
+          } else if (Object.keys(result.toolResult).length > 0) {
             return true;
+          }
         }
         if (typeof result.content === "string" && result.content.length > 0)
           return true;
@@ -3095,7 +3246,15 @@ export const ToolCall = memo(
               testId="cydo-call-target-open"
             />
           )}
-          {(toolIs(name, driver, toolServer, "claude/Edit", "pi/edit") ||
+          {(toolIs(
+            name,
+            driver,
+            toolServer,
+            "claude/Edit",
+            "pi/edit",
+            "agy/edit_file",
+            "agy/read_file",
+          ) ||
             toolIs(name, driver, toolServer, "codex/apply_patch") ||
             isFileWriteTool(name, driver, toolServer)) &&
             viewPaths.length > 0 &&
@@ -3289,9 +3448,10 @@ export const ToolCall = memo(
                   ) : useReadHighlight ? (
                     <LocalFileContext.Provider value={localFileAccess}>
                       <ReadResult
-                        content={resultText}
-                        filePath={filePath}
+                        content={resultText!}
+                        filePath={filePath!}
                         stripLineNumberGutter={driver !== "pi"}
+                        parsedRows={agyReadRows ?? undefined}
                       />
                     </LocalFileContext.Provider>
                   ) : useWebSearchResult ? (

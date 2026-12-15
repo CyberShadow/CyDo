@@ -3662,3 +3662,64 @@ it.each(["browse-only", "subagent", "failed"] as const)(
     expect(paragraph?.querySelector(".suggestion-chip")).toBeNull();
   },
 );
+
+it("opens and keeps the file viewer open for an untracked agy read_file path", async () => {
+  const fetchSpy = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response("hello\n", { status: 200 }));
+  onTestFinished(() => {
+    fetchSpy.mockRestore();
+  });
+  const root = roots.create();
+  await act(() => {
+    roots.render(
+      session({
+        driver: "agy",
+        historyLoaded: true,
+        messages: [
+          {
+            id: "msg-1",
+            type: "assistant",
+            content: [],
+            blockIds: ["read-1"],
+          },
+        ],
+        blocks: new Map([
+          [
+            "read-1",
+            {
+              itemId: "read-1",
+              type: "tool_use",
+              toolUseId: "read-1",
+              name: "read_file",
+              driver: "agy",
+              text: "",
+              input: { Path: "/workspace/untracked.txt" },
+              completed: true,
+              creationOrder: 0,
+              result: {
+                toolUseId: "read-1",
+                content: "Showing lines 1-1 of 1\n1: hello",
+                isError: false,
+              },
+            },
+          ],
+        ]),
+      }),
+      root,
+    );
+  });
+
+  const button = root.querySelector<HTMLButtonElement>(
+    ".tool-header .tool-view-file",
+  );
+  expect(button).not.toBeNull();
+  await act(() => {
+    button!.click();
+  });
+
+  expect(root.querySelector(".file-viewer")).not.toBeNull();
+  expect(root.querySelector(".file-viewer")?.textContent).toContain(
+    "untracked.txt",
+  );
+});

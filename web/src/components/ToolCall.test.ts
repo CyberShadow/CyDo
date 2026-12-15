@@ -3874,3 +3874,662 @@ describe("CyDo call target link", () => {
     );
   });
 });
+
+describe("Antigravity tool rendering", () => {
+  const roots = ownedRoots();
+
+  it("renders NotificationTimeoutSeconds as a tag, consumes WaitMsBeforeAsync, and shows non-zero exitCode", async () => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "run_command",
+              driver: "agy",
+              toolUseId: "agy-cmd-1",
+              input: {
+                CommandLine: "exit 7",
+                toolSummary: "Run failing command",
+                NotificationTimeoutSeconds: 600,
+                WaitMsBeforeAsync: 5000,
+              },
+              result: {
+                toolUseId: "agy-cmd-1",
+                content: "",
+                isError: true,
+                toolResult: { exitCode: 7 },
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+
+    await actStep();
+
+    const tags = Array.from(root.querySelectorAll(".tool-subtitle-tag")).map(
+      (el) => el.textContent,
+    );
+    expect(tags).toContain("600s");
+    expect(tags).not.toContain("5s");
+    expect(tags).not.toContain("5000ms");
+
+    const inputLabels = Array.from(
+      root.querySelectorAll(".tool-input-formatted .field-label"),
+    ).map((el) => el.textContent);
+    expect(inputLabels).not.toContain("NotificationTimeoutSeconds:");
+    expect(inputLabels).not.toContain("WaitMsBeforeAsync:");
+
+    expect(root.querySelector(".tool-call.tool-error")).not.toBeNull();
+    expect(root.querySelector(".unknown-result-fields")).toBeNull();
+    const exitCodeField = Array.from(
+      root.querySelectorAll(".tool-result-section .tool-input-field"),
+    ).find(
+      (field) =>
+        field.querySelector(".field-label")?.textContent === "exit_code:",
+    );
+    expect(exitCodeField).toBeDefined();
+    expect(
+      exitCodeField?.querySelector(".field-value")?.textContent.trim(),
+    ).toBe("7");
+  });
+
+  it("omits exit_code metadata when agy run_command exits 0", async () => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "run_command",
+              driver: "agy",
+              toolUseId: "agy-cmd-0",
+              input: {
+                CommandLine: "printf ok",
+                WaitMsBeforeAsync: 5000,
+              },
+              result: {
+                toolUseId: "agy-cmd-0",
+                content: "ok",
+                isError: false,
+                toolResult: { exitCode: 0 },
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+
+    await actStep();
+
+    expect(root.querySelector(".tool-call.tool-error")).toBeNull();
+    expect(root.querySelector(".unknown-result-fields")).toBeNull();
+    expect(root.textContent).not.toContain("exit_code:");
+  });
+
+  it("omits the Result disclosure when agy run_command exits 0 with no output", async () => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "run_command",
+              driver: "agy",
+              toolUseId: "agy-cmd-true",
+              input: {
+                CommandLine: "true",
+                WaitMsBeforeAsync: 5000,
+              },
+              result: {
+                toolUseId: "agy-cmd-true",
+                content: "",
+                isError: false,
+                toolResult: { exitCode: 0 },
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+
+    await actStep();
+
+    expect(root.querySelector(".tool-call.tool-error")).toBeNull();
+    expect(root.querySelector(".tool-result-header")).toBeNull();
+  });
+
+  it("renders agy read_file ByteOffset in subtitle and strips header and exact colon line numbers", async () => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-1",
+              input: {
+                Path: "/workspace/sample.ts",
+                StartLine: 1,
+                EndLine: 2,
+                ByteOffset: 1024,
+              },
+              result: {
+                toolUseId: "agy-read-1",
+                content:
+                  "Showing lines 1-2 of 2\n1: const x = 1;\n2: export { x };",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+
+    expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(
+      "/workspace/sample.ts",
+    );
+    expect(root.textContent).toContain("(1–2)");
+    expect(root.textContent).toContain("(byte 1024+)");
+
+    // Expand the tool input so any unconsumed ByteOffset spill into raw fields would be visible.
+    const toolHeader = root.querySelector<HTMLElement>(".tool-header");
+    expect(toolHeader).not.toBeNull();
+    await act(() => {
+      toolHeader!.click();
+    });
+    const labels = Array.from(root.querySelectorAll(".field-label")).map(
+      (el) => el.textContent,
+    );
+    expect(labels).not.toContain("ByteOffset:");
+
+    const resultHeader = root.querySelector(
+      ".tool-result-header",
+    ) as HTMLElement;
+    expect(resultHeader).not.toBeNull();
+    await act(() => {
+      resultHeader.click();
+    });
+    const gutters = Array.from(root.querySelectorAll(".line-number")).map(
+      (el) => el.textContent,
+    );
+    expect(gutters).toEqual(["1: ", "2: "]);
+    expect(root.querySelector(".tool-result")?.textContent).not.toContain(
+      "Showing lines",
+    );
+  });
+
+  it("passes row 0 verbatim on partial agy read_file with ByteOffset and strips only guaranteed gutters on rows 1+", async () => {
+    // Case 1: ByteOffset slices into line 2 right after agy's "2: " gutter so row 0
+    // begins with literal "2: literal" while row 1 has generated gutter "3: ".
+    const root1 = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-offset-1",
+              input: {
+                Path: "/workspace/notes.md",
+                ByteOffset: 10,
+              },
+              result: {
+                toolUseId: "agy-read-offset-1",
+                content:
+                  "Partial read (lines 1-3 of 3). Showing bytes 10-28 of 28 in this line range.\n2: literal\n3: trailer",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root1,
+      );
+    });
+    const header1 = root1.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      header1!.click();
+    });
+    const md1 = root1.querySelector(".markdown")?.textContent ?? "";
+    expect(md1).toContain("2: literal");
+    expect(md1).toContain("trailer");
+    expect(md1).not.toContain("3: trailer");
+    expect(md1).not.toContain("Partial read");
+
+    // Case 2: ByteOffset starts on the final row with no subsequent row; row 0 is
+    // passed verbatim without guessing.
+    const root2 = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-offset-2",
+              input: {
+                Path: "/workspace/notes.md",
+                ByteOffset: 9,
+              },
+              result: {
+                toolUseId: "agy-read-offset-2",
+                content:
+                  "Partial read (lines 1-2 of 2). Showing bytes 9-23 of 23 in this line range.\n2: 2: literal",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root2,
+      );
+    });
+    const header2 = root2.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      header2!.click();
+    });
+    const md2 = root2.querySelector(".markdown")?.textContent ?? "";
+    expect(md2).toContain("2: 2: literal");
+    expect(md2).not.toContain("Partial read");
+  });
+
+  it("parses byte-capped agy read_file headers at ByteOffset 0 and ByteOffset > 0", async () => {
+    // Byte-capped at offset 0: row 0 starts at a real gutter "1: " and renders Markdown heading.
+    const root0 = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-cap-0",
+              input: { Path: "/workspace/large.md" },
+              result: {
+                toolUseId: "agy-read-cap-0",
+                content:
+                  "Partial read (lines 1-800 of 1601). Showing bytes 0-46080 of 52719 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46080.\n1: # native capped read heading\n2: body line",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root0,
+      );
+    });
+    const header0 = root0.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      header0!.click();
+    });
+    expect(root0.querySelector(".markdown h1")?.textContent).toBe(
+      "native capped read heading",
+    );
+    expect(root0.querySelector(".markdown")?.textContent).not.toContain(
+      "Partial read",
+    );
+
+    // Byte-capped at offset > 0: row 0 is passed verbatim while row 1 strips its gutter.
+    const rootPos = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-cap-pos",
+              input: {
+                Path: "/workspace/large.md",
+                StartLine: 1,
+                EndLine: 800,
+                ByteOffset: 46080,
+              },
+              result: {
+                toolUseId: "agy-read-cap-pos",
+                content:
+                  "Partial read (lines 1-800 of 1601). Showing bytes 46080-92160 of 100000 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=92160.\n700: literal prefix\n701: next line",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        rootPos,
+      );
+    });
+    const headerPos = rootPos.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      headerPos!.click();
+    });
+    const mdPos = rootPos.querySelector(".markdown")?.textContent ?? "";
+    expect(mdPos).toContain("700: literal prefix");
+    expect(mdPos).toContain("next line");
+    expect(mdPos).not.toContain("701: next line");
+    expect(mdPos).not.toContain("Partial read");
+  });
+
+  it("drops a trailing partial gutter when a capped agy read_file cuts mid-gutter at offset 0 and offset > 0", async () => {
+    const text0 = "x".repeat(46074);
+    const root0 = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-cap-gutter-0",
+              input: { Path: "/workspace/probe-cap-gutter.ts" },
+              result: {
+                toolUseId: "agy-cap-gutter-0",
+                content: `Partial read (lines 1-2 of 2). Showing bytes 0-46080 of 46085 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46080.\n1: ${text0}\n2:`,
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root0,
+      );
+    });
+    const header0 = root0.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      header0!.click();
+    });
+    const pre0 = root0.querySelector("pre.tool-result");
+    expect(pre0).not.toBeNull();
+    const copy0 = pre0!.cloneNode(true) as HTMLElement;
+    copy0.querySelectorAll(".line-number").forEach((el) => {
+      el.remove();
+    });
+    expect(copy0.textContent).toBe(`${text0}\n`);
+
+    const textPos = "x".repeat(46077);
+    const rootPos = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-cap-gutter-pos",
+              input: {
+                Path: "/workspace/probe-cap-pos-gutter.ts",
+                ByteOffset: 6,
+              },
+              result: {
+                toolUseId: "agy-cap-gutter-pos",
+                content: `Partial read (lines 1-2 of 2). Showing bytes 6-46086 of 46091 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46086.\n${textPos}\n2:`,
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        rootPos,
+      );
+    });
+    const headerPos = rootPos.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      headerPos!.click();
+    });
+    const prePos = rootPos.querySelector("pre.tool-result");
+    expect(prePos).not.toBeNull();
+    const copyPos = prePos!.cloneNode(true) as HTMLElement;
+    copyPos.querySelectorAll(".line-number").forEach((el) => {
+      el.remove();
+    });
+    expect(copyPos.textContent).toBe(`${textPos}\n`);
+  });
+
+  it("preserves a trailing lone CR when stripping the agy no-newline footer", async () => {
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-lone-cr",
+              input: { Path: "/workspace/lone-cr.ts" },
+              result: {
+                toolUseId: "agy-read-lone-cr",
+                content:
+                  "Showing lines 1-1 of 1\n1: alpha\r\n(no newline at end of file)",
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+    const header = root.querySelector<HTMLElement>(".tool-result-header");
+    await act(() => {
+      header!.click();
+    });
+    const pre = root.querySelector("pre.tool-result");
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent).toBe("1: alpha\r");
+  });
+
+  it.each([
+    {
+      label: "LF-terminated file at exact EOF",
+      content:
+        "Partial read (lines 1-1 of 1). Showing bytes 8-8 of 8 in this line range.\n",
+    },
+    {
+      label: "unterminated file at exact EOF",
+      content:
+        "Partial read (lines 1-1 of 1). Showing bytes 8-8 of 8 in this line range.\n\n(no newline at end of file)",
+    },
+  ])(
+    "renders an empty result for agy read_file with zero body rows ($label)",
+    async ({ content }) => {
+      const root = roots.create();
+      await act(() => {
+        roots.render(
+          withTaskLinks(
+            h(
+              HighlightGateContext.Provider,
+              { value: false },
+              h(ToolCall, {
+                name: "read_file",
+                driver: "agy",
+                toolUseId: "agy-read-eof",
+                input: { Path: "/workspace/offset-at-end.ts", ByteOffset: 8 },
+                result: {
+                  toolUseId: "agy-read-eof",
+                  content,
+                  isError: false,
+                },
+              }),
+            ),
+          ),
+          root,
+        );
+      });
+      const header = root.querySelector<HTMLElement>(".tool-result-header");
+      await act(() => {
+        header!.click();
+      });
+      const pre = root.querySelector("pre.tool-result");
+      expect(pre).not.toBeNull();
+      expect(pre?.textContent).toBe("");
+    },
+  );
+
+  it("excludes Showing lines header and no-newline footer from agy read_file SVG preview", async () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="10"><rect width="12" height="10" fill="red"/></svg>';
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        withTaskLinks(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read_file",
+              driver: "agy",
+              toolUseId: "agy-read-svg",
+              input: { Path: "/workspace/icon.svg" },
+              result: {
+                toolUseId: "agy-read-svg",
+                content: `Showing lines 1-1 of 1\n1: ${svg}\n(no newline at end of file)`,
+                isError: false,
+              },
+            }),
+          ),
+        ),
+        root,
+      );
+    });
+
+    const resultHeader = root.querySelector(
+      ".tool-result-header",
+    ) as HTMLElement;
+    await act(() => {
+      resultHeader.click();
+    });
+    const img = root.querySelector<HTMLImageElement>("img");
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute("src")).toBe(
+      `data:image/svg+xml,${encodeURIComponent(svg)}`,
+    );
+  });
+
+  it("preserves literal colon prefixes in shared ReadResult (Claude Bash git show)", async () => {
+    useRealShellSemantic = true;
+    try {
+      const root = roots.create();
+      await act(() => {
+        roots.render(
+          withTaskLinks(
+            h(
+              HighlightGateContext.Provider,
+              { value: false },
+              h(ToolCall, {
+                name: "Bash",
+                driver: "claude",
+                toolUseId: "claude-git-show",
+                input: { command: "git show HEAD:colon-prefix.md" },
+                result: {
+                  toolUseId: "claude-git-show",
+                  content: "12: RELEASE MARKER\n34: SECOND MARKER\n",
+                  toolResult: {
+                    stdout: "12: RELEASE MARKER\n34: SECOND MARKER\n",
+                  },
+                  isError: false,
+                },
+              }),
+            ),
+          ),
+          root,
+        );
+      });
+      await actStep();
+      if (!root.querySelector(".tool-result-container")) {
+        const header = root.querySelector<HTMLElement>(".tool-result-header");
+        expect(header).not.toBeNull();
+        await act(() => {
+          header!.click();
+        });
+      }
+      await actPoll({
+        description: "semantic shell markdown read",
+        ready: () => root.querySelector(".markdown") !== null,
+      });
+      const markdownText = root.querySelector(".markdown")?.textContent ?? "";
+      expect(markdownText).toContain("12: RELEASE MARKER");
+      expect(markdownText).toContain("34: SECOND MARKER");
+    } finally {
+      useRealShellSemantic = false;
+    }
+  });
+
+  it.each([
+    {
+      name: "read_file",
+      input: {
+        Path: "/workspace/read.ts",
+      },
+    },
+    {
+      name: "edit_file",
+      input: {
+        Path: "/workspace/edited.ts",
+        Target: "old",
+        Replacement: "new",
+      },
+    },
+    {
+      name: "write_file",
+      input: {
+        Path: "/workspace/written.ts",
+        Content: "hello\n",
+      },
+    },
+  ])(
+    "shows the file-viewer button in the header for agy/$name",
+    async ({ name, input }) => {
+      const root = roots.create();
+      const onViewFile = vi.fn();
+      await act(() => {
+        roots.render(
+          withTaskLinks(
+            h(
+              HighlightGateContext.Provider,
+              { value: false },
+              h(ToolCall, {
+                name,
+                driver: "agy",
+                toolUseId: `agy-${name}`,
+                input,
+                onViewFile,
+              }),
+            ),
+          ),
+          root,
+        );
+      });
+
+      const button = root.querySelector<HTMLButtonElement>(
+        ".tool-header .tool-view-file",
+      );
+      expect(button).not.toBeNull();
+      await act(() => {
+        button!.click();
+      });
+      expect(onViewFile).toHaveBeenCalledWith(input.Path);
+    },
+  );
+});

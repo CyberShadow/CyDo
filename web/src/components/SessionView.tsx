@@ -404,6 +404,11 @@ function SessionViewInner({
         ? filePath
         : normalizeFilePath(filePath, cwd);
       const tracked = trackedFiles.get(absolutePath);
+      if (!tracked) {
+        setLinkedFiles((files) =>
+          files.includes(absolutePath) ? files : [...files, absolutePath],
+        );
+      }
       setFileViewerState((prev) => ({
         open: true,
         selectedFile: absolutePath,
