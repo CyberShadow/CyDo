@@ -1428,6 +1428,29 @@ struct CarrierWait
 	int queued_events;
 }
 
+enum ConditionCheckOutcome : string
+{
+	met = "met",
+	unmet = "unmet",
+	error = "error",
+}
+
+@WireSemantics(`The latest finished WaitUntil check.`)
+struct ConditionCheck
+{
+	ConditionCheckOutcome outcome;
+	long finished_at;
+	@WireSemantics(`Exit code, or -1 when the probe was killed by a signal, timed out or failed to launch.`)
+	int exit_code;
+	@JSONOptional string signal;
+	@JSONOptional bool timed_out;
+	@WireSemantics(`Launch failure message; empty when the probe ran.`)
+	@JSONOptional string launch_error;
+	@WireSemantics(`Combined stdout and stderr, cut at wait_until.max_output_bytes and made valid UTF-8.`)
+	string output;
+	@JSONOptional bool truncated;
+}
+
 @WireSemantics("Latest task-level CyDo wait. An empty wait clears the displayed row.")
 struct CydoTaskWaitingEvent
 {
