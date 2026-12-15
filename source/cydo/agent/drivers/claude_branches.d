@@ -84,6 +84,8 @@ struct ClaudeRewindMarker
 	ulong offset;
 	int line;
 	int retainedLine;
+	long firstWorkAt;
+	long lastWorkAt;
 
 	string title() const
 	{
@@ -93,8 +95,10 @@ struct ClaudeRewindMarker
 
 ClaudeRewindMarker[] claudeRewindMarkers(string content, string path = null)
 {
+	import std.typecons : Nullable;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
+	import cydo.protocol : parseIso8601Timestamp;
 
 	@JSONPartial static struct MarkerPrompt
 	{
@@ -104,6 +108,7 @@ ClaudeRewindMarker[] claudeRewindMarkers(string content, string path = null)
 	ClaudeRewindMarker[] markers;
 	string[string] prompts;
 	int[string] physicalLines;
+	Nullable!string firstWork, lastWork;
 	int lineNum;
 	foreach (line; content.jsonlRows)
 	{
@@ -115,6 +120,13 @@ ClaudeRewindMarker[] claudeRewindMarkers(string content, string path = null)
 		auto history = ClaudeCodeAgent.parseHistoryStructure(line, probe, user);
 		ClaudeCodeAgent.requireHistoryStructure(history, path, line, lineNum);
 
+		auto workTs = ClaudeCodeAgent.workTimestampText(history);
+		if (!workTs.isNull)
+		{
+			if (firstWork.isNull)
+				firstWork = workTs;
+			lastWork = workTs;
+		}
 		if (history.uuid.length)
 		{
 			physicalLines[history.uuid] = lineNum;
@@ -131,7 +143,9 @@ ClaudeRewindMarker[] claudeRewindMarkers(string content, string path = null)
 			auto cut = probe.cutUuid is ClaudeRewindRow.absent ? null : probe.cutUuid;
 			markers ~= ClaudeRewindMarker(cut,
 				prompts.get(cut, jsonParse!MarkerPrompt(line).lastPrompt), line,
-				line.ptr - content.ptr, lineNum, physicalLines.get(probe.leafUuid, 0));
+				line.ptr - content.ptr, lineNum, physicalLines.get(probe.leafUuid, 0),
+				firstWork.isNull ? 0 : parseIso8601Timestamp(firstWork.get).stdTime,
+				lastWork.isNull ? 0 : parseIso8601Timestamp(lastWork.get).stdTime);
 		}
 	}
 	return markers;
@@ -801,4 +815,51 @@ unittest
 	foreach (cut; [undoFirstUser, undoSecondUser])
 		assert(!classifyClaudeUndo(undoPrompt ~ undoReply ~ compact ~ promptAfterCompact, cut,
 			HistoryBoundaryKind.user, &agent.forkIdMatchesLine).append);
+}
+
+@("Claude rewind markers record prefix work timestamp spans")
+unittest
+{
+	import std.datetime : SysTime;
+	import std.json : JSONType, parseJSON;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	auto markers = claudeRewindMarkers(capture);
+	assert(markers.length == 2);
+	assert(markers[0].firstWorkAt == SysTime.fromISOExtString("2026-11-29T10:09:50.686Z").stdTime);
+
+	foreach (marker; markers)
+	{
+		long expectedFirst = 0, expectedLast = 0;
+		foreach (line; capture[0 .. cast(size_t) marker.offset].jsonlRows)
+		{
+			if (!line.length)
+				continue;
+			auto obj = parseJSON(line);
+			if (obj.type != JSONType.object)
+				continue;
+			auto typeVal = "type" in obj;
+			if (typeVal is null || typeVal.type != JSONType.string)
+				continue;
+			if (typeVal.str != "user" && typeVal.str != "assistant")
+				continue;
+			auto tsVal = "timestamp" in obj;
+			if (tsVal is null || tsVal.type != JSONType.string)
+				continue;
+			auto t = SysTime.fromISOExtString(tsVal.str).stdTime;
+			if (expectedFirst == 0)
+				expectedFirst = t;
+			expectedLast = t;
+		}
+		assert(expectedFirst != 0 && expectedLast >= expectedFirst);
+		assert(marker.firstWorkAt == expectedFirst);
+		assert(marker.lastWorkAt == expectedLast);
+	}
+
+	// Marker preceded only by attachment rows yields 0/0.
+	enum attachmentOnly = `{"type":"attachment","uuid":"att-1","timestamp":"2026-11-29T10:00:00.000Z"}` ~ "\n"
+		~ `{"type":"last-prompt","rewound":true,"cutUuid":"cut-1","leafUuid":"att-1","lastPrompt":"hi"}` ~ "\n";
+	auto emptyMarkers = claudeRewindMarkers(attachmentOnly);
+	assert(emptyMarkers.length == 1);
+	assert(emptyMarkers[0].firstWorkAt == 0 && emptyMarkers[0].lastWorkAt == 0);
 }

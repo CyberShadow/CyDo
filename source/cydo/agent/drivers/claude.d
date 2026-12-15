@@ -755,6 +755,91 @@ class ClaudeCodeAgent : Agent
 		return field.json.length && field.json[0] == '"' ? jsonParse!string(field.json) : null;
 	}
 
+	/// Extract the raw ISO-8601 timestamp text from a user/assistant history row.
+	/// Unlike the strict `workRecordTime` used by `recoverLastActive`, rows with
+	/// absent or non-string timestamps return null (matching replay, which turns
+	/// non-string timestamps into per-row diagnostics and allows untimestamped rows).
+	package(cydo) static Nullable!string workTimestampText(const ref HistoryRow row)
+	{
+		if (row.structuralError.length || (row.type != "user" && row.type != "assistant"))
+			return Nullable!string.init;
+		return row.timestamp.json.length && row.timestamp.json[0] == '"'
+			? Nullable!string(jsonParse!string(row.timestamp.json)) : Nullable!string.init;
+	}
+
+	/// Parse the work timestamp of a user/assistant history row using replay
+	/// strictness: absent or non-string timestamps yield null, while malformed
+	/// ISO-8601 strings throw.
+	package(cydo) static Nullable!AbsTime workTimestamp(const ref HistoryRow row)
+	{
+		import cydo.protocol : parseIso8601Timestamp;
+
+		auto text = workTimestampText(row);
+		return text.isNull ? Nullable!AbsTime.init : Nullable!AbsTime(parseIso8601Timestamp(text.get));
+	}
+
+	/// Return `[first, last]` StdTime of timestamped user/assistant rows in a
+	/// Claude transcript, or `[0, 0]` if absent (ENOENT) or containing no such rows.
+	/// Propagates all other I/O errors. Ignores a trailing partial line without a
+	/// newline terminator.
+	package(cydo) static long[2] transcriptWorkSpan(string path)
+	{
+		import core.stdc.errno : ENOENT;
+		import std.exception : ErrnoException;
+		import std.stdio : File, KeepTerminator;
+		import cydo.agent.drivers.claude_branches : ClaudeRewindRow;
+		import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
+		import cydo.foundation.platform.reverse_lines : foreachLineReverse;
+
+		File file;
+		try
+			file = File(path, "rb");
+		catch (ErrnoException e)
+		{
+			if (e.errno == ENOENT)
+				return [0, 0];
+			throw e;
+		}
+
+		long first = 0;
+		ClaudeRewindRow probe;
+		ClaudeHistoryUser.Decoded user;
+		foreach (raw; file.byLine(KeepTerminator.yes))
+		{
+			if (!raw.length || raw[$ - 1] != '\n')
+				break;
+			auto line = raw[0 .. $ - 1];
+			if (line.length && line[$ - 1] == '\r')
+				line = line[0 .. $ - 1];
+			if (!line.length)
+				continue;
+			auto row = parseHistoryStructure(line.idup, probe, user);
+			auto ts = workTimestamp(row);
+			if (!ts.isNull)
+			{
+				first = ts.get.stdTime;
+				break;
+			}
+		}
+		if (first == 0)
+			return [0, 0];
+
+		long last = first;
+		foreachLineReverse(path, (string line) {
+			if (!line.length)
+				return true;
+			auto row = parseHistoryStructure(line, probe, user);
+			auto ts = workTimestamp(row);
+			if (!ts.isNull)
+			{
+				last = ts.get.stdTime;
+				return false;
+			}
+			return true;
+		});
+		return [first, last];
+	}
+
 	import cydo.foundation.text.jsonl : JsonlRowDigest, jsonlRowDigest;
 
 	package(cydo) struct ClassifiedRow
@@ -1089,6 +1174,7 @@ class ClaudeCodeAgent : Agent
 	package(cydo) ResourceDiscovery[] discoverResourcesFromMarkers(const ref HistoryAccess owner,
 		const(ClaudeRewindMarker)[] markers)
 	{
+		import std.algorithm.sorting : multiSort;
 		import std.file : dirEntries, exists, readText, SpanMode;
 		import std.path : baseName, buildPath, stripExtension;
 
@@ -1098,30 +1184,38 @@ class ClaudeCodeAgent : Agent
 				discoveries ~= ResourceDiscovery(
 					TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid),
 					title: marker.title, runState: ResourceRunState.finished,
-					discoverySource: marker.source, historyByteLimit: Nullable!ulong(marker.offset));
+					discoverySource: marker.source, historyByteLimit: Nullable!ulong(marker.offset),
+					createdAt: marker.firstWorkAt, lastActive: marker.lastWorkAt);
 
 		auto subagents = buildPath(owner.path.stripExtension, "subagents");
 		if (!exists(subagents))
 			return discoveries;
 
+		ResourceDiscovery[] subagentDiscoveries;
 		foreach (entry; dirEntries(subagents, "agent-*.meta.json", SpanMode.shallow))
 		{
 			auto source = readText(entry.name);
 			auto metadata = jsonParse!ClaudeSubagentMetadata(source);
 			auto filename = baseName(entry.name);
 			auto id = filename["agent-".length .. $ - ".meta.json".length];
+			auto span = transcriptWorkSpan(entry.name[0 .. $ - ".meta.json".length] ~ ".jsonl");
 			auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
 				runState: metadata.finished ? ResourceRunState.finished : ResourceRunState.unknown,
-				discoverySource: source);
+				discoverySource: source, createdAt: span[0], lastActive: span[1]);
 			metadata.identify(discovery);
-			discoveries ~= discovery;
+			subagentDiscoveries ~= discovery;
 		}
+		multiSort!("a.createdAt < b.createdAt", "a.resource.id < b.resource.id")(subagentDiscoveries);
+		discoveries ~= subagentDiscoveries;
 		return discoveries;
 	}
 
 	@("Claude subagent history discovery uses sidecar parent IDs")
 	unittest
 	{
+		import std.algorithm.iteration : map;
+		import std.array : array;
+		import std.datetime : SysTime;
 		import std.file : mkdirRecurse, write;
 		import std.path : buildPath;
 
@@ -1133,21 +1227,51 @@ class ClaudeCodeAgent : Agent
 			`{"description":"Parent","agentType":"general-purpose","toolUseId":"launch-parent"}`);
 		write(buildPath(directory, "agent-a2.meta.json"),
 			`{"parentAgentId":"a1","agentType":"Explore","finished":true,"toolUseId":"launch-child"}`);
+		write(buildPath(directory, "agent-a0.meta.json"),
+			`{"description":"Sibling","agentType":"general-purpose","toolUseId":"launch-sibling"}`);
+
+		enum t0 = "2026-11-29T09:59:00.000Z";
+		enum t1 = "2026-11-29T10:00:00.000Z";
+		enum t2 = "2026-11-29T10:05:00.000Z";
+		enum tPartial = "2026-11-29T10:10:00.000Z";
+		write(buildPath(directory, "agent-a1.jsonl"),
+			`{"type":"attachment","timestamp":"` ~ t0 ~ `"}` ~ "\n"
+			~ `{"type":"user","timestamp":"` ~ t1 ~ `","message":{"role":"user","content":"go"}}` ~ "\n"
+			~ `{"type":"assistant","timestamp":"` ~ t2 ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n"
+			~ `{"type":"user","message":{"role":"user","content":"no timestamp"}}` ~ "\n"
+			~ `{"type":"assistant","timestamp":"` ~ tPartial ~ `","message":{"role":"assistant","content":"partial"}}`);
+		write(buildPath(directory, "agent-a0.jsonl"),
+			`{"type":"user","timestamp":"` ~ t1 ~ `","message":{"role":"user","content":"tie"}}` ~ "\n"
+			~ `{"type":"assistant","timestamp":"` ~ t2 ~ `","message":{"role":"assistant","content":"tie"}}` ~ "\n");
 
 		auto agent = new ClaudeCodeAgent;
 		auto owner = HistoryAccess(agent, NativeHistoryProfile.init, "session", buildPath(root, "session.jsonl"));
+		auto ordered = agent.discoverResources(owner, null);
+		assert(ordered.map!(d => d.resource.id).array == ["a2", "a0", "a1"]);
+
 		ResourceDiscovery[string] discoveries;
-		foreach (discovery; agent.discoverResources(owner, null))
+		foreach (discovery; ordered)
 			discoveries[discovery.resource.id] = discovery;
-		assert(discoveries.length == 2);
+		assert(discoveries.length == 3);
+		const expectedT1 = SysTime.fromISOExtString(t1).stdTime;
+		const expectedT2 = SysTime.fromISOExtString(t2).stdTime;
 		assert(discoveries["a1"].parentId is null);
 		assert(discoveries["a1"].title == "Parent");
 		assert(discoveries["a1"].toolUseId == "launch-parent");
 		assert(discoveries["a1"].runState == ResourceRunState.unknown);
+		assert(discoveries["a1"].createdAt == expectedT1 && discoveries["a1"].lastActive == expectedT2);
+		assert(discoveries["a0"].createdAt == expectedT1 && discoveries["a0"].lastActive == expectedT2);
 		assert(discoveries["a2"].parentId == "a1");
 		assert(discoveries["a2"].title == "Explore");
 		assert(discoveries["a2"].toolUseId == "launch-child");
 		assert(discoveries["a2"].runState == ResourceRunState.finished);
+		assert(discoveries["a2"].createdAt == 0 && discoveries["a2"].lastActive == 0);
+
+		// Non-ENOENT I/O errors must propagate rather than silently yielding 0/0.
+		import std.exception : assertThrown;
+		auto unreadable = buildPath(directory, "agent-unreadable.jsonl");
+		mkdirRecurse(unreadable);
+		assertThrown(ClaudeCodeAgent.transcriptWorkSpan(unreadable));
 	}
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)

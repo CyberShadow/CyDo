@@ -1728,7 +1728,7 @@ unittest
 unittest
 {
 	import std.algorithm : find;
-	import std.datetime : Clock;
+	import std.datetime : Clock, SysTime;
 
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
@@ -1740,6 +1740,7 @@ unittest
 	enum sessionId = "a2da1062-38b2-432a-8b54-f39ce9259971";
 	enum parentId = "a1d9b13e52d65fce9";
 	enum childId = "a3663792fbd53334f";
+	enum unknownId = "a0000000000000000";
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
@@ -1763,10 +1764,17 @@ unittest
 	write(ownerPath, "");
 	auto sidecarPath = buildPath(root, sessionId ~ "-", "subagents");
 	mkdirRecurse(sidecarPath);
+	enum parentStart = "2026-11-29T10:00:00.000Z";
+	enum parentEnd = "2026-11-29T10:02:00.000Z";
 	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".meta.json"),
 		`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch","finished":true}`);
+	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".jsonl"),
+		`{"type":"user","timestamp":"` ~ parentStart ~ `","message":{"role":"user","content":"parent"}}` ~ "\n"
+		~ `{"type":"assistant","timestamp":"` ~ parentEnd ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n");
 	write(buildPath(sidecarPath, "agent-" ~ childId ~ ".meta.json"),
 		`{"parentAgentId":"` ~ parentId ~ `","description":"Child","agentType":"general-purpose","toolUseId":"child-launch"}`);
+	write(buildPath(sidecarPath, "agent-" ~ unknownId ~ ".meta.json"),
+		`{"description":"Unknown","agentType":"general-purpose","toolUseId":"unknown-launch","finished":true}`);
 
 	auto liveChild = ResourceDiscovery(
 		resource: TaskResource(TaskResourceKind.claude_subagent, childId),
@@ -1785,25 +1793,197 @@ unittest
 	auto parentRow = rows.find!(row => row.tid == parentTid)[0];
 	auto childRow = rows.find!(row => row.tid == childTid)[0];
 
+	const expectedParentStart = SysTime.fromISOExtString(parentStart).stdTime;
+	const expectedParentEnd = SysTime.fromISOExtString(parentEnd).stdTime;
 	assert(app.tasks[childTid].createdAt == app.tasks[childTid].lastActive);
 	assert(app.tasks[childTid].createdAt >= before && app.tasks[childTid].createdAt <= after);
 	assert(childRow.createdAt == app.tasks[childTid].createdAt && childRow.lastActive == app.tasks[childTid].lastActive);
-	assert(app.tasks[parentTid].createdAt == 0 && app.tasks[parentTid].lastActive == 0);
-	assert(parentRow.createdAt == 0 && parentRow.lastActive == 0);
+	assert(app.tasks[parentTid].createdAt == expectedParentStart && app.tasks[parentTid].lastActive == expectedParentEnd);
+	assert(parentRow.createdAt == expectedParentStart && parentRow.lastActive == expectedParentEnd);
 
 	// Live revival of an existing row with unknown timestamps leaves it at 0/0.
-	auto reviveParent = ResourceDiscovery(
-		resource: TaskResource(TaskResourceKind.claude_subagent, parentId),
-		title: "Parent",
+	const unknownTid = app.taskResources.allocate(owner, [
+		ResourceDiscovery(
+			resource: TaskResource(TaskResourceKind.claude_subagent, unknownId),
+			title: "Unknown",
+			toolUseId: "unknown-launch",
+		),
+	])[0];
+	auto reviveUnknown = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, unknownId),
+		title: "Unknown",
 		runState: ResourceRunState.running,
-		toolUseId: "parent-launch",
+		toolUseId: "unknown-launch",
 		runId: "run-2",
 	);
-	assert(app.taskResources.discoverLive(owner, reviveParent));
+	assert(app.taskResources.discoverLive(owner, reviveUnknown));
 	rows = app.persistence.loadTasks();
-	parentRow = rows.find!(row => row.tid == parentTid)[0];
+	auto unknownRow = rows.find!(row => row.tid == unknownTid)[0];
+	assert(app.tasks[unknownTid].createdAt == 0 && app.tasks[unknownTid].lastActive == 0);
+	assert(unknownRow.createdAt == 0 && unknownRow.lastActive == 0);
+}
+
+@("Live child sidecar scan refills a migrated 0/0 parent from its transcript")
+unittest
+{
+	import std.algorithm : find;
+	import std.datetime : Clock, SysTime;
+
+	auto scratch = TestDir("sidecar-refill");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "b2da1062-38b2-432a-8b54-f39ce9259971";
+	enum parentId = "b1d9b13e52d65fce9";
+	enum childId = "b3663792fbd53334f";
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+
+	// Pre-existing failed parent with 0/0 timestamps (as after Migration 44 and a restart).
+	const parentTid = app.taskResources.allocate(owner, [
+		ResourceDiscovery(
+			resource: TaskResource(TaskResourceKind.claude_subagent, parentId),
+			title: "Parent",
+			toolUseId: "parent-launch",
+		),
+	])[0];
+	app.persistence.setStatus(parentTid, TaskStatus.failed);
+	app.tasks[parentTid].status = TaskStatus.failed;
 	assert(app.tasks[parentTid].createdAt == 0 && app.tasks[parentTid].lastActive == 0);
-	assert(parentRow.createdAt == 0 && parentRow.lastActive == 0);
+
+	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
+	write(ownerPath, "");
+	auto sidecarPath = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecarPath);
+	enum parentStart = "2026-11-29T10:00:00.000Z";
+	enum parentEnd = "2026-11-29T10:02:00.000Z";
+	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".meta.json"),
+		`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch","finished":true}`);
+	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".jsonl"),
+		`{"type":"user","timestamp":"` ~ parentStart ~ `","message":{"role":"user","content":"parent"}}` ~ "\n"
+		~ `{"type":"assistant","timestamp":"` ~ parentEnd ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n");
+	write(buildPath(sidecarPath, "agent-" ~ childId ~ ".meta.json"),
+		`{"parentAgentId":"` ~ parentId ~ `","description":"Child","agentType":"general-purpose","toolUseId":"child-launch"}`);
+
+	auto liveChild = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, childId),
+		title: "Child",
+		runState: ResourceRunState.running,
+		runId: "run-1",
+	);
+	const before = Clock.currStdTime;
+	assert(app.taskResources.discoverLive(owner, liveChild));
+	const after = Clock.currStdTime;
+
+	const childTid = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_subagent, childId)];
+	const expectedParentStart = SysTime.fromISOExtString(parentStart).stdTime;
+	const expectedParentEnd = SysTime.fromISOExtString(parentEnd).stdTime;
+	auto rows = app.persistence.loadTasks();
+	auto parentRow = rows.find!(r => r.tid == parentTid)[0];
+	auto childRow = rows.find!(r => r.tid == childTid)[0];
+
+	assert(app.tasks[parentTid].parentTid == owner);
+	assert(app.tasks[parentTid].status == TaskStatus.failed && parentRow.status == TaskStatus.failed);
+	assert(app.tasks[parentTid].createdAt == expectedParentStart && app.tasks[parentTid].lastActive == expectedParentEnd);
+	assert(parentRow.createdAt == expectedParentStart && parentRow.lastActive == expectedParentEnd);
+	assert(app.tasks[childTid].parentTid == parentTid);
+	assert(app.tasks[childTid].createdAt == app.tasks[childTid].lastActive);
+	assert(app.tasks[childTid].createdAt >= before && app.tasks[childTid].createdAt <= after);
+	assert(childRow.createdAt == app.tasks[childTid].createdAt && childRow.lastActive == app.tasks[childTid].lastActive);
+}
+
+@("Live sidecar scan refills a migrated 0/0 triggering subagent from its transcript")
+unittest
+{
+	import std.algorithm : find;
+	import std.datetime : SysTime;
+
+	auto scratch = TestDir("sidecar-trigger-refill");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "c2da1062-38b2-432a-8b54-f39ce9259971";
+	enum subId = "c1d9b13e52d65fce9";
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+
+	// Pre-existing subagent with 0/0 timestamps (as after Migration 44).
+	const subTid = app.taskResources.allocate(owner, [
+		ResourceDiscovery(
+			resource: TaskResource(TaskResourceKind.claude_subagent, subId),
+			title: "Parent",
+			toolUseId: "parent-launch",
+		),
+	])[0];
+	assert(app.tasks[subTid].createdAt == 0 && app.tasks[subTid].lastActive == 0);
+
+	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
+	write(ownerPath, "");
+	auto sidecarPath = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecarPath);
+	enum subStart = "2026-11-29T10:00:00.000Z";
+	enum subEnd = "2026-11-29T10:02:00.000Z";
+	write(buildPath(sidecarPath, "agent-" ~ subId ~ ".meta.json"),
+		`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch","finished":true}`);
+	write(buildPath(sidecarPath, "agent-" ~ subId ~ ".jsonl"),
+		`{"type":"user","timestamp":"` ~ subStart ~ `","message":{"role":"user","content":"parent"}}` ~ "\n"
+		~ `{"type":"assistant","timestamp":"` ~ subEnd ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n");
+
+	// Live notification without toolUseId triggers a sidecar scan on the existing subagent itself.
+	auto revival = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, subId),
+		title: "Parent",
+		runState: ResourceRunState.running,
+		runId: "parent-revival",
+	);
+	assert(app.taskResources.discoverLive(owner, revival));
+	assert(revival.toolUseId == "parent-launch");
+	assert(revival.createdAt == 0 && revival.lastActive == 0);
+
+	const expectedStart = SysTime.fromISOExtString(subStart).stdTime;
+	const expectedEnd = SysTime.fromISOExtString(subEnd).stdTime;
+	auto row = app.persistence.loadTasks().find!(r => r.tid == subTid)[0];
+	assert(app.tasks[subTid].parentTid == owner);
+	assert(app.tasks[subTid].createdAt == expectedStart && app.tasks[subTid].lastActive == expectedEnd);
+	assert(row.createdAt == expectedStart && row.lastActive == expectedEnd);
 }
 
 @("Nested Claude transcript rows wait for allocation and preserve native order")
@@ -2705,12 +2885,17 @@ unittest
 	foreach (i, cut; cuts)
 		assert(app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)] == views[i]);
 
+	auto loadedRows = app.persistence.loadTasks();
 	foreach (i, tid; views)
 	{
+		import std.algorithm : find;
 		auto view = &app.tasks[tid];
 		assert(view.parentTid == owner);
 		assert(view.resource == TaskResource(TaskResourceKind.claude_pre_undo, cuts[i]));
 		assert(view.title == titles[i]);
+		assert(view.createdAt == markers[i].firstWorkAt && view.lastActive == markers[i].lastWorkAt);
+		auto persistedView = loadedRows.find!(row => row.tid == tid)[0];
+		assert(persistedView.createdAt == markers[i].firstWorkAt && persistedView.lastActive == markers[i].lastWorkAt);
 		auto access = app.resolveTaskHistory(tid).requireAccess();
 		assert(access.path == ownerAccess.path && access.byteLimit.get == markers[i].offset);
 		fixture.socket.sent.length = 0;
