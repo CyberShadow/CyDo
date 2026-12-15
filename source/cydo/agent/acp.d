@@ -339,6 +339,8 @@ struct AcpSessionUpdate
 	/// Polymorphic payload: object (`AcpContentItem`) on `*_message_chunk` /
 	/// `agent_thought_chunk`, array (`AcpToolCallContentEntry[]`) on `tool_call_update`.
 	@JSONOptional JSONFragment content;
+	/// Antigravity >=1.5.31 step id shared by a pass's thought/message chunks.
+	@JSONOptional string messageId;
 
 	// tool_call / tool_call_update
 	@JSONOptional string toolCallId;

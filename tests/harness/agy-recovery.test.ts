@@ -199,7 +199,11 @@ harnessTest(
       () => statSync(bGate.started).size > beforeHeartbeat,
     );
     assert.equal(client.tasks.get(b)?.isProcessing, true);
-    assert.equal(survivorCommand()?.completed, false);
+    // The intermediate turn/stop of the async-output pass marks the backgrounded
+    // block completed, so the absence of a result shows the command is still running.
+    const survivor = survivorCommand();
+    assert.ok(survivor);
+    assert.equal(survivor.result, undefined);
 
     const bReleaseOffset = readGeminiRequests().length;
     bGate.release();

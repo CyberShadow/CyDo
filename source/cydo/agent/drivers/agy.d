@@ -60,12 +60,32 @@ import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 // ACP update -> CyDo TranslatedEvent translator (shared by live & session/load)
 // ---------------------------------------------------------------------------
 
+/// Translates ACP `session/update` notifications into CyDo `TranslatedEvent`s
+/// for both live turns and `session/load` replay.
+///
+/// Delimits each inference pass into its own assistant row by emitting an
+/// intermediate `turn/stop` before opening the next pass:
+/// 1. Non-empty `agent_thought_chunk` / `agent_message_chunk`: when `messageId`
+///    is present (Antigravity >=1.5.31), a boundary occurs whenever a row is
+///    open with a different step id; without `messageId` (1.5.23), a boundary
+///    occurs whenever the open row already has a `tool_call`.
+/// 2. `tool_call`: a boundary occurs when the open row already has a `tool_call`
+///    and a `usage_update` arrived after that row's last `tool_call`.
+///
+/// Replay limit: `session/load` omits `usage_update` (and 1.5.23 deduplicates
+/// identical `used` counts), so consecutive silent tool-only passes merge into
+/// one row in those cases.
 package(cydo.agent) final class AgyUpdateTranslator
 {
+	private enum RowTools { none, called, usageAfterCall }
+
 	private string activeItemId_;
 	private string activeItemType_;
 	private int nextItemSeq_;
 	private string[string] openTools_;
+	private bool rowOpen_;
+	private string rowStep_;
+	private RowTools rowTools_;
 	private string model_;
 	private string effort_;
 	private int contextUsed_;
@@ -110,6 +130,45 @@ package(cydo.agent) final class AgyUpdateTranslator
 		activeItemId_ = null;
 		activeItemType_ = null;
 		return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
+	}
+
+	private TranslatedEvent[] closeRow(string rawJson = null, UsageInfo usage = UsageInfo.init)
+	{
+		auto out_ = closeActiveStreamItem();
+		if (rowOpen_)
+		{
+			TurnStopEvent stopEv;
+			stopEv.model = model_;
+			stopEv.usage = usage;
+			out_ ~= TranslatedEvent(toJson(stopEv), rawJson, AbsTime.init, 0);
+		}
+		rowOpen_ = false;
+		rowStep_ = null;
+		rowTools_ = RowTools.none;
+		return out_;
+	}
+
+	private TranslatedEvent[] translateStreamChunk(string itemType, string deltaType,
+		const ref AcpSessionUpdate upd, string rawJson, bool accumulateResult)
+	{
+		auto item = upd.contentItem();
+		if (item.text.length == 0)
+			return null;
+		TranslatedEvent[] out_;
+		const bool boundary = upd.messageId.length > 0
+			? (rowOpen_ && rowStep_ != upd.messageId)
+			: (rowTools_ != RowTools.none);
+		if (boundary)
+			out_ ~= closeRow(rawJson);
+		if (!rowOpen_)
+			turnResultText_ = null;
+		if (upd.messageId.length > 0)
+			rowStep_ = upd.messageId;
+		rowOpen_ = true;
+		if (accumulateResult && item.type == "text")
+			turnResultText_ ~= item.text;
+		out_ ~= appendStreamChunk(itemType, deltaType, item.text, rawJson);
+		return out_;
 	}
 
 	private TranslatedEvent[] appendStreamChunk(string itemType, string deltaType,
@@ -164,12 +223,22 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return toJson(records);
 	}
 
-	/// Close any open streaming block (called at end of turn or end of replay).
+	/// Close any open streaming block and assistant row without emitting a
+	/// replay `turn/result` (used when a mid-prompt `user_message_chunk`
+	/// delimits rows on the live translator while the replay translator skips
+	/// the echoed user chunk itself). Leaves openTools_ intact because
+	/// background/daemon tool calls can complete in a later turn.
+	TranslatedEvent[] closeOpenRow()
+	{
+		return closeRow();
+	}
+
+	/// Close any open streaming block and assistant row (called at end of turn or end of replay).
 	/// Leaves openTools_ intact because background/daemon tool calls can complete
 	/// in a later turn.
-	TranslatedEvent[] flushOpenItems()
+	TranslatedEvent[] flushOpenItems(UsageInfo usage = UsageInfo.init, string stopRaw = null)
 	{
-		auto out_ = closeActiveStreamItem();
+		auto out_ = closeRow(stopRaw, usage);
 		if (replayMode_ && replayHasAssistantOutput_)
 		{
 			replayHasAssistantOutput_ = false;
@@ -218,25 +287,22 @@ package(cydo.agent) final class AgyUpdateTranslator
 		}
 
 		case "agent_message_chunk":
-		{
-			auto item = upd.contentItem();
-			if (item.type == "text" && item.text.length > 0)
-				turnResultText_ ~= item.text;
-			return appendStreamChunk("text", "text_delta", item.text, rawJson);
-		}
+			return translateStreamChunk("text", "text_delta", upd, rawJson, true);
 
 		case "agent_thought_chunk":
-		{
-			auto item = upd.contentItem();
-			return appendStreamChunk("thinking", "thinking_delta", item.text, rawJson);
-		}
+			return translateStreamChunk("thinking", "thinking_delta", upd, rawJson, false);
 
 		case "tool_call":
 		{
-			turnResultText_ = null;
-			auto out_ = closeActiveStreamItem();
 			enforce(upd.toolCallId.length > 0, "ACP tool_call missing toolCallId");
 			enforce(upd.name.length > 0, "ACP tool_call missing name");
+			TranslatedEvent[] out_;
+			if (rowTools_ == RowTools.usageAfterCall)
+				out_ ~= closeRow(rawJson);
+			turnResultText_ = null;
+			out_ ~= closeActiveStreamItem();
+			rowOpen_ = true;
+			rowTools_ = RowTools.called;
 			auto callId = upd.toolCallId;
 			auto rawInput = upd.rawInput.json.length > 0 ? upd.rawInput : JSONFragment("{}");
 			string name, toolServer, toolSource;
@@ -329,6 +395,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 			contextUsed_ = upd.used;
 			contextSize_ = upd.size;
 			usageSource_ ~= JSONFragment(rawJson);
+			if (rowTools_ == RowTools.called)
+				rowTools_ = RowTools.usageAfterCall;
 			return null;
 
 		case "available_commands_update":
@@ -1255,7 +1323,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			}
 		}
 
-		foreach (event; translator_.flushOpenItems())
+		auto stopUsage = failure is null
+			? UsageInfo(decoded.get.usage.inputTokens, decoded.get.usage.outputTokens)
+			: UsageInfo.init;
+		foreach (event; translator_.flushOpenItems(stopUsage, rawResponse))
 			output_.publish(event);
 		if (resumeSessionId_.length == 0)
 			appendReplayAfterHeld(replayTranslator_.flushOpenItems());
@@ -1269,11 +1340,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		else
 		{
 			auto pr = decoded.get;
-			TurnStopEvent stopEv;
-			stopEv.model = translator_.model;
-			stopEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
-			output_.publish(TranslatedEvent(toJson(stopEv), rawResponse, AbsTime.init, 0));
-
 			result.subtype = pr.stopReason == "cancelled" ? "interrupted" : "success";
 			result.is_error = false;
 			result.num_turns = 1;
@@ -1620,8 +1686,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			}
 			return;
 		case AgyAdmission.turnOutput:
-			if (resumeSessionId_.length == 0 && upd.sessionUpdate != "user_message_chunk")
-				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
+			if (resumeSessionId_.length == 0)
+				appendReplayAfterHeld(upd.sessionUpdate == "user_message_chunk"
+					? replayTranslator_.closeOpenRow()
+					: replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
 				output_.publish(ev);
 		}
@@ -2336,19 +2404,25 @@ unittest
 	assert(comp.item_id == "call_1" && !comp.is_error);
 	assert(res.item_id == "call_1" && res.content.json == `"done"`);
 
-	// Streamed text chunks share one item_id until flushed
+	// Streamed text chunks share one item_id until flushed; transitioning from a
+	// tool call closes the tool row with an intermediate turn/stop first.
 	auto evs3 = tr.translate(JSONFragment(
 		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}`));
 	auto evs4 = tr.translate(JSONFragment(
 		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}`));
-	assert(evs3.length == 2 && evs4.length == 1);
-	auto d1 = translatedEventAs!ItemDeltaEvent(evs3[1].translated);
+	assert(evs3.length == 3 && evs4.length == 1);
+	assert(translatedEventHead(evs3[0].translated).type == "turn/stop");
+	assert(translatedEventAs!TurnStopEvent(evs3[0].translated).model == "gemini-4-neon");
+	assert(translatedEventAs!ItemStartedEvent(evs3[1].translated).item_type == "text");
+	auto d1 = translatedEventAs!ItemDeltaEvent(evs3[2].translated);
 	auto d2 = translatedEventAs!ItemDeltaEvent(evs4[0].translated);
 	assert(d1.item_id == d2.item_id && d1.content == "hello " && d2.content == "world");
 
 	auto flushed = tr.flushOpenItems();
-	assert(flushed.length == 1);
+	assert(flushed.length == 2);
 	assert(translatedEventAs!ItemCompletedEvent(flushed[0].translated).item_id == d1.item_id);
+	assert(translatedEventHead(flushed[1].translated).type == "turn/stop");
+	assert(translatedEventAs!TurnStopEvent(flushed[1].translated).model == "gemini-4-neon");
 
 	// Session info updates are task metadata, not transcript events.
 	auto liveInfo = new AgyUpdateTranslator(false);
@@ -2532,6 +2606,382 @@ unittest
 	assert(started.item_type == "user_message" && started.text == "Read hello.txt" && started.is_replay);
 	assert(started.content.length == 1 && started.content[0].type == "text"
 		&& started.content[0].text == "Read hello.txt");
+}
+
+version (unittest) private string[] agyEventKinds(const TranslatedEvent[] events)
+{
+	string[] kinds;
+	foreach (ref ev; events)
+	{
+		auto head = translatedEventHead(ev.translated);
+		switch (head.type)
+		{
+		case "item/started":
+			kinds ~= "started:" ~ translatedEventAs!ItemStartedEvent(ev.translated).item_type;
+			break;
+		case "item/delta":
+			kinds ~= "delta";
+			break;
+		case "item/completed":
+			kinds ~= "completed";
+			break;
+		case "item/result":
+			kinds ~= "result";
+			break;
+		case "turn/stop":
+			kinds ~= "stop";
+			break;
+		default:
+			kinds ~= head.type;
+			break;
+		}
+	}
+	return kinds;
+}
+
+version (unittest) private string stripAgyMessageId(string json)
+{
+	enum key = `,"messageId":"`;
+	auto pos = json.indexOf(key);
+	if (pos < 0)
+		return json;
+	auto end = json.indexOf('"', pos + key.length);
+	assert(end > 0);
+	return json[0 .. pos] ~ json[end + 1 .. $];
+}
+
+@("AgyUpdateTranslator delimits live inference passes across 1.5.31 and 1.5.23 orderings")
+unittest
+{
+	string shape(string json, bool withId)
+	{
+		return withId ? json : stripAgyMessageId(json);
+	}
+
+	TranslatedEvent[] feedAll(AgyUpdateTranslator tr, string[] updates, bool withId)
+	{
+		TranslatedEvent[] out_;
+		foreach (u; updates)
+			out_ ~= tr.translate(JSONFragment(shape(u, withId)));
+		return out_;
+	}
+
+	foreach (withId; [true, false])
+	{
+		// Ordering 1: thought, text, usage, 2 parallel tools -> one row (no stop).
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			auto evs = feedAll(tr, [
+				`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 1 before parallel"},"messageId":"step-7"}`,
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking two things"},"messageId":"step-7"}`,
+				`{"sessionUpdate":"usage_update","used":560,"size":100000,"_meta":{"antigravity":{"turnUsage":{"inputTokens":500,"outputTokens":60,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":10,"totalTokens":560}}}}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_b1","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo p1"}}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_b1","status":"completed","rawOutput":"p1"}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_b2","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo p2"}}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_b2","status":"completed","rawOutput":"p2"}`,
+			], withId);
+			assert(agyEventKinds(evs) == [
+				"started:thinking", "delta",
+				"completed", "started:text", "delta",
+				"completed", "started:tool_use", "completed", "result",
+				"started:tool_use", "completed", "result",
+			]);
+		}
+
+		// Ordering 2: consecutive tool-only passes with usage between -> stop emitted on second tool_call, not usage.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":120,"size":100000}`)).length == 0);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_a1","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo step1"}}`)))
+				== ["started:tool_use"]);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_a1","status":"completed","rawOutput":"step1"}`)))
+				== ["completed", "result"]);
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":280,"size":100000}`)).length == 0);
+			enum fcA2 = `{"sessionUpdate":"tool_call","toolCallId":"fc_a2","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo step2"}}`;
+			auto secondTool = tr.translate(JSONFragment(fcA2));
+			assert(agyEventKinds(secondTool) == ["stop", "started:tool_use"]);
+			assert(secondTool[0].raw == fcA2);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_a2","status":"completed","rawOutput":"step2"}`)))
+				== ["completed", "result"]);
+		}
+
+		// Ordering 3: usage between text deltas of the same pass -> no stop.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			auto evs = feedAll(tr, [
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final-1 "},"messageId":"step-8"}`,
+				`{"sessionUpdate":"usage_update","used":415,"size":100000}`,
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final-2"},"messageId":"step-8"}`,
+			], withId);
+			assert(agyEventKinds(evs) == ["started:text", "delta", "delta"]);
+		}
+
+		// Ordering 4: tool pass, then usage, thought, text -> one stop emitted with the thought, not at usage.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			feedAll(tr, [
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_b3","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo p3"}}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_b3","status":"completed","rawOutput":"p3"}`,
+			], withId);
+			auto usageEvs = tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":933,"size":100000}`));
+			assert(usageEvs.length == 0);
+			auto thoughtJson = shape(
+				`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 3 final"},"messageId":"step-12"}`,
+				withId);
+			auto thoughtEvs = tr.translate(JSONFragment(thoughtJson));
+			assert(agyEventKinds(thoughtEvs) == ["stop", "started:thinking", "delta"]);
+			auto stopEv = translatedEventAs!TurnStopEvent(thoughtEvs[0].translated);
+			assert(stopEv.model == "gemini-4-neon");
+			assert(stopEv.usage == UsageInfo.init);
+			assert(thoughtEvs[0].raw == thoughtJson);
+
+			auto textEvs = tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nAll done B"},"messageId":"step-12"}`,
+				withId)));
+			assert(agyEventKinds(textEvs) == ["completed", "started:text", "delta"]);
+		}
+
+		// Ordering 5: text, usage, parallel tools -> no stop.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			auto evs = feedAll(tr, [
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Running two"},"messageId":"step-1"}`,
+				`{"sessionUpdate":"usage_update","used":300,"size":100000}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"rf_1","name":"read_file","status":"in_progress","rawInput":{}}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"rf_2","name":"read_file","status":"in_progress","rawInput":{}}`,
+			], withId);
+			assert(agyEventKinds(evs) == ["started:text", "delta", "completed", "started:tool_use", "started:tool_use"]);
+		}
+
+		// Ordering 6: tool, update, tool with no usage (1.5.23 dedup limit) -> merged.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			auto evs = feedAll(tr, [
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_1","name":"run_command","status":"in_progress","rawInput":{}}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_1","status":"completed","rawOutput":"ok"}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"fc_2","name":"run_command","status":"in_progress","rawInput":{}}`,
+			], withId);
+			assert(agyEventKinds(evs) == ["started:tool_use", "completed", "result", "started:tool_use"]);
+		}
+
+		// Ordering 7: backgrounded tool -> 1.5.31 yields 4 rows (3 intermediate stops);
+		// 1.5.23 yields 3 rows (2 intermediate stops; passes 2+3 merge).
+		// Usage updates emit nothing; each stop falls on the new pass's chunk; late bg_1 emits completed + result.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":120,"size":100000}`)).length == 0);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call","toolCallId":"bg_1","name":"run_command","status":"in_progress","rawInput":{}}`)))
+				== ["started:tool_use"]);
+			assert(agyEventKinds(tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Continuing"},"messageId":"step-3"}`,
+				withId)))) == ["stop", "started:text", "delta"]);
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":230,"size":100000}`)).length == 0);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call","toolCallId":"ed_1","name":"edit_file","status":"in_progress","rawInput":{}}`)))
+				== ["completed", "started:tool_use"]);
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"ed_1","status":"completed","rawOutput":"edited"}`)))
+				== ["completed", "result"]);
+			assert(agyEventKinds(tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-5"}`,
+				withId)))) == ["stop", "started:text", "delta"]);
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":310,"size":100000}`)).length == 0);
+			auto lateBg = tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"bg_1","status":"completed","rawOutput":"bg done"}`));
+			assert(agyEventKinds(lateBg) == ["completed", "result"]);
+			assert(translatedEventAs!ItemCompletedEvent(lateBg[0].translated).item_id == "bg_1");
+			assert(translatedEventAs!ItemResultEvent(lateBg[1].translated).item_id == "bg_1");
+			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":410,"size":100000}`)).length == 0);
+			auto wakeUp = tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All finished"},"messageId":"step-7"}`,
+				withId)));
+			assert(agyEventKinds(wakeUp) == (withId
+				? ["completed", "stop", "started:text", "delta"]
+				: ["delta"]));
+			assert(agyEventKinds(tr.flushOpenItems(UsageInfo(400, 50), `{"stopReason":"end_turn"}`))
+				== ["completed", "stop"]);
+		}
+
+		// Ordering 8: session-start used:0 and between-prompt model-switch usage_update -> no stop.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			auto evs = feedAll(tr, [
+				`{"sessionUpdate":"usage_update","used":0,"size":100000}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","status":"in_progress","rawInput":{}}`,
+			], withId);
+			assert(agyEventKinds(evs) == ["started:tool_use"]);
+			auto flushed = tr.flushOpenItems(UsageInfo(10, 5), `{"raw":"r1"}`);
+			assert(agyEventKinds(flushed) == ["stop"]);
+			assert(translatedEventAs!TurnStopEvent(flushed[0].translated).usage == UsageInfo(10, 5));
+			assert(flushed[0].raw == `{"raw":"r1"}`);
+			// Second flush emits nothing, and openTools_ remains intact across flushOpenItems
+			// so a background/daemon tool can complete between turns without opening a row.
+			assert(tr.flushOpenItems().length == 0);
+			assert(tr.hasOpenTool("t1"));
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":"late"}`)))
+				== ["completed", "result"]);
+			assert(!tr.hasOpenTool("t1"));
+			assert(tr.flushOpenItems().length == 0);
+
+			// Model switch usage_update after flush does not arm a boundary for the next tool_call.
+			auto nextTurn = feedAll(tr, [
+				`{"sessionUpdate":"usage_update","used":410,"size":200000}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"t2","name":"run_command","status":"in_progress","rawInput":{}}`,
+			], withId);
+			assert(agyEventKinds(nextTurn) == ["started:tool_use"]);
+			// closeOpenRow also preserves openTools_.
+			assert(agyEventKinds(tr.closeOpenRow()) == ["stop"]);
+			assert(tr.hasOpenTool("t2"));
+			assert(agyEventKinds(tr.translate(JSONFragment(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"t2","status":"completed","rawOutput":"after-close"}`)))
+				== ["completed", "result"]);
+			assert(!tr.hasOpenTool("t2"));
+		}
+
+		// Empty-text chunk after a tool -> no events, no boundary.
+		{
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+			feedAll(tr, [
+				`{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","status":"in_progress","rawInput":{}}`,
+			], withId);
+			auto emptyText = tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":""},"messageId":"step-9"}`,
+				withId)));
+			assert(emptyText.length == 0);
+			auto emptyThought = tr.translate(JSONFragment(shape(
+				`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":""},"messageId":"step-9"}`,
+				withId)));
+			assert(emptyThought.length == 0);
+		}
+	}
+
+	// Turn result text resets at messageId boundary and on tool_call.
+	{
+		auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
+		tr.translate(JSONFragment(
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pass 1"},"messageId":"step-5"}`));
+		tr.translate(JSONFragment(
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pass 2"},"messageId":"step-7"}`));
+		assert(tr.takeTurnResultText() == "pass 2");
+
+		tr.translate(JSONFragment(
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before tool"},"messageId":"step-9"}`));
+		tr.translate(JSONFragment(
+			`{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","status":"in_progress","rawInput":{}}`));
+		assert(tr.takeTurnResultText().length == 0);
+	}
+}
+
+@("AgyUpdateTranslator replays 1.5.31 and 1.5.23 session/load sequences with pass boundaries")
+unittest
+{
+	enum replay1531 = [
+		// Scenario A: two silent tool passes (merge on replay) then text
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run SCENARIO_A"}}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_a1","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo step1"},"rawOutput":"step1"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_a2","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo step2"},"rawOutput":"step2"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done A"},"messageId":"step-5"}`,
+		// Scenario B: thought+text+2 parallel tools, thought+tool, thought+text
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run SCENARIO_B"}}`,
+		`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 1 before parallel"},"messageId":"step-7"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking two things"},"messageId":"step-7"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_b1","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo p1"},"rawOutput":"p1"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_b2","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo p2"},"rawOutput":"p2"}`,
+		`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 2 after parallel"},"messageId":"step-10"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_b3","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo p3"},"rawOutput":"p3"}`,
+		`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 3 final"},"messageId":"step-12"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nAll done B"},"messageId":"step-12"}`,
+		// Scenario C: fc_c1..3 merge on replay, then text
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run SCENARIO_C"}}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_c1","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo fast"},"rawOutput":"fast"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_c2","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo slow"},"rawOutput":"slow"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_c3","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo after_parallel"},"rawOutput":"after_parallel"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done C"},"messageId":"step-19"}`,
+		// Scenario D: text+tool, text+tool, text
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run SCENARIO_D"}}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first pre-tool"},"messageId":"step-21"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_d1","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo d1"},"rawOutput":"d1"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nsecond pre-tool"},"messageId":"step-23"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"fc_d2","name":"run_command","status":"completed","rawInput":{"CommandLine":"echo d2"},"rawOutput":"d2"}`,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nAll done D"},"messageId":"step-25"}`,
+	];
+
+	foreach (withId; [true, false])
+	{
+		auto tr = new AgyUpdateTranslator(replayMode: true);
+		TranslatedEvent[] evs;
+		foreach (u; replay1531)
+			evs ~= tr.translate(JSONFragment(withId ? u : stripAgyMessageId(u)));
+		evs ~= tr.flushOpenItems();
+
+		assert(agyEventKinds(evs) == [
+			// Scenario A
+			"started:user_message",
+			"started:tool_use", "completed", "result",
+			"started:tool_use", "completed", "result",
+			"stop", "started:text", "delta",
+			"completed", "stop", "turn/result",
+			// Scenario B
+			"started:user_message",
+			"started:thinking", "delta",
+			"completed", "started:text", "delta",
+			"completed", "started:tool_use", "completed", "result",
+			"started:tool_use", "completed", "result",
+			"stop", "started:thinking", "delta",
+			"completed", "started:tool_use", "completed", "result",
+			"stop", "started:thinking", "delta",
+			"completed", "started:text", "delta",
+			"completed", "stop", "turn/result",
+			// Scenario C (fc_c1..3 merge)
+			"started:user_message",
+			"started:tool_use", "completed", "result",
+			"started:tool_use", "completed", "result",
+			"started:tool_use", "completed", "result",
+			"stop", "started:text", "delta",
+			"completed", "stop", "turn/result",
+			// Scenario D
+			"started:user_message",
+			"started:text", "delta",
+			"completed", "started:tool_use", "completed", "result",
+			"stop", "started:text", "delta",
+			"completed", "started:tool_use", "completed", "result",
+			"stop", "started:text", "delta",
+			"completed", "stop", "turn/result",
+		]);
+	}
+
+	// 1.5.31 messageId change separates consecutive text passes on replay.
+	{
+		auto tr = new AgyUpdateTranslator(replayMode: true);
+		TranslatedEvent[] evs;
+		evs ~= tr.translate(JSONFragment(
+			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"bg"}}`));
+		evs ~= tr.translate(JSONFragment(
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-5"}`));
+		evs ~= tr.translate(JSONFragment(
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"},"messageId":"step-7"}`));
+		evs ~= tr.flushOpenItems();
+		assert(agyEventKinds(evs) == [
+			"started:user_message",
+			"started:text", "delta",
+			"completed", "stop", "started:text", "delta",
+			"completed", "stop", "turn/result",
+		]);
+	}
+
+	// A replayed user turn with no assistant output yields no stop and no turn/result.
+	{
+		auto tr = new AgyUpdateTranslator(replayMode: true);
+		auto evs = tr.translate(JSONFragment(
+			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"unanswered"}}`));
+		evs ~= tr.flushOpenItems();
+		assert(agyEventKinds(evs) == ["started:user_message"]);
+	}
 }
 
 @("AgyAgent resolves model specs and honors aliases")
@@ -3639,6 +4089,7 @@ unittest
 			(AgentSubmissionReceipt) { accepted = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
 		socketManager.loop();
 		assert(accepted && f.methods == ["session/new", "session/prompt"]);
+		f.update("X");
 		f.reply(`{"stopReason":"end_turn"}`);
 		auto stops = f.published("turn/stop");
 		assert(stops.length == 1 && translatedEventAs!TurnStopEvent(stops[0].translated).model == "gemini-4-neon");
@@ -3713,6 +4164,7 @@ version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 	f.reply(`{"configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"xhigh"}]}`);
 	assert(switchError !is null && switchError.msg.indexOf("xhigh is unavailable") >= 0);
 	assert(accepted && promptError is null && f.methods[6 .. $] == ["session/prompt"]);
+	f.update("X");
 	f.reply(`{"stopReason":"end_turn"}`);
 	auto stops = f.published("turn/stop");
 	assert(stops.length == 1 && translatedEventAs!TurnStopEvent(stops[0].translated).model == "gemini-4-neon");
@@ -4421,7 +4873,6 @@ unittest
 	assert(f.published("cydo/task_diagnostic").length == 1);
 	f.assertLeaseFree();
 }
-
 @("Antigravity reports native titles on fresh and resumed sessions after prompt acceptance without summary events")
 unittest
 {
@@ -4511,6 +4962,173 @@ unittest
 		assert(f.published("session/summary").length == 0);
 		foreach (ev; session.resumedHistoryEvents_)
 			assert(translatedEventHead(ev.translated).type != "session/summary");
+
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity publishes per-pass stops live, in liveHistory, and on failed prompts with output")
+unittest
+{
+	auto dir = TestDir("agy-session-pass-stops");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}`);
+
+	f.session.sendMessage([ContentBlock("text", "run")]).ignoreResult();
+	socketManager.loop();
+
+	void feedUpdate(string updateJson)
+	{
+		f.conn.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
+			updateJson));
+		socketManager.loop();
+	}
+
+	feedUpdate(`{"sessionUpdate":"tool_call","toolCallId":"fc_1","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo hi"}}`);
+	feedUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"fc_1","status":"completed","rawOutput":"hi"}`);
+	feedUpdate(`{"sessionUpdate":"usage_update","used":200,"size":100000}`);
+	feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"},"messageId":"step-3"}`);
+	enum replyResult = `{"stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":30}}`;
+	f.reply(replyResult);
+
+	auto stops = f.published("turn/stop");
+	assert(stops.length == 2);
+	auto interStop = translatedEventAs!TurnStopEvent(stops[0].translated);
+	auto finalStop = translatedEventAs!TurnStopEvent(stops[1].translated);
+	assert(interStop.model == "gemini-4-neon" && interStop.usage == UsageInfo.init);
+	assert(finalStop.model == "gemini-4-neon" && finalStop.usage == UsageInfo(200, 30));
+	assert(stops[1].raw.indexOf(replyResult) >= 0);
+
+	DriverHistory liveHist;
+	f.read(() => f.session).then((DriverHistory h) { liveHist = h; },
+		(Exception e) { assert(false, e.msg); }).ignoreResult();
+	socketManager.loop();
+	assert(agyEventKinds(liveHist.events) == [
+		"started:user_message",
+		"started:tool_use", "completed", "result",
+		"stop", "started:text", "delta",
+		"completed", "stop", "turn/result",
+	]);
+
+	// A failing prompt with an open row publishes a stop before its error turn/result.
+	auto beforeFail = f.events.length;
+	f.session.sendMessage([ContentBlock("text", "fail")]).ignoreResult();
+	socketManager.loop();
+	feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"},"messageId":"step-5"}`);
+	f.reply(`{"code":-32000,"message":"boom"}`, error: true);
+
+	auto failEvents = f.events[beforeFail .. $];
+	assert(agyEventKinds(failEvents) == [
+		"started:user_message", "turn/working",
+		"started:text", "delta",
+		"completed", "stop", "turn/result",
+	]);
+	auto errResult = translatedEventAs!TurnResultEvent(failEvents[$ - 1].translated);
+	assert(errResult.is_error && errResult.subtype == "error");
+
+	// A successful prompt with no assistant output publishes no turn/stop.
+	auto beforeEmpty = f.events.length;
+	f.session.sendMessage([ContentBlock("text", "empty")]).ignoreResult();
+	socketManager.loop();
+	f.reply(`{"stopReason":"end_turn"}`);
+	auto emptyEvents = f.events[beforeEmpty .. $];
+	assert(agyEventKinds(emptyEvents) == ["started:user_message", "turn/working", "turn/result"]);
+
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity keeps live and liveHistory stop parity across mid-prompt user_message_chunk")
+unittest
+{
+	foreach (withId; [true, false])
+	{
+		auto dir = TestDir("agy-live-user-chunk-parity");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}`);
+
+		f.session.sendMessage([ContentBlock("text", "go")]).ignoreResult();
+		socketManager.loop();
+
+		void feedUpdate(string updateJson)
+		{
+			auto payload = withId ? updateJson : stripAgyMessageId(updateJson);
+			f.conn.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
+				payload));
+			socketManager.loop();
+		}
+
+		auto beforeTurn = f.events.length;
+		feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"},"messageId":"step-1"}`);
+		feedUpdate(`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"mid-prompt"}}`);
+		feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second"},"messageId":"step-1"}`);
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}`);
+
+		auto liveKinds = agyEventKinds(f.events[beforeTurn .. $]);
+		assert(liveKinds == [
+			"started:text", "delta",
+			"completed", "stop",
+			"started:user_message",
+			"started:text", "delta",
+			"completed", "stop", "turn/result",
+		]);
+		assert(translatedEventAs!TurnResultEvent(f.events[$ - 1].translated).result == "second");
+
+		DriverHistory liveHist;
+		f.read(() => f.session).then((DriverHistory h) { liveHist = h; },
+			(Exception e) { assert(false, e.msg); }).ignoreResult();
+		socketManager.loop();
+		assert(agyEventKinds(liveHist.events) == [
+			"started:user_message",
+			"started:text", "delta",
+			"completed", "stop",
+			"started:text", "delta",
+			"completed", "stop", "turn/result",
+		]);
+
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity preserves turn result text when user_message_chunk follows final assistant text")
+unittest
+{
+	foreach (withId; [true, false])
+	{
+		auto dir = TestDir("agy-trailing-user-chunk-result");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}`);
+
+		f.session.sendMessage([ContentBlock("text", "go")]).ignoreResult();
+		socketManager.loop();
+
+		void feedUpdate(string updateJson)
+		{
+			auto payload = withId ? updateJson : stripAgyMessageId(updateJson);
+			f.conn.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
+				payload));
+			socketManager.loop();
+		}
+
+		feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final answer"},"messageId":"step-1"}`);
+		feedUpdate(`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"trailing"}}`);
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}`);
+
+		assert(f.published("turn/stop").length == 1);
+		auto results = f.published("turn/result");
+		assert(results.length == 1);
+		assert(translatedEventAs!TurnResultEvent(results[0].translated).result == "final answer");
 
 		f.session.end(EndMode.finishTurn);
 		f.finish();
