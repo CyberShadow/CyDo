@@ -2,6 +2,7 @@ import type { ErrorMessage, TaskCreatedMessage, TaskListEntry, TasksListMessage,
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
+import { get as httpGet } from "node:http";
 import { test, expect } from "../playwright-fixtures";
 import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
@@ -13,9 +14,10 @@ import type {
   TaskTypesListMessage,
 } from "../../web/src/protocol";
 
+const BACKEND_HOST = "127.0.0.1";
 const BACKEND_PORT =
   process.env.CYDO_TEST_PORT ?? process.env.CYDO_LISTEN_PORT ?? "3940";
-const BACKEND_URL = `http://localhost:${BACKEND_PORT}`;
+const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
 
 function backendOptions(workDir: string, workerHome: string): SpawnOptions {
   return {
@@ -23,6 +25,7 @@ function backendOptions(workDir: string, workerHome: string): SpawnOptions {
     env: {
       ...process.env,
       CYDO_AUTH: "disabled",
+      CYDO_LISTEN_ADDRESS: BACKEND_HOST,
       HOME: workerHome,
       XDG_DATA_HOME: `${workDir}/data`,
     },
@@ -334,7 +337,27 @@ async function rewriteConfigAndWaitForReload(
 }
 
 async function expectBackendAlive(backend: { readonly exitCode: number | null }): Promise<void> {
-  await new Promise((r) => setTimeout(r, 500));
+  // Use node:http against the pinned literal IPv4 loopback address rather than
+  // global fetch (Undici's 300s headersTimeout) or a multi-family hostname
+  // (Node's 250ms autoSelectFamily attempt timer) so hangTimeout is the only
+  // deadline.
+  const statusCode = await new Promise<number>((resolve, reject) => {
+    const req = httpGet(
+      BACKEND_URL,
+      {
+        agent: false,
+        signal: AbortSignal.timeout(hangTimeout),
+      },
+      (res) => {
+        res.resume();
+        res.once("error", reject);
+        res.once("end", () => resolve(res.statusCode ?? 0));
+      },
+    );
+    req.once("error", reject);
+  });
+  expect(statusCode, `GET ${BACKEND_URL} should succeed`).toBeGreaterThanOrEqual(200);
+  expect(statusCode, `GET ${BACKEND_URL} should succeed`).toBeLessThan(300);
   expect(backend.exitCode, "CyDo backend should still be running").toBeNull();
 }
 
@@ -459,7 +482,7 @@ test("config reload removing overlapping workspace does not crash project watch 
         }
         await expectBackendAlive(backend);
       },
-      { baseURL: BACKEND_URL },
+      { baseURL: BACKEND_URL, requireCleanExit: true },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -497,7 +520,7 @@ test("opening symlinked project then canonical project path keeps one project wa
         expect(realResponsePath).toBe(symlinkResponsePath);
         await expectBackendAlive(backend);
       },
-      { baseURL: BACKEND_URL },
+      { baseURL: BACKEND_URL, requireCleanExit: true },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -602,7 +625,7 @@ test(
           });
           expect(projectPath).toBe(realRepoPath);
         },
-        { baseURL: BACKEND_URL },
+        { baseURL: BACKEND_URL, requireCleanExit: true },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -639,7 +662,7 @@ test(
           await requestInvalidProjectTaskTypes(regularFilePath);
           await expectBackendAlive(backend);
         },
-        { baseURL: BACKEND_URL },
+        { baseURL: BACKEND_URL, requireCleanExit: true },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -695,7 +718,7 @@ test("config reload disables launch on an open project route", async ({
         await page.keyboard.press("Control+Shift+O");
         await expect(page).toHaveURL(projectUrl);
       },
-      { baseURL: BACKEND_URL },
+      { baseURL: BACKEND_URL, requireCleanExit: true },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
