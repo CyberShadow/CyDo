@@ -252,6 +252,19 @@ with subtest("Kill also ends a detached background process in an unpaused scope"
     assert_members_gone(members)
     assert not snapshot["paused"] and not snapshot["alive"], snapshot
 
+with subtest("an idle resumed Claude task can be paused"):
+    tid = assert_scoped_turn("vm-idle-resume", slice_name)
+    assert not client("kill", tid)["alive"]
+    resumed = client("resume", tid)
+    assert resumed["alive"] and not resumed["isProcessing"] and resumed.get("pause_unavailable") is None, resumed
+    _, group, _ = task_scope(tid, slice_name)
+    paused = client("pause", tid)
+    assert paused["paused"], paused
+    wait_frozen(group, True)
+    snapshot = client("kill", tid)
+    wait_collected(group)
+    assert not snapshot["paused"] and not snapshot["alive"], snapshot
+
 with subtest("a paused Claude death is reported at reap and processed at Unpause"):
     tid = assert_scoped_turn("vm-held-death", slice_name)
     pid, group, _ = task_scope(tid, slice_name)

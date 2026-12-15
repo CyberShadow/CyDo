@@ -2339,6 +2339,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private Promise!void initialized_;
 	private string initializeRequestId_;
 	private bool controlInitialized, nativeStartupComplete;
+	private @property bool pauseReady() const
+	{
+		return controlInitialized && (nativeStartupComplete || resumeSessionId_.length > 0);
+	}
+
 	private void delegate() pauseAvailabilityChanged;
 	@property void onPauseAvailabilityChanged(void delegate() callback)
 	{
@@ -2633,9 +2638,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			.then((JSONFragment) {
 				if (ending_.begun || inputClosed)
 					return;
+				const wasReady = pauseReady;
 				controlInitialized = true;
 				notifyInputState();
-				if (nativeStartupComplete)
+				if (!wasReady && pauseReady)
 					process.whenLaunchSettled(pauseAvailabilityChanged);
 			});
 		initialized_.then(() {}, (Exception) {}).ignoreResult();
@@ -2893,7 +2899,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	@property string pauseUnavailable() const
 	{
-		return controlInitialized && nativeStartupComplete ? process.pauseUnavailable : "Task is starting";
+		return pauseReady ? process.pauseUnavailable : "Task is starting";
 	}
 
 	void signalScopeKill()
@@ -3806,12 +3812,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
 			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
 			emitPluginDiagnostics(init.plugin_warnings, lastPluginWarnings_, "Plugin warnings", rawLine);
-			if (!nativeStartupComplete)
-			{
-				nativeStartupComplete = true;
-				if (controlInitialized)
-					process.whenLaunchSettled(pauseAvailabilityChanged);
-			}
+			const wasReady = pauseReady;
+			nativeStartupComplete = true;
+			if (!wasReady && pauseReady)
+				process.whenLaunchSettled(pauseAvailabilityChanged);
 			return;
 		}
 
@@ -14211,7 +14215,7 @@ unittest
 				session.end(EndMode.finishTurn);
 			}
 			else
-				session.kill();
+				fixture.kill();
 		}).ignoreResult();
 		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
 			~ pendingUsageTestRequestId(session) ~ `","subtype":"success","response":{}}}`);
@@ -14284,6 +14288,72 @@ SH");
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(heldReaped && exits == [23]);
+}
+
+version (linux)
+@("Claude allows pause after control init on a resumed session and notifies once")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.conv : octal;
+	import std.file : mkdir, setAttributes, write;
+
+	auto scratch = TestDir("claude-resumed-freezer");
+	enum scopePath = "/run-claude-resumed.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+
+	auto executable = scratch.path ~ "/claude";
+	write(executable, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n");
+	setAttributes(executable, octal!700);
+	auto session = new ClaudeCodeSession(executable, "fixture-resumed-session");
+	auto fixture = new FixtureProcessCleanup(session.process);
+	auto guard = HangGuard("Claude resumed pause readiness", &fixture.kill);
+	scope (exit) guard.cancel();
+	InputState startupInputState, controlInputState;
+	string startupReason, controlReadyReason, afterInitReason;
+	size_t publishCount, publishCountAfterControl, publishCountAfterInit;
+	bool readyPublished;
+	session.onPauseAvailabilityChanged = {
+		publishCount++;
+		readyPublished = session.pauseUnavailable is null;
+	};
+	session.onExit = (int status) { guard.cancel(); };
+	attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
+		startupInputState = session.inputState;
+		startupReason = session.pauseUnavailable;
+		session.initialized_.then(() {
+			controlInputState = session.inputState;
+			controlReadyReason = session.pauseUnavailable;
+			publishCountAfterControl = publishCount;
+			if (controlReadyReason is null)
+			{
+				session.setFrozen(true);
+				session.setFrozen(false);
+				session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"fixture-resumed-session","cwd":"/tmp","model":"fixture","claude_code_version":"fixture"}`);
+				afterInitReason = session.pauseUnavailable;
+				publishCountAfterInit = publishCount;
+				session.end(EndMode.finishTurn);
+			}
+			else
+				fixture.kill();
+		}).ignoreResult();
+		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
+			~ pendingUsageTestRequestId(session) ~ `","subtype":"success","response":{}}}`);
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(startupInputState == InputState.starting);
+	assert(controlInputState == InputState.ready);
+	assert(startupReason == "Task is starting", startupReason);
+	assert(controlReadyReason is null, controlReadyReason);
+	assert(afterInitReason is null, afterInitReason);
+	assert(readyPublished && publishCountAfterControl == 1 && publishCountAfterInit == 1);
 }
 
 @("Claude history message sequence owns observed message IDs")

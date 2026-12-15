@@ -2012,6 +2012,7 @@ struct TaskListEntry
 	bool paused;
 	@WireSemantics("The current reason Pause is unavailable, or null when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
 	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
+	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
 	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
 	Nullable!string pause_unavailable;
 	bool needsAttention;
