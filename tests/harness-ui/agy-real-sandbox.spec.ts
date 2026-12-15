@@ -50,6 +50,7 @@ test(
 
     const tid = currentTaskTid(page);
     // Antigravity first checks its parent after two seconds.
+    // Kept window: the 2s parent-liveness timer inside bwrap (8a33450ad) is invisible unless it fails, which the follow-up observes positively.
     await new Promise((resolve) => setTimeout(resolve, 3_000));
     await sendMessage(
       page,

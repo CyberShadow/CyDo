@@ -299,6 +299,7 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
   await expect(kill).toBeEnabled();
 
   // Leave End in effect long enough to catch an automatic force-kill.
+  // Kept window: asserts the absence of a CyDo force-kill timer (9c2fb31ad), which has no observable event; load only causes a false pass.
   await page.waitForTimeout(3_000);
   await expect(band).toHaveAttribute("data-status", "ending");
   await expect(archive).not.toBeVisible();

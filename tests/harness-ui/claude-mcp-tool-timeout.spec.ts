@@ -24,6 +24,7 @@ test(
     // This MCP call intentionally remains unanswered. CyDo's task-interop
     // tools must be allowed to block indefinitely, so it must still be
     // pending after Claude's configured two-second total-duration limit.
+    // Kept window: Claude's internal MCP_TOOL_TIMEOUT leaves no observable trace when ignored; load only causes a false pass.
     await page.waitForTimeout(3_000);
     await expect(toolCall.locator(".tool-icon-spinner")).toBeVisible();
     await expect(form).toBeVisible();

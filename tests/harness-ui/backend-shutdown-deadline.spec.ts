@@ -45,6 +45,7 @@ test("a shutdown timeout leaves time to reap a marked process outside the backen
       }
     },
     {
+      // Kept window: the shutdown deadline is the subject under test, and the backend is SIGSTOPped so load cannot satisfy it early or late.
       shutdownHangTimeout: 2_000,
       escalationWait: 1_000,
       onSpawn(proc) {
