@@ -1,0 +1,1700 @@
+module cydo.agent.drivers.opencode.history;
+
+import std.conv : to;
+import std.typecons : Nullable;
+
+import ae.utils.promise : Promise;
+
+import cydo.agent.drivers.opencode.events : AgentAttachmentInfo,
+	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, TokenUsageInfo,
+	epochMillisToAbsTime, extractMetadataSource, formatToolErrorContent,
+	formatToolResultContent, readJsonDiscriminator, reasoningItemId, textItemId,
+	userContentBlocks, validateCompactionReason, validateFinishReason,
+	validateJsonObject, validateOptionalJsonObject, validateShellStatus;
+import cydo.agent.drivers.opencode.server : OpencodeHttpClient;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
+import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemResultEvent,
+	ItemStartedEvent, SessionCompactedEvent, SessionMetadataEvent, SessionStatusEvent,
+	TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, UsageInfo,
+	decomposeToolName, makeUnrecognizedEvent;
+
+// ── Projected history DTOs (packages/schema/src/session-message.ts) ──────────
+
+struct MessagePageCursor
+{
+	@JSONOptional string previous;
+	@JSONOptional string next;
+}
+
+struct MessagePage
+{
+	@JSONRequired JSONFragment[] data;
+	@JSONRequired MessagePageCursor cursor;
+}
+
+struct RecordTime
+{
+	@JSONRequired double created;
+}
+
+struct AssistantTime
+{
+	@JSONRequired double created;
+	@JSONOptional Nullable!double firstToken;
+	@JSONOptional Nullable!double streamed;
+	@JSONOptional Nullable!double completed;
+}
+
+struct AssistantToolTime
+{
+	@JSONRequired double created;
+	@JSONOptional Nullable!double ran;
+	@JSONOptional Nullable!double completed;
+}
+
+struct AssistantReasoningTime
+{
+	@JSONRequired double created;
+	@JSONOptional Nullable!double completed;
+}
+
+struct ShellRecordTime
+{
+	@JSONRequired double created;
+	@JSONOptional Nullable!double completed;
+}
+
+struct ShellRecordOutput
+{
+	@JSONRequired string output;
+	@JSONRequired long cursor;
+	@JSONRequired long size;
+	@JSONRequired bool truncated;
+}
+
+struct AssistantSnapshot
+{
+	@JSONOptional string start;
+	@JSONOptional string end;
+	@JSONOptional string[] files;
+}
+
+struct AssistantRetryInfo
+{
+	@JSONRequired long attempt;
+	@JSONRequired double at;
+	@JSONRequired SessionErrorInfo error;
+}
+
+struct UserMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string text;
+	@JSONOptional JSONFragment[] files;
+	@JSONOptional AgentAttachmentInfo[] agents;
+	@JSONOptional SkillAttachmentInfo[] skills;
+}
+
+struct SyntheticMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string text;
+	@JSONOptional string description;
+}
+
+struct SystemMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string text;
+	@JSONOptional string description;
+}
+
+struct SkillMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string skill;
+	@JSONRequired string name;
+	@JSONRequired string text;
+}
+
+struct ShellMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired ShellRecordTime time;
+	@JSONRequired string shellID;
+	@JSONRequired string command;
+	@JSONRequired string status;
+	@JSONOptional Nullable!double exit;
+	@JSONOptional Nullable!ShellRecordOutput output;
+}
+
+struct AgentSwitchedRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string agent;
+	@JSONOptional string previous;
+}
+
+struct ModelSwitchedRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired ModelRef model;
+	@JSONOptional Nullable!ModelRef previous;
+}
+
+struct LocationSwitchedPrevious
+{
+	@JSONRequired LocationRef location;
+	@JSONOptional string projectID;
+	@JSONOptional string subpath;
+}
+
+struct LocationSwitchedRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired LocationRef location;
+	@JSONOptional string projectID;
+	@JSONOptional string subpath;
+	@JSONOptional Nullable!LocationSwitchedPrevious previous;
+}
+
+struct ToolStateStreaming
+{
+	@JSONRequired string status;
+	@JSONRequired string input;
+}
+
+struct ToolStateRunning
+{
+	@JSONRequired string status;
+	@JSONRequired JSONFragment input;
+	@JSONRequired JSONFragment metadata;
+	@JSONOptional JSONFragment data;
+}
+
+struct ToolStateCompleted
+{
+	@JSONRequired string status;
+	@JSONRequired JSONFragment input;
+	@JSONRequired JSONFragment[] content;
+	@JSONOptional JSONFragment metadata;
+}
+
+struct ToolStateError
+{
+	@JSONRequired string status;
+	@JSONRequired JSONFragment input;
+	@JSONRequired SessionErrorInfo error;
+	@JSONOptional JSONFragment[] content;
+	@JSONOptional JSONFragment metadata;
+}
+
+struct AssistantTextPart
+{
+	@JSONRequired string type;
+	@JSONRequired string text;
+	@JSONOptional JSONFragment native;
+}
+
+struct AssistantReasoningPart
+{
+	@JSONRequired string type;
+	@JSONRequired string text;
+	@JSONOptional JSONFragment native;
+	@JSONOptional Nullable!AssistantReasoningTime time;
+}
+
+struct AssistantToolPart
+{
+	@JSONRequired string type;
+	@JSONRequired string id;
+	@JSONRequired string name;
+	@JSONOptional Nullable!bool executed;
+	@JSONOptional JSONFragment native;
+	@JSONRequired JSONFragment state;
+	@JSONRequired AssistantToolTime time;
+}
+
+struct AssistantMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired AssistantTime time;
+	@JSONRequired string agent;
+	@JSONRequired ModelRef model;
+	@JSONRequired JSONFragment[] content;
+	@JSONOptional Nullable!AssistantSnapshot snapshot;
+	@JSONOptional Nullable!string finish;
+	@JSONOptional string rawFinish;
+	@JSONOptional JSONFragment native;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+	@JSONOptional Nullable!SessionErrorInfo error;
+	@JSONOptional Nullable!AssistantRetryInfo retry;
+}
+
+struct CompactionRunningRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string status;
+	@JSONRequired string reason;
+	@JSONRequired string summary;
+}
+
+struct CompactionCompletedRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string status;
+	@JSONRequired string reason;
+	@JSONOptional Nullable!ModelRef model;
+	@JSONOptional JSONFragment native;
+	@JSONRequired string summary;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+}
+
+struct CompactionFailedRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string status;
+	@JSONRequired string reason;
+	@JSONRequired SessionErrorInfo error;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+}
+
+struct IdleMessageRecord
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired RecordTime time;
+	@JSONRequired string outcome;
+	@JSONOptional Nullable!SessionErrorInfo error;
+}
+
+// ── Failure type ─────────────────────────────────────────────────────────────
+
+/// Raised when an OpenCode history record has an unknown `type` or invalid schema.
+/// Carries the verbatim raw JSON for diagnostics.
+final class OpencodeHistoryException : Exception
+{
+	string rawJson;
+
+	this(string msg, string rawJson, string file = __FILE__, size_t line = __LINE__)
+	{
+		this.rawJson = rawJson;
+		super(msg, file, line);
+	}
+}
+
+// ── Translator ───────────────────────────────────────────────────────────────
+
+/// Translates projected OpenCode `GET /api/session/:id/message` records into
+/// CyDo `TranslatedEvent`s using the same item-ID scheme as `OpencodeSessionFold`.
+final class OpencodeHistoryTranslator
+{
+	private int turnSteps_;
+	private UsageInfo turnUsage_;
+	private double turnCost_ = 0.0;
+
+	/// Translate a single projected message record JSON into zero or more `TranslatedEvent`s.
+	/// Throws `OpencodeHistoryException` (carrying `rawJson`) on an unknown record `type`
+	/// or schema mismatch.
+	TranslatedEvent[] translateRecord(string rawJson)
+	{
+		string recordType;
+		try
+			recordType = readJsonDiscriminator(rawJson, "type");
+		catch (Exception e)
+			throw new OpencodeHistoryException("Malformed OpenCode history record: " ~ e.msg, rawJson);
+
+		try
+		{
+			switch (recordType)
+			{
+			case "user":
+				return translateUser(jsonParse!UserMessageRecord(rawJson), rawJson);
+			case "synthetic":
+				return translateSynthetic(jsonParse!SyntheticMessageRecord(rawJson), rawJson);
+			case "assistant":
+				return translateAssistant(jsonParse!AssistantMessageRecord(rawJson), rawJson);
+			case "compaction":
+				return translateCompaction(rawJson);
+			case "idle":
+				return translateIdle(jsonParse!IdleMessageRecord(rawJson), rawJson);
+			case "model-switched":
+				auto rec = jsonParse!ModelSwitchedRecord(rawJson);
+				auto ev = SessionMetadataEvent(model: rec.model.providerID ~ "/" ~ rec.model.id);
+				return [TranslatedEvent(toJson(ev), rawJson, epochMillisToAbsTime(rec.time.created))];
+			case "system":
+				auto rec = jsonParse!SystemMessageRecord(rawJson);
+				auto notice = AgentNoticeEvent(
+					uuid: rec.id,
+					severity: TaskDiagnosticSeverity.info,
+					subject: rec.description.length > 0 ? rec.description : "System update",
+					body: rec.text,
+				);
+				return [TranslatedEvent(toJson(notice), rawJson, epochMillisToAbsTime(rec.time.created))];
+			case "agent-switched":
+				auto rec = jsonParse!AgentSwitchedRecord(rawJson);
+				return [TranslatedEvent(
+					makeUnrecognizedEvent("OpenCode history record: agent-switched (" ~ rec.agent ~ ")"),
+					rawJson, epochMillisToAbsTime(rec.time.created))];
+			case "location-switched":
+				auto rec = jsonParse!LocationSwitchedRecord(rawJson);
+				return [TranslatedEvent(
+					makeUnrecognizedEvent("OpenCode history record: location-switched"),
+					rawJson, epochMillisToAbsTime(rec.time.created))];
+			case "skill":
+				auto rec = jsonParse!SkillMessageRecord(rawJson);
+				return [TranslatedEvent(
+					makeUnrecognizedEvent("OpenCode history record: skill (" ~ rec.name ~ ")"),
+					rawJson, epochMillisToAbsTime(rec.time.created))];
+			case "shell":
+				auto rec = jsonParse!ShellMessageRecord(rawJson);
+				validateShellStatus(rec.status);
+				return [TranslatedEvent(
+					makeUnrecognizedEvent("OpenCode history record: shell (" ~ rec.command ~ ")"),
+					rawJson, epochMillisToAbsTime(rec.time.created))];
+			default:
+				throw new OpencodeHistoryException(
+					"Unknown OpenCode history record type: " ~ recordType, rawJson);
+			}
+		}
+		catch (OpencodeHistoryException e)
+			throw e;
+		catch (Exception e)
+			throw new OpencodeHistoryException(
+				"Failed to decode OpenCode history record (" ~ recordType ~ "): " ~ e.msg, rawJson);
+	}
+
+	private TranslatedEvent[] translateUser(UserMessageRecord rec, string raw)
+	{
+		auto item = ItemStartedEvent(
+			item_id: rec.id,
+			item_type: "user_message",
+			text: rec.text,
+			content: userContentBlocks(rec.text, rec.files),
+			is_replay: true,
+			uuid: rec.id,
+		);
+		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(rec.time.created))];
+	}
+
+	private TranslatedEvent[] translateSynthetic(SyntheticMessageRecord rec, string raw)
+	{
+		auto source = extractMetadataSource(rec.metadata);
+		auto item = ItemStartedEvent(
+			item_id: rec.id,
+			item_type: "user_message",
+			text: rec.text,
+			content: [ContentBlock("text", rec.text)],
+			is_replay: true,
+			is_synthetic: true,
+			uuid: rec.id,
+			native_origin: source,
+		);
+		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(rec.time.created))];
+	}
+
+	private TranslatedEvent[] translateAssistant(AssistantMessageRecord rec, string raw)
+	{
+		if (!rec.finish.isNull)
+			validateFinishReason(rec.finish.get);
+		auto ts = epochMillisToAbsTime(rec.time.created);
+
+		TranslatedEvent[] events;
+		long textOrd = 0;
+		long reasoningOrd = 0;
+
+		foreach (ref partFrag; rec.content)
+		{
+			auto pType = readJsonDiscriminator(partFrag.json, "type");
+			switch (pType)
+			{
+			case "text":
+				auto part = jsonParse!AssistantTextPart(partFrag.json);
+				auto id = textItemId(rec.id, textOrd++);
+				events ~= TranslatedEvent(toJson(ItemStartedEvent(
+					item_id: id, item_type: "text", text: part.text, is_replay: true)), raw, ts);
+				events ~= TranslatedEvent(toJson(ItemCompletedEvent(
+					item_id: id, text: part.text)), raw, ts);
+				break;
+
+			case "reasoning":
+				auto part = jsonParse!AssistantReasoningPart(partFrag.json);
+				auto id = reasoningItemId(rec.id, reasoningOrd++);
+				events ~= TranslatedEvent(toJson(ItemStartedEvent(
+					item_id: id, item_type: "thinking", text: part.text, is_replay: true)), raw, ts);
+				events ~= TranslatedEvent(toJson(ItemCompletedEvent(
+					item_id: id, text: part.text)), raw, ts);
+				break;
+
+			case "tool":
+				auto part = jsonParse!AssistantToolPart(partFrag.json);
+				auto status = readJsonDiscriminator(part.state.json, "status");
+				auto started = ItemStartedEvent(
+					item_id: part.id,
+					item_type: "tool_use",
+					is_replay: true,
+				);
+				decomposeToolName(part.name, started.name, started.tool_server, started.tool_source);
+
+				switch (status)
+				{
+				case "completed":
+					auto st = jsonParse!ToolStateCompleted(part.state.json);
+					validateJsonObject(st.input.json, "history.tool.completed.input");
+					validateOptionalJsonObject(st.metadata, "history.tool.completed.metadata");
+					started.input = st.input;
+					events ~= TranslatedEvent(toJson(started), raw, ts);
+					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
+						item_id: part.id, input: st.input)), raw, ts);
+					events ~= TranslatedEvent(toJson(ItemResultEvent(
+						item_id: part.id,
+						content: formatToolResultContent(st.content, requireNonEmpty: true),
+						is_error: false,
+						tool_result: st.metadata,
+					)), raw, ts);
+					break;
+
+				case "error":
+					auto st = jsonParse!ToolStateError(part.state.json);
+					validateJsonObject(st.input.json, "history.tool.error.input");
+					validateOptionalJsonObject(st.metadata, "history.tool.error.metadata");
+					started.input = st.input;
+					events ~= TranslatedEvent(toJson(started), raw, ts);
+					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
+						item_id: part.id, input: st.input)), raw, ts);
+					events ~= TranslatedEvent(toJson(ItemResultEvent(
+						item_id: part.id,
+						content: formatToolErrorContent(st.error, st.content),
+						is_error: true,
+						tool_result: st.metadata,
+					)), raw, ts);
+					break;
+
+				case "running":
+					auto st = jsonParse!ToolStateRunning(part.state.json);
+					validateJsonObject(st.input.json, "history.tool.running.input");
+					validateJsonObject(st.metadata.json, "history.tool.running.metadata");
+					started.input = st.input;
+					events ~= TranslatedEvent(toJson(started), raw, ts);
+					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
+						item_id: part.id, input: st.input)), raw, ts);
+					break;
+
+				case "streaming":
+					jsonParse!ToolStateStreaming(part.state.json);
+					started.input = JSONFragment("{}");
+					events ~= TranslatedEvent(toJson(started), raw, ts);
+					break;
+
+				default:
+					throw new OpencodeHistoryException(
+						"Unknown OpenCode tool state status: " ~ status, raw);
+				}
+				break;
+
+			default:
+				throw new OpencodeHistoryException(
+					"Unknown OpenCode assistant content part type: " ~ pType, raw);
+			}
+		}
+
+		// Commit turn accounting only after the entire assistant record has validated.
+		++turnSteps_;
+		if (!rec.tokens.isNull)
+		{
+			auto t = rec.tokens.get;
+			turnUsage_.input_tokens += cast(int)(t.input + t.cache.read + t.cache.write);
+			turnUsage_.output_tokens += cast(int)(t.output + t.reasoning);
+		}
+		if (!rec.cost.isNull)
+			turnCost_ += rec.cost.get;
+
+		return events;
+	}
+
+	private TranslatedEvent[] translateCompaction(string raw)
+	{
+		auto status = readJsonDiscriminator(raw, "status");
+		switch (status)
+		{
+		case "completed":
+			auto rec = jsonParse!CompactionCompletedRecord(raw);
+			validateCompactionReason(rec.reason);
+			auto ts = epochMillisToAbsTime(rec.time.created);
+			return [TranslatedEvent(toJson(SessionCompactedEvent(uuid: rec.id)), raw, ts)];
+		case "running":
+			auto rec = jsonParse!CompactionRunningRecord(raw);
+			validateCompactionReason(rec.reason);
+			auto ts = epochMillisToAbsTime(rec.time.created);
+			return [TranslatedEvent(toJson(SessionStatusEvent(status: "Compacting context...")), raw, ts)];
+		case "failed":
+			auto rec = jsonParse!CompactionFailedRecord(raw);
+			validateCompactionReason(rec.reason);
+			auto ts = epochMillisToAbsTime(rec.time.created);
+			return [TranslatedEvent(toJson(AgentNoticeEvent(
+				uuid: rec.id,
+				severity: TaskDiagnosticSeverity.warning,
+				subject: "Compaction failed",
+				body: rec.error.message,
+			)), raw, ts)];
+		default:
+			throw new OpencodeHistoryException(
+				"Unknown OpenCode compaction status: " ~ status, raw);
+		}
+	}
+
+	private TranslatedEvent[] translateIdle(IdleMessageRecord rec, string raw)
+	{
+		auto ts = epochMillisToAbsTime(rec.time.created);
+
+		TurnResultEvent result;
+		result.num_turns = turnSteps_;
+		result.usage = turnUsage_;
+		result.total_cost_usd = turnCost_;
+
+		switch (rec.outcome)
+		{
+		case "succeeded":
+			result.subtype = "success";
+			result.is_error = false;
+			result.end_reason = TurnEndReason.completed;
+			break;
+		case "interrupted":
+			result.subtype = "interrupted";
+			result.is_error = false;
+			result.end_reason = TurnEndReason.interrupted;
+			break;
+		case "failed":
+			result.subtype = "error";
+			result.is_error = true;
+			if (!rec.error.isNull)
+			{
+				result.errors = [rec.error.get.message];
+				result.api_error_type = rec.error.get.type;
+			}
+			break;
+		default:
+			throw new OpencodeHistoryException(
+				"Unknown OpenCode idle outcome: " ~ rec.outcome, raw);
+		}
+
+		// Clear accumulated totals only after the idle outcome has validated.
+		turnSteps_ = 0;
+		turnUsage_ = UsageInfo.init;
+		turnCost_ = 0.0;
+		return [TranslatedEvent(toJson(result), raw, ts)];
+	}
+}
+
+/// Translate a full JSON page from `GET /api/session/:id/message`.
+TranslatedEvent[] translateHistoryPage(string pageJson)
+{
+	auto page = jsonParse!MessagePage(pageJson);
+	return translateHistoryRecords(page.data);
+}
+
+/// Translate a sequence of projected message records from one or more pages.
+TranslatedEvent[] translateHistoryRecords(const JSONFragment[] records)
+{
+	auto translator = new OpencodeHistoryTranslator;
+	TranslatedEvent[] events;
+	foreach (ref rec; records)
+		events ~= translator.translateRecord(rec.json.idup);
+	return events;
+}
+
+/// Fetch all pages of `GET /api/session/:id/message?order=asc&limit=200` using
+/// `cursor.next` pagination (omitting `order` when `cursor` is supplied) and
+/// translate them into `TranslatedEvent`s.
+Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, string sessionId,
+	int pageLimit = 200)
+{
+	import std.uri : encodeComponent;
+
+	auto result = new Promise!(TranslatedEvent[]);
+	auto translator = new OpencodeHistoryTranslator;
+	TranslatedEvent[] events;
+
+	void fetchPage(string cursor)
+	{
+		string path = "/api/session/" ~ sessionId ~ "/message?limit=" ~ pageLimit.to!string;
+		if (cursor.length > 0)
+			path ~= "&cursor=" ~ encodeComponent(cursor);
+		else
+			path ~= "&order=asc";
+
+		client.requestJsonSync!MessagePage("GET", path, null,
+			(MessagePage page) {
+				try
+				{
+					foreach (ref rec; page.data)
+						events ~= translator.translateRecord(rec.json.idup);
+				}
+				catch (Exception e)
+				{
+					result.reject(e);
+					return;
+				}
+				if (page.data.length == 0 || page.cursor.next.length == 0)
+					result.fulfill(events);
+				else
+					fetchPage(page.cursor.next);
+			},
+			(Exception e) {
+				result.reject(e);
+			},
+		);
+	}
+
+	fetchPage(null);
+	return result;
+}
+
+// ── Unit tests on verbatim recorded OpenCode v2.5.1 fixtures ─────────────────
+
+version (unittest)
+{
+	import std.algorithm.searching : canFind;
+	import std.string : splitLines, strip;
+	import cydo.agent.drivers.opencode.events : OpencodeSessionFold;
+	import cydo.protocol : ItemDeltaEvent, translatedEventHead, translatedEventAs, UserMessageConsumedEvent;
+
+	private struct ProjectedItem
+	{
+		string itemId;
+		string uuid;
+		string itemType;
+		string name;
+		string toolServer;
+		string toolSource;
+		string text;
+		string deltaText;
+		string userContentJson;
+		string finalInput;
+		string resultContent;
+		string toolResultMeta;
+		bool hasResult;
+		bool resultIsError;
+		bool isSynthetic;
+		string nativeOrigin;
+	}
+
+	private ProjectedItem[] projectAllItems(const TranslatedEvent[] events)
+	{
+		ProjectedItem[] items;
+		size_t[string] byId;
+
+		foreach (ref ev; events)
+		{
+			auto head = translatedEventHead(ev.translated);
+			switch (head.type)
+			{
+			case "item/started":
+				auto s = translatedEventAs!ItemStartedEvent(ev.translated);
+				ProjectedItem pi;
+				pi.itemId = s.item_id;
+				pi.uuid = s.uuid;
+				pi.itemType = s.item_type;
+				pi.name = s.name;
+				pi.toolServer = s.tool_server;
+				pi.toolSource = s.tool_source;
+				pi.text = s.text;
+				if (s.item_type == "user_message")
+					pi.userContentJson = toJson(s.content);
+				pi.finalInput = s.input.json.idup;
+				pi.isSynthetic = s.is_synthetic;
+				pi.nativeOrigin = s.native_origin;
+				byId[s.item_id] = items.length;
+				items ~= pi;
+				break;
+			case "item/delta":
+				auto d = translatedEventAs!ItemDeltaEvent(ev.translated);
+				if (auto idx = d.item_id in byId)
+				{
+					if (d.delta_type == "text_delta" || d.delta_type == "thinking_delta")
+					{
+						items[*idx].text ~= d.content;
+						items[*idx].deltaText ~= d.content;
+					}
+				}
+				break;
+			case "item/completed":
+				auto c = translatedEventAs!ItemCompletedEvent(ev.translated);
+				if (auto idx = c.item_id in byId)
+				{
+					if (c.text.length > 0)
+						items[*idx].text = c.text;
+					if (c.input.json.length > 0)
+						items[*idx].finalInput = c.input.json.idup;
+				}
+				break;
+			case "item/result":
+				auto r = translatedEventAs!ItemResultEvent(ev.translated);
+				if (auto idx = r.item_id in byId)
+				{
+					items[*idx].hasResult = true;
+					items[*idx].resultContent = r.content.json.idup;
+					items[*idx].toolResultMeta = r.tool_result.json.idup;
+					items[*idx].resultIsError = r.is_error;
+				}
+				break;
+			default:
+				break;
+			}
+		}
+		return items;
+	}
+
+	/// Return non-empty lines after consuming the initial `server.connected` handshake frame,
+	/// mirroring `OpencodeEventSubscription`.
+	private string[] fixtureEventLines(string sseNdjson)
+	{
+		string[] lines;
+		foreach (rawLine; sseNdjson.splitLines)
+		{
+			auto line = rawLine.strip;
+			if (line.length > 0)
+				lines ~= line;
+		}
+		assert(lines.length > 0 && readJsonDiscriminator(lines[0], "type") == "server.connected");
+		return lines[1 .. $];
+	}
+
+	private TranslatedEvent[] foldFixture(string sseNdjson, out OpencodeSessionFold fold)
+	{
+		fold = new OpencodeSessionFold("fixture");
+		TranslatedEvent[] all;
+		foreach (line; fixtureEventLines(sseNdjson))
+			all ~= fold.fold(line);
+		return all;
+	}
+}
+
+@("Live fold and history produce identical items, user rows, and tool_result metadata across all 9 fixtures")
+unittest
+{
+	struct FixtureCase
+	{
+		string name;
+		string sse;
+		string history;
+	}
+
+	static immutable FixtureCase[] fixtures = [
+		FixtureCase("text", import("opencode/text.sse.ndjson"), import("opencode/text.history.json")),
+		FixtureCase("reasoning", import("opencode/reasoning.sse.ndjson"), import("opencode/reasoning.history.json")),
+		FixtureCase("shell", import("opencode/shell.sse.ndjson"), import("opencode/shell.history.json")),
+		FixtureCase("mcp-ask", import("opencode/mcp-ask.sse.ndjson"), import("opencode/mcp-ask.history.json")),
+		FixtureCase("write-edit", import("opencode/write-edit.sse.ndjson"), import("opencode/write-edit.history.json")),
+		FixtureCase("failed-tool", import("opencode/failed-tool.sse.ndjson"), import("opencode/failed-tool.history.json")),
+		FixtureCase("steer-queue", import("opencode/steer-queue.sse.ndjson"), import("opencode/steer-queue.history.json")),
+		FixtureCase("interrupt", import("opencode/interrupt.sse.ndjson"), import("opencode/interrupt.history.json")),
+		FixtureCase("background-shell", import("opencode/background-shell.sse.ndjson"), import("opencode/background-shell.history.json")),
+	];
+
+	foreach (ref tc; fixtures)
+	{
+		OpencodeSessionFold fold;
+		auto live = foldFixture(tc.sse, fold);
+		auto hist = translateHistoryPage(tc.history);
+
+		// Criterion 9: every UI-affecting TranslatedEvent has non-null raw, and zero unrecognized events.
+		foreach (ref ev; live)
+		{
+			assert(ev.raw.length > 0, "live event missing raw: " ~ ev.translated);
+			assert(translatedEventHead(ev.translated).type != "agent/unrecognized",
+				"unexpected unrecognized live event: " ~ ev.translated);
+		}
+		foreach (ref ev; hist)
+		{
+			assert(ev.raw.length > 0, "history event missing raw: " ~ ev.translated);
+			assert(translatedEventHead(ev.translated).type != "agent/unrecognized",
+				"unexpected unrecognized history event: " ~ ev.translated);
+		}
+
+		// Criterion 3: compare all items including ordinary & synthetic user rows and tool_result metadata.
+		auto liveItems = projectAllItems(live);
+		auto histItems = projectAllItems(hist);
+		assert(liveItems.length > 0);
+
+		// On these recorded fixtures (which contain no terminal replacement), concatenated
+		// live deltas must equal the completed text. Clear live-only deltaText before
+		// comparing against replay items.
+		foreach (ref li; liveItems)
+		{
+			if (li.itemType == "text" || li.itemType == "thinking")
+			{
+				assert(li.deltaText == li.text,
+					tc.name ~ " live emitted deltas must equal completed text for " ~ li.itemId);
+				li.deltaText = null;
+			}
+		}
+
+		if (tc.name == "steer-queue")
+		{
+			// Documented ordering difference: live echoes a queued user message at admission
+			// (before the steer's assistant reply), while projected history places it at delivery
+			// (after the steer's assistant reply).
+			assert(liveItems.length == 6 && histItems.length == 6);
+			assert(liveItems[3].itemId == "msg_fixture_queue");
+			assert(histItems[4].itemId == "msg_fixture_queue");
+			auto normalizedLive = liveItems[0 .. 3] ~ liveItems[4] ~ liveItems[3] ~ liveItems[5];
+			assert(normalizedLive == histItems, "steer-queue parity mismatch after documented queue reorder");
+		}
+		else
+		{
+			assert(liveItems == histItems, "live vs history mismatch on fixture " ~ tc.name);
+		}
+
+		// Verify is_replay is false live and true in history on every item/started.
+		foreach (ref ev; live)
+		{
+			if (translatedEventHead(ev.translated).type == "item/started")
+				assert(!translatedEventAs!ItemStartedEvent(ev.translated).is_replay);
+		}
+		foreach (ref ev; hist)
+		{
+			if (translatedEventHead(ev.translated).type == "item/started")
+				assert(translatedEventAs!ItemStartedEvent(ev.translated).is_replay);
+		}
+	}
+}
+
+@("Shell call starts with empty input, completes input specifically at session.tool.called, and emits result")
+unittest
+{
+	auto fold = new OpencodeSessionFold("shell");
+	bool sawStart, sawInputEnded, sawCompletedAtCalled, sawProgress, sawResultAtSuccess;
+	string callId;
+
+	foreach (line; fixtureEventLines(import("opencode/shell.sse.ndjson")))
+	{
+		auto evType = readJsonDiscriminator(line, "type");
+		auto emitted = fold.fold(line);
+
+		if (evType == "session.tool.input.started")
+		{
+			assert(emitted.length == 1);
+			assert(translatedEventHead(emitted[0].translated).type == "item/started");
+			auto s = translatedEventAs!ItemStartedEvent(emitted[0].translated);
+			assert(s.item_type == "tool_use");
+			assert(s.name == "shell");
+			assert(s.tool_server.length == 0);
+			assert(s.input.json == "{}");
+			assert(emitted[0].raw == line);
+			callId = s.item_id;
+			sawStart = true;
+		}
+		else if (evType == "session.tool.input.delta")
+		{
+			assert(emitted.length == 1);
+			assert(translatedEventHead(emitted[0].translated).type == "item/delta");
+			auto d = translatedEventAs!ItemDeltaEvent(emitted[0].translated);
+			assert(d.item_id == callId);
+			assert(d.delta_type == "input_json_delta");
+			assert(emitted[0].raw == line);
+		}
+		else if (evType == "session.tool.input.ended")
+		{
+			assert(emitted.length == 0, "session.tool.input.ended must not emit item/completed");
+			sawInputEnded = true;
+		}
+		else if (evType == "session.tool.called")
+		{
+			assert(emitted.length == 1);
+			assert(translatedEventHead(emitted[0].translated).type == "item/completed");
+			auto c = translatedEventAs!ItemCompletedEvent(emitted[0].translated);
+			assert(c.item_id == callId);
+			auto inputObj = jsonParse!(JSONFragment[string])(c.input.json);
+			assert("command" in inputObj);
+			assert(jsonParse!string(inputObj["command"].json) == "echo hello-shell");
+			assert(emitted[0].raw == line);
+			sawCompletedAtCalled = true;
+		}
+		else if (evType == "session.tool.progress")
+		{
+			assert(emitted.length == 0);
+			sawProgress = true;
+		}
+		else if (evType == "session.tool.success")
+		{
+			assert(emitted.length == 1);
+			assert(translatedEventHead(emitted[0].translated).type == "item/result");
+			auto r = translatedEventAs!ItemResultEvent(emitted[0].translated);
+			assert(r.item_id == callId);
+			assert(!r.is_error);
+			auto contentText = jsonParse!string(r.content.json);
+			assert(contentText.canFind("hello-shell"), contentText);
+			assert(emitted[0].raw.canFind(line));
+			sawResultAtSuccess = true;
+		}
+		else
+		{
+			foreach (ref ev; emitted)
+			{
+				auto t = translatedEventHead(ev.translated).type;
+				assert(t != "agent/unrecognized", "unexpected unrecognized on " ~ evType);
+				assert(t != "item/result", "unexpected item/result on " ~ evType);
+				if (t == "item/completed")
+					assert(translatedEventAs!ItemCompletedEvent(ev.translated).item_id != callId,
+						"unexpected tool item/completed on " ~ evType);
+			}
+		}
+	}
+	assert(sawStart && sawInputEnded && sawCompletedAtCalled && sawProgress && sawResultAtSuccess);
+}
+
+@("CyDo MCP tool mcp__cydo__Ask decomposes to tool_server=cydo and name=Ask in live and history")
+unittest
+{
+	OpencodeSessionFold fold;
+	auto live = foldFixture(import("opencode/mcp-ask.sse.ndjson"), fold);
+	auto hist = translateHistoryPage(import("opencode/mcp-ask.history.json"));
+
+	foreach (events; [live, hist])
+	{
+		bool found;
+		foreach (ref ev; events)
+		{
+			if (translatedEventHead(ev.translated).type == "item/started")
+			{
+				auto s = translatedEventAs!ItemStartedEvent(ev.translated);
+				if (s.item_type == "tool_use")
+				{
+					assert(s.tool_source == "mcp");
+					assert(s.tool_server == "cydo");
+					assert(s.name == "Ask");
+					found = true;
+				}
+			}
+		}
+		assert(found);
+	}
+}
+
+@("Background shell pins turn boundaries, wake opener, and contiguous backgroundWork interval")
+unittest
+{
+	auto fold = new OpencodeSessionFold("bg");
+	int succeededTurns = 0;
+	int workingOpens = 0;
+	bool betweenFirstCloseAndShellExit = false;
+	int checkedIntervalFrames = 0;
+	bool sawSyntheticWakeAtEnqueue = false;
+	bool sawSecondWorkingAfterWake = false;
+	bool bgEmptyAfterJobCompleted = false;
+
+	foreach (line; fixtureEventLines(import("opencode/background-shell.sse.ndjson")))
+	{
+		auto evType = readJsonDiscriminator(line, "type");
+		auto emitted = fold.fold(line);
+
+		if (evType == "session.execution.started")
+		{
+			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "turn/working");
+			++workingOpens;
+			if (workingOpens == 2)
+			{
+				assert(sawSyntheticWakeAtEnqueue, "second turn/working must follow synthetic wake enqueue");
+				sawSecondWorkingAfterWake = true;
+			}
+		}
+		else if (evType == "session.execution.succeeded")
+		{
+			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "turn/result");
+			auto tr = translatedEventAs!TurnResultEvent(emitted[0].translated);
+			assert(tr.subtype == "success" && tr.end_reason == TurnEndReason.completed);
+			++succeededTurns;
+			if (succeededTurns == 1)
+				betweenFirstCloseAndShellExit = true;
+		}
+		else if (evType == "session.inbox.enqueued" && succeededTurns == 1)
+		{
+			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "item/started");
+			auto s = translatedEventAs!ItemStartedEvent(emitted[0].translated);
+			assert(s.item_type == "user_message" && s.is_synthetic && s.native_origin == "shell");
+			sawSyntheticWakeAtEnqueue = true;
+		}
+		else
+		{
+			foreach (ref ev; emitted)
+			{
+				auto t = translatedEventHead(ev.translated).type;
+				assert(t != "turn/result" && t != "turn/working",
+					"turn boundary emitted on unexpected frame: " ~ evType);
+			}
+		}
+
+		if (betweenFirstCloseAndShellExit)
+		{
+			assert(fold.backgroundWork().length > 0,
+				"backgroundWork must stay non-empty on frame: " ~ evType);
+			++checkedIntervalFrames;
+			if (evType == "shell.exited")
+				betweenFirstCloseAndShellExit = false;
+		}
+		if (evType == "experimental.job.updated" && succeededTurns == 1 && sawSyntheticWakeAtEnqueue)
+			bgEmptyAfterJobCompleted = fold.backgroundWork().length == 0;
+	}
+
+	assert(workingOpens == 2);
+	assert(succeededTurns == 2);
+	assert(checkedIntervalFrames >= 2);
+	assert(sawSyntheticWakeAtEnqueue && sawSecondWorkingAfterWake);
+	assert(bgEmptyAfterJobCompleted);
+}
+
+@("Steer and queue pin each echo to inbox.enqueued and each consumed event to inbox.delivered")
+unittest
+{
+	auto fold = new OpencodeSessionFold("sq");
+	fold.registerSubmission("msg_fixture_sq_1", "corr-1");
+	fold.registerSubmission("msg_fixture_steer", "corr-steer");
+	fold.registerSubmission("msg_fixture_queue", "corr-queue");
+
+	string[] timeline;
+	int turnResults = 0;
+	foreach (line; fixtureEventLines(import("opencode/steer-queue.sse.ndjson")))
+	{
+		auto evType = readJsonDiscriminator(line, "type");
+		auto emitted = fold.fold(line);
+
+		if (evType == "session.inbox.enqueued")
+		{
+			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "item/started");
+			auto s = translatedEventAs!ItemStartedEvent(emitted[0].translated);
+			assert(s.item_type == "user_message");
+			timeline ~= "enqueued:" ~ s.uuid ~ ":" ~ s.correlation_id;
+		}
+		else if (evType == "session.inbox.delivered")
+		{
+			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "user_message/consumed");
+			auto c = translatedEventAs!UserMessageConsumedEvent(emitted[0].translated);
+			timeline ~= "delivered:" ~ c.uuid ~ ":" ~ c.consumed_as ~ ":" ~ c.correlation_id;
+		}
+		else
+		{
+			foreach (ref ev; emitted)
+			{
+				auto t = translatedEventHead(ev.translated).type;
+				assert(t != "user_message/consumed", "consumed emitted on wrong frame: " ~ evType);
+				if (t == "item/started")
+					assert(translatedEventAs!ItemStartedEvent(ev.translated).item_type != "user_message",
+						"user row emitted on wrong frame: " ~ evType);
+				if (t == "turn/result")
+					++turnResults;
+			}
+		}
+	}
+
+	assert(turnResults == 1);
+	assert(timeline == [
+		"enqueued:msg_fixture_sq_1:corr-1",
+		"delivered:msg_fixture_sq_1:turn_start:corr-1",
+		"enqueued:msg_fixture_steer:corr-steer",
+		"enqueued:msg_fixture_queue:corr-queue",
+		"delivered:msg_fixture_steer:steering:corr-steer",
+		"delivered:msg_fixture_queue:steering:corr-queue",
+	], timeline.to!string);
+}
+
+@("Step failure records structured error on turn result; orphan end fails fast; ended.text is authoritative")
+unittest
+{
+	// 1. Interrupt fixture: step.failed emits nothing on its own; execution.interrupted emits
+	//    the single turn/result carrying ("Step interrupted", type "aborted") and bundling both raws.
+	auto intFold = new OpencodeSessionFold("interrupt");
+	bool sawStepFailed, sawIntResult;
+	string stepFailedRaw;
+	foreach (line; fixtureEventLines(import("opencode/interrupt.sse.ndjson")))
+	{
+		auto evType = readJsonDiscriminator(line, "type");
+		auto emitted = intFold.fold(line);
+		if (evType == "session.step.failed")
+		{
+			assert(emitted.length == 0, "session.step.failed must not emit turn/result directly");
+			stepFailedRaw = line;
+			sawStepFailed = true;
+		}
+		else if (evType == "session.execution.interrupted")
+		{
+			assert(emitted.length == 1);
+			assert(translatedEventHead(emitted[0].translated).type == "turn/result");
+			auto tr = translatedEventAs!TurnResultEvent(emitted[0].translated);
+			assert(tr.subtype == "interrupted");
+			assert(tr.errors == ["Step interrupted"]);
+			assert(tr.api_error_type == "aborted");
+			assert(emitted[0].raw.canFind(stepFailedRaw));
+			assert(emitted[0].raw.canFind(line));
+			sawIntResult = true;
+		}
+		else
+		{
+			foreach (ref ev; emitted)
+				assert(translatedEventHead(ev.translated).type != "turn/result",
+					"unexpected turn/result on " ~ evType);
+		}
+	}
+	assert(sawStepFailed && sawIntResult);
+
+	// 2. Orphan text.ended and reasoning.ended without a tracked start emit unrecognized with raw.
+	enum d1 = `"durable":{"aggregateID":"s","seq":1,"version":1}`;
+	auto fold = new OpencodeSessionFold("orphan");
+	auto orphanText = `{"id":"evt_1","created":1,"type":"session.text.ended",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0,"text":"hi"}}`;
+	auto r1 = fold.fold(orphanText);
+	assert(r1.length == 1 && translatedEventHead(r1[0].translated).type == "agent/unrecognized" && r1[0].raw == orphanText);
+
+	auto orphanReason = `{"id":"evt_2","created":1,"type":"session.reasoning.ended",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0,"text":"think"}}`;
+	auto r2 = fold.fold(orphanReason);
+	assert(r2.length == 1 && translatedEventHead(r2[0].translated).type == "agent/unrecognized" && r2[0].raw == orphanReason);
+
+	// 3. Authoritative terminal text: OpenCode's Responses adapter can emit an ended.text
+	//    that differs from streamed deltas, or a reasoning start->end with no deltas
+	//    (see opencode-src packages/ai/src/protocols/open-responses.ts ~1261, ~1337
+	//    and packages/ai/test/response.test.ts:156).
+	auto startText = `{"id":"evt_3","created":1,"type":"session.text.started",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0}}`;
+	auto deltaText = `{"id":"evt_4","created":1,"type":"session.text.delta","data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0,"delta":"draft"}}`;
+	auto finalText = `{"id":"evt_5","created":1,"type":"session.text.ended",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0,"text":"authoritative final"}}`;
+	auto ts1 = fold.fold(startText);
+	assert(ts1.length == 1 && translatedEventHead(ts1[0].translated).type == "item/started");
+	auto td1 = fold.fold(deltaText);
+	assert(td1.length == 1 && translatedEventAs!ItemDeltaEvent(td1[0].translated).content == "draft");
+	auto te1 = fold.fold(finalText);
+	assert(te1.length == 1 && translatedEventHead(te1[0].translated).type == "item/completed");
+	assert(translatedEventAs!ItemCompletedEvent(te1[0].translated).text == "authoritative final");
+	assert(te1[0].raw == finalText);
+
+	auto startReason = `{"id":"evt_6","created":1,"type":"session.reasoning.started",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0}}`;
+	auto endReasonNoDelta = `{"id":"evt_7","created":1,"type":"session.reasoning.ended",` ~ d1 ~ `,"data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0,"text":"summary without deltas"}}`;
+	auto rs1 = fold.fold(startReason);
+	assert(rs1.length == 1 && translatedEventHead(rs1[0].translated).type == "item/started");
+	auto re1 = fold.fold(endReasonNoDelta);
+	assert(re1.length == 1 && translatedEventHead(re1[0].translated).type == "item/completed");
+	assert(translatedEventAs!ItemCompletedEvent(re1[0].translated).text == "summary without deltas");
+	assert(re1[0].raw == endReasonNoDelta);
+}
+
+@("Unknown event field, unsubscribed/late server.connected, nested form/history/tool-state fields fail with raw JSON")
+unittest
+{
+	import std.exception : collectException;
+
+	enum d1 = `"durable":{"aggregateID":"ses_1","seq":1,"version":1}`;
+	enum d2 = `"durable":{"aggregateID":"ses_1","seq":1,"version":2}`;
+	auto fold = new OpencodeSessionFold("unknown");
+
+	// 1. Unknown field in a known event type
+	auto badField = `{"id":"evt_1","created":1,"type":"session.execution.started",` ~ d1 ~ `,"data":{"sessionID":"ses_1","bogus":123}}`;
+	auto evs1 = fold.fold(badField);
+	assert(evs1.length == 1);
+	assert(translatedEventHead(evs1[0].translated).type == "agent/unrecognized");
+	assert(evs1[0].raw == badField);
+
+	// 2. Unsubscribed event type
+	auto unsub = `{"id":"evt_2","created":1,"type":"session.renamed",` ~ d1 ~ `,"data":{"sessionID":"ses_1","title":"x"}}`;
+	auto evs2 = fold.fold(unsub);
+	assert(evs2.length == 1);
+	assert(translatedEventHead(evs2[0].translated).type == "agent/unrecognized");
+	assert(evs2[0].raw == unsub);
+
+	// 3. Post-handshake server.connected is unexpected and must not be silently dropped
+	auto lateConn = `{"id":"evt_3","type":"server.connected","data":{"stream":"s-2"}}`;
+	auto evs3 = fold.fold(lateConn);
+	assert(evs3.length == 1);
+	assert(translatedEventHead(evs3[0].translated).type == "agent/unrecognized");
+	assert(evs3[0].raw == lateConn);
+
+	// 4. Unknown field in nested form.created field definition
+	auto badFormField = `{"id":"evt_4","created":1,"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"a","type":"string","bogusField":true}]}}}`;
+	auto evs4 = fold.fold(badFormField);
+	assert(evs4.length == 1);
+	assert(translatedEventHead(evs4[0].translated).type == "agent/unrecognized");
+	assert(evs4[0].raw == badFormField);
+
+	// 5. Wrong answer shape in form.replied (nested object instead of scalar/string[])
+	auto badFormAnswer = `{"id":"evt_5","created":1,"type":"form.replied","data":{"id":"frm_1","sessionID":"ses_1","answer":{"a":{"nested":1}}}}`;
+	auto evs5 = fold.fold(badFormAnswer);
+	assert(evs5.length == 1);
+	assert(translatedEventHead(evs5[0].translated).type == "agent/unrecognized");
+	assert(evs5[0].raw == badFormAnswer);
+
+	// 6. Unknown history record type fails fast carrying raw JSON
+	auto badHist = `{"id":"msg_1","type":"future-record-kind","time":{"created":1}}`;
+	auto translator = new OpencodeHistoryTranslator;
+	auto ex1 = collectException!OpencodeHistoryException(translator.translateRecord(badHist));
+	assert(ex1 !is null && ex1.rawJson == badHist);
+
+	// 7. Unknown field in a nested history assistant content part
+	auto badPart = `{"id":"msg_2","type":"assistant","time":{"created":1},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[{"type":"text","text":"hi","bogusPart":1}]}`;
+	auto ex2 = collectException!OpencodeHistoryException(translator.translateRecord(badPart));
+	assert(ex2 !is null && ex2.rawJson == badPart);
+
+	// 8. Unknown field in a nested history tool state
+	auto badToolState = `{"id":"msg_3","type":"assistant","time":{"created":1},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[{"type":"tool","id":"t1","name":"shell","time":{"created":1},"state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"ok"}],"bogusState":true}}]}`;
+	auto ex3 = collectException!OpencodeHistoryException(translator.translateRecord(badToolState));
+	assert(ex3 !is null && ex3.rawJson == badToolState);
+
+	// 9. Per-variant union strictness: ToolContent (text with uri, or text missing text)
+	auto badToolTextUri = `{"id":"evt_6","created":1,"type":"session.tool.success",` ~ d2 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","id":"t1","executed":false,"content":[{"type":"text","text":"ok","uri":"file:///x"}]}}`;
+	auto evs6 = fold.fold(badToolTextUri);
+	assert(evs6.length == 1 && translatedEventHead(evs6[0].translated).type == "agent/unrecognized" && evs6[0].raw == badToolTextUri);
+
+	auto badToolTextMissing = `{"id":"evt_7","created":1,"type":"session.tool.success",` ~ d2 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","id":"t1","executed":false,"content":[{"type":"text"}]}}`;
+	auto evs7 = fold.fold(badToolTextMissing);
+	assert(evs7.length == 1 && translatedEventHead(evs7[0].translated).type == "agent/unrecognized" && evs7[0].raw == badToolTextMissing);
+
+	auto badHistToolContent = `{"id":"msg_4","type":"assistant","time":{"created":1},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[{"type":"tool","id":"t1","name":"shell","time":{"created":1},"state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"ok","uri":"file:///x"}]}}]}`;
+	auto ex4 = collectException!OpencodeHistoryException(translator.translateRecord(badHistToolContent));
+	assert(ex4 !is null && ex4.rawJson == badHistToolContent);
+
+	// 10. Per-variant union strictness: Job (codemode with shellID; shell missing shellID)
+	auto badCodemodeJob = `{"id":"evt_8","created":1,"type":"experimental.job.updated","data":{"info":{"kind":"codemode","id":"j1","sessionID":"ses_1","status":"running","time":{"started":1},"shellID":"sh_1"}}}`;
+	auto evs8 = fold.fold(badCodemodeJob);
+	assert(evs8.length == 1 && translatedEventHead(evs8[0].translated).type == "agent/unrecognized" && evs8[0].raw == badCodemodeJob);
+
+	auto badShellJob = `{"id":"evt_9","created":1,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"j2","sessionID":"ses_1","status":"running","time":{"started":1},"command":"ls"}}}`;
+	auto evs9 = fold.fold(badShellJob);
+	assert(evs9.length == 1 && translatedEventHead(evs9[0].translated).type == "agent/unrecognized" && evs9[0].raw == badShellJob);
+
+	// 11. Per-variant union strictness: replay Compaction (running with error; failed missing error)
+	auto badCompactRunning = `{"id":"msg_5","type":"compaction","time":{"created":1},"status":"running","reason":"auto","summary":"","error":{"type":"x","message":"y"}}`;
+	auto ex5 = collectException!OpencodeHistoryException(translator.translateRecord(badCompactRunning));
+	assert(ex5 !is null && ex5.rawJson == badCompactRunning);
+
+	auto badCompactFailed = `{"id":"msg_6","type":"compaction","time":{"created":1},"status":"failed","reason":"auto"}`;
+	auto ex6 = collectException!OpencodeHistoryException(translator.translateRecord(badCompactFailed));
+	assert(ex6 !is null && ex6.rawJson == badCompactFailed);
+
+	// 12. Schema-valid Form integer field accepts fractional numeric default/bounds (packages/schema/src/form.ts:76)
+	auto validFractionalIntForm = `{"id":"evt_10","created":1,"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"n","type":"integer","minimum":0.5,"maximum":9.5,"default":1.5}]}}}`;
+	auto evs10 = fold.fold(validFractionalIntForm);
+	assert(evs10.length == 1 && translatedEventHead(evs10[0].translated).type == "agent/notice" && evs10[0].raw == validFractionalIntForm);
+
+	// 13. Per-variant union strictness: FileSource inline forbids uri, and rejected admission
+	//     leaves no pendingInbox_ or correlation state behind for later delivered/cancelled.
+	fold.registerSubmission("msg_f1", "corr-f1");
+	auto badFileSource = `{"id":"evt_11","created":1,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_f1","item":{"type":"user","delivery":"steer","payload":{"text":"hi","files":[{"data":"AAAA","mime":"image/png","source":{"type":"inline","uri":"file:///x"}}]}}}}`;
+	auto evs11 = fold.fold(badFileSource);
+	assert(evs11.length == 1 && translatedEventHead(evs11[0].translated).type == "agent/unrecognized" && evs11[0].raw == badFileSource);
+
+	auto delivRejected = `{"id":"evt_11b","created":2,"type":"session.inbox.delivered",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_f1"}}`;
+	auto evs11b = fold.fold(delivRejected);
+	assert(evs11b.length == 1 && translatedEventHead(evs11b[0].translated).type == "agent/unrecognized" && evs11b[0].raw == delivRejected);
+
+	auto cancelRejected = `{"id":"evt_11c","created":3,"type":"session.inbox.cancelled",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_f1"}}`;
+	auto evs11c = fold.fold(cancelRejected);
+	assert(evs11c.length == 1 && translatedEventHead(evs11c[0].translated).type == "agent/unrecognized" && evs11c[0].raw == cancelRejected);
+
+	// 14. Tool input outer shape must be a JSON object (live called and replay completed)
+	auto badLiveInput = `{"id":"evt_12","created":1,"type":"session.tool.called",` ~ d1 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","id":"t1","input":["not","object"],"executed":false}}`;
+	auto evs12 = fold.fold(badLiveInput);
+	assert(evs12.length == 1 && translatedEventHead(evs12[0].translated).type == "agent/unrecognized" && evs12[0].raw == badLiveInput);
+
+	auto badHistInput = `{"id":"msg_7","type":"assistant","time":{"created":1},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[{"type":"tool","id":"t1","name":"shell","time":{"created":1},"state":{"status":"completed","input":"not-object","content":[{"type":"text","text":"ok"}]}}]}`;
+	auto ex7 = collectException!OpencodeHistoryException(translator.translateRecord(badHistInput));
+	assert(ex7 !is null && ex7.rawJson == badHistInput);
+
+	// 15. Missing required fields rejected via @JSONRequired (with valid envelopes)
+	auto noExecData = `{"id":"evt_13","created":1,"type":"session.execution.started",` ~ d1 ~ `}`;
+	auto evs13 = fold.fold(noExecData);
+	assert(evs13.length == 1 && translatedEventHead(evs13[0].translated).type == "agent/unrecognized" && evs13[0].raw == noExecData);
+
+	auto noOrdinal = `{"id":"evt_14","created":1,"type":"session.text.started",` ~ d1 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1"}}`;
+	auto evs14 = fold.fold(noOrdinal);
+	assert(evs14.length == 1 && translatedEventHead(evs14[0].translated).type == "agent/unrecognized" && evs14[0].raw == noOrdinal);
+
+	auto moveNoLocation = `{"id":"evt_15","created":1,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_mv1","item":{"type":"move","delivery":"steer","payload":{"projectID":"proj_1"}}}}`;
+	auto evs15 = fold.fold(moveNoLocation);
+	assert(evs15.length == 1 && translatedEventHead(evs15[0].translated).type == "agent/unrecognized" && evs15[0].raw == moveNoLocation);
+
+	auto pageMissingData = `{"cursor":{}}`;
+	assert(collectException!Exception(translateHistoryPage(pageMissingData)) !is null);
+
+	auto pageMissingCursor = `{"data":[]}`;
+	assert(collectException!Exception(translateHistoryPage(pageMissingCursor)) !is null);
+
+	// 16. Exact schema literal discriminants (inbox delivery, permission source, empty-string optional literals)
+	auto badDelivery = `{"id":"evt_16","created":1,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_d1","item":{"type":"user","delivery":"urgent","payload":{"text":"hi"}}}}`;
+	auto evs16 = fold.fold(badDelivery);
+	assert(evs16.length == 1 && translatedEventHead(evs16[0].translated).type == "agent/unrecognized" && evs16[0].raw == badDelivery);
+
+	auto badPermSource = `{"id":"evt_17","created":1,"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"],"source":{"type":"other","messageID":"m1","id":"t1"}}}`;
+	auto evs17 = fold.fold(badPermSource);
+	assert(evs17.length == 1 && translatedEventHead(evs17[0].translated).type == "agent/unrecognized" && evs17[0].raw == badPermSource);
+
+	auto emptyFormFormat = `{"id":"evt_18","created":1,"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"a","type":"string","format":""}]}}}`;
+	auto evs18 = fold.fold(emptyFormFormat);
+	assert(evs18.length == 1 && translatedEventHead(evs18[0].translated).type == "agent/unrecognized" && evs18[0].raw == emptyFormFormat);
+
+	auto emptyStepFinish = `{"id":"evt_19","created":1,"type":"session.step.failed",` ~ d1 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","error":{"type":"e","message":"m"},"finish":""}}`;
+	auto evs19 = fold.fold(emptyStepFinish);
+	assert(evs19.length == 1 && translatedEventHead(evs19[0].translated).type == "agent/unrecognized" && evs19[0].raw == emptyStepFinish);
+
+	auto emptyHistFinish = `{"id":"msg_8","type":"assistant","time":{"created":1},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[],"finish":""}`;
+	auto ex8 = collectException!OpencodeHistoryException(translator.translateRecord(emptyHistFinish));
+	assert(ex8 !is null && ex8.rawJson == emptyHistFinish);
+
+	// 17. Exact durable/ephemeral envelopes and durable schema versions
+	auto missingDurable = `{"id":"evt_20","created":1,"type":"session.execution.started","data":{"sessionID":"ses_1"}}`;
+	auto evs20 = fold.fold(missingDurable);
+	assert(evs20.length == 1 && translatedEventHead(evs20[0].translated).type == "agent/unrecognized" && evs20[0].raw == missingDurable);
+
+	auto wrongDurableV1 = `{"id":"evt_21","created":1,"type":"session.execution.started",` ~ d2 ~ `,"data":{"sessionID":"ses_1"}}`;
+	auto evs21 = fold.fold(wrongDurableV1);
+	assert(evs21.length == 1 && translatedEventHead(evs21[0].translated).type == "agent/unrecognized" && evs21[0].raw == wrongDurableV1);
+
+	auto wrongToolV2 = `{"id":"evt_22","created":1,"type":"session.tool.success",` ~ d1 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","id":"t1","executed":false,"content":[{"type":"text","text":"ok"}]}}`;
+	auto evs22 = fold.fold(wrongToolV2);
+	assert(evs22.length == 1 && translatedEventHead(evs22[0].translated).type == "agent/unrecognized" && evs22[0].raw == wrongToolV2);
+
+	auto durableOnEphemeral = `{"id":"evt_23","created":1,"type":"session.text.delta",` ~ d1 ~ `,"data":{"sessionID":"ses_1","assistantMessageID":"m1","ordinal":0,"delta":"x"}}`;
+	auto evs23 = fold.fold(durableOnEphemeral);
+	assert(evs23.length == 1 && translatedEventHead(evs23[0].translated).type == "agent/unrecognized" && evs23[0].raw == durableOnEphemeral);
+}
+
+@("Non-shell tool, bare shell.created, and stale shell result after shell.exited do not keep background work")
+unittest
+{
+	enum d1 = `"durable":{"aggregateID":"non-shell","seq":1,"version":1}`;
+	enum d2 = `"durable":{"aggregateID":"non-shell","seq":2,"version":2}`;
+	auto fold = new OpencodeSessionFold("non-shell");
+	fold.fold(`{"id":"evt_1","created":1,"type":"session.tool.input.started",` ~ d1 ~ `,"data":{"sessionID":"non-shell","assistantMessageID":"m1","id":"t_mcp","name":"mcp__user__runner"}}`);
+	fold.fold(`{"id":"evt_2","created":2,"type":"session.tool.called",` ~ d1 ~ `,"data":{"sessionID":"non-shell","assistantMessageID":"m1","id":"t_mcp","input":{"task":"x"},"executed":false}}`);
+	fold.fold(`{"id":"evt_3","created":3,"type":"session.tool.success",` ~ d2 ~ `,"data":{"sessionID":"non-shell","assistantMessageID":"m1","id":"t_mcp","content":[{"type":"text","text":"started"}],"metadata":{"status":"running","shellID":"sh_fake_1"},"executed":false}}`);
+	assert(fold.backgroundWork().length == 0,
+		"non-shell tool metadata must not register persistent backgroundWork");
+
+	// Generic shell.created with opaque metadata.background alone must not register backgroundWork.
+	fold.fold(`{"id":"evt_4","created":4,"type":"shell.created","data":{"info":{"id":"sh_generic_1","status":"running","command":"sleep 10","cwd":"/tmp","shell":"/bin/sh","file":"/tmp/out","metadata":{"background":true},"time":{"started":4}}}}`);
+	assert(fold.backgroundWork().length == 0,
+		"bare shell.created with metadata.background must not register persistent backgroundWork");
+
+	// Stale native shell tool.success(status:running) arriving AFTER shell.exited must not resurrect it;
+	// backgroundWork() clears once the terminal job update arrives.
+	auto raceFold = new OpencodeSessionFold("shell-race");
+	enum rd1 = `"durable":{"aggregateID":"shell-race","seq":1,"version":1}`;
+	enum rd2 = `"durable":{"aggregateID":"shell-race","seq":2,"version":2}`;
+	raceFold.fold(`{"id":"evt_1","created":1,"type":"session.tool.input.started",` ~ rd1 ~ `,"data":{"sessionID":"shell-race","assistantMessageID":"m1","id":"t_sh","name":"shell"}}`);
+	raceFold.fold(`{"id":"evt_2","created":2,"type":"session.tool.called",` ~ rd1 ~ `,"data":{"sessionID":"shell-race","assistantMessageID":"m1","id":"t_sh","input":{"command":"echo fast","background":true},"executed":false}}`);
+	raceFold.fold(`{"id":"evt_3","created":3,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_1","sessionID":"shell-race","status":"running","time":{"started":3},"shellID":"sh_race_1","command":"echo fast"}}}`);
+	raceFold.fold(`{"id":"evt_4","created":4,"type":"shell.exited","data":{"id":"sh_race_1","status":"exited","exit":0}}`);
+	raceFold.fold(`{"id":"evt_5","created":5,"type":"session.tool.success",` ~ rd2 ~ `,"data":{"sessionID":"shell-race","assistantMessageID":"m1","id":"t_sh","content":[{"type":"text","text":"running"}],"metadata":{"status":"running","shellID":"sh_race_1"},"executed":false}}`);
+	assert(raceFold.backgroundWork().length == 1,
+		"job should still be tracked until terminal experimental.job.updated");
+	raceFold.fold(`{"id":"evt_6","created":6,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_1","sessionID":"shell-race","status":"completed","time":{"started":3,"completed":6},"shellID":"sh_race_1","command":"echo fast"}}}`);
+	assert(raceFold.backgroundWork().length == 0,
+		"stale shell tool.success after shell.exited must not keep backgroundWork non-empty");
+
+	// Terminal job -> stale running tool result must not revive backgroundWork.
+	auto termToolFold = new OpencodeSessionFold("shell-term-tool");
+	enum td1 = `"durable":{"aggregateID":"shell-term-tool","seq":1,"version":1}`;
+	enum td2 = `"durable":{"aggregateID":"shell-term-tool","seq":2,"version":2}`;
+	termToolFold.fold(`{"id":"evt_1","created":1,"type":"session.tool.input.started",` ~ td1 ~ `,"data":{"sessionID":"shell-term-tool","assistantMessageID":"m1","id":"t_sh2","name":"shell"}}`);
+	termToolFold.fold(`{"id":"evt_2","created":2,"type":"session.tool.called",` ~ td1 ~ `,"data":{"sessionID":"shell-term-tool","assistantMessageID":"m1","id":"t_sh2","input":{"command":"echo done","background":true},"executed":false}}`);
+	termToolFold.fold(`{"id":"evt_3","created":3,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_2","sessionID":"shell-term-tool","status":"completed","time":{"started":1,"completed":3},"shellID":"sh_term_1","command":"echo done"}}}`);
+	termToolFold.fold(`{"id":"evt_4","created":4,"type":"session.tool.success",` ~ td2 ~ `,"data":{"sessionID":"shell-term-tool","assistantMessageID":"m1","id":"t_sh2","content":[{"type":"text","text":"running"}],"metadata":{"status":"running","shellID":"sh_term_1"},"executed":false}}`);
+	assert(termToolFold.backgroundWork().length == 0,
+		"stale running tool.success after terminal job must not revive backgroundWork");
+
+	// Terminal job -> stale running job update must not revive backgroundWork.
+	auto termJobFold = new OpencodeSessionFold("shell-term-job");
+	termJobFold.fold(`{"id":"evt_1","created":1,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_3","sessionID":"shell-term-job","status":"completed","time":{"started":1,"completed":2},"shellID":"sh_term_2","command":"echo done"}}}`);
+	termJobFold.fold(`{"id":"evt_2","created":3,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_3","sessionID":"shell-term-job","status":"running","time":{"started":1},"shellID":"sh_term_2","command":"echo done"}}}`);
+	assert(termJobFold.backgroundWork().length == 0,
+		"stale running job update after terminal job must not revive backgroundWork");
+
+	// Completed native shell tool result (shellID from progress) -> delayed running job update
+	// must not revive backgroundWork.
+	auto completedShellFold = new OpencodeSessionFold("shell-completed");
+	enum cd1 = `"durable":{"aggregateID":"shell-completed","seq":1,"version":1}`;
+	enum cd2 = `"durable":{"aggregateID":"shell-completed","seq":2,"version":2}`;
+	completedShellFold.fold(`{"id":"evt_1","created":1,"type":"session.tool.input.started",` ~ cd1 ~ `,"data":{"sessionID":"shell-completed","assistantMessageID":"m1","id":"t_sh3","name":"shell"}}`);
+	completedShellFold.fold(`{"id":"evt_2","created":2,"type":"session.tool.called",` ~ cd1 ~ `,"data":{"sessionID":"shell-completed","assistantMessageID":"m1","id":"t_sh3","input":{"command":"echo fg"},"executed":false}}`);
+	completedShellFold.fold(`{"id":"evt_3","created":3,"type":"session.tool.progress","data":{"sessionID":"shell-completed","assistantMessageID":"m1","id":"t_sh3","metadata":{"shellID":"sh_comp_1"}}}`);
+	completedShellFold.fold(`{"id":"evt_4","created":4,"type":"session.tool.success",` ~ cd2 ~ `,"data":{"sessionID":"shell-completed","assistantMessageID":"m1","id":"t_sh3","content":[{"type":"text","text":"fg\n"}],"metadata":{"status":"completed","truncated":false,"exit":0},"executed":false}}`);
+	assert(completedShellFold.backgroundWork().length == 0);
+	completedShellFold.fold(`{"id":"evt_5","created":5,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_4","sessionID":"shell-completed","status":"running","time":{"started":3},"shellID":"sh_comp_1","command":"echo fg"}}}`);
+	assert(completedShellFold.backgroundWork().length == 0,
+		"delayed running job update after completed shell tool result must not revive backgroundWork");
+}
+
+@("History translator validates records atomically before mutating or clearing turn totals")
+unittest
+{
+	import std.exception : collectException;
+
+	// 1. A rejected assistant record's cost/usage/step must not reach the next valid idle.
+	{
+		auto tr = new OpencodeHistoryTranslator;
+		auto badAssistant = `{"id":"msg_bad","type":"assistant","time":{"created":1000},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"cost":0.42,"tokens":{"input":100,"output":50,"reasoning":0,"cache":{"read":0,"write":0}},"content":[{"type":"unknown-part"}]}`;
+		assert(collectException!OpencodeHistoryException(tr.translateRecord(badAssistant)) !is null);
+
+		auto idleEvs = tr.translateRecord(`{"id":"msg_idle1","type":"idle","time":{"created":1001},"outcome":"succeeded"}`);
+		assert(idleEvs.length == 1);
+		auto res = translatedEventAs!TurnResultEvent(idleEvs[0].translated);
+		assert(res.num_turns == 0);
+		assert(res.total_cost_usd == 0.0);
+		assert(res.usage.input_tokens == 0 && res.usage.output_tokens == 0);
+	}
+
+	// 2. An invalid idle outcome must not clear accumulated totals from prior valid assistant records.
+	{
+		auto tr = new OpencodeHistoryTranslator;
+		tr.translateRecord(`{"id":"msg_ok","type":"assistant","time":{"created":1000},"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"cost":0.25,"tokens":{"input":10,"output":5,"reasoning":2,"cache":{"read":3,"write":4}},"content":[{"type":"text","text":"hi"}]}`);
+
+		auto badIdle = `{"id":"msg_bad_idle","type":"idle","time":{"created":1001},"outcome":"bogus"}`;
+		assert(collectException!OpencodeHistoryException(tr.translateRecord(badIdle)) !is null);
+
+		auto idleEvs = tr.translateRecord(`{"id":"msg_ok_idle","type":"idle","time":{"created":1002},"outcome":"succeeded"}`);
+		assert(idleEvs.length == 1);
+		auto res = translatedEventAs!TurnResultEvent(idleEvs[0].translated);
+		assert(res.num_turns == 1);
+		assert(res.total_cost_usd == 0.25);
+		assert(res.usage.input_tokens == 17 && res.usage.output_tokens == 7);
+	}
+}
+
+@("Live and history timestamps preserve millisecond precision on reasoning fixture 1 ms interval")
+unittest
+{
+	import core.time : msecs;
+	import ae.utils.time.types : AbsTime;
+
+	assert(epochMillisToAbsTime(1797367358226) - epochMillisToAbsTime(1797367358225) == 1.msecs);
+
+	OpencodeSessionFold fold;
+	auto live = foldFixture(import("opencode/reasoning.sse.ndjson"), fold);
+	AbsTime textStartTs, textEndTs;
+	bool sawStart, sawEnd;
+	foreach (ref ev; live)
+	{
+		auto t = translatedEventHead(ev.translated).type;
+		if (t == "item/started" && translatedEventAs!ItemStartedEvent(ev.translated).item_type == "text")
+		{
+			textStartTs = ev.ts;
+			sawStart = true;
+		}
+		else if (t == "item/completed" && sawStart && !sawEnd)
+		{
+			textEndTs = ev.ts;
+			sawEnd = true;
+		}
+	}
+	assert(sawStart && sawEnd);
+	assert(textEndTs - textStartTs == 1.msecs,
+		"reasoning fixture 1 ms text interval must preserve millisecond precision");
+
+	auto hist = translateHistoryPage(import("opencode/reasoning.history.json"));
+	bool sawNonZeroMillis;
+	foreach (ref ev; hist)
+	{
+		if (ev.ts != AbsTime.init && (ev.ts.stdTime % 10_000_000) != 0)
+			sawNonZeroMillis = true;
+	}
+	assert(sawNonZeroMillis, "history timestamps must preserve sub-second millisecond precision");
+
+	// Fractional millisecond timestamps (Schema.Finite) are accepted on live frames and history records.
+	enum fd1 = `"durable":{"aggregateID":"frac","seq":1,"version":1}`;
+	auto fracFold = new OpencodeSessionFold("frac");
+	auto startedEvs = fracFold.fold(`{"id":"evt_f1","created":1797367359970.5,"type":"session.execution.started",` ~ fd1 ~ `,"data":{"sessionID":"frac"}}`);
+	assert(startedEvs.length == 1 && translatedEventHead(startedEvs[0].translated).type == "turn/working");
+	auto doneEvs = fracFold.fold(`{"id":"evt_f2","created":1797367359971.5,"type":"session.execution.succeeded",` ~ fd1 ~ `,"data":{"sessionID":"frac"}}`);
+	assert(doneEvs.length == 1 && translatedEventHead(doneEvs[0].translated).type == "turn/result");
+	assert(!fracFold.inExecution && fracFold.completedTurns == 1);
+	assert(doneEvs[0].ts - startedEvs[0].ts == 1.msecs);
+
+	auto fracTr = new OpencodeHistoryTranslator;
+	auto histFrac = fracTr.translateRecord(`{"id":"msg_f1","type":"user","time":{"created":1797367359971.5},"text":"hi"}`);
+	assert(histFrac.length == 1 && translatedEventHead(histFrac[0].translated).type == "item/started");
+	assert(histFrac[0].ts == epochMillisToAbsTime(1797367359971.5));
+
+	// Non-positive or non-finite timestamps fail fast with raw JSON on both live and history.
+	import std.exception : collectException;
+	auto zeroLive = `{"id":"evt_z1","created":0,"type":"session.execution.started",` ~ fd1 ~ `,"data":{"sessionID":"frac"}}`;
+	auto zEvs = fracFold.fold(zeroLive);
+	assert(zEvs.length == 1 && translatedEventHead(zEvs[0].translated).type == "agent/unrecognized" && zEvs[0].raw == zeroLive);
+	assert(!fracFold.inExecution, "rejected zero-timestamp start must not open execution");
+
+	auto nanLive = `{"id":"evt_n1","created":"nan","type":"session.execution.started",` ~ fd1 ~ `,"data":{"sessionID":"frac"}}`;
+	auto nEvs = fracFold.fold(nanLive);
+	assert(nEvs.length == 1 && translatedEventHead(nEvs[0].translated).type == "agent/unrecognized" && nEvs[0].raw == nanLive);
+
+	auto negHist = `{"id":"msg_neg","type":"user","time":{"created":-5},"text":"hi"}`;
+	auto exNeg = collectException!OpencodeHistoryException(fracTr.translateRecord(negHist));
+	assert(exNeg !is null && exNeg.rawJson == negHist);
+}
+
+@("History pagination uses order=asc on page 1 and omits order with cursor.next on page 2")
+unittest
+{
+	import core.time : seconds;
+	import ae.net.asockets : socketManager;
+	import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.sys.data : Data;
+	import ae.sys.dataset : DataVec;
+	import ae.utils.array : asBytes;
+	import std.format : format;
+	import cydo.foundation.testing : HangGuard;
+
+	string[] requestedPaths;
+	auto server = new HttpServer(5.seconds);
+	server.handleRequest = (HttpRequest req, HttpServerConnection conn) {
+		requestedPaths ~= req.resource;
+		auto resp = new HttpResponse;
+		resp.status = HttpStatusCode.OK;
+		resp.headers["Content-Type"] = "application/json";
+		if (requestedPaths.length == 1)
+		{
+			resp.data = DataVec(Data(`{"data":[{"id":"msg_1","type":"user","time":{"created":1000},"text":"hi"}],"cursor":{"next":"cur_2"}}`.asBytes));
+		}
+		else
+		{
+			resp.data = DataVec(Data(`{"data":[{"id":"msg_2","type":"idle","time":{"created":2000},"outcome":"succeeded"}],"cursor":{}}`.asBytes));
+		}
+		conn.sendResponse(resp);
+	};
+	auto port = server.listen(0, "127.0.0.1");
+	scope (exit) server.close();
+
+	auto client = new OpencodeHttpClient(format!"http://127.0.0.1:%d"(port), "pw");
+	auto guard = HangGuard("OpenCode history pagination", { client.close(); server.close(); });
+	TranslatedEvent[] got;
+	Exception gotErr;
+
+	fetchSessionHistory(client, "ses_page", 200).then(
+		(TranslatedEvent[] evs) {
+			got = evs;
+			guard.cancel();
+			client.close();
+			server.close();
+		},
+		(Exception e) {
+			gotErr = e;
+			guard.cancel();
+			client.close();
+			server.close();
+		},
+	);
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(gotErr is null, gotErr.msg);
+	assert(requestedPaths == [
+		"/api/session/ses_page/message?limit=200&order=asc",
+		"/api/session/ses_page/message?limit=200&cursor=cur_2",
+	], requestedPaths.to!string);
+	assert(got.length == 2);
+	assert(translatedEventHead(got[0].translated).type == "item/started");
+	assert(translatedEventHead(got[1].translated).type == "turn/result");
+}
+
+@("fetchSessionHistory rejects if client closes mid-pagination before final page")
+unittest
+{
+	import core.time : seconds;
+	import ae.net.asockets : onNextTick, socketManager;
+	import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.sys.data : Data;
+	import ae.sys.dataset : DataVec;
+	import ae.utils.array : asBytes;
+	import std.format : format;
+	import cydo.foundation.testing : HangGuard;
+
+	OpencodeHttpClient client;
+	int hits;
+	auto server = new HttpServer(5.seconds);
+	server.handleRequest = (HttpRequest req, HttpServerConnection conn) {
+		++hits;
+		if (hits == 1)
+		{
+			auto resp = new HttpResponse;
+			resp.status = HttpStatusCode.OK;
+			resp.headers["Content-Type"] = "application/json";
+			resp.data = DataVec(Data(`{"data":[{"id":"msg_1","type":"user","time":{"created":1000},"text":"hi"}],"cursor":{"next":"cur_2"}}`.asBytes));
+			conn.sendResponse(resp);
+		}
+		else
+		{
+			// Hold page 2 open while client closes.
+			onNextTick(socketManager, { client.close(); });
+		}
+	};
+	auto port = server.listen(0, "127.0.0.1");
+	scope (exit) server.close();
+
+	client = new OpencodeHttpClient(format!"http://127.0.0.1:%d"(port), "pw");
+	auto guard = HangGuard("OpenCode history close barrier", { client.close(); server.close(); });
+	bool fulfilled, rejected;
+
+	fetchSessionHistory(client, "ses_close", 200).then(
+		(TranslatedEvent[]) { fulfilled = true; guard.cancel(); server.close(); },
+		(Exception) { rejected = true; guard.cancel(); server.close(); },
+	);
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(hits == 2, format!"expected 2 page requests before close, got %d"(hits));
+	assert(!fulfilled, "fetchSessionHistory must not fulfill after client.close()");
+	assert(rejected, "fetchSessionHistory must reject when closed mid-pagination");
+}
+
+@("Inbox cancellation emits user_message/consumed cancelled with correlation_id")
+unittest
+{
+	enum d1 = `"durable":{"aggregateID":"ses_cancel","seq":1,"version":1}`;
+	auto fold = new OpencodeSessionFold("ses_cancel");
+	fold.registerSubmission("msg_c1", "corr-c1");
+	auto enq = `{"id":"evt_1","created":1000,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_cancel","inboxID":"msg_c1","item":{"type":"user","delivery":"steer","payload":{"text":"do work"}}}}`;
+	auto evs1 = fold.fold(enq);
+	assert(evs1.length == 1);
+	auto u1 = translatedEventAs!ItemStartedEvent(evs1[0].translated);
+	assert(u1.uuid == "msg_c1" && u1.correlation_id == "corr-c1");
+
+	auto cancelEv = `{"id":"evt_2","created":1001,"type":"session.inbox.cancelled",` ~ d1 ~ `,"data":{"sessionID":"ses_cancel","inboxID":"msg_c1"}}`;
+	auto evs2 = fold.fold(cancelEv);
+	assert(evs2.length == 1);
+	auto c1 = translatedEventAs!UserMessageConsumedEvent(evs2[0].translated);
+	assert(c1.uuid == "msg_c1");
+	assert(c1.consumed_as == "cancelled");
+	assert(c1.correlation_id == "corr-c1");
+}

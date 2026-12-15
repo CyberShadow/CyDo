@@ -1,0 +1,1958 @@
+module cydo.agent.drivers.opencode.events;
+
+import core.time : msecs;
+import std.algorithm.searching : startsWith;
+import std.conv : to;
+import std.datetime.systime : SysTime;
+import std.exception : enforce;
+import std.math : isFinite;
+import std.string : indexOf, join, strip;
+import std.typecons : Nullable, nullable;
+
+import ae.utils.time.types : AbsTime;
+
+import cydo.agent.session : BackgroundWork;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONRequired,
+	SerializedObject, jsonParse, toJson;
+import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
+	ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
+	TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	TurnWorkingEvent, UsageInfo, UserMessageConsumedEvent, decomposeToolName,
+	makeUnrecognizedEvent;
+
+// ── Shared OpenCode v2.5.1 wire DTOs ─────────────────────────────────────────
+
+struct DurableEnvelope
+{
+	@JSONRequired string aggregateID;
+	@JSONRequired long seq;
+	@JSONRequired @JSONName("version") int schemaVersion;
+}
+
+struct LocationRef
+{
+	@JSONRequired string directory;
+	@JSONOptional string workspaceID;
+}
+
+struct ModelRef
+{
+	@JSONRequired string providerID;
+	@JSONRequired string id;
+	@JSONOptional string variant;
+}
+
+struct TokenCache
+{
+	@JSONRequired double read;
+	@JSONRequired double write;
+}
+
+struct TokenUsageInfo
+{
+	@JSONRequired double input;
+	@JSONRequired double output;
+	@JSONRequired double reasoning;
+	@JSONRequired TokenCache cache;
+}
+
+struct SessionErrorResponse
+{
+	@JSONRequired string body;
+}
+
+struct SessionErrorInfo
+{
+	@JSONRequired string type;
+	@JSONRequired string message;
+	@JSONOptional Nullable!int status;
+	@JSONOptional Nullable!SessionErrorResponse response;
+	@JSONOptional Nullable!long retryAfterMs;
+}
+
+struct ToolTextContent
+{
+	@JSONRequired string type;
+	@JSONRequired string text;
+}
+
+struct ToolFileContent
+{
+	@JSONRequired string type;
+	@JSONRequired string uri;
+	@JSONRequired string mime;
+	@JSONOptional string name;
+}
+
+struct DecodedToolContent
+{
+	bool isFile;
+	string text;
+	string uri;
+	string mime;
+	string name;
+}
+
+struct PromptMention
+{
+	@JSONRequired double start;
+	@JSONRequired double end;
+	@JSONRequired string text;
+}
+
+struct FileSourceInline
+{
+	@JSONRequired string type;
+}
+
+struct FileSourceUri
+{
+	@JSONRequired string type;
+	@JSONRequired string uri;
+}
+
+struct FileAttachmentDto
+{
+	@JSONRequired string data;
+	@JSONRequired string mime;
+	@JSONRequired JSONFragment source;
+	@JSONOptional string name;
+	@JSONOptional string description;
+	@JSONOptional Nullable!PromptMention mention;
+}
+
+struct MediaFileAttachmentDto
+{
+	@JSONRequired string uri;
+	@JSONRequired string mime;
+	@JSONRequired JSONFragment source;
+	@JSONOptional string name;
+	@JSONOptional string description;
+	@JSONOptional Nullable!PromptMention mention;
+	@JSONOptional Nullable!long bytes;
+	@JSONOptional Nullable!long width;
+	@JSONOptional Nullable!long height;
+}
+
+struct DecodedFileAttachment
+{
+	string data;
+	string mime;
+	string name;
+}
+
+struct AgentAttachmentInfo
+{
+	@JSONRequired string name;
+	@JSONOptional Nullable!PromptMention mention;
+}
+
+struct SkillAttachmentInfo
+{
+	@JSONRequired string id;
+	@JSONRequired string name;
+	@JSONOptional string text;
+	@JSONOptional Nullable!PromptMention mention;
+}
+
+struct PermissionRule
+{
+	@JSONRequired string action;
+	@JSONRequired string resource;
+	@JSONRequired string effect;
+}
+
+struct PermissionSource
+{
+	@JSONRequired string type;
+	@JSONRequired string messageID;
+	@JSONRequired string id;
+}
+
+struct ShellTimeInfo
+{
+	@JSONRequired double started;
+	@JSONOptional Nullable!double completed;
+}
+
+struct ShellInfo
+{
+	@JSONRequired string id;
+	@JSONRequired string status;
+	@JSONRequired string command;
+	@JSONRequired string cwd;
+	@JSONRequired string shell;
+	@JSONRequired string file;
+	@JSONOptional Nullable!long pid;
+	@JSONOptional Nullable!double exit;
+	@JSONOptional string signal;
+	@JSONRequired JSONFragment metadata;
+	@JSONRequired ShellTimeInfo time;
+}
+
+struct JobTimeInfo
+{
+	@JSONRequired double started;
+	@JSONOptional Nullable!double completed;
+}
+
+struct ShellJobInfo
+{
+	@JSONRequired string kind;
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string status;
+	@JSONOptional string title;
+	@JSONRequired JobTimeInfo time;
+	@JSONRequired string shellID;
+	@JSONRequired string command;
+}
+
+struct SubagentJobInfo
+{
+	@JSONRequired string kind;
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string status;
+	@JSONOptional string title;
+	@JSONRequired JobTimeInfo time;
+	@JSONRequired string childSessionID;
+	@JSONRequired string agent;
+	@JSONRequired string description;
+}
+
+struct ImageJobInfo
+{
+	@JSONRequired string kind;
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string status;
+	@JSONOptional string title;
+	@JSONRequired JobTimeInfo time;
+	@JSONRequired string path;
+	@JSONRequired string model;
+}
+
+struct VideoJobInfo
+{
+	@JSONRequired string kind;
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string status;
+	@JSONOptional string title;
+	@JSONRequired JobTimeInfo time;
+	@JSONRequired string path;
+}
+
+struct CodeModeJobInfo
+{
+	@JSONRequired string kind;
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string status;
+	@JSONOptional string title;
+	@JSONRequired JobTimeInfo time;
+}
+
+// ── Strict Form DTOs (packages/schema/src/form.ts) ───────────────────────────
+
+struct FormOptionDto
+{
+	@JSONRequired string value;
+	@JSONRequired string label;
+	@JSONOptional string description;
+}
+
+struct FormWhenDto
+{
+	@JSONRequired string key;
+	@JSONRequired string op;
+	@JSONRequired JSONFragment value;
+}
+
+struct FormStringFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONOptional string title;
+	@JSONOptional string description;
+	@JSONOptional Nullable!bool required;
+	@JSONOptional Nullable!bool hidden;
+	@JSONOptional FormWhenDto[] when;
+	@JSONOptional Nullable!string format;
+	@JSONOptional Nullable!long minLength;
+	@JSONOptional Nullable!long maxLength;
+	@JSONOptional string pattern;
+	@JSONOptional string placeholder;
+	@JSONName("default") @JSONOptional string defaultValue;
+	@JSONOptional FormOptionDto[] options;
+	@JSONOptional Nullable!bool custom;
+}
+
+struct FormNumberFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONOptional string title;
+	@JSONOptional string description;
+	@JSONOptional Nullable!bool required;
+	@JSONOptional Nullable!bool hidden;
+	@JSONOptional FormWhenDto[] when;
+	@JSONOptional Nullable!double minimum;
+	@JSONOptional Nullable!double maximum;
+	@JSONName("default") @JSONOptional Nullable!double defaultValue;
+}
+
+struct FormIntegerFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONOptional string title;
+	@JSONOptional string description;
+	@JSONOptional Nullable!bool required;
+	@JSONOptional Nullable!bool hidden;
+	@JSONOptional FormWhenDto[] when;
+	@JSONOptional Nullable!double minimum;
+	@JSONOptional Nullable!double maximum;
+	@JSONName("default") @JSONOptional Nullable!double defaultValue;
+}
+
+struct FormBooleanFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONOptional string title;
+	@JSONOptional string description;
+	@JSONOptional Nullable!bool required;
+	@JSONOptional Nullable!bool hidden;
+	@JSONOptional FormWhenDto[] when;
+	@JSONName("default") @JSONOptional Nullable!bool defaultValue;
+}
+
+struct FormMultiselectFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONOptional string title;
+	@JSONOptional string description;
+	@JSONOptional Nullable!bool required;
+	@JSONOptional Nullable!bool hidden;
+	@JSONOptional FormWhenDto[] when;
+	@JSONRequired FormOptionDto[] options;
+	@JSONOptional Nullable!long minItems;
+	@JSONOptional Nullable!long maxItems;
+	@JSONOptional Nullable!bool custom;
+	@JSONName("default") @JSONOptional string[] defaultValue;
+}
+
+struct FormExternalFieldDto
+{
+	@JSONRequired string key;
+	@JSONRequired string type;
+	@JSONRequired string url;
+	@JSONOptional string title;
+	@JSONOptional string description;
+}
+
+// ── Event envelopes & per-event Data DTOs ────────────────────────────────────
+
+struct DurableEventEnvelope(Data)
+{
+	@JSONRequired string id;
+	@JSONRequired double created;
+	@JSONRequired string type;
+	@JSONOptional Nullable!LocationRef location;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired DurableEnvelope durable;
+	@JSONRequired Data data;
+}
+
+struct EphemeralEventEnvelope(Data)
+{
+	@JSONRequired string id;
+	@JSONRequired double created;
+	@JSONRequired string type;
+	@JSONOptional Nullable!LocationRef location;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired Data data;
+}
+
+private DurableEventEnvelope!Data parseDurableEvent(Data, int expectedVersion = 1)(const(char)[] rawJson)
+{
+	auto ev = jsonParse!(DurableEventEnvelope!Data)(rawJson);
+	enforce(ev.durable.schemaVersion == expectedVersion,
+		"Unexpected OpenCode durable schema version for " ~ ev.type
+			~ ": expected " ~ expectedVersion.to!string
+			~ ", got " ~ ev.durable.schemaVersion.to!string);
+	epochMillisToAbsTime(ev.created);
+	return ev;
+}
+
+private EphemeralEventEnvelope!Data parseEphemeralEvent(Data)(const(char)[] rawJson)
+{
+	auto ev = jsonParse!(EphemeralEventEnvelope!Data)(rawJson);
+	epochMillisToAbsTime(ev.created);
+	return ev;
+}
+
+struct SessionCreatedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string projectID;
+	@JSONRequired LocationRef location;
+	@JSONOptional string subpath;
+	@JSONOptional string parentID;
+	@JSONRequired string slug;
+	@JSONOptional string title;
+	@JSONOptional string agent;
+	@JSONOptional Nullable!ModelRef model;
+	@JSONOptional JSONFragment metadata;
+	@JSONOptional PermissionRule[] permissions;
+	@JSONRequired @JSONName("version") string opencodeVersion;
+}
+
+struct InboxUserPayload
+{
+	@JSONRequired string text;
+	@JSONOptional JSONFragment[] files;
+	@JSONOptional AgentAttachmentInfo[] agents;
+	@JSONOptional SkillAttachmentInfo[] skills;
+	@JSONOptional JSONFragment metadata;
+}
+
+struct InboxSyntheticPayload
+{
+	@JSONRequired string text;
+	@JSONOptional string description;
+	@JSONOptional JSONFragment metadata;
+}
+
+struct InboxCompactionPayload
+{
+}
+
+struct InboxMovePayload
+{
+	@JSONRequired LocationRef location;
+	@JSONRequired string projectID;
+	@JSONOptional string subpath;
+}
+
+struct InboxItemDto
+{
+	@JSONRequired string type;
+	@JSONRequired string delivery;
+	@JSONRequired JSONFragment payload;
+}
+
+struct InboxEnqueuedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string inboxID;
+	@JSONRequired InboxItemDto item;
+}
+
+struct InboxRefData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string inboxID;
+}
+
+struct SessionBaseData
+{
+	@JSONRequired string sessionID;
+}
+
+struct ExecutionFailedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired SessionErrorInfo error;
+}
+
+struct ExecutionInterruptedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string reason;
+}
+
+struct StepStartedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string agent;
+	@JSONRequired ModelRef model;
+	@JSONOptional string snapshot;
+	@JSONRequired long started;
+}
+
+struct StepEndedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string finish;
+	@JSONOptional string rawFinish;
+	@JSONOptional JSONFragment native;
+	@JSONRequired double cost;
+	@JSONRequired TokenUsageInfo tokens;
+	@JSONOptional string snapshot;
+	@JSONOptional string[] files;
+}
+
+struct StepFailedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired SessionErrorInfo error;
+	@JSONOptional Nullable!string finish;
+	@JSONOptional string rawFinish;
+	@JSONOptional JSONFragment native;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+	@JSONOptional string snapshot;
+	@JSONOptional string[] files;
+}
+
+struct TextStartedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+}
+
+struct TextDeltaData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+	@JSONRequired string delta;
+}
+
+struct TextEndedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+	@JSONRequired string text;
+	@JSONOptional JSONFragment native;
+}
+
+struct ReasoningStartedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+	@JSONOptional JSONFragment native;
+}
+
+struct ReasoningDeltaData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+	@JSONRequired string delta;
+}
+
+struct ReasoningEndedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long ordinal;
+	@JSONRequired string text;
+	@JSONOptional JSONFragment native;
+}
+
+struct ToolInputStartedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired string name;
+}
+
+struct ToolInputDeltaData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired string delta;
+}
+
+struct ToolInputEndedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired string text;
+}
+
+struct ToolCalledData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired JSONFragment input;
+	@JSONRequired bool executed;
+	@JSONOptional JSONFragment native;
+}
+
+struct ToolProgressData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired JSONFragment metadata;
+}
+
+struct ToolSuccessData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired JSONFragment[] content;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired bool executed;
+	@JSONOptional JSONFragment native;
+}
+
+struct ToolFailedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired string id;
+	@JSONRequired SessionErrorInfo error;
+	@JSONOptional JSONFragment[] content;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired bool executed;
+	@JSONOptional JSONFragment native;
+}
+
+struct RetryScheduledData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string assistantMessageID;
+	@JSONRequired long attempt;
+	@JSONRequired long at;
+	@JSONRequired SessionErrorInfo error;
+}
+
+struct CompactionStartedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string reason;
+	@JSONOptional string inputID;
+}
+
+struct CompactionDeltaData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string text;
+}
+
+struct CompactionEndedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string reason;
+	@JSONOptional Nullable!ModelRef model;
+	@JSONOptional JSONFragment native;
+	@JSONRequired string text;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+}
+
+struct CompactionFailedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string reason;
+	@JSONRequired SessionErrorInfo error;
+	@JSONOptional string inputID;
+	@JSONOptional Nullable!double cost;
+	@JSONOptional Nullable!TokenUsageInfo tokens;
+}
+
+struct PermissionAskedData
+{
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string action;
+	@JSONRequired string[] resources;
+	@JSONOptional string[] save;
+	@JSONOptional JSONFragment metadata;
+	@JSONOptional Nullable!PermissionSource source;
+	@JSONOptional string message;
+}
+
+struct PermissionRepliedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string requestID;
+	@JSONRequired string reply;
+}
+
+struct FormInfoDto
+{
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired string title;
+	@JSONOptional JSONFragment metadata;
+	@JSONRequired JSONFragment[] fields;
+}
+
+struct FormCreatedData
+{
+	@JSONRequired FormInfoDto form;
+}
+
+struct FormRepliedData
+{
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired JSONFragment[string] answer;
+}
+
+struct FormCancelledData
+{
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+}
+
+struct ShellCreatedData
+{
+	@JSONRequired ShellInfo info;
+}
+
+struct ShellExitedData
+{
+	@JSONRequired string id;
+	@JSONOptional Nullable!double exit;
+	@JSONRequired string status;
+}
+
+struct ShellDeletedData
+{
+	@JSONRequired string id;
+}
+
+struct JobUpdatedData
+{
+	@JSONRequired JSONFragment info;
+}
+
+// ── Shared helpers (used by both live fold and history translator) ───────────
+
+/// Read a string discriminator field from a JSON object without `@JSONPartial`.
+string readJsonDiscriminator(const(char)[] rawJson, string field)
+{
+	auto obj = jsonParse!(JSONFragment[string])(rawJson);
+	auto val = field in obj;
+	enforce(val !is null, "Missing JSON discriminator field: " ~ field);
+	return jsonParse!string(val.json);
+}
+
+/// Validate that `raw` parses as a JSON object (arbitrary values inside).
+void validateJsonObject(const(char)[] raw, string label)
+{
+	auto val = jsonParse!(SerializedObject!())(raw);
+	enforce(val.type == SerializedObject!().Type.object,
+		"Expected JSON object for " ~ label);
+}
+
+/// Validate an optional JSON object fragment (empty/null allowed; otherwise must be an object).
+void validateOptionalJsonObject(JSONFragment frag, string label)
+{
+	if (frag.json.length == 0 || frag.json == "null")
+		return;
+	validateJsonObject(frag.json, label);
+}
+
+/// Strictly decode OpenCode `Tool.Content[]` per discriminated variant (`text` vs `file`).
+DecodedToolContent[] decodeToolContentParts(const JSONFragment[] rawParts, bool requireNonEmpty)
+{
+	if (requireNonEmpty)
+		enforce(rawParts.length > 0, "OpenCode tool content must be non-empty");
+	DecodedToolContent[] result;
+	foreach (ref frag; rawParts)
+	{
+		auto pType = readJsonDiscriminator(frag.json, "type");
+		switch (pType)
+		{
+		case "text":
+			auto t = jsonParse!ToolTextContent(frag.json);
+			result ~= DecodedToolContent(isFile: false, text: t.text);
+			break;
+		case "file":
+			auto f = jsonParse!ToolFileContent(frag.json);
+			result ~= DecodedToolContent(isFile: true, uri: f.uri, mime: f.mime, name: f.name);
+			break;
+		default:
+			throw new Exception("Unknown OpenCode tool content part type: " ~ pType);
+		}
+	}
+	return result;
+}
+
+private void validateFileSource(const(char)[] raw)
+{
+	auto sType = readJsonDiscriminator(raw, "type");
+	switch (sType)
+	{
+	case "inline":
+		jsonParse!FileSourceInline(raw);
+		break;
+	case "uri":
+		jsonParse!FileSourceUri(raw);
+		break;
+	default:
+		throw new Exception("Unknown OpenCode FileSource type: " ~ sType);
+	}
+}
+
+/// Strictly decode OpenCode `Prompt.Attachment[]` (`FileAttachment` vs `MediaFileAttachment`).
+DecodedFileAttachment[] decodeFileAttachments(const JSONFragment[] rawFiles)
+{
+	DecodedFileAttachment[] result;
+	foreach (ref frag; rawFiles)
+	{
+		auto obj = jsonParse!(JSONFragment[string])(frag.json);
+		auto hasData = ("data" in obj) !is null;
+		auto hasUri = ("uri" in obj) !is null;
+		enforce(hasData != hasUri, "OpenCode FileAttachment must have exactly one of data or uri");
+		if (hasData)
+		{
+			auto f = jsonParse!FileAttachmentDto(frag.json);
+			validateFileSource(f.source.json);
+			result ~= DecodedFileAttachment(data: f.data, mime: f.mime, name: f.name);
+		}
+		else
+		{
+			auto f = jsonParse!MediaFileAttachmentDto(frag.json);
+			validateFileSource(f.source.json);
+			result ~= DecodedFileAttachment(mime: f.mime, name: f.name);
+		}
+	}
+	return result;
+}
+
+void validateJobStatus(string status)
+{
+	enforce(status == "running" || status == "completed" || status == "error" || status == "cancelled",
+		"Unknown OpenCode Job.Status: " ~ status);
+}
+
+void validateInboxDelivery(string delivery)
+{
+	enforce(delivery == "steer" || delivery == "queue",
+		"Unknown OpenCode Session.Inbox.Delivery: " ~ delivery);
+}
+
+void validatePermissionSource(const ref PermissionSource src)
+{
+	enforce(src.type == "tool", "Unknown OpenCode Permission.Source type: " ~ src.type);
+}
+
+void validatePermissionReply(string reply)
+{
+	enforce(reply == "once" || reply == "always" || reply == "reject",
+		"Unknown OpenCode Permission.Reply: " ~ reply);
+}
+
+void validatePermissionEffect(string effect)
+{
+	enforce(effect == "allow" || effect == "deny" || effect == "ask",
+		"Unknown OpenCode Permission.Effect: " ~ effect);
+}
+
+void validateExecutionInterruptedReason(string reason)
+{
+	enforce(reason == "user" || reason == "shutdown" || reason == "superseded" || reason == "inactivity",
+		"Unknown OpenCode execution interrupted reason: " ~ reason);
+}
+
+void validateFinishReason(string finish)
+{
+	enforce(finish == "stop" || finish == "length" || finish == "tool-calls"
+		|| finish == "content-filter" || finish == "error" || finish == "unknown",
+		"Unknown OpenCode FinishReason: " ~ finish);
+}
+
+void validateCompactionReason(string reason)
+{
+	enforce(reason == "auto" || reason == "manual",
+		"Unknown OpenCode compaction reason: " ~ reason);
+}
+
+void validateShellStatus(string status)
+{
+	enforce(status == "running" || status == "exited" || status == "timeout" || status == "killed",
+		"Unknown OpenCode Shell.Status: " ~ status);
+}
+
+private void validateFormWhenList(const FormWhenDto[] conditions)
+{
+	foreach (ref cond; conditions)
+	{
+		enforce(cond.op == "eq" || cond.op == "neq", "Invalid Form.When op: " ~ cond.op);
+		validateFormPrimitive(cond.value.json);
+	}
+}
+
+private void validateFormScalar(const ref SerializedObject!() val)
+{
+	alias T = SerializedObject!().Type;
+	enforce(val.type == T.string_ || val.type == T.numeric || val.type == T.boolean,
+		"Invalid Form scalar value");
+}
+
+private void validateFormPrimitive(const(char)[] raw)
+{
+	auto val = jsonParse!(SerializedObject!())(raw);
+	validateFormScalar(val);
+}
+
+private void validateFormFields(const JSONFragment[] fields)
+{
+	enforce(fields.length > 0, "Form.Info fields must be non-empty");
+	foreach (ref frag; fields)
+	{
+		auto fType = readJsonDiscriminator(frag.json, "type");
+		switch (fType)
+		{
+		case "string":
+			auto f = jsonParse!FormStringFieldDto(frag.json);
+			if (!f.format.isNull)
+				enforce(f.format.get == "email" || f.format.get == "uri"
+					|| f.format.get == "date" || f.format.get == "date-time",
+					"Invalid Form.StringField format: " ~ f.format.get);
+			validateFormWhenList(f.when);
+			break;
+		case "number":
+			auto f = jsonParse!FormNumberFieldDto(frag.json);
+			validateFormWhenList(f.when);
+			break;
+		case "integer":
+			auto f = jsonParse!FormIntegerFieldDto(frag.json);
+			validateFormWhenList(f.when);
+			break;
+		case "boolean":
+			auto f = jsonParse!FormBooleanFieldDto(frag.json);
+			validateFormWhenList(f.when);
+			break;
+		case "multiselect":
+			auto f = jsonParse!FormMultiselectFieldDto(frag.json);
+			validateFormWhenList(f.when);
+			break;
+		case "external":
+			jsonParse!FormExternalFieldDto(frag.json);
+			break;
+		default:
+			throw new Exception("Unknown Form.Field type: " ~ fType);
+		}
+	}
+}
+
+private void validateFormAnswer(const JSONFragment[string] answer)
+{
+	alias T = SerializedObject!().Type;
+	foreach (k, ref frag; answer)
+	{
+		auto val = jsonParse!(SerializedObject!())(frag.json);
+		if (val.type == T.array)
+		{
+			foreach (ref elem; val.deserializeTo!(SerializedObject!()[]))
+				enforce(elem.type == T.string_,
+					"Form.Answer array element must be string for key: " ~ k);
+		}
+		else
+		{
+			validateFormScalar(val);
+		}
+	}
+}
+
+/// Strictly decode a `session.created` SSE envelope (for Unit D root validation).
+DurableEventEnvelope!SessionCreatedData decodeSessionCreatedEvent(string rawJson)
+{
+	auto ev = parseDurableEvent!(SessionCreatedData, 1)(rawJson);
+	enforce(ev.type == "session.created", "Expected session.created, got: " ~ ev.type);
+	foreach (ref rule; ev.data.permissions)
+		validatePermissionEffect(rule.effect);
+	return ev;
+}
+
+/// Item ID for an assistant text block (`<assistantMessageID>:text:<ordinal>`).
+string textItemId(string assistantMessageId, long ordinal)
+{
+	return assistantMessageId ~ ":text:" ~ ordinal.to!string;
+}
+
+/// Item ID for an assistant reasoning block (`<assistantMessageID>:reasoning:<ordinal>`).
+string reasoningItemId(string assistantMessageId, long ordinal)
+{
+	return assistantMessageId ~ ":reasoning:" ~ ordinal.to!string;
+}
+
+/// Convert epoch milliseconds to CyDo `AbsTime`, preserving millisecond precision.
+/// Fails fast on non-finite or non-positive timestamps.
+AbsTime epochMillisToAbsTime(double millis)
+{
+	enforce(isFinite(millis) && millis > 0, "Invalid OpenCode epoch millisecond timestamp");
+	auto wholeMillis = cast(long) millis;
+	return AbsTime(SysTime.fromUnixTime(wholeMillis / 1000) + (wholeMillis % 1000).msecs);
+}
+
+/// Convert OpenCode user prompt text + optional file attachments to `ContentBlock[]`.
+ContentBlock[] userContentBlocks(string text, const JSONFragment[] rawFiles)
+{
+	auto files = decodeFileAttachments(rawFiles);
+	ContentBlock[] blocks;
+	if (text.length > 0 || files.length == 0)
+		blocks ~= ContentBlock("text", text);
+	foreach (ref f; files)
+	{
+		if (f.mime.startsWith("image/") && f.data.length > 0)
+			blocks ~= ContentBlock("image", data: f.data, media_type: f.mime);
+		else if (f.name.length > 0)
+			blocks ~= ContentBlock("text", "[attachment: " ~ f.name ~ "]");
+	}
+	return blocks;
+}
+
+/// Convert OpenCode `Tool.Content[]` into the JSON fragment for `ItemResultEvent.content`.
+/// Text-only results join text parts into a JSON string; results containing
+/// `data:image/...` file URIs emit a JSON array of `ContentBlock`s.
+JSONFragment formatToolResultContent(const JSONFragment[] rawParts, bool requireNonEmpty = true)
+{
+	auto parts = decodeToolContentParts(rawParts, requireNonEmpty);
+	bool hasImage;
+	foreach (ref p; parts)
+	{
+		if (p.isFile && p.uri.startsWith("data:image/"))
+		{
+			hasImage = true;
+			break;
+		}
+	}
+
+	if (!hasImage)
+	{
+		string[] texts;
+		foreach (ref p; parts)
+			texts ~= p.isFile ? (p.uri.length > 0 ? p.uri : p.name) : p.text;
+		return JSONFragment(toJson(texts.join("\n")));
+	}
+
+	ContentBlock[] blocks;
+	foreach (ref p; parts)
+	{
+		if (!p.isFile)
+		{
+			blocks ~= ContentBlock("text", p.text);
+			continue;
+		}
+		if (p.uri.startsWith("data:image/"))
+		{
+			auto comma = p.uri.indexOf(',');
+			if (comma > 0)
+			{
+				auto header = p.uri[5 .. comma];
+				auto semi = header.indexOf(';');
+				auto mediaType = semi > 0 ? header[0 .. semi] : (p.mime.length > 0 ? p.mime : header);
+				auto b64 = p.uri[comma + 1 .. $];
+				blocks ~= ContentBlock("image", data: b64, media_type: mediaType);
+				continue;
+			}
+		}
+		blocks ~= ContentBlock("text", p.uri.length > 0 ? p.uri : p.name);
+	}
+	return JSONFragment(toJson(blocks));
+}
+
+/// Format a failed tool's content for `ItemResultEvent.content`.
+JSONFragment formatToolErrorContent(const ref SessionErrorInfo error, const JSONFragment[] rawParts)
+{
+	if (rawParts.length > 0)
+		return formatToolResultContent(rawParts, requireNonEmpty: true);
+	return JSONFragment(toJson(error.message));
+}
+
+private JSONFragment[string] parseOpaqueObject(JSONFragment metadata)
+{
+	if (metadata.json.length == 0 || metadata.json == "null")
+		return null;
+	try
+		return jsonParse!(JSONFragment[string])(metadata.json);
+	catch (Exception)
+		return null;
+}
+
+/// Extract `metadata.source` (string) from an opaque synthetic message metadata object, if present.
+string extractMetadataSource(JSONFragment metadata)
+{
+	auto obj = parseOpaqueObject(metadata);
+	if (auto p = "source" in obj)
+	{
+		try
+			return jsonParse!string(p.json);
+		catch (Exception)
+			return null;
+	}
+	return null;
+}
+
+private struct ShellToolMetadata
+{
+	string status;
+	string shellID;
+}
+
+private ShellToolMetadata extractShellToolMetadata(JSONFragment metadata)
+{
+	auto obj = parseOpaqueObject(metadata);
+	ShellToolMetadata res;
+	if (auto p = "status" in obj)
+	{
+		try
+			res.status = jsonParse!string(p.json);
+		catch (Exception) {}
+	}
+	if (auto p = "shellID" in obj)
+	{
+		try
+			res.shellID = jsonParse!string(p.json);
+		catch (Exception) {}
+	}
+	return res;
+}
+
+/// Bundle multiple raw JSON strings into a single JSON array string.
+string bundleRawJson(const string[] raws)
+{
+	if (raws.length == 0)
+		return "[]";
+	if (raws.length == 1)
+		return raws[0];
+	return "[" ~ raws.join(",") ~ "]";
+}
+
+// ── Live per-session event fold ──────────────────────────────────────────────
+
+/// Information about an in-flight tool call, needed by Unit D to resolve
+/// `permission.asked` tool name and input from `source.id`.
+struct OpenToolState
+{
+	string id;
+	string name;
+	string toolServer;
+	string toolSource;
+	JSONFragment input;
+	string shellId;
+	string[] progressRaws;
+}
+
+/// One live event fold per native OpenCode session.
+final class OpencodeSessionFold
+{
+	/// Hooks for session-level operations wired in Unit D.
+	void delegate(const ref PermissionAskedData, string raw) onPermissionAsked;
+	void delegate(const ref PermissionRepliedData, string raw) onPermissionReplied;
+	void delegate(const ref FormCreatedData, string raw) onFormCreated;
+
+	private string sessionId_;
+
+	// Execution & turn state
+	private bool inExecution_;
+	private bool executionHadStep_;
+	private bool executionHadOpener_;
+	private int stepCount_;
+	private UsageInfo turnUsage_;
+	private double turnCost_ = 0.0;
+	private Nullable!SessionErrorInfo lastStepError_;
+	private string[] turnStepRaws_;
+	private string currentModel_;
+	private int completedTurns_;
+
+	// Streaming item state
+	private bool[string] openTexts_;
+	private bool[string] openReasonings_;
+	private OpenToolState[string] openTools_;
+
+	// Inbox & submission correlation state
+	private struct PendingInbox
+	{
+		bool isUser;
+		bool isSynthetic;
+		string correlationId;
+	}
+	private PendingInbox[string] pendingInbox_;
+	private string[string] registeredCorrelations_;
+
+	// Compaction streaming state
+	private int compactOutputChars_;
+
+	// Background work tracking: single monotonic per-shell record keyed by shellID
+	// merging native shell tool results, shell.created/exited/deleted, and
+	// experimental.job.updated (kind:"shell"). Once terminal state is observed for
+	// the shell or its job, no later running evidence revives it.
+	private struct ShellRecord
+	{
+		string description;
+		bool shellRunning;
+		bool shellFinished;
+		bool jobRunning;
+		bool jobFinished;
+
+		@property bool isActive() const
+		{
+			if (jobFinished)
+				return false;
+			return jobRunning || (shellRunning && !shellFinished);
+		}
+	}
+	private ShellRecord[string] shells_;
+
+	this(string sessionId)
+	{
+		this.sessionId_ = sessionId;
+	}
+
+	@property string sessionId() const { return sessionId_; }
+	@property bool inExecution() const { return inExecution_; }
+	@property int completedTurns() const { return completedTurns_; }
+
+	/// Register a CyDo submission's `correlation_id` keyed by the caller-chosen
+	/// OpenCode message `id` so the canonical echo and `user_message/consumed` carry it.
+	void registerSubmission(string messageId, string correlationId)
+	{
+		if (correlationId.length > 0)
+			registeredCorrelations_[messageId] = correlationId;
+	}
+
+	/// Look up an open tool call by its call ID (for `permission.asked`).
+	const(OpenToolState)* openTool(string callId) const
+	{
+		return callId in openTools_;
+	}
+
+	/// Currently active background shells/jobs for this session.
+	BackgroundWork[] backgroundWork() const
+	{
+		BackgroundWork[] result;
+		foreach (id, ref rec; shells_)
+		{
+			if (rec.isActive)
+				result ~= BackgroundWork(id, rec.description.length > 0 ? rec.description : "background shell");
+		}
+		return result;
+	}
+
+	/// Fold one raw SSE event JSON line into zero or more CyDo `TranslatedEvent`s.
+	/// Unknown event types (including a post-handshake `server.connected`) or strict-DTO
+	/// decode errors emit `agent/unrecognized` carrying the raw JSON.
+	TranslatedEvent[] fold(string rawJson)
+	{
+		string eventType;
+		try
+			eventType = readJsonDiscriminator(rawJson, "type");
+		catch (Exception e)
+			return [TranslatedEvent(makeUnrecognizedEvent("Malformed OpenCode event JSON: " ~ e.msg), rawJson)];
+
+		try
+		{
+			switch (eventType)
+			{
+			case "session.created":
+				auto ev = parseDurableEvent!(SessionCreatedData, 1)(rawJson);
+				foreach (ref rule; ev.data.permissions)
+					validatePermissionEffect(rule.effect);
+				return null;
+			case "session.inbox.enqueued":
+				return handleInboxEnqueued(parseDurableEvent!(InboxEnqueuedData, 1)(rawJson), rawJson);
+			case "session.inbox.delivered":
+				return handleInboxDelivered(parseDurableEvent!(InboxRefData, 1)(rawJson), rawJson);
+			case "session.inbox.cancelled":
+				return handleInboxCancelled(parseDurableEvent!(InboxRefData, 1)(rawJson), rawJson);
+			case "session.execution.started":
+				return handleExecutionStarted(parseDurableEvent!(SessionBaseData, 1)(rawJson), rawJson);
+			case "session.execution.succeeded":
+				return handleExecutionSucceeded(parseDurableEvent!(SessionBaseData, 1)(rawJson), rawJson);
+			case "session.execution.failed":
+				return handleExecutionFailed(parseDurableEvent!(ExecutionFailedData, 1)(rawJson), rawJson);
+			case "session.execution.interrupted":
+				return handleExecutionInterrupted(parseDurableEvent!(ExecutionInterruptedData, 1)(rawJson), rawJson);
+			case "session.step.started":
+				return handleStepStarted(parseDurableEvent!(StepStartedData, 1)(rawJson), rawJson);
+			case "session.step.ended":
+				return handleStepEnded(parseDurableEvent!(StepEndedData, 1)(rawJson), rawJson);
+			case "session.step.failed":
+				return handleStepFailed(parseDurableEvent!(StepFailedData, 1)(rawJson), rawJson);
+			case "session.text.started":
+				return handleTextStarted(parseDurableEvent!(TextStartedData, 1)(rawJson), rawJson);
+			case "session.text.delta":
+				return handleTextDelta(parseEphemeralEvent!TextDeltaData(rawJson), rawJson);
+			case "session.text.ended":
+				return handleTextEnded(parseDurableEvent!(TextEndedData, 1)(rawJson), rawJson);
+			case "session.reasoning.started":
+				return handleReasoningStarted(parseDurableEvent!(ReasoningStartedData, 1)(rawJson), rawJson);
+			case "session.reasoning.delta":
+				return handleReasoningDelta(parseEphemeralEvent!ReasoningDeltaData(rawJson), rawJson);
+			case "session.reasoning.ended":
+				return handleReasoningEnded(parseDurableEvent!(ReasoningEndedData, 1)(rawJson), rawJson);
+			case "session.tool.input.started":
+				return handleToolInputStarted(parseDurableEvent!(ToolInputStartedData, 1)(rawJson), rawJson);
+			case "session.tool.input.delta":
+				return handleToolInputDelta(parseEphemeralEvent!ToolInputDeltaData(rawJson), rawJson);
+			case "session.tool.input.ended":
+				// Strictly validate DTO; final parsed input arrives in session.tool.called.
+				parseDurableEvent!(ToolInputEndedData, 1)(rawJson);
+				return null;
+			case "session.tool.called":
+				return handleToolCalled(parseDurableEvent!(ToolCalledData, 1)(rawJson), rawJson);
+			case "session.tool.progress":
+				return handleToolProgress(parseEphemeralEvent!ToolProgressData(rawJson), rawJson);
+			case "session.tool.success":
+				return handleToolSuccess(parseDurableEvent!(ToolSuccessData, 2)(rawJson), rawJson);
+			case "session.tool.failed":
+				return handleToolFailed(parseDurableEvent!(ToolFailedData, 2)(rawJson), rawJson);
+			case "session.retry.scheduled":
+				return handleRetryScheduled(parseDurableEvent!(RetryScheduledData, 1)(rawJson), rawJson);
+			case "session.compaction.started":
+				return handleCompactionStarted(parseDurableEvent!(CompactionStartedData, 1)(rawJson), rawJson);
+			case "session.compaction.delta":
+				return handleCompactionDelta(parseEphemeralEvent!CompactionDeltaData(rawJson), rawJson);
+			case "session.compaction.ended":
+				return handleCompactionEnded(parseDurableEvent!(CompactionEndedData, 1)(rawJson), rawJson);
+			case "session.compaction.failed":
+				return handleCompactionFailed(parseDurableEvent!(CompactionFailedData, 1)(rawJson), rawJson);
+			case "permission.asked":
+				return handlePermissionAsked(parseEphemeralEvent!PermissionAskedData(rawJson), rawJson);
+			case "permission.replied":
+				return handlePermissionReplied(parseEphemeralEvent!PermissionRepliedData(rawJson), rawJson);
+			case "form.created":
+				return handleFormCreated(parseEphemeralEvent!FormCreatedData(rawJson), rawJson);
+			case "form.replied":
+				auto ev = parseEphemeralEvent!FormRepliedData(rawJson);
+				validateFormAnswer(ev.data.answer);
+				return null;
+			case "form.cancelled":
+				parseEphemeralEvent!FormCancelledData(rawJson);
+				return null;
+			case "shell.created":
+				return handleShellCreated(parseEphemeralEvent!ShellCreatedData(rawJson), rawJson);
+			case "shell.exited":
+				return handleShellExited(parseEphemeralEvent!ShellExitedData(rawJson), rawJson);
+			case "shell.deleted":
+				return handleShellDeleted(parseEphemeralEvent!ShellDeletedData(rawJson), rawJson);
+			case "experimental.job.updated":
+				return handleJobUpdated(parseEphemeralEvent!JobUpdatedData(rawJson), rawJson);
+			default:
+				return [TranslatedEvent(
+					makeUnrecognizedEvent("Unsubscribed OpenCode event type: " ~ eventType),
+					rawJson)];
+			}
+		}
+		catch (Exception e)
+		{
+			return [TranslatedEvent(
+				makeUnrecognizedEvent("Failed to decode OpenCode " ~ eventType ~ " event: " ~ e.msg),
+				rawJson)];
+		}
+	}
+
+	private TranslatedEvent[] handleInboxEnqueued(DurableEventEnvelope!InboxEnqueuedData ev, string raw)
+	{
+		validateInboxDelivery(ev.data.item.delivery);
+		auto ts = epochMillisToAbsTime(ev.created);
+		auto id = ev.data.inboxID;
+
+		switch (ev.data.item.type)
+		{
+		case "user":
+			auto payload = jsonParse!InboxUserPayload(ev.data.item.payload.json);
+			auto blocks = userContentBlocks(payload.text, payload.files);
+			string corrId;
+			if (auto p = id in registeredCorrelations_)
+			{
+				corrId = *p;
+				registeredCorrelations_.remove(id);
+			}
+			pendingInbox_[id] = PendingInbox(isUser: true, correlationId: corrId);
+			auto item = ItemStartedEvent(
+				item_id: id,
+				item_type: "user_message",
+				text: payload.text,
+				content: blocks,
+				uuid: id,
+				correlation_id: corrId,
+			);
+			return [TranslatedEvent(toJson(item), raw, ts)];
+
+		case "synthetic":
+			auto payload = jsonParse!InboxSyntheticPayload(ev.data.item.payload.json);
+			auto source = extractMetadataSource(payload.metadata);
+			pendingInbox_[id] = PendingInbox(isSynthetic: true);
+			auto item = ItemStartedEvent(
+				item_id: id,
+				item_type: "user_message",
+				text: payload.text,
+				content: [ContentBlock("text", payload.text)],
+				is_synthetic: true,
+				uuid: id,
+				native_origin: source,
+			);
+			return [TranslatedEvent(toJson(item), raw, ts)];
+
+		case "compaction":
+			jsonParse!InboxCompactionPayload(ev.data.item.payload.json);
+			pendingInbox_[id] = PendingInbox();
+			return null;
+
+		case "move":
+			jsonParse!InboxMovePayload(ev.data.item.payload.json);
+			pendingInbox_[id] = PendingInbox();
+			return null;
+
+		default:
+			return [TranslatedEvent(
+				makeUnrecognizedEvent("Unknown OpenCode inbox item type: " ~ ev.data.item.type),
+				raw, ts)];
+		}
+	}
+
+	private TranslatedEvent[] handleInboxDelivered(DurableEventEnvelope!InboxRefData ev, string raw)
+	{
+		auto ts = epochMillisToAbsTime(ev.created);
+		auto id = ev.data.inboxID;
+		auto entryPtr = id in pendingInbox_;
+		if (entryPtr is null)
+			return [TranslatedEvent(
+				makeUnrecognizedEvent("OpenCode session.inbox.delivered for unknown inboxID: " ~ id),
+				raw, ts)];
+		auto entry = *entryPtr;
+		pendingInbox_.remove(id);
+
+		if (entry.isSynthetic)
+		{
+			if (inExecution_ && !executionHadStep_ && !executionHadOpener_)
+				executionHadOpener_ = true;
+			return null;
+		}
+		if (!entry.isUser)
+			return null;
+
+		string consumedAs;
+		if (inExecution_ && !executionHadStep_ && !executionHadOpener_)
+		{
+			consumedAs = "turn_start";
+			executionHadOpener_ = true;
+		}
+		else
+			consumedAs = "steering";
+
+		auto consumed = UserMessageConsumedEvent(
+			uuid: id,
+			consumed_as: consumedAs,
+			correlation_id: entry.correlationId,
+		);
+		return [TranslatedEvent(toJson(consumed), raw, ts)];
+	}
+
+	private TranslatedEvent[] handleInboxCancelled(DurableEventEnvelope!InboxRefData ev, string raw)
+	{
+		auto ts = epochMillisToAbsTime(ev.created);
+		auto id = ev.data.inboxID;
+		auto entryPtr = id in pendingInbox_;
+		if (entryPtr is null)
+			return [TranslatedEvent(
+				makeUnrecognizedEvent("OpenCode session.inbox.cancelled for unknown inboxID: " ~ id),
+				raw, ts)];
+		auto entry = *entryPtr;
+		pendingInbox_.remove(id);
+
+		if (!entry.isUser)
+			return null;
+
+		auto consumed = UserMessageConsumedEvent(
+			uuid: id,
+			consumed_as: "cancelled",
+			correlation_id: entry.correlationId,
+		);
+		return [TranslatedEvent(toJson(consumed), raw, ts)];
+	}
+
+	private TranslatedEvent[] handleExecutionStarted(DurableEventEnvelope!SessionBaseData ev, string raw)
+	{
+		inExecution_ = true;
+		executionHadStep_ = false;
+		executionHadOpener_ = false;
+		stepCount_ = 0;
+		turnUsage_ = UsageInfo.init;
+		turnCost_ = 0.0;
+		lastStepError_.nullify();
+		turnStepRaws_ = null;
+		return [TranslatedEvent(toJson(TurnWorkingEvent()), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleExecutionSucceeded(DurableEventEnvelope!SessionBaseData ev, string raw)
+	{
+		auto result = TurnResultEvent(
+			subtype: "success",
+			is_error: false,
+			num_turns: stepCount_,
+			total_cost_usd: turnCost_,
+			usage: turnUsage_,
+			end_reason: TurnEndReason.completed,
+		);
+		if (!lastStepError_.isNull)
+		{
+			result.errors = [lastStepError_.get.message];
+			result.api_error_type = lastStepError_.get.type;
+		}
+		return finishExecution(result, raw, epochMillisToAbsTime(ev.created));
+	}
+
+	private TranslatedEvent[] handleExecutionInterrupted(DurableEventEnvelope!ExecutionInterruptedData ev, string raw)
+	{
+		validateExecutionInterruptedReason(ev.data.reason);
+		auto result = TurnResultEvent(
+			subtype: "interrupted",
+			is_error: false,
+			num_turns: stepCount_,
+			total_cost_usd: turnCost_,
+			usage: turnUsage_,
+			stop_reason: ev.data.reason,
+			end_reason: TurnEndReason.interrupted,
+		);
+		if (!lastStepError_.isNull)
+		{
+			result.errors = [lastStepError_.get.message];
+			result.api_error_type = lastStepError_.get.type;
+		}
+		return finishExecution(result, raw, epochMillisToAbsTime(ev.created));
+	}
+
+	private TranslatedEvent[] handleExecutionFailed(DurableEventEnvelope!ExecutionFailedData ev, string raw)
+	{
+		return finishExecution(TurnResultEvent(
+			subtype: "error",
+			is_error: true,
+			num_turns: stepCount_,
+			total_cost_usd: turnCost_,
+			usage: turnUsage_,
+			errors: [ev.data.error.message],
+			api_error_type: ev.data.error.type,
+		), raw, epochMillisToAbsTime(ev.created));
+	}
+
+	private TranslatedEvent[] finishExecution(TurnResultEvent result, string terminalRaw, AbsTime ts)
+	{
+		inExecution_ = false;
+		++completedTurns_;
+		lastStepError_.nullify();
+		auto rawBundle = bundleRawJson(turnStepRaws_ ~ terminalRaw);
+		turnStepRaws_ = null;
+		return [TranslatedEvent(toJson(result), rawBundle, ts)];
+	}
+
+	private TranslatedEvent[] handleStepStarted(DurableEventEnvelope!StepStartedData ev, string raw)
+	{
+		executionHadStep_ = true;
+		++stepCount_;
+		currentModel_ = ev.data.model.providerID ~ "/" ~ ev.data.model.id;
+		return null;
+	}
+
+	private TranslatedEvent[] handleStepEnded(DurableEventEnvelope!StepEndedData ev, string raw)
+	{
+		validateFinishReason(ev.data.finish);
+		auto stepInput = cast(int)(ev.data.tokens.input + ev.data.tokens.cache.read + ev.data.tokens.cache.write);
+		auto stepOutput = cast(int)(ev.data.tokens.output + ev.data.tokens.reasoning);
+		turnUsage_.input_tokens += stepInput;
+		turnUsage_.output_tokens += stepOutput;
+		turnCost_ += ev.data.cost;
+		turnStepRaws_ ~= raw;
+
+		auto stop = TurnStopEvent(
+			model: currentModel_,
+			usage: UsageInfo(stepInput, stepOutput),
+			uuid: ev.data.assistantMessageID,
+		);
+		return [TranslatedEvent(toJson(stop), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleStepFailed(DurableEventEnvelope!StepFailedData ev, string raw)
+	{
+		if (!ev.data.finish.isNull)
+			enforce(ev.data.finish.get == "content-filter",
+				"Unknown OpenCode step.failed finish: " ~ ev.data.finish.get);
+		lastStepError_ = nullable(ev.data.error);
+		if (!ev.data.tokens.isNull)
+		{
+			auto t = ev.data.tokens.get;
+			turnUsage_.input_tokens += cast(int)(t.input + t.cache.read + t.cache.write);
+			turnUsage_.output_tokens += cast(int)(t.output + t.reasoning);
+		}
+		if (!ev.data.cost.isNull)
+			turnCost_ += ev.data.cost.get;
+		turnStepRaws_ ~= raw;
+		return null;
+	}
+
+	private TranslatedEvent[] handleTextStarted(DurableEventEnvelope!TextStartedData ev, string raw)
+	{
+		auto id = textItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		openTexts_[id] = true;
+		auto started = ItemStartedEvent(item_id: id, item_type: "text", text: "");
+		return [TranslatedEvent(toJson(started), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleTextDelta(EphemeralEventEnvelope!TextDeltaData ev, string raw)
+	{
+		auto id = textItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		enforce((id in openTexts_) !is null,
+			"OpenCode session.text.delta without session.text.started for " ~ id);
+		auto delta = ItemDeltaEvent(item_id: id, delta_type: "text_delta", content: ev.data.delta);
+		return [TranslatedEvent(toJson(delta), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleTextEnded(DurableEventEnvelope!TextEndedData ev, string raw)
+	{
+		auto id = textItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		enforce((id in openTexts_) !is null,
+			"OpenCode session.text.ended without session.text.started for " ~ id);
+		openTexts_.remove(id);
+		// OpenCode's terminal `ended.text` is authoritative and may replace streamed deltas
+		// (see opencode-src packages/ai/src/protocols/open-responses.ts ~1261, ~1337
+		// and packages/ai/test/response.test.ts:156).
+		auto completed = ItemCompletedEvent(item_id: id, text: ev.data.text);
+		return [TranslatedEvent(toJson(completed), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleReasoningStarted(DurableEventEnvelope!ReasoningStartedData ev, string raw)
+	{
+		auto id = reasoningItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		openReasonings_[id] = true;
+		auto started = ItemStartedEvent(item_id: id, item_type: "thinking", text: "");
+		return [TranslatedEvent(toJson(started), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleReasoningDelta(EphemeralEventEnvelope!ReasoningDeltaData ev, string raw)
+	{
+		auto id = reasoningItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		enforce((id in openReasonings_) !is null,
+			"OpenCode session.reasoning.delta without session.reasoning.started for " ~ id);
+		auto delta = ItemDeltaEvent(item_id: id, delta_type: "thinking_delta", content: ev.data.delta);
+		return [TranslatedEvent(toJson(delta), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleReasoningEnded(DurableEventEnvelope!ReasoningEndedData ev, string raw)
+	{
+		auto id = reasoningItemId(ev.data.assistantMessageID, ev.data.ordinal);
+		enforce((id in openReasonings_) !is null,
+			"OpenCode session.reasoning.ended without session.reasoning.started for " ~ id);
+		openReasonings_.remove(id);
+		// Authoritative terminal text (including start->end with no deltas).
+		auto completed = ItemCompletedEvent(item_id: id, text: ev.data.text);
+		return [TranslatedEvent(toJson(completed), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleToolInputStarted(DurableEventEnvelope!ToolInputStartedData ev, string raw)
+	{
+		auto item = ItemStartedEvent(
+			item_id: ev.data.id,
+			item_type: "tool_use",
+			input: JSONFragment("{}"),
+		);
+		decomposeToolName(ev.data.name, item.name, item.tool_server, item.tool_source);
+		openTools_[ev.data.id] = OpenToolState(
+			id: ev.data.id,
+			name: item.name,
+			toolServer: item.tool_server,
+			toolSource: item.tool_source,
+			input: JSONFragment("{}"),
+		);
+		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleToolInputDelta(EphemeralEventEnvelope!ToolInputDeltaData ev, string raw)
+	{
+		auto delta = ItemDeltaEvent(
+			item_id: ev.data.id,
+			delta_type: "input_json_delta",
+			content: ev.data.delta,
+		);
+		return [TranslatedEvent(toJson(delta), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleToolCalled(DurableEventEnvelope!ToolCalledData ev, string raw)
+	{
+		validateJsonObject(ev.data.input.json, "session.tool.called.input");
+		if (auto p = ev.data.id in openTools_)
+			p.input = ev.data.input;
+		auto completed = ItemCompletedEvent(item_id: ev.data.id, input: ev.data.input);
+		return [TranslatedEvent(toJson(completed), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleToolProgress(EphemeralEventEnvelope!ToolProgressData ev, string raw)
+	{
+		validateJsonObject(ev.data.metadata.json, "session.tool.progress.metadata");
+		if (auto p = ev.data.id in openTools_)
+		{
+			p.progressRaws ~= raw;
+			if (p.toolSource.length == 0 && p.name == "shell")
+			{
+				auto shellMeta = extractShellToolMetadata(ev.data.metadata);
+				if (shellMeta.shellID.length > 0)
+					p.shellId = shellMeta.shellID;
+			}
+		}
+		return null;
+	}
+
+	private TranslatedEvent[] handleToolSuccess(DurableEventEnvelope!ToolSuccessData ev, string raw)
+	{
+		validateOptionalJsonObject(ev.data.metadata, "session.tool.success.metadata");
+		auto content = formatToolResultContent(ev.data.content, requireNonEmpty: true);
+
+		bool isNativeShell;
+		string trackedShellId;
+		string[] raws;
+		if (auto p = ev.data.id in openTools_)
+		{
+			isNativeShell = p.toolSource.length == 0 && p.name == "shell";
+			trackedShellId = p.shellId;
+			raws = p.progressRaws;
+			openTools_.remove(ev.data.id);
+		}
+		raws ~= raw;
+
+		if (isNativeShell)
+		{
+			auto shellMeta = extractShellToolMetadata(ev.data.metadata);
+			auto shellId = shellMeta.shellID.length > 0 ? shellMeta.shellID : trackedShellId;
+			if (shellId.length > 0)
+			{
+				auto rec = &shells_.require(shellId);
+				if (shellMeta.status == "running")
+				{
+					if (!rec.shellFinished && !rec.jobFinished)
+						rec.shellRunning = true;
+				}
+				else if (shellMeta.status.length > 0)
+				{
+					rec.shellFinished = true;
+					rec.shellRunning = false;
+				}
+			}
+		}
+
+		auto res = ItemResultEvent(
+			item_id: ev.data.id,
+			content: content,
+			is_error: false,
+			tool_result: ev.data.metadata,
+		);
+		return [TranslatedEvent(toJson(res), bundleRawJson(raws), epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleToolFailed(DurableEventEnvelope!ToolFailedData ev, string raw)
+	{
+		validateOptionalJsonObject(ev.data.metadata, "session.tool.failed.metadata");
+		auto content = formatToolErrorContent(ev.data.error, ev.data.content);
+
+		bool isNativeShell;
+		string trackedShellId;
+		string[] raws;
+		if (auto p = ev.data.id in openTools_)
+		{
+			isNativeShell = p.toolSource.length == 0 && p.name == "shell";
+			trackedShellId = p.shellId;
+			raws = p.progressRaws;
+			openTools_.remove(ev.data.id);
+		}
+		raws ~= raw;
+
+		if (isNativeShell)
+		{
+			auto shellMeta = extractShellToolMetadata(ev.data.metadata);
+			auto shellId = shellMeta.shellID.length > 0 ? shellMeta.shellID : trackedShellId;
+			if (shellId.length > 0)
+			{
+				auto rec = &shells_.require(shellId);
+				rec.shellFinished = true;
+				rec.shellRunning = false;
+			}
+		}
+
+		auto res = ItemResultEvent(
+			item_id: ev.data.id,
+			content: content,
+			is_error: true,
+			tool_result: ev.data.metadata,
+		);
+		return [TranslatedEvent(toJson(res), bundleRawJson(raws), epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleRetryScheduled(DurableEventEnvelope!RetryScheduledData ev, string raw)
+	{
+		auto notice = AgentNoticeEvent(
+			severity: TaskDiagnosticSeverity.warning,
+			subject: "Retrying…",
+			body: ev.data.error.message,
+		);
+		return [TranslatedEvent(toJson(notice), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleCompactionStarted(DurableEventEnvelope!CompactionStartedData ev, string raw)
+	{
+		validateCompactionReason(ev.data.reason);
+		compactOutputChars_ = 0;
+		auto status = SessionStatusEvent(status: "Compacting context...");
+		return [TranslatedEvent(toJson(status), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleCompactionDelta(EphemeralEventEnvelope!CompactionDeltaData ev, string raw)
+	{
+		compactOutputChars_ += cast(int) ev.data.text.length;
+		auto status = SessionStatusEvent(
+			status: "Compacting context...",
+			compact_output_chars: nullable(compactOutputChars_),
+		);
+		return [TranslatedEvent(toJson(status), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleCompactionEnded(DurableEventEnvelope!CompactionEndedData ev, string raw)
+	{
+		validateCompactionReason(ev.data.reason);
+		compactOutputChars_ = 0;
+		auto ts = epochMillisToAbsTime(ev.created);
+		return [
+			TranslatedEvent(toJson(SessionStatusEvent()), raw, ts),
+			TranslatedEvent(toJson(SessionCompactedEvent()), raw, ts),
+		];
+	}
+
+	private TranslatedEvent[] handleCompactionFailed(DurableEventEnvelope!CompactionFailedData ev, string raw)
+	{
+		validateCompactionReason(ev.data.reason);
+		compactOutputChars_ = 0;
+		auto ts = epochMillisToAbsTime(ev.created);
+		auto notice = AgentNoticeEvent(
+			severity: TaskDiagnosticSeverity.warning,
+			subject: "Compaction failed",
+			body: ev.data.error.message,
+		);
+		return [
+			TranslatedEvent(toJson(SessionStatusEvent()), raw, ts),
+			TranslatedEvent(toJson(notice), raw, ts),
+		];
+	}
+
+	private TranslatedEvent[] handlePermissionAsked(EphemeralEventEnvelope!PermissionAskedData ev, string raw)
+	{
+		if (!ev.data.source.isNull)
+			validatePermissionSource(ev.data.source.get);
+		if (onPermissionAsked)
+			onPermissionAsked(ev.data, raw);
+		return null;
+	}
+
+	private TranslatedEvent[] handlePermissionReplied(EphemeralEventEnvelope!PermissionRepliedData ev, string raw)
+	{
+		validatePermissionReply(ev.data.reply);
+		if (onPermissionReplied)
+			onPermissionReplied(ev.data, raw);
+		return null;
+	}
+
+	private TranslatedEvent[] handleFormCreated(EphemeralEventEnvelope!FormCreatedData ev, string raw)
+	{
+		validateFormFields(ev.data.form.fields);
+		if (onFormCreated)
+			onFormCreated(ev.data, raw);
+		auto notice = AgentNoticeEvent(
+			severity: TaskDiagnosticSeverity.warning,
+			subject: "Unsupported OpenCode form cancelled",
+			body: ev.data.form.title,
+		);
+		return [TranslatedEvent(toJson(notice), raw, epochMillisToAbsTime(ev.created))];
+	}
+
+	private TranslatedEvent[] handleShellCreated(EphemeralEventEnvelope!ShellCreatedData ev, string raw)
+	{
+		validateShellStatus(ev.data.info.status);
+		validateJsonObject(ev.data.info.metadata.json, "shell.created.info.metadata");
+		auto rec = &shells_.require(ev.data.info.id);
+		rec.description = ev.data.info.command;
+		return null;
+	}
+
+	private TranslatedEvent[] handleShellExited(EphemeralEventEnvelope!ShellExitedData ev, string raw)
+	{
+		validateShellStatus(ev.data.status);
+		auto rec = &shells_.require(ev.data.id);
+		rec.shellFinished = true;
+		rec.shellRunning = false;
+		return null;
+	}
+
+	private TranslatedEvent[] handleShellDeleted(EphemeralEventEnvelope!ShellDeletedData ev, string raw)
+	{
+		auto rec = &shells_.require(ev.data.id);
+		rec.shellFinished = true;
+		rec.shellRunning = false;
+		return null;
+	}
+
+	private TranslatedEvent[] handleJobUpdated(EphemeralEventEnvelope!JobUpdatedData ev, string raw)
+	{
+		auto kind = readJsonDiscriminator(ev.data.info.json, "kind");
+		switch (kind)
+		{
+		case "shell":
+			auto info = jsonParse!ShellJobInfo(ev.data.info.json);
+			validateJobStatus(info.status);
+			enforce(info.shellID.length > 0, "OpenCode shell job requires non-empty shellID");
+			auto rec = &shells_.require(info.shellID);
+			if (info.status == "running")
+			{
+				if (!rec.shellFinished && !rec.jobFinished)
+				{
+					rec.jobRunning = true;
+					if (info.command.length > 0)
+						rec.description = info.command;
+					else if (rec.description.length == 0 && info.title.length > 0)
+						rec.description = info.title;
+				}
+			}
+			else
+			{
+				rec.jobFinished = true;
+				rec.jobRunning = false;
+				rec.shellRunning = false;
+			}
+			return null;
+
+		case "subagent":
+			auto info = jsonParse!SubagentJobInfo(ev.data.info.json);
+			validateJobStatus(info.status);
+			return null;
+
+		case "image":
+			auto info = jsonParse!ImageJobInfo(ev.data.info.json);
+			validateJobStatus(info.status);
+			return null;
+
+		case "video":
+			auto info = jsonParse!VideoJobInfo(ev.data.info.json);
+			validateJobStatus(info.status);
+			return null;
+
+		case "codemode":
+			auto info = jsonParse!CodeModeJobInfo(ev.data.info.json);
+			validateJobStatus(info.status);
+			return null;
+
+		default:
+			throw new Exception("Unknown OpenCode Job.Kind: " ~ kind);
+		}
+	}
+}

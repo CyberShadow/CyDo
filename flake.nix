@@ -455,6 +455,7 @@
         ./source
         ./tests/data/colors.heic
         ./tests/data/pi
+        ./tests/data/opencode
         ./nix/pi/package.json
         ./dub.sdl
         ./scripts/generate-version.sh
