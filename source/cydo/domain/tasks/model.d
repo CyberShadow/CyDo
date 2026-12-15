@@ -16,6 +16,7 @@ import std.datetime.systime : SysTime;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.queue : popFrontClearing, removeAtClearing, removeIfClearing;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
@@ -1475,7 +1476,7 @@ final class TaskProcessQueue
 		void removeHead()
 		{
 			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
-			wakes_ = wakes_[1 .. $];
+			popFrontClearing(wakes_);
 			if (!alivePending && onPendingChanged_)
 				onPendingChanged_();
 		}
@@ -1762,6 +1763,25 @@ unittest
 	socketManager.loop();
 	assert(calls == ["first Dead", "second Dead", "repump"]);
 	assertThrown!AssertError(queue.repumpAfterDead(null));
+}
+
+@("TaskProcessQueue clears dequeued wakes from its backing array")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto spawn = new Promise!ProcessState;
+	auto queue = new TaskProcessQueue(state => spawn);
+	queue.requestAlive(() => resolve()).ignoreResult();
+	queue.requestAlive(() => resolve()).ignoreResult();
+	auto backing = queue.wakes_;
+	assert(backing.length == 2 && backing[0] !is null && backing[1] !is null);
+
+	spawn.fulfill(ProcessState.Alive);
+	socketManager.loop();
+
+	assert(!queue.alivePending);
+	assert(backing[0] is null && backing[1] is null);
 }
 
 @("submitThroughWake preserves cancellation from an explicit Dead")
@@ -2730,9 +2750,7 @@ struct TaskData
 
 	void clearCopilotBrowserSubmissions()
 	{
-		import std.algorithm : remove;
-
-		pendingSubmissions = pendingSubmissions.remove!(entry => entry.browserCorrelation.length != 0);
+		removeIfClearing!(entry => entry.browserCorrelation.length != 0)(pendingSubmissions);
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
@@ -2827,14 +2845,14 @@ struct TaskData
 	/// Forget the withdrawn submission and its pending history entry.
 	void withdrawNativeSubmission(string uuid, ulong generation)
 	{
-		import std.algorithm : countUntil, remove;
+		import std.algorithm : countUntil;
 
 		assert(uuid in nativeSubmissions, "withdrawn native submission must be reserved");
 		cancelUnobservedNativeSubmission(uuid, generation);
 		auto index = pendingSubmissions.countUntil!(entry => entry.nativeUuid == uuid);
 		// Acceptance may still be pending when the CLI confirms withdrawal.
 		if (index >= 0)
-			pendingSubmissions = pendingSubmissions.remove(index);
+			removeAtClearing(pendingSubmissions, cast(size_t) index);
 	}
 
 	NativeSubmissionObservation observeNativeStdout(string uuid, ulong generation)
@@ -2932,14 +2950,12 @@ struct TaskData
 
 	PendingSubmission takeCopilotBrowserSubmission(string correlationId)
 	{
-		import std.algorithm : countUntil, remove;
+		import std.algorithm : countUntil;
 
 		assert(correlationId.length);
 		auto index = pendingSubmissions.countUntil!(entry => entry.browserCorrelation == correlationId);
 		assert(index >= 0, "Copilot receipt has no pending submission");
-		auto submission = pendingSubmissions[index];
-		pendingSubmissions = pendingSubmissions.remove(index);
-		return submission;
+		return removeAtClearing(pendingSubmissions, cast(size_t) index);
 	}
 
 	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)
