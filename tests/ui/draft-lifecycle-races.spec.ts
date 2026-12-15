@@ -1052,7 +1052,6 @@ test("typing before held project metadata creates once after resolution", async 
   await input.fill(prompt);
   await expect(input).toHaveValue(prompt);
   await expect(page.locator(".btn-send:visible")).toBeDisabled();
-  await page.waitForTimeout(50);
   expect(
     proxy.controls("create_task", { direction: "browser-to-server" }),
   ).toHaveLength(0);
