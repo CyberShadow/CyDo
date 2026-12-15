@@ -3,6 +3,7 @@ module cydo.agent.drivers.copilot_translate;
 import std.algorithm : any, canFind, startsWith;
 import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.queue : popFrontClearing;
 import ae.utils.promise : Promise;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session : AgentSubmissionReceipt;
@@ -646,8 +647,7 @@ struct CopilotSendLedger
 	Submission dispatchHead()
 	{
 		assert(queued_.length && !unresolvedDispatch && !correction_);
-		auto submission = queued_[0];
-		queued_ = queued_[1 .. $];
+		auto submission = popFrontClearing(queued_);
 		submission.phase = SubmissionPhase.dispatched;
 		written ~= submission;
 		return submission;

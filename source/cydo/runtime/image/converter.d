@@ -1,5 +1,6 @@
 module cydo.runtime.image.converter;
 
+import cydo.foundation.queue : popFrontClearing;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import ae.utils.promise : Promise, Result, reject, resolve, toResult;
 
@@ -269,7 +270,7 @@ version (linux)
 				}).toResult().then((Result!(immutable(ubyte)[]) result) {
 					if (retired)
 						return;
-					queue = queue[1 .. $];
+					popFrontClearing(queue);
 					conversion.result.resolve(result);
 					if (queue.length)
 						startConversion();

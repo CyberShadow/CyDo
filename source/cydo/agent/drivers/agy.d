@@ -18,6 +18,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.queue : popFrontClearing;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
@@ -973,8 +974,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		case AgyStep.continueOpening:
 			if (opening_.length > 0)
 			{
-				auto op = opening_[0];
-				opening_ = opening_[1 .. $];
+				auto op = popFrontClearing(opening_);
 				op();
 			}
 			else
@@ -994,8 +994,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				if (lifecycle_.next(server_.boundSessionId.length > 0,
 					!server_.inputClosed, pendingPrompts_.length > 0) != AgyStep.dispatchPrompt)
 					return;
-				auto next = pendingPrompts_[0];
-				pendingPrompts_ = pendingPrompts_[1 .. $];
+				auto next = popFrontClearing(pendingPrompts_);
 				dispatchPrompt(next);
 			});
 			break;

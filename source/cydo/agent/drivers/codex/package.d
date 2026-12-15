@@ -21,6 +21,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial,
 	jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import cydo.foundation.json : SerializedObject;
+import cydo.foundation.queue : popFrontClearing, truncateClearing;
 
 package(cydo) alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
@@ -677,8 +678,7 @@ class CodexAgent : DriverServedHistoryAgent
 			return;
 		while ((*gate).queue.length > 0)
 		{
-			auto request = (*gate).queue[0];
-			(*gate).queue = (*gate).queue[1 .. $];
+			auto request = popFrontClearing((*gate).queue);
 			if (request.cancelled)
 				continue;
 			auto lease = new AppServerStartupLease(codexHome, request);
@@ -2260,7 +2260,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			}
 			expectedEchoMessages_[kept++] = submission;
 		}
-		expectedEchoMessages_ = expectedEchoMessages_[0 .. kept];
+		truncateClearing(expectedEchoMessages_, kept);
 	}
 
 	private void takeAcceptedReply(PendingMessage submission)
@@ -2606,7 +2606,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			assert(expected.wireId != submission.wireId,
 				"Codex duplicate expected user echo identity");
 		updateThreadIdle(() {
-			pendingMessages_ = pendingMessages_[1 .. $];
+			popFrontClearing(pendingMessages_);
 			inFlightMessages_ ~= submission;
 			expectedEchoMessages_ ~= submission;
 			if (submission.operation == SubmissionOperation.starting)

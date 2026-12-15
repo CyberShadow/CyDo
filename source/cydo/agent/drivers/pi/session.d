@@ -1,6 +1,7 @@
 module cydo.agent.drivers.pi.session;
 
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.queue : popBackClearing, popFrontClearing;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.pi.rpc;
@@ -631,8 +632,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		}
 		if (queued.length == 0)
 			return;
-		auto submission = inFlight = queued[0];
-		queued = queued[1 .. $];
+		auto submission = inFlight = popFrontClearing(queued);
 		// Pi reports text pushes and removals separately from echo delivery.
 		echoes ~= submission;
 		writeRpc(submission.prompt, (record, failure) {
@@ -710,7 +710,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		enforce(echoes.length > 0 && echoes[$ - 1] is submission && !submission.accepted,
 			"Pi rejected an echoed submission");
-		echoes = echoes[0 .. $ - 1];
+		popBackClearing(echoes);
 		if (submission.redelivery)
 			emit(AgentNoticeEvent(severity: TaskDiagnosticSeverity.error,
 				subject: "Pi refused to redeliver a queued message", body: markdownLiteral(failure.msg)), null);
@@ -861,7 +861,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			{
 				enforce(echoId.length > 0, "Pi ended a user echo without starting it");
 				matchEcho(record.message, raw);
-				echoes = echoes[1 .. $];
+				popFrontClearing(echoes);
 				echoId = null;
 				confirmFirstJournal();
 				break;

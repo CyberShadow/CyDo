@@ -12,6 +12,7 @@ import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, expandTilde;
 import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.queue : popFrontClearing;
 import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -1989,7 +1990,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 			auto messageId = submissionIdFor(event);
 			if (messageId.length && ledger.awaitingReply(messageId))
 				return;
-			pendingSdkEvents = pendingSdkEvents[1 .. $];
+			popFrontClearing(pendingSdkEvents);
 			handleReadyEvent(event, messageId);
 		}
 	}

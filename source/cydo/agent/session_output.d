@@ -1,6 +1,7 @@
 module cydo.agent.session_output;
 
 import ae.net.asockets : onNextTick, socketManager;
+import cydo.foundation.queue : popFrontClearing;
 import cydo.protocol : TranslatedEvent;
 
 /// Publish in native order, holding the stream until submission acceptance.
@@ -114,7 +115,7 @@ package(cydo.agent) final class SessionOutput
 				auto entry = held[0];
 				if (entry.barrier && !entry.barrier.committed)
 					return;
-				held = held[1 .. $];
+				popFrontClearing(held);
 				if (entry.action)
 					entry.action();
 				else if (sink_)
