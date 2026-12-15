@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
@@ -8,37 +7,21 @@ import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { killTask } from "../lib/session-lifecycle";
 
-function getFdCount(pid: number): number {
-  return readdirSync(`/proc/${pid}/fd`).length;
-}
-
-async function waitForFdStabilization(
-  pid: number,
-  timeoutMs: number = 540_000,
-  pollMs: number = 200,
-  stableSamples: number = 4,
-): Promise<void> {
-  let stableCount = 0;
-  let lastCount = getFdCount(pid);
-  const deadline = Date.now() + timeoutMs;
-
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollMs));
-    const current = getFdCount(pid);
-    if (current === lastCount) {
-      stableCount += 1;
-      if (stableCount >= stableSamples) {
-        return;
-      }
-      continue;
-    }
-    lastCount = current;
-    stableCount = 0;
-  }
-
-  throw new Error(
-    `FD count for backend pid ${pid} did not stabilize within ${timeoutMs}ms (last count: ${lastCount})`,
-  );
+async function waitForStartupDiscovery(client: HarnessClient): Promise<void> {
+  // Startup calls discoveryService.refresh(config) (source/cydo/server/app.d:1109),
+  // which runs workspace discovery and then native session enumeration, keeping
+  // scanInProgress_ true until both finish. onWebSocketAccepted (app.d:1236-1248)
+  // sends tasks_list, notices_list, and scan_status{scanning:true} if a scan is
+  // still active. Waiting for discovery to finish ensures no new startup FDs
+  // are opened after the baseline is captured.
+  await client.requestTaskTypes("local", "/tmp/cydo-test-workspace");
+  await client.waitFor("startup discovery scan to finish", () => {
+    const scanFrames = client.frames.filter(
+      (frame) => "type" in frame && frame.type === "scan_status",
+    );
+    const latest = scanFrames.at(-1);
+    return latest === undefined || !latest.scanning;
+  });
 }
 
 function getFdDetails(pid: number): string[] {
@@ -103,29 +86,30 @@ harnessTest(
   "agent session teardown does not leak file descriptors",
   { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
-    await waitForFdStabilization(backend.pid);
+    await waitForStartupDiscovery(client);
 
-    const fdBefore = getFdCount(backend.pid);
     const fdDetailsBefore = getFdDetails(backend.pid);
+    const beforeSet = new Set(fdDetailsBefore);
 
     await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, "fd-leak-test");
-    await waitForFdStabilization(backend.pid);
 
-    const fdAfter = getFdCount(backend.pid);
-    const fdDetailsAfter = getFdDetails(backend.pid);
-
-    // Compute which FDs are new (leaked)
-    const beforeSet = new Set(fdDetailsBefore);
-    const leakedFds = fdDetailsAfter.filter((fd) => !beforeSet.has(fd));
-
-    // FD count should not grow — leaked ThreadAnchor socket pairs add 2 FDs each
+    // Compare FD identity (fd number + readlink target, where socket/pipe
+    // inodes are unique) rather than raw counts so a startup AnchorSocket
+    // closing after the baseline cannot mask a newly leaked FD.
     // master fd-leak.spec.ts:92
-    assert.ok(
-      fdAfter <= fdBefore,
-      `FD count grew from ${fdBefore} to ${fdAfter} after session teardown (leak of ${fdAfter - fdBefore} FDs).\n` +
-        `Before (${fdBefore} FDs):\n${fdDetailsBefore.join("\n")}\n\n` +
-        `After (${fdAfter} FDs):\n${fdDetailsAfter.join("\n")}\n\n` +
-        `New FDs:\n${leakedFds.join("\n")}`,
+    await client.waitFor(
+      () => {
+        const fdDetailsAfter = getFdDetails(backend.pid);
+        const leakedFds = fdDetailsAfter.filter((fd) => !beforeSet.has(fd));
+        return (
+          `FD set to contain no entries outside baseline after session teardown ` +
+          `(${leakedFds.length} new FD(s), baseline ${fdDetailsBefore.length}, current ${fdDetailsAfter.length}).\n` +
+          `Before (${fdDetailsBefore.length} FDs):\n${fdDetailsBefore.join("\n")}\n\n` +
+          `After (${fdDetailsAfter.length} FDs):\n${fdDetailsAfter.join("\n")}\n\n` +
+          `New FDs:\n${leakedFds.join("\n")}`
+        );
+      },
+      () => getFdDetails(backend.pid).every((fd) => beforeSet.has(fd)),
     );
   },
 );
@@ -134,28 +118,35 @@ harnessTest(
   "FD count stays stable across multiple session cycles",
   { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
-    await waitForFdStabilization(backend.pid);
+    await waitForStartupDiscovery(client);
 
-    const fdBaseline = getFdCount(backend.pid);
+    const fdDetailsBaseline = getFdDetails(backend.pid);
+    const baselineSet = new Set(fdDetailsBaseline);
     const cycles = 3;
-    const fdCounts: number[] = [fdBaseline];
+    const fdCounts: number[] = [fdDetailsBaseline.length];
 
     for (let i = 0; i < cycles; i++) {
       await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, `cycle-${i}`);
-      await waitForFdStabilization(backend.pid);
 
-      const fdNow = getFdCount(backend.pid);
-      fdCounts.push(fdNow);
+      // Allow at most 1 new FD entry outside the baseline so a startup FD
+      // closing after the baseline cannot widen the tolerated slack.
+      // master fd-leak.spec.ts:134
+      await client.waitFor(
+        () => {
+          const fdDetailsAfter = getFdDetails(backend.pid);
+          const newFds = fdDetailsAfter.filter((fd) => !baselineSet.has(fd));
+          return (
+            `new FDs outside baseline to stay <= 1 after cycle ${i} ` +
+            `(currently ${newFds.length} new, total history: ${[...fdCounts, fdDetailsAfter.length].join(" → ")})\n` +
+            `Current FDs (${fdDetailsAfter.length}):\n${fdDetailsAfter.join("\n")}\n\n` +
+            `New FDs:\n${newFds.join("\n")}`
+          );
+        },
+        () =>
+          getFdDetails(backend.pid).filter((fd) => !baselineSet.has(fd))
+            .length <= 1,
+      );
+      fdCounts.push(getFdDetails(backend.pid).length);
     }
-
-    const fdFinal = fdCounts[fdCounts.length - 1]!;
-    const fdDetailsAfter = getFdDetails(backend.pid);
-
-    // master fd-leak.spec.ts:134
-    assert.ok(
-      fdFinal <= fdBaseline + 1, // allow 1 FD of slack
-      `FD count drifted over ${cycles} cycles: ${fdCounts.join(" → ")}\n` +
-        `Final FDs (${fdFinal}):\n${fdDetailsAfter.join("\n")}`,
-    );
   },
 );
