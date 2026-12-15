@@ -475,6 +475,94 @@ describe("SearchPopup", () => {
     expect(onSelect).toHaveBeenCalledExactlyOnceWith(52);
   });
 
+  describe("PageUp and PageDown", () => {
+    // 20 tasks: row i links to /task/(20 - i).
+    const link = (index: number) => `/task/${20 - index}`;
+    const stubGeometry = (viewport: number, rowHeight: number) => {
+      const list = container.querySelector<HTMLElement>(".search-results")!;
+      Object.defineProperty(list, "clientHeight", {
+        configurable: true,
+        value: viewport,
+      });
+      for (const item of Array.from(list.children))
+        item.getBoundingClientRect = () => ({ height: rowHeight }) as DOMRect;
+      return list;
+    };
+
+    it("pages down by the visible row count, scrolls with it, clamps and selects", () => {
+      const { onSelect } = mount(makeTasks(20), true);
+      const list = stubGeometry(280, 35);
+
+      expect(keydown("PageDown").defaultPrevented).toBe(true);
+      expect(selectedLink()).toBe(link(8));
+      expect(list.scrollTop).toBe(280);
+      keydown("PageDown");
+      expect(selectedLink()).toBe(link(16));
+      expect(list.scrollTop).toBe(560);
+      keydown("PageDown");
+      expect(selectedLink()).toBe(link(19));
+      expect(list.scrollTop).toBe(665);
+      keydown("PageDown");
+      expect(selectedLink()).toBe(link(19));
+      expect(list.scrollTop).toBe(665);
+      keydown("Enter");
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith(1);
+    });
+
+    it("floors a non-exact page ratio", () => {
+      mount(makeTasks(20), true);
+      const list = stubGeometry(310, 35);
+      keydown("PageDown");
+      expect(selectedLink()).toBe(link(8));
+      expect(list.scrollTop).toBe(280);
+    });
+
+    it("pages up, scrolls back clamped at zero and stops at the first result", () => {
+      mount(makeTasks(20), true);
+      const list = stubGeometry(280, 35);
+      keydown("PageDown");
+      keydown("PageDown");
+      expect(list.scrollTop).toBe(560);
+      expect(keydown("PageUp").defaultPrevented).toBe(true);
+      expect(selectedLink()).toBe(link(8));
+      expect(list.scrollTop).toBe(280);
+      list.scrollTop = 100;
+      keydown("PageUp");
+      expect(selectedLink()).toBe(link(0));
+      expect(list.scrollTop).toBe(0);
+      keydown("PageUp");
+      expect(selectedLink()).toBe(link(0));
+      expect(list.scrollTop).toBe(0);
+    });
+
+    it.each(["PageDown", "PageUp"])("leaves modified %s alone", (key) => {
+      mount(makeTasks(20), true);
+      stubGeometry(280, 35);
+      for (const modifier of ["ctrlKey", "altKey", "metaKey", "shiftKey"]) {
+        expect(keydown(key, { [modifier]: true }).defaultPrevented).toBe(false);
+        expect(selectedLink()).toBe(link(0));
+      }
+    });
+
+    it.each(["PageDown", "PageUp"])(
+      "prevents default for %s without results",
+      (key) => {
+        mount(new Map(), true);
+        expect(keydown(key).defaultPrevented).toBe(true);
+        expect(container.querySelector(".search-no-results")).not.toBeNull();
+        expect(container.querySelector(".selected")).toBeNull();
+      },
+    );
+
+    it("is not intercepted from focused footer controls", () => {
+      mount(makeTasks(20), true);
+      const archived = archivedCheckbox();
+      archived.focus();
+      expect(keydown("PageDown", {}, archived).defaultPrevented).toBe(false);
+      expect(keydown("PageUp", {}, archived).defaultPrevented).toBe(false);
+    });
+  });
+
   const hover = (type: "mouseenter" | "mousemove", index: number) => {
     void act(() => {
       const row = container.querySelectorAll(".search-result-item")[index]!;

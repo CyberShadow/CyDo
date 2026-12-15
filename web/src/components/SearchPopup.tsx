@@ -261,6 +261,27 @@ export function SearchPopup({
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelectedIdx((i) => Math.max(Math.min(i, shown.length - 1) - 1, 0));
+    } else if (
+      (e.key === "PageDown" || e.key === "PageUp") &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey
+    ) {
+      e.preventDefault();
+      if (shown.length === 0) return;
+      const list = listRef.current!;
+      const rowHeight = list.children[0]!.getBoundingClientRect().height;
+      const step =
+        rowHeight > 0
+          ? Math.max(1, Math.floor(list.clientHeight / rowHeight))
+          : 1;
+      const dir = e.key === "PageDown" ? 1 : -1;
+      const next = Math.max(0, Math.min(sel + dir * step, shown.length - 1));
+      if (next !== sel) {
+        list.scrollTop = Math.max(0, list.scrollTop + (next - sel) * rowHeight);
+        setSelectedIdx(next);
+      }
     } else if (e.key === "Enter" && shown.length > 0) {
       e.preventDefault();
       onSelect(shown[sel]!.tid);
