@@ -4480,11 +4480,17 @@ div.task-panel-title .task-panel-title-control {
   gap: 16px;
 }
 
+/* The main page renders every task of every project, so skip layout and
+   paint of off-screen cards and of off-screen rows inside each card's
+   scroll box (opening it cost ~600 ms of layout/style over ~38k layout
+   objects). */
 .project-card {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 
 .project-card-virtual {
@@ -4546,6 +4552,8 @@ div.task-panel-title .task-panel-title-control {
   padding: 6px 12px;
   font-size: 12px;
   border-left: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
 }
 
 .project-card-empty,
