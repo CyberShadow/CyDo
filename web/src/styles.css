@@ -5514,7 +5514,7 @@ a.task-link:hover,
 
 .suggestion-chip {
   user-select: text;
-  max-width: min(60ch, calc(100% - 1em));
+  max-width: 100%;
   cursor: pointer;
   white-space: normal;
 }
