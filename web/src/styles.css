@@ -17,6 +17,10 @@
   opacity: 0.6;
 }
 
+[data-theme="light"] .task-type-icon.sleeping {
+  opacity: 0.75;
+}
+
 [data-theme="light"] .task-type-icon.asking {
   background-color: #c47a10; /* darker amber - visible on light bg */
 }
@@ -449,6 +453,11 @@
 .task-type-icon.waiting {
   background-color: #f0d050;
   opacity: 0.5;
+}
+
+.task-type-icon.sleeping {
+  background-color: var(--sleeping);
+  opacity: 0.7;
 }
 
 .task-type-icon.paused {

@@ -94,13 +94,17 @@ bool isLegalTaskStatusTransition(TaskStatus from, TaskStatus to)
 		return to == TaskStatus.active || to == TaskStatus.waiting || to == TaskStatus.failed;
 	case TaskStatus.active:
 		return to == TaskStatus.alive || to == TaskStatus.waiting
+			|| to == TaskStatus.sleeping
 			|| to == TaskStatus.completed || to == TaskStatus.failed;
 	case TaskStatus.alive:
 		return to == TaskStatus.active || to == TaskStatus.waiting
+			|| to == TaskStatus.sleeping
 			|| to == TaskStatus.completed || to == TaskStatus.failed;
 	case TaskStatus.waiting:
 		return to == TaskStatus.active || to == TaskStatus.alive
 			|| to == TaskStatus.completed || to == TaskStatus.failed;
+	case TaskStatus.sleeping:
+		return to == TaskStatus.active || to == TaskStatus.completed || to == TaskStatus.failed;
 	case TaskStatus.completed:
 		return to == TaskStatus.active || to == TaskStatus.alive || to == TaskStatus.failed;
 	case TaskStatus.failed:
@@ -117,6 +121,7 @@ struct TaskLifecycle
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
 	void delegate(int tid) publishSnapshot;
 	void delegate(int tid) onTaskTerminal;
+	void delegate(int tid) onSleepEnded;
 
 	void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification = TaskNotificationChange.preserve)
@@ -150,6 +155,7 @@ struct TaskLifecycle
 
 		bool attentionChanged = notification == TaskNotificationChange.clearAttention
 			&& td.needsAttention;
+		const leftSleep = td.status == TaskStatus.sleeping && to != TaskStatus.sleeping;
 		td.status = to;
 		final switch (notification)
 		{
@@ -165,6 +171,8 @@ struct TaskLifecycle
 		}
 
 		persistStatus(tid, cast(string) to, td.resultText);
+		if (leftSleep && onSleepEnded !is null)
+			onSleepEnded(tid);
 		if (to == TaskStatus.completed || to == TaskStatus.failed)
 		{
 			td.turns.endUserOwnership();
@@ -180,21 +188,57 @@ unittest
 {
 	TaskStatus[][TaskStatus] allowed = [
 		TaskStatus.pending: [TaskStatus.active, TaskStatus.waiting, TaskStatus.failed],
-		TaskStatus.active: [TaskStatus.alive, TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-		TaskStatus.alive: [TaskStatus.active, TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+		TaskStatus.active: [TaskStatus.alive, TaskStatus.waiting, TaskStatus.sleeping, TaskStatus.completed, TaskStatus.failed],
+		TaskStatus.alive: [TaskStatus.active, TaskStatus.waiting, TaskStatus.sleeping, TaskStatus.completed, TaskStatus.failed],
 		TaskStatus.waiting: [TaskStatus.active, TaskStatus.alive, TaskStatus.completed, TaskStatus.failed],
+		TaskStatus.sleeping: [TaskStatus.active, TaskStatus.completed, TaskStatus.failed],
 		TaskStatus.completed: [TaskStatus.active, TaskStatus.alive, TaskStatus.failed],
 		TaskStatus.failed: [TaskStatus.active, TaskStatus.alive, TaskStatus.completed],
 		TaskStatus.importable: [TaskStatus.completed],
 	];
 	foreach (from; [TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-		TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed, TaskStatus.importable])
+		TaskStatus.waiting, TaskStatus.sleeping, TaskStatus.completed, TaskStatus.failed, TaskStatus.importable])
 	{
 		foreach (to; allowed[from])
 			assert(isLegalTaskStatusTransition(from, to));
 		assert(!isLegalTaskStatusTransition(from, from));
 	}
 	assert(!isLegalTaskStatusTransition(TaskStatus.importable, TaskStatus.active));
+	assert(!isLegalTaskStatusTransition(TaskStatus.sleeping, TaskStatus.alive));
+	assert(!isLegalTaskStatusTransition(TaskStatus.sleeping, TaskStatus.waiting));
+	assert(!isLegalTaskStatusTransition(TaskStatus.pending, TaskStatus.sleeping));
+}
+
+@("sleeping transitions invoke onSleepEnded after persistStatus and reject illegal edges")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	TaskData task;
+	task.status = TaskStatus.pending;
+	string[] events;
+	auto lifecycle = TaskLifecycle(
+		getTask: (int tid) => &task,
+		persistStatus: (int tid, string status, string result) { events ~= "persist:" ~ status; },
+		onSleepEnded: (int tid) { events ~= "sleep_ended"; },
+	);
+
+	assertThrown!AssertError(
+		lifecycle.applyTransition(1, [TaskStatus.pending], TaskStatus.sleeping, TaskNotificationChange.preserve));
+
+	lifecycle.applyTransition(1, [TaskStatus.pending], TaskStatus.active, TaskNotificationChange.preserve);
+	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.sleeping, TaskNotificationChange.preserve);
+	assert(events == ["persist:active", "persist:sleeping"]);
+
+	assertThrown!AssertError(
+		lifecycle.applyTransition(1, [TaskStatus.sleeping], TaskStatus.alive, TaskNotificationChange.preserve));
+	assertThrown!AssertError(
+		lifecycle.applyTransition(1, [TaskStatus.sleeping], TaskStatus.waiting, TaskNotificationChange.preserve));
+
+	events.length = 0;
+	lifecycle.applyTransition(1, [TaskStatus.sleeping], TaskStatus.active, TaskNotificationChange.preserve);
+	assert(events == ["persist:active", "sleep_ended"]);
 }
 
 unittest

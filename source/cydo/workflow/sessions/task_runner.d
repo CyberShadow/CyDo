@@ -4619,6 +4619,9 @@ private:
 		case PendingContinuation.Kind.handoff:
 			toolName = "mcp__cydo__Handoff";
 			break;
+		case PendingContinuation.Kind.waitUntil:
+			toolName = "mcp__cydo__WaitUntil";
+			break;
 		}
 
 		repairInterruptedToolCallFile(

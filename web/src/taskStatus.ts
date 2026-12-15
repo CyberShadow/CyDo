@@ -9,6 +9,7 @@ export function computeStatusClass(t: {
   hasMessages?: boolean;
 }): string {
   if (t.paused) return "paused";
+  if (t.status === "sleeping") return "sleeping";
   if (t.alive && t.endRequested) return "ending";
   if (t.isProcessing) return t.status === "waiting" ? "waiting" : "processing";
   if (t.alive && t.ending) return "ending";

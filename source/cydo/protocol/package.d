@@ -1451,6 +1451,23 @@ struct ConditionCheck
 	@JSONOptional bool truncated;
 }
 
+@WireSemantics(`A sleeping task's condition wait. Present only while status is sleeping.`)
+struct ConditionWaitView
+{
+	string description;
+	string command;
+	long interval_seconds;
+	long started_at;
+	@JSONOptional Nullable!long deadline_at;
+	@JSONOptional Nullable!long last_check_at;
+	@WireSemantics(`When the next scheduled check starts; null while paused or while a check runs.`)
+	@JSONOptional Nullable!long next_check_at;
+	bool checking;
+	long check_count;
+	long consecutive_errors;
+	@JSONOptional Nullable!ConditionCheck last_check;
+}
+
 @WireSemantics("Latest task-level CyDo wait. An empty wait clears the displayed row.")
 struct CydoTaskWaitingEvent
 {
@@ -1909,6 +1926,8 @@ enum TaskStatus : string
 	active = "active",
 	alive = "alive",
 	waiting = "waiting",
+	@WireSemantics("No agent process. CyDo is polling the task's WaitUntil condition; a wake, End or Kill leaves this status.")
+	sleeping = "sleeping",
 	completed = "completed",
 	failed = "failed",
 	importable = "importable",
@@ -2078,6 +2097,7 @@ struct TaskListEntry
 	Nullable!string resource_id;
 	bool resource_missing;
 	Nullable!string tool_use_id;
+	@JSONOptional Nullable!ConditionWaitView condition_wait;
 }
 
 struct TaskTypesListMessage

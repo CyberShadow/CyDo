@@ -22,6 +22,7 @@
   --border: #333;
   --status-end-requested: orange;
   --processing: #f0d050;
+  --sleeping: #9ec63b;
   --success: hsl(122, 40%, 50%);
   --error: #f44336;
   --user-border: #aaa;

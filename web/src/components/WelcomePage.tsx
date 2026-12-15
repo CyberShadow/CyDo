@@ -230,7 +230,8 @@ function ActiveSessions({
         t.isProcessing ||
         t.needsAttention ||
         t.hasPendingQuestion ||
-        t.status === "waiting";
+        t.status === "waiting" ||
+        t.status === "sleeping";
       if (!includeInActiveSessions) continue;
       if (filterLower) {
         const title = (t.title || `Task ${t.tid}`).toLowerCase();
@@ -248,7 +249,8 @@ function ActiveSessions({
       // Running: the agent is working or waiting on something. Idle: it is
       // the user's turn (including a pending question).
       const isRunning =
-        (t.isProcessing || t.status === "waiting") && !t.hasPendingQuestion;
+        (t.isProcessing || t.status === "waiting" || t.status === "sleeping") &&
+        !t.hasPendingQuestion;
       (isRunning ? running : idle).push({ ...t, tid });
     }
     idle.sort(compareTasksByAttention);

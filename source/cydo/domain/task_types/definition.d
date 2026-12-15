@@ -177,6 +177,7 @@ struct TaskTypeDef
 	@Optional bool read_only;
 	@Optional OutputType[] output_type;
 	@Optional bool allow_native_subagents;
+	@Optional SetInfo!bool allow_wait_until;
 	string unsandboxed_command_execution = defaultUnsandboxedCommandExecutionExpr;
 
 	// Flow control
@@ -329,7 +330,7 @@ inout(SingletonDef)* byName(inout SingletonDef[] defs, string name)
 
 /// Returns the "interactive cluster": the set of types reachable from any
 /// entry point type via keep_context continuations.
-bool[string] interactiveTypeSet(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+bool[string] interactiveTypeSet(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints)
 {
 	bool[string] result;
 	void walk(string name)
@@ -469,9 +470,45 @@ bool isUserFacingTask(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 
 /// Returns true if the given type name is in the interactive cluster.
 /// These types are all permitted to call AskUserQuestion.
-bool isInteractive(TaskTypeDef[] types, UserEntryPointDef[] entryPoints, string typeName)
+bool isInteractive(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints, string typeName)
 {
 	return (typeName in interactiveTypeSet(types, entryPoints)) !is null;
+}
+
+bool waitUntilAllowed(const TaskTypeDef[] types, const UserEntryPointDef[] entryPoints,
+	const SingletonDef[] singletons, string typeName)
+{
+	import std.algorithm : any;
+
+	if (auto def = types.byName(typeName))
+		if (def.allow_wait_until.set)
+			return def.allow_wait_until.value;
+	return isInteractive(types, entryPoints, typeName)
+		|| singletons.any!(s => s.task_type == typeName);
+}
+
+@("waitUntilAllowed defaults to interactive or singleton types and respects explicit overrides")
+unittest
+{
+	TaskTypeDef interactiveType = TaskTypeDef(name: "chat");
+	TaskTypeDef interactiveDisabled = TaskTypeDef(name: "chat_no_wait",
+		allow_wait_until: SetInfo!bool(false, true));
+	TaskTypeDef subtaskType = TaskTypeDef(name: "worker");
+	TaskTypeDef subtaskEnabled = TaskTypeDef(name: "worker_wait",
+		allow_wait_until: SetInfo!bool(true, true));
+	TaskTypeDef singletonType = TaskTypeDef(name: "monitor");
+	const types = [interactiveType, interactiveDisabled, subtaskType, subtaskEnabled, singletonType];
+	const entryPoints = [
+		UserEntryPointDef("chat", "chat"),
+		UserEntryPointDef("chat_no_wait", "chat_no_wait"),
+	];
+	const singletons = [SingletonDef("monitor", "monitor")];
+
+	assert(waitUntilAllowed(types, entryPoints, singletons, "chat"));
+	assert(!waitUntilAllowed(types, entryPoints, singletons, "worker"));
+	assert(waitUntilAllowed(types, entryPoints, singletons, "monitor"));
+	assert(!waitUntilAllowed(types, entryPoints, singletons, "chat_no_wait"));
+	assert(waitUntilAllowed(types, entryPoints, singletons, "worker_wait"));
 }
 
 SingletonDef[] singletonsOfferedTo(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,

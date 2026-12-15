@@ -18,6 +18,7 @@ export interface TaskLinkStatus {
 
 const statusLabels: Record<string, string> = {
   paused: "Paused",
+  sleeping: "Sleeping",
   processing: "Running",
   waiting: "Waiting",
   alive: "Active",

@@ -1175,6 +1175,22 @@ workspaces: {}
 ##   A task-owned worktree contributes its byte delta from its fork base.
 # disk_cleanup_threshold_bytes: 10485760
 
+## wait_until
+## Purpose: Caps and defaults for WaitUntil condition-wait checks.
+## min_interval: Positive duration in whole seconds. Minimum interval between
+##   checks; smaller agent requests are raised to it. Default: 1 minute.
+## default_interval: Positive duration in whole seconds, at least min_interval.
+##   Used when WaitUntil omits interval. Default: 5 minutes.
+## check_timeout: Positive duration in whole seconds. Wall-clock timeout for
+##   each condition check. Default: 1 minute.
+## max_output_bytes: Positive integer number of bytes kept from combined
+##   stdout and stderr of each check. Default: 16384 (16 KiB).
+# wait_until:
+#   min_interval: {minutes: 1}
+#   default_interval: {minutes: 5}
+#   check_timeout: {minutes: 1}
+#   max_output_bytes: 16384
+
 ## ---------------------------------------------------------------------------
 ## Complete example
 ## ---------------------------------------------------------------------------
@@ -1206,4 +1222,9 @@ workspaces: {}
 # auth:
 #   session_lifetime: {days: 7}
 # disk_cleanup_threshold_bytes: 10485760
+# wait_until:
+#   min_interval: {minutes: 1}
+#   default_interval: {minutes: 5}
+#   check_timeout: {minutes: 1}
+#   max_output_bytes: 16384
 ## cydo-init: complete-example end

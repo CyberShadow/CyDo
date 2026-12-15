@@ -364,6 +364,50 @@ struct AuthConfig
 	}
 }
 
+struct WaitUntilConfig
+{
+	@Optional SetInfo!Duration min_interval;      // default 1 minute
+	@Optional SetInfo!Duration default_interval;  // default 5 minutes
+	@Optional SetInfo!Duration check_timeout;     // default 1 minute
+	@Optional long max_output_bytes = 16_384;
+
+	Duration minInterval() const
+	{
+		return min_interval.set ? min_interval.value : 1.minutes;
+	}
+
+	Duration defaultInterval() const
+	{
+		return default_interval.set ? default_interval.value : 5.minutes;
+	}
+
+	Duration checkTimeout() const
+	{
+		return check_timeout.set ? check_timeout.value : 1.minutes;
+	}
+
+	void validate() const
+	{
+		import core.time : seconds;
+
+		static void validateWholePositiveSeconds(Duration value, string name)
+		{
+			if (value <= Duration.zero)
+				throw new Exception(name ~ " must be positive");
+			if (value != value.total!"seconds".seconds)
+				throw new Exception(name ~ " must be a whole number of seconds");
+		}
+
+		validateWholePositiveSeconds(minInterval(), "wait_until.min_interval");
+		validateWholePositiveSeconds(defaultInterval(), "wait_until.default_interval");
+		validateWholePositiveSeconds(checkTimeout(), "wait_until.check_timeout");
+		if (defaultInterval() < minInterval())
+			throw new Exception("wait_until.default_interval must be at least wait_until.min_interval");
+		if (max_output_bytes <= 0)
+			throw new Exception("wait_until.max_output_bytes must be positive");
+	}
+}
+
 struct CydoConfig
 {
 	@Optional LimitsConfig total_agent_limits;
@@ -386,6 +430,7 @@ struct CydoConfig
 	@Optional AuthConfig auth;
 	@Optional string system_keyword = "SYSTEM";
 	@Optional long disk_cleanup_threshold_bytes = 10_485_760;
+	@Optional WaitUntilConfig wait_until;
 
 	/// Called by configy during parsing.
 	void validate() const
@@ -399,6 +444,7 @@ struct CydoConfig
 			throw new Exception("system_keyword must be nonempty");
 		if (disk_cleanup_threshold_bytes <= 0)
 			throw new Exception("disk_cleanup_threshold_bytes must be positive");
+		wait_until.validate();
 		version (linux) {}
 		else
 			if (agentLimitsConfigured(this))
@@ -1774,4 +1820,48 @@ unittest // Codex polls on time alone by default and supports disabling polls.
 	assert(!period.turns.set && period.timespan.set && period.timespan.value == 20.minutes);
 	assert(!period.disabled);
 	assert(config.agents["manual"].effectiveUsagePollingPeriod(AgentDriver.codex).disabled);
+}
+
+@("wait_until defaults and validation")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto defaults = parseYamlConfigString!CydoConfig("workspaces: {}\n", "config.yaml");
+	assert(defaults.wait_until.minInterval() == 1.minutes);
+	assert(defaults.wait_until.defaultInterval() == 5.minutes);
+	assert(defaults.wait_until.checkTimeout() == 1.minutes);
+	assert(defaults.wait_until.max_output_bytes == 16_384);
+
+	auto custom = parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nwait_until:\n  min_interval: {seconds: 10}\n  default_interval: {seconds: 10}\n  check_timeout: {seconds: 30}\n  max_output_bytes: 4096\n",
+		"config.yaml");
+	assert(custom.wait_until.minInterval() == 10.seconds);
+	assert(custom.wait_until.defaultInterval() == 10.seconds);
+	assert(custom.wait_until.checkTimeout() == 30.seconds);
+	assert(custom.wait_until.max_output_bytes == 4096);
+
+	foreach (testCase; [
+		["min_interval: {seconds: 0}", "wait_until.min_interval"],
+		["min_interval: {seconds: -5}", "wait_until.min_interval"],
+		["min_interval: {msecs: 1500}", "wait_until.min_interval"],
+		["default_interval: {seconds: 0}", "wait_until.default_interval"],
+		["default_interval: {seconds: -1}", "wait_until.default_interval"],
+		["default_interval: {msecs: 1500}", "wait_until.default_interval"],
+		["check_timeout: {seconds: 0}", "wait_until.check_timeout"],
+		["check_timeout: {seconds: -1}", "wait_until.check_timeout"],
+		["check_timeout: {msecs: 500}", "wait_until.check_timeout"],
+		["max_output_bytes: 0", "wait_until.max_output_bytes"],
+		["max_output_bytes: -1", "wait_until.max_output_bytes"],
+		["min_interval: {minutes: 10}\n  default_interval: {minutes: 5}", "wait_until.default_interval"],
+		["min_interval: {minutes: 10}", "wait_until.default_interval"],
+	])
+	{
+		auto error = collectException(parseYamlConfigString!CydoConfig(
+			"workspaces: {}\nwait_until:\n  " ~ testCase[0] ~ "\n", "config.yaml"));
+		assert(error !is null, testCase[0]);
+		assert(error.toString().canFind(testCase[1]), error.toString());
+	}
 }

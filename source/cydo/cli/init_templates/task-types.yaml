@@ -250,6 +250,16 @@ task_types: {}
 #   native_helper:
 #     allow_native_subagents: true
 
+## allow_wait_until
+## Purpose: Exposes the WaitUntil tool so a task can sleep while CyDo polls a
+##   shell condition in its sandbox.
+## Type: Boolean.
+## Default: True for interactive task types and task types used by a singleton;
+##   false for autonomous sub-task types.
+# task_types:
+#   worker:
+#     allow_wait_until: true
+
 ## max_turns
 ## Purpose: Declares a turn budget for tools that inspect task definitions.
 ## Type: Unsigned integer.
@@ -545,6 +555,7 @@ task_types: {}
 #     output_type: []
 #     unsandboxed_command_execution: no
 #     allow_native_subagents: false
+#     allow_wait_until: false
 #     creatable_entry_points:
 #       start_research: { description: Open a research task. }
 #     creatable_tasks:

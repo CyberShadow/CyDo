@@ -28,7 +28,7 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : PermissionPromptPayload;
-import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ConditionCheck, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
@@ -57,6 +57,7 @@ TaskStatus parseTaskStatus(string value)
 	case "active": return TaskStatus.active;
 	case "alive": return TaskStatus.alive;
 	case "waiting": return TaskStatus.waiting;
+	case "sleeping": return TaskStatus.sleeping;
 	case "completed": return TaskStatus.completed;
 	case "failed": return TaskStatus.failed;
 	case "importable": return TaskStatus.importable;
@@ -141,25 +142,19 @@ string worktreePathForTaskDir(string taskDir)
 unittest
 {
 	import std.exception : assertThrown;
+	import std.traits : EnumMembers;
 
-	auto values = [
-		TaskStatus.pending,
-		TaskStatus.active,
-		TaskStatus.alive,
-		TaskStatus.waiting,
-		TaskStatus.completed,
-		TaskStatus.failed,
-		TaskStatus.importable,
-	];
-	foreach (status; values)
+	static foreach (status; EnumMembers!TaskStatus)
 		assert(parseTaskStatus(cast(string) status) == status);
 	assert(cast(string) TaskStatus.pending == "pending");
 	assert(cast(string) TaskStatus.active == "active");
 	assert(cast(string) TaskStatus.alive == "alive");
 	assert(cast(string) TaskStatus.waiting == "waiting");
+	assert(cast(string) TaskStatus.sleeping == "sleeping");
 	assert(cast(string) TaskStatus.completed == "completed");
 	assert(cast(string) TaskStatus.failed == "failed");
 	assert(cast(string) TaskStatus.importable == "importable");
+	assert(parseTaskStatus("sleeping") == TaskStatus.sleeping);
 	assertThrown!Exception(parseTaskStatus("unknown"));
 }
 
@@ -2044,17 +2039,39 @@ TaskArchiveState taskArchiveState(bool archived, bool virtualResource, bool ance
 }
 enum NativeUndoState { idle, backingUp, inFlight, unverified }
 
-/// Pending SwitchMode or Handoff continuation, set by the tool handler and
-/// consumed by onExit. Null when no continuation is pending.
+struct ConditionWaitSpec
+{
+	string description;
+	string command;
+	long intervalSeconds;
+	Nullable!long timeoutSeconds;
+}
+
+struct ConditionWaitState
+{
+	ConditionWaitSpec spec;
+	long startedAt;
+	Nullable!long lastCheckAt;
+	Nullable!long nextCheckAt;
+	bool checking;
+	long checkCount;
+	long consecutiveErrors;
+	Nullable!ConditionCheck lastCheck;
+}
+
+/// Pending terminal turn action (SwitchMode, Handoff, WaitUntil), set by the
+/// tool handler and consumed by onExit. Null when no continuation is pending.
 struct PendingContinuation
 {
-	enum Kind { switchMode, handoff }
+	enum Kind { switchMode, handoff, waitUntil }
 	Kind kind;
 	string key;           // continuation key (was pendingContinuation)
 	string handoffPrompt; // only set for Kind.handoff
 	/// Tool result CyDo intended to return before transport dropped it; consumed
 	/// by the on-exit persisted-history repair.
 	string resultText;
+	/// Validated and clamped WaitUntil request; only set for Kind.waitUntil.
+	ConditionWaitSpec wait;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
 }
@@ -2866,6 +2883,8 @@ struct TaskData
 	string resultText;    // result from the "result" event (canonical sub-task output)
 	string resultNote;        // note from the creatable_tasks edge, returned with result
 	PendingContinuation* pendingContinuation; // null when not set, consumed by onExit
+	Nullable!ConditionWaitState conditionWait;
+	string pendingWaitCancelledNotice;
 	bool titleGenDone; // automatic titling settled (generated, adopted, or overridden)
 	bool nativeTitlePending; // awaiting native title from a NativeTitleAgent session
 	Promise!string titleGenHandle;   // prevent GC while running

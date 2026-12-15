@@ -18,6 +18,7 @@ enum KnownSystemMessageKind
 	subTaskResults,
 	restartNudge,
 	memoryKillResume,
+	waitEnded,
 	postCompactionTaskModeReminder,
 	modeSwitch,
 	approveRetry,
@@ -64,6 +65,8 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 		return "Restart nudge";
 	case KnownSystemMessageKind.memoryKillResume:
 		return "Agent killed for memory";
+	case KnownSystemMessageKind.waitEnded:
+		return "Wait ended";
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		return "Post-compaction task mode reminder";
 	case KnownSystemMessageKind.modeSwitch:
@@ -373,6 +376,12 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		match.label = subject;
 		return true;
 	}
+	if (subject == systemMessageSubject(KnownSystemMessageKind.waitEnded))
+	{
+		match.kind = KnownSystemMessageKind.waitEnded;
+		match.label = subject;
+		return true;
+	}
 	if (subject == systemMessageSubject(KnownSystemMessageKind.postCompactionTaskModeReminder))
 	{
 		match.kind = KnownSystemMessageKind.postCompactionTaskModeReminder;
@@ -478,6 +487,7 @@ package(cydo) string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind
 	case KnownSystemMessageKind.subTaskResults:
 	case KnownSystemMessageKind.restartNudge:
 	case KnownSystemMessageKind.memoryKillResume:
+	case KnownSystemMessageKind.waitEnded:
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 	case KnownSystemMessageKind.approveRetry:
 	case KnownSystemMessageKind.backgroundWorkReminder:

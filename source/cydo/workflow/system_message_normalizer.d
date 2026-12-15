@@ -124,6 +124,7 @@ private:
 		case KnownSystemMessageKind.subTaskResults:
 		case KnownSystemMessageKind.restartNudge:
 		case KnownSystemMessageKind.memoryKillResume:
+		case KnownSystemMessageKind.waitEnded:
 		case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		case KnownSystemMessageKind.modeSwitch:
 		case KnownSystemMessageKind.abortedToolCallCorrection:
