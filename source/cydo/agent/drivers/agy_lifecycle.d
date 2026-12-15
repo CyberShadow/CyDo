@@ -6,13 +6,14 @@ import std.typecons : Nullable;
 enum AgyPhase { leasing, handshake, opening, ready, closing, draining, exited, reaped }
 enum AgyOp { create, resumeLoad, overlayLoad, startupConfig, prompt, liveConfig, close }
 enum AgyStep { wait, continueOpening, dispatchPrompt, abandonLease, sendCancel, sendClose, closeInput }
-enum AgyAdmission { metadata, replay, turnOutput, consult, cancel, unsolicited, ignore }
+enum AgyAdmission { metadata, replay, turnOutput, lateToolCompletion, consult, cancel, unsolicited, ignore }
 
 struct AgyFrame
 {
 	enum Kind { update, permissionRequest }
 	Kind kind;
 	string updateKind;
+	bool openToolCompletion;
 }
 
 bool isAgyMetadata(string kind)
@@ -186,6 +187,13 @@ struct AgyWorkerLifecycle
 				return AgyAdmission.turnOutput;
 			if (!op_.isNull && op_.get == AgyOp.resumeLoad)
 				return AgyAdmission.replay;
+			if (frame.openToolCompletion)
+			{
+				if (phase_ == AgyPhase.ready)
+					return AgyAdmission.lateToolCompletion;
+				if (phase_ >= AgyPhase.closing)
+					return AgyAdmission.ignore;
+			}
 			return AgyAdmission.unsolicited;
 		}
 	}
@@ -234,12 +242,22 @@ unittest
 		worker.opened();
 		assert(worker.next(true, true, true) == dispatchPrompt);
 		assert(worker.next(true, true, false) == wait);
+		// Idle open-tool completion is admitted without starting a turn; other idle updates stay unsolicited.
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true))
+			== AgyAdmission.lateToolCompletion);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", false))
+			== AgyAdmission.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk", false))
+			== AgyAdmission.unsolicited);
 		worker.begin(AgyOp.liveConfig);
 		assert(worker.next(true, true, true) == wait);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true))
+			== AgyAdmission.lateToolCompletion);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		worker.settle(AgyOp.liveConfig);
 		worker.begin(AgyOp.prompt);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.turnOutput);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.turnOutput);
 		assert(worker.requestEnd(EndMode.finishTurn));
 		assert(worker.requestEnd(EndMode.terminate));
 		assert(!worker.requestEnd(EndMode.finishTurn));
@@ -251,13 +269,18 @@ unittest
 		assert(worker.next(true, true, false) == sendClose);
 		assert(worker.next(true, false, false) == closeInput);
 		worker.begin(AgyOp.close);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		assert(worker.next(true, true, false) == wait);
 		worker.settle(AgyOp.close);
 		assert(worker.next(true, true, false) == closeInput);
 		worker.processRetiring();
+		// Buffered completion after close reply while draining (and after exit) stays ignored.
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		assert(worker.next(true, false, false) == wait);
 		worker.exited();
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
 		worker.reaped();
 		assert(worker.next(true, false, true) == wait);
 	}

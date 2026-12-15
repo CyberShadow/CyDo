@@ -120,7 +120,7 @@ harnessTest(
       const instruction =
         "Sign in to Antigravity with a Google account by running `agy acp --login` in a terminal, then retry.";
       const nativeError =
-        "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key.";
+        "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine (personal Google accounts), then retry; or use a Gemini API key or Gemini Enterprise Agent Platform.";
       await expect(diagnosticBody(client, tid)).toHaveText(
         `${instruction} ${nativeError}`,
       );

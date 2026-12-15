@@ -2825,7 +2825,13 @@ export const ToolCall = memo(
       result.toolResult != null &&
       typeof result.toolResult === "object";
     const useCommandExecutionResult =
-      toolIs(name, driver, toolServer, "codex/commandExecution") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "codex/commandExecution",
+        "agy/run_command",
+      ) &&
       result != null &&
       result.toolResult != null &&
       typeof result.toolResult === "object";

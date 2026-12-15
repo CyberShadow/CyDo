@@ -1174,6 +1174,7 @@ struct CydoMeta
 }
 
 @WireSemantics("Introduces a content item.")
+@WireSemantics("Antigravity unwraps valid call_mcp_tool calls into the target MCP tool's name, tool_server, tool_source, and Arguments input; malformed calls remain raw call_mcp_tool.")
 struct ItemStartedEvent
 {
 	string type = "item/started";
@@ -1230,6 +1231,7 @@ struct ItemDeltaEvent
 
 @WireSemantics(`Marks a content item as completed.`)
 @WireSemantics("Copilot tool completion can follow its assistant row stop and still addresses the original tool. A tool left unfinished at run or session end emits an error completion without a result.")
+@WireSemantics("Antigravity background tool completion can arrive after the originating turn ended, including while the session is idle, and still addresses the original tool.")
 struct ItemCompletedEvent
 {
 	string type = "item/completed";
@@ -1237,6 +1239,7 @@ struct ItemCompletedEvent
 	@JSONOptional string text;
 	@JSONOptional JSONFragment input;
 	@JSONOptional string output;
+	@WireSemantics("Antigravity run_command marks non-zero exit codes as errors.")
 	@JSONOptional bool is_error;
 	@WireSemantics(`Marks a thinking item as progress prose for the user.`)
 	@JSONOptional bool is_narration;
@@ -1251,14 +1254,16 @@ struct ItemAbandonedEvent
 }
 
 @WireSemantics(`Result of a tool call.`)
+@WireSemantics("Antigravity background tool results can arrive after the originating turn ended, including while the session is idle.")
 struct ItemResultEvent
 {
 	string type = "item/result";
 	string item_id;
-	@WireSemantics(`Tool-result JSON, which can include a string, a content-block array, or an object.`)
+	@WireSemantics(`Tool-result JSON, which can include a string, a content-block array, or an object. Antigravity run_command strips its exit-code, duration, and legacy timestamp wrapper and normalizes CRLF to LF.`)
 	JSONFragment content;
+	@WireSemantics("Antigravity run_command sets is_error when exitCode is non-zero.")
 	@JSONOptional bool is_error;
-	@WireSemantics(`Opaque tool result metadata.`)
+	@WireSemantics(`Opaque tool result metadata. Antigravity run_command reports structured {"exitCode": N} only when the native result or recognized text wrapper yields an exit code.`)
 	@JSONOptional JSONFragment tool_result;
 	@JSONOptional JSONFragment extras;
 }
@@ -2254,11 +2259,13 @@ when it waits indefinitely.`)
 	PermissionPromptDraft draft;
 }
 
+@WireSemantics("Antigravity unwraps valid call_mcp_tool permission requests into the target MCP tool's identity and Arguments input.")
 struct PermissionPromptPayload
 {
 	mixin PermissionPromptFields;
 }
 
+@WireSemantics("Antigravity unwraps valid call_mcp_tool permission requests into the target MCP tool's identity and Arguments input.")
 struct PermissionPromptMessage
 {
 	string type = "permission_prompt";

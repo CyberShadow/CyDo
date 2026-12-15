@@ -2449,7 +2449,7 @@ function resolveGeminiPath(p, workspaceDir) {
   return `${workspaceDir.replace(/\/+$/, "")}/${p}`;
 }
 
-function mapGeminiToolCall(name, args, workspaceDir) {
+function mapGeminiToolCall(name, args, workspaceDir, declaredTools) {
   if (name === "Bash") {
     return {
       name: "run_command",
@@ -2489,9 +2489,22 @@ function mapGeminiToolCall(name, args, workspaceDir) {
     };
   }
   if (name.startsWith("mcp__")) {
+    if (!declaredTools.has("call_mcp_tool")) {
+      throw new Error(
+        `MCP tool ${name} requested, but call_mcp_tool was not declared`,
+      );
+    }
+    const parts = name.split("__");
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+      throw new Error(`Invalid MCP tool name: ${name}`);
+    }
     return {
-      name: name.replaceAll("__", "_"),
-      args: { toolSummary: "Call MCP tool", ...args },
+      name: "call_mcp_tool",
+      args: {
+        ServerName: parts[1],
+        ToolName: parts[2],
+        Arguments: args,
+      },
     };
   }
   return { name, args };
@@ -2560,6 +2573,11 @@ function handleGeminiGenerateContent(req, res) {
     }
 
     const send = geminiSend.bind(null, res, stream, model);
+    const declaredTools = new Set(
+      (parsed.tools ?? []).flatMap((t) =>
+        (t.functionDeclarations ?? []).map((fn) => fn.name),
+      ),
+    );
     const systemText = extractGeminiSystemText(parsed);
     const workspaceDir = extractGeminiWorkspaceDir(systemText);
     const contents = parsed.contents;
@@ -2642,6 +2660,27 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
 
+    const malformedMcp = userText.match(
+      /malformed call_mcp_tool (missing-server|empty-name|missing-arguments)/,
+    );
+    if (malformedMcp && declaredTools.has("call_mcp_tool")) {
+      const cases = {
+        "missing-server": { ToolName: "Task", Arguments: {} },
+        "empty-name": { ServerName: "cydo", ToolName: "", Arguments: {} },
+        "missing-arguments": { ServerName: "cydo", ToolName: "Task" },
+      };
+      send([
+        {
+          functionCall: {
+            id: nextCallId(),
+            name: "call_mcp_tool",
+            args: cases[malformedMcp[1]],
+          },
+        },
+      ]);
+      return;
+    }
+
     const append = userText.match(/^append to file (\S+) with content (.+)$/s);
     const intent = append
       ? {
@@ -2715,6 +2754,7 @@ function handleGeminiGenerateContent(req, res) {
           "Bash",
           { command, description: "Running command" },
           workspaceDir,
+          declaredTools,
         );
         return {
           functionCall: {
@@ -2729,7 +2769,12 @@ function handleGeminiGenerateContent(req, res) {
     }
     if (intent.type === "multi_tool_call") {
       const parts = intent.tool_calls.map((tc) => {
-        const mapped = mapGeminiToolCall(tc.name, tc.input, workspaceDir);
+        const mapped = mapGeminiToolCall(
+          tc.name,
+          tc.input,
+          workspaceDir,
+          declaredTools,
+        );
         return {
           functionCall: {
             id: nextCallId(),
@@ -2757,6 +2802,7 @@ function handleGeminiGenerateContent(req, res) {
           description: "Running command",
         },
         workspaceDir,
+        declaredTools,
       );
       const respond = () =>
         send([
@@ -2778,7 +2824,12 @@ function handleGeminiGenerateContent(req, res) {
     }
     if (intent.type === "tool_call" || intent.type === "text_then_tool") {
       const name = intent.type === "text_then_tool" ? "Bash" : intent.name;
-      const mapped = mapGeminiToolCall(name, intent.input, workspaceDir);
+      const mapped = mapGeminiToolCall(
+        name,
+        intent.input,
+        workspaceDir,
+        declaredTools,
+      );
       send([
         ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
         {

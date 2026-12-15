@@ -17,7 +17,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, SerializedObject, toJson;
 import cydo.foundation.queue : popFrontClearing;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -65,7 +65,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private string activeItemId_;
 	private string activeItemType_;
 	private int nextItemSeq_;
-	private bool[string] openTools_;
+	private string[string] openTools_;
 	private string model_;
 	private string effort_;
 	private int contextUsed_;
@@ -88,6 +88,11 @@ package(cydo.agent) final class AgyUpdateTranslator
 	@property void effort(string value) { effort_ = value; }
 	@property int contextUsed() const { return contextUsed_; }
 	@property int contextSize() const { return contextSize_; }
+
+	bool hasOpenTool(string callId) const
+	{
+		return callId.length > 0 && (callId in openTools_) !is null;
+	}
 
 	private string nextItemId(string prefix)
 	{
@@ -160,9 +165,10 @@ package(cydo.agent) final class AgyUpdateTranslator
 	}
 
 	/// Close any open streaming block (called at end of turn or end of replay).
+	/// Leaves openTools_ intact because background/daemon tool calls can complete
+	/// in a later turn.
 	TranslatedEvent[] flushOpenItems()
 	{
-		openTools_ = null;
 		auto out_ = closeActiveStreamItem();
 		if (replayMode_ && replayHasAssistantOutput_)
 		{
@@ -232,10 +238,22 @@ package(cydo.agent) final class AgyUpdateTranslator
 			enforce(upd.toolCallId.length > 0, "ACP tool_call missing toolCallId");
 			enforce(upd.name.length > 0, "ACP tool_call missing name");
 			auto callId = upd.toolCallId;
+			auto rawInput = upd.rawInput.json.length > 0 ? upd.rawInput : JSONFragment("{}");
 			string name, toolServer, toolSource;
-			decomposeToolName(upd.name, name, toolServer, toolSource, "_");
-
-			auto inputFrag = upd.rawInput.json.length > 0 ? upd.rawInput : JSONFragment("{}");
+			JSONFragment inputFrag;
+			if (upd.name == "call_mcp_tool")
+			{
+				if (!tryUnwrapAgyMcpToolCall(rawInput, name, toolServer, toolSource, inputFrag))
+				{
+					name = upd.name;
+					inputFrag = rawInput;
+				}
+			}
+			else
+			{
+				decomposeToolName(upd.name, name, toolServer, toolSource, "_");
+				inputFrag = rawInput;
+			}
 
 			ItemStartedEvent ev;
 			ev.item_id = callId;
@@ -251,48 +269,49 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 			if (upd.status == "completed" || upd.status == "failed")
 			{
-				bool isErr = upd.status == "failed";
+				auto result = extractToolResult(upd, upd.name);
 				ItemCompletedEvent compEv;
 				compEv.item_id = callId;
-				compEv.is_error = isErr;
+				compEv.is_error = result.isError;
 				out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
 
 				ItemResultEvent resEv;
 				resEv.item_id = callId;
-				resEv.content = extractToolResultContent(upd);
-				resEv.is_error = isErr;
+				resEv.content = result.content;
+				resEv.is_error = result.isError;
+				resEv.tool_result = result.toolResult;
 				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			}
 			else
-				openTools_[callId] = true;
+				openTools_[callId] = upd.name;
 			return out_;
 		}
 
 		case "tool_call_update":
 		{
-			TranslatedEvent[] out_;
-			auto callId = upd.toolCallId;
-			if (callId.length == 0)
-				return null;
-
 			if (upd.status != "completed" && upd.status != "failed")
 				return null;
 
-			bool isErr = upd.status == "failed";
-			if (callId in openTools_)
-			{
-				openTools_.remove(callId);
-				ItemCompletedEvent compEv;
-				compEv.item_id = callId;
-				compEv.is_error = isErr;
-				out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
-			}
+			TranslatedEvent[] out_;
+			auto callId = upd.toolCallId;
+			enforce(callId.length > 0, "ACP terminal tool_call_update missing toolCallId");
 
-			JSONFragment resultContent = extractToolResultContent(upd);
+			auto openName = callId in openTools_;
+			enforce(openName !is null, "ACP tool_call_update for unknown toolCallId: " ~ callId);
+			auto rawToolName = *openName;
+			openTools_.remove(callId);
+
+			auto result = extractToolResult(upd, rawToolName);
+			ItemCompletedEvent compEv;
+			compEv.item_id = callId;
+			compEv.is_error = result.isError;
+			out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
+
 			ItemResultEvent resEv;
 			resEv.item_id = callId;
-			resEv.content = resultContent;
-			resEv.is_error = isErr;
+			resEv.content = result.content;
+			resEv.is_error = result.isError;
+			resEv.tool_result = result.toolResult;
 			out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			return out_;
 		}
@@ -323,8 +342,22 @@ package(cydo.agent) final class AgyUpdateTranslator
 		}
 	}
 
-	private static JSONFragment extractToolResultContent(const ref AcpSessionUpdate upd)
+	private static struct AgyToolResult
 	{
+		JSONFragment content;
+		JSONFragment toolResult;
+		bool isError;
+	}
+
+	private static AgyToolResult extractToolResult(const ref AcpSessionUpdate upd, string rawToolName)
+	{
+		AgyToolResult result;
+		result.isError = upd.status == "failed";
+
+		Nullable!int exitCode;
+		if (rawToolName == "run_command")
+			exitCode = extractAgyRunCommandExitCode(upd.rawOutput);
+
 		auto entries = upd.toolCallContent();
 		if (entries.length > 0)
 		{
@@ -338,7 +371,10 @@ package(cydo.agent) final class AgyUpdateTranslator
 				if (entry.type == "diff" && entry.path.length > 0 && !entry.newText.isNull)
 					diffs ~= FileDiff("diff", entry.path, entry.oldText, entry.newText.get);
 			if (diffs.length > 0)
-				return JSONFragment(toJson(diffs));
+			{
+				result.content = JSONFragment(toJson(diffs));
+				return result;
+			}
 
 			string combined;
 			foreach (ref entry; entries)
@@ -352,22 +388,141 @@ package(cydo.agent) final class AgyUpdateTranslator
 			}
 			if (combined.length > 0)
 			{
-				if (upd.name == "run_command" && combined.startsWith("Created At: "))
+				if (rawToolName == "run_command")
 				{
-					import std.array : replace;
-
-					enum marker = "\nCommand output:\n";
-					auto idx = combined.indexOf(marker);
-					if (idx >= 0)
-						combined = combined[idx + marker.length .. $].replace("\r\n", "\n");
+					auto parsed = parseAgyRunCommandWrapper(combined);
+					combined = parsed.output;
+					if (exitCode.isNull)
+						exitCode = parsed.exitCode;
 				}
-				return JSONFragment(toJson(combined));
+				result.content = JSONFragment(toJson(combined));
 			}
 		}
-		if (upd.rawOutput.json !is null && upd.rawOutput.json.length > 0)
-			return upd.rawOutput;
-		return JSONFragment(`""`);
+
+		if (result.content.json is null)
+		{
+			if (upd.rawOutput.json !is null && upd.rawOutput.json.length > 0)
+				result.content = upd.rawOutput;
+			else
+				result.content = JSONFragment(`""`);
+		}
+
+		if (rawToolName == "run_command" && !exitCode.isNull)
+		{
+			if (exitCode.get != 0)
+				result.isError = true;
+			result.toolResult = JSONFragment(format(`{"exitCode":%d}`, exitCode.get));
+		}
+
+		return result;
 	}
+}
+
+private bool tryUnwrapAgyMcpToolCall(
+	JSONFragment rawInput,
+	out string name,
+	out string toolServer,
+	out string toolSource,
+	out JSONFragment input)
+{
+	@JSONPartial static struct CallMcpToolInput
+	{
+		string ServerName;
+		string ToolName;
+		JSONFragment Arguments;
+	}
+	CallMcpToolInput parsed;
+	try
+		parsed = jsonParse!CallMcpToolInput(rawInput.json);
+	catch (Exception)
+		return false;
+	if (parsed.ServerName.length == 0 || parsed.ToolName.length == 0 ||
+		parsed.Arguments.json is null || parsed.Arguments.json.length == 0)
+		return false;
+	alias SO = SerializedObject!();
+	try
+	{
+		if (jsonParse!SO(parsed.Arguments.json).type != SO.Type.object)
+			return false;
+	}
+	catch (Exception)
+		return false;
+	name = parsed.ToolName;
+	toolServer = parsed.ServerName;
+	toolSource = "mcp";
+	input = parsed.Arguments;
+	return true;
+}
+
+private struct ParsedAgyRunCommandOutput
+{
+	string output;
+	Nullable!int exitCode;
+}
+
+private Nullable!int extractAgyRunCommandExitCode(JSONFragment rawOutput)
+{
+	if (rawOutput.json is null || rawOutput.json.length == 0)
+		return Nullable!int.init;
+	@JSONPartial static struct RawRunCommandOutput
+	{
+		@JSONOptional Nullable!int exit_code;
+	}
+	alias SO = SerializedObject!();
+	try
+	{
+		if (jsonParse!SO(rawOutput.json).type != SO.Type.object)
+			return Nullable!int.init;
+		return jsonParse!RawRunCommandOutput(rawOutput.json).exit_code;
+	}
+	catch (Exception)
+		return Nullable!int.init;
+}
+
+private ParsedAgyRunCommandOutput parseAgyRunCommandWrapper(string combined)
+{
+	import std.array : replace;
+	import std.ascii : isDigit;
+
+	auto normalized = combined.replace("\r\n", "\n");
+	auto rest = normalized;
+	// Antigravity 1.5.31 emits "Duration: ..." before the exit-code header on
+	// slower/background commands, and replays 1.5.23 conversations with their
+	// original "Created At:" / "Completed At:" timestamp lines.
+	while (rest.startsWith("Created At: ") || rest.startsWith("Completed At: ")
+		|| rest.startsWith("Duration: "))
+	{
+		auto nl = rest.indexOf('\n');
+		if (nl < 0)
+			return ParsedAgyRunCommandOutput(normalized);
+		rest = rest[nl + 1 .. $];
+	}
+
+	enum exitPrefix = "Command exited with code ";
+	if (!rest.startsWith(exitPrefix))
+		return ParsedAgyRunCommandOutput(normalized);
+	rest = rest[exitPrefix.length .. $];
+	size_t pos = 0;
+	if (pos < rest.length && rest[pos] == '-')
+		pos++;
+	size_t digitsStart = pos;
+	while (pos < rest.length && isDigit(rest[pos]))
+		pos++;
+	if (pos == digitsStart || !rest[pos .. $].startsWith(".\n\n"))
+		return ParsedAgyRunCommandOutput(normalized);
+	Nullable!int exitCode;
+	try
+		exitCode = to!int(rest[0 .. pos]);
+	catch (Exception)
+		return ParsedAgyRunCommandOutput(normalized);
+	rest = rest[pos + ".\n\n".length .. $];
+
+	enum outputMarker = "Command output:\n";
+	if (rest.startsWith(outputMarker))
+		return ParsedAgyRunCommandOutput(rest[outputMarker.length .. $], exitCode);
+	if (rest == "No output from the command.")
+		return ParsedAgyRunCommandOutput("", exitCode);
+	return ParsedAgyRunCommandOutput(normalized);
 }
 
 private JSONFragment buildAgySystemPromptMeta(string appendSystemPrompt)
@@ -1426,7 +1581,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	void handleSessionUpdate(const ref AcpSessionUpdate upd, string raw)
 	{
-		final switch (lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, upd.sessionUpdate)))
+		const bool openToolCompletion = upd.sessionUpdate == "tool_call_update"
+			&& (upd.status == "completed" || upd.status == "failed")
+			&& translator_.hasOpenTool(upd.toolCallId);
+		final switch (lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, upd.sessionUpdate, openToolCompletion)))
 		{
 		case AgyAdmission.unsolicited:
 			protocolFailure("Antigravity produced turn output without a CyDo prompt (" ~ upd.sessionUpdate ~ ")",
@@ -1451,7 +1609,16 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				resumedHistoryEvents_ ~= replayTranslator_.translate(upd, raw);
 			if (lifecycle_.phase != AgyPhase.ready)
 				return;
-			goto case;
+			goto case AgyAdmission.turnOutput;
+		case AgyAdmission.lateToolCompletion:
+			if (resumeSessionId_.length == 0)
+				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
+			foreach (ev; translator_.translate(upd, raw))
+			{
+				ev.turnActivity = TranslatedEvent.TurnActivity.notification;
+				output_.publish(ev);
+			}
+			return;
 		case AgyAdmission.turnOutput:
 			if (resumeSessionId_.length == 0 && upd.sessionUpdate != "user_message_chunk")
 				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
@@ -1469,7 +1636,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			goto case;
 		case AgyAdmission.cancel, AgyAdmission.ignore:
 			return AcpPermissionResponse(AcpPermissionResult.cancelled);
-		case AgyAdmission.metadata, AgyAdmission.replay, AgyAdmission.turnOutput:
+		case AgyAdmission.metadata, AgyAdmission.replay, AgyAdmission.turnOutput,
+			AgyAdmission.lateToolCompletion:
 			assert(false, "Update admission for an ACP permission request");
 		case AgyAdmission.consult:
 			break;
@@ -1480,15 +1648,33 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		auto rawToolName = params.toolCall.name.length > 0
 			? params.toolCall.name : params.toolName;
 		enforce(rawToolName.length > 0, "Antigravity ACP permission request omitted the tool name");
-		auto input = params.toolCall.rawInput.json.length > 0
+		auto rawInput = params.toolCall.rawInput.json.length > 0
 			? params.toolCall.rawInput
 			: (params.input.json.length > 0 ? params.input : JSONFragment(`{}`));
+		string toolName, toolServer, toolSource;
+		JSONFragment input;
+		if (rawToolName == "call_mcp_tool")
+		{
+			if (!tryUnwrapAgyMcpToolCall(rawInput, toolName, toolServer, toolSource, input))
+			{
+				toolName = rawToolName;
+				input = rawInput;
+			}
+		}
+		else
+		{
+			decomposeToolName(rawToolName, toolName, toolServer, toolSource, "_");
+			input = rawInput;
+		}
 
 		if (preToolUseHandler_ !is null)
 		{
 			// Antigravity ACP does not distinguish safety escalations from
 			// ordinary permission requests, so this is a normal pre-tool check.
-			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, rawToolName, input));
+			auto policyToolName = toolSource == "mcp"
+				? "mcp__" ~ toolServer ~ "__" ~ toolName
+				: rawToolName;
+			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, policyToolName, input));
 			final switch (ruling.decision)
 			{
 			case ToolCallDecision.allow:
@@ -1504,8 +1690,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		enforce(permissionRequestHandler_ !is null,
 			"Antigravity ACP permission request has no prompt handler");
 
-		string toolName, toolServer, toolSource;
-		decomposeToolName(rawToolName, toolName, toolServer, toolSource, "_");
 		auto prompt = PermissionPrompt(toolUseId, toolName, input,
 			params.toolCall.title, toolServer, toolSource);
 		bool withdrawn;
@@ -2175,11 +2359,23 @@ unittest
 		`{"sessionUpdate":"session_info_update","title":"Read hello.txt"}`)).length == 0);
 
 	// Tool result prefers content text over rawOutput object
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"read_file","rawInput":{"Path":"/tmp/a"},"status":"in_progress","kind":"read"}`));
 	auto evs6 = tr.translate(JSONFragment(
 		`{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","rawOutput":{"output":"raw","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"clean text"}}]}`));
-	assert(evs6.length == 1);
-	auto res6 = translatedEventAs!ItemResultEvent(evs6[0].translated);
-	assert(res6.item_id == "call_2" && res6.content.json == `"clean text"` && !res6.is_error);
+	assert(evs6.length == 2);
+	auto res6 = translatedEventAs!ItemResultEvent(evs6[1].translated);
+	assert(res6.item_id == "call_2" && res6.content.json == `"clean text"` && !res6.is_error
+		&& res6.tool_result.json is null);
+
+	// tool_call_update for an unknown, missing, or empty toolCallId fails fast
+	import std.exception : collectException;
+	assert(collectException(tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_unknown","status":"completed","rawOutput":"done"}`))) !is null);
+	assert(collectException(tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","status":"completed","rawOutput":"done"}`))) !is null);
+	assert(collectException(tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"","status":"failed","rawOutput":"err"}`))) !is null);
 
 	// Replay translator uses distinct item IDs from live translator
 	auto live = new AgyUpdateTranslator(false);
@@ -2189,6 +2385,128 @@ unittest
 	auto replayEv = translatedEventAs!ItemStartedEvent(replay.translate(JSONFragment(
 		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}`))[0].translated);
 	assert(liveEv.item_id != replayEv.item_id);
+
+	// Lazy MCP tool call via call_mcp_tool unwraps server, tool name, and arguments
+	auto evs7 = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_mcp","name":"call_mcp_tool","rawInput":{"ServerName":"cydo","ToolName":"Task","Arguments":{"prompt":"hi"}},"status":"in_progress","kind":"execute"}`));
+	assert(evs7.length == 1);
+	auto mcpStarted = translatedEventAs!ItemStartedEvent(evs7[0].translated);
+	assert(mcpStarted.item_type == "tool_use" && mcpStarted.name == "Task"
+		&& mcpStarted.tool_server == "cydo" && mcpStarted.tool_source == "mcp"
+		&& mcpStarted.input.json == `{"prompt":"hi"}`);
+
+	// Valid call_mcp_tool with empty Arguments object preserves {}
+	auto evs7b = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_mcp_empty","name":"call_mcp_tool","rawInput":{"ServerName":"cydo","ToolName":"Task","Arguments":{}},"status":"in_progress","kind":"execute"}`));
+	assert(evs7b.length == 1);
+	auto mcpEmpty = translatedEventAs!ItemStartedEvent(evs7b[0].translated);
+	assert(mcpEmpty.name == "Task" && mcpEmpty.tool_server == "cydo"
+		&& mcpEmpty.tool_source == "mcp" && mcpEmpty.input.json == `{}`);
+
+	// Malformed call_mcp_tool (whether rejected immediately as failed or passed through in_progress)
+	// stays as raw call_mcp_tool without unwrapping or terminating the session
+	foreach (badInput; [
+		`{"ToolName":"Task","Arguments":{}}`,
+		`{"ServerName":"cydo","ToolName":"","Arguments":{}}`,
+		`{"ServerName":"cydo","ToolName":"Task"}`,
+		`{"ServerName":"cydo","ToolName":"Task","Arguments":null}`,
+		`{"ServerName":"cydo","ToolName":"Task","Arguments":42}`,
+		`{"ServerName":"cydo","ToolName":"Task","Arguments":[]}`,
+	])
+	{
+		auto failedEvs = tr.translate(JSONFragment(
+			`{"sessionUpdate":"tool_call","toolCallId":"call_bad","name":"call_mcp_tool","rawInput":` ~ badInput ~ `,"status":"failed","content":[{"type":"content","content":{"type":"text","text":"invalid arguments: bad wrapper"}}]}`));
+		assert(failedEvs.length == 3);
+		auto badStart = translatedEventAs!ItemStartedEvent(failedEvs[0].translated);
+		auto badComp = translatedEventAs!ItemCompletedEvent(failedEvs[1].translated);
+		auto badRes = translatedEventAs!ItemResultEvent(failedEvs[2].translated);
+		assert(badStart.name == "call_mcp_tool" && badStart.tool_server is null
+			&& badStart.tool_source is null && badStart.input.json == badInput);
+		assert(badComp.is_error && badRes.is_error);
+		assert(badRes.content.json == `"invalid arguments: bad wrapper"`);
+
+		auto liveBadEvs = tr.translate(JSONFragment(
+			`{"sessionUpdate":"tool_call","toolCallId":"call_bad_live","name":"call_mcp_tool","rawInput":` ~ badInput ~ `,"status":"in_progress"}`));
+		assert(liveBadEvs.length == 1);
+		auto liveBadStart = translatedEventAs!ItemStartedEvent(liveBadEvs[0].translated);
+		assert(liveBadStart.name == "call_mcp_tool" && liveBadStart.tool_server is null
+			&& liveBadStart.tool_source is null && liveBadStart.input.json == badInput);
+	}
+
+	// run_command parses both 1.5.31 live wrappers and 1.5.23 replayed wrappers across exit codes
+	assert(parseAgyRunCommandWrapper("Command exited with code 0.\n\nCommand output:\nhello\r\nworld") == ParsedAgyRunCommandOutput("hello\nworld", Nullable!int(0)));
+	assert(parseAgyRunCommandWrapper("Command exited with code 0.\n\nNo output from the command.") == ParsedAgyRunCommandOutput("", Nullable!int(0)));
+	assert(parseAgyRunCommandWrapper("Command exited with code 7.\n\nNo output from the command.") == ParsedAgyRunCommandOutput("", Nullable!int(7)));
+	assert(parseAgyRunCommandWrapper("Command exited with code 7.\n\nCommand output:\nretained") == ParsedAgyRunCommandOutput("retained", Nullable!int(7)));
+	assert(parseAgyRunCommandWrapper("Command exited with code 0.\n\nCommand output:\nCommand exited with code 0.\n\nCommand output:\nuser-literal") == ParsedAgyRunCommandOutput("Command exited with code 0.\n\nCommand output:\nuser-literal", Nullable!int(0)));
+	assert(parseAgyRunCommandWrapper("Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 0.\n\nNo output from the command.") == ParsedAgyRunCommandOutput("", Nullable!int(0)));
+	assert(parseAgyRunCommandWrapper("Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 7.\n\nNo output from the command.") == ParsedAgyRunCommandOutput("", Nullable!int(7)));
+	assert(parseAgyRunCommandWrapper("Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 7.\n\nCommand output:\nretained") == ParsedAgyRunCommandOutput("retained", Nullable!int(7)));
+	assert(parseAgyRunCommandWrapper("Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 0.\n\nCommand output:\ntext\r\nnext") == ParsedAgyRunCommandOutput("text\nnext", Nullable!int(0)));
+	assert(parseAgyRunCommandWrapper("Duration: 6s\nCommand exited with code 9.\n\nCommand output:\nlate\r\nline") == ParsedAgyRunCommandOutput("late\nline", Nullable!int(9)));
+	assert(parseAgyRunCommandWrapper("Duration: 4s\nCommand exited with code 9.\n\nNo output from the command.") == ParsedAgyRunCommandOutput("", Nullable!int(9)));
+	assert(parseAgyRunCommandWrapper("Tool execution denied") == ParsedAgyRunCommandOutput("Tool execution denied", Nullable!int.init));
+	assert(parseAgyRunCommandWrapper("Unwrapped\r\nCRLF") == ParsedAgyRunCommandOutput("Unwrapped\nCRLF", Nullable!int.init));
+
+	// Live run_command with tool_call_update omitting name still tracks run_command,
+	// prefers structured rawOutput.exit_code over the text header, marks non-zero as error,
+	// and populates tool_result.
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_cmd_fail","name":"run_command","rawInput":{"CommandLine":"exit 13","WaitMsBeforeAsync":5000,"toolSummary":"Run"},"status":"in_progress","kind":"execute"}`));
+	auto cmdFailEvs = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_cmd_fail","status":"completed","rawOutput":{"output":"Command exited with code 7.\n\nNo output from the command.","exit_code":13},"content":[{"type":"content","content":{"type":"text","text":"Command exited with code 7.\n\nNo output from the command."}}]}`));
+	assert(cmdFailEvs.length == 2);
+	auto cmdFailComp = translatedEventAs!ItemCompletedEvent(cmdFailEvs[0].translated);
+	auto cmdFailRes = translatedEventAs!ItemResultEvent(cmdFailEvs[1].translated);
+	assert(cmdFailComp.is_error && cmdFailRes.is_error);
+	assert(cmdFailRes.content.json == `""`);
+	assert(cmdFailRes.tool_result.json == `{"exitCode":13}`);
+
+	// Live run_command with exit_code 0 is not an error and still strips wrapper when name is omitted.
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_cmd_ok","name":"run_command","rawInput":{"CommandLine":"echo hi","WaitMsBeforeAsync":5000,"toolSummary":"Run"},"status":"in_progress","kind":"execute"}`));
+	auto cmdOkEvs = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_cmd_ok","status":"completed","rawOutput":{"output":"Command exited with code 0.\n\nCommand output:\nhi\r\n","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"Command exited with code 0.\n\nCommand output:\nhi\r\n"}}]}`));
+	assert(cmdOkEvs.length == 2);
+	auto cmdOkComp = translatedEventAs!ItemCompletedEvent(cmdOkEvs[0].translated);
+	auto cmdOkRes = translatedEventAs!ItemResultEvent(cmdOkEvs[1].translated);
+	assert(!cmdOkComp.is_error && !cmdOkRes.is_error);
+	assert(cmdOkRes.content.json == `"hi\n"`);
+	assert(cmdOkRes.tool_result.json == `{"exitCode":0}`);
+
+	// Cross-turn daemon/background run_command survives flushOpenItems() and completes
+	// cleanly in a subsequent turn, while a duplicate terminal update still fails fast.
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_daemon","name":"run_command","rawInput":{"CommandLine":"sleep 4; printf daemon-result; exit 9","IsDaemon":true,"WaitMsBeforeAsync":100,"toolSummary":"Run"},"status":"in_progress","kind":"execute"}`));
+	tr.flushOpenItems();
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_next_turn","name":"run_command","rawInput":{"CommandLine":"printf second","WaitMsBeforeAsync":5000,"toolSummary":"Run"},"status":"in_progress","kind":"execute"}`));
+	auto daemonEvs = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_daemon","status":"completed","rawOutput":{"output":"Duration: 4s\nCommand exited with code 9.\n\nCommand output:\ndaemon-result","exit_code":9},"content":[{"type":"content","content":{"type":"text","text":"Duration: 4s\nCommand exited with code 9.\n\nCommand output:\ndaemon-result"}}]}`));
+	assert(daemonEvs.length == 2);
+	auto daemonComp = translatedEventAs!ItemCompletedEvent(daemonEvs[0].translated);
+	auto daemonRes = translatedEventAs!ItemResultEvent(daemonEvs[1].translated);
+	assert(daemonComp.item_id == "call_daemon" && daemonComp.is_error);
+	assert(daemonRes.item_id == "call_daemon" && daemonRes.is_error);
+	assert(daemonRes.content.json == `"daemon-result"`);
+	assert(daemonRes.tool_result.json == `{"exitCode":9}`);
+	assert(collectException(tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_daemon","status":"completed","rawOutput":"dup"}`))) !is null);
+	auto nextTurnEvs = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_next_turn","status":"completed","rawOutput":{"output":"Command exited with code 0.\n\nCommand output:\nsecond","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"Command exited with code 0.\n\nCommand output:\nsecond"}}]}`));
+	assert(nextTurnEvs.length == 2);
+	assert(translatedEventAs!ItemResultEvent(nextTurnEvs[1].translated).content.json == `"second"`);
+
+	// Replay of 1.5.23 run_command without structured rawOutput.exit_code falls back to text header.
+	auto replayCmd = new AgyUpdateTranslator(true);
+	auto replayCmdEvs = replayCmd.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"call_cmd_1523","name":"run_command","rawInput":{"CommandLine":"false"},"status":"completed","content":[{"type":"content","content":{"type":"text","text":"Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 2.\n\nCommand output:\nboom\r\n"}}]}`));
+	assert(replayCmdEvs.length == 3);
+	auto replayCmdComp = translatedEventAs!ItemCompletedEvent(replayCmdEvs[1].translated);
+	auto replayCmdRes = translatedEventAs!ItemResultEvent(replayCmdEvs[2].translated);
+	assert(replayCmdComp.is_error && replayCmdRes.is_error);
+	assert(replayCmdRes.content.json == `"boom\n"`);
+	assert(replayCmdRes.tool_result.json == `{"exitCode":2}`);
 }
 
 @("AgyUpdateTranslator records context window usage from usage_update")
@@ -2332,8 +2650,8 @@ PlanUsageReport parseAgyUsageReport(string json)
 			"Antigravity quota family omitted its name or buckets");
 		foreach (ref bucket; group.buckets)
 		{
-			enforce(bucket.id.length > 0 && bucket.reset_time.length > 0,
-				"Antigravity quota bucket omitted its ID or reset time");
+			enforce(bucket.id.length > 0,
+				"Antigravity quota bucket omitted its ID");
 			enforce(bucket.id !in seen, "Duplicate Antigravity quota bucket: " ~ bucket.id);
 			seen[bucket.id] = true;
 			enforce(bucket.window == "5h" || bucket.window == "weekly",
@@ -2347,7 +2665,7 @@ PlanUsageReport parseAgyUsageReport(string json)
 				measure: PlanUsageMeasure(PlanUsageMeasureKind.percent,
 					Nullable!double((1.0 - bucket.remaining_fraction) * 100.0)),
 				period: Nullable!Duration(weekly ? 7.days : 5.hours));
-			if (bucket.reset_time != "1970-01-01T00:00:00Z")
+			if (bucket.reset_time.length > 0)
 				row.resetsAt = SysTime.fromISOExtString(bucket.reset_time).toUnixTime!long;
 			report.rows ~= row;
 		}
@@ -2382,8 +2700,8 @@ unittest
 					{
 						"name": "Claude and GPT models",
 						"buckets": [
-							{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
-							{"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+							{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+							{"id": "3p-5h", "window": "5h", "remaining_fraction": 1}
 						]
 					}
 				]
@@ -2438,7 +2756,7 @@ unittest
 		assert(collectException(parseAgyUsageReport(json.toString)) !is null, "empty " ~ field);
 	}
 
-	foreach (field; ["id", "window", "remaining_fraction", "reset_time"])
+	foreach (field; ["id", "window", "remaining_fraction"])
 	{
 		auto json = parseJSON(sample);
 		json["command"]["data"]["groups"][0]["buckets"][0].object.remove(field);

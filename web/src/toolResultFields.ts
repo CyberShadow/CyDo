@@ -24,6 +24,7 @@ const knownResultFields: Record<string, Set<string>> = {
     // to the background (alongside backgroundTaskId).
     "timedOutAfterMs",
   ]),
+  "agy/run_command": new Set(["exitCode"]),
   "codex/commandExecution": new Set([
     "exitCode",
     "status",
