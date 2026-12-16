@@ -25,7 +25,7 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser, claudeHistoryError;
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
-import cydo.agent.contract : HistoryAccess;
+import cydo.agent.contract : HistoryAccess, ShutdownToolResultRepair;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
@@ -72,7 +72,7 @@ package(cydo) string normalizeClaudeEffort(string effort)
 	}
 }
 
-class ClaudeCodeAgent : Agent
+class ClaudeCodeAgent : ShutdownToolResultRepair
 {
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
 	{
@@ -1817,6 +1817,12 @@ class ClaudeCodeAgent : Agent
 		}
 	}
 
+	InterruptedToolCallRepair repairShutdownToolResult(string[] lines, string toolUseId,
+		lazy string resultText)
+	{
+		return repairShutdownToolResultImpl(lines, toolUseId, resultText);
+	}
+
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
 		string resultText)
 	{
@@ -2078,6 +2084,54 @@ private string interruptedToolCallStringAt(ref JSONValue value, string key)
 		return null;
 	auto field = value.object[key];
 	return field.type == JSONType.string ? field.str : null;
+}
+
+InterruptedToolCallRepair repairShutdownToolResultImpl(string[] lines, string toolUseId,
+	lazy string resultText)
+{
+	string[] rewritten;
+	JSONValue result;
+	foreach (i, line; lines)
+	{
+		JSONValue record;
+		try
+			record = parseJSON(line);
+		catch (Exception)
+			continue;
+
+		if (interruptedToolCallStringAt(record, "type") != "user"
+			|| !interruptedToolCallHasKey(record, "message"))
+			continue;
+		auto message = record.object["message"];
+		if (!interruptedToolCallHasKey(message, "content")
+			|| message.object["content"].type != JSONType.array)
+			continue;
+		bool changed;
+		foreach (ref block; message.object["content"].array)
+		{
+			if (interruptedToolCallStringAt(block, "type") != "tool_result"
+				|| interruptedToolCallStringAt(block, "tool_use_id") != toolUseId
+				|| interruptedToolCallStringAt(block, "content") != "Connection closed"
+				|| !interruptedToolCallHasKey(block, "is_error")
+				|| block.object["is_error"] != JSONValue(true))
+				continue;
+
+			if (rewritten is null)
+			{
+				result = JSONValue(resultText);
+				rewritten = lines.dup;
+			}
+			block.object["content"] = result;
+			block.object.remove("is_error");
+			changed = true;
+		}
+		if (changed)
+		{
+			record.object["toolUseResult"] = result;
+			rewritten[i] = record.toString();
+		}
+	}
+	return rewritten is null ? null : new InterruptedToolCallRepair(rewritten);
 }
 
 /// Repair the Claude JSONL records emitted after CyDo interrupts a successful

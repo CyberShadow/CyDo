@@ -955,6 +955,7 @@ class App
 				jsonlTracker.finalReconcileJsonlIfPresent(tid, resolution);
 			},
 			stopJsonlWatch: (int tid) => jsonlTracker.stopJsonlWatch(tid),
+			readPromptFile: &taskPrompts.readPromptFile,
 			broadcastHistoryOperations: (int tid) { outbox.schedule(tid); historyOperationsPublisher.schedule(tid); },
 			publishUndoTurnChange: &historyOperationsPublisher.publishUndoTurnChange,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
@@ -1110,13 +1111,12 @@ class App
 	{
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
+		taskSessionRunner.captureShutdownParkedCalls(workflowTools.snapshotParkedToolCalls());
 		historyLineage.close();
 		taskList.cancelBootstraps();
 		discoveryService.close();
 		derivedTextJobs.close();
-		foreach (ref task; tasks)
-			if (auto queue = task.processQueue)
-				queue.refuseWakesOnShutdown();
+		TaskSessionRunner.refuseTaskWakesOnShutdown(tasks);
 		taskSessionRunner.shutdownSessions();
 		{
 			import cydo.agent.drivers.codex : CodexAgent;

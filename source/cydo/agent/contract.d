@@ -439,6 +439,13 @@ interface NativeSessionMetadataAgent : Agent
 	Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch);
 }
 
+/// Repair a shutdown rejection for an accepted, parked tool call by native ID.
+interface ShutdownToolResultRepair : Agent
+{
+	InterruptedToolCallRepair repairShutdownToolResult(string[] lines, string toolUseId,
+		lazy string resultText);
+}
+
 interface DriverServedHistoryAgent : Agent
 {
 	/// Reject with the detail to display when history is unavailable.

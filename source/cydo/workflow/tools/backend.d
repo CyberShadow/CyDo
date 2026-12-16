@@ -65,7 +65,7 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
-import cydo.workflow.tools.live_calls : LiveToolCalls;
+import cydo.workflow.tools.live_calls : LiveToolCall, LiveToolCalls;
 import cydo.workflow.tools.agent_dialogs : AgentDialogs;
 version (unittest) import cydo.workflow.tools.live_calls : LiveToolCallsHost;
 
@@ -384,10 +384,23 @@ private:
 	struct Carrier
 	{
 		ToolCallEnricher call;
+		string nativeItemId;
 		Nullable!CarrierWait shown;
 		Promise!MailboxEvent waiter;
 	}
 	Carrier[][int] carriers_;
+
+	public string[][int] snapshotParkedToolCalls()
+	{
+		string[][int] snapshot;
+		foreach (tid, carriers; carriers_)
+			foreach (ref carrier; carriers)
+				if (carrier.nativeItemId.length
+					&& host_.liveToolCalls.admittedCall(tid, carrier.nativeItemId) is carrier.call)
+					snapshot[tid] ~= carrier.nativeItemId;
+		return snapshot;
+	}
+
 	CarrierWait[int] shownTaskWait_;
 	Mailbox[int] mailboxes_;
 	package(cydo) ref Mailbox mailbox(int tid)
@@ -3224,7 +3237,8 @@ private:
 				{
 					if (!registered)
 					{
-						carriers_[tid] ~= Carrier(call);
+						auto liveCall = cast(LiveToolCall) call;
+						carriers_[tid] ~= Carrier(call, liveCall is null ? null : liveCall.nativeItemId);
 						registered = true;
 						publishTaskWaiting(tid);
 					}
@@ -15368,5 +15382,110 @@ unittest
 				assert(persistedAttention == [true]);
 			}
 		});
+	}
+}
+
+@("Shutdown snapshots include Task calls only while admitted and parked on a registered batch")
+unittest
+{
+	auto scratch = TestDir("shutdown-task-carrier");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	fixture.tasks[1].turns.observeTurn();
+	auto backend = fixture.makeBackend();
+	auto liveCalls = backend.host_.liveToolCalls;
+	liveCalls.openTask(1);
+	auto cancellation = new ToolCallCancellation;
+	auto call = liveCalls.register(1, "toolu_task", cancellation);
+	liveCalls.register(1, "toolu_non_carrier", new ToolCallCancellation);
+	auto child = prepareTestTask(backend.handleCreateTask(
+		"1", call, 0, "child", "child", "do the work"))();
+	assert(backend.snapshotParkedToolCalls().length == 0);
+
+	McpResult[] replies;
+	backend.registerBatchAndAwait("1", call, [child], cancellation)
+		.then((McpResult result) { replies ~= result; }).ignoreResult();
+	drainNextTicks();
+	auto snapshot = backend.snapshotParkedToolCalls();
+	assert(snapshot == [1: ["toolu_task"]]);
+
+	cancellation.cancel();
+	drainNextTicks();
+	assert(backend.snapshotParkedToolCalls().length == 0,
+		"Shutdown snapshot included a cancelled Task call");
+	assert(backend.mailbox(1).hasWaiter && replies.length == 0);
+	assert(backend.pendingBatchParent(child.childTid) == 1);
+
+	fixture.tasks[child.childTid].resultText = "done";
+	assert(backend.finalizeCompletedSubTask(child.childTid));
+	drainNextTicks();
+	assert(backend.snapshotParkedToolCalls().length == 0);
+	assert(snapshot == [1: ["toolu_task"]]);
+}
+
+@("Shutdown snapshots group parked Ask and Request calls by caller")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto scratch = TestDir("shutdown-question-carriers");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	fixture.tasks[1].turns.observeTurn();
+	fixture.tasks[2].turns.observeTurn();
+	fixture.tasks[3] = TaskData(3, "local", fixture.projectPath);
+	fixture.tasks[3].status = TaskStatus.active;
+	fixture.tasks[3].firstSubmissionAccepted = true;
+	fixture.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	fixture.integratorTid = 3;
+	auto backend = fixture.makeBackend();
+	auto liveCalls = backend.host_.liveToolCalls;
+	liveCalls.openTask(1);
+	auto askCancellation = new ToolCallCancellation;
+	auto ask = liveCalls.register(1, "toolu_ask", askCancellation);
+	backend.handleAsk("1", ask, "first", 2, askCancellation).ignoreResult();
+	drainNextTicks();
+	assert(backend.snapshotParkedToolCalls() == [1: ["toolu_ask"]]);
+
+	auto requestCancellation = new ToolCallCancellation;
+	auto request = liveCalls.register(1, "toolu_request", requestCancellation);
+	backend.handleRequest("1", request, "integrator", "second", requestCancellation).ignoreResult();
+	drainNextTicks();
+	assert(backend.snapshotParkedToolCalls() == [1: ["toolu_ask", "toolu_request"]]);
+}
+
+@("Shutdown snapshots include Answer only while it is parked")
+unittest
+{
+	foreach (parked; [false, true])
+	{
+		auto scratch = TestDir("shutdown-answer-carrier");
+		auto fixture = new BatchInvariantFixture(scratch.path);
+		fixture.tasks[1].turns.observeTurn();
+		fixture.tasks[2].turns.observeTurn();
+		fixture.tasks[3] = TaskData(3, "local", fixture.projectPath);
+		fixture.tasks[3].status = TaskStatus.active;
+		auto backend = fixture.makeBackend();
+		if (parked)
+			fixture.createHeldBatch(backend, 2, [3]);
+		auto liveCalls = backend.host_.liveToolCalls;
+		liveCalls.openTask(1);
+		liveCalls.openTask(2);
+		auto askCancellation = new ToolCallCancellation;
+		auto ask = liveCalls.register(1, "toolu_ask", askCancellation);
+		backend.handleAsk("1", ask, "question", 2, askCancellation).ignoreResult();
+
+		McpResult presented;
+		backend.awaitEvent(2, new RecordingEnricher)
+			.then((McpResult result) { presented = result; }).ignoreResult();
+		drainNextTicks();
+		auto qid = parseMailboxIncomingEvent!QuestionResult(presented).qid;
+
+		auto answer = liveCalls.register(2, "toolu_answer", new ToolCallCancellation);
+		backend.handleAnswer("2", answer, qid, "reply").ignoreResult();
+		drainNextTicks();
+		auto snapshot = backend.snapshotParkedToolCalls();
+		if (parked)
+			assert(snapshot == [2: ["toolu_answer"]]);
+		else
+			assert(snapshot.length == 0);
 	}
 }

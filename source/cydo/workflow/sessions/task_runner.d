@@ -52,7 +52,7 @@ import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
-import cydo.agent.contract : ResourceDiscovery, TaskResource;
+import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
 import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -622,6 +622,7 @@ struct TaskSessionRunnerHost
 	bool delegate(int tid, AgentSession target) breakWaitCycles;
 	void delegate(int tid, string title) nativeTitleObserved;
 	bool delegate() shuttingDown;
+	string delegate(string relativePath, string projectPath, string[string] vars) readPromptFile;
 	TaskTypeCatalog taskTypeCatalog;
 }
 
@@ -819,6 +820,7 @@ class TaskSessionRunner
 
 	version (unittest) package(cydo) void delegate(int, TranslatedEvent) outputEnteredForTest;
 	package(cydo) TaskSessionRunnerHost host_;
+	private string[][int] shutdownParkedCalls_;
 	package(cydo) struct SessionBinding
 	{
 		AgentSession session;
@@ -2364,6 +2366,18 @@ public:
 		}
 	}
 
+	void captureShutdownParkedCalls(string[][int] calls)
+	{
+		shutdownParkedCalls_ = calls;
+	}
+
+	static void refuseTaskWakesOnShutdown(ref TaskData[int] tasks)
+	{
+		foreach (ref task; tasks)
+			if (auto queue = task.processQueue)
+				queue.refuseWakesOnShutdown();
+	}
+
 	void shutdownSessions()
 	{
 		NativeHistorySourceOperation[] operationSnapshot;
@@ -3849,6 +3863,8 @@ public:
 				if (current !is null)
 					reconcileExitHistory();
 				host_.stopJsonlWatch(tid);
+				if (current !is null)
+					repairShutdownToolResultsOnExit(tid, current);
 				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 				if (current !is null)
 				{
@@ -4650,6 +4666,56 @@ private:
 		return currentOnYieldDef(td) !is null;
 	}
 
+	private LiveHistoryBinding* historyRepairBinding(int tid)
+	{
+		// Must run while the live binding still exists (before it is removed
+		// below): the repair needs the exact agent/profile/cwd this session
+		// was launched with, not a freshly re-resolved one.
+		auto binding = tid in liveHistoryBindings_;
+		if (binding is null || binding.sessionId.length == 0)
+			return null;
+		// In-conversation correction belongs to the session. Driver-served
+		// history also has no file for CyDo to repair.
+		if (cast(AbortedToolCallCorrection) binding.owner !is null
+			|| HistoryAccess.driverServingHistory(binding.agent) !is null)
+			return null;
+		return binding;
+	}
+
+	private void repairShutdownToolResultsOnExit(int tid, TaskData* current)
+	{
+		auto binding = historyRepairBinding(tid);
+		if (binding is null)
+			return;
+		auto repair = cast(ShutdownToolResultRepair) binding.agent;
+		if (repair is null)
+			return;
+		auto toolUseIds = shutdownParkedCalls_.get(tid, null);
+		if (toolUseIds.length == 0)
+			return;
+
+		repairInterruptedToolCallFile(
+			binding.agent.historyPath(binding.sessionId, binding.profile), (string[] lines) {
+				Nullable!string resultText;
+				string loadResultText()
+				{
+					if (resultText.isNull)
+						resultText = host_.readPromptFile("prompts/shutdown_interrupted_call.md",
+							current.projectPath, null);
+					return resultText.get;
+				}
+
+				InterruptedToolCallRepair repaired;
+				foreach (toolUseId; toolUseIds)
+					if (auto next = repair.repairShutdownToolResult(lines, toolUseId, loadResultText()))
+					{
+						repaired = next;
+						lines = repaired.lines;
+					}
+				return repaired;
+			}, () => host_.forgetClaudePromptVerdict(tid));
+	}
+
 	private void repairInterruptedContinuationOnExit(int tid, TaskData* current,
 		bool cleanExit)
 	{
@@ -4657,16 +4723,8 @@ private:
 		if (!current.firstSubmissionAccepted || !cleanExit || pc is null || pc.resultText.length == 0)
 			return;
 
-		// Must run while the live binding still exists (before it is removed
-		// below): the repair needs the exact agent/profile/cwd this session
-		// was launched with, not a freshly re-resolved one.
-		auto binding = tid in liveHistoryBindings_;
-		if (binding is null || (*binding).sessionId.length == 0)
-			return;
-		// In-conversation correction belongs to the session. Driver-served
-		// history also has no file for CyDo to repair.
-		if (cast(AbortedToolCallCorrection) (*binding).owner !is null
-			|| HistoryAccess.driverServingHistory((*binding).agent) !is null)
+		auto binding = historyRepairBinding(tid);
+		if (binding is null)
 			return;
 
 		string toolName;
@@ -4684,9 +4742,9 @@ private:
 		}
 
 		repairInterruptedToolCallFile(
-			(*binding).agent.historyPath((*binding).sessionId, (*binding).profile),
-			&(*binding).agent.repairInterruptedToolCall, toolName, pc.resultText, () {
-				if ((*binding).agent.driver == AgentDriver.claude)
+			binding.agent.historyPath(binding.sessionId, binding.profile),
+			&binding.agent.repairInterruptedToolCall, toolName, pc.resultText, () {
+				if (binding.agent.driver == AgentDriver.claude)
 					host_.forgetClaudePromptVerdict(tid);
 			});
 	}

@@ -355,6 +355,15 @@ private string editJsonlMessageContent(string content, string targetId,
 	return matched.length ? output : null;
 }
 
+string repairInterruptedToolCallFile(lazy string resolvePath,
+	InterruptedToolCallRepair delegate(string[] lines, string toolName,
+		string resultText) repairFn,
+	string toolName, string resultText, void delegate() beforeRewrite)
+{
+	return repairInterruptedToolCallFile(resolvePath,
+		lines => repairFn(lines, toolName, resultText), beforeRewrite);
+}
+
 /// Apply a driver's interrupted-tool-call repair to an on-disk session file.
 ///
 /// This is deliberately best-effort: Claude 2.1.220 and Codex 0.144.1 own
@@ -363,23 +372,22 @@ private string editJsonlMessageContent(string content, string targetId,
 /// fail, but no-match and exception logging keeps that degradation visible.
 /// Returns the removed native interruption UUID only after the file was
 /// successfully rewritten. Every no-match or I/O failure returns null.
-string repairInterruptedToolCallFile(string jsonlPath,
-	InterruptedToolCallRepair delegate(string[] lines, string toolName,
-		string resultText) repairFn,
-	string toolName, string resultText, void delegate() beforeRewrite)
+string repairInterruptedToolCallFile(lazy string resolvePath,
+	InterruptedToolCallRepair delegate(string[] lines) repairFn, void delegate() beforeRewrite)
 {
 	import std.array : array, join;
 	import std.file : exists, write;
 	import std.logger : infof, warningf;
+	string jsonlPath;
 	try
 	{
+		jsonlPath = resolvePath;
 		if (jsonlPath.length == 0 || !exists(jsonlPath))
 			return null;
 
 		string tail;
 		auto prefix = readCompleteJsonl(jsonlPath, tail);
-		auto repaired = repairFn(prefix.jsonlRows.array,
-			toolName, resultText);
+		auto repaired = repairFn(prefix.jsonlRows.array);
 		if (repaired is null)
 		{
 			infof("Interrupted tool-call repair did not match %s", jsonlPath);

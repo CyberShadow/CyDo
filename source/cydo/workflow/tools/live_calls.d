@@ -129,6 +129,7 @@ final class LiveToolCall : ToolCallEnricher
 		cancellation_ = cancellation;
 	}
 
+	@property string nativeItemId() const { return itemId_; }
 	@property bool admitted() const { return session_ !is null; }
 
 	void enrich(CydoItemEnrichedEvent enrichment)
