@@ -658,11 +658,12 @@ class ClaudeCodeAgent : Agent
 		assert(agent.historyPath(idB, profile) == fresh);
 	}
 
-	/// Rule E (task 42281): prompts, queue operations, terminal rows and a
-	/// different root assistant ID end an open API message. Its stop precedes
-	/// the ending row's events. Inside rows do not render relative to the open
-	/// assistant; same-ID root assistant rows extend it.
-	package(cydo) enum HistoryRowKind { inside, assistant, prompt, enqueue, end, detachedSidechain, attachment }
+	/// Rule E (task 42281, revised in task 67412 plan v2): prompts,
+	/// terminal rows and a different root assistant ID end an open API
+	/// message. Queue rows end indexed persisted messages and live messages.
+	/// Legacy CLIs wrote unindexed blocks as they finished, so queue rows
+	/// can occur between members of the same message.
+	package(cydo) enum HistoryRowKind { inside, assistant, prompt, enqueue, queue, end, detachedSidechain, attachment }
 
 
 	package(cydo) struct HistoryRow
@@ -746,8 +747,12 @@ class ClaudeCodeAgent : Agent
 
 	private static bool endsHistoryMessage(HistoryRowKind kind)
 	{
-		return kind == HistoryRowKind.prompt || kind == HistoryRowKind.end
-			|| kind == HistoryRowKind.enqueue;
+		return kind == HistoryRowKind.prompt || kind == HistoryRowKind.end;
+	}
+
+	package(cydo) static bool isHistoryQueueRow(HistoryRowKind kind)
+	{
+		return kind == HistoryRowKind.enqueue || kind == HistoryRowKind.queue;
 	}
 
 	package(cydo) static string transcriptUuid(JSONFragment field)
@@ -1127,7 +1132,7 @@ class ClaudeCodeAgent : Agent
 			auto isApiErrorMessageSnakeCase = readHistoryField!bool(wire.is_api_error_message);
 			row.boundaryDecoded = true;
 			if (isQueueOperationType(row.type))
-				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
+				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.queue;
 			// A subagent's own transcript is a sidechain that replays as a root.
 			else if (!subagentRoot && row.isSidechain && row.parent_tool_use_id.length == 0)
 				row.kind = HistoryRowKind.detachedSidechain;
@@ -1296,13 +1301,14 @@ class ClaudeCodeAgent : Agent
 	{
 		private string openId;
 		private OwnedStringSet seen;
+		private bool openIndexed;
 
 		bool continues(string id) const
 		{
 			return openId.length > 0 && id == openId;
 		}
 
-		bool observe(string id, int line)
+		bool observe(string id, int line, bool indexed)
 		{
 			if (continues(id))
 				return true;
@@ -1310,12 +1316,19 @@ class ClaudeCodeAgent : Agent
 				throw new ClaudeHistoryError("Claude API message records must be contiguous among boundaries",
 					line, "message.id");
 			openId = seen.insertNew(id);
+			openIndexed = indexed;
 			return false;
+		}
+
+		bool endsAt(HistoryRowKind kind) const
+		{
+			return endsHistoryMessage(kind) || (openIndexed && isHistoryQueueRow(kind));
 		}
 
 		void close()
 		{
 			openId = null;
+			openIndexed = false;
 		}
 	}
 
@@ -1337,10 +1350,10 @@ class ClaudeCodeAgent : Agent
 			auto projection = projectClaudeHistoryEvent(line, row, 0);
 			if (!emitsHistoryMessage(row, projection, lineNum))
 				return false;
-			messages.observe(row.messageId, lineNum);
+			messages.observe(row.messageId, lineNum, row.apiBlockIndex >= 0 || row.joinedApiReply);
 			return true;
 		}
-		if (endsHistoryMessage(row.kind))
+		if (messages.endsAt(row.kind))
 			messages.close();
 		return false;
 	}
@@ -1392,7 +1405,7 @@ class ClaudeCodeAgent : Agent
 				assert(items.length % 2 == 0);
 				auto firstLine = continuation ? pendingHistoryMessage_.firstLine : lineNum;
 				TranslatedEvent[] previous;
-				if (!messages.observe(row.messageId, lineNum))
+				if (!messages.observe(row.messageId, lineNum, row.apiBlockIndex >= 0 || row.joinedApiReply))
 					previous = finishPendingHistoryMessage();
 				auto stop = events[$ - 1];
 				stop.sourceLine = lineNum;
@@ -1400,7 +1413,7 @@ class ClaudeCodeAgent : Agent
 				return previous ~ items ~ context;
 			}
 
-			if (endsHistoryMessage(kind))
+			if (messages.endsAt(kind))
 			{
 				messages.close();
 				return finishPendingHistoryMessage() ~ events ~ context;
@@ -1505,8 +1518,7 @@ class ClaudeCodeAgent : Agent
 	}
 
 	package(cydo) void visitPersistedHistoryRows(string content, int lineOffset,
-		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
-		scope void delegate() endMessage = null)
+		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary)
 	{
 		import cydo.foundation.text.jsonl : jsonlRows;
 
@@ -1515,38 +1527,34 @@ class ClaudeCodeAgent : Agent
 		{
 			lineNum++;
 			auto row = parseHistoryRow(line);
-			visitPersistedHistoryRow(row, lineNum, visitBoundary, endMessage);
+			visitPersistedHistoryRow(row, lineNum, visitBoundary);
 		}
 	}
 
 	package(cydo) void visitPersistedHistoryRows(const(string)[] rows, int firstLine,
 		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
-		scope void delegate() endMessage = null, const(int)[] physicalLines = null)
+		const(int)[] physicalLines = null)
 	{
 		foreach (i, row; rows)
 		{
 			auto line = physicalLines.length > 0 ? physicalLines[i]
 				: firstLine == 0 ? 0 : firstLine + cast(int) i;
 			auto probe = parseHistoryRow(row);
-			visitPersistedHistoryRow(probe, line, visitBoundary, endMessage);
+			visitPersistedHistoryRow(probe, line, visitBoundary);
 		}
 	}
 
 	package(cydo) void visitPersistedHistoryRows(const(ClassifiedRow)[] rows,
-		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
-		scope void delegate() endMessage = null)
+		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary)
 	{
 		foreach (ref row; rows)
-			visitPersistedHistoryRow(row.probe, row.line, visitBoundary, endMessage);
+			visitPersistedHistoryRow(row.probe, row.line, visitBoundary);
 	}
 
 	package(cydo) static void visitPersistedHistoryRow(const ref HistoryRow row, int lineNum,
-		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
-		scope void delegate() endMessage)
+		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary)
 	{
 		auto kind = row.kind;
-		if (endMessage !is null && endsHistoryMessage(kind))
-			endMessage();
 		auto boundary = historyBoundary(row, kind, lineNum);
 		if (!boundary.isNull)
 		{
@@ -3780,7 +3788,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		{
 			auto row = ClaudeCodeAgent.parseHistoryRow(rawLine, true);
 			auto kind = row.kind;
-			if (ClaudeCodeAgent.endsHistoryMessage(kind)
+			if (ClaudeCodeAgent.endsHistoryMessage(kind) || ClaudeCodeAgent.isHistoryQueueRow(kind)
 				|| (kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.messageId != completeMessage_.id))
 				stopCompleteMessage();
 		}
@@ -12961,6 +12969,67 @@ unittest
 	assertThrown!ClaudeHistoryError(replay.translateHistoryLine(rows[10], 3));
 }
 
+@("Claude replay keeps an unindexed message open across queue rows")
+unittest
+{
+	@JSONPartial static struct Event
+	{
+		string type;
+		@JSONOptional string uuid;
+	}
+
+	enum text = `{"type":"assistant","uuid":"head","message":{"id":"X","content":[{"type":"text","text":"first"}]}}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"queued"}`;
+	enum remove = `{"type":"queue-operation","operation":"remove"}`;
+	enum popAll = `{"type":"queue/operation","operation":"popAll","content":"queued"}`;
+	enum progress = `{"type":"progress","uuid":"progress","parentUuid":"head","data":{"type":"bash_progress"}}`;
+	enum tool = `{"type":"assistant","uuid":"tool","parentUuid":"head","message":{"id":"X","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}]}}`;
+	enum toolAfterProgress = `{"type":"assistant","uuid":"tool","parentUuid":"progress","message":{"id":"X","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}]}}`;
+	enum result = `{"type":"user","uuid":"result","parentUuid":"tool","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`;
+	enum next = `{"type":"assistant","uuid":"next","parentUuid":"result","message":{"id":"Y","content":[{"type":"text","text":"next"}]}}`;
+
+	auto agent = new ClaudeCodeAgent();
+	foreach (rows; [[text, enqueue, tool, remove, result, next],
+		[text, progress, enqueue, toolAfterProgress, remove, result, next],
+		[text, enqueue, tool, popAll, result, next]])
+	{
+		auto replay = agent.createHistoryReplay();
+		foreach (i, row; rows)
+		{
+			auto line = cast(int) i + 1;
+			int[] stops;
+			foreach (entry; replay.translateHistoryLine(row, line))
+			{
+				auto event = jsonParse!Event(entry.translated);
+				if (event.type == "turn/stop")
+				{
+					assert(event.uuid == "X");
+					stops ~= entry.sourceLine;
+				}
+			}
+			assert(stops == (row == next ? [line - 3] : null), row);
+		}
+	}
+}
+
+@("Claude replay rejects an unindexed message that reappears after a queue row and a prompt")
+unittest
+{
+	import std.exception : collectException;
+
+	auto replay = (new ClaudeCodeAgent()).createHistoryReplay();
+	replay.translateHistoryLine(
+		`{"type":"assistant","uuid":"head","message":{"id":"X","content":[{"type":"text","text":"first"}]}}`, 1);
+	auto queued = replay.translateHistoryLine(
+		`{"type":"queue-operation","operation":"enqueue","content":"queued"}`, 2);
+	assert(queued.length == 0, "enqueue must leave the unindexed message open");
+	replay.translateHistoryLine(
+		`{"type":"user","uuid":"prompt","parentUuid":"head","message":{"content":"new prompt"}}`, 3);
+	auto error = collectException!ClaudeHistoryError(replay.translateHistoryLine(
+		`{"type":"assistant","uuid":"tail","parentUuid":"prompt","message":{"id":"X","content":[{"type":"text","text":"repeated"}]}}`, 4));
+	assert(error !is null && error.field == "message.id" && error.physicalLine.get == 4);
+}
+
 @("Claude interrupted replies agree live and on replay")
 unittest
 {
@@ -13504,7 +13573,7 @@ unittest
 			auto row = ClaudeCodeAgent.parseHistoryRow(
 				`{"type":` ~ toJson(type) ~ `,"operation":` ~ toJson(operation) ~ "}");
 			assert(row.kind == (operation == "enqueue"
-				? ClaudeCodeAgent.HistoryRowKind.enqueue : ClaudeCodeAgent.HistoryRowKind.end));
+				? ClaudeCodeAgent.HistoryRowKind.enqueue : ClaudeCodeAgent.HistoryRowKind.queue));
 		}
 	}
 }
@@ -14364,7 +14433,7 @@ unittest
 	auto buffer = "xxmessage-1yy".idup;
 	auto id = buffer[2 .. $ - 2];
 	ClaudeCodeAgent.HistoryMessageSequence messages;
-	assert(!messages.observe(id, 1));
+	assert(!messages.observe(id, 1, false));
 	assert(messages.continues(id));
 	assertDetachedSlices(messages, cast(const(void)[]) buffer);
 	messages.close();

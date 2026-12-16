@@ -1027,7 +1027,7 @@ struct JsonlTracker
 						rebuild.retained |= (row in rebuild.previousRows) !is null;
 						if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn)
 							absorbClaudeMember(*candidate, firstBlockIndex, lastBlockIndex, joined, boundary.sourceLine);
-					}, null);
+					});
 			}
 		}
 		catch (ClaudeHistoryError error)
@@ -1542,6 +1542,12 @@ struct JsonlTracker
 		{
 			PersistedBoundaryCandidate candidate;
 			bool hasBoundary, continuation;
+			if (feed.messages.endsAt(input.probe.kind))
+			{
+				// A persisted span can close before all live blocks are present.
+				feed.messages.close();
+				boundaryState[tid].liveMessageAnchor = null;
+			}
 			ClaudeCodeAgent.visitPersistedHistoryRow(input.probe, input.line,
 				(boundary, firstBlockIndex, lastBlockIndex, joinedApiReply) {
 					if (boundary.kind == PersistedHistoryBoundaryKind.provisional_user)
@@ -1551,7 +1557,8 @@ struct JsonlTracker
 					hasBoundary = true;
 					if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn)
 					{
-						continuation = feed.messages.observe(boundary.anchor, boundary.sourceLine);
+						continuation = feed.messages.observe(boundary.anchor, boundary.sourceLine,
+							firstBlockIndex >= 0 || joinedApiReply);
 						if (!delivered)
 							return;
 						auto state = &boundaryState[tid];
@@ -1576,11 +1583,6 @@ struct JsonlTracker
 						absorbClaudeMember(candidate, firstBlockIndex, lastBlockIndex,
 							joinedApiReply, boundary.sourceLine);
 					}
-				},
-				() {
-					// A persisted span can close before all live blocks are present.
-					feed.messages.close();
-					boundaryState[tid].liveMessageAnchor = null;
 				});
 			if (!admitClaudeIdentityRow(tid, input, delivered))
 				return false;
@@ -3089,6 +3091,73 @@ unittest
 			? "Claude API message records must be contiguous among boundaries [field message.id]"
 			: "Claude API message records must be contiguous among boundaries [line 3, field message.id]"]);
 	}
+}
+
+version (unittest)
+private string[] trackLegacyClaudeQueueRows(bool interrupted)
+{
+	import std.array : join;
+	import std.file : write;
+
+	enum first = `{"type":"assistant","uuid":"head","message":{"id":"X","content":[{"type":"text","text":"first"}]}}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"queued"}`;
+	enum prompt = `{"type":"user","uuid":"prompt","parentUuid":"head","message":{"content":"new prompt"}}`;
+	enum repeated = `{"type":"assistant","uuid":"tail","parentUuid":"prompt","message":{"id":"X","content":[{"type":"text","text":"repeated"}]}}`;
+	enum tool = `{"type":"assistant","uuid":"tool","parentUuid":"head","message":{"id":"X","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}]}}`;
+	enum remove = `{"type":"queue-operation","operation":"remove"}`;
+	enum result = `{"type":"user","uuid":"result","parentUuid":"tool","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`;
+	auto rows = interrupted ? [first, enqueue, prompt, repeated] : [first, enqueue, tool, remove, result];
+	auto content = rows.join("\n") ~ "\n";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+
+	enum Delivery { attach, mirror, disk }
+	string[] diagnostics;
+	foreach (delivery; [Delivery.attach, Delivery.mirror, Delivery.disk])
+	{
+		auto attaching = delivery == Delivery.attach;
+		write(path, attaching ? content : "");
+		auto task = TaskData(1, "", "");
+		task.history.reset(attaching ? Watermark.atBytes(content.length) : Watermark.none());
+		auto agent = new ClaudeCodeAgent;
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, agent);
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+		tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+		startTestClaudeFeed(tracker, 1, path);
+		if (attaching)
+			continue;
+
+		write(path, content);
+		if (delivery == Delivery.mirror)
+			tracker.ingestMirrorRows(1, rows);
+		else
+			tracker.finalReconcileJsonlIfPresent(1);
+	}
+	return diagnostics;
+}
+
+@("Claude tracker attaches a legacy transcript with a queue row inside a message")
+unittest
+{
+	import std.array : join;
+
+	auto diagnostics = trackLegacyClaudeQueueRows(false);
+	assert(diagnostics.length == 0, diagnostics.join("\n"));
+}
+
+@("Claude tracker rejects a legacy message that reappears after a queue row and a prompt")
+unittest
+{
+	enum detail = "Claude API message records must be contiguous among boundaries";
+	assert(trackLegacyClaudeQueueRows(true) == [
+		detail ~ " [line 4, field message.id]",
+		detail ~ " [field message.id]",
+		detail ~ " [line 4, field message.id]",
+	]);
 }
 
 @("Claude tracker freezes the rejected task history generation")

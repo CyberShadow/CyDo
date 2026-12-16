@@ -2913,6 +2913,91 @@ unittest
 		== HistoryOperationMechanism.jsonl);
 }
 
+@("Claude file history replays a queued prompt inside a legacy assistant message")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "legacy.jsonl");
+	auto content = [
+		`{"type":"assistant","uuid":"head","message":{"id":"X","content":[{"type":"text","text":"first"}]}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"queued"}`,
+		`{"type":"assistant","uuid":"tool","parentUuid":"head","message":{"id":"X","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}]}}`,
+		`{"type":"queue-operation","operation":"remove"}`,
+		`{"type":"user","uuid":"result","parentUuid":"tool","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`,
+	].join("\n") ~ "\n";
+	write(path, content);
+
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentName = "claude";
+	task.agentSessionId = "legacy";
+	task.history.reset(Watermark.atBytes(content.length));
+
+	auto agent = new ClaudeCodeAgent();
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId, path);
+	auto host = HistoryEventPipelineHost(
+		getTask: (int id) => id == tid ? &task : null,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		broadcastHistoryOperations: (int) {},
+		makeTaskDiagnosticEventJson: delegate string(string subject, string body) {
+			assert(0, subject ~ " " ~ body);
+		},
+	);
+	auto pipeline = new HistoryEventPipeline(host);
+	pipeline.ensureHistoryLoaded(tid);
+	assert(task.history.isLoaded);
+
+	@JSONPartial static struct Event
+	{
+		string type;
+		@JSONOptional string item_type;
+		@JSONOptional string uuid;
+	}
+	string[] order;
+	int assistantRow = -1;
+	foreach (i, ref const(Data) entry; task.history)
+	{
+		auto json = parseRawTaskEnvelope(cast(string) entry.toGC()).event;
+		auto event = jsonParse!Event(json);
+		if (event.type == "item/started" && event.item_type == "text")
+		{
+			assistantRow = cast(int) i;
+			order ~= "text";
+		}
+		if (event.type == "item/started" && event.uuid == "enqueue-2")
+		{
+			assert(jsonParse!ItemStartedEvent(json).pending);
+			assert(assistantRow >= 0 && task.history.rowBaseAt(i) == assistantRow);
+			order ~= "enqueue";
+		}
+		if (event.type == "item/started" && event.item_type == "tool_use")
+			order ~= "tool";
+		if (event.type == "user_message/consumed")
+		{
+			auto confirmation = jsonParse!UserMessageConsumedEvent(json);
+			assert(confirmation.uuid == "enqueue-2" && confirmation.consumed_as == "removed");
+			order ~= "removed";
+		}
+		if (event.type == "item/result")
+			order ~= "result";
+		if (event.type == "turn/stop" && event.uuid == "X")
+			order ~= "stop";
+	}
+	assert(order == ["text", "enqueue", "tool", "removed", "result", "stop"]);
+
+	HistorySnapshotBoundary message;
+	auto snapshot = pipeline.readHistorySnapshot(tid, access);
+	assert(snapshot.find("X", message));
+	assert(message.firstLine == 1 && message.lastLine == 3);
+}
+
 @("Claude replay preserves source lines and stops before the next prompt")
 unittest
 {
@@ -2949,9 +3034,9 @@ unittest
 
 	auto enqueueLine = `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-06-11T06:00:00Z","sessionId":"S","content":"queued steering"}`;
 	auto assistantLine =
-		`{"type":"assistant","uuid":"record-1","message":{"id":"msg-1","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"true"}}],"model":"claude-3-5-sonnet-20241022","usage":{"input_tokens":1,"output_tokens":1}}}`;
+		`{"type":"assistant","uuid":"record-1","apiBlockIndex":0,"message":{"id":"msg-1","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"true"}}],"model":"claude-3-5-sonnet-20241022","usage":{"input_tokens":1,"output_tokens":1}}}`;
 	auto toolResultLine = `{"type":"user","uuid":"result-1","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`;
-	auto lastAssistantLine = `{"type":"assistant","uuid":"record-2","message":{"id":"msg-1","content":[{"type":"tool_use","id":"tool-2","name":"Write","input":{"type":"queue-operation","nested":{"type":"user"}}}],"model":"claude-3-5-sonnet-20241022","usage":{"input_tokens":1,"output_tokens":1}}}`;
+	auto lastAssistantLine = `{"type":"assistant","uuid":"record-2","apiBlockIndex":1,"message":{"id":"msg-1","content":[{"type":"tool_use","id":"tool-2","name":"Write","input":{"type":"queue-operation","nested":{"type":"user"}}}],"model":"claude-3-5-sonnet-20241022","usage":{"input_tokens":1,"output_tokens":1}}}`;
 	string[] replayMismatches;
 	auto extracted = agent.extractPersistedHistoryBoundaries(lastAssistantLine, 4);
 	if (extracted.length != 1 || extracted[0].kind != PersistedHistoryBoundaryKind.agent_turn
@@ -3020,7 +3105,7 @@ unittest
 	enum firstPrompt = `{"type":"user","uuid":"prompt-1","message":{"content":"first prompt"}}`;
 	enum secondPromptUuid = "10000000-0000-4000-8000-000000000020";
 	enum secondPrompt = `{"type":"user","uuid":"` ~ secondPromptUuid ~ `","message":{"content":"second prompt"}}`;
-	enum secondReply = `{"type":"assistant","uuid":"record-3","message":{"id":"msg-2","content":[{"type":"text","text":"second reply"}]}}`;
+	enum secondReply = `{"type":"assistant","uuid":"record-3","apiBlockIndex":0,"message":{"id":"msg-2","content":[{"type":"text","text":"second reply"}]}}`;
 	foreach (queued; [false, true])
 	{
 		auto rows = [firstPrompt, assistantLine, toolResultLine, lastAssistantLine];
