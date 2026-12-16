@@ -1,0 +1,243 @@
+From be043da6611bd9f979a6edfd0ecd50630286dcc4 Mon Sep 17 00:00:00 2001
+From: Vladimir Panteleev <git@cy.md>
+Date: Sun, 6 Dec 2026 10:18:28 +0000
+Subject: [PATCH 8/8] std.process: add Config.newSession
+
+Let callers create a new POSIX session without a pre-exec hook so
+eligible Linux/glibc launches can still use posix_spawn. Set only
+POSIX_SPAWN_SETSID on that path and call setsid in the fork child before
+redirecting streams. When combined with Config.detached, the process
+that execs becomes the session leader.
+
+Verify inherited and new session IDs on both spawn paths, session
+creation with detachment, and fast-path selection with pthread_atfork.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/phobos/std/process.d | 108 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 101 insertions(+), 7 deletions(-)
+
+diff --git a/runtime/phobos/std/process.d b/runtime/phobos/std/process.d
+index f30d054..fb2b0d0 100644
+--- a/runtime/phobos/std/process.d
++++ b/runtime/phobos/std/process.d
+@@ -777,7 +777,8 @@ least ensure all relevant buffers are flushed.
+ On Linux with glibc 2.34 or later, eligible calls use `posix_spawn`.
+ Calls with `preExecFunction`, `preExecDelegate`, or `Config.detached` use
+ `fork`, as do calls on other POSIX platforms. `pthread_atfork` handlers
+-are skipped when `posix_spawn` is used.
++are skipped when `posix_spawn` is used. Use `Config.newSession` to create
++a new session without a pre-exec hook.
+ 
+ Params:
+ args    = An array which contains the program name as the zeroth element
+@@ -881,6 +882,7 @@ version (Posix) private enum InternalError : ubyte
+     malloc,
+     preExec,
+     closefds_dup2,
++    setsid,
+ }
+ 
+ /**
+@@ -1144,6 +1146,15 @@ private Pid spawnProcessPosixFork(scope const(char)[] name, scope const(char)*[]
+ 
+         void execProcess()
+         {
++            // execProcess runs in the process that will exec the program: the
++            // forked child, or, for Config.detached, the grandchild produced
++            // by the second fork. So the grandchild becomes the session
++            // leader and not the short-lived intermediate child. This happens
++            // before the descriptors are rearranged, matching the order in
++            // which posix_spawn applies POSIX_SPAWN_SETSID.
++            if (config.flags & Config.Flags.newSession && setsid() == -1)
++                abortOnError(forkPipeOut, InternalError.setsid, .errno);
++
+             // Redirect streams and close the old file descriptors.
+             // In the case that stderr is redirected to stdout, we need
+             // to backup the file descriptor since stdout may be redirected
+@@ -1424,6 +1435,9 @@ private Pid spawnProcessPosixFork(scope const(char)[] name, scope const(char)*[]
+                     assert(!(config.flags & Config.Flags.inheritFDs));
+                     errorMsg = "Failed to close inherited file descriptors";
+                     break;
++                case InternalError.setsid:
++                    errorMsg = "Failed to create new session";
++                    break;
+                 case InternalError.noerror:
+                     assert(false);
+             }
+@@ -1515,6 +1529,7 @@ version (LinuxGlibcSpawn)
+         //    the file actions.
+         //  - retainStdin/Stdout/Stderr: applied by closeSpawnStreams, which
+         //    is shared with the fork path.
++        //  - newSession: POSIX_SPAWN_SETSID.
+         //  - suppressConsole: only affects Windows.
+         //  - stderrPassThrough: consumed by execute and pipeProcess, which
+         //    choose the stream to pass to spawnProcessPosix.
+@@ -1523,7 +1538,7 @@ version (LinuxGlibcSpawn)
+         // express.
+         enum supportedFlags = Config.Flags.newEnv
+             | Config.Flags.retainStdin | Config.Flags.retainStdout | Config.Flags.retainStderr
+-            | Config.Flags.suppressConsole | Config.Flags.inheritFDs
++            | Config.Flags.suppressConsole | Config.Flags.inheritFDs | Config.Flags.newSession
+             | Config.Flags.stderrPassThrough;
+         if (config.flags & ~supportedFlags)
+             return false;
+@@ -1624,11 +1639,13 @@ version (LinuxGlibcSpawn)
+         scope const(char*)* envz, File stdin, File stdout, File stderr, Config config,
+         int[3] stdioFDs, int workDirFD)
+     {
++        enum short POSIX_SPAWN_SETSID = 0x80;
+         enum int F_DUPFD_CLOEXEC = 1030;
+         import core.sys.posix.fcntl : fcntl;
+         import core.sys.posix.spawn : posix_spawn, posix_spawn_file_actions_init,
+             posix_spawn_file_actions_destroy, posix_spawn_file_actions_adddup2,
+-            posix_spawn_file_actions_addclose;
++            posix_spawn_file_actions_addclose, posix_spawnattr_t, posix_spawnattr_init,
++            posix_spawnattr_destroy, posix_spawnattr_setflags;
+ 
+         auto addClosefrom = glibcFunction!posix_spawn_file_actions_addclosefrom_np;
+         auto addFchdir = glibcFunction!posix_spawn_file_actions_addfchdir_np;
+@@ -1717,6 +1734,23 @@ version (LinuxGlibcSpawn)
+             // workDir descriptor (the latter is also closed explicitly above).
+             check(addClosefrom(&fa, 3));
+ 
++        // Spawn attributes are needed only for Config.newSession.
++        posix_spawnattr_t attr;
++        posix_spawnattr_t* attrp = null;
++        scope(exit)
++            if (attrp !is null)
++                posix_spawnattr_destroy(attrp);
++
++        if (config.flags & Config.Flags.newSession)
++        {
++            // POSIX_SPAWN_SETSID (glibc >= 2.26) makes the child call setsid()
++            // before applying the file actions, like the fork path's setsid()
++            // in execProcess.
++            check(posix_spawnattr_init(&attr));
++            attrp = &attr;
++            check(posix_spawnattr_setflags(attrp, POSIX_SPAWN_SETSID));
++        }
++
+         // No signal-related attributes are requested. With default attributes
+         // posix_spawn resets signals that have a handler installed to
+         // SIG_DFL in the child (as exec would), keeps signals that are
+@@ -1735,7 +1769,7 @@ version (LinuxGlibcSpawn)
+         // failure (ENOENT, EACCES, ...) is also returned from this call
+         // synchronously; no error pipe is needed.
+         pid_t id;
+-        check(posix_spawn(&id, argz[0], &fa, null, argz.ptr, envz is null ? getEnvironPtr : envz));
++        check(posix_spawn(&id, argz[0], &fa, attrp, argz.ptr, envz is null ? getEnvironPtr : envz));
+         closeSpawnStreams(stdin, stdout, stderr, config, stdioFDs);
+         return new Pid(id, true);
+     }
+@@ -1826,7 +1860,7 @@ version (LinuxGlibcSpawn)
+         assert(spawnProcess(["true"], null, Config.none, dir).wait() == 0);
+         count += increment;
+         assert(atomicLoad(prepares) == count);
+-        foreach (config; [Config.newEnv, Config.inheritFDs])
++        foreach (config; [Config.newEnv, Config.inheritFDs, Config.newSession])
+         {
+             assert(spawnProcess(["true"], null, config).wait() == 0);
+             count += increment;
+@@ -1891,6 +1925,55 @@ version (LinuxGlibcSpawn)
+ 
+     // Plain stdio redirection (pipes, files, stderr to stdout) gives identical
+     // results on the fork and posix_spawn paths.
++    // Config.newSession: the child's session ID. A shell reads its own pid and
++    // session ID from /proc/self/stat. Without newSession the child must stay
++    // in the parent's session; with newSession it must lead a new session
++    // (sid == pid), also in combination with detached (where the grandchild,
++    // not the intermediate child, must be the session leader). Detached calls
++    // always use the fork path; the others are compared on both paths.
++    @system unittest
++    {
++        import core.sys.posix.unistd : getsid;
++        import std.format : format;
++
++        // The shell opens /proc/self/stat itself. Skip the parenthesized comm
++        // field before reading the session ID (field 6).
++        const string[] command = [nativeShell, "-c", `
++            read -r stat < /proc/self/stat || exit 1
++            set -- ${stat##*) }
++            printf '%s %s\n' "${stat%% *}" "$4"
++        `];
++        const parentSID = getsid(0);
++        assert(parentSID > 0);
++
++        foreach (config; [Config.none, Config.newSession,
++                         Config.newSession | Config.detached])
++        {
++            const detached = (config.flags & Config.Flags.detached) != 0;
++            auto checkSession = (SpawnMethod method)
++            {
++                auto p = pipeProcessImpl!spawnProcessPosix(command, Redirect.stdout, null,
++                    config, null, method);
++                const childPID = p.pid.processID;
++                const output = p.stdout.readln();
++                if (!detached)
++                    assert(p.pid.wait() == 0);
++
++                const newSession = (config.flags & Config.Flags.newSession) != 0;
++                assert(!newSession || childPID != parentSID);
++                const expected = format!"%s %s\n"(childPID, newSession ? childPID : parentSID);
++                const matches = output == expected;
++                assert(matches, "Unexpected PID and SID: " ~ output);
++                return matches;
++            };
++
++            if (detached)
++                checkSession(SpawnMethod.fork);
++            else
++                checkSpawnMethods(checkSession);
++        }
++    }
++
+     @system unittest
+     {
+         import std.file : readText, remove, write;
+@@ -3283,6 +3366,14 @@ struct Config
+         This flag has no effect on $(LREF spawnProcess) or $(LREF spawnShell).
+         */
+         stderrPassThrough = 128,
++
++        /**
++        Run the child in a new session (`setsid(2)`). It becomes the session
++        and process-group leader and has no controlling terminal. The child
++        remains waitable unless this flag is combined with `detached`.
++        Ignored on Windows.
++        */
++        newSession = 256,
+     }
+     Flags flags; /// ditto
+ 
+@@ -3300,6 +3391,7 @@ struct Config
+     enum Config inheritFDs = Config(Flags.inheritFDs); /// ditto
+     enum Config detached = Config(Flags.detached); /// ditto
+     enum Config stderrPassThrough = Config(Flags.stderrPassThrough); /// ditto
++    enum Config newSession = Config(Flags.newSession); /// ditto
+     Config opUnary(string op)()
+     if (is(typeof(mixin(op ~ q{flags}))))
+     {
+@@ -3329,7 +3421,8 @@ struct Config
+         If $(LREF preExecDelegate) is also set, it is called last.
+ 
+         Setting this hook forces `fork`, which can be costly when the parent
+-        has a large address space.
++        has a large address space. Use `Config.newSession` to create a
++        new session while remaining eligible for `posix_spawn`.
+ 
+         On Windows, this member is not available.
+         */
+@@ -3346,7 +3439,8 @@ struct Config
+         If $(LREF preExecFunction) is also set, it is called first.
+ 
+         Setting this hook forces `fork`, which can be costly when the parent
+-        has a large address space.
++        has a large address space. Use `Config.newSession` to create a
++        new session while remaining eligible for `posix_spawn`.
+ 
+         On Windows, this member is not available.
+         */
+-- 
+2.56.0
+

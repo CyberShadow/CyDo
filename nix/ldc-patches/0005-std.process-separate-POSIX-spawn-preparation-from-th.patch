@@ -1,0 +1,94 @@
+From 7bc77c38a30f2fb55c6b7f63e30509566d82353a Mon Sep 17 00:00:00 2001
+From: Vladimir Panteleev <git@cy.md>
+Date: Sun, 6 Dec 2026 09:28:20 +0000
+Subject: [PATCH 5/8] std.process: separate POSIX spawn preparation from the
+ fork implementation
+
+Keep executable lookup, argument and environment construction, working
+directory setup, and stream descriptor lookup in spawnProcessPosix.
+Move the fork implementation into its own function so a second POSIX
+launch method can use the same preparation.
+
+Extract stream descriptor lookup and parent-side stream closing for
+reuse by both launch methods.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/phobos/std/process.d | 51 +++++++++++++++++++++++++-----------
+ 1 file changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/runtime/phobos/std/process.d b/runtime/phobos/std/process.d
+index 1712be0..f4e9435 100644
+--- a/runtime/phobos/std/process.d
++++ b/runtime/phobos/std/process.d
+@@ -926,14 +926,44 @@ private Pid spawnProcessPosix(scope const(char[])[] args,
+             throw new ProcessException("Not a directory: " ~ cast(string) workDir);
+     }
+ 
+-    static int getFD(ref File f) { return core.stdc.stdio.fileno(f.getFP()); }
+-
+     // Get the file descriptors of the streams.
+     // These could potentially be invalid, but that is OK.  If so, later calls
+     // to dup2() and close() will just silently fail without causing any harm.
+-    auto stdinFD  = getFD(stdin);
+-    auto stdoutFD = getFD(stdout);
+-    auto stderrFD = getFD(stderr);
++    int[3] stdioFDs = [processStreamFD(stdin), processStreamFD(stdout), processStreamFD(stderr)];
++
++    return spawnProcessPosixFork(name, argz, envz, stdin, stdout, stderr,
++        config, stdioFDs, workDirFD);
++}
++
++version (Posix)
++private int processStreamFD(ref File file)
++{
++    return core.stdc.stdio.fileno(file.getFP());
++}
++
++version (Posix)
++private void closeSpawnStreams(File stdin, File stdout, File stderr, Config config,
++    int[3] stdioFDs)
++{
++    if (!(config.flags & Config.Flags.retainStdin) && stdioFDs[0] > STDERR_FILENO
++        && stdioFDs[0] != processStreamFD(std.stdio.stdin))
++        stdin.close();
++    if (!(config.flags & Config.Flags.retainStdout) && stdioFDs[1] > STDERR_FILENO
++        && stdioFDs[1] != processStreamFD(std.stdio.stdout))
++        stdout.close();
++    if (!(config.flags & Config.Flags.retainStderr) && stdioFDs[2] > STDERR_FILENO
++        && stdioFDs[2] != processStreamFD(std.stdio.stderr))
++        stderr.close();
++}
++
++version (Posix)
++private Pid spawnProcessPosixFork(scope const(char)[] name, scope const(char)*[] argz,
++    scope const(char*)* envz, File stdin, File stdout, File stderr,
++    Config config, int[3] stdioFDs, int workDirFD)
++{
++    auto stdinFD = stdioFDs[0];
++    auto stdoutFD = stdioFDs[1];
++    auto stderrFD = stdioFDs[2];
+ 
+     // We don't have direct access to the errors that may happen in a child process.
+     // So we use this pipe to deliver them.
+@@ -1321,16 +1351,7 @@ private Pid spawnProcessPosix(scope const(char[])[] args,
+                 throw ProcessException.newFromErrno("Could not read from pipe to get detached process id");
+         }
+ 
+-        // Parent process:  Close streams and return.
+-        if (!(config.flags & Config.Flags.retainStdin ) && stdinFD  > STDERR_FILENO
+-                                            && stdinFD  != getFD(std.stdio.stdin ))
+-            stdin.close();
+-        if (!(config.flags & Config.Flags.retainStdout) && stdoutFD > STDERR_FILENO
+-                                            && stdoutFD != getFD(std.stdio.stdout))
+-            stdout.close();
+-        if (!(config.flags & Config.Flags.retainStderr) && stderrFD > STDERR_FILENO
+-                                            && stderrFD != getFD(std.stdio.stderr))
+-            stderr.close();
++        closeSpawnStreams(stdin, stdout, stderr, config, stdioFDs);
+         return new Pid(id, owned);
+     }
+ }
+-- 
+2.56.0
+
