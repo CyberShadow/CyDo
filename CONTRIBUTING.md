@@ -41,6 +41,9 @@ nix build -L .#checks.x86_64-linux.unittests       # Run all D unit tests
 nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...        # Invoke Playwright directly
 ```
 
+`dub test` writes `build/cydo-test-application`. Test-enabled backend
+libraries go under `build/unittest/`.
+
 Set `CYDO_TEST_EXTERNAL=1` to enable external unit tests. They require the
 absolute fixture paths provided by the Nix unit check.
 The runner clears the environment to PATH and the declared test inputs, unsets
@@ -218,6 +221,11 @@ Use a `<topic>_test.d` module with `version (unittest):` for new test modules an
 widen only the private symbols the moved test uses to `package(cydo)`. Fix the
 placement rule when only the module's classification was wrong. Run
 `node scripts/layering/check.mjs` locally.
+DUB builds `agent`, `auth`, `domain`, `foundation`, `mcp`, `protocol`, and
+`runtime` in the `core` sub-package and `workflow` in the `workflow`
+sub-package. The root package builds `cli`, `server`, `web`, and the entry
+modules. Assign each new top-level source directory in `dub.sdl`.
+
 The `app.d` line-count and test-seam limits live in `scripts/layering/app-ratchet.txt`. Add new code to services and lower the recorded line maximum when `app.d` shrinks.
 
 ### Frontend (TypeScript + Preact + Vite)

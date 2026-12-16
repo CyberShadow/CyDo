@@ -6108,16 +6108,14 @@ unittest
 			auto originalEnding = __traits(getMember, original, "ending_").handler;
 			auto originalExit = __traits(getMember, original, "exitHandler");
 			auto originalReaped = __traits(getMember, original, "process").onReaped;
-			auto queue = &__traits(getMember, task.processQueue, "queue_");
-			alias Lock = typeof(*queue).Lock;
-			Lock held;
-			bool lockAcquired;
+			void delegate() held;
 			void releaseHeldLock()
 			{
-				if (!lockAcquired)
+				if (held is null)
 					return;
-				lockAcquired = false;
-				queue.release(held);
+				auto release = held;
+				held = null;
+				release();
 			}
 
 			string[] callbacks;
@@ -6196,9 +6194,8 @@ unittest
 				callbacks ~= "exit";
 				originalExit(status);
 			};
-			queue.addGoal(ProcessState.Alive).then((Lock lock) {
-				held = lock;
-				lockAcquired = true;
+			task.processQueue.holdLockForTest(ProcessState.Alive).then((void delegate() release) {
+				held = release;
 				if (handshake.fired())
 				{
 					releaseHeldLock();

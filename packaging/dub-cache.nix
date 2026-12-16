@@ -8,10 +8,13 @@
 let
   # Use the real dependency declarations and build types with an empty main.
   # Give the dummy executable a separate DUB cache key from the real CLI.
+  rootRecipe = builtins.head (pkgs.lib.splitString "\nsubPackage {" (builtins.readFile ../dub.sdl));
   recipe = builtins.replaceStrings
     [ ''name "cydo"'' ''preGenerateCommands "sh scripts/generate-version.sh"'' ]
     [ ''name "cydo-dependency-cache"'' "" ]
-    (builtins.readFile ../dub.sdl);
+    (pkgs.lib.concatStringsSep "\n" (builtins.filter
+      (line: !(pkgs.lib.hasPrefix ''dependency "cydo:'' line || pkgs.lib.hasPrefix ''subConfiguration "cydo:'' (pkgs.lib.trim line)))
+      (pkgs.lib.splitString "\n" rootRecipe)));
   # The local package must have the same absolute path in both sandboxes.
   src = pkgs.runCommand "source" {
     inherit recipe;

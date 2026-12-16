@@ -7,7 +7,7 @@ targetPath "build"
 sourcePaths "source"
 stringImportPaths "source/cydo/cli/init_templates" "tests/data" "source/cydo/web" "nix" "source/cydo/agent/drivers/pi" "web/src/testing"
 preGenerateCommands "sh scripts/generate-version.sh"
-excludedSourceFiles "source/cydo/agent/protocol_codegen.d"
+excludedSourceFiles "source/cydo/agent/*" "source/cydo/auth/*" "source/cydo/domain/*" "source/cydo/foundation/*" "source/cydo/mcp/*" "source/cydo/protocol/*" "source/cydo/runtime/*" "source/cydo/workflow/*"
 dflags "-lowmem" platform="ldc"
 
 // The build type of shipped builds. Optimized, but keeps what makes a
@@ -23,6 +23,62 @@ dependency "ae:openssl" version="~>0.0.4172"
 dependency "ae:zlib" version="~>0.0.4172"
 dependency "configy" path=".deps/configy"
 dependency "djinja" repository="git+https://github.com/CyberShadow/djinja.git" version="~master"
+
+dependency "cydo:workflow" version="*"
+
+configuration "application" {
+	subConfiguration "cydo:workflow" "library"
+}
+
+configuration "unittest" {
+	targetName "cydo-test-application"
+	subConfiguration "cydo:workflow" "library-unittest"
+}
+
+subPackage {
+	name "core"
+	targetType "staticLibrary"
+	targetPath "build"
+	sourcePaths "source/cydo/agent" "source/cydo/auth" "source/cydo/domain" "source/cydo/foundation" "source/cydo/mcp" "source/cydo/protocol" "source/cydo/runtime"
+	importPaths "source"
+	stringImportPaths "tests/data" "nix" "source/cydo/agent/drivers/pi"
+	excludedSourceFiles "source/cydo/agent/protocol_codegen.d" "source/cydo/agent/codegen_only/*"
+	dflags "-lowmem" platform="ldc"
+	dependency "ae" version="~>0.0.4172"
+	dependency "ae:sqlite" version="~>0.0.4172"
+	dependency "configy" path=".deps/configy"
+	dependency "djinja" repository="git+https://github.com/CyberShadow/djinja.git" version="~master"
+
+	configuration "library" {
+	}
+
+	configuration "library-unittest" {
+		targetPath "build/unittest"
+		dflags "-unittest" "-singleobj" platform="ldc"
+		stringImportPaths "web/src/testing"
+	}
+}
+
+subPackage {
+	name "workflow"
+	targetType "staticLibrary"
+	targetPath "build"
+	sourcePaths "source/cydo/workflow"
+	importPaths "source"
+	dflags "-lowmem" platform="ldc"
+	dependency "cydo:core" version="*"
+
+	configuration "library" {
+		subConfiguration "cydo:core" "library"
+	}
+
+	configuration "library-unittest" {
+		targetPath "build/unittest"
+		subConfiguration "cydo:core" "library-unittest"
+		dflags "-unittest" "-singleobj" platform="ldc"
+		stringImportPaths "tests/data" "web/src/testing"
+	}
+}
 
 subPackage {
 	name "protocol-codegen"

@@ -1505,6 +1505,12 @@ final class TaskProcessQueue
 		queue_ = Queue(stateFunc, initial);
 	}
 
+	// Keep queue template attribute inference in core when workflow tests hold a lock.
+	version (unittest) package(cydo) Promise!(void delegate()) holdLockForTest(ProcessState state)
+	{
+		return queue_.addGoal(state).then((Queue.Lock lock) => () { queue_.release(lock); });
+	}
+
 	@property bool deadPending() const { return pendingDead_.length > 0; }
 	@property bool alivePending() const
 	{
