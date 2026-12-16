@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 
 HANG_TIMEOUT = 540
@@ -183,42 +184,150 @@ for parent in parents:
     ])).splitlines()
 
 
-SCOPE_SNAPSHOT = r"""
+PROCESS_SNAPSHOT = r"""
 import json
-from os import readlink
+import os
 from os.path import basename
 from pathlib import Path
-import sys
 
-members = {}
-for pid in set(Path("/sys/fs/cgroup" + sys.argv[1], "cgroup.procs").read_text().split()):
-    proc = Path("/proc", pid)
+def read_file(proc_fd, name):
+    with os.fdopen(os.open(name, os.O_RDONLY, dir_fd=proc_fd), "rb") as file:
+        return file.read()
+
+processes = {}
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdecimal():
+        continue
     try:
-        cmdline = (proc / "cmdline").read_bytes()
-        start_time = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
-        # Read exe last to exclude processes that exited during the cmdline read.
-        exe = basename(readlink(proc / "exe"))
+        # Bind every read to this process even if its numeric PID is reused.
+        proc_fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            stat = read_file(proc_fd, "stat").rsplit(b")", 1)[1].split()
+            cgroup = read_file(proc_fd, "cgroup").decode().strip()
+            cmdline = read_file(proc_fd, "cmdline")
+            pid_namespace = os.readlink("ns/pid", dir_fd=proc_fd)
+            exe = basename(os.readlink("exe", dir_fd=proc_fd))
+        finally:
+            os.close(proc_fd)
     except (FileNotFoundError, ProcessLookupError):
         continue
-    members[pid] = {
+    assert cgroup.startswith("0::"), (proc, cgroup)
+    processes[proc.name] = {
+        "ppid": int(stat[1]),
+        "cgroup": cgroup.removeprefix("0::"),
         "exe": exe,
-        "start_time": start_time,
+        "start_time": stat[19].decode(),
+        "pid_namespace": pid_namespace,
         "argv": [arg.decode(errors="surrogateescape") for arg in cmdline.split(b"\0")[:-1]],
     }
-print(json.dumps(members))
+print(json.dumps(processes))
 """
 
 
-def scope_members(group):
-    snapshot = value(shlex.join(["python3", "-I", "-c", SCOPE_SNAPSHOT, group]))
+def process_snapshot():
+    snapshot = value(shlex.join(["python3", "-I", "-c", PROCESS_SNAPSHOT]))
     return {int(pid): process for pid, process in json.loads(snapshot).items()}
 
 
+def scope_members(group, snapshot):
+    return {pid: process for pid, process in snapshot.items() if process["cgroup"] == group}
+
+
+def session_agents(snapshot, tid, *, isolate_processes):
+    claude = {pid: process for pid, process in snapshot.items() if process["exe"] == "claude"}
+    agents = []
+    for pid, process in claude.items():
+        argv = process["argv"]
+        if ("--input-format", "stream-json") not in zip(argv, argv[1:]):
+            continue
+        if tid is not None and not any(arg.endswith(f"/cydo-{tid}.json") for arg in argv):
+            continue
+        parent = snapshot.get(process["ppid"])
+        if parent is None:
+            continue
+        if isolate_processes:
+            if parent["argv"][1:2] != ["sandbox-init"]:
+                continue
+        else:
+            scope = process["cgroup"].rsplit("/", 1)[-1]
+            leader = re.fullmatch(r"run-p(\d+)-i\d+\.scope", scope)
+            if not leader or process["ppid"] != int(leader[1]) or parent["cgroup"] != process["cgroup"]:
+                continue
+        agents.append(pid)
+    return agents
+
+
+def session_agent(snapshot, tid=None, *, isolate_processes=True):
+    agents = session_agents(snapshot, tid, isolate_processes=isolate_processes)
+    assert len(agents) == 1, (tid, isolate_processes, agents, {
+        pid: {**process, "parent": snapshot.get(process["ppid"])}
+        for pid, process in snapshot.items() if process["exe"] == "claude"
+    })
+    return agents[0]
+
+
+def scope_holders(members):
+    return [pid for pid, process in members.items() if process["argv"][1:2] == ["scope-holder"]]
+
+
 def scope_holder(members):
-    holders = [pid for pid, process in members.items()
-               if process["argv"][1:2] == ["scope-holder"]]
+    holders = scope_holders(members)
     assert len(holders) == 1, members
     return holders[0]
+
+
+def settled_agent_pid(snapshot, tid, *, isolate_processes, last_try):
+    candidates = session_agents(snapshot, tid, isolate_processes=isolate_processes)
+    if len(candidates) > 1 or (not candidates and last_try):
+        session_agent(snapshot, tid, isolate_processes=isolate_processes)
+    if not candidates:
+        return None
+    pid, = candidates
+    members = scope_members(snapshot[pid]["cgroup"], snapshot)
+    if scope_holders(members):
+        return pid
+    assert not last_try, (tid, candidates, members)
+    return None
+
+
+def settled_agent(tid=None, *, isolate_processes=True):
+    # ScopeHolder.attach spawns the holder before moving it into the scope.
+    # Agent output can arrive before that move.
+    matches = []
+
+    def ready(last_try):
+        snapshot = process_snapshot()
+        pid = settled_agent_pid(snapshot, tid, isolate_processes=isolate_processes, last_try=last_try)
+        if pid is None:
+            return False
+        matches.append((snapshot, pid))
+        return True
+
+    retry(ready, timeout_seconds=HANG_TIMEOUT)
+    match, = matches
+    return match
+
+
+def wait_processes_gone(members):
+    # The kernel can leave unreaped zombies after systemd collects the scope.
+    check = """
+from pathlib import Path
+import json
+import sys
+
+for pid, member in json.loads(sys.argv[1]).items():
+    try:
+        start_time = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    if start_time == member["start_time"]:
+        print("false")
+        break
+else:
+    print("true")
+"""
+    command = shlex.join(["python3", "-I", "-c", check, json.dumps(members)])
+    retry(lambda _: json.loads(value(command)), timeout_seconds=HANG_TIMEOUT)
 
 
 def prepare_workspace(config):

@@ -1,5 +1,3 @@
-import re
-
 import time
 
 prepare_workspace("""default_agent: claude
@@ -23,9 +21,7 @@ def assert_scoped_turn(text, slice_name, *, isolate_processes=True):
                      f'reply with "{text}"', *options)
     assert created["assistant_text"] == text, created
 
-    pid, _, _ = task_scope(created["tid"], slice_name)
-    if not isolate_processes:
-        machine.succeed(f'test "$(readlink /proc/{pid}/ns/pid)" = "$(readlink /proc/1/ns/pid)"')
+    task_scope(created["tid"], slice_name, isolate_processes=isolate_processes)
     return created["tid"]
 
 
@@ -37,15 +33,15 @@ def task_pattern(tid):
     ])
 
 
-def task_scope(tid, slice_name):
-    pid = int(value(task_pattern(tid)))
-    cgroup = value(f"cat /proc/{pid}/cgroup")
+def task_scope(tid, slice_name, *, isolate_processes=True):
+    snapshot, pid = settled_agent(tid, isolate_processes=isolate_processes)
+    if not isolate_processes:
+        assert snapshot[pid]["pid_namespace"] == snapshot[1]["pid_namespace"], snapshot[pid]
+    group = snapshot[pid]["cgroup"]
     instance = properties(slice_name, "ControlGroup")["ControlGroup"]
     assert instance.endswith(f"/user@1000.service/{slice_name}"), instance
-    assert re.fullmatch(re.escape("0::" + instance) + r"/run-[^/]+\.scope", cgroup), cgroup
-    group = cgroup.removeprefix("0::")
-    members = scope_members(group)
-    assert members[pid]["exe"] == "claude", members
+    assert re.fullmatch(re.escape(instance) + r"/run-[^/]+\.scope", group), group
+    members = scope_members(group, snapshot)
     holder = scope_holder(members)
     assert members[holder]["exe"] == "cydo", members
     scope = group.rsplit("/", 1)[-1]
@@ -76,23 +72,6 @@ def gated_turn(tid, name, *, background=False):
     if background:
         machine.wait_until_succeeds(f"test -e {marker}-background-started", timeout=HANG_TIMEOUT)
     return marker
-
-
-def assert_members_gone(members):
-    check = """
-from pathlib import Path
-import json
-import sys
-
-for pid, member in json.loads(sys.argv[1]).items():
-    try:
-        start_time = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    except (FileNotFoundError, ProcessLookupError):
-        continue
-    assert start_time != member["start_time"], (pid, member)
-"""
-    machine.wait_until_succeeds(shlex.join(["python3", "-I", "-c", check,
-                                            json.dumps(members)]), timeout=30)
 
 
 def wait_frozen(group, frozen):
@@ -187,7 +166,7 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     assert not restart_nudges(tid)
     client("pause", tid)
     wait_frozen(group, True)
-    members = scope_members(group)
+    members = scope_members(group, process_snapshot())
     bwrap, = [member for member in members if members[member]["exe"] == "bwrap"]
     signal_target, = [member for member in members
                       if member != bwrap and members[member]["argv"][1:2] == ["sandbox-init"]]
@@ -197,7 +176,7 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     machine.succeed(ctl("restart cydo.service"), timeout=30)
     assert time.monotonic() - started < 30
     wait_collected(group)
-    machine.fail(f"test -e /proc/{pid}")
+    wait_processes_gone(members)
     after = f"--after-cursor={cursor}"
     scope = group.rsplit("/", 1)[-1]
     manager_logs = journal_text(after, "USER_UNIT=cydo.service", f"USER_UNIT={scope}")
@@ -218,13 +197,13 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
 
 with subtest("Kill ends a paused scope without letting the tool or its background process run"):
     tid = assert_scoped_turn("vm-paused-kill", slice_name, isolate_processes=False)
-    pid, group, holder = task_scope(tid, slice_name)
+    pid, group, holder = task_scope(tid, slice_name, isolate_processes=False)
     machine.succeed(alice(f"test -f /sys/fs/cgroup{group}/cgroup.kill && "
                           f"test -w /sys/fs/cgroup{group}/cgroup.kill"))
     marker = gated_turn(tid, "paused-kill", background=True)
     client("pause", tid)
     wait_frozen(group, True)
-    members = scope_members(group)
+    members = scope_members(group, process_snapshot())
     assert pid in members and holder in members, members
     assert any(member["exe"] == "bwrap" for member in members.values()), members
     assert any(f"{marker}-finished" in " ".join(member["argv"])
@@ -235,24 +214,24 @@ with subtest("Kill ends a paused scope without letting the tool or its backgroun
     machine.succeed(f"touch {marker}-gate {marker}-background-gate")
     snapshot = client("kill", tid)
     wait_collected(group)
-    assert_members_gone(members)
+    wait_processes_gone(members)
     machine.fail(f"test -e {marker}-finished")
     machine.fail(f"test -e {marker}-background-heartbeat")
     assert not snapshot["paused"] and not snapshot["alive"], snapshot
 
 with subtest("Kill also ends a detached background process in an unpaused scope"):
     tid = assert_scoped_turn("vm-running-kill", slice_name, isolate_processes=False)
-    _, group, _ = task_scope(tid, slice_name)
+    _, group, _ = task_scope(tid, slice_name, isolate_processes=False)
     marker = gated_turn(tid, "running-kill", background=True)
     machine.succeed(f"touch {marker}-background-gate")
     machine.wait_until_succeeds(f"test -e {marker}-background-heartbeat", timeout=HANG_TIMEOUT)
-    members = {pid: member for pid, member in scope_members(group).items()
+    members = {pid: member for pid, member in scope_members(group, process_snapshot()).items()
                if f"{marker}-background-heartbeat" in " ".join(member["argv"])
                and f"{marker}-finished" not in " ".join(member["argv"])}
     assert members, "Detached background process is missing from the agent scope"
     snapshot = client("kill", tid)
     wait_collected(group)
-    assert_members_gone(members)
+    wait_processes_gone(members)
     assert not snapshot["paused"] and not snapshot["alive"], snapshot
 
 with subtest("an idle resumed Claude task can be paused"):
@@ -274,7 +253,7 @@ with subtest("a paused Claude death is reported at reap and processed at Unpause
     marker = gated_turn(tid, "held-death")
     client("pause", tid)
     wait_frozen(group, True)
-    members = scope_members(group)
+    members = scope_members(group, process_snapshot())
     bwrap, = [member for member in members if members[member]["exe"] == "bwrap"]
 
     ready = marker + "-observer-ready"
