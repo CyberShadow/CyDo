@@ -1,4 +1,4 @@
-module cydo.runtime.launch.memory_scope;
+module cydo.runtime.launch.agent_scope;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
@@ -7,7 +7,7 @@ version (linux):
 import core.sys.posix.unistd : getuid;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
-import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox;
+import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.conv : to;
 import std.digest.sha : sha256Of;
@@ -26,25 +26,25 @@ string agentSliceName(string configDir)
 	return "cydo-" ~ sha256Of(configDir).toHexString[0 .. 12].toLower ~ ".slice";
 }
 
-Nullable!AgentMemoryScope resolveAgentMemoryScope(const ref CydoConfig config,
+Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
 	const ref SandboxConfig agentLayer, const ref SandboxConfig workspaceLayer,
 	Nullable!AgentScopeHost host)
 {
 	if (host.isNull)
-		return Nullable!AgentMemoryScope.init;
+		return Nullable!AgentScope.init;
 
-	MemoryLimits limits;
-	foreach (layer; [config.sandbox.memory, agentLayer.memory, workspaceLayer.memory])
+	MemoryLimits memory;
+	foreach (layer; [config.sandbox.limits, agentLayer.limits, workspaceLayer.limits])
 	{
-		if (layer.max.set)
-			limits.max = layer.max.value;
-		if (layer.high.set)
-			limits.high = layer.high.value;
-		if (layer.swap_max.set)
-			limits.swapMax = layer.swap_max.value;
+		if (layer.memory.max.set)
+			memory.max = layer.memory.max.value;
+		if (layer.memory.high.set)
+			memory.high = layer.memory.high.value;
+		if (layer.swap.max.set)
+			memory.swapMax = layer.swap.max.value;
 	}
 
-	return Nullable!AgentMemoryScope(AgentMemoryScope(limits, host.get));
+	return Nullable!AgentScope(AgentScope(memory, host.get));
 }
 
 string findSystemdRun()
@@ -55,13 +55,13 @@ string findSystemdRun()
 	return absolutePath(executable);
 }
 
-string[] memoryScopePrefix(const ref ResolvedSandbox sandbox)
+string[] agentScopePrefix(const ref ResolvedSandbox sandbox)
 {
-	if (sandbox.memoryScope.isNull)
+	if (sandbox.agentScope.isNull)
 		return null;
-	const scopeConfig = sandbox.memoryScope.get;
+	const scopeConfig = sandbox.agentScope.get;
 	const host = scopeConfig.host;
-	const limits = scopeConfig.limits;
+	const limits = scopeConfig.memory;
 	// systemd-run parses dependency values as words and removes one level of escaping.
 	auto boundUnit = host.boundUnit.replace(`\`, `\\`);
 	string[] args = [findSystemdRun(), "--user", "--scope", "--quiet", "--collect",
@@ -78,7 +78,7 @@ string[] memoryScopePrefix(const ref ResolvedSandbox sandbox)
 	return args ~ "--";
 }
 
-private enum serviceRemedy = "\nMemory limits and pausing running agents need CyDo to run as a systemd user service, "
+private enum serviceRemedy = "\nAgent limits and pausing running agents need CyDo to run as a systemd user service, "
 	~ "so agents stop when CyDo stops and do not outlive it. Use a user unit "
 	~ "(`systemctl --user start cydo`), or `systemd-run --user --unit=cydo "
 	~ "[--setenv=VAR …] cydo`. For development: "
@@ -89,7 +89,7 @@ private string unifiedCgroupPath(string procCgroup, string remedy = null)
 {
 	auto lines = procCgroup.splitLines();
 	enforce(lines.length == 1 && lines[0].startsWith("0::/"),
-		"Memory limits require the cgroup v2 unified hierarchy" ~ remedy);
+		"Agent scopes require the cgroup v2 unified hierarchy" ~ remedy);
 	return lines[0][3 .. $];
 }
 
@@ -158,11 +158,11 @@ private void requireMemoryControllerDelegated(string cgroupRoot)
 
 private string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice)
 {
-	const limits = config.total_agent_memory;
+	const limits = config.total_agent_limits;
 	return ["systemctl", "--user", "set-property", "--runtime", "--", slice,
-		"MemoryMax=" ~ (limits.max.set ? limits.max.value.toSystemd() : "infinity"),
-		"MemoryHigh=" ~ (limits.high.set ? limits.high.value.toSystemd() : "infinity"),
-		"MemorySwapMax=" ~ (limits.swap_max.set ? limits.swap_max.value.toSystemd() : "infinity")];
+		"MemoryMax=" ~ (limits.memory.max.set ? limits.memory.max.value.toSystemd() : "infinity"),
+		"MemoryHigh=" ~ (limits.memory.high.set ? limits.memory.high.value.toSystemd() : "infinity"),
+		"MemorySwapMax=" ~ (limits.swap.max.set ? limits.swap.max.value.toSystemd() : "infinity")];
 }
 
 private void requireSupportedSystemd()
@@ -201,7 +201,7 @@ private Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScop
 		auto slice = agentSliceName(configDir);
 		runSystemctl(agentSliceSetPropertyArgs(config, slice));
 		if (requireHost)
-			infof("Agent memory limits use %s (bound to %s)", slice, unit);
+			infof("Agent limits use %s (bound to %s)", slice, unit);
 		result.host = AgentScopeHost(slice, unit);
 	}
 	catch (Exception e)
@@ -226,7 +226,7 @@ unittest // A session scope permits startup without limits and rejects configure
 	assert(probe.reason.canFind("scope, not a service"), probe.reason);
 	assert(probe.reason.canFind("systemctl --user start cydo"), probe.reason);
 
-	config.sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
+	config.sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
 	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup));
 	assert(error !is null);
 	assert(error.msg.canFind(probe.reason), error.msg);
@@ -293,7 +293,7 @@ unittest // The scope probe validates the first version line and reconciles the 
 	assert(probe.host.isNull);
 	assert(probe.reason.canFind("Failed to set slice properties"), probe.reason);
 
-	config.total_agent_memory.max = SetInfo!MemorySize(MemorySize.fromString("2G"), true);
+	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("2G"), true);
 	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup, scratch.path));
 	assert(error !is null);
 	assert(error.msg == probe.reason, error.msg);
@@ -308,15 +308,15 @@ unittest // Scope limits merge field by field, including explicit infinity.
 	SandboxConfig agent, workspace;
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
 
-	config.sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("8G"), true);
-	agent.memory.high = SetInfo!MemorySize(MemorySize.fromString("6G"), true);
-	workspace.memory.max = SetInfo!MemorySize(MemorySize.fromString("infinity"), true);
-	auto scopeConfig = resolveAgentMemoryScope(config, agent, workspace, host);
+	config.sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("8G"), true);
+	agent.limits.memory.high = SetInfo!MemorySize(MemorySize.fromString("6G"), true);
+	workspace.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("infinity"), true);
+	auto scopeConfig = resolveAgentScope(config, agent, workspace, host);
 	assert(!scopeConfig.isNull);
-	assert(scopeConfig.get.limits.max.get.toSystemd() == "infinity");
-	assert(scopeConfig.get.limits.high.get.toSystemd() == "6442450944");
-	assert(scopeConfig.get.limits.swapMax.isNull);
-	assert(resolveAgentMemoryScope(config, agent, workspace, Nullable!AgentScopeHost.init).isNull);
+	assert(scopeConfig.get.memory.max.get.toSystemd() == "infinity");
+	assert(scopeConfig.get.memory.high.get.toSystemd() == "6442450944");
+	assert(scopeConfig.get.memory.swapMax.isNull);
+	assert(resolveAgentScope(config, agent, workspace, Nullable!AgentScopeHost.init).isNull);
 }
 
 unittest // The leaf service can be a regular or instantiated unit.
@@ -395,7 +395,7 @@ unittest // Setting only the aggregate maximum clears the other slice limits.
 	import cydo.runtime.config : MemorySize;
 
 	CydoConfig config;
-	config.total_agent_memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
+	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
 	auto slice = agentSliceName("/config");
 	assert(agentSliceSetPropertyArgs(config, slice) == [
 		"systemctl", "--user", "set-property", "--runtime", "--", slice,
@@ -422,11 +422,11 @@ unittest // Scopes without limits enable accounting without adding memory limits
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
 	SandboxConfig agent, workspace;
 	ResolvedSandbox sandbox;
-	sandbox.memoryScope = resolveAgentMemoryScope(config, agent, workspace, host);
-	assert(!sandbox.memoryScope.isNull);
-	const limits = sandbox.memoryScope.get.limits;
+	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
+	assert(!sandbox.agentScope.isNull);
+	const limits = sandbox.agentScope.get.memory;
 	assert(limits.max.isNull && limits.high.isNull && limits.swapMax.isNull);
-	auto args = memoryScopePrefix(sandbox);
+	auto args = agentScopePrefix(sandbox);
 	assert(args.canFind("--slice=cydo-test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
@@ -457,12 +457,12 @@ unittest // Aggregate limits still place the agent in a scope tied to the servic
 	setAttributes(systemdRun, octal!700);
 
 	CydoConfig config;
-	config.total_agent_memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
+	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
 	SandboxConfig agent, workspace;
 	ResolvedSandbox sandbox;
-	sandbox.memoryScope = resolveAgentMemoryScope(config, agent, workspace, host);
-	auto args = memoryScopePrefix(sandbox);
+	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
+	auto args = agentScopePrefix(sandbox);
 	assert(args.canFind("--slice=cydo-test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));

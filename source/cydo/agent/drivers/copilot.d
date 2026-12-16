@@ -291,7 +291,7 @@ class CopilotAgent : DriverServedHistoryAgent
 		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
 
 		return new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex,
-			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice),
+			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice),
 			null, null, "copilot", purpose: purpose, host: host);
 	}
 

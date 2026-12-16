@@ -9,7 +9,7 @@ import cydo.agent.contract : Agent;
 import cydo.agent.resolver : agentMembers, createConfiguredAgent, displayNameForDriver, isConfiguredAgentName, isPoolName, tryCreateConfiguredAgent;
 import cydo.domain.agents.pool_selection : PoolAllocator;
 import cydo.protocol : AgentAvailability, AgentInfoEntry, ModelChoice, PoolStrategy;
-import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, configPath, driverSupportsEffort, memoryLimitingInUse;
+import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, configPath, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox : resolveExecutablePath;
@@ -102,9 +102,9 @@ final class RuntimeState
 
 	version (linux) void probeAgentScopes()
 	{
-		import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
+		import cydo.runtime.launch.agent_scope : probeAgentScopeHost;
 
-		const requireHost = memoryLimitingInUse(config);
+		const requireHost = agentLimitsConfigured(config);
 		auto probe = probeAgentScopeHost(configDir, config, requireHost);
 		agentScopeHost = probe.host;
 		pauseUnavailableReason_ = probe.reason;
@@ -183,10 +183,10 @@ final class RuntimeState
 			}
 			version (linux)
 			{
-				import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
+				import cydo.runtime.launch.agent_scope : probeAgentScopeHost;
 				try
 				{
-					const requireHost = memoryLimitingInUse(candidate);
+					const requireHost = agentLimitsConfigured(candidate);
 					auto probe = probeAgentScopeHost(configDir, candidate, requireHost);
 					candidateHost = probe.host;
 					candidatePauseUnavailableReason = probe.reason;

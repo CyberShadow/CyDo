@@ -3847,8 +3847,8 @@ public:
 			MemoryKillNotice notice;
 			if (memoryInterrupted)
 			{
-				auto scopeConfig = current.launch.sandbox.memoryScope;
-				auto max = scopeConfig.get.limits.max;
+				auto scopeConfig = current.launch.sandbox.agentScope;
+				auto max = scopeConfig.get.memory.max;
 				notice = MemoryKillNotice(memoryKill.get, max.isNull ? null : max.get.toDisplay(),
 					current.memoryKillResumes + 1);
 			}
@@ -9393,8 +9393,8 @@ version (unittest) package(cydo) void withShutdownTestSession(
 
 version (unittest) package(cydo) final class MemoryExitFixture
 {
-	import cydo.runtime.config.memory : MemorySize;
-	import cydo.runtime.launch.types : AgentMemoryScope;
+	import cydo.runtime.config.limits : MemorySize;
+	import cydo.runtime.launch.types : AgentScope;
 
 	TaskData[int] tasks;
 	TaskSessionRunner runner;
@@ -9509,9 +9509,9 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		assert(session !is null);
 		if (attributed)
 		{
-			AgentMemoryScope memoryScope;
-			memoryScope.limits.max = MemorySize.fromString("1G");
-			task.launch.sandbox.memoryScope = memoryScope;
+			AgentScope agentScope;
+			agentScope.memory.max = MemorySize.fromString("1G");
+			task.launch.sandbox.agentScope = agentScope;
 			session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 		}
 		session.exit(-9);
@@ -10772,11 +10772,11 @@ unittest
 	auto session = fixture.agent.sessions[0];
 	KillPublication[] snapshots;
 	observeKillPublications(fixture, snapshots);
-	import cydo.runtime.config.memory : MemorySize;
-	import cydo.runtime.launch.types : AgentMemoryScope;
-	AgentMemoryScope scopeConfig;
-	scopeConfig.limits.max = MemorySize.fromString("1G");
-	task.launch.sandbox.memoryScope = scopeConfig;
+	import cydo.runtime.config.limits : MemorySize;
+	import cydo.runtime.launch.types : AgentScope;
+	AgentScope scopeConfig;
+	scopeConfig.memory.max = MemorySize.fromString("1G");
+	task.launch.sandbox.agentScope = scopeConfig;
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 
 	session.exit(-9);
@@ -10896,17 +10896,17 @@ unittest
 @("Subtree Kill settles a queued memory recovery behind Dead")
 unittest
 {
-	import cydo.runtime.config.memory : MemorySize;
-	import cydo.runtime.launch.types : AgentMemoryScope;
+	import cydo.runtime.config.limits : MemorySize;
+	import cydo.runtime.launch.types : AgentScope;
 
 	auto scratch = TestDir("subtree-kill-memory");
 	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
 	auto runner = fixture.runner;
 	auto task = fixture.task;
 	runner.host_.snapshotTaskIds = () => [1];
-	AgentMemoryScope scopeConfig;
-	scopeConfig.limits.max = MemorySize.fromString("1G");
-	task.launch.sandbox.memoryScope = scopeConfig;
+	AgentScope scopeConfig;
+	scopeConfig.memory.max = MemorySize.fromString("1G");
+	task.launch.sandbox.agentScope = scopeConfig;
 	auto session = fixture.agent.sessions[0];
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 

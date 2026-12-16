@@ -152,7 +152,7 @@ Uncaught errors are logged with a stack trace. Read the log with
 `journalctl --user -u cydo`.
 
 As a user service, CyDo can apply per-agent memory limits. See
-`sandbox.memory` and `total_agent_memory` in the config.yaml template
+`sandbox.limits` and `total_agent_limits` in the config.yaml template
 for the settings and their systemd requirements.
 
 Run `loginctl enable-linger` to keep your user services running after you log out.

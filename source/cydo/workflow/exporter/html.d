@@ -10,7 +10,7 @@ import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, SessionConfig;
 import cydo.agent.resolver : checkedAgentExecutable, tryCreateConfiguredAgent, resolveTaskAgentName;
-import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
+import cydo.runtime.config : AgentDriver, CydoConfig, agentLimitsConfigured;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt, TypeInfoEntry;
 import cydo.protocol.references : ReferenceIndex;
@@ -114,8 +114,8 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 	import std.format : format;
 
 
-	if (memoryLimitingInUse(config))
-		infof("Memory limits are not applied to agents launched by `cydo %s`", "export-html");
+	if (agentLimitsConfigured(config))
+		infof("Agent limits are not applied to agents launched by `cydo %s`", "export-html");
 
 	// Serialize task metadata
 	static struct TaskExport

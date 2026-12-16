@@ -108,7 +108,7 @@ import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCal
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
@@ -570,7 +570,7 @@ unittest
 {
 	import std.algorithm : canFind;
 	import std.path : dirName;
-	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.config.limits : MemorySize;
 	import cydo.runtime.launch.types : MemoryKill;
 
 	auto scratch = TestDir("memory-prompt");
@@ -635,7 +635,7 @@ unittest
 	auto sharedBody = render(MemoryKiller.kernelSharedLimit);
 	assert(sharedBody.canFind(sharedLimit ~ " or the machine's memory"));
 	assert(sharedBody.canFind("killed for memory 1 time(s)"));
-	auto total = &app.runtimeState.testConfig.total_agent_memory.max;
+	auto total = &app.runtimeState.testConfig.total_agent_limits.memory.max;
 	*total = typeof(*total)(MemorySize.fromString("2G"), true);
 	auto base = render(MemoryKiller.kernelSharedLimit);
 	assert(base.canFind(sharedLimit ~ " (2G)"));

@@ -12,7 +12,8 @@ import dyaml.node : NodeID;
 import core.time : Duration, days, hours, minutes, seconds;
 import std.typecons : Nullable;
 
-public import cydo.runtime.config.memory : MemoryLimitsConfig, MemorySize, memoryLimitingInUse;
+public import cydo.runtime.config.limits : LimitsConfig, MemoryLimitsConfig, MemorySize,
+	SwapLimitsConfig, agentLimitsConfigured;
 public import cydo.runtime.config.paths : configPath;
 
 enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file, dev }
@@ -57,7 +58,7 @@ UnsandboxedCommandExecution parseUnsandboxedCommandExecution(string value, strin
 
 struct SandboxConfig
 {
-	@Optional MemoryLimitsConfig memory;
+	@Optional LimitsConfig limits;
 	@Optional SetInfo!bool isolate_filesystem;
 	@Optional SetInfo!bool isolate_processes;
 	@Optional SetInfo!bool isolate_environment;
@@ -365,7 +366,7 @@ struct AuthConfig
 
 struct CydoConfig
 {
-	@Optional MemoryLimitsConfig total_agent_memory;
+	@Optional LimitsConfig total_agent_limits;
 	@Key("name") WorkspaceConfig[] workspaces;
 	@Optional SandboxConfig sandbox;
 	@Optional PermissionsConfig permissions;
@@ -400,10 +401,10 @@ struct CydoConfig
 			throw new Exception("disk_cleanup_threshold_bytes must be positive");
 		version (linux) {}
 		else
-			if (memoryLimitingInUse(this))
-				throw new Exception("memory limits (sandbox.memory, total_agent_memory) "
+			if (agentLimitsConfigured(this))
+				throw new Exception("agent limits (sandbox.limits, total_agent_limits) "
 					~ "are only supported on Linux with systemd");
-		total_agent_memory.validate("total_agent_memory");
+		total_agent_limits.validate("total_agent_limits");
 		if (auth.session_lifetime.set)
 		{
 			import core.time : days, seconds;
@@ -478,7 +479,7 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 	import cydo.foundation.text.template_functions : loadTemplate;
 	import std.algorithm : canFind;
 
-	sandbox.memory.validate(source ~ ".memory");
+	sandbox.limits.validate(source ~ ".limits");
 	if (!sandbox.unsandboxed_command_execution.set)
 		return;
 
@@ -951,13 +952,13 @@ version (unittest)
 				"1073741824": "1073741824", "infinity": "infinity",
 				"+1": "1", "0x10": "16"])
 			{
-				write(path, "workspaces: {}\nsandbox: {memory: {max: " ~ scalar ~ "}}\n");
-				assert(loadConfig(configDir).sandbox.memory.max.value.toSystemd() == expected, scalar);
+				write(path, "workspaces: {}\nsandbox: {limits: {memory: {max: " ~ scalar ~ "}}}\n");
+				assert(loadConfig(configDir).sandbox.limits.memory.max.value.toSystemd() == expected, scalar);
 			}
 			foreach (zero; ["0", "0%"])
 			{
-				write(path, "workspaces: {}\nsandbox: {memory: {swap_max: " ~ zero ~ "}}\n");
-				assert(loadConfig(configDir).sandbox.memory.swap_max.value.toSystemd() == zero);
+				write(path, "workspaces: {}\nsandbox: {limits: {swap: {max: " ~ zero ~ "}}}\n");
+				assert(loadConfig(configDir).sandbox.limits.swap.max.value.toSystemd() == zero);
 			}
 		});
 	}
@@ -968,23 +969,25 @@ version (unittest)
 
 		withConfigFileFixture((string configDir, string path)
 		{
-			foreach (field; ["max", "high", "swap_max"])
-				foreach (scalar; ["8GB", "'+1'", "'0x10'", "'1e3'", "-1",
-					"123456.4", "1e3", "1e5", "1e6", "{=: 1G, other: garbage}",
-					"[1G]", "!custom 8G", "true", "'18446744073709551615'", "16777216T"])
-				{
-					write(path, "workspaces: {}\nsandbox: {memory: {" ~ field ~ ": " ~ scalar ~ "}}\n");
-					auto error = collectException!ConfigFileException(loadConfig(configDir));
-					assert(error !is null, scalar);
-					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
-					assert(error.msg.canFind(field), error.msg);
-				}
+			foreach (section, fields; ["memory": ["max", "high"], "swap": ["max"]])
+				foreach (field; fields)
+					foreach (scalar; ["8GB", "'+1'", "'0x10'", "'1e3'", "-1",
+						"123456.4", "1e3", "1e5", "1e6", "{=: 1G, other: garbage}",
+						"[1G]", "!custom 8G", "true", "'18446744073709551615'", "16777216T"])
+					{
+						write(path, "workspaces: {}\nsandbox: {limits: {" ~ section ~ ": {"
+							~ field ~ ": " ~ scalar ~ "}}}\n");
+						auto error = collectException!ConfigFileException(loadConfig(configDir));
+						assert(error !is null, scalar);
+						assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+						assert(error.msg.canFind(field), error.msg);
+					}
 
-			write(path, "workspaces: {}\nsandbox: {memory: {max: ~, high: null, swap_max: null}}\n");
-			auto memory = loadConfig(configDir).sandbox.memory;
-			assert(!memory.max.set && !memory.high.set && !memory.swap_max.set);
+			write(path, "workspaces: {}\nsandbox: {limits: {memory: {max: ~, high: null}, swap: {max: null}}}\n");
+			auto limits = loadConfig(configDir).sandbox.limits;
+			assert(!limits.memory.max.set && !limits.memory.high.set && !limits.swap.max.set);
 
-			write(path, "workspaces: {}\nsandbox: {memory: {max: 18446744073709551615}}\n");
+			write(path, "workspaces: {}\nsandbox: {limits: {memory: {max: 18446744073709551615}}}\n");
 			auto oversized = collectException!ConfigFileException(loadConfig(configDir));
 			assert(oversized !is null && oversized.kind == ConfigErrorKind.syntax);
 			assert(oversized.path == path, oversized.msg);
@@ -999,12 +1002,12 @@ version (unittest)
 		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (layout, location; [
-				"workspaces: {}\nsandbox: {memory: {%s: %s}}":
-					"sandbox.memory.",
-				"workspaces: {}\nagents: {claude: {sandbox: {memory: {%s: %s}}}}":
-					"agents['claude'].sandbox.memory.",
-				"workspaces: {local: {root: /tmp, sandbox: {memory: {%s: %s}}}}":
-					"workspaces['local'].sandbox.memory.",
+				"workspaces: {}\nsandbox: {limits: {memory: {%s: %s}}}":
+					"sandbox.limits.memory.",
+				"workspaces: {}\nagents: {claude: {sandbox: {limits: {memory: {%s: %s}}}}}":
+					"agents['claude'].sandbox.limits.memory.",
+				"workspaces: {local: {root: /tmp, sandbox: {limits: {memory: {%s: %s}}}}}":
+					"workspaces['local'].sandbox.limits.memory.",
 			])
 				foreach (field; ["max", "high"])
 					foreach (zero; ["0", "0%"])
@@ -1024,22 +1027,45 @@ version (unittest)
 
 		withConfigFileFixture((string configDir, string path)
 		{
-			foreach (field, values; ["max": ["0", "0%", "8388608T"],
-				"high": ["0", "0%", "'18446744073709551615'"],
-				"swap_max": ["8388608T", "'18446744073709551615'"]])
-				foreach (scalar; values)
-				{
-					write(path, "workspaces: {}\ntotal_agent_memory: {" ~ field ~ ": " ~ scalar ~ "}\n");
-					auto error = collectException!ConfigFileException(loadConfig(configDir));
-					assert(error !is null, scalar);
-					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
-					assert(error.msg.canFind(field), error.msg);
-				}
+			foreach (spec; [
+				["memory", "max", "0"], ["memory", "max", "0%"], ["memory", "max", "8388608T"],
+				["memory", "high", "0"], ["memory", "high", "0%"], ["memory", "high", "'18446744073709551615'"],
+				["swap", "max", "8388608T"], ["swap", "max", "'18446744073709551615'"],
+			])
+			{
+				write(path, "workspaces: {}\ntotal_agent_limits: {" ~ spec[0] ~ ": {"
+					~ spec[1] ~ ": " ~ spec[2] ~ "}}\n");
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null, spec[2]);
+				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+				assert(error.msg.canFind(spec[1]), error.msg);
+			}
 
 			foreach (zero; ["0", "0%"])
 			{
-				write(path, "workspaces: {}\ntotal_agent_memory: {swap_max: " ~ zero ~ "}\n");
-				assert(loadConfig(configDir).total_agent_memory.swap_max.value.toSystemd() == zero);
+				write(path, "workspaces: {}\ntotal_agent_limits: {swap: {max: " ~ zero ~ "}}\n");
+				assert(loadConfig(configDir).total_agent_limits.swap.max.value.toSystemd() == zero);
+			}
+		});
+	}
+
+	unittest // Removed memory limit keys fail with configy's unknown-key diagnostic.
+	{
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			foreach (yaml, expected; [
+				"workspaces: {}\nsandbox: {memory: {max: 1G}}\n": "limits",
+				"workspaces: {}\ntotal_agent_memory: {max: 1G}\n": "Did you mean: total_agent_limits",
+				"workspaces: {}\nsandbox: {limits: {memory: {swap_max: 0}}}\n": "swap_max",
+			])
+			{
+				write(path, yaml);
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null, yaml);
+				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+				assert(error.msg.canFind(expected), error.msg);
 			}
 		});
 	}

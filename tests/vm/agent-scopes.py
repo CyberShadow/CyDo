@@ -9,7 +9,7 @@ workspaces:
     root: /home/alice/ws
     sandbox:
       allow_privileged_task_overrides: true
-total_agent_memory: {max: 2G}
+total_agent_limits: {memory: {max: 2G}}
 """)
 
 config_path = "/home/alice/.config/cydo/config.yaml"
@@ -130,14 +130,14 @@ with subtest("starting without limits clears the previous slice limits"):
     machine.wait_for_open_port(3940)
     service_logs = f"journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=cydo.service _PID={service_pid()}"
     messages = value(service_logs)
-    match = re.search(r"Agent memory limits use (cydo-[a-f0-9]{12}\.slice)", messages)
+    match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice)", messages)
     assert match, messages
     slice_name = match[1]
     assert properties(slice_name, *slice_limits) == (unlimited | {"MemoryMax": "2147483648"})
 
     machine.succeed(ctl("stop cydo.service"))
     assert properties(slice_name, "MemoryMax") == {"MemoryMax": "2147483648"}
-    machine.succeed(alice(f"sed -i '/^total_agent_memory:/d' {config_path}"))
+    machine.succeed(alice(f"sed -i '/^total_agent_limits:/d' {config_path}"))
     machine.succeed(ctl("start cydo.service"))
     machine.wait_for_open_port(3940)
     assert properties(slice_name, *slice_limits) == unlimited

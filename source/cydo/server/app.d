@@ -3854,7 +3854,7 @@ class App
 		import std.conv : to;
 
 		return workflowTools.sendMemoryKillResume(tid, target, claim, () {
-			auto totalMax = config.total_agent_memory.max;
+			auto totalMax = config.total_agent_limits.memory.max;
 			auto killer = notice.attribution.killer;
 			return taskPrompts.readPromptFile("prompts/memory_kill_resume.md", tasks[tid].projectPath, [
 				"killer": killer == MemoryKiller.oomd ? "oomd" : "kernel",

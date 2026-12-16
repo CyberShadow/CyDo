@@ -250,7 +250,9 @@ workspaces: {}
 #       recurse_when: "{{ not is_project and depth < 4 }}"
 #     worktree_links: [AGENTS.md]
 #     sandbox:
-#       memory: {max: 8G, high: infinity, swap_max: 0}
+#       limits:
+#         memory: {max: 8G, high: infinity}
+#         swap: {max: 0}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
@@ -501,19 +503,20 @@ workspaces: {}
 #       paths:
 #         ~/work/shared: ro
 
-## memory
-## Sets per-agent memory limits on Linux. Fields merge independently from
+## limits
+## Sets per-agent resource limits on Linux. Fields merge independently from
 ## global to agent to workspace. Running agents keep their launch limits.
+##
+## ### memory
 ## Use bytes, uppercase K/M/G/T (base 1024), an integer percentage of
 ## system RAM, or infinity to lift an inherited limit. Use 1–100% for max
-## and high. Only swap_max accepts zero bytes or 0%. Numeric byte limits
-## must stay below the kernel's unlimited value.
+## and high. Numeric byte limits must stay below the kernel's unlimited value.
 ## YAML integers are byte counts (for example, +1 is 1 and 0x10 is 16).
 ## String byte counts require decimal digits and may use an uppercase suffix.
 ## Floating-point and exponent forms such as 1.0 and 1e3 are rejected.
-## max is the hard limit. swap_max bounds swap use. high is optional and
-## throttles memory allocations. Leave a wide gap below max when setting
-## high, since throttling can stall runaway processes for minutes.
+## max is the hard limit. high is optional and throttles memory allocations.
+## Leave a wide gap below max when setting high, since throttling can stall
+## runaway processes for minutes.
 ## An OOM kill can pick the agent itself. These limits protect against
 ## accidental exhaustion and can be changed by a malicious agent.
 ## With memory limits enabled, CyDo can resume a task automatically after
@@ -522,12 +525,19 @@ workspaces: {}
 ## message.
 ## To change the resume message, override prompts/memory_kill_resume.md in
 ## ~/.config/cydo/defs/ or in a project's .cydo/defs/.
+##
+## ### swap
+## max bounds swap use (systemd MemorySwapMax=). Uses the same units and
+## numeric bounds as memory, except that percentages are of swap and zero
+## bytes or 0% is allowed.
 
 # sandbox:
-#   memory: {max: 8G, high: 4G, swap_max: 0}
+#   limits:
+#     memory: {max: 8G, high: 4G}
+#     swap: {max: 0}
 
 ## Running CyDo as a systemd user service
-## Memory limits require systemd 254 or later, cgroup v2, and delegation of
+## Agent limits require systemd 254 or later, cgroup v2, and delegation of
 ## the memory controller. CyDo must be the main process of a user service so
 ## systemd stops its agents when CyDo stops, restarts, or crashes.
 ## The release tarball and the Nix flake's service package include a unit,
@@ -538,16 +548,18 @@ workspaces: {}
 ## A Codex task and its operation routes share that task’s app-server limits.
 ## Server-run Bash commands get their own scope with the same per-scope limits.
 
-## total_agent_memory
-## Aggregate memory limits shared by agents in this CyDo instance's slice.
-## Uses the same fields, units, and numeric bounds as sandbox.memory.
+## total_agent_limits
+## Aggregate limits shared by agents in this CyDo instance's slice.
+## Uses the same fields, units, and numeric bounds as sandbox.limits.
 ## Changes apply live to the slice and to agents launched afterwards.
 ## Title generation, the suggestion shadow run, and server-run Bash use the
-## session's launch settings until the task is relaunched. If memory limiting was off
+## session's launch settings until the task is relaunched. If scoping was off
 ## at launch, the agent and these subprocesses stay in the service cgroup.
 ## If the session started with per-task limits, its subprocesses keep those
 ## limits across reloads. CyDo logs the slice name when applying limits.
-# total_agent_memory: {max: 24G, high: 20G, swap_max: 0}
+# total_agent_limits:
+#   memory: {max: 24G, high: 20G}
+#   swap: {max: 0}
 
 ## ---------------------------------------------------------------------------
 ## Complete example
@@ -557,7 +569,9 @@ workspaces: {}
 
 ## cydo-init: complete-example begin
 # sandbox:
-#   memory: {max: 8G, high: 4G, swap_max: 0}
+#   limits:
+#     memory: {max: 8G, high: 4G}
+#     swap: {max: 0}
 #   isolate_filesystem: true
 #   unsandboxed_command_execution: no
 #   isolate_processes: true
@@ -577,7 +591,9 @@ workspaces: {}
 #     agent_identity: false
 #     name: Example User
 #     email: example@example.invalid
-# total_agent_memory: {max: 24G, high: 20G, swap_max: 0}
+# total_agent_limits:
+#   memory: {max: 24G, high: 20G}
+#   swap: {max: 0}
 ## cydo-init: complete-example end
 
 ## ===========================================================================
@@ -941,7 +957,9 @@ workspaces: {}
 #     driver: codex
 #     display_name: Custom Codex
 #     sandbox:
-#       memory: {max: 8G, high: infinity, swap_max: 0}
+#       limits:
+#         memory: {max: 8G, high: infinity}
+#         swap: {max: 0}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
@@ -989,8 +1007,8 @@ workspaces: {}
 ## prompt. Running agents keep their existing instruction, as do resumes
 ## that reuse the prompt, such as a bare Codex resume.
 ## Sandbox and permission edits affect subsequent launches or lookups.
-## The total_agent_memory limits update live for agents in the instance slice.
-## Running agents retain their per-task memory limits and other launch
+## The total_agent_limits update live for agents in the instance slice.
+## Running agents retain their per-task limits and other launch
 ## settings. Restart CyDo to
 ## apply a changed task_dir template or if init created ~/.config/cydo
 ## while the server was running.

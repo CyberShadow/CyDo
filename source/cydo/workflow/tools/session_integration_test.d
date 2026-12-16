@@ -1280,7 +1280,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (firstFailure != FirstFailureProbe.none)
 			{
 				import std.stdio : writeln;
-				import cydo.runtime.launch.types : AgentMemoryScope, MemoryKill, MemoryKiller;
+				import cydo.runtime.launch.types : AgentScope, MemoryKill, MemoryKiller;
 
 				auto task = &tasks[1];
 				auto session = cast(YieldGateTestAgent.FreezerSession) agent.session;
@@ -1308,7 +1308,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (memory)
 				{
 					task.agentSessionId = "resumable-first-turn";
-					task.launch.sandbox.memoryScope = AgentMemoryScope.init;
+					task.launch.sandbox.agentScope = AgentScope.init;
 					session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 					session.exit(-9);
 					drainNextTicks();
@@ -1615,10 +1615,10 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						"A failed retry must stay buffered until Unpause");
 					if (memoryExitAfterFailure)
 					{
-						import cydo.runtime.launch.types : AgentMemoryScope, MemoryKill, MemoryKiller;
+						import cydo.runtime.launch.types : AgentScope, MemoryKill, MemoryKiller;
 
 						tasks[1].agentSessionId = "resumable-disk-retry";
-						tasks[1].launch.sandbox.memoryScope = AgentMemoryScope.init;
+						tasks[1].launch.sandbox.agentScope = AgentScope.init;
 						session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 						session.exit(-9);
 						drainNextTicks();

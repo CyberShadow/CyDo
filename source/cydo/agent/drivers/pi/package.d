@@ -206,8 +206,8 @@ final class PiAgent : Agent
 			remove(rpc.prompt);
 		}
 		auto process = new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, rpc.args,
-			launch.bwrapIndex, launch.sandbox.memoryScope.isNull
-				? null : launch.sandbox.memoryScope.get.host.slice), workDir: launch.workDir, logName: "pi");
+			launch.bwrapIndex, launch.sandbox.agentScope.isNull
+				? null : launch.sandbox.agentScope.get.host.slice), workDir: launch.workDir, logName: "pi");
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
 			rpc.tools, () => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),

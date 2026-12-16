@@ -8,7 +8,7 @@ import core.sys.posix.fcntl : AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_WRON
 import core.sys.posix.signal : SIGKILL;
 import core.sys.posix.unistd : _exit, close, read, write;
 import cydo.foundation.process : spawnDetached;
-import cydo.runtime.launch.memory_scope : agentScopeCgroupPath, parseMemoryEventsLocal;
+import cydo.runtime.launch.agent_scope : agentScopeCgroupPath, parseMemoryEventsLocal;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
 import cydo.runtime.launch.types : classifyMemoryKill, MemoryEventCounts, MemoryKill;
 import std.conv : to;

@@ -1,4 +1,4 @@
-module cydo.runtime.config.memory;
+module cydo.runtime.config.limits;
 
 import configy.attributes : ConfigParser, Optional, SetInfo;
 import cydo.runtime.config : CydoConfig;
@@ -112,7 +112,6 @@ struct MemoryLimitsConfig
 {
 	@Optional SetInfo!MemorySize max;
 	@Optional SetInfo!MemorySize high;
-	@Optional SetInfo!MemorySize swap_max;
 
 	void validate(string path) const
 	{
@@ -128,48 +127,74 @@ struct MemoryLimitsConfig
 
 	bool anySet() const
 	{
-		return max.set || high.set || swap_max.set;
+		return max.set || high.set;
 	}
 }
 
-bool memoryLimitingInUse(const ref CydoConfig config)
+struct SwapLimitsConfig
 {
-	if (config.total_agent_memory.anySet() || config.sandbox.memory.anySet())
+	@Optional SetInfo!MemorySize max;
+
+	bool anySet() const
+	{
+		return max.set;
+	}
+}
+
+struct LimitsConfig
+{
+	@Optional MemoryLimitsConfig memory;
+	@Optional SwapLimitsConfig swap;
+
+	void validate(string path) const
+	{
+		memory.validate(path ~ ".memory");
+	}
+
+	bool anySet() const
+	{
+		return memory.anySet() || swap.anySet();
+	}
+}
+
+bool agentLimitsConfigured(const ref CydoConfig config)
+{
+	if (config.total_agent_limits.anySet() || config.sandbox.limits.anySet())
 		return true;
 	foreach (ref agent; config.agents)
-		if (agent.sandbox.memory.anySet())
+		if (agent.sandbox.limits.anySet())
 			return true;
 	foreach (ref workspace; config.workspaces)
-		if (workspace.sandbox.memory.anySet())
+		if (workspace.sandbox.limits.anySet())
 			return true;
 	return false;
 }
 
-unittest // Each configuration layer can enable memory limiting on its own.
+unittest // Each configuration layer can enable agent limits on its own.
 {
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 
 	CydoConfig empty;
-	assert(!memoryLimitingInUse(empty));
+	assert(!agentLimitsConfigured(empty));
 	auto limit = SetInfo!MemorySize(MemorySize.fromString("infinity"), true);
 
 	CydoConfig total;
-	total.total_agent_memory.max = limit;
-	assert(memoryLimitingInUse(total));
+	total.total_agent_limits.memory.max = limit;
+	assert(agentLimitsConfigured(total));
 
 	CydoConfig globalSandbox;
-	globalSandbox.sandbox.memory.max = limit;
-	assert(memoryLimitingInUse(globalSandbox));
+	globalSandbox.sandbox.limits.memory.max = limit;
+	assert(agentLimitsConfigured(globalSandbox));
 
 	CydoConfig agent;
 	agent.agents["claude"] = AgentConfig.init;
-	agent.agents["claude"].sandbox.memory.high = limit;
-	assert(memoryLimitingInUse(agent));
+	agent.agents["claude"].sandbox.limits.memory.high = limit;
+	assert(agentLimitsConfigured(agent));
 
 	CydoConfig workspace;
 	workspace.workspaces = [WorkspaceConfig.init];
-	workspace.workspaces[0].sandbox.memory.swap_max = limit;
-	assert(memoryLimitingInUse(workspace));
+	workspace.workspaces[0].sandbox.limits.swap.max = limit;
+	assert(agentLimitsConfigured(workspace));
 }
 
 unittest // Memory sizes render in systemd's canonical form.

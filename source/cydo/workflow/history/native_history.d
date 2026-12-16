@@ -249,8 +249,8 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 	sandbox.runtimeBase = runtimeBase;
 	version (linux)
 	{
-		import cydo.runtime.launch.memory_scope : resolveAgentMemoryScope;
-		sandbox.memoryScope = resolveAgentMemoryScope(config, layers.agent,
+		import cydo.runtime.launch.agent_scope : resolveAgentScope;
+		sandbox.agentScope = resolveAgentScope(config, layers.agent,
 			layers.workspace, scopeHost);
 	}
 	auto profile = resolveNativeHistoryProfile(sandbox, layers.rule);
@@ -817,7 +817,7 @@ version (linux) unittest // A host scopes either workspace, with limits from the
 	configured.sandbox.env["CODEX_HOME"] = buildPath(root, "profile");
 	config.agents["codex"] = configured;
 	auto limited = WorkspaceConfig("limited", root);
-	limited.sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
+	limited.sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
 	config.workspaces = [limited, WorkspaceConfig("unlimited", root)];
 
 	auto agent = createConfiguredAgent(config, "codex");

@@ -740,7 +740,7 @@ static:
 		import std.string : splitLines;
 		import cydo.runtime.launch.sandbox : prepareProcessLaunch;
 		import cydo.runtime.launch.types : AgentScopeHost, ProcessLaunch;
-		import cydo.runtime.config : memoryLimitingInUse;
+		import cydo.runtime.config : agentLimitsConfigured;
 		import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, resolveNativeHistoryContext;
 
 		initLogger();
@@ -748,8 +748,8 @@ static:
 		auto config = loadRuntimeConfig(configDir);
 		applyConfiguredLogLevel(config.log_level);
 
-		if (memoryLimitingInUse(config))
-			infof("Memory limits are not applied to agents launched by `cydo %s`", "replay-suggestions");
+		if (agentLimitsConfigured(config))
+			infof("Agent limits are not applied to agents launched by `cydo %s`", "replay-suggestions");
 
 		// Verify required files exist
 		auto metaPath = buildPath(dumpDir, "meta.json");

@@ -2075,7 +2075,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 					return spawnWorkerForTest_(handler);
 			return spawnAgyAcp(launch, handler, format("agy-%d", tid), "Antigravity ACP",
 				bypassPermissions: config.permissions.policy == "allow",
-				memoryScopeSlice: launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice);
+				memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice);
 		});
 	}
 

@@ -9,8 +9,8 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 	UserEntryPointDef, WorktreeMode,
 	byName, loadTaskTypes;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
-	GitIdentityConfig, HistoryUiConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
-	ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, UiConfig, UsageUiConfig, WorkspaceConfig;
+	GitIdentityConfig, HistoryUiConfig, LimitsConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
+	ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig, UiConfig, UsageUiConfig, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
 import dyaml.node : Node;
@@ -358,14 +358,20 @@ version (linux) unittest
 	assertKeys!WorkspaceConfig(at(root, ["workspaces", "example-project"]), ["name"]);
 	assertKeys!SandboxConfig(at(root, ["sandbox"]));
 	assertKeys!GitIdentityConfig(at(root, ["sandbox", "git"]));
-	assertKeys!MemoryLimitsConfig(at(root, ["sandbox", "memory"]));
-	assertKeys!MemoryLimitsConfig(at(root, ["total_agent_memory"]));
+	assertKeys!LimitsConfig(at(root, ["sandbox", "limits"]));
+	assertKeys!MemoryLimitsConfig(at(root, ["sandbox", "limits", "memory"]));
+	assertKeys!SwapLimitsConfig(at(root, ["sandbox", "limits", "swap"]));
+	assertKeys!LimitsConfig(at(root, ["total_agent_limits"]));
+	assertKeys!MemoryLimitsConfig(at(root, ["total_agent_limits", "memory"]));
+	assertKeys!SwapLimitsConfig(at(root, ["total_agent_limits", "swap"]));
 	foreach (path; [["agents", "custom-codex", "sandbox"],
 		["workspaces", "example-project", "sandbox"]])
 	{
 		assertKeys!SandboxConfig(at(root, path));
 		assertKeys!GitIdentityConfig(at(root, path ~ "git"));
-		assertKeys!MemoryLimitsConfig(at(root, path ~ "memory"));
+		assertKeys!LimitsConfig(at(root, path ~ "limits"));
+		assertKeys!MemoryLimitsConfig(at(root, path ~ ["limits", "memory"]));
+		assertKeys!SwapLimitsConfig(at(root, path ~ ["limits", "swap"]));
 	}
 	assertKeys!ProjectDiscoveryConfig(at(root, ["workspaces", "example-project", "project_discovery"]));
 	assertKeys!PermissionsConfig(at(root, ["permissions"]));

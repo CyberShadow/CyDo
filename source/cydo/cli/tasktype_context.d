@@ -249,7 +249,7 @@ unittest
 	import cydo.foundation.platform.path : canonicalProjectPath;
 	import cydo.foundation.testing : TestDir;
 	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
-	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.config.limits : MemorySize;
 	import std.algorithm : canFind;
 
 	auto scratch = TestDir("dump-context");
@@ -273,7 +273,7 @@ unittest
 	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
 
 	runtimeConfig.workspaces[0].sandbox.isolate_processes = SetInfo!bool(false);
-	runtimeConfig.workspaces[0].sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"));
+	runtimeConfig.workspaces[0].sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"));
 	assert(!renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
 
 	runtimeConfig.workspaces[0].sandbox.isolate_processes = SetInfo!bool(true);

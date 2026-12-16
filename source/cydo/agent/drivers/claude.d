@@ -172,8 +172,8 @@ class ClaudeCodeAgent : Agent
 			lastMcpConfigPath_, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
-			}, launch.bwrapIndex, launch.sandbox.memoryScope.isNull
-				? null : launch.sandbox.memoryScope.get.host.slice);
+			}, launch.bwrapIndex, launch.sandbox.agentScope.isNull
+				? null : launch.sandbox.agentScope.get.host.slice);
 	}
 
 	string extractResultText(string line)

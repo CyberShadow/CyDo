@@ -620,7 +620,7 @@ class CodexAgent : DriverServedHistoryAgent
 			"app-server", "--listen", "stdio://"];
 		auto codexHome = launch.nativeHistoryProfile.root;
 		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex,
-			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice));
+			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice));
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -7176,7 +7176,7 @@ unittest
 	import core.exception : AssertError;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
-	import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost;
+	import cydo.runtime.launch.types : AgentScope, AgentScopeHost;
 	import std.exception : collectException;
 
 	enum slice = "cydo-test.slice";
@@ -7184,7 +7184,7 @@ unittest
 	launch.wrapperPrefix = ["systemd-run", "--user", "--scope", "--slice=" ~ slice, "--"];
 	launch.cmdPrefix = launch.wrapperPrefix;
 	launch.executablePath = "/unused/codex";
-	launch.sandbox.memoryScope = AgentMemoryScope(host: AgentScopeHost(slice, "cydo.service"));
+	launch.sandbox.agentScope = AgentScope(host: AgentScopeHost(slice, "cydo.service"));
 
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection,
@@ -9109,7 +9109,7 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 {
 	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
 	import cydo.foundation.testing : HangGuard;
-	import cydo.runtime.launch.types : AgentMemoryScope, MemoryKiller;
+	import cydo.runtime.launch.types : AgentScope, MemoryKiller;
 	import core.sys.posix.sys.stat : chmod;
 	import std.algorithm : startsWith;
 	import std.conv : octal;
@@ -9153,9 +9153,9 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 		done
 SH");
 	assert(chmod(launch.executablePath.toStringz, octal!755) == 0);
-	AgentMemoryScope memoryScope;
-	memoryScope.host.slice = "cydo-test.slice";
-	launch.sandbox.memoryScope = memoryScope;
+	AgentScope agentScope;
+	agentScope.host.slice = "cydo-test.slice";
+	launch.sandbox.agentScope = agentScope;
 
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
@@ -9180,7 +9180,7 @@ SH");
 	if (!oneShotFirst)
 		openOneShot();
 	assert(agent.serverPool.length == 1 && agent.serverPool.values[0] is owner);
-	assert(__traits(getMember, child, "memoryScopeSlice") == memoryScope.host.slice);
+	assert(__traits(getMember, child, "memoryScopeSlice") == agentScope.host.slice);
 
 	InputState[] changes;
 	int[] exits;

@@ -126,8 +126,8 @@ private string[] buildScopePrefix(const ref ResolvedSandbox sandbox)
 {
 	version (linux)
 	{
-		import cydo.runtime.launch.memory_scope : memoryScopePrefix;
-		return memoryScopePrefix(sandbox);
+		import cydo.runtime.launch.agent_scope : agentScopePrefix;
+		return agentScopePrefix(sandbox);
 	}
 	else
 		return null;
@@ -1473,7 +1473,7 @@ version (linux) unittest // Env and direct launches execute the rendered sandbox
 version (linux) unittest // Scope wrapping preserves the sandbox command and survives launch cloning.
 {
 	import cydo.runtime.config : MemorySize;
-	import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryLimits;
+	import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryLimits;
 	import std.conv : octal;
 	import std.exception : collectException;
 	import std.file : mkdir, remove, rmdirRecurse, setAttributes, tempDir, write;
@@ -1497,7 +1497,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 		"--property=Before=cydo.service", "--property=MemoryMax=8589934592", "--"];
 	MemoryLimits limits;
 	limits.max = MemorySize.fromString("8G");
-	auto memoryScope = AgentMemoryScope(limits, AgentScopeHost(slice, "cydo.service"));
+	auto agentScope = AgentScope(limits, AgentScopeHost(slice, "cydo.service"));
 
 	auto bwrapSandboxRuntime = TestDir("rt");
 	ResolvedSandbox bwrapSandbox;
@@ -1506,7 +1506,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	bwrapSandbox.runtimeBase = RuntimeDirBase(bwrapSandboxRuntime.path, "cydo");
 	auto bwrapPrefix = buildCommandPrefix(bwrapSandbox, bin);
 	assert(bwrapPrefix[0] == bwrap);
-	bwrapSandbox.memoryScope = memoryScope;
+	bwrapSandbox.agentScope = agentScope;
 	assert(buildCommandPrefix(bwrapSandbox, bin) == scopePart ~ bwrapPrefix);
 
 	ResolvedSandbox envSandbox;
@@ -1515,7 +1515,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	auto profile = rendererTestNativeHistoryProfile(envSandbox, rule, buildPath(bin, "profile"));
 	auto envPrefix = buildCommandPrefix(envSandbox, bin);
 	assert(envPrefix[0 .. 4] == ["env", "-i", "-C", bin]);
-	envSandbox.memoryScope = memoryScope;
+	envSandbox.agentScope = agentScope;
 	assert(buildCommandPrefix(envSandbox, bin) == scopePart ~ envPrefix);
 
 	auto launch = prepareProcessLaunch(envSandbox, rule, profile, bin);
@@ -1527,7 +1527,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	foreach (unit, propertyValue; ["_cydo.service": "_cydo.service", "-cydo.service": "-cydo.service",
 		`cydo@a\x2db.service`: `cydo@a\\x2db.service`])
 	{
-		envSandbox.memoryScope = AgentMemoryScope(limits, AgentScopeHost(slice, unit));
+		envSandbox.agentScope = AgentScope(limits, AgentScopeHost(slice, unit));
 		auto args = buildCommandPrefix(envSandbox, bin);
 		assert(args.canFind("--property=BindsTo=" ~ propertyValue));
 		assert(args.canFind("--property=StopPropagatedFrom=" ~ propertyValue));

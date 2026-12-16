@@ -57,9 +57,9 @@ struct AgentScopeHost
 	string boundUnit;
 }
 
-struct AgentMemoryScope
+struct AgentScope
 {
-	MemoryLimits limits;
+	MemoryLimits memory;
 	AgentScopeHost host;
 }
 
@@ -98,7 +98,7 @@ struct ResolvedSandbox
 	Nullable!(string[]) bwrapCandidates;
 	/// Directory holding the host passwd and group databases copied into isolated sandboxes.
 	string accountDir = "/etc";
-	Nullable!AgentMemoryScope memoryScope;
+	Nullable!AgentScope agentScope;
 
 	@property bool useBwrap() const { return isolate_filesystem || isolate_processes; }
 }

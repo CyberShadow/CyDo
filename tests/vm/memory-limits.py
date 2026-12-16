@@ -117,15 +117,19 @@ def task_status(tid):
     ]))
 
 
-prepare_workspace("""  memory: {max: 1G, high: 768M, swap_max: 0}
+prepare_workspace("""  limits:
+    memory: {max: 1G, high: 768M}
+    swap: {max: 0}
 default_agent: claude
 log_level: trace
 workspaces:
   local:
     root: /home/alice/ws
     sandbox:
-      memory: {high: infinity}
-total_agent_memory: {max: 3G, high: 2560M}
+      limits:
+        memory: {high: infinity}
+total_agent_limits:
+  memory: {max: 3G, high: 2560M}
 """)
 listen_log = "CyDo server listening on"
 
@@ -139,7 +143,7 @@ with subtest("user service and instance slice"):
     listen_line = f"{listen_log} http://localhost:3940"
     machine.wait_until_succeeds(service_logs + " | grep -Fq " + shlex.quote(listen_line), timeout=HANG_TIMEOUT)
     messages = value(service_logs)
-    match = re.search(r"Agent memory limits use (cydo-[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
+    match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
     slice_name = match[1]
     assert properties(slice_name, "MemoryMax", "MemoryHigh", "MemorySwapMax") == {
