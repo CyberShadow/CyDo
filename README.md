@@ -243,22 +243,6 @@ and the [task-types.yaml template](source/cydo/cli/init_templates/task-types.yam
 For Pi and Antigravity setup and agent configuration, see the [Pi guide](docs/PI.md) and the [Antigravity guide](docs/AGY.md).
 Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
-## Project Status
-
-CyDo is under active development. Phases 1–11 of the [roadmap](docs/VISION.md) are implemented.
-
-- [x] Web UI with real-time streaming
-- [x] Multi-session management
-- [x] SQLite persistence
-- [x] Workspace discovery and bubblewrap sandboxing
-- [x] Custom MCP tools for sub-task creation
-- [x] YAML-driven task type system
-- [x] Git worktree isolation
-- [x] Continuations (automatic successor task spawning)
-- [x] Inter-task communication (child-parent clarification)
-- [x] Steward review agents (steward singletons consulted on plans and commits)
-- [x] Merge train (an integrator singleton queues, checks and lands work)
-
 ## License
 
 CyDo is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).
