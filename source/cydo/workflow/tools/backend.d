@@ -10766,7 +10766,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		const selfEdge = scenario == "self edge";
 		if (selfEdge)
 			f.taskTypes[0].continuations[mode].task_type = "parent";
-		f.taskTypes[1].prompt_template = "prompt.md";
+		f.tasks[tid].entryPoint = "start";
 		f.taskTypes[1].creatable_tasks = f.taskTypes[0].creatable_tasks;
 		assert(f.persistence.createTask() == tid);
 		f.persistence.setTaskType(tid, f.tasks[tid].taskType);
@@ -10821,6 +10821,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 			};
 		}
 		b.host_.promptSearchPath = (string projectPath) => [root];
+		b.host_.entryPointsForProject = (string projectPath) => [UserEntryPointDef("start", "parent", "Start", "prompt.md")];
 		TaskOverrides[] broadcasted;
 		auto broadcast = b.host_.broadcastTaskUpdate;
 		b.host_.broadcastTaskUpdate = (int updatedTid) {
@@ -11789,7 +11790,7 @@ unittest
 	auto scratch = TestDir("bwt");
 	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
 	f.batch.taskTypes[1].output_type = [OutputType.commit];
-	f.batch.taskTypes[1].prompt_template = "child.md";
+	f.batch.taskTypes[0].creatable_tasks[0].prompt_template = "child.md";
 	write(buildPath(scratch.path, "child.md"), "Validated child template\n\n{{ task_description }}");
 	f.backend.host_.promptSearchPath = (string projectPath) => [scratch.path];
 	f.turns.acquire(1);

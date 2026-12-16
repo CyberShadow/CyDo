@@ -409,7 +409,7 @@ unittest
 	auto root = loadYamlString(yaml, "task-types-template.yaml");
 	auto parsed = parseYamlConfigString!TaskTypesFile(yaml, "task-types-template.yaml");
 	assertKeys!TaskTypesFile(root);
-	assertKeys!TaskTypeDef(at(root, ["task_types", "approval_steward"]), ["name"]);
+	assertKeys!TaskTypeDef(at(root, ["task_types", "coordinator"]), ["name"]);
 	assertKeys!CreatableTaskDef(at(root, ["task_types", "coordinator", "creatable_tasks", "implement_change"]),
 		["name", "result_note"]);
 	assertKeys!CreatableTaskDef(at(root, ["task_types", "research_console", "creatable_tasks", "test"]),
@@ -568,8 +568,6 @@ version (unittest)
 			auto source = promptTemplateSource(dirs, path);
 			string[string] vars = ["task_description": description,
 				"output_file": outputFile, "output_dir": outputDir];
-			if (role.knowledge_base.length > 0)
-				vars["knowledge_base"] = role.knowledge_base;
 			string[string] extra;
 			if (handoff)
 				extra["result_text"] = vars["result_text"] = result;
@@ -608,8 +606,6 @@ version (unittest)
 					assert(modelClass == (resolved == "codex" ? "small" : "large"));
 			}
 
-			if (role.prompt_template.length > 0)
-				checkPrompt(*role, role.prompt_template);
 			if (role.system_prompt_template.length > 0)
 			{
 				bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
@@ -618,8 +614,6 @@ version (unittest)
 				vars["task_type"] = name;
 				vars["output_file"] = outputFile;
 				vars["output_dir"] = outputDir;
-				if (role.knowledge_base.length > 0)
-					vars["knowledge_base"] = role.knowledge_base;
 				vars["role_prompt"] = renderStrictExample(
 					promptTemplateSource(dirs, role.system_prompt_template), vars);
 				auto rendered = loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs,
@@ -761,8 +755,6 @@ unittest // The complete examples and documented edits load through the runtime.
 	write(buildPath(root, "system_prompts", "my_task.md"), "Guide this research.");
 	write(buildPath(root, "prompts", "sample_report.md"),
 		"Write a report at {{ output_file }} about: {{ task_description }}");
-	write(buildPath(root, "system_prompts", "sample_steward.md"),
-		"Review the request for quality and report your findings.");
 	auto promptDirs = [root, dirName(packaged)];
 	auto configured = (string name) => agentMembers(config, name);
 	auto catalog = loadTaskTypes(packaged, overlay);
@@ -803,7 +795,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	assert(catalog.entryPoints.byName(config.default_task_type) !is null);
 	assert(catalog.entryPoints.byName(config.workspaces[0].default_task_type) !is null);
 	auto console = catalog.types.byName("research_console");
-	foreach (name; ["coordinator", "report_writer", "approval_steward", "native_helper", "worktree_builder"])
+	foreach (name; ["coordinator", "report_writer", "native_helper", "worktree_builder"])
 		assert(console.creatable_tasks.byName(name).resolvedType == name);
 
 }

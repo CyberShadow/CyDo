@@ -234,8 +234,8 @@ section, and writing `{{ default }}` inside a section override extends the
 lower-priority section.
 
 The master and its sections receive `task_type`, `role_prompt`,
-`generated_guidance`, `interactive`, and `suggestions`, plus `output_file`,
-`output_dir`, and `knowledge_base` when set. Role templates also receive
+`generated_guidance`, `interactive`, and `suggestions`, plus `output_file` and
+`output_dir` when set. Role templates also receive
 `task_type`. To exclude a section for a single task type, gate `{{ default }}`
 on `task_type` in a section override:
 
@@ -468,5 +468,4 @@ overseer. The overseer delegates implementation, review, and verification
 and feeds objections back to the implementer. See the shipped definitions
 for the actual edges and the instructions each task receives.
 
-Steward approval and upkeep are schema concepts. The server does not
-schedule stewards or enforce the serial and max_turns settings.
+The server does not enforce the `max_turns` setting as a runtime limit.

@@ -28,7 +28,6 @@ task_types:
     model_class: large
     read_only: true
     output_type: []
-    knowledge_base: .cydo/memory/flaky-tests/
     creatable_entry_points:
       agentic: { default: true }
     creatable_tasks:

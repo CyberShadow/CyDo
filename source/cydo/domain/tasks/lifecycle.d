@@ -26,8 +26,7 @@ struct TaskTypeChange
 		{
 			if (!amendments.prompt_template)
 				previous.prompt_template = resolvePromptSource(previousType, dirs, previousEntryTemplate).text;
-			auto sameInput = previousEntryTemplate == entryTemplate
-				&& (entryTemplate.length > 0 || previousType.prompt_template == type.prompt_template);
+			auto sameInput = previousEntryTemplate == entryTemplate;
 			next.prompt_template = !amendments.prompt_template && sameInput ? previous.prompt_template
 				: resolvePromptSource(type, dirs, entryTemplate).text;
 		}
@@ -69,15 +68,13 @@ unittest // Amendments depend only on the destination default.
 	write(buildPath(root, "invalid.md"), "{{ default }}");
 	write(buildPath(root, "destination.md"), "Destination default");
 
-	auto source = TaskTypeDef(name: "previous", prompt_template: "invalid.md",
-		system_prompt_template: "invalid.md");
-	auto destination = TaskTypeDef(name: "destination", prompt_template: "destination.md",
-		system_prompt_template: "destination.md");
+	auto source = TaskTypeDef(name: "previous", system_prompt_template: "invalid.md");
+	auto destination = TaskTypeDef(name: "destination", system_prompt_template: "destination.md");
 	TaskOverrides overrides;
 	overrides.prompt_template = "{{ default | upper }}";
 	overrides.system_prompt_template = "{{ default }}";
 
-	auto change = TaskTypeChange(overrides, source, destination, [root], "", "");
+	auto change = TaskTypeChange(overrides, source, destination, [root], "invalid.md", "destination.md");
 	assert(change.carry.kept == overrides);
 	assert(change.carry.dropped.length == 0);
 }

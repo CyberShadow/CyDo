@@ -151,7 +151,7 @@ final class TaskPrompts
 			epTemplate, td.overrides.prompt_template);
 		if (templateText !is null && source.text !is null)
 			*templateText = source.text;
-		return renderPromptSource(def, textContent, source, host.outputPath(td));
+		return renderPromptSource(textContent, source, host.outputPath(td));
 	}
 
 	void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,

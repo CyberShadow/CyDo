@@ -127,7 +127,7 @@ final class TaskSettings
 				{
 					auto source = resolvePromptSource(def, dirs,
 						ep is null ? null : ep.prompt_template, replacement.prompt_template);
-					renderPromptSource(def, description, source, output);
+					renderPromptSource(description, source, output);
 				}
 				else
 				{

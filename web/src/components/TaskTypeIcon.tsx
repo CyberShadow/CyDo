@@ -22,8 +22,6 @@ import integratorIcon from "../icons/integrator.svg?raw";
 import implementIcon from "../icons/implement.svg?raw";
 import verifyIcon from "../icons/verify.svg?raw";
 import reviewIcon from "../icons/review.svg?raw";
-import stewardQualityIcon from "../icons/steward-quality.svg?raw";
-import stewardSecurityIcon from "../icons/steward-security.svg?raw";
 import checkIcon from "../icons/check.svg?raw";
 import dotIcon from "../icons/dot.svg?raw";
 import pauseIcon from "../icons/pause.svg?raw";
@@ -66,8 +64,6 @@ const rawIcons: Record<string, string> = {
   implement: implementIcon,
   verify: verifyIcon,
   review: reviewIcon,
-  "steward-quality": stewardQualityIcon,
-  "steward-security": stewardSecurityIcon,
 };
 
 /** Convert raw SVG to a CSS data URI for mask-image. */

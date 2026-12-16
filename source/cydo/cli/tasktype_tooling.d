@@ -24,20 +24,17 @@ void printTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 	{
 		auto outputStr = def.output_type.length == 0 ? "—"
 			: def.output_type.map!(o => cast(string) o).join("+");
-		writefln("  %-20s  model: %-6s  output: %-14s%s%s%s%s",
+		writefln("  %-20s  model: %-6s  output: %-14s%s%s",
 			def.name,
 			def.model_class.source,
 			outputStr,
 			def.read_only ? "  [ro]" : "",
-			def.steward ? "  [steward]" : "",
-			def.serial ? "  [serial]" : "",
 			def.name in entryPointTargets ? "  [entry-point]" : "",
 		);
 	}
 
-	auto stewards = types.filter!(d => d.steward).array;
-	writefln("\n  %d types total, %d entry points, %d stewards",
-		types.length, entryPoints.length, stewards.length);
+	writefln("\n  %d types total, %d entry points",
+		types.length, entryPoints.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -50,7 +47,7 @@ private struct SimTask
 	string typeName;
 	string description;
 	int parentId;
-	string status; // active, completed, rejected
+	string status; // active, completed
 	string chosenContinuation;
 }
 
@@ -58,7 +55,6 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 {
 	writeln("=== Workflow Simulator ===\n");
 
-	auto stewardNames = types.filter!(d => d.steward).map!(d => d.name).array;
 	auto epNames = entryPoints.map!(ep => ep.name).array;
 
 	if (epNames.length == 0)
@@ -68,8 +64,6 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 	}
 
 	writefln("User entry points: %s", epNames.join(", "));
-	if (stewardNames.length > 0)
-		writefln("Active stewards: %s", stewardNames.join(", "));
 	writeln();
 
 	SimTask[] tasks;
@@ -153,42 +147,11 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 			{
 				auto cont = def.continuations[cn];
 				string flags;
-				if (cont.requires_approval)
-					flags ~= " (approval)";
 				if (cont.keep_context)
 					flags ~= " (keep-context)";
 				labels ~= format("%s → %s%s", cn, cont.task_type, flags);
 			}
 			writefln("    Continuations: %s", labels.join(", "));
-		}
-
-		if (def.steward)
-			writefln("    Domain: %s", def.steward_domain);
-
-		// Simulate agent work
-		if (def.steward)
-		{
-			// Steward: ask for approve/reject
-			write("    > Approve? (y/n): ");
-			auto response = prompt();
-			if (eof)
-				return;
-			if (response == "y" || response == "Y")
-			{
-				writefln("    → APPROVED");
-				tasks[taskIdx].status = "completed";
-			}
-			else
-			{
-				write("    > Reason: ");
-				auto reason = prompt();
-				if (eof)
-					return;
-				writefln("    → REJECTED: %s", reason);
-				tasks[taskIdx].status = "rejected";
-			}
-			writeln();
-			return;
 		}
 
 		// Simulate creatable sub-tasks (modal: agent stays alive, gets results)
@@ -244,76 +207,38 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 			writefln("    (on_yield: auto-continues to %s if no explicit continuation)",
 				def.on_yield.task_type);
 
-		// Pick a continuation (modeled as a tool call that can be retried on rejection)
+		// Pick a continuation
 		auto contNames = def.continuations.keys.array.sort.release;
-		while (!eof)
+		if (eof)
+			return;
+		string chosen;
+		if (contNames.length == 1)
 		{
-			string chosen;
-			if (contNames.length == 1)
-			{
-				writefln("    > Continuation: %s (only option)", contNames[0]);
-				chosen = contNames[0];
-			}
-			else
-			{
-				writef("    > Choose continuation (%s): ", contNames.join(", "));
-				auto choice = prompt();
-				if (eof)
-					return;
-				if (!contNames.canFind(choice))
-				{
-					writefln("    Invalid choice '%s', using '%s'", choice, contNames[0]);
-					choice = contNames[0];
-				}
-				chosen = choice;
-			}
-
-			auto cont = def.continuations[chosen];
-
-			// Handle approval gate (tool call blocks while stewards review)
-			if (cont.requires_approval && stewardNames.length > 0)
-			{
-				writefln("    Approval required — invoking %d steward(s)...\n",
-					stewardNames.length);
-
-				// Record where this round's steward tasks start
-				auto roundStart = tasks.length;
-
-				foreach (s; stewardNames)
-					createTask(s, format("Review: %s", desc), id);
-
-				// Check only this round's steward results
-				bool allApproved = true;
-				string rejectionFeedback;
-				foreach (ref t; tasks[roundStart .. $])
-				{
-					if (t.status == "rejected")
-					{
-						allApproved = false;
-						rejectionFeedback = format("steward #%d (%s) rejected",
-							t.id, t.typeName);
-						break;
-					}
-				}
-
-				if (!allApproved)
-				{
-					writefln("    REJECTED — %s. Agent can rework and retry.\n",
-						rejectionFeedback);
-					continue; // agent retries continuation tool call
-				}
-
-				writeln("    All stewards approved.\n");
-			}
-
-			// Approved (or no approval needed) — commit the continuation
-			tasks[taskIdx].status = "completed";
-			tasks[taskIdx].chosenContinuation = chosen;
-
-			// Create successor
-			createTask(cont.task_type, desc, id);
-			break;
+			writefln("    > Continuation: %s (only option)", contNames[0]);
+			chosen = contNames[0];
 		}
+		else
+		{
+			writef("    > Choose continuation (%s): ", contNames.join(", "));
+			auto choice = prompt();
+			if (eof)
+				return;
+			if (!contNames.canFind(choice))
+			{
+				writefln("    Invalid choice '%s', using '%s'", choice, contNames[0]);
+				choice = contNames[0];
+			}
+			chosen = choice;
+		}
+
+		auto cont = def.continuations[chosen];
+
+		// Commit the continuation
+		tasks[taskIdx].status = "completed";
+		tasks[taskIdx].chosenContinuation = chosen;
+
+		// Create successor
+		createTask(cont.task_type, desc, id);
 	}
 
 	createTask(startType, description, 0);
@@ -347,13 +272,11 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 
 		auto contInfo = t.chosenContinuation.length > 0
 			? format(" → %s", t.chosenContinuation) : "";
-		auto typeDef = types.byName(t.typeName);
 		writefln("%s#%d %s [%s%s]%s",
 			indent, t.id, t.typeName, t.status, contInfo,
-			(typeDef !is null && typeDef.steward) ? "" :
-				(t.description.length > 40
-					? format(" \"%s…\"", t.description[0 .. 40])
-					: format(" \"%s\"", t.description)));
+			t.description.length > 40
+				? format(" \"%s…\"", t.description[0 .. 40])
+				: format(" \"%s\"", t.description));
 	}
 	writeln();
 }
@@ -364,8 +287,6 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 
 void generateDot(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 {
-	auto stewardNames = types.filter!(d => d.steward).map!(d => d.name).array;
-
 	// Build a set of entry point target types for coloring
 	bool[string] entryPointTargets;
 	foreach (ref ep; entryPoints)
@@ -389,12 +310,7 @@ void generateDot(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 	{
 		string shape, style, fillcolor;
 
-		if (def.steward)
-		{
-			shape = "octagon";
-			fillcolor = "#fff3cd";
-		}
-		else if (def.name in entryPointTargets)
+		if (def.name in entryPointTargets)
 		{
 			shape = "box";
 			fillcolor = "#d4edda";
@@ -426,8 +342,6 @@ void generateDot(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 			else if (cont.worktree == WorktreeMode.require)
 				label ~= " ⎘?";
 			auto attrs = format("label=\"%s\"", label);
-			if (cont.requires_approval)
-				attrs ~= " style=bold color=\"#856404\"";
 			writefln("    %s -> %s [%s];", def.name, cont.task_type, attrs);
 		}
 	}
@@ -466,33 +380,13 @@ void generateDot(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 		}
 	}
 
-	// Steward review edges (dotted, from approval-gated continuations to stewards)
-	if (stewardNames.length > 0)
-	{
-		writeln();
-		writeln("    // Steward review relationships");
-		foreach (ref def; types)
-		{
-			foreach (_, ref cont; def.continuations)
-			{
-				if (cont.requires_approval)
-				{
-					foreach (s; stewardNames)
-						writefln("    %s -> %s [style=dotted arrowhead=diamond color=\"#856404\" constraint=false];",
-							def.name, s);
-					break; // one set of steward edges per source node
-				}
-			}
-		}
-	}
-
 	// Legend
 	writeln();
 	writeln("    subgraph cluster_legend {");
 	writeln("        label=\"Legend\" style=dashed fontname=\"Helvetica\" fontsize=10;");
 	writeln("        node [shape=plaintext fontsize=9];");
-	writeln("        leg1 [label=\"Green = user entry point\\lGray = agent-initiated\\lYellow = steward\\l\"];");
-	writeln("        leg2 [label=\"Solid arrow = continuation\\lDashed arrow = creates sub-task\\lBold arrow = requires approval\\lDotted diamond = steward review\\l⟳ = keep context (session fork)\\l⎘ = fork worktree\\l⎘? = require worktree\\l\"];");
+	writeln("        leg1 [label=\"Green = user entry point\\lGray = agent-initiated\\l\"];");
+	writeln("        leg2 [label=\"Solid arrow = continuation\\lDashed arrow = creates sub-task\\l⟳ = keep context (session fork)\\l⎘ = fork worktree\\l⎘? = require worktree\\l\"];");
 	writeln("    }");
 
 	writeln("}");

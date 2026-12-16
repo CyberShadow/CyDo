@@ -69,7 +69,6 @@
 #   - creatable_entry_points: top-level user tasks this type may create (CreateTask)
 #   - creatable_tasks: modal sub-tasks (agent stays alive, gets results back)
 #   - continuations: exec-style successors (agent is done, next task takes over)
-#   - requires_approval: all stewards must approve before successor spawns
 #
 # User entry points are defined in the user_entry_points section below.
 # They are edges from the user to a task type, carrying their own description,
@@ -587,8 +586,7 @@ task_types:
   # Autonomous pipeline — state machine with recursive decomposition
   #
   # These types form the plan → execute → implement → verify → review chain.
-  # Agents proceed through continuations without user interaction (unless
-  # gated by requires_approval). Stewards review at approval gates.
+  # Agents proceed through continuations without user interaction.
   # =========================================================================
 
   triage:
@@ -608,12 +606,10 @@ task_types:
     continuations:
       implement:
         task_type: oversee
-        requires_approval: true
         keep_context: true
         prompt_template: prompts/enter_oversee.md
       decompose:
         task_type: decompose
-        requires_approval: true
         keep_context: true
         prompt_template: prompts/enter_decompose.md
 
@@ -726,34 +722,3 @@ task_types:
     model_class: large
     read_only: true
     output_type: [report]
-
-  # =========================================================================
-  # Stewards — stateful review agents that gate approval
-  # =========================================================================
-
-  steward_quality:
-    icon: steward-quality
-    prompt_template: prompts/steward_quality.md
-    steward: true
-    steward_domain: >
-      Code quality, project conventions, antipatterns, consistency.
-      Ensures code follows established patterns and doesn't introduce
-      technical debt.
-    model_class: large
-    read_only: true
-    output_type: [report]
-    serial: true
-    knowledge_base: .cydo/stewards/quality/
-
-  steward_security:
-    icon: steward-security
-    prompt_template: prompts/steward_security.md
-    steward: true
-    steward_domain: >
-      Security vulnerabilities, unsafe patterns, injection risks,
-      authentication/authorization issues, data exposure.
-    model_class: large
-    read_only: true
-    output_type: [report]
-    serial: true
-    knowledge_base: .cydo/stewards/security/

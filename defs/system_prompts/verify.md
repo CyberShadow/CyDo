@@ -123,7 +123,7 @@ Your report must include:
 Use **PARTIAL** when checks pass but some aspects could not be verified (no
 test suite, missing tool, no way to exercise a code path). PARTIAL flows to
 review like PASS, but your report must flag exactly what wasn't covered so
-the reviewer and stewards can assess the gaps.
+the reviewer can assess the gaps.
 
 ## Completion
 

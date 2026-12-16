@@ -325,9 +325,9 @@ unittest
 	review.creatable_tasks = [CreatableTaskDef("implement", "implement",
 		WorktreeMode.inherit, "", "", "Implement the requested change.")];
 	review.continuations = [
-		"finish": ContinuationDef("finish", false, true, WorktreeMode.inherit, "",
+		"finish": ContinuationDef("finish", true, WorktreeMode.inherit, "",
 			"Wrap up in the same session."),
-		"handoff": ContinuationDef("followup", false, false, WorktreeMode.inherit,
+		"handoff": ContinuationDef("followup", false, WorktreeMode.inherit,
 			"", "Hand off to a fresh task."),
 	];
 
@@ -474,9 +474,9 @@ unittest
 	review.creatable_tasks = [CreatableTaskDef("implement", "implement",
 		WorktreeMode.inherit, "", "", verbose)];
 	review.continuations = [
-		"finish": ContinuationDef("finish", false, true, WorktreeMode.inherit, "",
+		"finish": ContinuationDef("finish", true, WorktreeMode.inherit, "",
 			verbose),
-		"handoff": ContinuationDef("followup", false, false, WorktreeMode.inherit,
+		"handoff": ContinuationDef("followup", false, WorktreeMode.inherit,
 			"", verbose),
 	];
 

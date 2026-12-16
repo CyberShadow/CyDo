@@ -132,20 +132,14 @@ void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
 		auto epNames = entryPoints.filter!(ep => ep.resolvedType == typeName).map!(ep => ep.name).join(", ");
 		writefln("Entry points:   %s", epNames.length > 0 ? epNames : "—");
 	}
-	if (def.steward)
-	{
-		writefln("Steward:        true");
-		writefln("Steward domain: %s", def.steward_domain.strip);
-	}
 	if (def.max_turns > 0)
 		writefln("Max turns:      %d", def.max_turns);
 	if (def.on_yield.task_type.length > 0)
-		writefln("On-yield:       %s%s%s%s",
+		writefln("On-yield:       %s%s%s",
 			def.on_yield.task_type,
 			def.on_yield.keep_context ? " (keep-context)" : "",
 			def.on_yield.worktree != WorktreeMode.inherit
-				? format(" (worktree: %s)", def.on_yield.worktree) : "",
-			def.on_yield.requires_approval ? " (approval)" : "");
+				? format(" (worktree: %s)", def.on_yield.worktree) : "");
 	writefln("Disallowed:     (agent-specific)");
 	writeln();
 
@@ -200,8 +194,8 @@ unittest
 	review.creatable_entry_points = [CreatableEntryPointDef("review")];
 	review.creatable_tasks = [CreatableTaskDef("implement", "implement", WorktreeMode.inherit, "", "", "Implement the requested change.")];
 	review.continuations = [
-		"finish": ContinuationDef("finish", false, true, WorktreeMode.inherit, "", "Wrap up in the same session."),
-		"handoff": ContinuationDef("followup", false, false, WorktreeMode.inherit, "", "Hand off to a fresh task."),
+		"finish": ContinuationDef("finish", true, WorktreeMode.inherit, "", "Wrap up in the same session."),
+		"handoff": ContinuationDef("followup", false, WorktreeMode.inherit, "", "Hand off to a fresh task."),
 	];
 
 	TaskTypeDef implement;

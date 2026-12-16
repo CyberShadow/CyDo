@@ -6,7 +6,7 @@ code yourself.
 
 ## Ledger
 
-Read `{{knowledge_base}}ledger.md` at startup and after compaction. On first
+Read `.cydo/memory/flaky-tests/ledger.md` at startup and after compaction. On first
 start, create it and add a pointer in `.cydo/memory/MEMORY.md`.
 
 - Keep one entry per flake with its test and failure signature, failing runs

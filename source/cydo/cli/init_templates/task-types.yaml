@@ -82,10 +82,8 @@ task_types: {}
 ##    {{ read_file("~/notes/workflow.md") }}
 ##    Use | trim to remove leading and trailing whitespace.
 ## 5. Make the type reachable from a user entry, a child tool on a parent
-##    type, a named continuation, or on_yield. An entry point or a
-##    keep-context transition always needs its own prompt even if its
-##    target is a steward. For other edges to ordinary types the prompt
-##    also goes on the edge. Stewards may provide a node-level prompt.
+##    type, a named continuation, or on_yield. Every entry point, child edge,
+##    continuation, and on_yield edge carries its own prompt_template.
 ## 6. Give every edge an existing target. Every path to a type that emits
 ##    commits or a worktree needs a worktree. Interactive types have no
 ##    outputs or on_yield and can only continue with keep_context.
@@ -139,8 +137,7 @@ task_types: {}
 ## Accepted values: check, dot, plus, question, archive, import, subtasks,
 ##   blank, conversation, plan-mode, bug-mode, write-mode, crate, plan,
 ##   quick-research, research, bug, reproduce, spike, test, work, triage,
-##   decompose, oversee, integrator, implement, verify, review,
-##   steward-quality, steward-security.
+##   decompose, oversee, integrator, implement, verify, review.
 ## Notes: Unknown keys produce no icon. The new-task picker uses only the
 ##   configured icon, without falling back to the task-type name.
 # task_types:
@@ -165,29 +162,19 @@ task_types: {}
 #   coordinator:
 #     tool_guidance: Choose this role when you need research coordinated.
 
-## prompt_template
-## Purpose: Supplies a steward’s node-level user prompt.
-## Type: Path string relative to defs.
-## Default: Empty. Ordinary types get prompts from incoming edges.
-## Accepted values: Steward types only. Entry points and keep-context
-##   transitions still need their own prompt.
-# task_types:
-#   approval_steward:
-#     prompt_template: prompts/blank.md
-
 ## system_prompt_template
 ## Purpose: Supplies the role prompt.
 ## Type: Path string relative to defs.
 ## Default: No custom role prompt.
 ## Notes: The role template receives task_type and generated_guidance, plus
-##   knowledge_base when set and output_file and output_dir when supplied.
-##   The master template also receives role_prompt and assembles overridable,
-##   blankable sections from system_prompts/master/*.md (see
-##   docs/task-types.md). Claude, Copilot, Pi and Antigravity receive the
-##   rendered prompt at launch. Codex gets it in task message framing.
+##   output_file and output_dir when supplied. The master template also
+##   receives role_prompt and assembles overridable, blankable sections from
+##   system_prompts/master/*.md (see docs/task-types.md). Claude, Copilot, Pi
+##   and Antigravity receive the rendered prompt at launch. Codex gets it in
+##   task message framing.
 # task_types:
-#   approval_steward:
-#     system_prompt_template: system_prompts/sample_steward.md
+#   coordinator:
+#     system_prompt_template: system_prompts/my_task.md
 
 ## model_class
 ## Purpose: Selects the model class after the agent is resolved.
@@ -233,7 +220,7 @@ task_types: {}
 ## Notes: Also caps the active worktree. The task directory and canonical
 ##   project memory can still receive launch-time write grants.
 # task_types:
-#   approval_steward:
+#   report_writer:
 #     read_only: true
 
 ## output_type
@@ -263,15 +250,6 @@ task_types: {}
 #   native_helper:
 #     allow_native_subagents: true
 
-## serial
-## Purpose: Marks a type as serial in its definition.
-## Type: Boolean.
-## Default: False. The server does not enforce serial scheduling.
-## Accepted values: Stewards must set true.
-# task_types:
-#   approval_steward:
-#     serial: true
-
 ## max_turns
 ## Purpose: Declares a turn budget for tools that inspect task definitions.
 ## Type: Unsigned integer.
@@ -290,32 +268,6 @@ task_types: {}
 # task_types:
 #   coordinator:
 #     memory: true
-
-## steward
-## Purpose: Marks a role for steward validation.
-## Type: Boolean.
-## Default: False. The server does not schedule stewards.
-## Accepted values: True requires serial: true and rules out commit and
-##   worktree outputs.
-# task_types:
-#   approval_steward:
-#     steward: true
-
-## steward_domain
-## Purpose: Describes the steward’s area of responsibility.
-## Type: String.
-## Default: Empty.
-# task_types:
-#   approval_steward:
-#     steward_domain: quality
-
-## knowledge_base
-## Purpose: Describes the steward’s knowledge directory.
-## Type: Path string.
-## Default: Empty.
-# task_types:
-#   approval_steward:
-#     knowledge_base: .cydo/stewards/quality
 
 ## creatable_tasks
 ## Purpose: Offers child task tools on this type.
@@ -371,7 +323,6 @@ task_types: {}
 #     continuations:
 #       after_research:
 #         task_type: implement
-#         requires_approval: true
 #         keep_context: false
 #         worktree: require
 #         prompt_template: prompts/implement.md
@@ -389,7 +340,6 @@ task_types: {}
 #   coordinator:
 #     on_yield:
 #       task_type: review
-#       requires_approval: false
 #       keep_context: false
 #       worktree: fork
 #       prompt_template: prompts/review.md
@@ -436,9 +386,9 @@ task_types: {}
 ## prompt_template
 ## Purpose: Wraps the task description for the child.
 ## Type: Path string relative to defs.
-## Default: Required for ordinary targets.
-## Notes: Receives task_description, knowledge_base when set, and
-##   output_file and output_dir when an output path is supplied.
+## Default: Required.
+## Notes: Receives task_description, and output_file and output_dir when an
+##   output path is supplied.
 # task_types:
 #   coordinator:
 #     creatable_tasks:
@@ -493,19 +443,6 @@ task_types: {}
 #       after_research:
 #         task_type: implement
 
-## requires_approval
-## Purpose: Records approval metadata on the edge.
-## Type: Boolean.
-## Default: Required.
-## Notes: True on a named continuation logs a validation diagnostic if no
-##   steward is defined. The server does not gate transitions on approval.
-##   The steward check does not apply to on_yield.
-# task_types:
-#   coordinator:
-#     continuations:
-#       after_research:
-#         requires_approval: true
-
 ## keep_context
 ## Purpose: Chooses a mode switch or a new task handoff.
 ## Type: Boolean.
@@ -536,7 +473,7 @@ task_types: {}
 ## prompt_template
 ## Purpose: Wraps the successor’s input.
 ## Type: Path string relative to defs.
-## Default: Required for keep-context edges and handoffs to ordinary types.
+## Default: Required.
 ## Notes: Fresh handoffs and on_yield get result_text alongside the normal
 ##   task prompt variables. An in-place switch gets result_text and the
 ##   existing task’s output_dir.
@@ -564,8 +501,8 @@ task_types: {}
 ## ---------------------------------------------------------------------------
 
 ## Enable the complete user entry points below to start the sample graph.
-## Create ~/.config/cydo/defs/system_prompts/sample_steward.md with this
-## role prompt: "Review the request for quality and report your findings."
+## Create ~/.config/cydo/defs/system_prompts/my_task.md with this role prompt:
+## "Guide this research."
 ## Create ~/.config/cydo/defs/prompts/sample_report.md with this prompt:
 ## "Write a report at {{ output_file }} about: {{ task_description }}"
 ## The other prompt files in this example ship with CyDo.
@@ -585,9 +522,6 @@ task_types: {}
 #         prompt_template: prompts/quick_research.md
 #       report_writer:
 #         prompt_template: prompts/sample_report.md
-#       approval_steward:
-#         prompt_template: prompts/blank.md
-#         description: Request a quality review.
 #       native_helper:
 #         worktree: require
 #         prompt_template: prompts/implement.md
@@ -601,13 +535,18 @@ task_types: {}
 #         result_note: "Record your next steps in {{ output_dir }}/notes.md."
 
 #   coordinator:
+#     enabled: true
 #     icon: oversee
 #     agent_description: Break a request into focused child tasks.
 #     tool_guidance: Choose this role when you need research coordinated.
+#     system_prompt_template: system_prompts/my_task.md
 #     model_class: "{{ 'small' if agent == 'codex' else 'large' }}"
 #     read_only: false
 #     output_type: []
+#     unsandboxed_command_execution: no
 #     allow_native_subagents: false
+#     creatable_entry_points:
+#       start_research: { description: Open a research task. }
 #     creatable_tasks:
 #       quick_research:
 #         worktree: inherit
@@ -628,7 +567,6 @@ task_types: {}
 #       after_research:
 #         enabled: true
 #         task_type: implement
-#         requires_approval: true
 #         keep_context: false
 #         worktree: require
 #         prompt_template: prompts/implement.md
@@ -636,59 +574,14 @@ task_types: {}
 #     on_yield:
 #       enabled: true
 #       task_type: review
-#       requires_approval: false
 #       keep_context: false
 #       worktree: fork
 #       prompt_template: prompts/review.md
 #       description: Review after the coordinator exits and yields.
-#     serial: false
 #     max_turns: 12
 #     agent: "{{ parent_agent_type }}"
-#     memory: true
-
-#   approval_steward:
-#     enabled: true
-#     icon: steward-quality
-#     agent_description: Review a proposed transition.
-#     tool_guidance: Choose this role for a quality review.
-#     prompt_template: prompts/blank.md
-#     system_prompt_template: system_prompts/sample_steward.md
-#     model_class: large
-#     read_only: true
-#     output_type: []
-#     unsandboxed_command_execution: no
-#     allow_native_subagents: false
-#     creatable_tasks:
-#       delegated_review:
-#         task_type: review
-#         worktree: inherit
-#         prompt_template: prompts/review.md
-#         description: Request an additional review.
-#     creatable_entry_points:
-#       start_research: { description: Open a research task. }
-#     continuations:
-#       after_quality_review:
-#         task_type: review
-#         requires_approval: true
-#         keep_context: false
-#         worktree: inherit
-#         prompt_template: prompts/review.md
-#         description: Request an independent follow-up review.
-#     on_yield:
-#       task_type: review
-#       requires_approval: true
-#       keep_context: false
-#       worktree: require
-#       prompt_template: prompts/review.md
-#       description: Hand off after yielding.
-#     serial: true
-#     max_turns: 3
-#     agent: "{{ parent_agent_type }}"
 #     allowed_agents: [claude, codex]
-#     memory: false
-#     steward: true
-#     steward_domain: quality
-#     knowledge_base: .cydo/stewards/quality
+#     memory: true
 
 #   report_writer:
 #     agent_description: Write a standalone report answering the request.
@@ -754,8 +647,8 @@ task_types: {}
 ## Purpose: Wraps the first message when this entry starts.
 ## Type: Path string relative to defs.
 ## Default: Required for every entry, including system entries.
-## Notes: Receives task_description, knowledge_base when set, and
-##   output_file and output_dir when an output path is supplied.
+## Notes: Receives task_description, and output_file and output_dir when an
+##   output path is supplied.
 # user_entry_points:
 #   start_research:
 #     prompt_template: prompts/blank.md

@@ -1155,13 +1155,11 @@ unittest
 		auto types = app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 		auto parent = types.byName("parent");
 		auto destination = types.byName("review");
-		destination.system_prompt_template = parent.system_prompt_template;
-		parent.knowledge_base = "source knowledge";
-		scope (exit)
-		{
-			destination.system_prompt_template = null;
-			parent.knowledge_base = null;
-		}
+		auto destDefs = app.taskTypeCatalog.promptSearchPath(projectPath)[0];
+		mkdirRecurse(buildPath(destDefs, "system_prompts"));
+		write(buildPath(destDefs, "system_prompts", "broken_dest.md"), "{{ missing_dest_var }}");
+		destination.system_prompt_template = "system_prompts/broken_dest.md";
+		scope (exit) destination.system_prompt_template = null;
 
 		auto store = Persistence(":memory:", Durability.fast);
 		auto tid = store.createTask();
@@ -1171,13 +1169,13 @@ unittest
 		task.taskType = "parent";
 		task.agentName = "claude";
 		task.status = TaskStatus.active;
-		task.overrides.system_prompt_template = "{{ default }} ({{ knowledge_base }})";
+		task.overrides.system_prompt_template = "{{ default }} (source amendment)";
 		auto original = task.overrides;
 		store.setTaskType(tid, task.taskType);
 		store.setOverrides(tid, toJson(original));
 		app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 		assert(app.taskAgent(tid).agent.supportsDeveloperPrompt);
-		assert(app.taskPrompts.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
+		assert(app.taskPrompts.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source amendment"));
 
 		string diagnostic;
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -1222,7 +1220,7 @@ unittest
 		workflow.spawnContinuation(tid);
 		auto saved = store.loadTasks()[0];
 		assert(task.status == TaskStatus.failed);
-		assert(diagnostic.canFind("System prompt template") && diagnostic.canFind("knowledge_base"), diagnostic);
+		assert(diagnostic.canFind("System prompt template") && diagnostic.canFind("missing_dest_var"), diagnostic);
 		assert(task.taskType == "parent" && saved.taskType == "parent");
 		assert(task.overrides == original && saved.overrides == toJson(original));
 	}

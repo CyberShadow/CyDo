@@ -98,7 +98,6 @@ public:
 struct ContinuationDef
 {
 	string task_type;
-	bool requires_approval;
 	bool keep_context;
 	@Optional WorktreeMode worktree;
 	@Optional string prompt_template;
@@ -170,7 +169,6 @@ struct TaskTypeDef
 	@Optional string icon;
 	@Optional string agent_description;
 	@Optional string tool_guidance;
-	@Optional string prompt_template;
 	@Optional string system_prompt_template;
 
 	// Capabilities
@@ -187,7 +185,6 @@ struct TaskTypeDef
 	@Optional ContinuationDef on_yield; // auto-continuation on clean exit
 
 	// Execution
-	@Optional bool serial;
 	@Optional uint max_turns;
 	DjinjaTemplate agent = DjinjaTemplate(defaultAgentExpr);
 	@Optional SetInfo!(string[]) allowed_agents;
@@ -195,10 +192,6 @@ struct TaskTypeDef
 	// Memory
 	@Optional bool memory;
 
-	// Steward
-	@Optional bool steward;
-	@Optional string steward_domain;
-	@Optional string knowledge_base;
 	@Optional bool enabled = true;
 }
 
@@ -1163,7 +1156,7 @@ unittest
 		"  parent:\n    creatable_tasks:\n      worker:\n        worktree: []\n",
 		"  parent:\n    creatable_tasks:\n      delegate:\n        task_type: worker\n        worktree: []\n",
 		"  parent:\n    creatable_tasks:\n      delegate:\n        task_type: worker\n        bogus: 1\n",
-		"  parent:\n    continuations:\n      finish:\n        task_type: worker\n        requires_approval: []\n",
+		"  parent:\n    continuations:\n      finish:\n        task_type: worker\n        keep_context: []\n",
 		"  parent:\n    on_yield:\n      task_type: worker\n      worktree: []\n",
 		"user_entry_points:\n  start_worker:\n    task_type: worker\n",
 		"user_entry_points:\n  start_worker:\n    task_type: worker\n    description: []\n",
@@ -1199,6 +1192,48 @@ unittest
 	assert(parent.creatable_tasks.length == 0 && parent.continuations.length == 0);
 	assert(parent.on_yield == ContinuationDef.init);
 	assert(config.entryPoints.byName("start") is null);
+}
+
+unittest // Removed legacy steward keys are rejected as unknown with source locations.
+{
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "removed-legacy-keys.yaml");
+
+	foreach (key, yaml; [
+		"requires_approval": "task_types:\n  worker: {}\n  parent:\n    continuations:\n      finish:\n        task_type: worker\n        requires_approval: true\n",
+		"steward": "task_types:\n  worker:\n    steward: true\n",
+		"steward_domain": "task_types:\n  worker:\n    steward_domain: quality\n",
+		"knowledge_base": "task_types:\n  worker:\n    knowledge_base: .cydo/kb/\n",
+		"serial": "task_types:\n  worker:\n    serial: true\n",
+		"prompt_template": "task_types:\n  worker:\n    prompt_template: prompts/blank.md\n",
+	])
+	{
+		write(path, yaml);
+		auto err = collectException!ConfigFileException(loadTaskTypes(path));
+		assert(err !is null, yaml);
+		assert(err.msg.canFind(path) && err.msg.canFind(key), err.msg);
+	}
+}
+
+unittest // Every creatable, handoff, and non-keep-context yield edge requires prompt_template.
+{
+	TaskTypeDef worker;
+	worker.name = "worker";
+
+	TaskTypeDef parent;
+	parent.name = "parent";
+	parent.creatable_tasks = [CreatableTaskDef("work", "worker")];
+	parent.continuations = ["handoff": ContinuationDef("worker", false)];
+	parent.on_yield = ContinuationDef("worker", false);
+
+	auto errors = validateTaskTypes([parent, worker], [], [], (string name) => [name]);
+	assert(errors.canFind("parent: creatable_tasks 'work' has no prompt_template"), errors.join("\n"));
+	assert(errors.canFind("parent: continuation 'handoff' has no prompt_template"), errors.join("\n"));
+	assert(errors.canFind("parent: on_yield has no prompt_template"), errors.join("\n"));
 }
 
 unittest
@@ -1429,7 +1464,6 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 	}
 
 	auto interactiveTypes = interactiveTypeSet(types, entryPoints);
-	bool hasSteward = false;
 	foreach (ref def; types)
 	{
 		try
@@ -1438,10 +1472,6 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 		catch (Exception e)
 			errors ~= e.msg;
 
-		if (def.steward)
-			hasSteward = true;
-
-		checkTemplateFile(def.name, def.prompt_template);
 		checkTemplateFile(def.name, def.system_prompt_template);
 
 		// Check creatable_tasks references
@@ -1477,30 +1507,10 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 		if (def.on_yield.task_type.length > 0)
 			errors ~= validateContinuationDef(format("%s: on_yield", def.name), def.on_yield);
 
-		// Steward validation
-		if (def.steward)
-		{
-			if (def.output_type.canFind(OutputType.commit) || def.output_type.canFind(OutputType.worktree))
-				errors ~= format("%s: steward should not have commit or worktree outputs", def.name);
-			if (!def.serial)
-				errors ~= format("%s: steward should have serial: true", def.name);
-		}
-
 		// output_type is validated by D enum deserialization — unknown values cause parse errors
 
 		if (def.allow_native_subagents && def.creatable_tasks.length > 0)
 			errors ~= format("%s: allow_native_subagents and creatable_tasks are mutually exclusive", def.name);
-	}
-
-	// Check that requires_approval has stewards available
-	foreach (ref def; types)
-	{
-		foreach (cname, ref cont; def.continuations)
-		{
-			if (cont.requires_approval && !hasSteward)
-				errors ~= format("%s: continuation '%s' requires approval but no steward types defined",
-					def.name, cname);
-		}
 	}
 
 	// Worktree/commit reachability: for each type that declares worktree or
@@ -1626,9 +1636,7 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 
 	// Prompt template invariant:
 	// - Entry points MUST have description and prompt_template
-	// - Non-steward types MUST NOT have node-level prompt_template
-	//   (prompt comes from the edge that spawns them)
-	// - Edges to types without node-level prompt_template MUST carry prompt_template
+	// - Every creatable, handoff, and non-keep-context yield edge MUST carry prompt_template
 	{
 		// Validate entry points
 		foreach (ref ep; entryPoints)
@@ -1642,46 +1650,28 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 			checkTemplateFile(format("entry_point '%s'", ep.name), ep.prompt_template);
 		}
 
-		foreach (ref def; types)
-		{
-			if (def.steward)
-				continue;
-			if (def.prompt_template.length > 0)
-				errors ~= format("%s: non-steward type has node-level prompt_template"
-					~ " — prompt should be on the edges or entry points that reference it", def.name);
-		}
-
-		// Every edge to a target without node-level prompt_template must carry prompt_template
+		// Every creatable, handoff, and non-keep-context yield edge must carry prompt_template
 		foreach (ref def; types)
 		{
 			foreach (ref edge; def.creatable_tasks)
 			{
-				auto target = types.byName(edge.resolvedType);
-				if (target !is null && !target.steward && target.prompt_template.length == 0
-					&& edge.prompt_template.length == 0)
-					errors ~= format("%s: creatable_tasks '%s' targets type without node-level"
-						~ " prompt_template but has no prompt_template", def.name, edge.name);
+				if (types.byName(edge.resolvedType) !is null && edge.prompt_template.length == 0)
+					errors ~= format("%s: creatable_tasks '%s' has no prompt_template", def.name, edge.name);
 			}
 
 			foreach (cname, ref cont; def.continuations)
 			{
 				if (cont.keep_context)
 					continue;
-				auto target = types.byName(cont.task_type);
-				if (target !is null && !target.steward && target.prompt_template.length == 0
-					&& cont.prompt_template.length == 0)
-					errors ~= format("%s: continuation '%s' targets type '%s' without node-level"
-						~ " prompt_template but has no prompt_template", def.name, cname, cont.task_type);
+				if (types.byName(cont.task_type) !is null && cont.prompt_template.length == 0)
+					errors ~= format("%s: continuation '%s' has no prompt_template", def.name, cname);
 			}
 
 			// on_yield is also a continuation edge
 			if (def.on_yield.task_type.length > 0 && !def.on_yield.keep_context)
 			{
-				auto target = types.byName(def.on_yield.task_type);
-				if (target !is null && !target.steward && target.prompt_template.length == 0
-					&& def.on_yield.prompt_template.length == 0)
-					errors ~= format("%s: on_yield targets type '%s' without node-level"
-						~ " prompt_template but has no prompt_template", def.name, def.on_yield.task_type);
+				if (types.byName(def.on_yield.task_type) !is null && def.on_yield.prompt_template.length == 0)
+					errors ~= format("%s: on_yield has no prompt_template", def.name);
 			}
 		}
 	}
@@ -2347,8 +2337,7 @@ struct TaskTemplateSource
 TaskTemplateSource resolvePromptSource(ref TaskTypeDef def, string[] typesDirs,
 	string edgeTemplate = "", Nullable!string sourceOverride = Nullable!string.init)
 {
-	auto name = edgeTemplate.length > 0 ? edgeTemplate : def.prompt_template;
-	return resolveTemplateSource(typesDirs, name, sourceOverride, "First message template for task type '" ~ def.name ~ "'");
+	return resolveTemplateSource(typesDirs, edgeTemplate, sourceOverride, "First message template for task type '" ~ def.name ~ "'");
 }
 
 TaskTemplateSource resolveSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
@@ -2450,10 +2439,10 @@ string renderPrompt(ref TaskTypeDef def, string description, string[] typesDirs,
 	string outputFile = "", string edgeTemplate = "", string[string] extraVars = null)
 {
 	auto source = resolvePromptSource(def, typesDirs, edgeTemplate);
-	return renderPromptSource(def, description, source, outputFile, extraVars);
+	return renderPromptSource(description, source, outputFile, extraVars);
 }
 
-string renderPromptSource(ref TaskTypeDef def, string description, TaskTemplateSource source,
+string renderPromptSource(string description, TaskTemplateSource source,
 	string outputFile = "", string[string] extraVars = null)
 {
 	import std.path : dirName;
@@ -2462,8 +2451,6 @@ string renderPromptSource(ref TaskTypeDef def, string description, TaskTemplateS
 
 	string[string] vars;
 	vars["task_description"] = description;
-	if (def.knowledge_base.length > 0)
-		vars["knowledge_base"] = def.knowledge_base;
 	if (outputFile.length > 0)
 	{
 		vars["output_file"] = outputFile;
@@ -2477,7 +2464,7 @@ string renderPromptSource(ref TaskTypeDef def, string description, TaskTemplateS
 /// Load and render a system prompt template from disk. Returns null if the
 /// type has no system_prompt_template or the role prompt file does not exist.
 /// Wraps the role prompt in system_prompts/master.md and substitutes
-/// {{output_file}}, {{output_dir}}, {{knowledge_base}}, and extraVars.
+/// {{output_file}}, {{output_dir}}, and extraVars.
 string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 	string outputFile = "", string[string] extraVars = null)
 {
@@ -2499,8 +2486,6 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 				def.name, key));
 	string[string] vars;
 	vars["task_type"] = def.name;
-	if (def.knowledge_base.length > 0)
-		vars["knowledge_base"] = def.knowledge_base;
 	if (outputFile.length > 0)
 	{
 		vars["output_file"] = outputFile;
@@ -3104,9 +3089,9 @@ unittest
 			"Implement the requested change."),
 	];
 	parent.continuations = [
-		"switch": ContinuationDef("review", false, true, WorktreeMode.inherit, "",
+		"switch": ContinuationDef("review", true, WorktreeMode.inherit, "",
 			"Continue in the same session."),
-		"handoff": ContinuationDef("verify", false, false, WorktreeMode.inherit, "",
+		"handoff": ContinuationDef("verify", false, WorktreeMode.inherit, "",
 			"Start verification in a fresh session."),
 	];
 
@@ -3163,9 +3148,9 @@ unittest
 			"Implement the requested change."),
 	];
 	parent.continuations = [
-		"switch": ContinuationDef("review", false, true, WorktreeMode.inherit, "",
+		"switch": ContinuationDef("review", true, WorktreeMode.inherit, "",
 			"Continue in the same session."),
-		"handoff": ContinuationDef("verify", false, false, WorktreeMode.inherit, "",
+		"handoff": ContinuationDef("verify", false, WorktreeMode.inherit, "",
 			"Start verification in a fresh session."),
 	];
 
@@ -3196,7 +3181,7 @@ unittest
 	TaskTypeDef continuationOnly;
 	continuationOnly.name = "continuation-only";
 	continuationOnly.continuations = [
-		"continue": ContinuationDef("continuation-target", false, true,
+		"continue": ContinuationDef("continuation-target", true,
 			WorktreeMode.inherit, "", ""),
 	];
 
@@ -3267,14 +3252,13 @@ unittest
 	mkdirRecurse(buildPath(tmp, "system_prompts"));
 
 	write(buildPath(tmp, "system_prompts", "role.md"),
-		"Role prompt {{custom}} {{knowledge_base}} {{output_file}}");
+		"Role prompt {{custom}} {{output_file}}");
 	write(buildPath(tmp, "system_prompts", "master.md"),
 		"MASTER\n{{role_prompt}}\nGUIDE\n{{generated_guidance}}\nDIR {{output_dir}}");
 
 	TaskTypeDef def;
 	def.name = "implement";
 	def.system_prompt_template = "system_prompts/role.md";
-	def.knowledge_base = "kb/path";
 
 	TaskTypeDef parent;
 	parent.name = "parent";
@@ -3286,7 +3270,7 @@ unittest
 	auto rendered = loadTaskTypeSystemPrompt(def, [parent, def], "parent", [tmp], false, false,
 		buildPath(tmp, "out", "result.md"), ["custom": "value"]);
 	assert(rendered.canFind("MASTER"), rendered);
-	assert(rendered.canFind("Role prompt value kb/path"), rendered);
+	assert(rendered.canFind("Role prompt value"), rendered);
 	assert(rendered.canFind("### Task `execute`"), rendered);
 	assert(rendered.canFind("Target task type: `implement`"), rendered);
 	assert(rendered.canFind(buildPath(tmp, "out")), rendered);
@@ -3528,8 +3512,7 @@ unittest
 {
 	import cydo.foundation.json : jsonParse;
 
-	auto inherited = TaskTypeDef(name: "worker", prompt_template: "prompt.md",
-		system_prompt_template: "role.md");
+	auto inherited = TaskTypeDef(name: "worker", system_prompt_template: "role.md");
 	inherited.read_only = true;
 	inherited.allow_native_subagents = true;
 	inherited.unsandboxed_command_execution = "ask";
@@ -3545,7 +3528,7 @@ unittest
 	assert(!patched.read_only && !patched.allow_native_subagents);
 	assert(patched.unsandboxed_command_execution == "no");
 	assert(patched.name == "worker");
-	assert(patched.prompt_template == "prompt.md" && patched.system_prompt_template == "role.md");
+	assert(patched.system_prompt_template == "role.md");
 }
 
 unittest
@@ -3560,10 +3543,10 @@ unittest
 	write(buildPath(root, "prompt.md"), "task {{ description }}");
 	write(buildPath(root, "edge.md"), "edge {{ description }}");
 	write(buildPath(root, "role.md"), "base role");
-	auto type = TaskTypeDef(prompt_template: "prompt.md", system_prompt_template: "role.md");
+	auto type = TaskTypeDef(system_prompt_template: "role.md");
 
 	auto vars = ["description": "description"];
-	auto prompt = resolvePromptSource(type, [root], "", Nullable!string("before {{ default }} after"));
+	auto prompt = resolvePromptSource(type, [root], "prompt.md", Nullable!string("before {{ default }} after"));
 	assert(renderTaskTemplate(prompt, vars) == "before task description after");
 	assert(renderTaskTemplate(resolvePromptSource(type, [root], "edge.md",
 		Nullable!string("{{ default }}")), vars) == "edge description");
@@ -3573,13 +3556,13 @@ unittest
 	foreach (placeholder; ["{{default}}", "{{  default  }}"])
 	{
 		auto amendment = Nullable!string("before " ~ placeholder);
-		assert(renderTaskTemplate(resolvePromptSource(type, [root], "", amendment), vars)
+		assert(renderTaskTemplate(resolvePromptSource(type, [root], "prompt.md", amendment), vars)
 			== "before task description");
 		assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], amendment), vars)
 			== "before base role");
 
 		import std.exception : assertThrown;
-		assertThrown!ConfigFileException(resolvePromptSource(type, [], "", amendment));
+		assertThrown!ConfigFileException(resolvePromptSource(type, [], "prompt.md", amendment));
 		assertThrown!ConfigFileException(resolveSystemPromptSource(type, [], amendment));
 	}
 
@@ -3589,7 +3572,7 @@ unittest
 		auto expected = ["{{ default }}", "replacement"][i];
 		foreach (dirs; [cast(string[]) null, [root]])
 		{
-			auto first = resolvePromptSource(type, dirs, "", source);
+			auto first = resolvePromptSource(type, dirs, "prompt.md", source);
 			auto role = resolveSystemPromptSource(type, dirs, source);
 			assert(first.inherited is null && role.inherited is null);
 			assert(renderTaskTemplate(first, vars) == expected);
@@ -3599,9 +3582,9 @@ unittest
 
 	import std.exception : assertThrown;
 	auto filtered = Nullable!string("{{ default | upper }}");
-	assert(renderTaskTemplate(resolvePromptSource(type, [root], "", filtered), vars) == "TASK DESCRIPTION");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "prompt.md", filtered), vars) == "TASK DESCRIPTION");
 	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], filtered), vars) == "BASE ROLE");
-	assertThrown!ConfigFileException(resolvePromptSource(type, [], "", filtered));
+	assertThrown!ConfigFileException(resolvePromptSource(type, [], "prompt.md", filtered));
 	assertThrown!ConfigFileException(resolveSystemPromptSource(type, [], filtered));
 
 	enum replacement = "replacement {{ output_file }}";
@@ -3636,11 +3619,11 @@ unittest
 	write(buildPath(root, "prompt.md"), skippedName);
 	write(buildPath(root, "role.md"), skippedName);
 	auto skippedAmendment = Nullable!string("before {{ default }} after");
-	assert(renderTaskTemplate(resolvePromptSource(type, [root]), vars) == "description");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "prompt.md"), vars) == "description");
 	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root]), vars) == "description");
-	assert(renderTaskTemplate(resolvePromptSource(type, [root], "", skippedAmendment), vars) == "before description after");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "prompt.md", skippedAmendment), vars) == "before description after");
 	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], skippedAmendment), vars) == "before description after");
-	auto skippedOverride = resolvePromptSource(type, [root], "", Nullable!string(skippedName));
+	auto skippedOverride = resolvePromptSource(type, [root], "prompt.md", Nullable!string(skippedName));
 	auto skippedError = collectException!ConfigFileException(renderTaskTemplate(skippedOverride, vars));
 	assert(skippedError !is null && skippedError.msg.canFind("Unknown template variable: unused_value"));
 }
@@ -3651,7 +3634,7 @@ unittest // Prompt templates and overrides both expose numeric helpers.
 	TaskTypeDef type;
 	assert(substituteVars(templateText, ["task_description": "items"]) == "2 items");
 	auto prompt = resolvePromptSource(type, [], "", Nullable!string(templateText));
-	assert(renderPromptSource(type, "items", prompt) == "2 items");
+	assert(renderPromptSource("items", prompt) == "2 items");
 }
 
 unittest // Invalid arithmetic and selectors fail as template render errors.
