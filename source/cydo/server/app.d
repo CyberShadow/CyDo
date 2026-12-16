@@ -813,6 +813,7 @@ class App
 				clientHub.subscribe(ws, tid, operations, generation);
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
+			recordHistoryRequest: &clientHub.recordHistoryRequest,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => historyOperationsPublisher.forTask(tid),
 			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
@@ -1890,7 +1891,7 @@ class App
 		if (blocks.length > 0)
 		{
 			handleRequestHistory(ws, RequestHistory(tid: tid));
-			if (!requireSubmissionSubscription(ws, &tasks[tid], nonce))
+			if (!requireSubmissionLineage(ws, &tasks[tid], nonce))
 			{
 				tasks[tid].releaseUiNonceLease(nonce, lineage);
 				return;
@@ -2254,9 +2255,9 @@ class App
 
 	private enum submissionSubscriptionReason = "Request task history before sending a message";
 
-	private bool requireSubmissionSubscription(WebSocketAdapter ws, TaskData* task, string nonce)
+	private bool requireSubmissionLineage(WebSocketAdapter ws, TaskData* task, string nonce)
 	{
-		if (clientHub.isSubscribed(ws, task.tid))
+		if (clientHub.holdsLineage(ws, task.tid, task.history.lineage))
 			return true;
 		task.cancelledNonces[nonce] = BrowserSubmissionRejection(
 			BrowserSubmissionRejectionKind.validation, submissionSubscriptionReason);
@@ -2359,7 +2360,7 @@ class App
 		}
 
 		// Loading durable history can itself invalidate the submission lineage.
-		if (td.history.lineage == submissionLineage && !requireSubmissionSubscription(ws, td, msgNonce))
+		if (td.history.lineage == submissionLineage && !requireSubmissionLineage(ws, td, msgNonce))
 			return;
 
 		if (workspaceRefusal !is null)
@@ -4058,9 +4059,8 @@ class App
 	}
 
 	/// Broadcast a task reload boundary and invalidate in-flight derived work.
-	/// task_reload is a hard history-lineage boundary on the wire: clients are
-	/// unsubscribed before it is sent, must discard pre-reload live assumptions,
-	/// and must call request_history to subscribe to the new replayed lineage.
+	/// Unsubscribes clients from live delivery; a same-lineage replay still admits
+	/// in-flight submissions until the socket sends its next history request.
 	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason = TaskReloadReason.exit, string undoAnchor = null)
 	{
 		emitTaskReload(tid, reason, undoAnchor, null);

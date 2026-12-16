@@ -15,7 +15,7 @@ import cydo.agent.session : AgentSubmissionReceipt, EndMode, EndingCause, Messag
 	LiveTurnSession, PermissionPromptSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, ToolPermissionRequest;
 import cydo.agent.drivers.copilot : CopilotAgent;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
-import cydo.domain.tasks.model : PendingPermission, ProcessState, TaskData, TaskProcessQueue,
+import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
 	permissionPromptMessage;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
@@ -274,7 +274,8 @@ private final class VirtualRouteHistoryFixture
 	void syncSubscriptionGeneration()
 	{
 		const gen = task.history.deliveryGeneration;
-		base.app.clientHub.recordHistoryDelivery(base.socket, task.tid, gen, 0);
+		base.app.clientHub.recordHistoryDelivery(base.socket, task.tid,
+			HistoryReplayDelivery(gen, 0, task.history.lineage));
 		base.app.clientHub.subscribe(base.socket, task.tid, Nullable!HistoryOperations.init, gen);
 	}
 

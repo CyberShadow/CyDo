@@ -25,14 +25,15 @@ class ClientHub
 	/// so clients process the task_history_end boundary before later live
 	/// events regardless of link or browser speed. A subscribed client may
 	/// request a new bundle at any time, and each bundle replaces its task
-	/// state. Every task_reload is a hard history-lineage boundary: clients are
-	/// unsubscribed and must re-subscribe via request_history.
+	/// state. A task_reload ends live delivery. A replay of the current lineage
+	/// still admits submissions until the socket requests replacement history.
 	private struct Subscription
 	{
 		Nullable!HistoryOperations operations;
 		Nullable!HistoryReplayDelivery delivery;
 		ulong generation;
 		bool active;
+		bool requestedSinceDelivery;
 	}
 	private Subscription[int][WebSocketAdapter] clientSubscriptions;
 	void delegate(int tid) onSubscriptionsEnded;
@@ -75,10 +76,27 @@ class ClientHub
 			onSubscriptionStarted(tid);
 	}
 
-	void recordHistoryDelivery(WebSocketAdapter ws, int tid, ulong generation, size_t length)
+	void recordHistoryRequest(WebSocketAdapter ws, int tid)
 	{
-		clientSubscriptions.require(ws).require(tid).delivery =
-			Nullable!HistoryReplayDelivery(HistoryReplayDelivery(generation, length));
+		if (auto subs = ws in clientSubscriptions)
+			if (auto entry = tid in *subs)
+				entry.requestedSinceDelivery = true;
+	}
+
+	void recordHistoryDelivery(WebSocketAdapter ws, int tid, HistoryReplayDelivery delivery)
+	{
+		auto entry = &clientSubscriptions.require(ws).require(tid);
+		entry.delivery = Nullable!HistoryReplayDelivery(delivery);
+		entry.requestedSinceDelivery = false;
+	}
+
+	bool holdsLineage(WebSocketAdapter ws, int tid, ulong lineage)
+	{
+		if (auto subs = ws in clientSubscriptions)
+			if (auto entry = tid in *subs)
+				return entry.active || (!entry.delivery.isNull
+					&& entry.delivery.get.lineage == lineage && !entry.requestedSinceDelivery);
+		return false;
 	}
 
 	Nullable!HistoryReplayDelivery lastHistoryDelivery(WebSocketAdapter ws, int tid)

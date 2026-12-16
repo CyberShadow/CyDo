@@ -99,7 +99,8 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, Data data, scope WebSocketAdapter[] excluded, ulong generation, scope void delegate() onEnqueued) sendBufferedHistory;
 	void delegate(WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations, ulong generation) subscribe;
 	Nullable!HistoryReplayDelivery delegate(WebSocketAdapter ws, int tid) lastHistoryDelivery;
-	void delegate(WebSocketAdapter ws, int tid, ulong generation, size_t length) recordHistoryDelivery;
+	void delegate(WebSocketAdapter ws, int tid) recordHistoryRequest;
+	void delegate(WebSocketAdapter ws, int tid, HistoryReplayDelivery delivery) recordHistoryDelivery;
 	HistoryOperations delegate(int tid, Agent agent) historyOperations;
 	void delegate(int tid) broadcastHistoryOperations;
 	void delegate(int tid, size_t seq, string event, string raw, int sourceLine,
@@ -782,7 +783,7 @@ class HistoryEventPipeline
 		}
 
 		const length = task.history.length;
-		const generation = task.history.deliveryGeneration;
+		const delivery = HistoryReplayDelivery(task.history.deliveryGeneration, length, task.history.lineage);
 		SequencedFrame[] frames;
 		foreach (ws; host_.subscribers(tid))
 		{
@@ -804,7 +805,7 @@ class HistoryEventPipeline
 					frames ~= sequencedFrame(task, seq, false);
 			foreach (ref frame; frames)
 				frame.enqueue(ws, task.history);
-			host_.recordHistoryDelivery(ws, tid, generation, length);
+			host_.recordHistoryDelivery(ws, tid, delivery);
 		}
 	}
 
@@ -1530,6 +1531,8 @@ class HistoryEventPipeline
 		size_t maxEvents = 0, size_t startBefore = 0,
 		ResolveHistoryPreview resolvePreview = null, Nullable!ResumePoint resume = Nullable!ResumePoint.init)
 	{
+		if (host_.recordHistoryRequest !is null)
+			host_.recordHistoryRequest(ws, tid);
 		auto td = tid >= 0 ? host_.getTask(tid) : null;
 		if (td is null)
 		{
@@ -1576,6 +1579,8 @@ class HistoryEventPipeline
 
 	void rejectHistoryRequest(WebSocketAdapter ws, int tid, string message)
 	{
+		if (host_.recordHistoryRequest !is null)
+			host_.recordHistoryRequest(ws, tid);
 		auto reply = new HistoryReply(ws);
 		void sendError()
 		{
@@ -1774,7 +1779,7 @@ class HistoryEventPipeline
 		if (window !is null)
 			reply.publishOmitted(td.history, *window, len);
 		if (host_.recordHistoryDelivery !is null)
-			host_.recordHistoryDelivery(ws, tid, generation, len);
+			host_.recordHistoryDelivery(ws, tid, HistoryReplayDelivery(generation, len, td.history.lineage));
 		host_.subscribe(ws, tid, state.history_operations, generation);
 		host_.onHistorySubscribed(tid);
 	}

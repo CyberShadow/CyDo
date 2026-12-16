@@ -1537,6 +1537,95 @@ unittest
 		&& rejection.reason == "Request task history before sending a message");
 }
 
+private void testBrowserSubmissionAfterReload(bool changeLineage, bool rejectHistory,
+	string invalidWireSuffix = null)
+{
+	import cydo.protocol : ErrorOperation;
+	import std.algorithm : canFind, filter;
+	import std.array : array;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	app.clientHub.unsubscribeAll(tid);
+	app.handleRequestHistory(fixture.socket, RequestHistory(tid: tid));
+	assert(app.clientHub.isSubscribed(fixture.socket, tid));
+	const lineage = task.history.lineage;
+	if (changeLineage)
+		app.resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
+	else
+		app.resetHistoryWatermarkAfterExit(tid);
+	assert(!app.clientHub.isSubscribed(fixture.socket, tid));
+	assert((task.history.lineage != lineage) == changeLineage);
+	if (rejectHistory || invalidWireSuffix.length)
+	{
+		fixture.socket.sent = null;
+		if (invalidWireSuffix.length)
+			app.handleWsMessage(fixture.socket,
+				format!`{"type":"request_history","tid":%d,%s}`(tid, invalidWireSuffix));
+		else
+			app.handleRequestHistory(fixture.socket, RequestHistory(tid: tid, max_events: -1));
+		assert(fixture.socket.sent.length == 1);
+		auto err = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+		assert(err.type == "error" && err.tid == tid && err.operation == ErrorOperation.request_history);
+		assert(err.message == (invalidWireSuffix.length
+			? "Invalid history request" : "History max_events must be non-negative"));
+	}
+
+	fixture.socket.sent = null;
+	enum nonce = "00000000-0000-4000-8000-000000000051";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
+	drainNextTicks();
+	if (changeLineage || rejectHistory || invalidWireSuffix.length)
+	{
+		assert(fixture.session.sendCalls == 0 && nonce in task.cancelledNonces);
+		assert(fixture.socket.sent.length == 1);
+		auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.socket.sent[0]);
+		assert(rejection.correlation_id == nonce
+			&& rejection.kind == BrowserSubmissionRejectionKind.validation
+			&& rejection.reason == "Request task history before sending a message");
+		return;
+	}
+
+	assert(fixture.session.sendCalls == 1, toJson(fixture.socket.sent));
+	assert(nonce !in task.cancelledNonces);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(nonce !in task.cancelledNonces);
+	assert(!fixture.socket.sent.any!(frame => "unconfirmedUserEvent" in parseJSON(frame)));
+	assert(!fixture.socket.sent.any!(frame => frame.canFind("cydo/submission_rejected")));
+
+	fixture.socket.sent = null;
+	app.handleRequestHistory(fixture.socket, RequestHistory(tid: tid));
+	assert(app.clientHub.isSubscribed(fixture.socket, tid));
+	auto receipts = fixture.socket.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
+	assert(receipts.length == 1);
+	auto receipt = jsonParse!UnconfirmedUserEventEnvelope(receipts[0]);
+	assert(receipt.tid == tid && receipt.browser_nonce == nonce && !receipt.agent_acked);
+}
+
+@("A submission before replacement replay survives a continuing exit reload")
+unittest { testBrowserSubmissionAfterReload(false, false); }
+
+@("A submission after a lineage change requires a fresh replay")
+unittest { testBrowserSubmissionAfterReload(true, false); }
+
+@("A rejected replacement replay closes the continuing exit admission window")
+unittest { testBrowserSubmissionAfterReload(false, true); }
+
+@("An early-rejected replacement request_history frame closes the continuing exit admission window")
+unittest
+{
+	testBrowserSubmissionAfterReload(false, false, `"start_before":null`);
+	testBrowserSubmissionAfterReload(false, false,
+		`"start_before":1,"resume":{"generation":1,"length":0,"window_start":0,"hash":"0"}`);
+	testBrowserSubmissionAfterReload(false, false, `"max_events":"bad"`);
+}
+
 @("Delayed acceptance preserves draft edits saved after submission")
 unittest
 {

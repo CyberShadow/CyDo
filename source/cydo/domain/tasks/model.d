@@ -302,6 +302,7 @@ struct HistoryReplayDelivery
 {
 	ulong generation;
 	size_t length;
+	ulong lineage;
 }
 
 version (unittest) package(cydo) size_t historyStoreFullTraversals;

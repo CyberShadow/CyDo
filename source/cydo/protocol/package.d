@@ -1563,7 +1563,7 @@ enum WsRequestType : string
 	create_task = "create_task",
 	@WireSemantics(`A subsequent message on the same socket for this task is judged after the history request unless the task is effectively paused.`)
 	request_history = "request_history",
-	@WireSemantics(`Use a fresh canonical lowercase non-nil correlation_id UUID for a new submission. Replays are deduplicated by nonce.`)
+	@WireSemantics(`Use a fresh canonical lowercase non-nil correlation_id UUID for a new submission. Replays are deduplicated by nonce. After live history delivery ends, a replay of the current lineage still admits messages until the socket sends its next history request for the task.`)
 	@WireSemantics("An effectively paused task bypasses the history queue. A submission leaving the queue checks effective pause again. After nonce validation and deduplication, a new paused submission gets cydo/submission_rejected with kind validation and reason Task is paused. The origin and other subscribers receive the rejection. The refusal leaves the nonce reusable after unpause.")
 	message = "message",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session. Refusals and startup failures return an error.")

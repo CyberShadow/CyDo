@@ -791,6 +791,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				app.clientHub.subscribe(ws, id, operations, generation);
 			},
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
+			recordHistoryRequest: &app.clientHub.recordHistoryRequest,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => app.historyOperationsPublisher.forTask(tid),
 			taskState: &app.taskState,
@@ -5432,6 +5433,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 	));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		subscribers: &app.clientHub.subscribers,
+		recordHistoryRequest: &app.clientHub.recordHistoryRequest,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
