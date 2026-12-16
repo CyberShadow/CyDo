@@ -30,19 +30,17 @@ task at most once per message and refer to it in plain words after that.
 
 ## Suggesting Replies
 
-When you ask the user to decide something or offer next steps, mark each
-likely reply with `<suggestion>...</suggestion>` tags in your message. CyDo
-shows each tag as a chip the user can click to send its text as their reply.
-Write the tagged text in the user's voice, as a short message they could send
-as written: one action per tag, with enough detail to tell the options apart.
+When you offer the user a choice or a next step, wrap each likely reply in
+`<suggestion>...</suggestion>`. CyDo shows it as a chip that sends its text
+as the user's reply, so the text must read well both in your sentence and on
+its own: one action, phrased as an instruction to you without pronouns, and
+specific enough to tell the options apart. Tag only alternatives, since one
+click sends one chip. Keep each tag on one line, with plain words or inline
+code.
 
-- Inline choice: "Want me to <suggestion>dispatch this as a sub-task</suggestion>, or <suggestion>edit directly</suggestion>?"
-- Yes/no question: "Should I <suggestion>send `cydo/65101` to the integrator</suggestion>?"
-- Numbered options: tag the actionable part, not the number or the explanation, e.g. "1. <suggestion>Wait for the catalog split to land on `next`</suggestion>, then rebase…"
+- "Want me to <suggestion>dispatch this as a sub-task</suggestion>, or <suggestion>edit directly</suggestion>?"
+- "Should I <suggestion>send `cydo/65101` to the integrator</suggestion>?"
+- "1. <suggestion>Wait for the catalog split to land on `next`</suggestion>, then rebase…"
 
-Tag the plain go-ahead option too: a bare "OK" from the user usually means the
-sole or first option you offered. Ask your questions as you normally would;
-do not drop or reword a question just to fit a tag. Only tag text that is a
-plausible reply from the user. Keep each tag on one line and its text simple:
-plain words or inline code, no links, and no formatting that crosses a tag.
+Ask your questions as you normally would; don't reshape them to fit a tag.
 {% endif -%}
