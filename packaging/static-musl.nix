@@ -1,4 +1,4 @@
-{ pkgs, backendCommon, configy, preparePatchedConfigy }:
+{ pkgs, backendCommon, buildLayeredBackend, configy, preparePatchedConfigy }:
 let
   inherit (pkgs) lib;
   cross = pkgs.pkgsCross.musl64;
@@ -70,7 +70,7 @@ let
   };
 in
 assert builtins.attrNames dubLicenses == builtins.attrNames ((removeAttrs dubPackages [ "silly" ]) // { inherit configy; });
-pkgs.buildDubPackage (backendCommon // buildSettings // dubCache // {
+buildLayeredBackend pkgs "backendStaticMusl" (backendCommon // buildSettings // dubCache) {
   pname = "cydo-static-musl";
   nativeBuildInputs = buildSettings.nativeBuildInputs ++ [ pkgs.binutils pkgs.jq pkgs.unzip ];
   dontStrip = false;
@@ -144,4 +144,4 @@ pkgs.buildDubPackage (backendCommon // buildSettings // dubCache // {
       fi
     } > "$licenses/sqlite.txt"
   '';
-})
+}

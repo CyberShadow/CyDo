@@ -23,8 +23,70 @@
       };
 
       lineTablesPostPatch = ''
-        printf '\ndflags "-gline-tables-only" platform="ldc"\n' >> dub.sdl
+        sed -i '1,/^[[:space:]]*name "protocol-codegen"/s/dflags "-lowmem" platform="ldc"/dflags "-lowmem" "-gline-tables-only" platform="ldc"/' dub.sdl
+        touch -d @1 dub.sdl
       '';
+
+      backendLayers = pkgs: name: settings:
+        let
+          unit = settings.dubBuildType == "unittest";
+          buildRoot = if unit then ''
+            dub build -v --skip-registry=all --build=unittest --config=unittest "''${dubFlags[@]}"
+          '' else ''
+            dubBuildFlags+=(-v)
+            dubBuildHook
+          '';
+          flavour = { inherit name settings buildRoot; };
+          layer = args: import ./packaging/dub-layer.nix ({ inherit pkgs flavour; root = ./.; } // args);
+          coreFiles = lib.fileset.unions ([
+            ./source/cydo/agent
+            ./source/cydo/auth
+            ./source/cydo/domain
+            ./source/cydo/foundation
+            ./source/cydo/mcp
+            ./source/cydo/protocol
+            ./source/cydo/runtime
+            # Keep the string import directories in sync with dub.sdl.
+            ./nix
+            ./tests/data
+          ] ++ lib.optionals unit [ ./web/src/testing ]);
+          core = layer {
+            layerName = "core";
+            sourceFileset = coreFiles;
+            lowerLayerSeeds = [];
+          };
+          workflow = layer {
+            layerName = "workflow";
+            sourceFileset = lib.fileset.unions [ coreFiles ./source/cydo/workflow ];
+            lowerLayerSeeds = [ core ];
+          };
+          layers = [ core workflow ];
+        in rec {
+          seeds = { core = core.seed; workflow = workflow.seed; };
+          build = consumer: pkgs.buildDubPackage (settings // consumer // {
+            preConfigure = settings.preConfigure + lib.concatMapStrings (layer: layer.importSeed) layers;
+            buildPhase = ''
+              set -o pipefail
+              (
+                ${consumer.buildPhase or buildRoot}
+              ) 2>&1 | tee dub-build.log
+              ${lib.concatMapStrings (layer: layer.checkCacheHit) layers}
+            '';
+            passthru = (settings.passthru or {}) // { layerSeeds = seeds; };
+          });
+        };
+
+      buildLayeredBackend = pkgs: name: settings: (backendLayers pkgs name settings).build;
+
+      unittestLayers = pkgs: backendLayers pkgs "unittests" (nativeDubCache pkgs "unittest" // {
+        inherit version;
+        dubBuildType = "unittest";
+        dubLock = ./dub-lock.json;
+        postPatch = lineTablesPostPatch;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.sqlite pkgs.openssl pkgs.zlib ];
+        dontStrip = true;
+      });
 
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
       pkgsFor = system: import nixpkgs {
@@ -787,12 +849,12 @@
             '';
           });
 
-          backend = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "release-checked" // {
+          backend = buildLayeredBackend pkgs "backend" (backendCommon // nativeDubCache pkgs "release-checked" // {
             dubBuildType = "release-checked";
-          });
+          }) {};
 
           backendStaticMusl = import ./packaging/static-musl.nix {
-            inherit pkgs backendCommon;
+            inherit pkgs backendCommon buildLayeredBackend;
             configy = patchedConfigy pkgs;
             preparePatchedConfigy = preparePatchedConfigy pkgs;
           };
@@ -803,10 +865,10 @@
             defs = ./defs;
           };
 
-          backendDebug = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "debug" // {
+          backendDebug = buildLayeredBackend pkgs "backendDebug" (backendCommon // nativeDubCache pkgs "debug" // {
             dubBuildType = "debug";
             postPatch = lineTablesPostPatch;
-          });
+          }) {};
 
           mkCydo = backendPkg: { releaseVersion ? null, defs ? ./defs, extraWrapperArgs ? [] }: pkgs.stdenv.mkDerivation {
             pname = "cydo";
@@ -2188,10 +2250,8 @@
           unittests = let
             nixForUnitTests = pkgs.nixVersions.latest;
             nixFixtureClosure = pkgs.closureInfo { rootPaths = [ pkgs.hello ]; };
-          in pkgs.buildDubPackage (nativeDubCache pkgs "unittest" // {
+          in (unittestLayers pkgs).build {
             pname = "cydo-unittests";
-            inherit version;
-            postPatch = lineTablesPostPatch;
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [
@@ -2214,10 +2274,7 @@
             };
             CYDO_SKIP_VERSION_GENERATION = "1";
 
-            dubLock = ./dub-lock.json;
-
             nativeBuildInputs = [ pkgs.git pkgs.pkg-config pkgs.bubblewrap nixForUnitTests pkgs.nodejs_22 ];
-            buildInputs = [ pkgs.sqlite pkgs.openssl pkgs.zlib ];
 
             CI = "1";
             # Build the real executable used by the CLI tests as a separate derivation.
@@ -2240,7 +2297,7 @@
               dub test --root=.deps/configy --skip-registry=all || exit 1
 
               # The builder inherits SIG_IGN for SIGPIPE, which would mask a missing runner initialization.
-              env --default-signal=PIPE dub test --skip-registry=all --compiler=${lib.getExe pkgs.ldc}
+              env --default-signal=PIPE dub test -v --skip-registry=all --compiler=${lib.getExe pkgs.ldc}
             '' + ''
               runHook postBuild
             '';
@@ -2250,7 +2307,7 @@
               touch $out
               runHook postInstall
             '';
-          });
+          };
           release-build = self.packages.${system}.default;
           service-unit = pkgs.runCommand "cydo-service-unit-check" { } ''
             service=${self.packages.${system}.service}
@@ -2458,6 +2515,13 @@
 
       legacyPackages = forAllSystems (system: {
         inherit e2eSpecInputs;
+        backendLayerSeeds = {
+          backend = self.packages.${system}.backend.layerSeeds;
+          backendDebug = self.packages.${system}.backendDebug.layerSeeds;
+          unittests = (unittestLayers (pkgsFor system)).seeds;
+        } // lib.optionalAttrs (system == "x86_64-linux") {
+          backendStaticMusl = self.packages.${system}.backendStaticMusl.layerSeeds;
+        };
         e2eProfile = lib.mapAttrs (_: check: check.profile)
           (lib.filterAttrs (name: _: lib.hasPrefix "e2e-" name) self.checks.${system});
       });
