@@ -5882,3 +5882,50 @@ unittest
 		assert((item.history_boundary.anchor == id) == (index != 0));
 	}
 }
+
+version (unittest)
+{
+	package(cydo) enum legacyResumeRows = [
+		`{"type":"user","uuid":"inspect","version":"2.1.23","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"Inspect the sample"}}`,
+		`{"type":"assistant","uuid":"read","parentUuid":"inspect","version":"2.1.23","requestId":"req-inspect","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"assistant","id":"msg-inspect","content":[{"type":"text","text":"I will read the sample."},{"type":"tool_use","id":"tool-read","name":"Read","input":{"path":"sample.txt"}}]}}`,
+		`{"type":"user","uuid":"result","parentUuid":"read","version":"2.1.23","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-read","content":"blue"}]}}`,
+		`{"type":"assistant","uuid":"summary","parentUuid":"result","version":"2.1.23","requestId":"req-summary","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"assistant","id":"msg-summary","content":[{"type":"text","text":"The sample is blue."}]}}`,
+		`{"type":"user","uuid":"followup","parentUuid":"summary","version":"2.1.23","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"user","content":"Summarize the result"}}`,
+		`{"type":"assistant","uuid":"copy-read","parentUuid":"followup","version":"2.1.23","requestId":"req-inspect","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"assistant","id":"msg-inspect","content":[{"input":{"path":"sample.txt"},"name":"Read","id":"tool-read","type":"tool_use"}]}}`,
+		`{"type":"user","uuid":"copy-result","parentUuid":"copy-read","version":"2.1.23","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-read","content":"blue"}]}}`,
+		`{"type":"user","uuid":"copy-followup","parentUuid":"copy-result","version":"2.1.23","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"user","content":[{"type":"text","text":"Summarize the result"}]}}`,
+	];
+	package(cydo) enum legacyResumePrefixLength = 5;
+	package(cydo) enum legacyResumeContinuation =
+		`{"type":"assistant","uuid":"followup-reply","parentUuid":"copy-followup","version":"2.1.23","requestId":"req-followup","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"assistant","id":"msg-followup","content":[{"type":"text","text":"Result: blue."}]}}`;
+}
+
+@("Claude tracker attaches through legacy copies on disk and ingests a continued turn")
+unittest
+{
+	import std.array : join;
+	import std.file : append, write;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto baseline = legacyResumeRows.join("\n") ~ "\n";
+	write(path, baseline);
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(baseline.length));
+	auto agent = new ClaudeCodeAgent;
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, agent, true);
+	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	string[] received;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
+	startTestClaudeFeed(tracker, 1, path);
+
+	append(path, legacyResumeContinuation ~ "\n");
+	tracker.ingestMirrorRows(1, [legacyResumeContinuation]);
+	assert(received == [legacyResumeContinuation]);
+}

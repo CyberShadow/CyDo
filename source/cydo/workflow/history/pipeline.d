@@ -7528,3 +7528,78 @@ unittest
 		assert(parseRawTaskEnvelope(task.history.lastEventContents()).event == oversizedIncoming);
 	}
 }
+
+@("Claude file replay skips legacy resume copies and keeps the continued reply")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+	import std.json : parseJSON;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_tracker : legacyResumeRows, legacyResumeContinuation;
+
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto content = (legacyResumeRows ~ legacyResumeContinuation).join("\n") ~ "\n";
+	write(path, content);
+
+	auto task = TaskData(1, "local", scratch.path);
+	task.agentName = "claude";
+	task.agentSessionId = "legacy-resume";
+	task.history.reset(Watermark.atBytes(content.length));
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId, path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		broadcastHistoryOperations: (int) {},
+		makeTaskDiagnosticEventJson: delegate string(string subject, string body) { assert(false, subject ~ ": " ~ body); },
+	));
+	pipeline.ensureHistoryLoaded(1);
+
+	string[] stops, prompts;
+	foreach (ref const(Data) entry; task.history)
+	{
+		auto event = parseJSON(cast(string) entry.toGC())["event"];
+		auto type = event["type"].str;
+		if (type == "turn/stop")
+			stops ~= event["uuid"].str;
+		if (type == "item/started" && event["item_type"].str == "user_message")
+			prompts ~= event["content"][0]["text"].str;
+	}
+	assert(stops == ["msg-inspect", "msg-summary", "msg-followup"]);
+	assert(prompts == ["Inspect the sample", "Summarize the result"]);
+}
+
+@("Claude replay still rejects closed message IDs when a resumed row differs in timestamp or content")
+unittest
+{
+	import std.array : join, replace;
+	import std.exception : collectException;
+	import std.file : write;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_tracker : legacyResumeRows, legacyResumePrefixLength;
+
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto task = TaskData(1, "local", scratch.path);
+	task.agentName = "claude";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "legacy-resume", path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+
+	auto copy = legacyResumeRows[legacyResumePrefixLength];
+	foreach (row; [
+		copy.replace("00:00:01.000Z", "00:00:01.001Z"),
+		copy.replace(`"path":"sample.txt"`, `"path":"other.txt"`),
+	])
+	{
+		assert(row != copy);
+		write(path, (legacyResumeRows[0 .. legacyResumePrefixLength] ~ row).join("\n") ~ "\n");
+		auto failure = collectException!ClaudeHistoryError(pipeline.readHistorySnapshot(1, access));
+		assert(failure && failure.field == "message.id"
+			&& failure.physicalLine.get == legacyResumePrefixLength + 1, row);
+	}
+}

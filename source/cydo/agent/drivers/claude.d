@@ -22,7 +22,7 @@ import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, 
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
-import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser, claudeHistoryError;
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.agent.contract : HistoryAccess;
@@ -676,7 +676,7 @@ class ClaudeCodeAgent : Agent
 			@JSONOptional JSONFragment content, mergedSendUuids, origin, retractedMessageUuids;
 			@JSONOptional @JSONName("version") JSONFragment version_;
 			@JSONOptional JSONFragment isSidechain, isMeta, is_meta, isCompactSummary, isApiErrorMessage, is_api_error_message;
-			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
+			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound, requestId;
 		}
 
 		@JSONPartial static struct Message
@@ -1476,6 +1476,88 @@ class ClaudeCodeAgent : Agent
 			.replace(`"session_id":"` ~ oldId ~ `"`, `"session_id":"` ~ newId ~ `"`);
 	}
 
+	/// Recognize legacy resume copies in physical transcript order.
+	private static struct LegacyResumeCopies
+	{
+		import cydo.foundation.json : JsonKind, jsonView;
+
+		private struct Key
+		{
+			string timestamp, requestId, messageId;
+		}
+
+		private struct Original
+		{
+			string uuid;
+			JSONFragment content;
+		}
+
+		private Original[][Key] originals;
+
+		bool observe(const ref HistoryRow.Wire wire)
+		{
+			import std.algorithm : all, canFind;
+
+			auto type = readString(wire.type);
+			if ((type != "user" && type != "assistant") || wire.apiBlockIndex.json.length
+				|| wire.joinedApiReply.json.length || readHistoryField!bool(wire.isSidechain)
+				|| readString(wire.parent_tool_use_id).length)
+				return false;
+
+			auto timestamp = readString(wire.timestamp);
+			auto uuid = readString(wire.uuid);
+			if (!timestamp.length || !uuid.length)
+				return false;
+
+			const bool assistant = type == "assistant";
+			auto requestId = assistant ? readString(wire.requestId) : null;
+			if ((assistant && !requestId.length) || !wire.message.json.length
+				|| jsonView(wire.message.json).type != JsonKind.object)
+				return false;
+			auto message = readHistoryField!(HistoryRow.Message)(wire.message);
+			auto messageId = assistant ? readString(message.id) : null;
+			if (assistant && !messageId.length)
+				return false;
+
+			auto contentKind = message.content.json.length ? jsonView(message.content.json).type : JsonKind.missing;
+			if (contentKind != JsonKind.array && (assistant || contentKind != JsonKind.string))
+				return false;
+
+			auto key = Key(timestamp, requestId, messageId);
+			if (auto earlier = key in originals)
+			{
+				auto blocks = contentBlocks(message.content);
+				foreach (ref original; *earlier)
+				{
+					if (uuid == original.uuid)
+						continue;
+					auto previous = contentBlocks(original.content);
+					if (assistant ? blocks.length && blocks.all!(block => previous.canFind(block))
+						: blocks == previous)
+						return true;
+				}
+			}
+			originals[key] ~= Original(uuid, message.content);
+			return false;
+		}
+
+		private static string readString(JSONFragment field)
+		{
+			if (!field.json.length)
+				return null;
+			auto value = jsonView(field.json);
+			return value.type == JsonKind.string ? value.get!string : null;
+		}
+
+		private static JSONValue[] contentBlocks(JSONFragment content)
+		{
+			auto value = parseJSON(content.json);
+			if (value.type == JSONType.string)
+				return [JSONValue(["type": JSONValue("text"), "text": value])];
+			return value.array;
+		}
+	}
+
 	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
 	{
 		if (target.kind == TaskResourceKind.claude_subagent)
@@ -1486,25 +1568,25 @@ class ClaudeCodeAgent : Agent
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;
 		import cydo.agent.queue_operation : isQueueOperationType;
 
-		@JSONPartial static struct TypeProbe { string type; }
-		bool isQueueRow(string line)
-		{
-			try return isQueueOperationType(jsonParse!TypeProbe(line).type);
-			catch (Exception) return false;
-		}
-
 		auto rewound = claudeRewoundLines(content, path);
-		if (rewound is null)
-			return null;
 
 		// Queue records follow their outcome's rewind verdict, wherever the
 		// individual records sit in the transcript.
-		auto inactive = claudeQueueRecordsDependentOn(content, l => (l in rewound) !is null, path);
+		auto inactive = rewound is null ? null
+			: claudeQueueRecordsDependentOn(content, l => (l in rewound) !is null, path);
+		LegacyResumeCopies copies;
 		int lineNum;
 		foreach (line; content.jsonlRows)
 		{
 			lineNum++;
-			if (lineNum in rewound && !isQueueRow(line))
+			if (!line.length)
+				continue;
+			auto wire = jsonParse!(HistoryRow.Wire)(line);
+			bool isCopy;
+			try isCopy = copies.observe(wire);
+			catch (Exception error)
+				throw claudeHistoryError(path, line, lineNum, "record", error.msg);
+			if (isCopy || (lineNum in rewound && !isQueueOperationType(LegacyResumeCopies.readString(wire.type))))
 				inactive[lineNum] = true;
 		}
 		return inactive;
