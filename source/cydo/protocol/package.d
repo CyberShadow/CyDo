@@ -1063,7 +1063,7 @@ struct AgentContextEvent
 	string uuid;
 	string category;
 	ContextRecordKind kind;
-	@WireSemantics(`rendered[].content in transcript order`)
+	@WireSemantics(`rendered[].content strings and text-block texts in transcript order`)
 	@JSONOptional string[] model_text;
 	ContextOwner owner;
 	@WireSemantics(`native id of the message anchoring the setup box`)

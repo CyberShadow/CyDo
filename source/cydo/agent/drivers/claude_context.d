@@ -29,6 +29,12 @@ private alias HistoryRowKind = ClaudeCodeAgent.HistoryRowKind;
 	JSONFragment content;
 }
 
+private struct RenderedTextBlock
+{
+	JSONFragment type;
+	JSONFragment text;
+}
+
 private struct ContextFields
 {
 	string type, uuid, parent, subtype;
@@ -264,7 +270,22 @@ struct ClaudeContextChains
 			foreach (ref block; blocks)
 			{
 				enforce(block.content.json.length, "rendered content is required");
-				fields.modelText ~= strictString(block.content, "rendered[].content");
+				requireToken(block.content, "\"[", "rendered[].content must be a string or array");
+				if (block.content.json.startsWith("\""))
+					fields.modelText ~= strictString(block.content, "rendered[].content");
+				else
+				{
+					auto items = jsonParse!(RenderedTextBlock[])(block.content.json);
+					enforce(items.length, "rendered[].content must be non-empty");
+					foreach (ref item; items)
+					{
+						enforce(item.type.json.length, "rendered[].content[].type is required");
+						auto itemType = strictString(item.type, "rendered[].content[].type");
+						enforce(itemType == "text", "rendered[].content[].type must be \"text\", got \"" ~ itemType ~ "\"");
+						enforce(item.text.json.length, "rendered[].content[].text is required");
+						fields.modelText ~= strictString(item.text, "rendered[].content[].text");
+					}
+				}
 			}
 		}
 		return fields;

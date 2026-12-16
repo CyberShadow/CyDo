@@ -2,10 +2,9 @@ module cydo.agent.drivers.claude_context_test;
 
 version (unittest):
 
-import std.algorithm : canFind, map;
-import std.array : array;
+import std.algorithm : canFind;
 import std.format : format;
-import std.json : JSONValue, parseJSON;
+import std.json : JSONType, JSONValue, parseJSON;
 import std.string : splitLines, startsWith;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent, translateLocalCommand;
@@ -78,7 +77,17 @@ private JSONValue expectRecord(TranslatedEvent[] events, string raw, string owne
 		if (auto rendered = "rendered" in row)
 		{
 			assert(body["kind"].str == "model_context", raw);
-			assert(body["model_text"].array == rendered.array.map!(block => block["content"]).array, raw);
+			JSONValue[] expectedText;
+			foreach (block; rendered.array)
+			{
+				auto content = block["content"];
+				if (content.type == JSONType.array)
+					foreach (item; content.array)
+						expectedText ~= item["text"];
+				else
+					expectedText ~= content;
+			}
+			assert(body["model_text"].array == expectedText, raw);
 		}
 		else
 		{
@@ -1042,4 +1051,66 @@ unittest
 	auto direct = expectRecord(batches[2], immediate, "message", "owner", "owner");
 	assert(held["category"] == direct["category"]);
 	assert(held["model_text"] == direct["model_text"]);
+}
+
+@("Claude decodes block-array rendered context in order")
+unittest
+{
+	enum instructions = `{"parentUuid":"first","isSidechain":false,"attachment":{"type":"instructions","files":[{"path":"/project/CLAUDE.md","type":"Project","content":"redacted"}]},"type":"attachment","uuid":"instructions-blocks","timestamp":"` ~ timestamp ~ `","rendered":[{"content":[{"type":"text","text":"<system-reminder>\nFirst instruction block\n</system-reminder>"},{"type":"text","text":"<system-reminder>\nSecond instruction block\n</system-reminder>"}]}],"renderedRole":"user","userType":"external","entrypoint":"sdk-cli","cwd":"/project","sessionId":"session-1","version":"2.1.348","gitBranch":"next","dataFlowOn":true}`;
+	enum queued = `{"parentUuid":"instructions-blocks","isSidechain":false,"attachment":{"type":"queued_command","prompt":[{"type":"text","text":"redacted prompt"}],"source_uuid":"source-1","delivery_id":"delivery-1","commandMode":"prompt","rowSource":"local","timestamp":"` ~ timestamp ~ `","hostsOwnTurn":true},"type":"attachment","uuid":"queued-blocks","timestamp":"` ~ timestamp ~ `","rendered":[{"content":[{"type":"text","text":"<system-reminder>\nQueued reminder\n</system-reminder>"}]}],"renderedRole":"system","userType":"external","entrypoint":"sdk-cli","cwd":"/project","sessionId":"session-1","version":"2.1.346","gitBranch":"next","dataFlowOn":true}`;
+	auto stringRow = attachment("string-row", "queued-blocks", `{"type":"date"}`, `[{"content":"plain string"}]`);
+
+	auto rows = [prompt("first", ""), instructions, queued, stringRow];
+	auto batches = replay(rows);
+
+	auto instrRec = expectRecord(batches[1], instructions, "message", "first", "first");
+	assert(instrRec["model_text"].array.length == 2);
+	assert(instrRec["model_text"][0].str == "<system-reminder>\nFirst instruction block\n</system-reminder>");
+	assert(instrRec["model_text"][1].str == "<system-reminder>\nSecond instruction block\n</system-reminder>");
+
+	auto queuedRec = expectRecord(batches[2], queued, "message", "first", "first");
+	assert(queuedRec["model_text"].array.length == 1);
+	assert(queuedRec["model_text"][0].str == "<system-reminder>\nQueued reminder\n</system-reminder>");
+
+	auto stringRec = expectRecord(batches[3], stringRow, "message", "first", "first");
+	assert(stringRec["model_text"].array.length == 1);
+	assert(stringRec["model_text"][0].str == "plain string");
+}
+
+@("Claude rejects malformed block-array rendered context with diagnostic reason")
+unittest
+{
+	struct Case
+	{
+		string content;
+		string expectedSubstring;
+	}
+
+	foreach (tc; [
+		Case(`[]`, "non-empty"),
+		Case(`[{"type":"image","source":{}}]`, "source"),
+		Case(`[{"type":"image","text":"a"}]`, `rendered[].content[].type`),
+		Case(`[{"type":"text"}]`, "rendered[].content[].text is required"),
+		Case(`[{"type":"text","text":1}]`, "rendered[].content[].text must be a string"),
+		Case(`["x"]`, "RenderedTextBlock"),
+		Case(`[{"type":"text","text":"a","cache_control":{}}]`, "cache_control"),
+	])
+	{
+		auto first = prompt("first", "");
+		auto raw = attachment("bad", "first", `{"type":"instructions"}`, `[{"content":` ~ tc.content ~ `}]`);
+		auto batch = chainEvents(replay([first, raw])[1]);
+		assert(batch.length == 1, raw);
+		auto diag = bodies(batch, "agent/unrecognized");
+		assert(diag.length == 1, raw);
+		auto reason = diag[0]["reason"].str;
+		assert(reason.startsWith(contextDiagnosticPrefix), reason);
+		assert(reason.canFind(tc.expectedSubstring),
+			format("expected %s to mention %s", reason, tc.expectedSubstring));
+
+		ClaudeContextChains chain;
+		auto parsed = ClaudeCodeAgent.parseHistoryRow(first);
+		chain.observe(first, parsed, 1);
+		parsed = ClaudeCodeAgent.parseHistoryRow(raw);
+		assert(chain.translate(raw, parsed, 2) == batch, raw);
+	}
 }
