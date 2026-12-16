@@ -1,17 +1,22 @@
 module cydo.protocol.references;
 
-import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JsonKind, JsonView, jsonView, toJson;
+version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
-import cydo.protocol.context_order : ContextTarget;
 import std.algorithm : canFind, sort, startsWith;
 import std.container.rbtree : RedBlackTree;
 import std.exception : enforce;
 import std.typecons : Nullable, nullable;
 
-@JSONPartial private struct NoticeProbe
+private struct NoticeView
 {
-    string uuid, type;
+    const(char)[] uuid, type;
+}
+
+private struct OwnerView
+{
+    const(char)[] kind, id;
 }
 
 enum EventKind : ubyte
@@ -81,20 +86,21 @@ struct EventFacts
 
 static assert(EventFacts.sizeof == 2);
 
-@JSONPartial private struct Probe
+private struct ProbeView
 {
-    string type, item_type, item_id, tool_use_id, task_id, run_id;
-    Nullable!string parent_tool_use_id, native_origin;
-    string uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
-    string consumed_as, agent, setup_anchor, name, tool_server, delta_type;
-    JSONFragment input, content, tool_result, text;
+    const(char)[] type, item_type, item_id, tool_use_id, task_id, run_id;
+    Nullable!(const(char)[]) parent_tool_use_id, native_origin;
+    const(char)[] uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
+    const(char)[] consumed_as, agent, setup_anchor, name, tool_server, delta_type;
+    JsonView input, content, tool_result;
+    bool hasInput, hasText;
     bool is_error;
-    ContextTarget owner;
-    NoticeProbe notice;
+    OwnerView owner;
+    NoticeView notice;
     bool pending, is_replay, is_sidechain, is_meta, is_synthetic, native_uuid_ambiguous;
     bool isCompactSummary, is_steering;
 
-    string parentScope() const pure
+    const(char)[] parentScope() const pure
     {
         if (parent_tool_use_id.isNull) return null;
         auto parent = parent_tool_use_id.get;
@@ -102,16 +108,140 @@ static assert(EventFacts.sizeof == 2);
     }
 }
 
-@JSONPartial private struct Envelope
+private struct EnvelopeView
 {
-    Probe event;
-    JSONFragment unconfirmedUserEvent;
-    string browser_nonce, native_uuid, correlation_id;
+    ProbeView event;
+    bool hasUnconfirmedUserEvent;
+    const(char)[] browser_nonce, native_uuid, correlation_id;
 }
 
-private EventFacts eventFacts(ref const Envelope envelope) pure
+private const(char)[] readStringSlice(JsonView value)
 {
-    const event = envelope.event;
+    if (value.type == JsonKind.null_)
+    {
+        cast(void) value.raw;
+        return null;
+    }
+    return value.get!(const(char)[]);
+}
+
+private Nullable!(const(char)[]) readNullableStringSlice(JsonView value)
+{
+    if (value.type == JsonKind.null_)
+    {
+        cast(void) value.raw;
+        return Nullable!(const(char)[]).init;
+    }
+    return nullable(value.get!(const(char)[]));
+}
+
+private string ownString(const(char)[] value) pure
+{
+    if (value is null) return null;
+    return value.length ? value.idup : "";
+}
+
+private JSONFragment readFragment(JsonView value)
+{
+    return value.type == JsonKind.missing ? JSONFragment.init : JSONFragment(value.raw.idup);
+}
+
+private void readOwner(JsonView obj, ref OwnerView owner)
+{
+    foreach (key, value; obj)
+    {
+        switch (key.get!(const(char)[]))
+        {
+        case "kind": owner.kind = readStringSlice(value); break;
+        case "id": owner.id = readStringSlice(value); break;
+        default:
+            throw new Exception("Unknown field in ContextTarget: " ~ key.get!string);
+        }
+    }
+}
+
+private void readNotice(JsonView obj, ref NoticeView notice)
+{
+    foreach (key, value; obj)
+    {
+        switch (key.get!(const(char)[]))
+        {
+        case "uuid": notice.uuid = readStringSlice(value); break;
+        case "type": notice.type = readStringSlice(value); break;
+        default: break;
+        }
+    }
+}
+
+private void readProbe(JsonView obj, ref ProbeView probe)
+{
+    foreach (key, value; obj)
+    {
+        switch (key.get!(const(char)[]))
+        {
+        case "type": probe.type = readStringSlice(value); break;
+        case "item_type": probe.item_type = readStringSlice(value); break;
+        case "item_id": probe.item_id = readStringSlice(value); break;
+        case "tool_use_id": probe.tool_use_id = readStringSlice(value); break;
+        case "task_id": probe.task_id = readStringSlice(value); break;
+        case "run_id": probe.run_id = readStringSlice(value); break;
+        case "parent_tool_use_id": probe.parent_tool_use_id = readNullableStringSlice(value); break;
+        case "native_origin": probe.native_origin = readNullableStringSlice(value); break;
+        case "uuid": probe.uuid = readStringSlice(value); break;
+        case "native_uuid": probe.native_uuid = readStringSlice(value); break;
+        case "native_submission_uuid": probe.native_submission_uuid = readStringSlice(value); break;
+        case "browser_nonce": probe.browser_nonce = readStringSlice(value); break;
+        case "correlation_id": probe.correlation_id = readStringSlice(value); break;
+        case "consumed_as": probe.consumed_as = readStringSlice(value); break;
+        case "agent": probe.agent = readStringSlice(value); break;
+        case "setup_anchor": probe.setup_anchor = readStringSlice(value); break;
+        case "name": probe.name = readStringSlice(value); break;
+        case "tool_server": probe.tool_server = readStringSlice(value); break;
+        case "delta_type": probe.delta_type = readStringSlice(value); break;
+        case "input":
+            probe.input = value;
+            probe.hasInput = value.type != JsonKind.null_;
+            break;
+        case "content": probe.content = value; break;
+        case "tool_result": probe.tool_result = value; break;
+        case "text": probe.hasText = value.type != JsonKind.null_; break;
+        case "is_error": probe.is_error = value.get!bool; break;
+        case "owner": readOwner(value, probe.owner); break;
+        case "notice": readNotice(value, probe.notice); break;
+        case "pending": probe.pending = value.get!bool; break;
+        case "is_replay": probe.is_replay = value.get!bool; break;
+        case "is_sidechain": probe.is_sidechain = value.get!bool; break;
+        case "is_meta": probe.is_meta = value.get!bool; break;
+        case "is_synthetic": probe.is_synthetic = value.get!bool; break;
+        case "native_uuid_ambiguous": probe.native_uuid_ambiguous = value.get!bool; break;
+        case "isCompactSummary": probe.isCompactSummary = value.get!bool; break;
+        case "is_steering": probe.is_steering = value.get!bool; break;
+        default: break;
+        }
+    }
+}
+
+private EnvelopeView readEnvelope(scope const(char)[] raw)
+{
+    EnvelopeView envelope;
+    foreach (key, value; jsonView(raw))
+    {
+        switch (key.get!(const(char)[]))
+        {
+        case "event": readProbe(value, envelope.event); break;
+        case "unconfirmedUserEvent": envelope.hasUnconfirmedUserEvent = true; break;
+        case "browser_nonce": envelope.browser_nonce = readStringSlice(value); break;
+        case "native_uuid": envelope.native_uuid = readStringSlice(value); break;
+        case "correlation_id": envelope.correlation_id = readStringSlice(value); break;
+        default: break;
+        }
+    }
+    return envelope;
+}
+
+private EventFacts eventFacts(ref const EnvelopeView envelope) pure
+{
+    const event = &envelope.event;
     EventKind kind;
     switch (event.type)
     {
@@ -135,7 +265,7 @@ private EventFacts eventFacts(ref const Envelope envelope) pure
     case "turn/delta": kind = EventKind.turnDelta; break;
     case "user_message/consumed": kind = EventKind.userConsumed; break;
     case "user_message/origin": kind = EventKind.userOrigin; break;
-    case "": if (envelope.unconfirmedUserEvent.json.length) kind = EventKind.receipt; break;
+    case "": if (envelope.hasUnconfirmedUserEvent) kind = EventKind.receipt; break;
     case "turn/stop": kind = EventKind.turnStop; break;
     case "turn/result": kind = EventKind.turnResult; break;
     case "session/init": kind = EventKind.sessionInit; break;
@@ -156,9 +286,9 @@ private EventFacts eventFacts(ref const Envelope envelope) pure
         | (kind == EventKind.toolStart && event.name == "AskUserQuestion" &&
             (!event.tool_server.length || event.tool_server == "cydo") ? EventFlag.ask : 0)
         | ((kind == EventKind.toolStart || kind == EventKind.itemCompleted) &&
-            event.input.json.length && event.input.json != "null" ? EventFlag.hasInput : 0)
-        | ((kind == EventKind.textStart || kind == EventKind.itemCompleted) && event.text.json.length &&
-            event.text.json != "null" ? EventFlag.hasText : 0)));
+            event.hasInput ? EventFlag.hasInput : 0)
+        | ((kind == EventKind.textStart || kind == EventKind.itemCompleted) &&
+            event.hasText ? EventFlag.hasText : 0)));
 }
 
 // A hash lookup selects the bucket. Ordered selection and strict deletion
@@ -187,13 +317,13 @@ private struct OrderedBuckets(Key, Entry, alias less = "a < b")
         if (bucket.empty) buckets.remove(key);
     }
 
-    Nullable!Entry first(Key key)
+    Nullable!Entry first(K)(K key)
     {
         if (auto bucket = key in buckets) return nullable(bucket.front);
         return Nullable!Entry.init;
     }
 
-    Nullable!Entry last(Key key)
+    Nullable!Entry last(K)(K key)
     {
         if (auto bucket = key in buckets) return nullable(bucket.back);
         return Nullable!Entry.init;
@@ -252,12 +382,13 @@ struct ReferenceIndex
     private AssistantRow[size_t] assistantRows;
     private OrderedBuckets!(string, Positioned, byDisplayOrder) messages;
 
-    private void closeStream(string scopeId)
+    private void closeStream(const(char)[] scopeId)
     {
         if (auto row = scopeId in streams)
         {
-            assistantRows[*row].streaming = false;
-            streams.remove(scopeId);
+            auto assistantRow = &assistantRows[*row];
+            assistantRow.streaming = false;
+            streams.remove(assistantRow.scopeId);
         }
     }
 
@@ -272,13 +403,13 @@ struct ReferenceIndex
         messages.remove(id, Positioned(order));
     }
 
-    private int messageOrigin(string id)
+    private int messageOrigin(const(char)[] id)
     {
         auto last = messages.last(id);
         return last.isNull ? missing : cast(int) last.get.value;
     }
 
-    private int toolOrigin(string id)
+    private int toolOrigin(const(char)[] id)
     {
         if (auto item = id in items)
             if (item.tool) return cast(int) item.seq;
@@ -456,22 +587,25 @@ struct ReferenceIndex
         return confirmed;
     }
 
-    private Base commitReceipt(size_t seq, Envelope receipt)
+    private Base commitReceipt(size_t seq, ref const EnvelopeView receipt)
     {
         if (!receipt.browser_nonce.length && !receipt.native_uuid.length)
             return Base.init;
 
+        auto nonce = ownString(receipt.browser_nonce);
+        auto nativeUuid = ownString(receipt.native_uuid);
+        auto correlation = ownString(receipt.correlation_id);
         int previous = missing;
-        findFirst(previous, Identity.nonce, Match.receipt, receipt.browser_nonce);
-        findFirst(previous, Identity.uuid, Match.receipt, receipt.native_uuid);
-        findFirst(previous, Identity.submission, Match.receipt, receipt.native_uuid);
-        findFirst(previous, Identity.correlation, Match.receipt, receipt.correlation_id);
+        findFirst(previous, Identity.nonce, Match.receipt, nonce);
+        findFirst(previous, Identity.uuid, Match.receipt, nativeUuid);
+        findFirst(previous, Identity.submission, Match.receipt, nativeUuid);
+        findFirst(previous, Identity.correlation, Match.receipt, correlation);
         if (previous != missing)
             return Base(cast(int) users[previous].seq);
 
-        addUser(User(seq: seq, order: DisplayOrder(seq), nativeSubmission: receipt.native_uuid,
-            originSubmission: receipt.native_uuid,
-            nonce: receipt.browser_nonce, correlation: receipt.correlation_id,
+        addUser(User(seq: seq, order: DisplayOrder(seq), nativeSubmission: nativeUuid,
+            originSubmission: nativeUuid,
+            nonce: nonce, correlation: correlation,
             pending: true, provisional: true));
         return Base(missing);
     }
@@ -481,34 +615,35 @@ struct ReferenceIndex
         return firstUser(Identity.nonce, Match.pending, nonce) != missing;
     }
 
-    private int matchingEcho(Probe e, string parent, bool sidechain)
+    private int matchingEcho(ref const User echo, bool nativeUuidAmbiguous, string parent, bool sidechain)
     {
-        auto match = e.native_submission_uuid.length ? Match.scoped : Match.pending;
+        auto match = echo.nativeSubmission.length ? Match.scoped : Match.pending;
         int previous = missing;
-        findFirst(previous, Identity.uuid, match, e.native_submission_uuid, parent, sidechain);
-        findFirst(previous, Identity.nonce, match, e.browser_nonce, parent, sidechain);
-        findFirst(previous, Identity.expected, match, e.uuid, parent, sidechain);
-        findFirst(previous, Identity.submission, match, e.uuid, parent, sidechain);
+        findFirst(previous, Identity.uuid, match, echo.nativeSubmission, parent, sidechain);
+        findFirst(previous, Identity.nonce, match, echo.nonce, parent, sidechain);
+        findFirst(previous, Identity.expected, match, echo.uuid, parent, sidechain);
+        findFirst(previous, Identity.submission, match, echo.uuid, parent, sidechain);
         auto driver = sessionDriver.length ? sessionDriver : configuredDriver;
         if (driver == "codex")
-            findFirst(previous, Identity.correlation, match, e.correlation_id, parent, sidechain);
-        if (driver == "claude" && !e.native_uuid_ambiguous)
-            findFirst(previous, Identity.unboundNonce, match, e.uuid, parent, sidechain);
+            findFirst(previous, Identity.correlation, match, echo.correlation, parent, sidechain);
+        if (driver == "claude" && !nativeUuidAmbiguous)
+            findFirst(previous, Identity.unboundNonce, match, echo.uuid, parent, sidechain);
 
         return previous;
     }
 
-    private Base commitUser(size_t seq, Probe e)
+    private Base commitUser(size_t seq, ref const ProbeView e)
     {
         const dependent = !e.pending && !e.uuid.startsWith("enqueue-");
 
-        auto parent = e.parentScope;
+        auto parent = ownString(e.parentScope);
         auto stream = e.is_meta ? null : parent in streams;
         auto order = stream ? DisplayOrder(*stream, seq) : DisplayOrder(seq);
         auto base = Base(row: stream ? cast(int) *stream : absent);
-        User echo = User(seq: seq, order: order, uuid: e.uuid, nativeSubmission: e.native_submission_uuid,
-            originSubmission: e.native_submission_uuid,
-            nonce: e.browser_nonce, correlation: e.correlation_id,
+        auto nativeSubmission = ownString(e.native_submission_uuid);
+        User echo = User(seq: seq, order: order, uuid: ownString(e.uuid), nativeSubmission: nativeSubmission,
+            originSubmission: nativeSubmission,
+            nonce: ownString(e.browser_nonce), correlation: ownString(e.correlation_id),
             parent: parent, pending: e.pending, sidechain: e.is_sidechain,
             hasParent: !e.parent_tool_use_id.isNull);
 
@@ -518,9 +653,9 @@ struct ReferenceIndex
             return base;
         }
 
-        enforce(!e.is_sidechain || matchingEcho(e, null, false) == missing,
+        enforce(!e.is_sidechain || matchingEcho(echo, e.native_uuid_ambiguous, null, false) == missing,
             "Sidechain echo claims a root submission");
-        auto previous = matchingEcho(e, parent, e.is_sidechain);
+        auto previous = matchingEcho(echo, e.native_uuid_ambiguous, parent, e.is_sidechain);
 
         if (previous != missing)
         {
@@ -551,7 +686,7 @@ struct ReferenceIndex
     static EventFacts classify(scope const(char)[] raw)
     {
         if (raw.length == 0 || raw[0] != '{') return EventFacts.init;
-        auto envelope = jsonParse!Envelope(raw);
+        auto envelope = readEnvelope(raw);
         return eventFacts(envelope);
     }
 
@@ -560,20 +695,21 @@ struct ReferenceIndex
     {
         // HistoryStore also accepts opaque entries in its unit fixtures.
         if (raw.length == 0 || raw[0] != '{') return CommitResult.init;
-        auto envelope = jsonParse!Envelope(raw);
+        auto envelope = readEnvelope(raw);
         CommitResult result;
         result.facts = eventFacts(envelope);
         if (result.facts.kind == EventKind.userStart || result.facts.kind == EventKind.userConsumed ||
             result.facts.kind == EventKind.userOrigin)
-            result.nativeOrigin = envelope.event.native_origin;
+            if (!envelope.event.native_origin.isNull)
+                result.nativeOrigin = nullable(ownString(envelope.event.native_origin.get));
         result.base = commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid, result.consumption);
         return result;
     }
 
-    private Base commitEnvelope(size_t seq, Envelope envelope, bool indexRawUser,
+    private Base commitEnvelope(size_t seq, ref EnvelopeView envelope, bool indexRawUser,
         scope string* persistedUserUuid, ref UserConsumption consumption)
     {
-        auto event = envelope.event;
+        auto event = &envelope.event;
         // Canonical events take precedence for identity lookup, even when a
         // receipt is also present. Display references keep their own precedence.
         if (persistedUserUuid !is null)
@@ -581,16 +717,16 @@ struct ReferenceIndex
             {
             case "item/started":
                 if (indexRawUser && event.item_type == "user_message")
-                    *persistedUserUuid = event.uuid;
+                    *persistedUserUuid = ownString(event.uuid);
                 break;
             case "user_message/consumed":
                 if (event.consumed_as == "steering")
-                    *persistedUserUuid = event.native_uuid;
+                    *persistedUserUuid = ownString(event.native_uuid);
                 break;
             default:
                 break;
             }
-        if (envelope.unconfirmedUserEvent.json.length)
+        if (envelope.hasUnconfirmedUserEvent)
             return commitReceipt(seq, envelope);
         if (event.type == "agent/context")
         {
@@ -603,16 +739,16 @@ struct ReferenceIndex
         }
         if (event.type == "task/notification")
         {
-            auto key = RunKey(event.task_id, event.run_id);
+            auto key = RunKey(ownString(event.task_id), ownString(event.run_id));
             auto start = key in standaloneRuns;
             auto launcher = toolOwners.first(key);
             return Base(start is null ? missing : cast(int) *start, absent,
                 launcher.isNull ? missing : cast(int) launcher.get);
         }
         if (event.type == "item/started" && event.item_type == "user_message")
-            return commitUser(seq, event);
+            return commitUser(seq, *event);
         Base base;
-        base.primary = commitEvent(seq, event, base, consumption);
+        base.primary = commitEvent(seq, *event, base, consumption);
         return base;
     }
 
@@ -640,14 +776,13 @@ struct ReferenceIndex
             base.ask = JSONFragment(toJson(AskData(questions: item.questions)));
     }
 
-    private int commitEvent(size_t seq, Probe e, ref Base base, ref UserConsumption consumption)
+    private int commitEvent(size_t seq, ref ProbeView e, ref Base base, ref UserConsumption consumption)
     {
-        auto key = RunKey(e.task_id, e.run_id);
         auto parent = e.parentScope;
         switch (e.type)
         {
             case "session/init":
-                if (e.agent.length) sessionDriver = e.agent;
+                if (e.agent.length) sessionDriver = ownString(e.agent);
                 return absent;
             case "turn/delta":
                 if (auto row = parent in streams) base.row = cast(int) *row;
@@ -660,11 +795,12 @@ struct ReferenceIndex
                     base.row = cast(int) *row;
                     if (e.uuid.length)
                     {
+                        auto uuid = ownString(e.uuid);
                         // The stop names a row that was created by its opener.
                         // Revisit nested row cuts when virtual subagents
                         // (cydo/54822) can each have their own task stream.
-                        addMessageIdentity(e.uuid, DisplayOrder(*row), *row);
-                        assistantRows[*row].contextIds[e.uuid] = true;
+                        addMessageIdentity(uuid, DisplayOrder(*row), *row);
+                        assistantRows[*row].contextIds[uuid] = true;
                     }
                     closeStream(parent);
                 }
@@ -676,13 +812,13 @@ struct ReferenceIndex
                 return absent;
             case "agent/command_output":
             case "session/compacted":
-                addMessageIdentity(e.uuid, DisplayOrder(seq), seq);
+                addMessageIdentity(ownString(e.uuid), DisplayOrder(seq), seq);
                 return absent;
             case "agent/notice":
-                base.row = commitNotice(seq, e.uuid);
+                base.row = commitNotice(seq, ownString(e.uuid));
                 return absent;
             case "turn/retracted":
-                base.row = commitNotice(seq, e.notice.type == "agent/notice" ? e.notice.uuid : null);
+                base.row = commitNotice(seq, e.notice.type == "agent/notice" ? ownString(e.notice.uuid) : null);
                 return absent;
             case "agent/unrecognized":
             case "cydo/task_diagnostic":
@@ -693,17 +829,36 @@ struct ReferenceIndex
                     (e.item_type == "text" || e.item_type == "thinking" || e.item_type == "tool_use"))
                     base.confirmed = promoteReplayUsers();
                 auto stream = parent in streams;
-                auto row = stream ? *stream : (streams[parent] = seq);
-                if (!stream) assistantRows[row] = AssistantRow(scopeId: parent);
+                size_t row;
+                if (stream)
+                    row = *stream;
+                else
+                {
+                    auto ownedParent = ownString(parent);
+                    row = streams[ownedParent] = seq;
+                    assistantRows[row] = AssistantRow(scopeId: ownedParent);
+                }
                 auto blocks = &assistantRows[row].blocks;
                 auto prior = e.item_id in *blocks;
                 Item item = prior ? *prior : Item(seq, row, e.item_type == "tool_use");
-                if (!prior && item.tool)
-                    item.ask = askTool(e.name, e.tool_server,
+                if (!prior && item.tool && e.name == "AskUserQuestion")
+                    item.ask = askTool("AskUserQuestion", ownString(e.tool_server),
                         sessionDriver.length ? sessionDriver : configuredDriver);
-                if (item.ask != AskTool.none && e.input.json.length && e.input.json != "null")
-                    commitAskInput(item, e.input, base);
-                (*blocks)[e.item_id] = items[e.item_id] = item;
+                if (item.ask != AskTool.none && e.hasInput)
+                    commitAskInput(item, readFragment(e.input), base);
+                if (prior)
+                {
+                    *prior = item;
+                    if (auto current = e.item_id in items)
+                        *current = item;
+                    else
+                        items[ownString(e.item_id)] = item;
+                }
+                else
+                {
+                    auto ownedId = ownString(e.item_id);
+                    (*blocks)[ownedId] = items[ownedId] = item;
+                }
                 base.row = cast(int) row;
                 return prior ? cast(int) prior.seq : absent;
             case "item/abandoned":
@@ -711,10 +866,11 @@ struct ReferenceIndex
                 {
                     auto item = *current;
                     auto row = item.row in assistantRows;
-                    enforce(!row.scopeId.length, "Nested item abandonment for " ~ e.item_id);
-                    row.blocks.remove(e.item_id);
+                    auto itemId = ownString(e.item_id);
+                    enforce(!row.scopeId.length, "Nested item abandonment for " ~ itemId);
+                    row.blocks.remove(itemId);
                     removeRun(item.seq);
-                    items.remove(e.item_id);
+                    items.remove(itemId);
                     if (!row.blocks.length && !row.embeddedBlocks)
                     {
                         if (row.streaming) streams.remove(row.scopeId);
@@ -727,10 +883,10 @@ struct ReferenceIndex
             case "item/completed":
                 if (auto item = e.item_id in items)
                 {
-                    if (item.ask != AskTool.none && e.input.json.length && e.input.json != "null")
+                    if (item.ask != AskTool.none && e.hasInput)
                     {
-                        commitAskInput(*item, e.input, base);
-                        assistantRows[item.row].blocks[e.item_id] = *item;
+                        commitAskInput(*item, readFragment(e.input), base);
+                        *(e.item_id in assistantRows[item.row].blocks) = *item;
                     }
                     return cast(int) item.seq;
                 }
@@ -741,7 +897,8 @@ struct ReferenceIndex
                     if (!item.questions.isNull && !e.is_error)
                     {
                         Nullable!AskString comment;
-                        auto answers = decodeAskAnswers(item.ask, item.questions.get, e.content, e.tool_result, comment);
+                        auto answers = decodeAskAnswers(item.ask, item.questions.get,
+                            readFragment(e.content), readFragment(e.tool_result), comment);
                         base.ask = JSONFragment(toJson(AskData(answers: nullable(answers), comment: comment)));
                     }
                     return cast(int) item.seq;
@@ -755,6 +912,8 @@ struct ReferenceIndex
             case "cydo/item_enriched":
                 return toolOrigin(e.item_id);
             case "task/started":
+            {
+                auto key = RunKey(ownString(e.task_id), ownString(e.run_id));
                 auto launcher = toolOrigin(e.tool_use_id);
                 if (launcher != missing)
                 {
@@ -765,20 +924,24 @@ struct ReferenceIndex
                 }
                 if (key !in standaloneRuns) standaloneRuns[key] = seq;
                 return missing;
+            }
             case "task/updated":
+            {
+                auto key = RunKey(ownString(e.task_id), ownString(e.run_id));
                 auto owner = toolOwners.first(key);
                 if (!owner.isNull) return cast(int) owner.get;
                 if (auto start = key in standaloneRuns) return cast(int) *start;
                 return missing;
+            }
             case "user_message/origin":
             {
-                const id = firstUser(Identity.uuid, Match.origin, e.uuid, e.native_uuid);
+                const id = firstUser(Identity.uuid, Match.origin, ownString(e.uuid), ownString(e.native_uuid));
                 return id == missing ? missing : cast(int) users[id].seq;
             }
             case "user_message/consumed":
                 int id = missing;
-                findFirst(id, Identity.uuid, Match.global, e.uuid);
-                findFirst(id, Identity.nonce, Match.global, e.correlation_id);
+                findFirst(id, Identity.uuid, Match.global, ownString(e.uuid));
+                findFirst(id, Identity.nonce, Match.global, ownString(e.correlation_id));
                 if (id == missing) return missing;
                 auto row = users[id];
                 auto target = cast(int) row.seq;
@@ -792,15 +955,16 @@ struct ReferenceIndex
                 }
 
                 row.pending = row.echoPending = false;
+                auto nativeUuid = ownString(e.native_uuid);
                 if (row.provisional)
                 {
-                    row.expectedNative = e.native_uuid;
-                    row.provisional = e.native_uuid.length != 0;
+                    row.expectedNative = nativeUuid;
+                    row.provisional = nativeUuid.length != 0;
                 }
                 if (e.consumed_as == "steering")
                 {
                     consumption = UserConsumption.steering;
-                    row.nativeSubmission = row.originSubmission = e.native_uuid;
+                    row.nativeSubmission = row.originSubmission = nativeUuid;
                 }
                 updateUser(users[id], row);
                 return target;
@@ -1181,19 +1345,21 @@ unittest
         auto index = ReferenceIndex(vector.driver);
         foreach (seq, event; vector.events)
         {
-            auto probe = jsonParse!Probe(event.json);
+            auto parsed = parseJSON(event.json, JSONOptions.strictParsing);
+            auto eventType = parsed["type"].str;
+            auto hasInput = ("input" in parsed) !is null;
             auto actual = index.commit(seq, `{"event":` ~ event.json ~ "}").base.ask;
             const(char)[] expected;
-            if ((probe.type == "item/started" || probe.type == "item/completed")
-                && probe.input.json.length && vector.expected.questions.json.length)
+            if ((eventType == "item/started" || eventType == "item/completed")
+                && hasInput && vector.expected.questions.json.length)
                 expected = `{"questions":` ~ vector.expected.questions.json ~ "}";
-            if (probe.type == "item/result" && vector.expected.answers.json.length)
+            if (eventType == "item/result" && vector.expected.answers.json.length)
                 expected = `{"answers":` ~ vector.expected.answers.json
                     ~ (vector.expected.comment.json.length ? `,"comment":` ~ vector.expected.comment.json : "") ~ "}";
-            assert((actual.json.length > 0) == (expected.length > 0), vector.name ~ " " ~ probe.type);
+            assert((actual.json.length > 0) == (expected.length > 0), vector.name ~ " " ~ eventType);
             if (expected.length)
                 assert(parseJSON(actual.json, JSONOptions.strictParsing).toString() ==
-                    parseJSON(expected, JSONOptions.strictParsing).toString(), vector.name ~ " " ~ probe.type ~ ": " ~ actual.json);
+                    parseJSON(expected, JSONOptions.strictParsing).toString(), vector.name ~ " " ~ eventType ~ ": " ~ actual.json);
         }
     }
 }
@@ -1465,4 +1631,70 @@ unittest
     auto repeat = index.commit(7, start).base;
     assert(repeat.primary == 0 && repeat.confirmed == [3, 4]);
     assert(index.commit(8, start).base.confirmed.length == 0);
+}
+
+@("Malformed JSON envelopes throw Exception and hot-path commits allocate no GC memory")
+unittest
+{
+    import core.memory : GC;
+    import std.exception : assertThrown;
+
+    static assert(!__traits(compiles, JsonView("{}")));
+
+    ReferenceIndex index;
+    foreach (bad; [
+        "{",
+        `{"event":123}`,
+        `{"event":null}`,
+        `{"event":{"type":"item/started","is_meta":"true"}}`,
+        `{"event":{"type":"agent/context","owner":123}}`,
+        `{"event":{"type":"turn/stop","owner":{"x":1}}}`,
+        `{"event":{"type":"turn/retracted","notice":"bad"}}`,
+        `{"event":{"type":"item/started","uuid":42}}`,
+        `{"event":{"type":"item/started","uuid":nope}}`,
+    ])
+    {
+        assertThrown!Exception(ReferenceIndex.classify(bad), bad);
+        assertThrown!Exception(index.commit(0, bad), bad);
+    }
+
+    // Duplicate object members merge: later explicit values overwrite, omitted fields remain.
+    enum dupEvent = `{"event":{"type":"turn/stop"},"event":{}}`;
+    assert(ReferenceIndex.classify(dupEvent).kind == EventKind.turnStop);
+    assert(index.commit(0, dupEvent).facts.kind == EventKind.turnStop);
+    assert(ReferenceIndex.classify(`{"event":{"type":"turn/stop","type":"turn/result"}}`).kind == EventKind.turnResult);
+
+    {
+        ReferenceIndex dupIndex;
+        dupIndex.commit(0, `{"event":{"type":"item/started","item_type":"tool_use","item_id":"tool"}}`);
+        assert(dupIndex.commit(1, `{"event":{"type":"agent/context","owner":{"kind":"tool","id":"tool"},"owner":{}}}`).base
+            == Base(0));
+    }
+    {
+        ReferenceIndex dupIndex;
+        dupIndex.commit(0, `{"event":{"type":"agent/notice","uuid":"n1"}}`);
+        dupIndex.commit(1, `{"event":{"type":"turn/retracted","notice":{"type":"agent/notice","uuid":"n1"},"notice":{}}}`);
+        assert(dupIndex.commit(2, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"n1"}}}`).base
+            == Base(1));
+    }
+
+    auto userStart = `{"event":{"type":"item/started","item_type":"user_message","uuid":"u1","native_origin":"user"}}`.idup;
+    auto sourceBlock = GC.addrOf(userStart.ptr);
+    string persistedUuid;
+    auto userResult = index.commit(0, userStart, true, &persistedUuid);
+    assert(persistedUuid == "u1" && GC.addrOf(persistedUuid.ptr) !is sourceBlock);
+    assert(!userResult.nativeOrigin.isNull && userResult.nativeOrigin.get == "user");
+    assert(GC.addrOf(userResult.nativeOrigin.get.ptr) !is sourceBlock);
+
+    index.commit(1, `{"event":{"type":"item/started","item_type":"text","item_id":"t1"}}`);
+    enum delta = `{"event":{"type":"item/delta","item_id":"t1","delta_type":"text_delta","text":"hello world"}}`;
+    enum completed = `{"event":{"type":"item/completed","item_id":"t1","text":"hello world"}}`;
+    enum turnDelta = `{"event":{"type":"turn/delta"}}`;
+
+    auto before = GC.stats().allocatedInCurrentThread;
+    assert(ReferenceIndex.classify(delta).kind == EventKind.itemDelta);
+    assert(index.commit(2, delta).base.primary == 1);
+    assert(index.commit(3, completed).base.primary == 1);
+    assert(index.commit(4, turnDelta).base.row == 1);
+    assert(GC.stats().allocatedInCurrentThread == before);
 }
