@@ -12,8 +12,8 @@ import dyaml.node : NodeID;
 import core.time : Duration, days, hours, minutes, seconds;
 import std.typecons : Nullable;
 
-public import cydo.runtime.config.limits : LimitsConfig, MemoryLimitsConfig, MemorySize,
-	ProcessCount, ProcessLimitsConfig, SwapLimitsConfig, agentLimitsConfigured;
+public import cydo.runtime.config.limits : CpuLimitsConfig, CpuWeight, LimitsConfig, MemoryLimitsConfig,
+	MemorySize, ProcessCount, ProcessLimitsConfig, SwapLimitsConfig, agentLimitsConfigured;
 public import cydo.runtime.config.paths : configPath;
 
 enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file, dev }
@@ -1143,6 +1143,36 @@ version (unittest)
 					assert(error !is null, scalar);
 					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 					assert(error.msg.canFind("processes.max"), error.msg);
+				}
+		});
+	}
+
+	version (linux) unittest // CPU weight parses YAML ints and digit strings and rejects out-of-range values.
+	{
+		import std.exception : collectException;
+		import std.format : format;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			foreach (scalar, expected; ["1": "1", "50": "50", "'100'": "100", "10000": "10000", "+1": "1", "0x10": "16"])
+			{
+				write(path, "workspaces: {}\nsandbox: {limits: {cpu: {weight: " ~ scalar ~ "}}}\n");
+				assert(loadConfig(configDir).sandbox.limits.cpu.weight.value.toSystemd() == expected, scalar);
+			}
+
+			foreach (layout; [
+				"workspaces: {}\nsandbox: {limits: {cpu: {weight: %s}}}\n",
+				"workspaces: {}\nagents: {claude: {sandbox: {limits: {cpu: {weight: %s}}}}}\n",
+				"workspaces: {local: {root: /tmp, sandbox: {limits: {cpu: {weight: %s}}}}}\n",
+				"workspaces: {}\ntotal_agent_limits: {cpu: {weight: %s}}\n",
+			])
+				foreach (scalar; ["0", "10001", "idle", "infinity", "50%", "true", "[1]", "1e2"])
+				{
+					write(path, format(layout, scalar));
+					auto error = collectException!ConfigFileException(loadConfig(configDir));
+					assert(error !is null, scalar);
+					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+					assert(error.msg.canFind("cpu.weight"), error.msg);
 				}
 		});
 	}

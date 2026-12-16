@@ -5,7 +5,7 @@ import std.typecons : Nullable;
 import cydo.protocol : TaskOverrides;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.config : AgentDriver, MemorySize, ProcessCount;
+import cydo.runtime.config : AgentDriver, CpuWeight, MemorySize, ProcessCount;
 
 struct MemoryEventCounts
 {
@@ -62,11 +62,17 @@ struct AgentScopeHost
 /// the user session.
 enum defaultTaskProcessesMax = ProcessCount.count(8192);
 
+/// Built-in instance-slice CPUWeight default: agents yield CPU to the desktop
+/// and CyDo under contention (other units default to 100) while using full CPU
+/// when the machine is idle.
+enum defaultSliceCpuWeight = CpuWeight.weight(50);
+
 struct AgentScope
 {
 	MemoryLimits memory;
 	AgentScopeHost host;
 	ProcessCount processesMax = defaultTaskProcessesMax;
+	Nullable!CpuWeight cpuWeight;
 }
 
 struct RuntimeDirBase

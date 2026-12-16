@@ -46,6 +46,7 @@ def session_scope(memory_high="infinity"):
         "MemoryHigh": memory_high,
         "MemorySwapMax": "0",
         "TasksMax": "256",
+        "CPUWeight": "200",
         "OOMPolicy": "continue",
         "BindsTo": "cydo.service",
         "StopPropagatedFrom": "cydo.service",
@@ -122,6 +123,7 @@ prepare_workspace("""  limits:
     memory: {max: 1G, high: 768M}
     swap: {max: 0}
     processes: {max: 256}
+    cpu: {weight: 200}
 default_agent: claude
 log_level: trace
 workspaces:
@@ -149,9 +151,9 @@ with subtest("user service and instance slice"):
     match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
     slice_name = match[1]
-    assert properties(slice_name, "Slice") == {"Slice": "-.slice"}
-    assert properties(slice_name, "MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax") == {
-        "MemoryMax": "3221225472", "MemoryHigh": "2684354560", "MemorySwapMax": "infinity", "TasksMax": "4096"
+    assert properties(slice_name, "Slice", "MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax", "CPUWeight") == {
+        "Slice": "-.slice", "MemoryMax": "3221225472", "MemoryHigh": "2684354560", "MemorySwapMax": "infinity",
+        "TasksMax": "4096", "CPUWeight": "50",
     }
 
 with subtest("session and one-shot scopes"):
@@ -209,6 +211,17 @@ with subtest("OOM containment and live reload"):
     machine.wait_until_succeeds(reload_logs + " | grep -q 'Config reloaded successfully'", timeout=HANG_TIMEOUT)
     assert "Config reload rejected" not in value(reload_logs)
     assert properties(scope, "MemoryMax")["MemoryMax"] == "1073741824"
+
+    machine.succeed(alice("printf '  cpu: {weight: 25}\\n' >> ~/.config/cydo/config.yaml"))
+    machine.wait_until_succeeds(
+        alice(f'test "$(systemctl --user show {slice_name} -p CPUWeight --value)" = 25'),
+        timeout=HANG_TIMEOUT,
+    )
+    machine.succeed(alice("sed -i '/^  cpu: {weight: 25}$/d' ~/.config/cydo/config.yaml"))
+    machine.wait_until_succeeds(
+        alice(f'test "$(systemctl --user show {slice_name} -p CPUWeight --value)" = 50'),
+        timeout=HANG_TIMEOUT,
+    )
 
 with subtest("process limit stops a fork flood without killing the agent"):
     response = client("send", tid, "run command python3 /etc/static/cydo-vm/fork-flood.py")

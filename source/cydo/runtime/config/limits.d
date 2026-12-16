@@ -212,11 +212,75 @@ struct ProcessLimitsConfig
 	}
 }
 
+struct CpuWeight
+{
+	private uint value_;
+
+	enum minWeight = 1U;
+	enum maxWeight = 10_000U;
+
+	static CpuWeight weight(uint n) pure nothrow @nogc
+	{
+		assert(n >= minWeight && n <= maxWeight);
+		return CpuWeight(n);
+	}
+
+	static CpuWeight fromYAML(scope ConfigParser!CpuWeight parser)
+	{
+		import std.exception : enforce;
+		import std.format : format;
+
+		switch (parser.node.tag)
+		{
+			case "tag:yaml.org,2002:int":
+				auto n = parser.parseAs!long;
+				enforce(n >= minWeight && n <= maxWeight,
+					format("Invalid CPU weight: %d (use 1–10000)", n));
+				return CpuWeight(cast(uint) n);
+			case "tag:yaml.org,2002:str":
+				return fromString(parser.parseAs!string);
+			default:
+				throw new Exception("Expected a CPU weight integer or digit string");
+		}
+	}
+
+	static CpuWeight fromString(string value)
+	{
+		import std.algorithm : all;
+		import std.conv : to;
+		import std.exception : enforce;
+
+		auto diagnostic = "Invalid CPU weight: " ~ value ~ " (use 1–10000)";
+		enforce(value.length && value.all!(c => c >= '0' && c <= '9'), diagnostic);
+		auto n = value.to!ulong;
+		enforce(n >= minWeight && n <= maxWeight, diagnostic);
+		return CpuWeight(cast(uint) n);
+	}
+
+	string toSystemd() const
+	{
+		import std.conv : to;
+
+		return value_.to!string;
+	}
+}
+
+struct CpuLimitsConfig
+{
+	@Optional SetInfo!CpuWeight weight;
+
+	bool anySet() const
+	{
+		return weight.set;
+	}
+}
+
 struct LimitsConfig
 {
 	@Optional MemoryLimitsConfig memory;
 	@Optional SwapLimitsConfig swap;
 	@Optional ProcessLimitsConfig processes;
+	@Optional CpuLimitsConfig cpu;
 
 	void validate(string path) const
 	{
@@ -225,7 +289,7 @@ struct LimitsConfig
 
 	bool anySet() const
 	{
-		return memory.anySet() || swap.anySet() || processes.anySet();
+		return memory.anySet() || swap.anySet() || processes.anySet() || cpu.anySet();
 	}
 }
 
@@ -287,6 +351,37 @@ unittest // Each configuration layer can enable agent limits on its own.
 	workspaceProc.workspaces = [WorkspaceConfig.init];
 	workspaceProc.workspaces[0].sandbox.limits.processes.max = procLimit;
 	assert(agentLimitsConfigured(workspaceProc));
+
+	auto cpuLimit = SetInfo!CpuWeight(CpuWeight.weight(50), true);
+
+	CydoConfig totalCpu;
+	totalCpu.total_agent_limits.cpu.weight = cpuLimit;
+	assert(agentLimitsConfigured(totalCpu));
+
+	CydoConfig globalCpu;
+	globalCpu.sandbox.limits.cpu.weight = cpuLimit;
+	assert(agentLimitsConfigured(globalCpu));
+
+	CydoConfig agentCpu;
+	agentCpu.agents["claude"] = AgentConfig.init;
+	agentCpu.agents["claude"].sandbox.limits.cpu.weight = cpuLimit;
+	assert(agentLimitsConfigured(agentCpu));
+
+	CydoConfig workspaceCpu;
+	workspaceCpu.workspaces = [WorkspaceConfig.init];
+	workspaceCpu.workspaces[0].sandbox.limits.cpu.weight = cpuLimit;
+	assert(agentLimitsConfigured(workspaceCpu));
+}
+
+unittest // CPU weights accept 1–10000 and reject invalid inputs.
+{
+	import std.exception : assertThrown;
+
+	foreach (input, expected; ["1": "1", "50": "50", "100": "100", "10000": "10000"])
+		assert(CpuWeight.fromString(input).toSystemd() == expected, input);
+
+	foreach (input; ["0", "10001", "-1", "+1", "0x10", "50%", "idle", "infinity", "1.5", "abc", ""])
+		assertThrown(CpuWeight.fromString(input), "Accepted invalid CPU weight: " ~ input);
 }
 
 unittest // Process counts render in systemd's canonical form and reject invalid inputs.

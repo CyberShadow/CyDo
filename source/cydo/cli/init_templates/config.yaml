@@ -254,6 +254,7 @@ workspaces: {}
 #         memory: {max: 8G, high: infinity}
 #         swap: {max: 0}
 #         processes: {max: 4096}
+#         cpu: {weight: 100}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
@@ -544,19 +545,30 @@ workspaces: {}
 ## commands, and Codex tasks of a workspace share one app-server scope.
 ## Configuring processes.max requires the systemd user service, like memory
 ## limits.
+##
+## ### cpu
+## weight sets systemd CPUWeight= (integer 1–10000). Weight is relative to
+## sibling units in the same parent slice (other units default to 100) and
+## only matters under CPU contention; idle CPU is always available at full
+## speed.
+## On sandbox.limits, cpu.weight divides CPU among the agent scopes inside
+## this instance's slice and is omitted when unset. Configuring it requires
+## the systemd user service.
 
 # sandbox:
 #   limits:
 #     memory: {max: 8G, high: 4G}
 #     swap: {max: 0}
 #     processes: {max: 4096}
+#     cpu: {weight: 100}
 
 ## Running CyDo as a systemd user service
 ## Agent limits require systemd 254 or later, cgroup v2, and delegation of
-## the memory and pids controllers (the stock user@.service delegates both).
-## CyDo must be the main process of a user service so systemd stops its agents
-## when CyDo stops, restarts, or crashes. Every scope gets the default process
-## cap of 8192.
+## the memory, pids, and cpu controllers (the stock user@.service delegates
+## all three). CyDo must be the main process of a user service so systemd
+## stops its agents when CyDo stops, restarts, or crashes. Every scope gets
+## the default process cap of 8192, and the instance slice defaults to
+## CPUWeight=50.
 ## The release tarball and the Nix flake's service package include a unit,
 ## cydo.service. docs/deployment.md describes installing it and running
 ## CyDo as a transient service.
@@ -569,6 +581,11 @@ workspaces: {}
 ## Aggregate limits shared by agents in this CyDo instance's slice.
 ## Uses the same fields, units, and numeric bounds as sandbox.limits.
 ## processes.max sets TasksMax= on the instance slice (unlimited by default).
+## cpu.weight sets CPUWeight= on the top-level instance slice (cydo_<hash>.slice,
+## a sibling of app.slice); it defaults to 50 when agents are scoped so agents
+## as a whole yield CPU to other top-level slices such as app.slice (desktop
+## applications and CyDo itself, weight 100) under contention while using full
+## CPU when the machine is idle.
 ## Changes apply live to the slice and to agents launched afterwards.
 ## Title generation, the suggestion shadow run, and server-run Bash use the
 ## session's launch settings until the task is relaunched. If scoping was off
@@ -579,6 +596,7 @@ workspaces: {}
 #   memory: {max: 24G, high: 20G}
 #   swap: {max: 0}
 #   processes: {max: 16384}
+#   cpu: {weight: 50}
 
 ## ---------------------------------------------------------------------------
 ## Complete example
@@ -592,6 +610,7 @@ workspaces: {}
 #     memory: {max: 8G, high: 4G}
 #     swap: {max: 0}
 #     processes: {max: 4096}
+#     cpu: {weight: 100}
 #   isolate_filesystem: true
 #   unsandboxed_command_execution: no
 #   isolate_processes: true
@@ -615,6 +634,7 @@ workspaces: {}
 #   memory: {max: 24G, high: 20G}
 #   swap: {max: 0}
 #   processes: {max: 16384}
+#   cpu: {weight: 50}
 ## cydo-init: complete-example end
 
 ## ===========================================================================
@@ -982,6 +1002,7 @@ workspaces: {}
 #         memory: {max: 8G, high: infinity}
 #         swap: {max: 0}
 #         processes: {max: 4096}
+#         cpu: {weight: 100}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true

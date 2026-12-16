@@ -5,10 +5,10 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 version (linux):
 
 import core.sys.posix.unistd : getuid;
-import cydo.runtime.config : CydoConfig, SandboxConfig;
+import cydo.runtime.config : CpuWeight, CydoConfig, SandboxConfig;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
 import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox,
-	defaultTaskProcessesMax;
+	defaultSliceCpuWeight, defaultTaskProcessesMax;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.conv : to;
 import std.digest.sha : sha256Of;
@@ -38,6 +38,7 @@ Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
 
 	MemoryLimits memory;
 	auto processesMax = defaultTaskProcessesMax;
+	Nullable!CpuWeight cpuWeight;
 	foreach (layer; [config.sandbox.limits, agentLayer.limits, workspaceLayer.limits])
 	{
 		if (layer.memory.max.set)
@@ -48,9 +49,11 @@ Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
 			memory.swapMax = layer.swap.max.value;
 		if (layer.processes.max.set)
 			processesMax = layer.processes.max.value;
+		if (layer.cpu.weight.set)
+			cpuWeight = layer.cpu.weight.value;
 	}
 
-	return Nullable!AgentScope(AgentScope(memory, host.get, processesMax));
+	return Nullable!AgentScope(AgentScope(memory, host.get, processesMax, cpuWeight));
 }
 
 string findSystemdRun()
@@ -82,6 +85,8 @@ string[] agentScopePrefix(const ref ResolvedSandbox sandbox)
 	if (!limits.swapMax.isNull)
 		args ~= "--property=MemorySwapMax=" ~ limits.swapMax.get.toSystemd();
 	args ~= "--property=TasksMax=" ~ scopeConfig.processesMax.toSystemd();
+	if (!scopeConfig.cpuWeight.isNull)
+		args ~= "--property=CPUWeight=" ~ scopeConfig.cpuWeight.get.toSystemd();
 	return args ~ "--";
 }
 
@@ -160,7 +165,7 @@ private void requireControllersDelegated(string cgroupRoot)
 {
 	auto group = runSystemctl(["systemctl", "--user", "show", "--property=ControlGroup", "--value"]).strip;
 	auto controllers = readText(cgroupRoot ~ group ~ "/cgroup.controllers").split();
-	foreach (controller; ["memory", "pids"])
+	foreach (controller; ["memory", "pids", "cpu"])
 		enforce(controllers.canFind(controller),
 			"The systemd user manager lacks " ~ controller ~ " controller delegation");
 }
@@ -172,7 +177,9 @@ private string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string s
 		"MemoryMax=" ~ (limits.memory.max.set ? limits.memory.max.value.toSystemd() : "infinity"),
 		"MemoryHigh=" ~ (limits.memory.high.set ? limits.memory.high.value.toSystemd() : "infinity"),
 		"MemorySwapMax=" ~ (limits.swap.max.set ? limits.swap.max.value.toSystemd() : "infinity"),
-		"TasksMax=" ~ (limits.processes.max.set ? limits.processes.max.value.toSystemd() : "infinity")];
+		"TasksMax=" ~ (limits.processes.max.set ? limits.processes.max.value.toSystemd() : "infinity"),
+		"CPUWeight=" ~ (limits.cpu.weight.set
+			? limits.cpu.weight.value.toSystemd() : defaultSliceCpuWeight.toSystemd())];
 }
 
 private void requireSupportedSystemd()
@@ -261,11 +268,11 @@ unittest // The scope probe validates the first version line and reconciles the 
 		~ thisProcessID.to!string ~ ";;\n"
 		~ "'--user show --property=ControlGroup --value') printf '%s\\n' '/user-manager';;\n"
 		~ "'--user set-property --runtime -- " ~ slice
-		~ " MemoryMax=infinity MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity') "
+		~ " MemoryMax=infinity MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity CPUWeight=50') "
 		~ "test -z \"$TEST_SYSTEMD_RECONCILE_ERROR\" || "
 		~ "{ printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1; };;\n"
 		~ "'--user set-property --runtime -- " ~ slice
-		~ " MemoryMax=2147483648 MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity') "
+		~ " MemoryMax=2147483648 MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity CPUWeight=50') "
 		~ "printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1;;\n"
 		~ "*) exit 1;;\nesac\n");
 	setAttributes(systemctl, octal!700);
@@ -321,6 +328,17 @@ unittest // The scope probe validates the first version line and reconciles the 
 	auto pidsError = collectException(probeAgentScopeHost("/config", withProcLimit, true, cgroup, scratch.path));
 	assert(pidsError !is null);
 	assert(pidsError.msg.canFind("pids controller delegation"), pidsError.msg);
+
+	write(buildPath(scratch.path, "user-manager", "cgroup.controllers"), "memory pids\n");
+	auto missingCpu = probeAgentScopeHost("/config", unconfigured, false, cgroup, scratch.path);
+	assert(missingCpu.host.isNull);
+	assert(missingCpu.reason.canFind("cpu controller delegation"), missingCpu.reason);
+
+	CydoConfig withCpuWeight;
+	withCpuWeight.sandbox.limits.cpu.weight = SetInfo!CpuWeight(CpuWeight.weight(200), true);
+	auto cpuError = collectException(probeAgentScopeHost("/config", withCpuWeight, true, cgroup, scratch.path));
+	assert(cpuError !is null);
+	assert(cpuError.msg.canFind("cpu controller delegation"), cpuError.msg);
 }
 
 unittest // Scope limits merge field by field, including explicit infinity.
@@ -424,11 +442,15 @@ unittest // Setting only the aggregate maximum clears the other slice limits.
 	assert(agentSliceSetPropertyArgs(config, slice) == [
 		"systemctl", "--user", "set-property", "--runtime", "--", slice,
 		"MemoryMax=25769803776", "MemoryHigh=infinity", "MemorySwapMax=infinity",
-		"TasksMax=infinity",
+		"TasksMax=infinity", "CPUWeight=50",
 	]);
 
 	config.total_agent_limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("16384"), true);
-	assert(agentSliceSetPropertyArgs(config, slice)[$ - 1] == "TasksMax=16384");
+	assert(agentSliceSetPropertyArgs(config, slice)[$ - 2] == "TasksMax=16384");
+	assert(agentSliceSetPropertyArgs(config, slice)[$ - 1] == "CPUWeight=50");
+
+	config.total_agent_limits.cpu.weight = SetInfo!CpuWeight(CpuWeight.weight(25), true);
+	assert(agentSliceSetPropertyArgs(config, slice)[$ - 1] == "CPUWeight=25");
 }
 
 unittest // Scopes without limits enable accounting and apply the default process cap.
@@ -470,12 +492,17 @@ unittest // Scopes without limits enable accounting and apply the default proces
 		== ["--property=OOMPolicy=continue"]);
 	assert(args.filter!(arg => arg.startsWith("--property=TasksMax=")).array
 		== ["--property=TasksMax=8192"]);
+	assert(args.filter!(arg => arg.startsWith("--property=CPUWeight=")).array.length == 0);
 
 	config.sandbox.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("4096"), true);
 	workspace.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("infinity"), true);
+	config.sandbox.limits.cpu.weight = SetInfo!CpuWeight(CpuWeight.weight(100), true);
+	workspace.limits.cpu.weight = SetInfo!CpuWeight(CpuWeight.weight(250), true);
 	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
 	assert(agentScopePrefix(sandbox).filter!(arg => arg.startsWith("--property=TasksMax=")).array
 		== ["--property=TasksMax=infinity"]);
+	assert(agentScopePrefix(sandbox).filter!(arg => arg.startsWith("--property=CPUWeight=")).array
+		== ["--property=CPUWeight=250"]);
 
 	CydoConfig emptyConfig;
 	SandboxConfig agentOnly, emptyWorkspace;

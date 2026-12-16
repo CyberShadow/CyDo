@@ -9,9 +9,9 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 	UserEntryPointDef, WorktreeMode,
 	byName, loadTaskTypes;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
-	GitIdentityConfig, HistoryUiConfig, LimitsConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
-	ProcessLimitsConfig, ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig, UiConfig,
-	UsageUiConfig, WorkspaceConfig;
+	CpuLimitsConfig, GitIdentityConfig, HistoryUiConfig, LimitsConfig, MemoryLimitsConfig, ModelSpecFields, PathMode,
+	PermissionsConfig, ProcessLimitsConfig, ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig,
+	UiConfig, UsageUiConfig, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
 import dyaml.node : Node;
@@ -363,10 +363,12 @@ version (linux) unittest
 	assertKeys!MemoryLimitsConfig(at(root, ["sandbox", "limits", "memory"]));
 	assertKeys!SwapLimitsConfig(at(root, ["sandbox", "limits", "swap"]));
 	assertKeys!ProcessLimitsConfig(at(root, ["sandbox", "limits", "processes"]));
+	assertKeys!CpuLimitsConfig(at(root, ["sandbox", "limits", "cpu"]));
 	assertKeys!LimitsConfig(at(root, ["total_agent_limits"]));
 	assertKeys!MemoryLimitsConfig(at(root, ["total_agent_limits", "memory"]));
 	assertKeys!SwapLimitsConfig(at(root, ["total_agent_limits", "swap"]));
 	assertKeys!ProcessLimitsConfig(at(root, ["total_agent_limits", "processes"]));
+	assertKeys!CpuLimitsConfig(at(root, ["total_agent_limits", "cpu"]));
 	foreach (path; [["agents", "custom-codex", "sandbox"],
 		["workspaces", "example-project", "sandbox"]])
 	{
@@ -376,6 +378,7 @@ version (linux) unittest
 		assertKeys!MemoryLimitsConfig(at(root, path ~ ["limits", "memory"]));
 		assertKeys!SwapLimitsConfig(at(root, path ~ ["limits", "swap"]));
 		assertKeys!ProcessLimitsConfig(at(root, path ~ ["limits", "processes"]));
+		assertKeys!CpuLimitsConfig(at(root, path ~ ["limits", "cpu"]));
 	}
 	assertKeys!ProjectDiscoveryConfig(at(root, ["workspaces", "example-project", "project_discovery"]));
 	assertKeys!PermissionsConfig(at(root, ["permissions"]));

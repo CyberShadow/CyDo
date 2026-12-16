@@ -13,8 +13,8 @@ total_agent_limits: {memory: {max: 2G}, processes: {max: 4096}}
 """)
 
 config_path = "/home/alice/.config/cydo/config.yaml"
-slice_limits = ("MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax")
-unlimited = dict.fromkeys(slice_limits, "infinity")
+slice_limits = ("MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax", "CPUWeight")
+unlimited = dict.fromkeys(("MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax"), "infinity") | {"CPUWeight": "50"}
 
 
 def assert_scoped_turn(text, slice_name, *, isolate_processes=True):
