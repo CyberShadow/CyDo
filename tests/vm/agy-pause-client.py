@@ -96,6 +96,7 @@ def assert_frozen():
 
 
 def ws_connect():
+    # Keep reading the close reply after the caller stops consuming messages.
     return connect(
         "ws://localhost:3940/_/ws",
         origin="http://localhost:3940",
@@ -103,6 +104,7 @@ def ws_connect():
         ping_interval=None,
         ping_timeout=None,
         close_timeout=HANG_TIMEOUT,
+        max_queue=None,
     )
 
 
