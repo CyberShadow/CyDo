@@ -2896,11 +2896,13 @@ export function CarrierWaitSection({
   const { batches, questions, queued_events } = waiting;
   return (
     <div class="tool-result-section tool-waiting" data-testid="cydo-waiting">
-      <div class="tool-result-label">
-        {caller === "answer"
-          ? "Answer delivered, still waiting on"
-          : "Waiting on"}
-      </div>
+      {caller !== "task" && (
+        <div class="tool-result-label">
+          {caller === "answer"
+            ? "Answer delivered, still waiting on"
+            : "Waiting on"}
+        </div>
+      )}
       <div class="tool-result-container">
         {batches.map(({ batch_id, running, finished }) => (
           <div key={batch_id} data-testid="cydo-waiting-running">
@@ -2946,6 +2948,57 @@ export function CarrierWaitSection({
             </div>
           )}
       </div>
+    </div>
+  );
+}
+
+export function ToolSpinner({
+  title,
+  answered,
+}: {
+  title: string;
+  answered: boolean;
+}) {
+  return (
+    <svg
+      class={`tool-icon-spinner${answered ? " tool-icon-answered" : ""}`}
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+    >
+      <title>{title}</title>
+      <circle
+        cx="8"
+        cy="8"
+        r="6"
+        fill="none"
+        stroke-width="2"
+        stroke="var(--border)"
+      />
+      <circle
+        cx="8"
+        cy="8"
+        r="6"
+        fill="none"
+        stroke-width="2"
+        stroke="var(--accent)"
+        stroke-dasharray="12 26"
+        stroke-linecap="round"
+      />
+    </svg>
+  );
+}
+
+export function TaskWaitingView({ waiting }: { waiting: CarrierWait }) {
+  return (
+    <div class="message task-waiting" data-testid="task-waiting">
+      <div class="task-waiting-header">
+        <span class="tool-icon">
+          <ToolSpinner title="Waiting" answered={false} />
+        </span>
+        <span class="tool-name">Waiting on</span>
+      </div>
+      <CarrierWaitSection waiting={waiting} caller="task" />
     </div>
   );
 }
@@ -3394,38 +3447,14 @@ export const ToolCall = memo(
                 dangerouslySetInnerHTML={{ __html: questionIcon }}
               />
             ) : (
-              <svg
-                class={`tool-icon-spinner${
-                  permission === "answered" ? " tool-icon-answered" : ""
-                }`}
-                width="16"
-                height="16"
-                viewBox="0 0 16 16"
-              >
-                <title>
-                  {permission === "answered"
+              <ToolSpinner
+                title={
+                  permission === "answered"
                     ? "Permission decision sent; awaiting the agent"
-                    : "Running"}
-                </title>
-                <circle
-                  cx="8"
-                  cy="8"
-                  r="6"
-                  fill="none"
-                  stroke-width="2"
-                  stroke="var(--border)"
-                />
-                <circle
-                  cx="8"
-                  cy="8"
-                  r="6"
-                  fill="none"
-                  stroke-width="2"
-                  stroke="var(--accent)"
-                  stroke-dasharray="12 26"
-                  stroke-linecap="round"
-                />
-              </svg>
+                    : "Running"
+                }
+                answered={permission === "answered"}
+              />
             )}
           </span>
           <ToolCallLabel name={name} toolServer={toolServer} />

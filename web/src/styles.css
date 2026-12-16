@@ -1761,11 +1761,19 @@ button.task-bar-title {
 }
 
 /* Tool calls */
-.tool-call {
-  margin: 8px 0;
+.tool-call,
+.task-waiting {
   background: var(--tool-bg);
   border: 1px solid var(--border);
+}
+
+.tool-call {
+  margin: 8px 0;
   overflow: hidden;
+}
+
+.task-waiting {
+  padding: 0;
 }
 
 .tool-call.streaming {
@@ -1776,11 +1784,15 @@ button.task-bar-title {
   border-color: var(--error);
 }
 
-.tool-header {
+.tool-header,
+.task-waiting-header {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
+}
+
+.tool-header {
   cursor: pointer;
   user-select: none;
   position: relative;
@@ -2125,10 +2137,6 @@ button.task-bar-title {
 
 .tool-result-header:hover {
   color: var(--text);
-}
-
-.task-waiting {
-  padding: 8px 12px;
 }
 
 .tool-waiting .tool-result-container,

@@ -19,7 +19,7 @@ import type {
   CydoTaskWaitingEvent,
   TurnEndReason,
 } from "../protocol";
-import { CarrierWaitSection } from "./ToolCall";
+import { TaskWaitingView } from "./ToolCall";
 import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { browserSubmissionMessageId } from "../messageId";
@@ -785,12 +785,9 @@ const MessageView = memo(
           );
         } else if (msg.subtype === "task_waiting") {
           inner = (
-            <div class="message task-waiting" data-testid="task-waiting">
-              <CarrierWaitSection
-                waiting={(msg.rawSource as CydoTaskWaitingEvent).waiting}
-                caller="task"
-              />
-            </div>
+            <TaskWaitingView
+              waiting={(msg.rawSource as CydoTaskWaitingEvent).waiting}
+            />
           );
         } else if (msg.subtype === "task_lifecycle") {
           inner = <TaskLifecycleView message={msg} />;

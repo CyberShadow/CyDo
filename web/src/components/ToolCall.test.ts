@@ -53,6 +53,7 @@ import {
 } from "../test-support/preactAct";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import {
+  TaskWaitingView,
   ToolCall,
   callTargetTid,
   formatCydoTaskResultItem,
@@ -4264,6 +4265,57 @@ describe("CyDo carrier wait", () => {
     expect(
       renderWait(waiting, "Task", { toolUseId: "carrier", content: "" }),
     ).toBeNull();
+  });
+});
+
+describe("Idle task wait", () => {
+  const roots = ownedRoots();
+
+  function renderWait() {
+    const root = roots.create();
+    roots.render(
+      withTaskLinks(
+        h(TaskWaitingView, {
+          waiting: {
+            batches: [{ batch_id: 2, running: [3, 4], finished: 1 }],
+            questions: [{ qid: 42, target_tid: 7 }],
+            queued_events: 2,
+          },
+        }),
+      ),
+      root,
+    );
+    return root.firstElementChild!;
+  }
+
+  it("shows a spinner and a single Waiting on title in the frame", () => {
+    const waiting = renderWait();
+    expect(waiting.getAttribute("data-testid")).toBe("task-waiting");
+    expect(
+      waiting.querySelector(
+        ".task-waiting-header .tool-icon .tool-icon-spinner",
+      ),
+    ).not.toBeNull();
+    expect(
+      waiting.querySelector(".task-waiting-header .tool-name")?.textContent,
+    ).toBe("Waiting on");
+    expect(waiting.querySelector(".tool-result-label")).toBeNull();
+    expect(waiting.textContent.match(/Waiting on/g)).toHaveLength(1);
+  });
+
+  it("shows the queued event count", () => {
+    expect(
+      renderWait().querySelector('[data-testid="cydo-waiting-queued"]')
+        ?.textContent,
+    ).toBe("2 queued events");
+  });
+
+  it("links to running sub-tasks and question targets in rows", () => {
+    expect(
+      Array.from(renderWait().querySelectorAll("a.task-link-row"), (link) =>
+        link.getAttribute("href"),
+      ),
+    ).toEqual(["/task/3", "/task/4", "/task/7"]);
   });
 });
 
