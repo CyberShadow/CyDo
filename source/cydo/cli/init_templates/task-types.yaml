@@ -179,9 +179,9 @@ task_types: {}
 ## Purpose: Supplies the role prompt.
 ## Type: Path string relative to defs.
 ## Default: No custom role prompt.
-## Notes: The role template receives generated_guidance, plus knowledge_base
-##   when set and output_file and output_dir when supplied. The master
-##   template also receives role_prompt and assembles overridable,
+## Notes: The role template receives task_type and generated_guidance, plus
+##   knowledge_base when set and output_file and output_dir when supplied.
+##   The master template also receives role_prompt and assembles overridable,
 ##   blankable sections from system_prompts/master/*.md (see
 ##   docs/task-types.md). Claude, Copilot, Pi and Antigravity receive the
 ##   rendered prompt at launch. Codex gets it in task message framing.

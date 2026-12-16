@@ -2498,6 +2498,7 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 				"Task type '%s' requires %s when loading a system prompt.",
 				def.name, key));
 	string[string] vars;
+	vars["task_type"] = def.name;
 	if (def.knowledge_base.length > 0)
 		vars["knowledge_base"] = def.knowledge_base;
 	if (outputFile.length > 0)
@@ -3425,6 +3426,48 @@ unittest // Master sections support layered overrides, nested includes, and fail
 	auto overflowErr = collectException!PromptConfigException(render());
 	assert(overflowErr !is null && overflowErr.msg.canFind("Invalid numeric literal"),
 		overflowErr is null ? "no exception" : overflowErr.msg);
+}
+
+unittest // System prompt role templates and master sections receive task_type.
+{
+	import std.array : replace;
+	import std.file : mkdirRecurse, readText, write;
+	import std.path : dirName;
+
+	auto overlay = TestDir("prompt-task-type");
+	auto defsDir = dirName(packagedTaskTypesPath());
+	auto dirs = [overlay.path, defsDir];
+	auto commitsPath = buildPath(overlay.path, "system_prompts", "master", "commits.md");
+	mkdirRecurse(dirName(commitsPath));
+	write(commitsPath, `{% if task_type == "plan" %}ONLY_FOR_PLAN{% endif %}`);
+
+	auto catalog = loadTaskTypes(packagedTaskTypesPath());
+	auto planDef = *catalog.types.byName("plan");
+	auto reviewDef = *catalog.types.byName("review");
+	auto commitsText = readText(buildPath(defsDir, "system_prompts", "master", "commits.md")).strip;
+
+	auto planBaseline = loadTaskTypeSystemPrompt(planDef, catalog.types, planDef.name, [defsDir],
+		true, false, "/tmp/result.md");
+	auto reviewBaseline = loadTaskTypeSystemPrompt(reviewDef, catalog.types, reviewDef.name, [defsDir],
+		true, false, "/tmp/result.md");
+	assert(planBaseline.canFind("\n\n" ~ commitsText ~ "\n\n"), planBaseline);
+	assert(reviewBaseline.canFind("\n\n" ~ commitsText ~ "\n\n"), reviewBaseline);
+
+	auto planRendered = loadTaskTypeSystemPrompt(planDef, catalog.types, planDef.name, dirs,
+		true, false, "/tmp/result.md");
+	auto reviewRendered = loadTaskTypeSystemPrompt(reviewDef, catalog.types, reviewDef.name, dirs,
+		true, false, "/tmp/result.md");
+	assert(planRendered == planBaseline.replace(commitsText, "ONLY_FOR_PLAN"), planRendered);
+	assert(reviewRendered == reviewBaseline.replace("\n\n" ~ commitsText, ""), reviewRendered);
+
+	auto customDef = TaskTypeDef(name: "custom_role", system_prompt_template: "role.md");
+	write(buildPath(overlay.path, "role.md"), "Role for {{ task_type }}");
+	auto localFiles = readText(buildPath(defsDir, "system_prompts", "master", "local_files.md")).strip;
+	auto taskLinks = readText(buildPath(defsDir, "system_prompts", "master", "task_links.md")).strip;
+	auto customRendered = loadTaskTypeSystemPrompt(customDef, [customDef], customDef.name, dirs,
+		false, false);
+	assert(customRendered == ["Role for custom_role", localFiles, taskLinks].join("\n\n") ~ "\n",
+		customRendered);
 }
 
 unittest // Each required system prompt variable must be supplied, even if its value is empty.

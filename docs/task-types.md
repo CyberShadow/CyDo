@@ -233,9 +233,17 @@ templates. Placing an empty file at a higher-priority layer removes that
 section, and writing `{{ default }}` inside a section override extends the
 lower-priority section.
 
-The master and its sections receive `role_prompt`, `generated_guidance`,
-`interactive`, and `suggestions`, plus `output_file`, `output_dir`, and
-`knowledge_base` when set. Inside `system_prompts/master.md` and files it
+The master and its sections receive `task_type`, `role_prompt`,
+`generated_guidance`, `interactive`, and `suggestions`, plus `output_file`,
+`output_dir`, and `knowledge_base` when set. Role templates also receive
+`task_type`. To exclude a section for a single task type, gate `{{ default }}`
+on `task_type` in a section override:
+
+```jinja
+{% if task_type != "blank" %}{{ default }}{% endif %}
+```
+
+Inside `system_prompts/master.md` and files it
 includes, `include_prompt(name)` resolves `name` through the prompt search path
 and renders it with the same variables and helpers. Missing files, absolute
 paths, `..` path segments, and recursive includes raise an error. `sections(...)`

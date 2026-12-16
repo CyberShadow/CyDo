@@ -609,6 +609,7 @@ version (unittest)
 				bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
 				auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
 					userFacing, suggestions);
+				vars["task_type"] = name;
 				vars["output_file"] = outputFile;
 				vars["output_dir"] = outputDir;
 				if (role.knowledge_base.length > 0)
