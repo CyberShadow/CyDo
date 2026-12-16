@@ -6273,6 +6273,53 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 	}
 }
 
+@("Claude subagent live mirror discards API request routing metadata")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.agent.contract : TaskResource;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	// Routing row from the 2.1.348 stream mirror, with the credential replaced.
+	enum credential = "routing-credential-sentinel";
+	enum sessionId = "f0976789-22ea-458c-8bfb-b99321fd796c";
+	enum route = `{"type":"api-request-route","provider":"customEndpoint","credential":"` ~ credential
+		~ `","sessionId":"` ~ sessionId ~ `"}`;
+
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "agent-child.jsonl");
+	write(path, "");
+	auto task = TaskData(1, "local", scratch.path);
+	task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		sessionId, path, HistoryTarget(task.resource.kind, task.resource.id));
+	string[] published;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		resourceFeedActivity: (int) {},
+		sendToSubscribed: (int, Data frame, Nullable!ulong, scope void delegate()) {
+			published ~= cast(string) frame.toGC();
+		},
+	));
+	pipeline.observeResourceRun(task.tid, "run", ResourceRunState.running);
+	pipeline.ensureHistoryLoaded(task.tid);
+	assert(task.history.isLoaded && task.history.length == 0);
+	auto replay = task.history.resourceReplay;
+	assert(replay !is null && replay.lineNum == 0);
+
+	write(path, route ~ "\n");
+	assert(pipeline.appendResourceRows(task.tid, [route]));
+	assert(replay.lineNum == 1, "The routing row must reach live subagent replay");
+	assert(!published.canFind!(frame => frame.canFind(credential)), "Routing credential reached the browser");
+	assert(published.length == 0 && task.history.length == 0, "Routing metadata emitted a browser event");
+}
+
 @("Resource replay drain follows the run lifecycle")
 unittest
 {

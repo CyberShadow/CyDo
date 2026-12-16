@@ -4773,6 +4773,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		@JSONOptional string entrypoint;
 		@JSONOptional JSONFragment diagnostics;
 		mixin ClaudeAssistantUnhandledFields;
+		mixin ClaudeStdoutWriteClock;
 		JSONExtras _extras;
 	}
 
@@ -8018,6 +8019,13 @@ unittest
 	}
 }
 
+private mixin template ClaudeStdoutWriteClock()
+{
+	// When the CLI wrote the line to stdout. Only present without a timestamp.
+	// Never use this clock to order messages.
+	@JSONOptional string written_at;
+}
+
 /// Claude Code assistant-message fields that CyDo does not use yet.
 /// Listed so they are not reported as unknown agent data.
 // TODO: evaluate and either consume or deliberately drop each of these.
@@ -8062,6 +8070,12 @@ private mixin template ClaudeAssistantUnhandledFields()
 	@JSONOptional JSONFragment attribution_mcp_server;
 	@JSONOptional JSONFragment attribution_mcp_tool;
 	// Session file only
+	// Native subagent tool scope metadata inferred from captures. No describe string found.
+	@JSONOptional JSONFragment toolLimits;
+	// Apparent retention marker for a row in a cut or interrupted reply. No describe string found.
+	@JSONOptional bool staysIfReplyIsCut;
+	// Apparent connector scope marker. No describe string found.
+	@JSONOptional bool heldToConnectors;
 	@JSONOptional string requestedModel;
 	@JSONOptional string madeBy;
 	@JSONOptional string requestRef;
@@ -8368,6 +8382,19 @@ unittest
 	assert(event["reason"].str.canFind("timestamp must be a string"));
 }
 
+// stream-348.jsonl.gz, with the credential replaced by a sentinel.
+version (unittest) private enum capturedClaudeRouteSession = "f0976789-22ea-458c-8bfb-b99321fd796c";
+version (unittest) private enum capturedClaudeRoute = `{"type":"api-request-route","provider":"customEndpoint",`
+	~ `"credential":"routing-credential-sentinel","sessionId":"` ~ capturedClaudeRouteSession ~ `"}`;
+
+@("Claude API request routing metadata produces no history events")
+unittest
+{
+	auto replay = (new ClaudeCodeAgent()).createHistoryReplay();
+	assert(replay.translateHistoryLine(capturedClaudeRoute, 1).length == 0);
+	assert(replay.finishHistoryReplay().length == 0);
+}
+
 @("Claude replay ignores unsupported user structures")
 unittest
 {
@@ -8559,6 +8586,46 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 	return events;
 }
 
+@("Claude 2.1.348 stdout metadata leaves translated events unchanged")
+unittest
+{
+	void check(string prefix, string metadata, string eventType)
+	{
+		auto baseline = translateClaudeEventInner(prefix ~ "}", "claude");
+		auto translated = translateClaudeEventInner(prefix ~ metadata ~ "}", "claude");
+		auto event = parseJSON(translated);
+		assert(event["type"].str == eventType, translated);
+		assert("extras" !in event.object, translated);
+		assert(translated == baseline, translated);
+	}
+
+	// Minimized init and result frames from permission-348.jsonl.gz.
+	check(`{"type":"system","subtype":"init","session_id":"757f3e66-dae4-4d08-ad7f-ec8abb3fe965",`
+		~ `"cwd":"/tmp/cydo-task-67259/tmprejtrgz3","model":"claude-sonnet-5-5","claude_code_version":"2.1.348"`,
+		`,"sandbox_enabled":false,"written_at":"2026-12-16T07:19:16.056Z"`, "session/init");
+	check(`{"type":"result","subtype":"success","is_error":false,"duration_ms":75,`
+		~ `"usage":{"input_tokens":20,"output_tokens":25}`,
+		`,"tool_calls":{"refused":{"read_only":0,"sent":0,"may_change":1},`
+		~ `"not_refused":{"read_only":0,"sent":0,"may_change":0}},"written_at":"2026-12-16T07:19:16.119Z"`,
+		"turn/result");
+
+	// Minimized frames from mock-timestamp-frames.jsonl.gz.
+	check(`{"type":"system","subtype":"status","status":"compacting"`,
+		`,"written_at":"2026-12-16T07:15:52.375Z"`, "session/status");
+	check(`{"type":"system","subtype":"task_started","task_id":"bdytpszov","run_id":"0mxpt0pgl-1e6006a6",`
+		~ `"is_backgrounded":true,"task_type":"local_bash"`,
+		`,"shell_pid":343,"written_at":"2026-12-16T07:23:43.461Z"`, "task/started");
+	check(`{"type":"system","subtype":"task_updated","task_id":"ad8224ebf9afc3b9d",`
+		~ `"run_id":"0mxpssb25-94130edf","patch":{"status":"completed","end_time":1797405431619}`,
+		`,"written_at":"2026-12-16T07:17:11.620Z"`, "task/updated");
+	check(`{"type":"system","subtype":"task_notification","task_id":"ad8224ebf9afc3b9d","status":"completed",`
+		~ `"usage":{"total_tokens":15,"tool_uses":1,"duration_ms":72}`,
+		`,"report_message_uuids":["6313980d-a9ae-47d2-b500-f3d6b21ce5d9"],"written_at":"2026-12-16T07:17:11.620Z"`,
+		"task/notification");
+	check(`{"type":"system","subtype":"task_notification","task_id":"bp6ny2gt6","status":"stopped"`,
+		`,"duration_ms":2040,"written_at":"2026-12-16T07:22:59.853Z"`, "task/notification");
+}
+
 /// Translate a Claude stream-json event to the agent-agnostic protocol.
 /// Returns TranslatedEvent.init for events that should be consumed (not forwarded).
 private TranslatedEvent translateClaudeEvent(string rawLine, string agentName)
@@ -8636,6 +8703,8 @@ private string translateClaudeEventInner(string rawLine, string agentName, strin
 		case "api-request":
 		case "api-request-blob":
 		case "api-request-resumed":
+		// Routing bookkeeping can carry a credential source. Discard the whole row.
+		case "api-request-route":
 		case "api-request-shape":
 		case "artifact-autoreact-ledger":
 		case "artifact-comment-monitor":
@@ -10074,6 +10143,46 @@ private struct ClaudeInit
 	@JSONOptional string slug;
 	@JSONOptional string entrypoint;
 	@JSONOptional JSONFragment diagnostics;
+	// Whether Claude uses its command sandbox, or "unknown" if it could not tell.
+	@JSONOptional JSONFragment sandbox_enabled;
+	// Why the CLI would not start in auto mode.
+	@JSONOptional JSONFragment auto_mode_off_by;
+	// The Desktop Code tab opted into Code Mode for this turn.
+	@JSONOptional JSONFragment code_mode;
+	// Effort level locked by managed settings, before model limits.
+	@JSONOptional JSONFragment locked_effort_level;
+	// Commands from loaded mods, inferred from the name. No describe string found.
+	@JSONOptional JSONFragment mod_commands;
+	// Commands that Claude may start through the Skill tool.
+	@JSONOptional JSONFragment model_invocable_skills;
+	// The worker's session model, which may differ from the turn's model.
+	@JSONOptional JSONFragment session_model;
+	// Identifies the roster of surfaces a Remote Control client joins.
+	@JSONOptional JSONFragment ui_roster_id;
+	// "Only in a session that Claude Desktop's Code tab itself started:
+	// the MCP servers in user, project or local config that the app's own
+	// `deniedMcpServers` refuses by name". CyDo starts the CLI directly
+	// and passes its server through --mcp-config. Attribution is based on
+	// wording and table adjacency.
+	@JSONOptional JSONFragment mcp_servers_denied_by_name;
+	// "Only in a session that Claude Desktop's Code tab itself started:
+	// the MCP servers in user, project or local config that would load but
+	// for managed settings' `strictPluginOnlyCustomization` on MCP. Such a session
+	// starts each `.mcp.json` server that is not rejected, so a `project` name is
+	// a repository's text; neither a name's length nor the list's is bounded.
+	// Of a name in two scopes, only the entry that would win counts. None that
+	// is switched off, that policy refuses, or that has the name of a
+	// `managedMcpServers` entry. A server that the host itself handed in can run
+	// under a listed name. Read and omitted as `mcp_servers_denied_by_name` is."
+	// CyDo starts the CLI directly and passes its server through --mcp-config.
+	// Attribution is based on wording and table adjacency.
+	@JSONOptional JSONFragment mcp_servers_left_out_by_lock;
+	// "Only in a new session in the cloud or of `claude remote-control`:
+	// how the SessionStart hooks of the repository's own settings failed".
+	// CyDo starts local CLI sessions. Attribution is based on wording and
+	// table adjacency.
+	@JSONOptional JSONFragment start_hook_failures;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -10409,6 +10518,23 @@ private struct ClaudeResult
 	@JSONOptional string permissionMode;
 	@JSONOptional string entrypoint;
 	@JSONOptional JSONFragment diagnostics;
+	// Counts refused and non-refused tool calls.
+	@JSONOptional JSONFragment tool_calls;
+	// Explains the error result when auto mode could not check some actions.
+	@JSONOptional JSONFragment auto_mode_check_block;
+	// Why Code Mode refused a resume.
+	@JSONOptional JSONFragment code_mode_refusal;
+	// A remote worker keeps its turn open for a queued command.
+	@JSONOptional JSONFragment next_turn_queued;
+	// How a submitted prompt ended before the model call.
+	@JSONOptional JSONFragment prompt_ending;
+	// Why the host refused a resume for a cause outside Code Mode.
+	@JSONOptional JSONFragment resume_refusal;
+	// More specific cause accompanying startup_failure_reason.
+	@JSONOptional JSONFragment startup_failure_detail;
+	// File readiness and first-call timing for self-hosted runner tool holds.
+	@JSONOptional JSONFragment tool_hold_detail;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -11034,6 +11160,7 @@ private struct RawStatus
 	// Known CLI metadata that CyDo does not use.
 	// CyDo does not request automatic reruns of interrupted worker turns.
 	@JSONOptional JSONFragment resume_held_for_plan;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -11545,6 +11672,9 @@ private struct ClaudeTaskStarted
 	@JSONOptional string permissionMode;
 	@JSONOptional string entrypoint;
 	@JSONOptional JSONFragment diagnostics;
+	// OS process ID of the background task's shell. No describe string found.
+	@JSONOptional long shell_pid;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -11634,6 +11764,7 @@ private struct ClaudeTaskUpdated
 	@JSONOptional string subtype;
 	@JSONOptional JSONFragment uuid;
 	@JSONOptional string session_id;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -11719,6 +11850,33 @@ private struct ClaudeTaskNotification
 	// Known CLI metadata that CyDo does not use.
 	// Only value is worker_restart; CyDo has no worker restarts.
 	@JSONOptional JSONFragment reason;
+	// "How long a shell task's command ran, in ms: from its launch,
+	// including any time in the foreground before it moved to the background,
+	// until it exited or Claude Code stopped it."
+	@JSONOptional long duration_ms;
+	// UUIDs of the stored assistant messages that contain the report.
+	@JSONOptional string[] report_message_uuids;
+	// "A subagent ended on an API error: the two parts that `summary` ends with."
+	// CyDo uses the task status and summary.
+	// Attribution is based on wording and table adjacency.
+	@JSONOptional JSONFragment failure;
+	// On a subagent notification, "its run stopped at its turn limit".
+	// CyDo uses the task status and summary. Attribution is based on
+	// wording and table adjacency.
+	@JSONOptional JSONFragment turn_limit;
+	// Display details for an ended background MCP task.
+	@JSONOptional JSONFragment mcp_task;
+	// End marker and timing for an MCP task that left the CLI task list.
+	@JSONOptional JSONFragment mcp_task_end;
+	// Claude's note when the subagent ended without the report it owed.
+	@JSONOptional JSONFragment no_report_note;
+	// The last summary line is Claude's note about pending background work.
+	@JSONOptional JSONFragment summary_ends_in_waiting_note;
+	// Task type when a resumed process closes an unfinished task.
+	@JSONOptional JSONFragment task_type;
+	// The subagent finished a turn and is waiting for its own agents.
+	@JSONOptional JSONFragment waiting_on_agents;
+	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
 
@@ -13926,6 +14084,38 @@ unittest
 			assert(event.translated == baseline[i].translated, fields);
 	}
 }
+@("Claude assistant history metadata leaves translated events unchanged")
+unittest
+{
+	void check(string prefix, string metadata)
+	{
+		auto baseline = translateClaudeHistoryEvent(prefix ~ "}");
+		auto events = translateClaudeHistoryEvent(prefix ~ metadata ~ "}");
+		assert(events.length > 0 && events.length == baseline.length, metadata);
+		assert(translatedEventHead(events[$ - 1].translated).type == "turn/stop", metadata);
+		foreach (i, event; events)
+		{
+			assert("extras" !in parseJSON(event.translated).object, event.translated);
+			assert(event.translated == baseline[i].translated, event.translated);
+		}
+	}
+
+	// Minimized assistant row from the 2.1.348 conversation-outline log.
+	check(`{"type":"assistant","timestamp":"2026-12-16T07:19:52.825Z","message":{"id":"msg_mock_00003",`
+		~ `"content":[{"type":"tool_use","id":"toolu_mock_00002","name":"Bash",`
+		~ `"input":{"command":"echo outline-child","description":"Running command"}}]}`,
+		`,"toolLimits":{"tools":["*"]}`);
+
+	// Minimized thinking rows from the 2.1.348 transcript corpus, with
+	// thinking text redacted and signatures omitted (12.jsonl:33, 54.jsonl:175).
+	check(`{"type":"assistant","timestamp":"2026-12-15T20:36:51.870Z",`
+		~ `"message":{"id":"msg_011Ci49rtgMjgZXqdcw7PvxV","content":[{"type":"thinking","thinking":"[redacted]"}]}`,
+		`,"staysIfReplyIsCut":true`);
+	check(`{"type":"assistant","timestamp":"2026-12-16T07:04:07.808Z",`
+		~ `"message":{"id":"msg_011Ci4yhPdDAr6ox29ZtsWvx","content":[{"type":"thinking","thinking":"[redacted]"}]}`,
+		`,"heldToConnectors":true`);
+}
+
 @("Claude live user recognizes both spellings of the meta flag")
 unittest
 {

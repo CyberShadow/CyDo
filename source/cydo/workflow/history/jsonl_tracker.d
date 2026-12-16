@@ -1780,6 +1780,43 @@ unittest
 	assert(resolved == ["line:4:4"]);
 }
 
+@("Claude API request routing metadata produces no mirror events")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.file : write;
+
+	// Mirrored row from stream-348.jsonl.gz, with the credential replaced.
+	enum credential = "routing-credential-sentinel";
+	enum route = `{"type":"api-request-route","provider":"customEndpoint","credential":"` ~ credential
+		~ `","sessionId":"f0976789-22ea-458c-8bfb-b99321fd796c"}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "mirror.jsonl");
+	write(path, "");
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1, path);
+
+	string[] observedRows, published;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
+		observedRows ~= row;
+		foreach (ref event; events)
+			published ~= event.translated;
+	};
+	write(path, route ~ "\n");
+	tracker.ingestMirrorRows(1, [route]);
+
+	assert(observedRows == [route]);
+	assert(!published.canFind!(event => event.canFind(credential)));
+	assert(published.length == 0);
+}
+
 @("Claude persisted prompt waits for its own stdout after a meta user")
 unittest
 {
