@@ -5733,6 +5733,11 @@ a.task-link:hover,
   color: var(--text-dim);
 }
 
+:is(.tool-call, .task-waiting)
+  .task-link-chip:not(.markdown-task-reference > .task-link-chip) {
+  padding: 2px 10px;
+}
+
 .tool-header > .task-link-chip {
   margin-left: auto;
 }
