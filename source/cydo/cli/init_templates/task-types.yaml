@@ -769,14 +769,34 @@ task_types: {}
 ## description
 ## Purpose: Tells callers what to send and what the answer means.
 ## Type: String.
-## Default: Empty, which validation reports as a diagnostic.
-## Notes: The first line is the compact Request summary. The full text goes
-##   into generated guidance for sessions offered this singleton.
+## Default: Empty. Required for ordinary singletons; optional for stewards.
+## Notes: The first line is the compact Request summary for ordinary
+##   singletons. The full text goes into generated guidance for sessions
+##   offered this singleton (appended after steward_domain for stewards).
 # singletons:
 #   research_desk:
 #     description: |
 #       Answer research questions about the current project.
 #       Send one question with relevant context. Expect a concise answer.
+
+## steward_domain
+## Purpose: Declares the domain that makes this singleton a steward.
+## Type: String.
+## Default: Empty (ordinary singleton).
+## Notes: A non-blank value turns the singleton into a steward, renders it in
+##   the generated Stewards section, and makes description optional. Setting
+##   steward_domain to "" in an overlay only clears the steward guidance for
+##   callers (moving the entry to Singletons and making description required);
+##   the singleton still starts with its configured task_type and
+##   prompt_template, so to turn it into a different ordinary singleton also
+##   set task_type, prompt_template, and description, or set task_type: "" to
+##   disable it entirely. A whitespace-only value is a validation error. Read
+##   only when the steward task starts; archive the steward to apply a changed
+##   domain.
+# singletons:
+#   docs_steward:
+#     steward_domain: |
+#       User-facing documentation: README, docs/, and changelog fragments.
 
 ## ---------------------------------------------------------------------------
 ## Complete example
@@ -796,4 +816,14 @@ task_types: {}
 #       Answer research questions about the current project.
 #       Send one question, with relevant paths and context if available.
 #       Expect a concise answer with supporting findings or open questions.
+#   docs_steward:
+#     task_type: research_console
+#     prompt_template: prompts/blank.md
+#     title: Documentation steward
+#     offered_to: [coordinator]
+#     steward_domain: |
+#       User-facing documentation: README, docs/, config template comments, and
+#       changelog fragments.
+#     description: |
+#       Include the changed files when requesting a documentation review.
 ## cydo-init: complete-example end

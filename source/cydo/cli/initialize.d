@@ -419,7 +419,8 @@ unittest
 	assertKeys!ContinuationDef(at(root, ["task_types", "coordinator", "continuations", "after_research"]));
 	assertKeys!ContinuationDef(at(root, ["task_types", "coordinator", "on_yield"]));
 	assertKeys!UserEntryPointDef(at(root, ["user_entry_points", "start_research"]), ["name"]);
-	assertKeys!SingletonDef(at(root, ["singletons", "research_desk"]), ["name"]);
+	assertKeys!SingletonDef(at(root, ["singletons", "research_desk"]), ["name", "steward_domain"]);
+	assertKeys!SingletonDef(at(root, ["singletons", "docs_steward"]), ["name"]);
 	auto researchDesk = byName(parsed.singletons, "research_desk");
 	assert(researchDesk !is null);
 	assert(researchDesk.task_type == "research_console");
@@ -624,7 +625,7 @@ version (unittest)
 			{
 				bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
 				auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
-					userFacing, suggestions);
+					userFacing, suggestions, dirs, outputFile);
 				vars["task_type"] = name;
 				vars["output_file"] = outputFile;
 				vars["output_dir"] = outputDir;

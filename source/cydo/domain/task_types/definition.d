@@ -267,6 +267,12 @@ struct SingletonDef
 	string title;
 	@Optional SingletonAudience offered_to = SingletonAudience.interactive;
 	@Optional string description;
+	@Optional string steward_domain;
+
+	bool isSteward() const
+	{
+		return steward_domain.strip.length > 0;
+	}
 }
 
 /// Combined result of loading task types (types + entry points).
@@ -531,8 +537,12 @@ unittest
 
 string formatCompactSingletonToolSummary(SingletonDef[] singletons)
 {
-	return singletons.map!(s => "- " ~ s.name ~ ": "
-		~ (s.description.length ? s.description.lineSplitter.front : "")).join("\n");
+	return singletons.map!((s) {
+		if (s.isSteward)
+			return "- " ~ s.name ~ ": steward — " ~ s.steward_domain.strip.lineSplitter.front;
+		return "- " ~ s.name ~ ": "
+			~ (s.description.length ? s.description.lineSplitter.front : "");
+	}).join("\n");
 }
 
 struct CreatableEntryPoint
@@ -1614,8 +1624,12 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 
 	string[] errors;
 	foreach (ref singleton; singletons)
-		if (singleton.description.strip.length == 0)
+	{
+		if (singleton.steward_domain.length > 0 && !singleton.isSteward)
+			errors ~= "singleton '" ~ singleton.name ~ "' has blank steward_domain";
+		else if (!singleton.isSteward && singleton.description.strip.length == 0)
 			errors ~= "singleton '" ~ singleton.name ~ "' has no description";
+	}
 
 
 	/// Check that a prompt_template file exists on disk and has no adjacent placeholders.
@@ -2669,7 +2683,7 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 
 	if (source.text is null && source.overrideField.length == 0)
 		return null;
-	foreach (key; ["generated_guidance", "interactive", "suggestions"])
+	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards"])
 		if (key !in extraVars)
 			throw new Exception(format(
 				"Task type '%s' requires %s when loading a system prompt.",
@@ -3182,7 +3196,7 @@ private string audienceNote(ref const SingletonDef singleton, const TaskTypeDef*
 
 /// Build the full task/mode/handoff guidance injected into session instructions.
 string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
-	SingletonDef[] singletons = null)
+	SingletonDef[] singletons = null, string stewardWorkflow = null)
 {
 	auto def = allTypes.byName(typeName);
 	if (def is null)
@@ -3202,13 +3216,33 @@ string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
 		}
 	}
 
-	if (singletons.length > 0)
+	auto ordinarySingletons = singletons.filter!(s => !s.isSteward).array;
+	auto stewards = singletons.filter!(s => s.isSteward).array;
+
+	if (ordinarySingletons.length > 0)
 	{
 		result ~= "## Singletons\n\n";
-		foreach (ref singleton; singletons)
+		foreach (ref singleton; ordinarySingletons)
 		{
 			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.description.strip
 				~ audienceNote(singleton, def) ~ "\n\n";
+		}
+	}
+
+	if (stewards.length > 0)
+	{
+		result ~= "## Stewards\n\n";
+		if (stewardWorkflow.strip.length > 0)
+			result ~= stewardWorkflow.strip ~ "\n\n";
+		foreach (ref singleton; stewards)
+		{
+			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.steward_domain.strip;
+			if (singleton.description.strip.length > 0)
+				result ~= "\n\n" ~ singleton.description.strip;
+			auto note = audienceNote(singleton, def).strip;
+			if (note.length > 0)
+				result ~= "\n\n" ~ note;
+			result ~= "\n\n";
 		}
 	}
 
@@ -3260,12 +3294,42 @@ unittest
 
 /// Build the generated vars required by loadSystemPrompt() for task guidance.
 string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeName,
-	SingletonDef[] singletons, bool userFacing, bool suggestions)
+	SingletonDef[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
+	string outputFile = "", string[string] extraVars = null)
 {
+	import std.algorithm : any;
+	import std.path : buildPath, dirName;
+
+	bool hasStewards = singletons.any!(s => s.isSteward);
+	auto interactiveStr = userFacing ? "true" : "";
+	auto suggestionsStr = suggestions ? "true" : "";
+	auto stewardsStr = hasStewards ? "true" : "";
+	string stewardWorkflow;
+	if (hasStewards)
+	{
+		auto workflowSource = promptTemplateSource(typesDirs, "system_prompts/stewards.md");
+		enforce!PromptConfigException(workflowSource !is null, format(
+			"Task type '%s' could not resolve steward workflow template system_prompts/stewards.md. Searched: %s",
+			typeName, typesDirs.map!(dir => buildPath(dir, "system_prompts/stewards.md")).join(", ")));
+		string[string] workflowVars = [
+			"interactive": interactiveStr,
+			"suggestions": suggestionsStr,
+			"stewards": stewardsStr,
+		];
+		if (outputFile.length > 0)
+		{
+			workflowVars["output_file"] = outputFile;
+			workflowVars["output_dir"] = dirName(outputFile);
+		}
+		foreach (k, v; extraVars)
+			workflowVars[k] = v;
+		stewardWorkflow = substituteVars(workflowSource, workflowVars);
+	}
 	return [
-		"generated_guidance": formatGeneratedTaskGuidance(allTypes, typeName, singletons),
-		"interactive": userFacing ? "true" : "",
-		"suggestions": suggestions ? "true" : "",
+		"generated_guidance": formatGeneratedTaskGuidance(allTypes, typeName, singletons, stewardWorkflow),
+		"interactive": interactiveStr,
+		"suggestions": suggestionsStr,
+		"stewards": stewardsStr,
 	];
 }
 
@@ -3276,7 +3340,8 @@ string loadTaskTypeSystemPrompt(ref TaskTypeDef def, TaskTypeDef[] allTypes,
 	Nullable!string sourceOverride = Nullable!string.init,
 	TaskTemplateSource* sourceUsed = null)
 {
-	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, userFacing, suggestions);
+	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, userFacing, suggestions,
+		typesDirs, outputFile, extraVars);
 	foreach (k, v; extraVars)
 		vars[k] = v;
 	auto source = resolveSystemPromptSource(def, typesDirs, sourceOverride);
@@ -3482,6 +3547,124 @@ unittest // formatGeneratedTaskGuidance appends the sub-task note based on audie
 
 	auto gAll = formatGeneratedTaskGuidance(types, "caller_listed", [allSingleton]);
 	assert(gAll.canFind("Everyone.\n") && !gAll.canFind("Your sub-tasks cannot send to it."), gAll);
+}
+
+unittest // Steward singletons parse, demote via overlay, validate, and render guidance and compact summaries.
+{
+	import std.exception : collectException;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+
+	// Loader & overlay demotion.
+	auto base = TaskTypeLayerSource("base.yaml",
+		"task_types:\n  role: {}\n  caller: {}\n"
+		~ "singletons:\n  docs:\n    task_type: role\n    prompt_template: p.md\n"
+		~ "    title: Docs\n    offered_to: [caller]\n    steward_domain: \"  User docs.\\n  More details.  \"\n");
+	auto loaded = composeTaskTypeLayers([base]);
+	auto docs = loaded.singletons.byName("docs");
+	assert(docs !is null && docs.isSteward);
+
+	auto demotedNoDesc = composeTaskTypeLayers([
+		base,
+		TaskTypeLayerSource("overlay.yaml", "singletons:\n  docs:\n    steward_domain: \"\"\n"),
+	]);
+	assert(!demotedNoDesc.singletons.byName("docs").isSteward);
+	auto demotedNoDescErrs = validateTaskTypes(demotedNoDesc.types, demotedNoDesc.entryPoints,
+		demotedNoDesc.singletons, (string name) => [name]);
+	assert(demotedNoDescErrs.canFind("singleton 'docs' has no description"), demotedNoDescErrs.join("\n"));
+
+	auto demotedWithDesc = composeTaskTypeLayers([
+		base,
+		TaskTypeLayerSource("overlay.yaml",
+			"singletons:\n  docs:\n    steward_domain: \"\"\n    description: Ordinary docs desk.\n"),
+	]);
+	assert(!demotedWithDesc.singletons.byName("docs").isSteward);
+	auto demotedWithDescErrs = validateTaskTypes(demotedWithDesc.types, demotedWithDesc.entryPoints,
+		demotedWithDesc.singletons, (string name) => [name]);
+	assert(demotedWithDescErrs.length == 0, demotedWithDescErrs.join("\n"));
+
+	// Validator rules.
+	TaskTypeDef role;
+	role.name = "role";
+	TaskTypeDef caller;
+	caller.name = "caller";
+	auto stewardNoDesc = SingletonDef("docs", "role", "p.md", "Docs", SingletonAudience.all, "", "Docs domain.");
+	assert(validateTaskTypes([role, caller], [], [stewardNoDesc], (string name) => [name]).length == 0);
+
+	auto ordinaryNoDesc = SingletonDef("desk", "role", "p.md", "Desk", SingletonAudience.all, "", "");
+	auto ordinaryErrs = validateTaskTypes([role, caller], [], [ordinaryNoDesc], (string name) => [name]);
+	assert(ordinaryErrs.canFind("singleton 'desk' has no description"), ordinaryErrs.join("\n"));
+
+	auto blankDomain = SingletonDef("blank", "role", "p.md", "Blank", SingletonAudience.all, "", "  ");
+	auto blankErrs = validateTaskTypes([role, caller], [], [blankDomain], (string name) => [name]);
+	assert(blankErrs.canFind("singleton 'blank' has blank steward_domain"), blankErrs.join("\n"));
+
+	// formatCompactSingletonToolSummary uses the first domain line for stewards.
+	auto s1 = SingletonDef("docs", "role", "", "", SingletonAudience(SingletonAudience.Kind.types, ["caller"]),
+		"", "  User docs.\nSecond line.  ");
+	auto s2 = SingletonDef("security", "role", "", "", SingletonAudience.all,
+		"Extra instructions.", "Security domain.");
+	auto ordinary = SingletonDef("integrator", "role", "", "", SingletonAudience.interactive,
+		"Lands commits.\nDetails.");
+	auto compact = formatCompactSingletonToolSummary([ordinary, s1, s2]);
+	assert(compact == "- integrator: Lands commits.\n- docs: steward — User docs.\n- security: steward — Security domain.", compact);
+
+	// formatGeneratedTaskGuidance splits ## Singletons and ## Stewards in config order.
+	auto guidance = formatGeneratedTaskGuidance([role, caller], "caller", [ordinary, s1, s2], "Workflow body.");
+	assert(guidance == "## Singletons\n\n"
+		~ "### integrator\n\nLands commits.\nDetails. Your sub-tasks cannot send to it.\n\n"
+		~ "## Stewards\n\nWorkflow body.\n\n"
+		~ "### docs\n\nUser docs.\nSecond line.\n\nYour sub-tasks cannot send to it.\n\n"
+		~ "### security\n\nSecurity domain.\n\nExtra instructions.\n", guidance);
+
+	// Steward domain ending in a fenced code block keeps the audience note in its own paragraph.
+	auto fenced = SingletonDef("fenced", "role", "", "", SingletonAudience(SingletonAudience.Kind.types, ["caller"]),
+		"", "Example:\n```\ncode\n```");
+	auto fencedGuidance = formatGeneratedTaskGuidance([role, caller], "caller", [fenced], "Workflow.");
+	assert(fencedGuidance.canFind("\n```\n\nYour sub-tasks cannot send to it.\n"), fencedGuidance);
+	assert(!fencedGuidance.canFind("``` Your sub-tasks"), fencedGuidance);
+
+	// buildTaskGuidancePromptVars & loadTaskTypeSystemPrompt: stewards var, missing file error, override.
+	auto scratch = TestDir("stewards");
+	auto baseDir = buildPath(scratch.path, "base");
+	auto userDir = buildPath(scratch.path, "user");
+	mkdirRecurse(buildPath(baseDir, "system_prompts"));
+	mkdirRecurse(buildPath(userDir, "system_prompts"));
+	write(buildPath(baseDir, "system_prompts", "master.md"), "{{role_prompt}}\n{{generated_guidance}}");
+	write(buildPath(baseDir, "system_prompts", "role.md"), "Role{% if stewards %} HAS_STEWARDS{% endif %}");
+
+	caller.system_prompt_template = "system_prompts/role.md";
+
+	// No stewards: stewards.md is absent and nothing throws; stewards var is "".
+	auto noStewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [ordinary], false, false, [baseDir]);
+	assert(noStewardVars["stewards"] == "");
+	auto renderedNoStewards = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir],
+		false, false, "", null, [ordinary]);
+	assert(!renderedNoStewards.canFind("HAS_STEWARDS") && !renderedNoStewards.canFind("## Stewards"), renderedNoStewards);
+
+	// Stewards offered but stewards.md missing: throws PromptConfigException naming the file.
+	auto missingErr = collectException!PromptConfigException(
+		loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir], false, false, "", null, [s1]));
+	assert(missingErr !is null && missingErr.msg.canFind("system_prompts/stewards.md"),
+		missingErr is null ? "expected PromptConfigException" : missingErr.msg);
+
+	// Shipped stewards.md present: renders workflow and sets stewards == "true".
+	write(buildPath(baseDir, "system_prompts", "stewards.md"), "Shipped steward workflow.");
+	auto stewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [s1], false, false, [baseDir]);
+	assert(stewardVars["stewards"] == "true");
+	auto renderedWithSteward = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir],
+		false, false, "", null, [s1]);
+	assert(renderedWithSteward.canFind("Role HAS_STEWARDS"), renderedWithSteward);
+	assert(renderedWithSteward.canFind("Shipped steward workflow."), renderedWithSteward);
+
+	// Higher dir override replaces shipped stewards.md and renders template variables/conditionals.
+	write(buildPath(userDir, "system_prompts", "stewards.md"),
+		"User steward workflow{% if interactive %} (interactive){% endif %} dir={{output_dir}}.");
+	auto renderedOverride = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [userDir, baseDir],
+		true, false, "/tmp/task/output.md", null, [s1]);
+	assert(renderedOverride.canFind("User steward workflow (interactive) dir=/tmp/task.")
+		&& !renderedOverride.canFind("{%") && !renderedOverride.canFind("{{output_dir}}")
+		&& !renderedOverride.canFind("Shipped steward workflow."), renderedOverride);
 }
 
 unittest
@@ -3703,9 +3886,9 @@ unittest // Each required system prompt variable must be supplied, even if its v
 
 	auto def = TaskTypeDef(name: "test");
 	auto source = TaskTemplateSource(text: "Role prompt");
-	foreach (missing; ["generated_guidance", "interactive", "suggestions"])
+	foreach (missing; ["generated_guidance", "interactive", "suggestions", "stewards"])
 	{
-		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": ""];
+		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": ""];
 		vars.remove(missing);
 		auto error = collectException(renderSystemPromptSource(def, null, source, "", vars));
 		assert(error !is null && error.msg.canFind(missing), missing);
@@ -3732,7 +3915,7 @@ unittest
 	try
 	{
 		loadSystemPrompt(def, [tmp], "", [
-			"generated_guidance": "Detailed guidance", "interactive": "", "suggestions": "",
+			"generated_guidance": "Detailed guidance", "interactive": "", "suggestions": "", "stewards": "",
 		]);
 	}
 	catch (Exception e)
@@ -4008,7 +4191,7 @@ unittest // Override variables are checked even along branches the render skips.
 	auto role = resolveSystemPromptSource(type, null, Nullable!string(
 		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
 	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
-		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": ""]));
+		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": ""]));
 	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
 		&& unknownRole.msg.canFind("System prompt template"));
 
