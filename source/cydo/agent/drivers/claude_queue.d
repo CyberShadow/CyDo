@@ -239,7 +239,12 @@ struct Evidence
 	bool contentless;
 }
 
-struct Entry { int line; Evidence evidence; }
+struct Entry
+{
+	int line;
+	Evidence evidence;
+	Nullable!Evidence alternateEvidence;
+}
 
 enum PromptKind { text, blocks }
 struct AttachmentPrompt { int line; JSONFragment value, origin; }
@@ -279,10 +284,21 @@ struct Claim
 		return kind == ClaimKind.steering || kind == ClaimKind.transfer;
 	}
 
+	enum Acceptance { none, alternate, direct }
+
+	Acceptance acceptance(Entry enqueue) const
+	{
+		if (!isEvidenceConstrained || enqueue.evidence == evidence
+			|| (acceptsOmittedContent && enqueue.evidence.contentless))
+			return Acceptance.direct;
+		if (!enqueue.alternateEvidence.isNull && enqueue.alternateEvidence.get == evidence)
+			return Acceptance.alternate;
+		return Acceptance.none;
+	}
+
 	bool accepts(Entry enqueue) const
 	{
-		return !isEvidenceConstrained || enqueue.evidence == evidence
-			|| (acceptsOmittedContent && enqueue.evidence.contentless);
+		return acceptance(enqueue) != Acceptance.none;
 	}
 
 	ClaudeQueueOutcomeKind outcomeKind() const
@@ -446,7 +462,14 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 		case "enqueue":
 			// Enqueues can arrive while Claude prepares the echo.
 			auto content = row.queueContent;
-			enqueues ~= Entry(lineNum, queueEvidence);
+			Nullable!Evidence alternate;
+			if (!row.omittedQueueContent)
+			{
+				auto stripped = claudeCrossSessionWithoutHopChain(content);
+				if (!stripped.isNull)
+					alternate = Evidence(stripped.get, false);
+			}
+			enqueues ~= Entry(lineNum, queueEvidence, alternate);
 			if (!row.omittedQueueContent && content !in firstEnqueue)
 				firstEnqueue[content] = lineNum;
 			break;
@@ -553,9 +576,16 @@ struct QueueMatching
 		committed = new bool[claims.length];
 	}
 
+	// A claim uses an alternate-only match only when no complete matching gives
+	// it a direct (raw-equal or contentless) match, so an over-approximated
+	// alternative cannot steal a claim from a raw match. Because round-trip
+	// validity depends on every byte except the validated hop-chain, any two
+	// enqueues offering the same alternative either both pass or both fail
+	// round-trip, leaving no distinction an exact formatter port could make.
 	private size_t preferred(size_t index, const size_t[] routes = null, bool freeOnly = false)
 	{
 		auto claim = claims[index];
+		assert(!(claim.preferText && claim.isEvidenceConstrained));
 		auto fallback = unmatched;
 		foreach (offset; 0 .. enqueues.length)
 		{
@@ -568,10 +598,13 @@ struct QueueMatching
 				continue;
 			}
 			auto occupant = owner[candidate];
-			if ((occupant != unmatched && (freeOnly || committed[occupant])) || !claim.accepts(enqueue)
+			auto level = claim.acceptance(enqueue);
+			if ((occupant != unmatched && (freeOnly || committed[occupant])) || level == Claim.Acceptance.none
 				|| (routes !is null && routes[candidate] == unmatched))
 				continue;
-			if (!claim.preferText || enqueue.evidence == claim.evidence)
+			// No claim has three tiers: preferText claims are unconstrained (raw-equal
+			// vs other direct), while constrained claims have direct vs alternate-only.
+			if (level == Claim.Acceptance.direct && (!claim.preferText || enqueue.evidence == claim.evidence))
 				return candidate;
 			if (fallback == unmatched)
 				fallback = candidate;
@@ -631,6 +664,9 @@ struct QueueMatching
 			reach(unrestricted, index);
 			if (auto bucket = enqueues[index].evidence in byEvidence)
 				reach(*bucket, index);
+			if (!enqueues[index].alternateEvidence.isNull)
+				if (auto bucket = enqueues[index].alternateEvidence.get in byEvidence)
+					reach(*bucket, index);
 		}
 		return routes;
 	}
@@ -891,6 +927,136 @@ struct Row
 		}
 		return row;
 	}
+}
+
+private bool isValidClaudeCrossSessionFrom(const(char)[] value)
+{
+	import std.ascii : isAlphaNum;
+
+	if (!value.length)
+		return false;
+	foreach (c; value)
+		if (!(isAlphaNum(c) || c == '%' || c == ':' || c == '_' || c == '/' || c == '.' || c == '\\' || c == '-'))
+			return false;
+	return true;
+}
+
+private bool isValidClaudeCrossSessionId(const(char)[] value)
+{
+	import std.ascii : isAlphaNum;
+
+	if (!value.length || value.length > 80)
+		return false;
+	foreach (c; value)
+		if (!(isAlphaNum(c) || c == '_' || c == '-'))
+			return false;
+	return true;
+}
+
+private bool isValidClaudeHopChain(const(char)[] value)
+{
+	enum idLength = 24;
+	enum maxHops = 32;
+
+	if (!value.length)
+		return false;
+
+	size_t hops;
+	size_t pos;
+	while (true)
+	{
+		if (hops == maxHops || pos + idLength > value.length)
+			return false;
+		foreach (c; value[pos .. pos + idLength])
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+				return false;
+		++hops;
+		pos += idLength;
+		if (pos == value.length)
+			return true;
+		if (value[pos] != ',')
+			return false;
+		++pos;
+	}
+}
+
+private bool isValidClaudeCrossSessionText(const(char)[] value)
+{
+	if (!value.length)
+		return false;
+	foreach (c; value)
+		if (c == '"' || c == '<' || c == '>' || c == '\n' || c == '\r')
+			return false;
+	return true;
+}
+
+/// Return the `hop-chain`-stripped form of a `<cross-session-message ...>`
+/// wrapper when `content` matches Claude Code's `Ui` parser grammar and
+/// includes a `hop-chain` attribute.
+///
+/// Mirrors the `Ui` regex verified unchanged in Claude Code 2.1.319–2.1.348:
+/// `^<cross-session-message(?: from="([A-Za-z0-9%:_/.\\-]+)")?(?: from-session="([A-Za-z0-9_-]{1,80})")?(?: hop-chain="([0-9a-f]{24}(?:,[0-9a-f]{24}){0,31})")?(?: from-name="([^"<>\n\r]+)")?(?: from-mode="(bypass|prompting)")?(?: from-plugin="([^"<>\n\r]+)")?>\n([\s\S]*)\n</cross-session-message>$`
+///
+/// Claude's `hmn` formatter round-trip check (`oT` and the Unicode lookalike
+/// table in `tVt`) is deliberately not ported because it is unbounded across
+/// releases and the origin gate is invisible on enqueue rows anyway. Any
+/// resulting over-approximation is sound because `QueueMatching.preferred`
+/// always prefers direct raw matches over alternate-only matches.
+private Nullable!string claudeCrossSessionWithoutHopChain(string content)
+{
+	import std.algorithm : endsWith, startsWith;
+
+	enum openPrefix = "<cross-session-message";
+	enum closeSuffix = "\n</cross-session-message>";
+	if (!content.startsWith(openPrefix))
+		return Nullable!string.init;
+
+	size_t pos = openPrefix.length;
+
+	bool matchOptional(alias validate)(string attrPrefix, out size_t spanStart, out size_t spanEnd, out bool matched)
+	{
+		if (!content[pos .. $].startsWith(attrPrefix))
+			return true;
+		spanStart = pos;
+		const size_t valueStart = pos + attrPrefix.length;
+		size_t closePos = valueStart;
+		while (closePos < content.length && content[closePos] != '"')
+			++closePos;
+		if (closePos == content.length || !validate(content[valueStart .. closePos]))
+			return false;
+		pos = closePos + 1;
+		spanEnd = pos;
+		matched = true;
+		return true;
+	}
+
+	size_t unusedStart, unusedEnd;
+	bool unusedMatched;
+	if (!matchOptional!isValidClaudeCrossSessionFrom(` from="`, unusedStart, unusedEnd, unusedMatched))
+		return Nullable!string.init;
+	if (!matchOptional!isValidClaudeCrossSessionId(` from-session="`, unusedStart, unusedEnd, unusedMatched))
+		return Nullable!string.init;
+
+	size_t hopStart, hopEnd;
+	bool hasHopChain;
+	if (!matchOptional!isValidClaudeHopChain(` hop-chain="`, hopStart, hopEnd, hasHopChain))
+		return Nullable!string.init;
+
+	if (!matchOptional!isValidClaudeCrossSessionText(` from-name="`, unusedStart, unusedEnd, unusedMatched))
+		return Nullable!string.init;
+	if (!matchOptional!(v => v == "bypass" || v == "prompting")(` from-mode="`, unusedStart, unusedEnd, unusedMatched))
+		return Nullable!string.init;
+	if (!matchOptional!isValidClaudeCrossSessionText(` from-plugin="`, unusedStart, unusedEnd, unusedMatched))
+		return Nullable!string.init;
+
+	if (!content[pos .. $].startsWith(">\n"))
+		return Nullable!string.init;
+	const size_t bodyStart = pos + 2;
+	if (content.length < bodyStart + closeSuffix.length || !content[bodyStart .. $].endsWith(closeSuffix))
+		return Nullable!string.init;
+	if (!hasHopChain)
+		return Nullable!string.init;
+	return Nullable!string(content[0 .. hopStart] ~ content[hopEnd .. $]);
 }
 
 /// Validate the complete payload once a row is selected as a queue prompt.
@@ -1445,25 +1611,27 @@ unittest
 				return true;
 			auto claim = ordered[next];
 			size_t[] order;
+			bool tier0(Entry entry)
+			{
+				return claim.acceptance(entry) == Claim.Acceptance.direct
+					&& (!claim.preferText || entry.evidence == claim.evidence);
+			}
 			foreach (offset; 0 .. enqueues.length)
 			{
 				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (claim.preferText && enqueues[i].evidence == claim.evidence)
+				if (tier0(enqueues[i]))
 					order ~= i;
 			}
 			foreach (offset; 0 .. enqueues.length)
 			{
 				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (!claim.preferText || enqueues[i].evidence != claim.evidence)
+				if (!tier0(enqueues[i]) && claim.accepts(enqueues[i]))
 					order ~= i;
 			}
 			foreach (i; order)
 			{
 				auto entry = enqueues[i];
-				if (used[i] || entry.line >= claim.deadline
-					|| ((claim.kind == ClaimKind.steering || claim.kind == ClaimKind.transfer)
-						&& claim.evidence != entry.evidence
-						&& !(claim.acceptsOmittedContent && entry.evidence.contentless)))
+				if (used[i] || entry.line >= claim.deadline)
 					continue;
 				used[i] = true;
 				if (search(next + 1))
@@ -1514,6 +1682,18 @@ unittest
 	enum attachmentA = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"00000000-0000-4000-8000-00000000000a","prompt":[{"type":"text","text":"A"}]}}`;
 	enum attachmentB = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"00000000-0000-4000-8000-00000000000b","prompt":[{"type":"text","text":"B"}]}}`;
 	enumerate(6, [alphabet[0], alphabet[5], alphabet[6], omittedEnqueue, attachmentA, attachmentB]);
+
+	enum hopRaw = `"<cross-session-message from=\"uds:a\" hop-chain=\"9b849f5b72e29d0431960dd2\">\nB\n</cross-session-message>"`;
+	enum hopStripped = `"<cross-session-message from=\"uds:a\">\nB\n</cross-session-message>"`;
+	enumerate(5, [
+		`{"type":"queue-operation","operation":"enqueue","content":` ~ hopRaw ~ "}",
+		`{"type":"queue-operation","operation":"enqueue","content":` ~ hopStripped ~ "}",
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":` ~ hopStripped
+			~ `,"commandUuid":"00000000-0000-4000-8000-00000000000a"}`,
+		`{"type":"queue-operation","operation":"popAll","content":` ~ hopStripped ~ "}",
+		`{"type":"queue-operation","operation":"popAll","content":` ~ hopRaw ~ "}",
+		`{"type":"queue-operation","operation":"dequeue"}`,
+	]);
 }
 
 
@@ -1872,6 +2052,398 @@ unittest
 		];
 		assert(actual == expected, format!"Expected %s, got %s"(expected, actual));
 	}
+}
+
+@("Claude queue attributes cross-session steering when the enqueue includes a hop-chain")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum sender = `"<cross-session-message from=\"uds:/tmp/relay.sock\"`;
+	enum message = ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`;
+	enum prompt = sender ~ message;
+	foreach (hopChain; [
+		"9b849f5b72e29d0431960dd2",
+		"9b849f5b72e29d0431960dd2,779a4b4aae511b0823547546",
+	])
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(sender ~ ` hop-chain=\"` ~ hopChain ~ `\"` ~ message),
+			History.remove(History.textUuid, prompt),
+			History.attachment(History.textUuid, prompt),
+		].join("\n"), null).outcomes;
+		assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.textUuid)]);
+	}
+}
+
+@("Claude queue preserves literal hop-chain text in cross-session message bodies")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum sender = `"<cross-session-message from=\"uds:/tmp/relay.sock\"`;
+	enum attrs = ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">`;
+	enum hopAttr = ` hop-chain=\"9b849f5b72e29d0431960dd2\"`;
+	enum bodyWithLiteral = `\nSee hop-chain=\"deadbeef0123456789abcdef\"\n</cross-session-message>"`;
+	enum bodyWithoutLiteral = `\nSee\n</cross-session-message>"`;
+
+	auto matchingOutcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(sender ~ hopAttr ~ attrs ~ bodyWithLiteral),
+		History.remove(History.textUuid, sender ~ attrs ~ bodyWithLiteral),
+		History.attachment(History.textUuid, sender ~ attrs ~ bodyWithLiteral),
+	].join("\n"), null).outcomes;
+	assert(matchingOutcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.textUuid)]);
+
+	auto mismatch = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(sender ~ hopAttr ~ attrs ~ bodyWithLiteral),
+		History.remove(History.textUuid, sender ~ attrs ~ bodyWithoutLiteral),
+		History.attachment(History.textUuid, sender ~ attrs ~ bodyWithoutLiteral),
+	].join("\n"), null));
+	assert(mismatch !is null && mismatch.physicalLine.get == 3);
+	assert(mismatch.msg.endsWith("field content]"));
+}
+
+@("Claude queue rejects cross-session steering when body or other attributes differ")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum hopAttr = ` hop-chain=\"9b849f5b72e29d0431960dd2\"`;
+	enum enqueueContent = `"<cross-session-message from=\"uds:/tmp/relay.sock\"` ~ hopAttr
+		~ ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`;
+
+	foreach (removePrompt; [
+		`"<cross-session-message from=\"uds:/tmp/relay.sock\" from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nDifferent body\n</cross-session-message>"`,
+		`"<cross-session-message from=\"uds:/tmp/relay.sock\" from-name=\"other-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`,
+		`"<cross-session-message from=\"uds:/tmp/other.sock\" from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`,
+	])
+	{
+		auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(enqueueContent),
+			History.remove(History.textUuid, removePrompt),
+			History.attachment(History.textUuid, removePrompt),
+		].join("\n"), null));
+		assert(error !is null && error.physicalLine.get == 3);
+		assert(error.msg.endsWith("field content]"));
+	}
+}
+
+@("Claude queue treats text outside the cross-session grammar as plain text")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	foreach (plainText; [
+		`"<cross-session-message from=\"uds:/tmp/relay.sock\""`,
+		`"<cross-session-message from=uds:/tmp/relay.sock>\nhello\n</cross-session-message>"`,
+		`"<cross-session-message from=\"uds:/tmp/relay.sock\"hop-chain=\"9b849f5b72e29d0431960dd2\">\nhello\n</cross-session-message>"`,
+		`"<cross-session-message from=\"uds:/tmp/relay.sock\" hop-chain=\"9b849f5b72e29d0431960dd2\" hop-chain=\"779a4b4aae511b0823547546\">\nhello\n</cross-session-message>"`,
+		`"<cross-session-message-example>Plain text prompt</cross-session-message-example>"`,
+		`"<cross-session-message hop-chain=\"9b849f5b72e29d0431960dd2\" from=\"uds:a\">\nhello\n</cross-session-message>"`,
+	])
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(plainText),
+			History.remove(History.textUuid, plainText),
+			History.attachment(History.textUuid, plainText),
+		].join("\n"), null).outcomes;
+		assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.textUuid)]);
+	}
+
+	// Non-grammar wrappers yield no stripped alternative.
+	static immutable string[2][] noAltPairs = [
+		[
+			`"<cross-session-message from=\"uds:/tmp/relay.sock\"hop-chain=\"9b849f5b72e29d0431960dd2\">\nhello\n</cross-session-message>"`,
+			`"<cross-session-message from=\"uds:/tmp/relay.sock\">\nhello\n</cross-session-message>"`,
+		],
+		[
+			`"<cross-session-message from=\"uds:/tmp/relay.sock\" hop-chain=\"9b849f5b72e29d0431960dd2\" hop-chain=\"779a4b4aae511b0823547546\">\nhello\n</cross-session-message>"`,
+			`"<cross-session-message from=\"uds:/tmp/relay.sock\" hop-chain=\"779a4b4aae511b0823547546\">\nhello\n</cross-session-message>"`,
+		],
+		[
+			`"<cross-session-message hop-chain=\"9b849f5b72e29d0431960dd2\" from=\"uds:a\">\nhello\n</cross-session-message>"`,
+			`"<cross-session-message from=\"uds:a\">\nhello\n</cross-session-message>"`,
+		],
+	];
+	foreach (pair; noAltPairs)
+	{
+		auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(pair[0]),
+			History.remove(History.textUuid, pair[1]),
+			History.attachment(History.textUuid, pair[1]),
+		].join("\n"), null));
+		assert(error !is null && error.physicalLine.get == 3);
+		assert(error.msg.endsWith("field content]"));
+	}
+}
+
+@("Claude queue attributes a real plain-text cross-session-message-example capture")
+unittest
+{
+	import std.array : join;
+
+	// Queue rows reduced from a Claude 2.1.330 capture of an ordinary prompt
+	// starting with `<cross-session-message-example>`.
+	enum uuid = "b724112b-8f78-4a9b-9bc1-096eaded476d";
+	enum prompt = `"<cross-session-message-example>Plain text prompt</cross-session-message-example>"`;
+	auto outcomes = classifyClaudeQueueRecords([
+		ClaudeContentlessSteeringHistory.start,
+		`{"type":"queue-operation","operation":"enqueue","content":` ~ prompt ~ "}",
+		`{"type":"queue-operation","operation":"remove","content":` ~ prompt
+			~ `,"reason":"absorbed_mid_turn","commandUuid":"` ~ uuid ~ `"}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":` ~ prompt
+			~ `,"source_uuid":"` ~ uuid ~ `","commandMode":"prompt"}}`,
+	].join("\n"), null).outcomes;
+	assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, uuid)]);
+}
+
+@("Claude queue prefers raw matches over hop-chain-stripped alternatives in either enqueue order")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum falseAlt = `"<cross-session-message from=\"uds:a\" hop-chain=\"9b849f5b72e29d0431960dd2\">\nbody </cross-session-message> tail\n</cross-session-message>"`;
+	enum rawMatch = `"<cross-session-message from=\"uds:a\">\nbody </cross-session-message> tail\n</cross-session-message>"`;
+
+	auto olderAltOutcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(falseAlt),
+		History.enqueue(rawMatch),
+		History.remove(History.textUuid, rawMatch),
+		History.attachment(History.textUuid, rawMatch),
+	].join("\n"), null).outcomes;
+	assert(olderAltOutcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.textUuid),
+	]);
+
+	auto newerAltOutcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(rawMatch),
+		History.enqueue(falseAlt),
+		History.remove(History.textUuid, rawMatch),
+		History.attachment(History.textUuid, rawMatch),
+	].join("\n"), null).outcomes;
+	assert(newerAltOutcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.textUuid),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued),
+	]);
+
+	// Only a claim with no raw-matching candidate lands on an alternative.
+	auto altOnlyOutcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(falseAlt),
+		History.remove(History.textUuid, rawMatch),
+		History.attachment(History.textUuid, rawMatch),
+	].join("\n"), null).outcomes;
+	assert(altOnlyOutcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.textUuid)]);
+}
+
+@("Claude queue attributes raw cross-session pops and removes that retain hop-chain")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum sender = `"<cross-session-message from=\"uds:/tmp/relay.sock\"`;
+	enum message = ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`;
+
+	foreach (hopChain; ["9b849f5b72e29d0431960dd2", "example"])
+	{
+		auto raw = sender ~ ` hop-chain=\"` ~ hopChain ~ `\"` ~ message;
+		auto popOutcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(raw),
+			`{"type":"queue-operation","operation":"popOne","content":` ~ raw ~ "}",
+		].join("\n"), null).outcomes;
+		assert(popOutcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 3)]);
+
+		auto steeringOutcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(raw),
+			History.remove(History.textUuid, raw),
+			History.attachment(History.textUuid, raw),
+		].join("\n"), null).outcomes;
+		assert(steeringOutcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.textUuid)]);
+	}
+
+	// A syntactically valid hop-chain that fails the CLI validator is never stripped.
+	auto invalidRaw = sender ~ ` hop-chain=\"example\"` ~ message;
+	auto stripped = sender ~ message;
+	auto mismatch = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(invalidRaw),
+		History.remove(History.textUuid, stripped),
+		History.attachment(History.textUuid, stripped),
+	].join("\n"), null));
+	assert(mismatch !is null && mismatch.physicalLine.get == 3);
+	assert(mismatch.msg.endsWith("field content]"));
+}
+
+@("Claude queue reroutes mixed raw and stripped claims across hop-chain enqueues")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum sender = `"<cross-session-message from=\"uds:/tmp/relay.sock\"`;
+	enum message = ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`;
+	enum rawA = sender ~ ` hop-chain=\"9b849f5b72e29d0431960dd2\"` ~ message;
+	enum rawB = sender ~ ` hop-chain=\"779a4b4aae511b0823547546\"` ~ message;
+	enum stripped = sender ~ message;
+
+	// Line 2 has rawA/stripped; line 3 has rawB/stripped.
+	// Claim at line 4 (stripped) initially takes line 2, then claim at line 5 (rawA)
+	// must reroute line 4 to line 3 via findRoutes probing line 3's alternateEvidence bucket.
+	auto outcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(rawA),
+		History.enqueue(rawB),
+		History.remove(History.blockUuid, stripped),
+		History.remove(History.textUuid, rawA),
+	].join("\n"), null).outcomes;
+	assert(outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 5, History.textUuid),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.blockUuid),
+	]);
+}
+
+@("Claude queue does not corroborate a late stripped user row against a raw hop-chain enqueue")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum sender = `"<cross-session-message from=\"uds:/tmp/relay.sock\"`;
+	enum message = ` from-name=\"hop-probe-relay\" from-mode=\"prompting\">\nCross-session hop probe\n</cross-session-message>"`;
+	enum raw = sender ~ ` hop-chain=\"9b849f5b72e29d0431960dd2\"` ~ message;
+	enum stripped = sender ~ message;
+
+	auto outcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(raw),
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"assistant","uuid":"a1","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"prior turn"}]}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":` ~ stripped ~ `}}`,
+	].join("\n"), null).outcomes;
+	assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 3)]);
+}
+
+@("Claude hop-chain validator matches the CLI grammar")
+unittest
+{
+	import std.array : join, replicate;
+
+	enum idA = "9b849f5b72e29d0431960dd2";
+	enum idB = "779a4b4aae511b0823547546";
+	assert(isValidClaudeHopChain(idA));
+	assert(isValidClaudeHopChain(idA ~ "," ~ idB));
+	assert(isValidClaudeHopChain([idA].replicate(32).join(",")));
+
+	assert(!isValidClaudeHopChain(""));
+	assert(!isValidClaudeHopChain([idA].replicate(33).join(",")));
+	assert(!isValidClaudeHopChain("9B849f5b72e29d0431960dd2"));
+	assert(!isValidClaudeHopChain(idA[0 .. $ - 1]));
+	assert(!isValidClaudeHopChain(idA ~ "0"));
+	assert(!isValidClaudeHopChain("0123abcd"));
+	assert(!isValidClaudeHopChain(idA ~ ","));
+	assert(!isValidClaudeHopChain("," ~ idA));
+	assert(!isValidClaudeHopChain(idA ~ ",," ~ idB));
+	assert(!isValidClaudeHopChain("9b849f5b72e29d0431960ddg"));
+}
+
+@("Claude cross-session hop-chain stripping follows the CLI parser grammar")
+unittest
+{
+	import std.array : join, replicate;
+
+	enum hop = "9b849f5b72e29d0431960dd2";
+	enum multiHop = "9b849f5b72e29d0431960dd2,779a4b4aae511b0823547546";
+	auto hops33 = [hop].replicate(33).join(",");
+	auto session81 = "a".replicate(81);
+	auto name65 = "a".replicate(65);
+
+	// Non-wrappers, wrappers without hop-chain, and grammar mismatches yield null without throwing.
+	foreach (noAlt; [
+		`plain text <cross-session-message hop-chain="` ~ hop ~ `">`,
+		"<cross-session-message>\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="example">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message hop-chain="` ~ hop ~ `" from="uds:a">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" from-mode="prompting" from-name="Relay">` ~ "\nbody\n</cross-session-message>",
+		"<cross-session-message\tfrom=\"uds:a\" hop-chain=\"" ~ hop ~ "\">\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a"  hop-chain="` ~ hop ~ `">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\nbody",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" extra="1">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" from-mode="other">` ~ "\nbody\n</cross-session-message>",
+		"<cross-session-message-example>Plain text prompt</cross-session-message-example>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" from-name="">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from-session="` ~ session81 ~ `" hop-chain="` ~ hop ~ `">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hops33 ~ `">` ~ "\nbody\n</cross-session-message>",
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\n</cross-session-message>",
+		"<cross-session-message",
+		"<cross-session-message >",
+		`<cross-session-message from="uds:a" >`,
+		`<cross-session-message from="uds:a`,
+		`<cross-session-message from="uds:a>`,
+		`<cross-session-message from="uds:<a">`,
+		"<cross-session-message from=\"uds:a\nb\">",
+		`<cross-session-message from=uds:a>`,
+		`<cross-session-messagefrom="uds:a">`,
+		`<cross-session-message from="uds:a"hop-chain="` ~ hop ~ `">`,
+		`<cross-session-message hop-chain="` ~ hop ~ `" hop-chain="` ~ hop ~ `">`,
+		`<cross-session-message hop-chain="example" hop-chain="` ~ hop ~ `">`,
+	])
+		assert(claudeCrossSessionWithoutHopChain(noAlt).isNull, noAlt);
+
+	// Canonical CLI shapes match and yield the stripped form.
+	assert(claudeCrossSessionWithoutHopChain(`<cross-session-message hop-chain="` ~ hop ~ `">` ~ "\nbody\n</cross-session-message>").get
+		== "<cross-session-message>\nbody\n</cross-session-message>");
+	assert(claudeCrossSessionWithoutHopChain(
+		`<cross-session-message from="uds:a" from-session="sess_1" hop-chain="` ~ multiHop
+		~ `" from-name="Relay" from-mode="bypass" from-plugin="plug">` ~ "\nbody\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a" from-session="sess_1" from-name="Relay" from-mode="bypass" from-plugin="plug">`
+		~ "\nbody\n</cross-session-message>");
+	assert(claudeCrossSessionWithoutHopChain(`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\nbody\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a">` ~ "\nbody\n</cross-session-message>");
+	assert(claudeCrossSessionWithoutHopChain(`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\n\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a">` ~ "\n\n</cross-session-message>");
+
+	// Body literal hop-chain is untouched.
+	assert(claudeCrossSessionWithoutHopChain(
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\n" ~ `hop-chain="` ~ hop ~ `"` ~ "\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a">` ~ "\n" ~ `hop-chain="` ~ hop ~ `"` ~ "\n</cross-session-message>");
+
+	// Round-trip is not ported (see `preferred`): inputs matching Ui's regex
+	// produce a stripped alternative even when hmn's oT/tVt would rewrite them.
+	assert(claudeCrossSessionWithoutHopChain(
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\nbody </cross-session-message> tail\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a">` ~ "\nbody </cross-session-message> tail\n</cross-session-message>");
+	assert(claudeCrossSessionWithoutHopChain(
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" from-name="Re` ~ "\u200B" ~ `lay">` ~ "\nbody\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a" from-name="Re` ~ "\u200B" ~ `lay">` ~ "\nbody\n</cross-session-message>");
+	assert(claudeCrossSessionWithoutHopChain(
+		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `" from-name="` ~ name65 ~ `">` ~ "\nbody\n</cross-session-message>").get
+		== `<cross-session-message from="uds:a" from-name="` ~ name65 ~ `">` ~ "\nbody\n</cross-session-message>");
 }
 
 @("Claude queue rejects a contentless enqueue after its steering remove")
