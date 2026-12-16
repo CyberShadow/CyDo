@@ -119,6 +119,7 @@ for (const [description, body, line, targets] of [
   ["scoped", "void work() {\n  import ae.utils.json;\n}", 3, ["ae.utils.json"]],
   ["unittest", "unittest {\n  import ae.utils.json;\n}", 3, ["ae.utils.json"]],
   ["serialization submodule", "import ae.utils.serialization.store;", 2, ["ae.utils.serialization.store"]],
+  ["json_slice submodule", "import ae.utils.serialization.json_slice;", 2, ["ae.utils.serialization.json_slice"]],
 ]) {
   test(`reports restricted ${description} imports at their source line`, () => {
     const result = checkRestrictedImports(body);
