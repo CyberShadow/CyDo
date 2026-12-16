@@ -15,6 +15,47 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 
+@("Repeated Codex terminal polls publish and merge empty stdin deltas")
+unittest
+{
+	import cydo.agent.drivers.codex : CodexChildRouteFixture;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : ItemDeltaEvent, TaskEventEnvelope;
+	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture;
+
+	auto codex = new CodexChildRouteFixture("owner");
+	codex.status("owner", "active");
+	codex.connection.receiveNotification(
+		`{"method":"turn/started","params":{"threadId":"owner","turn":{"id":"t","rootTurnId":"t"}}}`);
+
+	auto before = codex.output.get("owner", null).length;
+	enum poll = `{"method":"item/commandExecution/terminalInteraction","params":`
+		~ `{"threadId":"owner","turnId":"t","itemId":"command","processId":"123","stdin":""}}`;
+	codex.connection.receiveNotification(poll);
+	codex.connection.receiveNotification(poll);
+	auto events = codex.output["owner"][before .. $];
+	assert(events.length == 2);
+	codex.connection.receiveNotification(
+		`{"method":"turn/completed","params":{"threadId":"owner","turn":{"id":"t","status":"completed"}}}`);
+	codex.status("owner", "idle");
+
+	auto history = new DriverHistoryPipelineFixture;
+	history.task.history.reset(Watermark.none());
+	foreach (event; events)
+		history.pipeline.appendAndBroadcastTaskEvent(history.tid, event);
+	assert(history.task.history.length == 1);
+
+	foreach (event; events)
+	{
+		auto delta = jsonParse!ItemDeltaEvent(event.translated);
+		assert(delta.type == "item/delta" && delta.item_id == "command" && delta.delta_type == "stdin_delta");
+		assert(delta.content !is null && delta.content.length == 0, event.translated);
+	}
+	auto stored = jsonParse!TaskEventEnvelope(history.task.history.lastEventContents());
+	auto merged = jsonParse!ItemDeltaEvent(stored.event.json);
+	assert(merged.content !is null && merged.content.length == 0, stored.event.json);
+}
+
 // History can observe a running turn before its live owner disappears.
 @("codex-history-owner-race")
 unittest
