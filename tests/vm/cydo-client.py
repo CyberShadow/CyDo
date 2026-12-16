@@ -3,10 +3,8 @@ import json
 import os
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
-from threading import Event
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -85,32 +83,6 @@ def observe_held_death(ws, tid, task, ready):
     return {"exit": exit_event, "task": failed_task}
 
 
-def observe_one_shot_cgroups(stop):
-    prompts = {
-        "title": b"Generate a concise title",
-        "suggestions": b"[SUGGESTION MODE:",
-    }
-    groups = {}
-    while not stop.is_set():
-        for process in Path("/proc").iterdir():
-            if not process.name.isdecimal():
-                continue
-            try:
-                args = (process / "cmdline").read_bytes().split(b"\0")
-                if len(args) < 3 or args[0].rsplit(b"/", 1)[-1] != b"claude" or args[1] != b"-p":
-                    continue
-                for kind, prefix in prompts.items():
-                    if kind not in groups and args[2].startswith(prefix):
-                        groups[kind] = (process / "cgroup").read_text().strip()
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                # /proc changes as processes exit, and other users' processes may be private.
-                continue
-        if groups.keys() == prompts.keys():
-            return groups
-        stop.wait(0.01)
-    return groups
-
-
 def run(args):
     origin = "http://localhost:3940"
     cookie_path = Path(os.environ["XDG_RUNTIME_DIR"]) / "cydo-vm-cookies.txt"
@@ -125,7 +97,9 @@ def run(args):
         with build_opener(HTTPCookieProcessor(cookies)).open(login, timeout=HANG_TIMEOUT):
             session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
         cookies.save(ignore_discard=True)
+    # Keep reading the close reply after the caller stops consuming messages.
     with connect("ws://localhost:3940/_/ws", origin=origin, open_timeout=HANG_TIMEOUT,
+                 ping_interval=None, close_timeout=HANG_TIMEOUT, max_queue=None,
                  additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
         tasks = {}
         while True:
@@ -283,15 +257,4 @@ held_death = commands.add_parser("observe-held-death")
 held_death.add_argument("tid", type=int)
 held_death.add_argument("ready", type=Path)
 args = parser.parse_args()
-if args.command == "create-and-send":
-    stop = Event()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        observation = pool.submit(observe_one_shot_cgroups, stop)
-        try:
-            result = run(args)
-            result["one_shot_cgroups"] = observation.result(timeout=HANG_TIMEOUT)
-        finally:
-            stop.set()
-else:
-    result = run(args)
-print(json.dumps(result))
+print(json.dumps(run(args)))

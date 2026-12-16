@@ -17,11 +17,6 @@ def wait_agent_gone(scope, members):
     wait_processes_gone(members)
 
 
-def scope_in_instance_slice(cgroup):
-    assert re.fullmatch(re.escape(slice_group) + r"/run-[^/]+\.scope", cgroup), cgroup
-    return cgroup.rsplit("/", 1)[-1]
-
-
 def session_scope(memory_high="infinity"):
     snapshot, pid = settled_agent()
     group = snapshot[pid]["cgroup"]
@@ -30,7 +25,8 @@ def session_scope(memory_high="infinity"):
 
 
 def checked_session_scope(group, memory_high="infinity"):
-    scope = scope_in_instance_slice(group)
+    assert re.fullmatch(re.escape(slice_group) + r"/run-[^/]+\.scope", group), group
+    scope = group.rsplit("/", 1)[-1]
     expected = {
         "MemoryMax": "1073741824",
         "MemoryHigh": memory_high,
@@ -46,6 +42,54 @@ def checked_session_scope(group, memory_high="infinity"):
     assert "cydo.service" in actual.pop("Before").split(), actual
     assert actual == expected, actual
     return scope
+
+
+def systemd_quote(arg):
+    # Match quote_command_line(..., SHELL_ESCAPE_EMPTY) used by systemd-run.
+    if arg and not re.search(r"""[\x00-\x20\x7f"\\`$*?\['()<>|&;!]""", arg):
+        return arg
+    controls = dict(zip("\a\b\f\n\r\t\v", "abfnrtv"))
+
+    def escape(match):
+        char = match[0]
+        if char in '"\\`$':
+            return "\\" + char
+        return "\\" + controls.get(char, f"{ord(char):03o}")
+
+    return '"' + re.sub(r'[\x00-\x1f\x7f"\\`$]', escape, arg) + '"'
+
+
+def one_shot_launches(prompt, service_unit, after):
+    launches = []
+    for entry in journal(service_unit, after):
+        spawn = re.search(r" \[trace\] process\.d:\d+:initialize Spawning agent process: (\[.*)$",
+                          str(entry.get("MESSAGE")))
+        if spawn:
+            argv = json.loads(spawn[1])
+            if any(flag == "-p" and text.startswith(prompt) for flag, text in zip(argv, argv[1:])):
+                launches.append(argv)
+    return launches
+
+
+def one_shot_scope_for_prompt(prompt, service_unit, after, slice_name):
+    retry(lambda _: bool(one_shot_launches(prompt, service_unit, after)), timeout_seconds=HANG_TIMEOUT)
+    launches = one_shot_launches(prompt, service_unit, after)
+    assert len(launches) == 1, (prompt, launches)
+    argv, = launches
+    separator = argv.index("--")
+    slice_options = [arg for arg in argv[:separator] if arg == "--slice" or arg.startswith("--slice=")]
+    assert slice_options == [f"--slice={slice_name}"], argv
+    description = "Started [systemd-run] " + " ".join(map(systemd_quote, argv[separator + 1:])) + "."
+
+    def matching_starts():
+        return [entry for entry in journal(after, UNIT_STARTED) if entry.get("MESSAGE") == description]
+
+    retry(lambda _: bool(matching_starts()), timeout_seconds=HANG_TIMEOUT)
+    starts = matching_starts()
+    assert len(starts) == 1, (prompt, description, starts)
+    observed = one_shot_launches(prompt, service_unit, after)
+    assert observed == launches, (prompt, observed)
+    return starts[0]["USER_UNIT"]
 
 
 def assert_no_holders():
@@ -145,6 +189,7 @@ with subtest("user service and instance slice"):
 
 with subtest("session and one-shot scopes"):
     literal = "${HOME} $$ vm-ok"
+    after = f"--after-cursor={journal_cursor()}"
     created = client("create-and-send", "local", "/home/alice/ws/proj", f'reply with "{literal}"')
     tid = created["tid"]
     assert created["assistant_text"] == literal, created
@@ -154,20 +199,20 @@ with subtest("session and one-shot scopes"):
     pid, group, scope, members = session_scope()
     executables = [process["exe"] for process in members.values()]
     assert executables.count("bwrap") == 1 and "systemd-run" not in executables, executables
-    assert pid in members and any(process["argv"][1:2] == ["sandbox-init"]
-                                  for process in members.values())
+    assert any(process["argv"][1:2] == ["sandbox-init"] for process in members.values())
     holder = scope_holder(members)
     assert members[holder]["exe"] == "cydo"
     assert members[holder]["ppid"] == int(service_pid())
-    one_shots = created["one_shot_cgroups"]
-    assert one_shots.keys() == {"title", "suggestions"}, one_shots
-    one_shot_scopes = {scope_in_instance_slice(cgroup.removeprefix("0::")) for cgroup in one_shots.values()}
-    assert len(one_shot_scopes) == 2 and scope not in one_shot_scopes, one_shots
-    for one_shot_scope in sorted(one_shot_scopes):
+    one_shot_scopes = set()
+    for prompt in ("Generate a concise title", "[SUGGESTION MODE:"):
+        one_shot_scope = one_shot_scope_for_prompt(prompt, service_unit, after, slice_name)
+        assert re.fullmatch(r"run-[^/]+\.scope", one_shot_scope), one_shot_scope
+        assert one_shot_scope != scope and one_shot_scope not in one_shot_scopes, one_shot_scope
+        one_shot_scopes.add(one_shot_scope)
         wait_scope_collected(one_shot_scope)
         assert_scope_cgroup_released(f"{slice_group}/{one_shot_scope}")
-        assert not any("scope holder pid" in line and f"/{one_shot_scope} " in line
-                       for line in journal_text(service_unit).splitlines()), one_shot_scope
+        holder_pattern = rf"scope holder pid .*/{re.escape(one_shot_scope)} "
+        assert not journal_has(holder_pattern, service_unit, after), one_shot_scope
     populated = populated_scopes(slice_group)
     assert populated == [scope], populated
 
