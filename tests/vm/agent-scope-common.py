@@ -8,9 +8,9 @@ HANG_TIMEOUT = 540
 password = "vm-test-password"
 
 start_all()
-machine.wait_for_unit("user@1000.service")
-machine.wait_for_unit("mock-api.service")
-machine.wait_for_open_port(9000)
+machine.wait_for_unit("user@1000.service", timeout=HANG_TIMEOUT)
+machine.wait_for_unit("mock-api.service", timeout=HANG_TIMEOUT)
+machine.wait_for_open_port(9000, timeout=HANG_TIMEOUT)
 
 
 def alice(command):
@@ -116,6 +116,27 @@ def output(command):
 
 def value(command):
     return output(command).decode().strip()
+
+
+def path_exists(path):
+    script = """
+import os
+import sys
+
+try:
+    os.stat(sys.argv[1])
+except FileNotFoundError:
+    print("false")
+else:
+    print("true")
+"""
+    return json.loads(value(shlex.join(["python3", "-I", "-c", script, path])))
+
+
+def process_matches(command):
+    status, diagnostic = machine.execute(command, timeout=HANG_TIMEOUT)
+    assert status in (0, 1), (status, command, diagnostic)
+    return status == 0
 
 
 def journal_query(*args, message_contains=None):
@@ -435,6 +456,6 @@ cat >> ~/.config/cydo/config.yaml <<'YAML'
 cd ~/ws/proj
 git init -q
 git -c user.name=Test -c user.email=test@test commit -q --allow-empty -m init
-"""))
+"""), timeout=HANG_TIMEOUT)
 
-    machine.succeed(alice(f"printf '%s\\n' {shlex.quote(password)} | cydo passwd"))
+    machine.succeed(alice(f"printf '%s\\n' {shlex.quote(password)} | cydo passwd"), timeout=HANG_TIMEOUT)

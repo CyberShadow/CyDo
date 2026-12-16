@@ -55,6 +55,8 @@
       environment = cydoEnv;
       serviceConfig = {
         ExecStart = "${cydoTest}/bin/cydo";
+        # Match packaging/cydo.service so the VM waits for graceful shutdown.
+        TimeoutStopSec = "infinity";
         Restart = "on-failure";
         RestartSec = 1;
       };

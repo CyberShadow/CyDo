@@ -30,10 +30,10 @@ pkgs.testers.runNixOSTest {
     {"auth_method":"consumer","id_token_email":"fixture@example.invalid","token":{"access_token":"fixture","refresh_token":"fixture","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}
     JSON
     )
-    """))
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    """), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     print(value(alice("python3 /etc/cydo-vm/agy-pause-client.py")))
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
   '';
 }

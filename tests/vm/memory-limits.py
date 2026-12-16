@@ -5,10 +5,8 @@ def assert_graceful_shutdown(logs, after, tid):
 
 
 def wait_scope_collected(scope):
-    machine.wait_until_succeeds(
-        alice(f'test "$(systemctl --user show {scope} -p LoadState --value)" = not-found'),
-        timeout=HANG_TIMEOUT,
-    )
+    retry(lambda _: properties(scope, "LoadState")["LoadState"] == "not-found",
+          timeout_seconds=HANG_TIMEOUT)
 
 
 def wait_agent_gone(scope, members):
@@ -93,7 +91,7 @@ def one_shot_scope_for_prompt(prompt, service_unit, after, slice_name):
 
 
 def assert_no_holders():
-    machine.fail("pgrep -f '^[^ ]+/cydo scope-holder$'")
+    assert not process_matches("pgrep -f '^[^ ]+/cydo scope-holder$'")
 
 
 def assert_only_current_holder():
@@ -123,19 +121,9 @@ def recovery_messages(tid):
 
 
 def wait_for_recovery(tid, reason):
-    command = alice(shlex.join([
-        "python3", "/etc/cydo-vm/cydo-client.py", "--password", password, "history", str(tid),
-    ]))
-    machine.wait_until_succeeds(
-        command + " | grep -Fq " + shlex.quote(reason), timeout=HANG_TIMEOUT,
-    )
-    machine.wait_until_succeeds(
-        shlex.join([
-            "sqlite3", "/home/alice/.local/share/cydo/cydo.db",
-            f"SELECT status FROM tasks WHERE tid = {tid}",
-        ]) + " | grep -Fxq alive",
-        timeout=HANG_TIMEOUT,
-    )
+    retry(lambda _: any(reason in message for message in recovery_messages(tid)),
+          timeout_seconds=HANG_TIMEOUT)
+    retry(lambda _: task_status(tid) == "alive", timeout_seconds=HANG_TIMEOUT)
     messages = [message for message in recovery_messages(tid) if reason in message]
     assert len(messages) == 1, messages
     message, = messages
@@ -171,9 +159,9 @@ listen_log = "CyDo server listening on"
 
 with subtest("user service and instance slice"):
     assert value("loginctl show-user alice -p Linger") == "Linger=yes"
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
-    machine.succeed(ctl("is-active cydo.service"))
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("is-active cydo.service"), timeout=HANG_TIMEOUT)
     assert value(f"cat /proc/{service_pid()}/cgroup").endswith("app.slice/cydo.service")
     service_unit = "_SYSTEMD_USER_UNIT=cydo.service"
     listen_line = f"{listen_log} http://localhost:3940"
@@ -224,8 +212,8 @@ with subtest("OOM containment and live reload"):
     assert "hog-exit=137" in json.dumps(response["tool_outputs"]), response
     current_pid, current_group, current_scope, members = session_scope()
     assert (current_pid, current_group, current_scope) == (pid, group, scope)
-    machine.succeed(ctl(f"is-active {scope}"))
-    events = dict(line.split() for line in value(f"cat /sys/fs/cgroup{group}/memory.events").splitlines())
+    machine.succeed(ctl(f"is-active {scope}"), timeout=HANG_TIMEOUT)
+    events = dict(line.split() for line in cgroup_file(group, "memory.events").splitlines())
     assert int(events["oom_kill"]) >= 1, events
     assert scope_holder(members) == holder
     assert not recovery_messages(tid)
@@ -233,11 +221,9 @@ with subtest("OOM containment and live reload"):
     assert session_scope()[:3] == (pid, group, scope)
     logs = service_unit
     before_reload = journal_cursor(logs)
-    machine.succeed(alice("sed -i 's/max: 3G/max: 2G/' ~/.config/cydo/config.yaml"))
-    machine.wait_until_succeeds(
-        alice(f'test "$(systemctl --user show {slice_name} -p MemoryMax --value)" = 2147483648'),
-        timeout=HANG_TIMEOUT,
-    )
+    machine.succeed(alice("sed -i 's/max: 3G/max: 2G/' ~/.config/cydo/config.yaml"), timeout=HANG_TIMEOUT)
+    retry(lambda _: properties(slice_name, "MemoryMax")["MemoryMax"] == "2147483648",
+          timeout_seconds=HANG_TIMEOUT)
     reload_match = (logs, f"--after-cursor={before_reload}")
     retry(lambda _: journal_has("Config reloaded successfully", *reload_match), timeout_seconds=HANG_TIMEOUT)
     assert not journal_has("Config reload rejected", *reload_match)
@@ -274,8 +260,8 @@ with subtest("kernel OOM of Claude resumes the task"):
     gate = "/home/alice/ws/proj/.kernel-oom-go"
     assert client("kill-and-resume", tid, f"run command touch {marker}; "
                   f"while test ! -e {gate}; do sleep 0.1; done; head -c 2G /dev/zero | tail")["submitted"]
-    machine.wait_until_succeeds(f"test -e {marker}", timeout=HANG_TIMEOUT)
-    machine.succeed(alice(f"echo 1000 > /proc/{pid}/oom_score_adj; touch {gate}"))
+    retry(lambda _: path_exists(marker), timeout_seconds=HANG_TIMEOUT)
+    machine.succeed(alice(f"echo 1000 > /proc/{pid}/oom_score_adj; touch {gate}"), timeout=HANG_TIMEOUT)
     wait_agent_gone(scope, members)
     wait_for_recovery(tid, "The kernel OOM killer killed your process because "
                           "this session reached its memory limit of 1G")
@@ -311,7 +297,7 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
         assert task_status(tid) == "alive"
         old_pid, old_group, old_scope, old_members = session_scope()
         old_holder = scope_holder(old_members)
-        machine.succeed(alice(f"echo 1000 > /proc/{old_pid}/oom_score_adj"))
+        machine.succeed(alice(f"echo 1000 > /proc/{old_pid}/oom_score_adj"), timeout=HANG_TIMEOUT)
         # Allocate inside the idle process's scope without submitting a turn.
         allocator = (
             f"set -e; echo $$ > /sys/fs/cgroup{old_group}/cgroup.procs; "
@@ -324,7 +310,7 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
         retry(lambda _: journal_has(rf"Killed process {old_pid} \(claude\)", "-k"),
               timeout_seconds=HANG_TIMEOUT)
         diagnostic = f"resumed automatically ({attempt} of 3)"
-        machine.wait_until_succeeds(history + " | grep -Fq " + shlex.quote(diagnostic), timeout=HANG_TIMEOUT)
+        retry(lambda _: diagnostic in value(history), timeout_seconds=HANG_TIMEOUT)
         pid, group, scope, members = session_scope()
         assert pid != old_pid and scope_holder(members) != old_holder
         assert task_status(tid) == "alive"
@@ -347,7 +333,7 @@ with subtest("graceful stop preserves the task"):
     assert status == "alive", status
     logs = f"_PID={service_pid()}"
     before_stop = journal_cursor(logs)
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
     # systemctl waits for the requested service job. With Before=cydo.service,
     # the propagated scope stop is ordered after that service stop job.
     wait_agent_gone(scope, members)
@@ -360,23 +346,23 @@ with subtest("graceful stop preserves the task"):
 
 
 with subtest("explicit restart stops the old scope"):
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     assert client("send", tid, 'reply with "after-restart"')["assistant_text"] == "after-restart"
     pid, group, scope, members = session_scope()
     old_pid = service_pid()
     logs = f"_PID={old_pid}"
     before_restart = journal_cursor(logs)
-    machine.succeed(ctl("restart cydo.service"))
+    machine.succeed(ctl("restart cydo.service"), timeout=HANG_TIMEOUT)
     # The propagated scope try-restart runs before CyDo starts and cannot
     # reactivate the scope without PIDs.
     assert properties(scope, "ActiveState")["ActiveState"] != "active", scope
-    machine.succeed(ctl("is-active cydo.service"))
+    machine.succeed(ctl("is-active cydo.service"), timeout=HANG_TIMEOUT)
     assert service_pid() not in ("0", old_pid)
     wait_agent_gone(scope, members)
     assert task_status(tid) == status
     assert_graceful_shutdown(logs, before_restart, tid)
-    machine.wait_for_open_port(3940)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     assert_only_current_holder()
 
 with subtest("crash stops the bound scope before automatic restart"):
@@ -384,13 +370,13 @@ with subtest("crash stops the bound scope before automatic restart"):
     pid, group, scope, members = session_scope()
     old_pid = service_pid()
     log_level = value(ctl("log-level"))
-    machine.succeed(ctl("log-level debug"))
+    machine.succeed(ctl("log-level debug"), timeout=HANG_TIMEOUT)
     try:
         after = f"--after-cursor={journal_cursor()}"
-        machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"))
+        machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"), timeout=HANG_TIMEOUT)
         wait_agent_gone(scope, members)
-        machine.wait_for_open_port(3940)
-        machine.succeed(ctl("is-active cydo.service"))
+        machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
+        machine.succeed(ctl("is-active cydo.service"), timeout=HANG_TIMEOUT)
         assert service_pid() not in ("0", old_pid)
         # Natural scope death logs no Stopped job message.
         scope_unit = f"USER_UNIT={scope}"
@@ -400,21 +386,21 @@ with subtest("crash stops the bound scope before automatic restart"):
         service_start = timestamp(after, "USER_UNIT=cydo.service", UNIT_STARTED)
         assert scope_stop < service_start, (scope_stop, service_start)
     finally:
-        machine.succeed(ctl(f"log-level {shlex.quote(log_level)}"))
+        machine.succeed(ctl(f"log-level {shlex.quote(log_level)}"), timeout=HANG_TIMEOUT)
     assert_only_current_holder()
 
 with subtest("oomd kills the agent scope and the task resumes"):
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
     wait_run_scopes_collected()
     # systemd only collects scopes whose cgroups are empty.
     assert_no_holders()
-    machine.succeed(alice("sed -i 's/high: infinity/high: 256M/' ~/.config/cydo/config.yaml"))
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    machine.succeed(alice("sed -i 's/high: infinity/high: 256M/' ~/.config/cydo/config.yaml"), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     assert client("send", tid, 'reply with "ready-for-oomd"')["assistant_text"] == "ready-for-oomd"
     pid, group, scope, members = session_scope("268435456")
     machine.succeed(ctl(f"set-property --runtime {slice_name} "
-                        "ManagedOOMMemoryPressure=kill ManagedOOMMemoryPressureLimit=10%"))
+                        "ManagedOOMMemoryPressure=kill ManagedOOMMemoryPressureLimit=10%"), timeout=HANG_TIMEOUT)
     assert client("kill-and-resume", tid, "run command python3 /etc/static/cydo-vm/memory-churn.py")["submitted"]
     wait_agent_gone(scope, members)
     reason = "systemd-oomd killed every process of this session"
@@ -422,7 +408,7 @@ with subtest("oomd kills the agent scope and the task resumes"):
     # oomd-manager logs the record after oomd_cgroup_kill returns.
     retry(lambda _: journal_has(re.escape(f"Killed {group} due to memory pressure"), "-u", "systemd-oomd"),
           timeout_seconds=HANG_TIMEOUT)
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
     wait_run_scopes_collected()
     # systemd only collects scopes whose cgroups are empty.
     assert_no_holders()
@@ -431,7 +417,7 @@ with subtest("oomd kills the agent scope and the task resumes"):
 
 environment = json.loads(value("cat /etc/cydo-vm/environment.json"))
 with subtest("limits require a user service"):
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
     for prefix, expected in [
         ([], "systemd user service"),
         (["systemd-run", "--user", "--scope"], "scope, not a service"),
@@ -451,10 +437,10 @@ with subtest("transient user service accepts limits"):
         "systemd-run", "--user", "--unit=cydo-dev", "--setenv=CYDO_LISTEN_PORT=3941",
         "--setenv=PATH=/run/current-system/sw/bin",
         *["--setenv=" + arg for arg in dev_env], "cydo",
-    ])))
+    ])), timeout=HANG_TIMEOUT)
     machine.wait_for_open_port(3941, timeout=HANG_TIMEOUT)
-    machine.succeed(ctl("is-active cydo-dev.service"))
-    machine.succeed(ctl("stop cydo-dev.service"))
+    machine.succeed(ctl("is-active cydo-dev.service"), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("stop cydo-dev.service"), timeout=HANG_TIMEOUT)
 
 
 with subtest("all memory scopes are collected after their services stop"):

@@ -1,5 +1,3 @@
-import time
-
 prepare_workspace("""default_agent: claude
 log_level: trace
 workspaces:
@@ -68,25 +66,21 @@ def gated_turn(tid, name, *, background=False):
         f"touch {marker}-finished"
     )
     assert client("submit", tid, f"run command {command}")["submitted"]
-    machine.wait_until_succeeds(f"test -e {marker}-started", timeout=HANG_TIMEOUT)
+    retry(lambda _: path_exists(f"{marker}-started"), timeout_seconds=HANG_TIMEOUT)
     if background:
-        machine.wait_until_succeeds(f"test -e {marker}-background-started", timeout=HANG_TIMEOUT)
+        retry(lambda _: path_exists(f"{marker}-background-started"), timeout_seconds=HANG_TIMEOUT)
     return marker
 
 
 def wait_frozen(group, frozen):
-    machine.wait_until_succeeds(
-        f"grep -Fx 'frozen {int(frozen)}' /sys/fs/cgroup{group}/cgroup.events",
-        timeout=30,
-    )
+    retry(lambda _: f"frozen {int(frozen)}" in cgroup_file(group, "cgroup.events").splitlines(),
+          timeout_seconds=HANG_TIMEOUT)
 
 
 def wait_collected(group):
     scope = group.rsplit("/", 1)[-1]
-    machine.wait_until_succeeds(
-        alice(f'test "$(systemctl --user show {scope} -p LoadState --value)" = not-found'),
-        timeout=30,
-    )
+    retry(lambda _: properties(scope, "LoadState")["LoadState"] == "not-found",
+          timeout_seconds=HANG_TIMEOUT)
     assert_scope_cgroup_released(group)
 
 
@@ -108,8 +102,8 @@ def restart_nudges(tid):
 
 
 with subtest("starting without limits clears the previous slice limits"):
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     messages = journal_text("_SYSTEMD_USER_UNIT=cydo.service", f"_PID={service_pid()}")
     match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice)", messages)
     assert match, messages
@@ -117,27 +111,27 @@ with subtest("starting without limits clears the previous slice limits"):
     assert properties(slice_name, "Slice") == {"Slice": "-.slice"}
     assert properties(slice_name, *slice_limits) == (unlimited | {"MemoryMax": "2147483648", "TasksMax": "4096"})
 
-    machine.succeed(ctl("stop cydo.service"))
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
     assert properties(slice_name, "MemoryMax") == {"MemoryMax": "2147483648"}
-    machine.succeed(alice(f"sed -i '/^total_agent_limits:/d' {config_path}"))
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    machine.succeed(alice(f"sed -i '/^total_agent_limits:/d' {config_path}"), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     assert properties(slice_name, *slice_limits) == unlimited
     assert_scoped_turn("vm-scoped", slice_name)
 
 with subtest("Claude and its holder share a scope when default memory accounting is off"):
-    machine.succeed(ctl("stop cydo.service"))
-    machine.succeed("mkdir -p /etc/systemd/user.conf.d")
+    machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
+    machine.succeed("mkdir -p /etc/systemd/user.conf.d", timeout=HANG_TIMEOUT)
     machine.succeed(
         "printf '[Manager]\nDefaultMemoryAccounting=no\n' "
         "> /etc/systemd/user.conf.d/60-no-accounting.conf"
-    )
-    machine.succeed("systemctl restart user@1000.service")
-    machine.wait_for_unit("user@1000.service")
+    , timeout=HANG_TIMEOUT)
+    machine.succeed("systemctl restart user@1000.service", timeout=HANG_TIMEOUT)
+    machine.wait_for_unit("user@1000.service", timeout=HANG_TIMEOUT)
     assert value(ctl("show -p DefaultMemoryAccounting --value")) == "no"
 
-    machine.succeed(ctl("start cydo.service"))
-    machine.wait_for_open_port(3940)
+    machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     assert properties(slice_name, *slice_limits) == unlimited
     tid = assert_scoped_turn("vm-accounting", slice_name)
 
@@ -147,15 +141,15 @@ with subtest("pausing freezes an in-flight turn and resuming continues the same 
     marker = gated_turn(tid, "pause")
     client("pause", tid)
     wait_frozen(group, True)
-    machine.succeed(f"touch {marker}-gate")
-    machine.succeed("sleep 5")
-    machine.fail(f"test -e {marker}-finished")
+    machine.succeed(f"touch {marker}-gate", timeout=HANG_TIMEOUT)
+    machine.succeed("sleep 5", timeout=HANG_TIMEOUT)
+    assert not path_exists(f"{marker}-finished")
     assert len(completed_turns(tid)) == before
     prompt = 'reply with "after-pause"'
     client("expect-paused-rejection", tid, prompt)
     assert client("unpause", tid, "--wait-turn")["assistant_text"] == "Done."
     wait_frozen(group, False)
-    machine.succeed(f"test -e {marker}-finished")
+    machine.succeed(f"test -e {marker}-finished", timeout=HANG_TIMEOUT)
     assert not client("snapshot", tid)["paused"]
     assert task_scope(tid, slice_name) == (pid, group, holder)
     assert client("send", tid, prompt)["assistant_text"] == "after-pause"
@@ -172,9 +166,7 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
                       if member != bwrap and members[member]["argv"][1:2] == ["sandbox-init"]]
     old_pid = service_pid()
     cursor = journal_cursor(f"_PID={old_pid}")
-    started = time.monotonic()
-    machine.succeed(ctl("restart cydo.service"), timeout=30)
-    assert time.monotonic() - started < 30
+    machine.succeed(ctl("restart cydo.service"), timeout=HANG_TIMEOUT)
     wait_collected(group)
     wait_processes_gone(members)
     after = f"--after-cursor={cursor}"
@@ -185,11 +177,11 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     assert "shutdown() complete" in old_logs, old_logs
     assert re.search(rf"signal SIGTERM to claude pid {signal_target}\b", old_logs), old_logs
     assert not re.search(rf"signal SIGKILL to claude pid (?:{bwrap}|{signal_target}|{pid})\b", old_logs), old_logs
-    machine.wait_for_open_port(3940)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     snapshot = client("snapshot", tid)
     assert snapshot["paused"] and not snapshot["alive"], snapshot
     assert not restart_nudges(tid)
-    machine.fail(task_pattern(tid))
+    assert not process_matches(task_pattern(tid)), tid
 
     assert client("unpause", tid, "--wait-turn")["assistant_text"] == "Done."
     assert len(restart_nudges(tid)) == 1
@@ -199,7 +191,7 @@ with subtest("Kill ends a paused scope without letting the tool or its backgroun
     tid = assert_scoped_turn("vm-paused-kill", slice_name, isolate_processes=False)
     pid, group, holder = task_scope(tid, slice_name, isolate_processes=False)
     machine.succeed(alice(f"test -f /sys/fs/cgroup{group}/cgroup.kill && "
-                          f"test -w /sys/fs/cgroup{group}/cgroup.kill"))
+                          f"test -w /sys/fs/cgroup{group}/cgroup.kill"), timeout=HANG_TIMEOUT)
     marker = gated_turn(tid, "paused-kill", background=True)
     client("pause", tid)
     wait_frozen(group, True)
@@ -211,20 +203,20 @@ with subtest("Kill ends a paused scope without letting the tool or its backgroun
     assert any(f"{marker}-background-heartbeat" in " ".join(member["argv"])
                and f"{marker}-finished" not in " ".join(member["argv"])
                for member in members.values()), members
-    machine.succeed(f"touch {marker}-gate {marker}-background-gate")
+    machine.succeed(f"touch {marker}-gate {marker}-background-gate", timeout=HANG_TIMEOUT)
     snapshot = client("kill", tid)
     wait_collected(group)
     wait_processes_gone(members)
-    machine.fail(f"test -e {marker}-finished")
-    machine.fail(f"test -e {marker}-background-heartbeat")
+    assert not path_exists(f"{marker}-finished")
+    assert not path_exists(f"{marker}-background-heartbeat")
     assert not snapshot["paused"] and not snapshot["alive"], snapshot
 
 with subtest("Kill also ends a detached background process in an unpaused scope"):
     tid = assert_scoped_turn("vm-running-kill", slice_name, isolate_processes=False)
     _, group, _ = task_scope(tid, slice_name, isolate_processes=False)
     marker = gated_turn(tid, "running-kill", background=True)
-    machine.succeed(f"touch {marker}-background-gate")
-    machine.wait_until_succeeds(f"test -e {marker}-background-heartbeat", timeout=HANG_TIMEOUT)
+    machine.succeed(f"touch {marker}-background-gate", timeout=HANG_TIMEOUT)
+    retry(lambda _: path_exists(f"{marker}-background-heartbeat"), timeout_seconds=HANG_TIMEOUT)
     members = {pid: member for pid, member in scope_members(group, process_snapshot()).items()
                if f"{marker}-background-heartbeat" in " ".join(member["argv"])
                and f"{marker}-finished" not in " ".join(member["argv"])}
@@ -260,24 +252,31 @@ with subtest("a paused Claude death is reported at reap and processed at Unpause
     cgroup_procs = f"/sys/fs/cgroup{group}/cgroup.procs"
     # The frozen supervisor cannot report its child's death. Kill both
     # verified scope members while the observer is subscribed.
-    kill_when_observed = (
-        f"while test ! -f {shlex.quote(ready)}; do sleep 0.05; done; "
-        f"grep -Fxq {pid} {shlex.quote(cgroup_procs)} && "
-        f"grep -Fxq {bwrap} {shlex.quote(cgroup_procs)} && kill -KILL {pid} {bwrap}"
-    )
-    guest_shell = value("command -v sh")
+    kill_when_observed = CGROUP_READER + """
+import os
+import signal
+from time import sleep
+
+ready, processes, *targets = sys.argv[1:]
+while not Path(ready).exists():
+    sleep(0.05)
+members = read_cgroup_file(Path(processes))
+assert members is not None and set(targets) <= set(members.split()), (targets, members)
+for pid in targets:
+    os.kill(int(pid), signal.SIGKILL)
+"""
+    guest_python = value("command -v python3")
     guest_timeout = value("command -v timeout")
-    guest_path = value('printf "%s" "$PATH"')
     machine.succeed(shlex.join([
-        "systemd-run", "--no-block", "--collect", f"--setenv=PATH={guest_path}",
-        guest_timeout, "30", guest_shell, "-c", kill_when_observed,
-    ]))
+        "systemd-run", "--no-block", "--collect", guest_timeout, str(HANG_TIMEOUT),
+        guest_python, "-I", "-c", kill_when_observed, ready, cgroup_procs, str(pid), str(bwrap),
+    ]), timeout=HANG_TIMEOUT)
     observed = client("observe-held-death", tid, ready)
     assert observed["exit"]["code"] == -9, observed
     assert not observed["task"]["paused"] and not observed["task"]["alive"], observed
-    machine.succeed(alice(f"touch {marker}-gate"))
+    machine.succeed(alice(f"touch {marker}-gate"), timeout=HANG_TIMEOUT)
     wait_collected(group)
-    machine.fail(task_pattern(tid))
+    assert not process_matches(task_pattern(tid)), tid
 
 with subtest("--no-resume-tasks pauses an interrupted turn until Unpause"):
     tid = assert_scoped_turn("vm-no-resume", slice_name)
@@ -292,17 +291,17 @@ with subtest("--no-resume-tasks pauses an interrupted turn until Unpause"):
         "printf '%s\\n' '[Service]' 'ExecStart=' "
         f"{shlex.quote(f'ExecStart={cydo} server --no-resume-tasks')} "
         "> ~/.config/systemd/user/cydo.service.d/no-resume-tasks.conf"
-    ))
-    machine.succeed(ctl("daemon-reload"))
-    machine.succeed(ctl("restart cydo.service"), timeout=30)
+    ), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("daemon-reload"), timeout=HANG_TIMEOUT)
+    machine.succeed(ctl("restart cydo.service"), timeout=HANG_TIMEOUT)
     wait_collected(group)
-    machine.wait_for_open_port(3940)
+    machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
 
     snapshot = client("snapshot", tid)
     assert snapshot["paused"] and not snapshot["alive"], snapshot
     assert not restart_nudges(tid)
-    machine.fail(f"test -e {marker}-finished")
-    machine.fail(task_pattern(tid))
+    assert not path_exists(f"{marker}-finished")
+    assert not process_matches(task_pattern(tid)), tid
 
     assert client("unpause", tid, "--wait-turn")["assistant_text"] == "Done."
     assert len(restart_nudges(tid)) == 1

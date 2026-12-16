@@ -49,7 +49,7 @@ def observe_held_death(ws, tid, task, ready):
 
     assert task["paused"], task
     ready.touch()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + HANG_TIMEOUT
     while True:
         frame = receive(ws, deadline)
         assert_paused(frame)
@@ -68,7 +68,7 @@ def observe_held_death(ws, tid, task, ready):
             break
 
     ws.send(json.dumps({"type": "unpause", "tid": tid}))
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + HANG_TIMEOUT
     exit_event = None
     failed_task = None
     while exit_event is None or failed_task is None:

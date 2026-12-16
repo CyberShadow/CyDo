@@ -118,11 +118,14 @@ with ws_connect() as ws:
     task_update(target, lambda task: task["paused"] and task["isProcessing"])
     with ws_connect() as reader:
         reader.send(json.dumps(dict(type="request_history", tid=target)))
-        while True:
-            frame = json.loads(reader.recv(timeout=HANG_TIMEOUT))
+        deadline = monotonic() + HANG_TIMEOUT
+        while (remaining := deadline - monotonic()) > 0:
+            frame = json.loads(reader.recv(timeout=remaining))
             assert "pause-mailbox-question" not in json.dumps(frame), frame
             if frame.get("type") == "task_history_end" and frame.get("tid") == target:
                 break
+        else:
+            raise TimeoutError("paused target history")
     send("unpause", tid=target)
     task_update(target, lambda task: not task["paused"])
     turn_result(target)
