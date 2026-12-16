@@ -84,7 +84,23 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private string activeItemId_;
 	private string activeItemType_;
 	private int nextItemSeq_;
-	private string[string] openTools_;
+	private enum OpenToolState { running, cancelledBare }
+	private struct OpenTool
+	{
+		string rawToolName;
+		uint prompt;
+		OpenToolState state;
+	}
+	// Open background/daemon tools (`running`) and one-shot post-cancel follow-up
+	// records (`cancelledBare`) for the bare -> full failed tool_call_update pair
+	// agy emits on session/cancel (7bb). A `cancelledBare` record is created only
+	// on a bare `failed` first terminal update for a tool owned by the outstanding
+	// cancelled prompt, consumed by a single non-bare `failed` follow-up, and
+	// expired when a later prompt settles.
+	private OpenTool[string] openTools_;
+	private uint promptSeq_;
+	private bool promptOutstanding_;
+	private bool promptCancelSent_;
 	private bool rowOpen_;
 	private string rowStep_;
 	private RowTools rowTools_;
@@ -111,9 +127,59 @@ package(cydo.agent) final class AgyUpdateTranslator
 	@property int contextUsed() const { return contextUsed_; }
 	@property int contextSize() const { return contextSize_; }
 
+	private static bool isBareToolUpdate(const ref AcpSessionUpdate upd)
+	{
+		return upd.rawOutput.json.length == 0 && upd.content.json.length == 0;
+	}
+
+	void beginPrompt()
+	{
+		assert(!promptOutstanding_);
+		++promptSeq_;
+		promptOutstanding_ = true;
+	}
+
+	void noteCancelSent()
+	{
+		assert(promptOutstanding_);
+		promptCancelSent_ = true;
+	}
+
+	void endPrompt()
+	{
+		assert(promptOutstanding_);
+		string[] expired;
+		foreach (id, entry; openTools_)
+			if (entry.state == OpenToolState.cancelledBare && entry.prompt < promptSeq_)
+				expired ~= id;
+		foreach (id; expired)
+			openTools_.remove(id);
+		promptOutstanding_ = false;
+		promptCancelSent_ = false;
+	}
+
 	bool hasOpenTool(string callId) const
 	{
-		return callId.length > 0 && (callId in openTools_) !is null;
+		if (callId.length == 0)
+			return false;
+		auto open = callId in openTools_;
+		return open !is null && open.state == OpenToolState.running;
+	}
+
+	bool acceptsTerminalToolUpdate(const ref AcpSessionUpdate upd) const
+	{
+		if (upd.toolCallId.length == 0 || (upd.status != "completed" && upd.status != "failed"))
+			return false;
+		auto open = upd.toolCallId in openTools_;
+		if (open is null)
+			return false;
+		final switch (open.state)
+		{
+		case OpenToolState.running:
+			return true;
+		case OpenToolState.cancelledBare:
+			return upd.status == "failed" && !isBareToolUpdate(upd);
+		}
 	}
 
 	private string nextItemId(string prefix)
@@ -237,7 +303,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	/// Close any open streaming block and assistant row (called at end of turn or end of replay).
 	/// Leaves openTools_ intact because background/daemon tool calls can complete
-	/// in a later turn.
+	/// in a later turn and post-cancel follow-up records expire on the next prompt's
+	/// settlement.
 	TranslatedEvent[] flushOpenItems(UsageInfo usage = UsageInfo.init, string stopRaw = null)
 	{
 		auto out_ = closeRow(stopRaw, usage);
@@ -351,7 +418,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			}
 			else
-				openTools_[callId] = upd.name;
+				openTools_[callId] = OpenTool(upd.name, promptSeq_, OpenToolState.running);
 			return out_;
 		}
 
@@ -364,24 +431,50 @@ package(cydo.agent) final class AgyUpdateTranslator
 			auto callId = upd.toolCallId;
 			enforce(callId.length > 0, "ACP terminal tool_call_update missing toolCallId");
 
-			auto openName = callId in openTools_;
-			enforce(openName !is null, "ACP tool_call_update for unknown toolCallId: " ~ callId);
-			auto rawToolName = *openName;
-			openTools_.remove(callId);
+			auto open = callId in openTools_;
+			enforce(open !is null, "ACP tool_call_update for unknown toolCallId: " ~ callId);
+			final switch (open.state)
+			{
+			case OpenToolState.running:
+			{
+				auto rawToolName = open.rawToolName;
+				if (upd.status == "failed" && isBareToolUpdate(upd)
+					&& promptCancelSent_ && open.prompt == promptSeq_)
+					open.state = OpenToolState.cancelledBare;
+				else
+					openTools_.remove(callId);
 
-			auto result = extractToolResult(upd, rawToolName);
-			ItemCompletedEvent compEv;
-			compEv.item_id = callId;
-			compEv.is_error = result.isError;
-			out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
+				auto result = extractToolResult(upd, rawToolName);
+				ItemCompletedEvent compEv;
+				compEv.item_id = callId;
+				compEv.is_error = result.isError;
+				out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
 
-			ItemResultEvent resEv;
-			resEv.item_id = callId;
-			resEv.content = result.content;
-			resEv.is_error = result.isError;
-			resEv.tool_result = result.toolResult;
-			out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
-			return out_;
+				ItemResultEvent resEv;
+				resEv.item_id = callId;
+				resEv.content = result.content;
+				resEv.is_error = result.isError;
+				resEv.tool_result = result.toolResult;
+				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
+				return out_;
+			}
+			case OpenToolState.cancelledBare:
+			{
+				enforce(upd.status == "failed" && !isBareToolUpdate(upd),
+					"ACP unexpected terminal tool_call_update after cancellation follow-up for toolCallId: " ~ callId);
+				auto rawToolName = open.rawToolName;
+				openTools_.remove(callId);
+
+				auto result = extractToolResult(upd, rawToolName);
+				ItemResultEvent resEv;
+				resEv.item_id = callId;
+				resEv.content = result.content;
+				resEv.is_error = result.isError;
+				resEv.tool_result = result.toolResult;
+				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
+				return out_;
+			}
+			}
 		}
 
 		// Titles are task metadata (NativeTitleSource), not transcript events.
@@ -904,6 +997,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		config_ = config;
 		translator_ = new AgyUpdateTranslator(false, config.model, config.effort);
 		output_ = new SessionOutput;
+		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
 		replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
 		onNextTick(socketManager, { async({ startSession(spawnWorker); }).ignoreResult(); });
 	}
@@ -1233,6 +1327,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			lifecycle_.startShutdown();
 			closeTurnTools();
 			server_.cancelForShutdown();
+			if (!lifecycle_.outstanding.isNull && lifecycle_.outstanding.get == AgyOp.prompt)
+				noteTranslatorCancelSent();
 			advance();
 			break;
 		case AgyStep.sendClose:
@@ -1245,6 +1341,24 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			break;
 		}
 		return step;
+	}
+
+	private void beginTranslatorPrompt()
+	{
+		translator_.beginPrompt();
+		replayTranslator_.beginPrompt();
+	}
+
+	private void noteTranslatorCancelSent()
+	{
+		translator_.noteCancelSent();
+		replayTranslator_.noteCancelSent();
+	}
+
+	private void endTranslatorPrompt()
+	{
+		translator_.endPrompt();
+		replayTranslator_.endPrompt();
 	}
 
 	private void closeSession()
@@ -1301,6 +1415,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			blocks ~= AcpPromptContentBlock("text", "");
 
 		lifecycle_.begin(AgyOp.prompt);
+		beginTranslatorPrompt();
 		server_.request("session/prompt", toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
 			&completePrompt);
 	}
@@ -1308,6 +1423,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void completePrompt(AcpReply reply)
 	{
 		lifecycle_.settle(AgyOp.prompt);
+		endTranslatorPrompt();
 		withdrawPendingPermissions();
 		TurnResultEvent result;
 		// A broken frame is already retained verbatim on the diagnostic and
@@ -1391,7 +1507,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
 		if (server_ !is null && server_.boundSessionId.length > 0 && !server_.inputClosed)
+		{
 			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(server_.boundSessionId)));
+			if (!lifecycle_.outstanding.isNull && lifecycle_.outstanding.get == AgyOp.prompt)
+				noteTranslatorCancelSent();
+		}
 	}
 
 	void signalScopeKill() { server_.signalScopeKill(); }
@@ -1651,8 +1771,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void handleSessionUpdate(const ref AcpSessionUpdate upd, string raw)
 	{
 		const bool openToolCompletion = upd.sessionUpdate == "tool_call_update"
-			&& (upd.status == "completed" || upd.status == "failed")
-			&& translator_.hasOpenTool(upd.toolCallId);
+			&& translator_.acceptsTerminalToolUpdate(upd);
 		final switch (lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, upd.sessionUpdate, openToolCompletion)))
 		{
 		case AgyAdmission.unsolicited:
@@ -1929,6 +2048,7 @@ private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 
 	this()
 	{
+		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
 		translator = new AgyUpdateTranslator(replayMode: true);
 	}
 
@@ -4970,7 +5090,6 @@ unittest
 		f.finish();
 	}
 }
-
 @("Antigravity publishes per-pass stops live, in liveHistory, and on failed prompts with output")
 unittest
 {
@@ -5135,5 +5254,788 @@ unittest
 
 		f.session.end(EndMode.finishTurn);
 		f.finish();
+	}
+}
+
+@("AgyUpdateTranslator post-cancel follow-up matrix (7bb)")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import std.string : indexOf;
+
+	static string toolStart(string id, string name = "run_command")
+	{
+		return format(
+			`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"%s","status":"in_progress","rawInput":{"CommandLine":"sleep 60"}}`,
+			id, name);
+	}
+
+	static string bareFailed(string id)
+	{
+		return format(`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"failed"}`, id);
+	}
+
+	static string fullFailed(string id)
+	{
+		return format(
+			`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"failed","rawOutput":{"output":"Command was terminated by signal or canceled.\n\nNo output from the command.","exit_code":-1},"content":[{"type":"content","content":{"type":"text","text":"Command was terminated by signal or canceled.\n\nNo output from the command."}}]}`,
+			id);
+	}
+
+	static string bareCompleted(string id)
+	{
+		return format(`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"completed"}`, id);
+	}
+
+	static string fullCompleted(string id)
+	{
+		return format(
+			`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"completed","rawOutput":{"output":"ok","exit_code":0}}`,
+			id);
+	}
+
+	static string inProgress(string id)
+	{
+		return format(`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"in_progress"}`, id);
+	}
+
+	static AcpSessionUpdate parseUpdate(string json)
+	{
+		return jsonParse!AcpSessionUpdate(json);
+	}
+
+	static void assertFollowUpResult(TranslatedEvent[] events, string id)
+	{
+		assert(events.length == 1);
+		assert(translatedEventHead(events[0].translated).type == "item/result");
+		auto res = translatedEventAs!ItemResultEvent(events[0].translated);
+		assert(res.item_id == id && res.is_error);
+		assert(res.tool_result.json == `{"exitCode":-1}`);
+		assert(res.content.json.indexOf("Command was terminated by signal or canceled.") >= 0);
+	}
+
+	// T1: begin, tool X, cancel, bare F(X), full F(X) without name, end.
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assert(translatedEventHead(first[0].translated).type == "item/completed");
+		assert(translatedEventHead(first[1].translated).type == "item/result");
+
+		auto second = t.translate(JSONFragment(fullFailed("X")));
+		assertFollowUpResult(second, "X");
+		t.endPrompt();
+	}
+
+	// T2: as T1, but end before full F(X).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		t.endPrompt();
+
+		auto second = t.translate(JSONFragment(fullFailed("X")));
+		assertFollowUpResult(second, "X");
+	}
+
+	// T3: T2, then begin (prompt 2) before full F(X).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		t.endPrompt();
+
+		t.beginPrompt();
+		auto second = t.translate(JSONFragment(fullFailed("X")));
+		assertFollowUpResult(second, "X");
+		t.endPrompt();
+	}
+
+	// T4: T2, then begin, end (prompt 2 settles), then full F(X) -> throws (expired).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		t.endPrompt();
+
+		t.beginPrompt();
+		t.endPrompt();
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T5: T1 or T2, then a third update (bare F, full F, C) -> each throws.
+	foreach (endBeforeFollowUp; [false, true])
+	{
+		foreach (third; [bareFailed("X"), fullFailed("X"), fullCompleted("X")])
+		{
+			auto t = new AgyUpdateTranslator();
+			t.beginPrompt();
+			t.translate(JSONFragment(toolStart("X")));
+			t.noteCancelSent();
+			t.translate(JSONFragment(bareFailed("X")));
+			if (endBeforeFollowUp)
+				t.endPrompt();
+			t.translate(JSONFragment(fullFailed("X")));
+			if (!endBeforeFollowUp)
+				t.endPrompt();
+			assertThrown(t.translate(JSONFragment(third)));
+		}
+	}
+
+	// T6: tool finished before cancel (C, full F, or bare F), then cancel, then bare/full F
+	// both before and after end -> throws.
+	foreach (first; [fullCompleted("X"), fullFailed("X"), bareFailed("X")])
+	{
+		foreach (dup; [bareFailed("X"), fullFailed("X")])
+		{
+			auto t = new AgyUpdateTranslator();
+			t.beginPrompt();
+			t.translate(JSONFragment(toolStart("X")));
+			t.translate(JSONFragment(first));
+			t.noteCancelSent();
+			assertThrown(t.translate(JSONFragment(dup)));
+			t.endPrompt();
+			assertThrown(t.translate(JSONFragment(dup)));
+		}
+	}
+
+	// T7: begin, X, cancel, full F(X), then bare F(X) and separately full F(X) -> throws (R8 #2).
+	foreach (dup; [bareFailed("X"), fullFailed("X")])
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		auto first = t.translate(JSONFragment(fullFailed("X")));
+		assert(first.length == 2);
+		assert(translatedEventHead(first[0].translated).type == "item/completed");
+		assert(translatedEventHead(first[1].translated).type == "item/result");
+		assertThrown(t.translate(JSONFragment(dup)));
+		t.endPrompt();
+		assertThrown(t.translate(JSONFragment(dup)));
+	}
+
+	// T8: begin, X, cancel, bare C(X), then full F(X) -> throws.
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareCompleted("X")));
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T9: begin, X, cancel, bare F(X), then C(X) with output -> throws.
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		assertThrown(t.translate(JSONFragment(fullCompleted("X"))));
+	}
+
+	// T10: begin, X, cancel, bare F(X), then bare F(X) -> throws (decision 2).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		assertThrown(t.translate(JSONFragment(bareFailed("X"))));
+	}
+
+	// T11: begin A, daemon X, end A; begin B, cancel, bare F(X), full F(X) -> bare F completes X
+	// normally and removes it; full F throws (R8 #1 cross-prompt).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.endPrompt();
+
+		t.beginPrompt();
+		t.noteCancelSent();
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		t.endPrompt();
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T12: begin A, X, cancel, end A (X still running); begin B (no cancel), bare F(X), full F(X);
+	// and the same with bare F(X) arriving while idle after end A -> bare F completes normally, full F throws.
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.endPrompt();
+
+		t.beginPrompt();
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		t.endPrompt();
+	}
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.endPrompt();
+
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T13: begin, X, cancel, end, then bare F(X), full F(X) -> bare F completes normally, full F throws (decision 5).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.endPrompt();
+
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T14: begin, X, Y, cancel, bare F(X), bare F(Y), end, full F(Y), full F(X) -> accepted once each, repeat throws.
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.translate(JSONFragment(toolStart("Y")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		t.translate(JSONFragment(bareFailed("Y")));
+		t.endPrompt();
+
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("Y"))), "Y");
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
+		assertThrown(t.translate(JSONFragment(fullFailed("Y"))));
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T15: begin P1, X, cancel, bare F(X), end; begin P2, Y, cancel, bare F(Y), end ->
+	// X expired (throws), Y live (accepted).
+	{
+		auto t = new AgyUpdateTranslator();
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("X")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("X")));
+		t.endPrompt();
+
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("Y")));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("Y")));
+		t.endPrompt();
+
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("Y"))), "Y");
+	}
+
+	// T16: Replay-mode translator with no begin: tool_call X, bare F(X), full F(X) -> throws.
+	{
+		auto t = new AgyUpdateTranslator(true);
+		t.translate(JSONFragment(toolStart("X")));
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+	}
+
+	// T17: Precondition asserts.
+	{
+		auto t = new AgyUpdateTranslator();
+		assertThrown!AssertError(t.noteCancelSent());
+		assertThrown!AssertError(t.endPrompt());
+		t.beginPrompt();
+		assertThrown!AssertError(t.beginPrompt());
+		t.endPrompt();
+		assertThrown!AssertError(t.endPrompt());
+	}
+
+	// T18: acceptsTerminalToolUpdate truth table matches translate non-throwing behaviour.
+	{
+		auto t = new AgyUpdateTranslator();
+		auto emptyUpd = parseUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"","status":"failed"}`);
+		auto unknownUpd = parseUpdate(fullFailed("unknown"));
+		assert(!t.acceptsTerminalToolUpdate(emptyUpd));
+		assertThrown(t.translate(emptyUpd, ""));
+		assert(!t.acceptsTerminalToolUpdate(unknownUpd));
+		assertThrown(t.translate(unknownUpd, ""));
+
+		// Running tool: completed/failed true, in_progress false.
+		t.beginPrompt();
+		t.translate(JSONFragment(toolStart("R1")));
+		t.translate(JSONFragment(toolStart("R2")));
+		auto r1InProg = parseUpdate(inProgress("R1"));
+		auto r1Comp = parseUpdate(fullCompleted("R1"));
+		auto r2Fail = parseUpdate(fullFailed("R2"));
+		assert(!t.acceptsTerminalToolUpdate(r1InProg));
+		assert(t.translate(r1InProg, "").length == 0);
+		assert(t.acceptsTerminalToolUpdate(r1Comp));
+		assert(t.translate(r1Comp, "").length == 2);
+		assert(t.acceptsTerminalToolUpdate(r2Fail));
+		assert(t.translate(r2Fail, "").length == 2);
+
+		// cancelledBare tool: no longer open (hasOpenTool is false); full F true; bare F, C, in_progress false.
+		t.translate(JSONFragment(toolStart("CB")));
+		assert(t.hasOpenTool("CB"));
+		t.noteCancelSent();
+		t.translate(JSONFragment(bareFailed("CB")));
+		assert(!t.hasOpenTool("CB"));
+		auto cbInProg = parseUpdate(inProgress("CB"));
+		auto cbBare = parseUpdate(bareFailed("CB"));
+		auto cbComp = parseUpdate(fullCompleted("CB"));
+		auto cbFull = parseUpdate(fullFailed("CB"));
+		assert(!t.acceptsTerminalToolUpdate(cbInProg));
+		assert(t.translate(cbInProg, "").length == 0);
+		assert(!t.acceptsTerminalToolUpdate(cbBare));
+		assertThrown(t.translate(cbBare, ""));
+		assert(!t.acceptsTerminalToolUpdate(cbComp));
+		assertThrown(t.translate(cbComp, ""));
+		assert(t.acceptsTerminalToolUpdate(cbFull));
+		assertFollowUpResult(t.translate(cbFull, ""), "CB");
+		assert(!t.acceptsTerminalToolUpdate(cbFull));
+		t.endPrompt();
+	}
+}
+
+@("Antigravity post-cancel follow-up session matrix (7bb)")
+unittest
+{
+	import std.string : indexOf;
+
+	static string sessionUpdateFrame(string updateJson)
+	{
+		return format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
+			updateJson);
+	}
+
+	static string toolStart(string id)
+	{
+		return sessionUpdateFrame(format(
+			`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 60"}}`,
+			id));
+	}
+
+	static string bareFailed(string id)
+	{
+		return sessionUpdateFrame(format(
+			`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"failed"}`, id));
+	}
+
+	static string fullFailed(string id)
+	{
+		return sessionUpdateFrame(format(
+			`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"failed","rawOutput":{"output":"Command was terminated by signal or canceled.","exit_code":-1},"content":[{"type":"content","content":{"type":"text","text":"Command was terminated by signal or canceled."}}]}`,
+			id));
+	}
+
+	static string fullCompleted(string id)
+	{
+		return sessionUpdateFrame(format(
+			`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"completed","rawOutput":{"output":"ok","exit_code":0}}`,
+			id));
+	}
+
+	static size_t countCompletedFor(AgyLifecycleFixture f, string id)
+	{
+		size_t n = 0;
+		foreach (e; f.published("item/completed"))
+			if (translatedEventAs!ItemCompletedEvent(e.translated).item_id == id)
+				n++;
+		return n;
+	}
+
+	static TranslatedEvent[] resultsFor(AgyLifecycleFixture f, string id)
+	{
+		TranslatedEvent[] res;
+		foreach (e; f.published("item/result"))
+			if (translatedEventAs!ItemResultEvent(e.translated).item_id == id)
+				res ~= e;
+		return res;
+	}
+
+	static AgyLifecycleFixture startSession(string name, out TestDir dir)
+	{
+		dir = TestDir(name);
+		auto f = new AgyLifecycleFixture(dir.path);
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X"}`);
+		return f;
+	}
+
+	static void assertRetired(AgyLifecycleFixture f)
+	{
+		assert(f.published("cydo/task_diagnostic").length == 1);
+		assert(f.endings == [EndingCause.lost]);
+		assert(f.methods[$ - 2 .. $] == ["session/cancel", "session/close"]);
+		f.finish();
+	}
+
+	// S1: prompt; X; interrupt; bare F(X); reply cancelled; idle full F(X) without name;
+	// verify notification + exitCode -1 + liveHistory; third update retires session.
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s1", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "run slow command")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.interrupt();
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+
+		f.conn.feed(fullFailed("call-1"));
+		socketManager.loop();
+		assert(f.session.alive && f.exits.length == 0 && f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1);
+		auto res = resultsFor(f, "call-1");
+		assert(res.length == 2);
+		assert(res[$ - 1].turnActivity == TranslatedEvent.TurnActivity.notification);
+		auto late = translatedEventAs!ItemResultEvent(res[$ - 1].translated);
+		assert(late.is_error && late.tool_result.json == `{"exitCode":-1}`);
+		assert(late.content.json.indexOf("Command was terminated by signal or canceled.") >= 0);
+
+		bool foundLate;
+		async({
+			auto hist = (cast(AgySession) f.session).liveHistory();
+			foreach (ev; hist.events)
+				if (ev.translated.indexOf("Command was terminated by signal or canceled.") >= 0)
+					foundLate = true;
+		}).ignoreResult();
+		socketManager.loop();
+		assert(foundLate);
+
+		// Third update retires session without emitting any extra completion or result.
+		f.conn.feed(bareFailed("call-1"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 2);
+	}
+
+	// S2: queued second prompt dispatched right after cancelled reply, then full F(X),
+	// then second turn completes with end_turn (R7).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s2", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
+		f.session.interrupt();
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		socketManager.loop();
+		assert(f.methods[$ - 1] == "session/prompt");
+
+		f.conn.feed(fullFailed("call-1"));
+		f.conn.feed(sessionUpdateFrame(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-ok"}}`));
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
+		socketManager.loop();
+
+		assert(f.session.alive && f.exits.length == 0 && f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1);
+		auto res = resultsFor(f, "call-1");
+		assert(res.length == 2);
+		assert(translatedEventAs!ItemResultEvent(res[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+		auto turns = f.published("turn/result");
+		assert(turns.length == 2);
+		auto secondTurn = translatedEventAs!TurnResultEvent(turns[$ - 1].translated);
+		assert(secondTurn.subtype == "success" && secondTurn.result == "second-ok");
+		assert(f.endings.length == 0);
+
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+
+	// S3: prompt; X; interrupt; bare F(X); reply is JSON-RPC error; idle full F(X) accepted (R8 #3).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s3", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.interrupt();
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"code":-32000,"message":"cancelled"}`, null, true);
+
+		auto turns = f.published("turn/result");
+		assert(turns.length == 1);
+		auto errTurn = translatedEventAs!TurnResultEvent(turns[0].translated);
+		assert(errTurn.subtype == "error" && errTurn.is_error);
+		assert(errTurn.errors.length == 1 && errTurn.errors[0].indexOf("cancelled") >= 0);
+		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+
+		f.conn.feed(fullFailed("call-1"));
+		socketManager.loop();
+		assert(f.session.alive && f.exits.length == 0 && f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1);
+		auto res = resultsFor(f, "call-1");
+		assert(res.length == 2);
+		assert(res[$ - 1].turnActivity == TranslatedEvent.TurnActivity.notification);
+		assert(translatedEventAs!ItemResultEvent(res[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+		assert(f.endings.length == 0);
+
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+
+	// S4: shutdown-initiated cancel (EndMode.cancelTurn); bare F(X); reply cancelled -> session/close;
+	// full F(X) while closing is ignored without diagnostic.
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s4", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.end(EndMode.cancelTurn);
+		assert(f.methods[$ - 1] == "session/cancel");
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.methods[$ - 1] == "session/close");
+
+		f.conn.feed(fullFailed("call-1"));
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+		assert(f.endings.length == 0);
+		f.finish();
+	}
+
+	// S5: as S4, but prompt reply is JSON-RPC error -> full F(X) while closing ignored without diagnostic (R8 #3).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s5", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.end(EndMode.cancelTurn);
+		assert(f.methods[$ - 1] == "session/cancel");
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"code":-32000,"message":"cancelled"}`, null, true);
+		assert(f.methods[$ - 1] == "session/close");
+
+		f.conn.feed(fullFailed("call-1"));
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+		assert(f.endings.length == 0);
+		f.finish();
+	}
+
+	// S6: as S4, but full F(X) arrives BEFORE the reply -> accepted as turn output with result only,
+	// not tagged as notification; then session closes normally.
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s6", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.end(EndMode.cancelTurn);
+		assert(f.methods[$ - 1] == "session/cancel");
+		f.conn.feed(bareFailed("call-1"));
+		f.conn.feed(fullFailed("call-1"));
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		auto res = resultsFor(f, "call-1");
+		assert(countCompletedFor(f, "call-1") == 1 && res.length == 2);
+		assert(res[$ - 1].turnActivity != TranslatedEvent.TurnActivity.notification);
+
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.methods[$ - 1] == "session/close");
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(f.endings.length == 0);
+		f.finish();
+	}
+
+	// S7: prompt A with daemon X ends with end_turn; idle interrupt() writes session/cancel;
+	// bare F(X) is normal lateToolCompletion (notification); full F(X) retires session (decision 1).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s7", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "daemon")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("daemon-1"));
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
+
+		f.session.interrupt();
+		assert(f.methods[$ - 1] == "session/cancel");
+		f.conn.feed(bareFailed("daemon-1"));
+		socketManager.loop();
+		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+		auto completed = f.published("item/completed");
+		auto res = resultsFor(f, "daemon-1");
+		assert(countCompletedFor(f, "daemon-1") == 1 && res.length == 1);
+		assert(completed[$ - 1].turnActivity == TranslatedEvent.TurnActivity.notification);
+		assert(res[0].turnActivity == TranslatedEvent.TurnActivity.notification);
+
+		f.conn.feed(fullFailed("daemon-1"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
+	}
+
+	// S8: prompt A with daemon X ends; prompt B; interrupt(); bare F(X) during B; reply;
+	// full F(X) retires session (R8 #1).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s8", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt-a")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("daemon-1"));
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
+
+		f.session.sendMessage([ContentBlock("text", "prompt-b")]).ignoreResult();
+		socketManager.loop();
+		f.session.interrupt();
+		f.conn.feed(bareFailed("daemon-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
+
+		f.conn.feed(fullFailed("daemon-1"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
+	}
+
+	// S9: prompt; X completes with output; interrupt(); reply cancelled; failed duplicate for X ->
+	// retired; X's only result is the original successful one with its output (R7).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s9", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-ok"));
+		f.conn.feed(fullCompleted("call-ok"));
+		f.session.interrupt();
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+
+		f.conn.feed(fullFailed("call-ok"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "call-ok") == 1);
+		auto res = resultsFor(f, "call-ok");
+		assert(res.length == 1);
+		auto orig = translatedEventAs!ItemResultEvent(res[0].translated);
+		assert(!orig.is_error && orig.content.json.indexOf("ok") >= 0);
+	}
+
+	// S10: prompt; X; interrupt(); full F(X); reply; bare F(X) -> retired;
+	// X still has exactly 1 item/result carrying the full output and exit code (R8 #2).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s10", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.interrupt();
+		f.conn.feed(fullFailed("call-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+
+		f.conn.feed(bareFailed("call-1"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "call-1") == 1);
+		auto res = resultsFor(f, "call-1");
+		assert(res.length == 1);
+		auto orig = translatedEventAs!ItemResultEvent(res[0].translated);
+		assert(orig.tool_result.json == `{"exitCode":-1}`);
+		assert(orig.content.json.indexOf("Command was terminated by signal or canceled.") >= 0);
+	}
+
+	// S11: S2's setup, but second turn settles BEFORE full F(X) arrives -> retired (expired).
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s11", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
+		f.session.interrupt();
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		socketManager.loop();
+		assert(f.methods[$ - 1] == "session/prompt");
+
+		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
+		socketManager.loop();
+		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+
+		f.conn.feed(fullFailed("call-1"));
+		assertRetired(f);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+	}
+
+	// S12: Unknown id, in_progress, completed for cancelledBare id, agent_message_chunk after cancel,
+	// and update after end_turn each trigger unsolicited protocolFailure without extra tool events.
+	struct RejectCase
+	{
+		bool cancelTurn;
+		string frame;
+	}
+	foreach (tc; [
+		RejectCase(true, fullFailed("unknown-id")),
+		RejectCase(true, sessionUpdateFrame(`{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}`)),
+		RejectCase(true, fullCompleted("call-1")),
+		RejectCase(true, sessionUpdateFrame(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unexpected"}}`)),
+		RejectCase(false, fullFailed("call-1")),
+	])
+	{
+		TestDir dir;
+		auto f = startSession("agy-7bb-s12", dir);
+		scope (exit) f.assertWritesComplete();
+
+		f.session.sendMessage([ContentBlock("text", "prompt")]).ignoreResult();
+		socketManager.loop();
+		f.conn.feed(toolStart("call-1"));
+		if (tc.cancelTurn)
+			f.session.interrupt();
+		f.conn.feed(bareFailed("call-1"));
+		f.reply(tc.cancelTurn
+			? `{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`
+			: `{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+
+		f.conn.feed(tc.frame);
+		assertRetired(f);
+		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+		assert(f.published("item/completed").length == 1 && f.published("item/result").length == 1);
 	}
 }

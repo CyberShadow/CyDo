@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   readdirSync,
   readFileSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
@@ -84,43 +86,328 @@ harnessTest(
     backendLogPath: stopLog,
   },
   async ({ client, agentType, backend }) => {
-    const gate = blockedCommand(backend.wsDir, "agy-stop");
+    const started = join(backend.wsDir, `agy-stop-${randomUUID()}.started`);
+    const releasePath = `${started}.release`;
+    const release = () => writeFileSync(releasePath, "");
+    // WaitMsBeforeAsync=500 backgrounds the command so agy keeps the turn open
+    // waiting on a background task. On session/cancel, agy 1.5.31's SIGKILL vs
+    // FinishTurnAfter race produces either (A) a single full failed update
+    // before stopReason "cancelled", or (B) a bare failed update before the
+    // reply followed by a fuller failed update after it (7bb). The D unittests
+    // in agy.d deterministically cover the B sequence; this native test verifies
+    // the real session survives Stop under either observed shape and rejects any
+    // other sequence.
+    const prompt =
+      `run command with timeout 500 ` +
+      `touch '${started}' && until test -f '${releasePath}'; do sleep 0.1; done`;
+    const runLogStart = existsSync(stopLog)
+      ? readFileSync(stopLog, "utf8").length
+      : 0;
     try {
-      const tid = await client.createTask(agentType, gate.prompt);
-      await waitForRunningCommand(client, tid);
-      await gate.waitForStart(client);
+      const tid = await client.createTask(agentType, prompt);
+      const runningTool = await waitForRunningCommand(client, tid);
+      await client.waitFor("agy-stop command starts", () =>
+        existsSync(started),
+      );
+      await client.waitFor("command backgrounds and model replies Done.", () =>
+        [...(client.tasks.get(tid)?.blocks.values() ?? [])].some(
+          (block) => block.type === "text" && block.text.includes("Done."),
+        ),
+      );
       const beforeStop = client.frames.length;
       const beforeCancel = readFileSync(stopLog, "utf8").length;
       client.interrupt(tid);
       const outbound = `[agy-${tid}] > `;
-      await client.waitFor("CyDo sends session/cancel to the worker", () =>
-        readFileSync(stopLog, "utf8")
-          .slice(beforeCancel)
+      const inbound = `[agy-${tid}] < `;
+      type RpcUpdate = {
+        sessionUpdate?: string;
+        toolCallId?: string;
+        status?: string;
+        rawOutput?: { exit_code?: number };
+        content?: unknown;
+      };
+      const parseRpcLines = (text: string, prefix: string) =>
+        text
           .split("\n")
           .slice(0, -1)
-          .filter((line) => line.includes(outbound))
-          .some((line) => {
-            const rpc: { method?: string } = JSON.parse(
-              line.slice(line.indexOf(outbound) + outbound.length),
-            );
-            return rpc.method === "session/cancel";
-          }),
+          .filter((line) => line.includes(prefix))
+          .map(
+            (line) =>
+              JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)) as {
+                id?: number | string;
+                method?: string;
+                result?: { stopReason?: string };
+                params?: {
+                  prompt?: { text?: string }[];
+                  update?: RpcUpdate;
+                };
+              },
+          );
+      const isTerminalForTool = (update: RpcUpdate | undefined) =>
+        update?.sessionUpdate === "tool_call_update" &&
+        update.toolCallId === runningTool.itemId &&
+        (update.status === "failed" || update.status === "completed");
+      const isBareFailed = (update: RpcUpdate | undefined) =>
+        update !== undefined &&
+        update.status === "failed" &&
+        update.rawOutput === undefined &&
+        update.content === undefined;
+      const isFullCancelFailed = (update: RpcUpdate | undefined) =>
+        update !== undefined &&
+        update.status === "failed" &&
+        update.rawOutput?.exit_code === -1 &&
+        !isBareFailed(update);
+      const summarizeUpdates = (updates: RpcUpdate[]) =>
+        updates
+          .map(
+            (u) =>
+              `${u.status}(bare=${isBareFailed(u)},exit=${u.rawOutput?.exit_code ?? "none"})`,
+          )
+          .join(", ") || "none";
+      const readCancelWindow = (logSlice: string) => {
+        const lines = logSlice.split("\n").slice(0, -1);
+        const cancelSentIdx = lines.findIndex(
+          (line) =>
+            line.includes(outbound) &&
+            (
+              JSON.parse(
+                line.slice(line.indexOf(outbound) + outbound.length),
+              ) as { method?: string }
+            ).method === "session/cancel",
+        );
+        if (cancelSentIdx < 0) return undefined;
+        const rpcsAfterCancel = parseRpcLines(
+          `${lines.slice(cancelSentIdx + 1).join("\n")}\n`,
+          inbound,
+        );
+        const cancelReplyIndex = rpcsAfterCancel.findIndex(
+          (rpc) => rpc.result?.stopReason === "cancelled",
+        );
+        if (cancelReplyIndex < 0) return undefined;
+        const extract = (slice: typeof rpcsAfterCancel) =>
+          slice
+            .filter(
+              (rpc) =>
+                rpc.method === "session/update" &&
+                isTerminalForTool(rpc.params?.update),
+            )
+            .map((rpc) => rpc.params!.update!);
+        return {
+          beforeReply: extract(rpcsAfterCancel.slice(0, cancelReplyIndex)),
+          afterReply: extract(rpcsAfterCancel.slice(cancelReplyIndex + 1)),
+        };
+      };
+      const isCancelResultFrame = (
+        frame: (typeof client.frames)[number],
+      ) =>
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "item/result" &&
+        frame.event.item_id === runningTool.itemId &&
+        frame.event.is_error === true &&
+        JSON.stringify(frame.event.content).includes(
+          "Command was terminated by signal or canceled.",
+        );
+      await client.waitFor("CyDo sends session/cancel to the worker", () =>
+        parseRpcLines(
+          readFileSync(stopLog, "utf8").slice(beforeCancel),
+          outbound,
+        ).some((rpc) => rpc.method === "session/cancel"),
       );
-      await client.waitFor("interrupted turn result", () =>
-        client.frames.slice(beforeStop).some(
+      const interrupted = await client.waitFor("interrupted turn result", () => {
+        const offset = client.frames
+          .slice(beforeStop)
+          .findIndex(
+            (frame) =>
+              "event" in frame &&
+              frame.tid === tid &&
+              frame.event.type === "turn/result" &&
+              frame.event.subtype === "interrupted",
+          );
+        return offset >= 0 ? { index: beforeStop + offset } : undefined;
+      });
+      await client.waitForTurnIdle(tid, (task) => task.alive);
+      await client.waitFor(
+        "client receives item/result with cancellation output",
+        () => client.frames.slice(beforeStop).some(isCancelResultFrame),
+      );
+      const cancelWindow = await client.waitFor(
+        "ACP log records cancelled reply and tool updates",
+        () => {
+          const w = readCancelWindow(
+            readFileSync(stopLog, "utf8").slice(beforeCancel),
+          );
+          if (!w) return undefined;
+          // In shape B (bare failed before reply), wait for the post-reply
+          // fuller update to be logged and delivered to the client.
+          if (w.beforeReply.length === 1 && isBareFailed(w.beforeReply[0])) {
+            if (w.afterReply.length === 0) return undefined;
+            if (!client.frames.slice(interrupted.index + 1).some(isCancelResultFrame)) {
+              return undefined;
+            }
+          }
+          return w;
+        },
+      );
+      assert.ok(cancelWindow);
+      const afterCancelSettle = client.frames.length;
+      const taskAfterLate = client.tasks.get(tid);
+      assert.ok(taskAfterLate, "task should exist after Stop");
+      assert.equal(
+        taskAfterLate.alive,
+        true,
+        "task should remain alive after Stop",
+      );
+      assert.equal(
+        taskAfterLate.isProcessing,
+        false,
+        "task should remain idle after Stop",
+      );
+      const postCancelFrames = client.frames.slice(
+        interrupted.index + 1,
+        afterCancelSettle,
+      );
+      assert.equal(
+        postCancelFrames.some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_updated" &&
+            frame.task.tid === tid &&
+            (frame.task.isProcessing || !frame.task.alive),
+        ),
+        false,
+        "post-cancel updates must not make the task busy or dead",
+      );
+      assert.equal(
+        postCancelFrames.some(
           (frame) =>
             "event" in frame &&
             frame.tid === tid &&
-            frame.event.type === "turn/result" &&
-            frame.event.subtype === "interrupted",
+            frame.event.type === "turn/working",
         ),
+        false,
+        "post-cancel updates must not emit turn/working",
       );
-      await client.waitForTurnIdle(tid, (task) => task.alive);
+      const finalTool = client
+        .toolBlocks(tid, "agy/run_command")
+        .find((block) => block.itemId === runningTool.itemId);
+      assert.ok(finalTool?.result, "cancelled command should have a result");
+      assert.equal(
+        finalTool.result.isError,
+        true,
+        "cancelled command result should be an error",
+      );
+      assert.deepEqual(finalTool.result.toolResult, { exitCode: -1 });
+      assert.ok(
+        JSON.stringify(finalTool.result.content).includes(
+          "Command was terminated by signal or canceled.",
+        ),
+        "cancelled command result should contain cancellation output",
+      );
       const reply = "Agy remains available after Stop";
       client.sendMessage(tid, `Please reply with "${reply}"`);
       await waitForReply(client, tid, reply);
+      const runLog = await client.waitFor(
+        "ACP log records follow-up session/prompt reply",
+        () => {
+          const text = readFileSync(stopLog, "utf8").slice(runLogStart);
+          const followUpReq = parseRpcLines(text, outbound).find(
+            (rpc) =>
+              rpc.method === "session/prompt" &&
+              rpc.params?.prompt?.some((block) => block.text?.includes(reply)),
+          );
+          if (followUpReq?.id === undefined) return false;
+          const replied = parseRpcLines(text, inbound).some(
+            (rpc) =>
+              rpc.id === followUpReq.id &&
+              rpc.result?.stopReason === "end_turn",
+          );
+          return replied ? text : false;
+        },
+      );
+      const finalWindow = readCancelWindow(
+        runLog.slice(beforeCancel - runLogStart),
+      );
+      assert.ok(
+        finalWindow,
+        "final synchronized log should contain session/cancel and cancelled reply",
+      );
+      let wireShape: "A" | "B";
+      if (
+        finalWindow.beforeReply.length === 1 &&
+        isFullCancelFailed(finalWindow.beforeReply[0]) &&
+        finalWindow.afterReply.length === 0
+      ) {
+        wireShape = "A";
+      } else if (
+        finalWindow.beforeReply.length === 1 &&
+        isBareFailed(finalWindow.beforeReply[0]) &&
+        finalWindow.afterReply.length === 1 &&
+        isFullCancelFailed(finalWindow.afterReply[0])
+      ) {
+        wireShape = "B";
+      } else {
+        assert.fail(
+          `unexpected ACP tool_call_update sequence for ${runningTool.itemId}: ` +
+            `beforeReply=[${summarizeUpdates(finalWindow.beforeReply)}], ` +
+            `afterReply=[${summarizeUpdates(finalWindow.afterReply)}]`,
+        );
+      }
+      console.log(
+        `[agy-stop] observed wire shape ${wireShape} for ${runningTool.itemId}`,
+      );
+      const completedCount = client.frames.filter(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "item/completed" &&
+          frame.event.item_id === runningTool.itemId,
+      ).length;
+      assert.equal(
+        completedCount,
+        1,
+        "cancelled command should emit exactly one item/completed",
+      );
+      assert.equal(
+        runLog.includes("Session ending"),
+        false,
+        "stop log should not record Session ending",
+      );
+      assert.equal(
+        runLog.includes("without a CyDo prompt"),
+        false,
+        "stop log should not record unsolicited output",
+      );
+      const initCount = parseRpcLines(runLog, outbound).filter(
+        (rpc) => rpc.method === "initialize",
+      ).length;
+      assert.equal(
+        initCount,
+        1,
+        "worker should initialize once without respawning after Stop",
+      );
+      const postStopTypes = client.frames
+        .slice(beforeStop)
+        .flatMap((frame) =>
+          "event" in frame && frame.tid === tid ? [frame.event.type] : [],
+        );
+      assert.equal(
+        postStopTypes.includes("process/exit"),
+        false,
+        "worker should not exit after Stop",
+      );
+      assert.equal(
+        postStopTypes.includes("session/init"),
+        false,
+        "worker should not re-initialize after Stop",
+      );
+      assert.equal(
+        postStopTypes.includes("cydo/task_diagnostic"),
+        false,
+        "Stop should not emit a task diagnostic",
+      );
     } finally {
-      gate.release();
+      release();
     }
   },
 );
