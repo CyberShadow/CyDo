@@ -11,6 +11,9 @@ Read this before changing anything visible in the web UI.
 - Do not add a new visual style or UX pattern. If nothing existing fits,
   change the existing pattern for every place that uses it, so the app
   stays consistent, and ask the owner before doing so.
+- Build design options and mock-ups from the same existing patterns. Do not
+  propose a new visual pattern unless it solves a significant problem that no
+  existing pattern can, and name that problem.
 - Follow existing UX patterns: confirmations, inline actions, menus and
   keyboard handling should behave like their counterparts elsewhere.
 - Modifiers on a shared class may adjust size and placement only (padding,
