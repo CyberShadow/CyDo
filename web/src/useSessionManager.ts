@@ -114,6 +114,7 @@ import {
   loadingView,
   placeOptimisticAfterHistory,
   seedRetainedTask,
+  stashInvalidatedBy,
   stashOf,
   type StashedHistory,
 } from "./historyReplayReset";
@@ -3471,7 +3472,6 @@ export function useTaskManager(
         connectionEpochRef.current++;
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
-        buffer = [];
         deletedHistoryRequestsRef.current.clear();
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
@@ -3484,6 +3484,14 @@ export function useTaskManager(
           const stash = stashOf(task);
           if (stash) stashedHistoryRef.current.set(task.tid, stash);
         }
+        // Buffered frames are dropped with the closed epoch, but their stash
+        // invalidations still apply because the reconnect stash crosses epochs.
+        for (const item of buffer) {
+          if (item.kind !== "control") continue;
+          const tid = stashInvalidatedBy(item.msg);
+          if (tid !== undefined) stashedHistoryRef.current.delete(tid);
+        }
+        buffer = [];
         clearTasks();
         tidToUuid.clear();
         ordinaryDraftStore.clear();

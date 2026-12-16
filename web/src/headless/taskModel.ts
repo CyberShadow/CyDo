@@ -1,5 +1,6 @@
 import {
   seedRetainedTask,
+  stashInvalidatedBy,
   stashOf,
   type StashedHistory,
 } from "../historyReplayReset";
@@ -137,6 +138,9 @@ export class TaskModel {
   }
 
   applyControl(msg: ControlMessage) {
+    const invalidatedTid = stashInvalidatedBy(msg);
+    if (invalidatedTid !== undefined)
+      this.stashedHistory.delete(invalidatedTid);
     switch (msg.type) {
       case "tasks_list":
         msg.tasks.forEach((entry) => {

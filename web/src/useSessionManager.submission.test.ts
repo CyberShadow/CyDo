@@ -1606,6 +1606,122 @@ describe("submission acknowledgement routing", () => {
     expect(reconnected.tasksLoaded).toBe(true);
   });
 
+  describe.each([false, true])(
+    "listed task reconnect stash across disconnect (flushBeforeClose = %s)",
+    (flushBeforeClose) => {
+      async function seedAdoptedTask(tid: number, settleResume = false) {
+        testState.hidden = false;
+        await renderManager();
+        const connection = testState.connection!;
+        const receive = connection.onControlMessage!;
+        await act(() => {
+          connection.onStatusChange?.("connected");
+          receive(serverStatus());
+          receive(tasksList([activeSnapshot(1), activeSnapshot(tid)]));
+        });
+        await flushAnimationFrames();
+        const beforeUuid = manager!.getByTid(tid)!.uuid;
+        await act(() => {
+          manager!.send(beforeUuid, "Seed history");
+        });
+        replyWithEmptyHistory(connection, tid);
+        await flushAnimationFrames();
+        const checkpoint = manager!.getByTid(tid)!.historyCheckpoint!;
+        testState.outboxEntries = [];
+
+        await act(() => {
+          connection.onStatusChange?.("disconnected");
+          connection.onStatusChange?.("connected");
+        });
+        connection.requestHistory.mockClear();
+        await act(() => {
+          receive(serverStatus());
+          receive(tasksList([activeSnapshot(1), activeSnapshot(tid)]));
+        });
+        await flushAnimationFrames();
+        expect(manager!.getByTid(tid)?.uuid).toBe(beforeUuid);
+        expect(manager!.getByTid(tid)?.resume?.phase).toBe("awaiting");
+
+        if (settleResume) {
+          replyWithEmptyHistory(connection, tid);
+          await flushAnimationFrames();
+          expect(manager!.getByTid(tid)?.historyCheckpoint).toBeDefined();
+          expect(manager!.getByTid(tid)?.resume).toBeUndefined();
+        }
+        return { connection, receive, beforeUuid, checkpoint };
+      }
+
+      async function closeAndReconnect(
+        connection: NonNullable<typeof testState.connection>,
+        receive: (frame: ControlMessage) => void,
+        frame?: ControlMessage,
+      ) {
+        if (frame) {
+          await act(() => {
+            receive(frame);
+          });
+          if (flushBeforeClose) await flushAnimationFrames();
+        }
+        // The real Connection changes status before calling onStatusChange.
+        connection.requestHistory.mockReturnValue(false);
+        await act(() => connection.onStatusChange?.("disconnected"));
+        connection.requestHistory.mockReturnValue(true);
+        connection.requestHistory.mockClear();
+        await act(() => {
+          connection.onStatusChange?.("connected");
+          receive(serverStatus());
+          receive(tasksList([activeSnapshot(1), activeSnapshot(2)]));
+        });
+        await flushAnimationFrames();
+      }
+
+      it.each([false, true])(
+        "drops the stash on task_reload (settleResume = %s)",
+        async (settleResume) => {
+          const { connection, receive } = await seedAdoptedTask(
+            2,
+            settleResume,
+          );
+
+          await closeAndReconnect(connection, receive, {
+            type: "task_reload",
+            tid: 2,
+            reason: "exit",
+          });
+
+          expect(connection.requestHistory.mock.calls).toEqual([]);
+          expect(manager!.getByTid(2)?.resume).toBeUndefined();
+        },
+      );
+
+      it("drops the stash on task_deleted", async () => {
+        const { connection, receive, beforeUuid } = await seedAdoptedTask(2);
+
+        await closeAndReconnect(connection, receive, {
+          type: "task_deleted",
+          tid: 2,
+        });
+
+        expect(manager!.getByTid(2)?.uuid).not.toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.resume).toBeUndefined();
+        expect(connection.requestHistory).not.toHaveBeenCalled();
+      });
+
+      it("preserves the stash when no invalidation arrives before close", async () => {
+        const { connection, receive, beforeUuid, checkpoint } =
+          await seedAdoptedTask(2);
+
+        await closeAndReconnect(connection, receive);
+
+        expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.resume?.phase).toBe("awaiting");
+        expect(connection.requestHistory.mock.calls).toEqual([
+          [2, "", expect.any(Number), 0, checkpoint],
+        ]);
+      });
+    },
+  );
+
   it("defers outbox reconciliation until a terminal packet proves the task set", async () => {
     await renderManager();
     const connection = testState.connection!;

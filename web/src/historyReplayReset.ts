@@ -1,6 +1,10 @@
 import { fieldsOfClass, type FieldsOf } from "./taskStateFields";
 import { permissionAwaitingAgent } from "./permissionHandoff";
-import type { TaskHistoryStartMessage, TaskReloadMessage } from "./protocol";
+import type {
+  ControlMessage,
+  TaskHistoryStartMessage,
+  TaskReloadMessage,
+} from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
 import {
@@ -287,6 +291,12 @@ function carryHistoryState(task: TaskState) {
   return Object.fromEntries(
     carriedFields.map((field) => [field, task[field]]),
   ) as HistoryFields<"carried">;
+}
+
+export function stashInvalidatedBy(msg: ControlMessage): number | undefined {
+  return msg.type === "task_reload" || msg.type === "task_deleted"
+    ? msg.tid
+    : undefined;
 }
 
 export function stashOf(task: TaskState): StashedHistory | undefined {

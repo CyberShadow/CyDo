@@ -741,3 +741,62 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
     }).toThrow(/duplicate user receipt/i);
   }
 });
+
+// TaskModel applies frames synchronously with no rAF buffer, so the browser's
+// before-rAF and after-rAF disconnect orderings collapse into one.
+describe("TaskModel stashed history for an adopted task", () => {
+  function adoptStashedTask(tid: number) {
+    const initial = new TaskModel();
+    initial.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid, title: "Before reconnect" })],
+    });
+    initial.requestHistory(tid, "replace");
+    initial.applyControl({
+      type: "task_history_start",
+      outline: [],
+      tid,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
+    });
+    initial.applyEvent(tid, userMessage("Saved prompt"), 0, undefined, {
+      base: null,
+    });
+    initial.applyControl({ type: "task_history_end", tid });
+    const stashed = initial.stashHistory();
+    const original = stashed.get(tid)!;
+    const model = new TaskModel(stashed);
+    model.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid, title: "Adopted row" })],
+    });
+    return { model, original };
+  }
+
+  it("drops the stash on task_reload", () => {
+    const { model } = adoptStashedTask(2);
+    model.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
+    expect(model.stashHistory().has(2)).toBe(false);
+  });
+
+  it("drops the stash on task_deleted", () => {
+    const { model } = adoptStashedTask(2);
+    model.applyControl({ type: "task_deleted", tid: 2 });
+    expect(model.stashHistory().has(2)).toBe(false);
+  });
+
+  it("preserves uuid and checkpoint across stashHistory without invalidation", () => {
+    const { model, original } = adoptStashedTask(2);
+    const restashed = model.stashHistory().get(2);
+    expect(restashed?.carried.uuid).toBe(original.carried.uuid);
+    expect(restashed?.history.historyCheckpoint).toEqual(
+      original.history.historyCheckpoint,
+    );
+  });
+});
