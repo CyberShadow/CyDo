@@ -3988,6 +3988,15 @@ dialog.modal::backdrop {
   color: var(--text-dim);
 }
 
+.todo-item > .todo-status.todo-skipped,
+.todo-item > .todo-status.todo-skipped + .todo-content {
+  color: var(--text-dim);
+}
+
+.todo-item > .todo-status.todo-failed {
+  color: var(--error);
+}
+
 /* AskUserQuestion */
 .ask-question {
   margin-top: 4px;

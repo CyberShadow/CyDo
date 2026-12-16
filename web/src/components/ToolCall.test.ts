@@ -35,10 +35,16 @@ import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
+import { isAskBlock, readAskUserQuestion } from "../askUserQuestion";
 import { getCydoTaskResultItems } from "../toolResultFields";
 import type { AskData, AskQuestionData } from "../generated/protocol";
 import type { AskUserQuestionAnswer } from "../protocol";
-import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
+import {
+  makeTaskState,
+  type Block,
+  type ItemEnrichment,
+  type ToolResult,
+} from "../types";
 import {
   actPoll,
   actStep,
@@ -534,6 +540,7 @@ describe("tool input views", () => {
             ".filechange-change .tool-input-field:has(> .field-label)",
           "edits.0": ".pi-edit",
           "todos.0": ".todo-list > div:has(> .todo-item)",
+          "steps.0": ".todo-list > div:has(> .todo-item)",
           "questions.0": ".ask-question",
           "questions.0.options.0": ".ask-question .ask-option",
           "tasks.0": ".cydo-task-spec",
@@ -3410,6 +3417,510 @@ describe("claude/TaskGet result rendering", () => {
     };
     const html = renderClaudeToolInput("TaskGet", { taskId: "5" }, result);
     expect(html).not.toContain("todo-item");
+  });
+});
+
+describe("Antigravity native tool views", () => {
+  const roots = ownedRoots();
+  const agyTools = [
+    "update_steps",
+    "ask_question",
+    "invoke_subagent",
+    "send_message",
+    "manage_task",
+    "manage_subagents",
+    "schedule",
+    "generate_image",
+    "define_subagent",
+  ] as const;
+
+  const expandedResultTools = new Set(["invoke_subagent", "generate_image"]);
+
+  function renderTool(
+    name: string,
+    input: Record<string, unknown> = toolInputFixtures[`agy/${name}`]!.sample,
+    result?: ToolResult,
+  ) {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      h(ToolCall, {
+        name,
+        driver: "agy",
+        toolUseId: "agy-tool",
+        input,
+        result,
+      }),
+    );
+    return root;
+  }
+
+  function subtitleTags(root: Element): string[] {
+    return Array.from(root.querySelectorAll(".tool-subtitle-tag")).map(
+      (el) => el.textContent,
+    );
+  }
+
+  function subtitleTexts(root: Element): string[] {
+    return Array.from(root.querySelectorAll(".tool-subtitle")).map(
+      (el) => el.textContent,
+    );
+  }
+
+  it("renders all five step statuses and preserves TodoWrite markup", () => {
+    const statuses = [
+      { status: "pending", css: "pending", glyph: "○" },
+      { status: "in_progress", css: "in_progress", glyph: "▶" },
+      { status: "done", css: "completed", glyph: "✓" },
+      { status: "skipped", css: "skipped", glyph: "–" },
+      { status: "failed", css: "failed", glyph: "✗" },
+    ];
+    const root = renderTool("update_steps", {
+      steps: statuses.map(({ status }) => ({ title: status, status })),
+    });
+    const items = root.querySelectorAll(".todo-list > div > .todo-item");
+    expect(items).toHaveLength(5);
+    statuses.forEach(({ status, css, glyph }, i) => {
+      expect(items[i]?.classList.contains(`todo-${css}`)).toBe(true);
+      expect(
+        items[i]?.querySelector(`.todo-status.todo-${css}`)?.textContent,
+      ).toBe(glyph);
+      expect(items[i]?.querySelector(".todo-content")?.textContent).toBe(
+        status,
+      );
+    });
+
+    const todoRoot = document.createElement("div");
+    todoRoot.innerHTML = renderToString(
+      h(ToolCall, {
+        name: "TodoWrite",
+        driver: "claude",
+        toolUseId: "claude-todo",
+        input: {
+          todos: [
+            { content: "One", status: "pending" },
+            { content: "Two", status: "in_progress" },
+            { content: "Three", status: "completed" },
+          ],
+        },
+      }),
+    );
+    const todoItems = todoRoot.querySelectorAll(
+      ".todo-list > div > .todo-item",
+    );
+    expect(todoItems).toHaveLength(3);
+    expect(
+      Array.from(todoItems).map((el) => ({
+        cls: el.className,
+        glyph: el.querySelector(".todo-status")?.textContent,
+        content: el.querySelector(".todo-content")?.textContent,
+      })),
+    ).toEqual([
+      { cls: "todo-item todo-pending", glyph: "○", content: "One" },
+      { cls: "todo-item todo-in_progress", glyph: "▶", content: "Two" },
+      { cls: "todo-item todo-completed", glyph: "✓", content: "Three" },
+    ]);
+  });
+
+  it("renders single-select ask_question without multi-hint or subtitle", () => {
+    const root = renderTool("ask_question", {
+      questions: [
+        {
+          question: "Pick one",
+          options: ["Alpha", "Beta"],
+        },
+      ],
+    });
+    expect(root.querySelectorAll(".ask-question")).toHaveLength(1);
+    expect(
+      Array.from(root.querySelectorAll(".ask-option-label")).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["Alpha", "Beta"]);
+    expect(root.querySelector(".ask-multi-hint")).toBeNull();
+    expect(subtitleTexts(root)).toEqual([]);
+  });
+
+  it("renders multi-question ask_question with count subtitle and scoped multi-hint", () => {
+    const root = renderTool("ask_question", {
+      questions: [
+        {
+          question: "First question",
+          options: ["One", "Two"],
+        },
+        {
+          question: "Second question",
+          options: ["Red", "Blue"],
+          is_multi_select: true,
+        },
+      ],
+    });
+    expect(subtitleTexts(root)).toEqual(["2 questions"]);
+    const questions = root.querySelectorAll(".ask-question");
+    expect(questions).toHaveLength(2);
+    expect(questions[0]?.querySelector(".ask-multi-hint")).toBeNull();
+    expect(questions[1]?.querySelector(".ask-multi-hint")?.textContent).toBe(
+      "Multiple selections allowed",
+    );
+  });
+
+  it("scopes skipped and failed todo styles to step glyphs, not Claude task fallbacks", () => {
+    const root = roots.create();
+    const stylesheet = document.createElement("style");
+    stylesheet.textContent = styles.replace(/^@import .*;$/gm, "");
+    root.appendChild(stylesheet);
+
+    const agyBox = document.createElement("div");
+    agyBox.innerHTML = renderToString(
+      h(ToolCall, {
+        name: "update_steps",
+        driver: "agy",
+        toolUseId: "agy-steps",
+        input: {
+          steps: [
+            { title: "Skipped step", status: "skipped" },
+            { title: "Failed step", status: "failed" },
+          ],
+        },
+      }),
+    );
+    const claudeBox = document.createElement("div");
+    claudeBox.innerHTML = renderToString(
+      h(ToolCall, {
+        name: "TaskList",
+        driver: "claude",
+        toolUseId: "claude-tasks",
+        input: {},
+        result: {
+          toolUseId: "claude-tasks",
+          content: "",
+          isError: false,
+          toolResult: {
+            tasks: [
+              { id: "1", subject: "Claude skipped", status: "skipped" },
+              { id: "2", subject: "Claude failed", status: "failed" },
+              {
+                id: "3",
+                subject: "Claude injected skipped",
+                status: "skipped todo-status",
+              },
+              {
+                id: "4",
+                subject: "Claude injected failed",
+                status: "failed todo-status",
+              },
+            ],
+          },
+        },
+      }),
+    );
+    root.append(agyBox, claudeBox);
+
+    expect(
+      getComputedStyle(agyBox.querySelector(".todo-status.todo-failed")!).color,
+    ).toBe("var(--error)");
+    expect(
+      getComputedStyle(agyBox.querySelector(".todo-status.todo-skipped")!)
+        .color,
+    ).toBe("var(--text-dim)");
+    expect(
+      getComputedStyle(
+        agyBox.querySelector(".todo-status.todo-skipped + .todo-content")!,
+      ).color,
+    ).toBe("var(--text-dim)");
+
+    const claudeRows = Array.from(claudeBox.querySelectorAll(".todo-item"));
+    expect(claudeRows).toHaveLength(4);
+    for (const row of claudeRows) {
+      expect(getComputedStyle(row).color).not.toBe("var(--error)");
+      expect(getComputedStyle(row).color).not.toBe("var(--text-dim)");
+      expect(
+        getComputedStyle(row.querySelector(".todo-status")!).color,
+      ).not.toBe("var(--error)");
+      expect(
+        getComputedStyle(row.querySelector(".todo-status")!).color,
+      ).not.toBe("var(--text-dim)");
+      expect(
+        getComputedStyle(row.querySelector(".todo-content")!).color,
+      ).not.toBe("var(--text-dim)");
+    }
+  });
+
+  it("shows a read-only question before any result arrives and stays out of isAskBlock", () => {
+    const root = renderTool("ask_question");
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      root.querySelector(".ask-question .ask-option-label")?.textContent,
+    ).toBe("Sample blue");
+    const agyBlock: Block = {
+      type: "tool_use",
+      itemId: "agy-ask",
+      text: "",
+      name: "ask_question",
+      driver: "agy",
+      input: toolInputFixtures["agy/ask_question"]!.sample,
+      completed: false,
+      creationOrder: 0,
+    };
+    expect(isAskBlock(agyBlock)).toBe(false);
+    expect(readAskUserQuestion(agyBlock)).toBeUndefined();
+  });
+
+  it("renders invoke_subagent optional tags and keeps default workspace generic", () => {
+    const minimal = renderTool("invoke_subagent", {
+      TypeName: "research",
+      Role: "Codebase Researcher",
+      Prompt: "Inspect the module",
+    });
+    expect(subtitleTags(minimal)).toEqual(["research"]);
+    expect(subtitleTexts(minimal)).toEqual(["Codebase Researcher"]);
+
+    const withOptions = renderTool("invoke_subagent", {
+      TypeName: "research",
+      Role: "Codebase Researcher",
+      Prompt: "Inspect the module",
+      Workspace: "share",
+      Model: "pro",
+    });
+    expect(subtitleTags(withOptions)).toEqual([
+      "research",
+      "share workspace",
+      "model pro",
+    ]);
+    expect(subtitleTexts(withOptions)).toEqual(["Codebase Researcher"]);
+
+    const inheritWs = renderTool("invoke_subagent", {
+      TypeName: "research",
+      Role: "Codebase Researcher",
+      Prompt: "Inspect the module",
+      Workspace: "inherit",
+    });
+    expect(subtitleTags(inheritWs)).toEqual(["research"]);
+    const genericRows = Array.from(
+      inheritWs.querySelectorAll(".tool-input-field"),
+    ).map((el) => el.textContent.trim());
+    expect(genericRows).toContain("Workspace: inherit");
+  });
+
+  it("renders send_message recipient in subtitle and message in body", () => {
+    const root = renderTool("send_message", {
+      Recipient: "worker-1",
+      Message: "Please run the checks",
+    });
+    expect(subtitleTexts(root)).toEqual([" → worker-1"]);
+    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "Please run the checks",
+    );
+  });
+
+  it("renders all four manage_task actions with data-dependent expansion", () => {
+    const list = renderTool("manage_task", { Action: "list" });
+    expect(subtitleTags(list)).toEqual(["list"]);
+    expect(subtitleTexts(list)).toEqual([]);
+    expect(
+      list.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(list.querySelector("pre.write-content")).toBeNull();
+
+    for (const action of ["status", "kill"] as const) {
+      const collapsed = renderTool("manage_task", {
+        Action: action,
+        TaskId: "sample-conv/task-1",
+      });
+      expect(subtitleTags(collapsed)).toEqual([action]);
+      expect(subtitleTexts(collapsed)).toEqual(["sample-conv/task-1"]);
+      expect(
+        collapsed.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+      ).toBe("false");
+      expect(collapsed.querySelector("pre.write-content")).toBeNull();
+    }
+
+    const expanded = renderTool("manage_task");
+    expect(subtitleTags(expanded)).toEqual(["send_input"]);
+    expect(subtitleTexts(expanded)).toEqual(["sample-conv/task-1"]);
+    expect(
+      expanded.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(expanded.querySelector("pre.write-content")?.textContent).toBe(
+      "sample input\n",
+    );
+  });
+
+  it("renders all three manage_subagents actions collapsed by default", () => {
+    for (const action of ["list", "kill_all"] as const) {
+      const root = renderTool("manage_subagents", { Action: action });
+      expect(subtitleTags(root)).toEqual([action]);
+      expect(subtitleTexts(root)).toEqual([]);
+      expect(
+        root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+      ).toBe("false");
+    }
+
+    const kill = renderTool("manage_subagents", {
+      Action: "kill",
+      ConversationIds: ["conv-1", "conv-2"],
+      extra: "body sentinel",
+    });
+    expect(subtitleTags(kill)).toEqual(["kill"]);
+    expect(subtitleTexts(kill)).toEqual(["conv-1, conv-2"]);
+    expect(
+      kill.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(kill.textContent).not.toContain("body sentinel");
+  });
+
+  it("renders schedule timer, cron, and default TimerCondition", () => {
+    const timer = renderTool("schedule", {
+      Prompt: "Check build",
+      DurationSeconds: 60,
+      TimerCondition: "any",
+    });
+    expect(subtitleTags(timer)).toEqual(["60s", "cancel on any"]);
+    expect(timer.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "Check build",
+    );
+
+    const cron = renderTool("schedule", {
+      Prompt: "Poll status",
+      CronExpression: "*/5 * * * *",
+      MaxIterations: 3,
+      IsDaemon: true,
+      ExactTiming: true,
+    });
+    expect(subtitleTexts(cron)).toEqual(["*/5 * * * *"]);
+    expect(subtitleTags(cron)).toEqual(["max 3", "daemon", "exact"]);
+
+    const neverCond = renderTool("schedule", {
+      Prompt: "Wait silently",
+      DurationSeconds: 30,
+      TimerCondition: "never",
+    });
+    expect(subtitleTags(neverCond)).toEqual(["30s"]);
+    const genericRows = Array.from(
+      neverCond.querySelectorAll(".tool-input-field"),
+    ).map((el) => el.textContent.trim());
+    expect(genericRows).toContain("TimerCondition: never");
+  });
+
+  it("renders generate_image with and without optional fields and default ratio", () => {
+    const minimal = renderTool("generate_image", {
+      Prompt: "A geometric icon",
+      ImageName: "icon",
+    });
+    expect(subtitleTexts(minimal)).toEqual(["icon"]);
+    expect(subtitleTags(minimal)).toEqual([]);
+    expect(minimal.querySelectorAll(".tool-input-field")).toHaveLength(0);
+
+    const full = renderTool("generate_image", {
+      Prompt: "A landscape",
+      ImageName: "hero",
+      ImagePaths: ["/tmp/ref-a.png", "/tmp/ref-b.png"],
+      AspectRatio: "16:9",
+    });
+    expect(subtitleTexts(full)).toEqual(["hero"]);
+    expect(subtitleTags(full)).toEqual(["16:9"]);
+    const pathWraps = full.querySelectorAll(
+      ".tool-input-field .tool-path-wrap",
+    );
+    expect(pathWraps).toHaveLength(2);
+    expect(
+      Array.from(pathWraps).map(
+        (el) => el.querySelector(".tool-subtitle-path")?.textContent,
+      ),
+    ).toEqual(["/tmp/ref-a.png", "/tmp/ref-b.png"]);
+
+    const defaultRatio = renderTool("generate_image", {
+      Prompt: "A square icon",
+      ImageName: "square",
+      AspectRatio: "1:1",
+    });
+    expect(subtitleTags(defaultRatio)).toEqual([]);
+    const genericRows = Array.from(
+      defaultRatio.querySelectorAll(".tool-input-field"),
+    ).map((el) => el.textContent.trim());
+    expect(genericRows).toContain("AspectRatio: 1:1");
+  });
+
+  it("renders define_subagent collapsed with flag tags and reveals system prompt on expand", async () => {
+    const input = toolInputFixtures["agy/define_subagent"]!.sample;
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "define_subagent",
+        driver: "agy",
+        toolUseId: "agy-define",
+        input,
+      }),
+      root,
+    );
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(subtitleTags(root)).toEqual([
+      "sample-agent",
+      "write",
+      "MCP",
+      "subagents",
+    ]);
+    expect(subtitleTexts(root)).toEqual(["Sample description"]);
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+
+    await act(() => {
+      header.click();
+    });
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "Sample system prompt",
+    );
+  });
+
+  describe.each(agyTools)("result visibility for agy/%s", (name) => {
+    it("omits the result drawer for an empty success", () => {
+      const root = renderTool(name, undefined, {
+        toolUseId: "agy-tool",
+        content: "",
+        isError: false,
+      });
+      expect(root.querySelector('[data-testid="tool-result"]')).toBeNull();
+      expect(root.firstElementChild?.classList.contains("tool-error")).toBe(
+        false,
+      );
+    });
+
+    it("marks the tool as failed and opens the error result", () => {
+      const content = 'recipient "x" not found';
+      const root = renderTool(name, undefined, {
+        toolUseId: "agy-tool",
+        content,
+        isError: true,
+      });
+      expect(root.firstElementChild?.classList.contains("tool-error")).toBe(
+        true,
+      );
+      expect(
+        root.querySelector('[data-testid="tool-result"] .tool-result-container')
+          ?.textContent,
+      ).toContain(content);
+    });
+
+    it("applies default result expansion for a non-empty success", () => {
+      const root = renderTool(name, undefined, {
+        toolUseId: "agy-tool",
+        content: "ok",
+        isError: false,
+      });
+      const resultSection = root.querySelector('[data-testid="tool-result"]');
+      expect(resultSection).not.toBeNull();
+      const container = resultSection?.querySelector(".tool-result-container");
+      if (expandedResultTools.has(name)) {
+        expect(container?.textContent).toContain("ok");
+      } else {
+        expect(
+          resultSection?.querySelector(".tool-result-header")?.textContent,
+        ).toContain("▶ Result");
+        expect(container).toBeNull();
+      }
+    });
   });
 });
 

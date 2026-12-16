@@ -478,6 +478,117 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     driver: "agy",
     sample: { query: "sample search query" },
   },
+  "agy/update_steps": {
+    name: "update_steps",
+    driver: "agy",
+    sample: { steps: [{ title: "Sample step", status: "failed" }] },
+    nested: ["steps.0"],
+    derived: {
+      "steps.0.status": (value) =>
+        value === "failed"
+          ? { selector: ".todo-status.todo-failed", text: "✗" }
+          : undefined,
+    },
+  },
+  "agy/ask_question": {
+    name: "ask_question",
+    driver: "agy",
+    sample: {
+      questions: [
+        {
+          question: "Which sample color?",
+          options: ["Sample blue", "Sample red"],
+          is_multi_select: true,
+        },
+      ],
+    },
+    nested: ["questions.0"],
+    derived: {
+      "questions.0.is_multi_select": (value) =>
+        value === true
+          ? { selector: ".ask-multi-hint", text: "Multiple selections allowed" }
+          : undefined,
+    },
+  },
+  "agy/invoke_subagent": {
+    name: "invoke_subagent",
+    driver: "agy",
+    sample: {
+      TypeName: "research",
+      Role: "Sample Researcher",
+      Prompt: "Sample subagent prompt",
+      Workspace: "branch",
+      Model: "flash",
+    },
+  },
+  "agy/send_message": {
+    name: "send_message",
+    driver: "agy",
+    sample: { Recipient: "sample-conversation-id", Message: "Sample message" },
+  },
+  "agy/manage_task": {
+    name: "manage_task",
+    driver: "agy",
+    sample: {
+      Action: "send_input",
+      TaskId: "sample-conv/task-1",
+      Input: "sample input\n",
+    },
+    derived: { Input: preview },
+  },
+  "agy/manage_subagents": {
+    name: "manage_subagents",
+    driver: "agy",
+    sample: { Action: "kill", ConversationIds: ["sample-conversation-id"] },
+  },
+  "agy/schedule": {
+    name: "schedule",
+    driver: "agy",
+    sample: {
+      Prompt: "Sample timer prompt",
+      DurationSeconds: 60,
+      CronExpression: "*/5 * * * *",
+      MaxIterations: 3,
+      TimerCondition: "any",
+      IsDaemon: true,
+      ExactTiming: true,
+    },
+    derived: {
+      DurationSeconds: (value) =>
+        typeof value === "number" ? tag(`${value}s`) : undefined,
+      MaxIterations: (value) =>
+        typeof value === "number" ? tag(`max ${value}`) : undefined,
+      IsDaemon: matchingTag(true, "daemon"),
+      ExactTiming: matchingTag(true, "exact"),
+    },
+  },
+  "agy/generate_image": {
+    name: "generate_image",
+    driver: "agy",
+    sample: {
+      Prompt: "Sample image prompt",
+      ImageName: "sample-image",
+      ImagePaths: ["/sample/ref.png"],
+      AspectRatio: "16:9",
+    },
+  },
+  "agy/define_subagent": {
+    name: "define_subagent",
+    driver: "agy",
+    sample: {
+      Name: "sample-agent",
+      Description: "Sample description",
+      SystemPrompt: "Sample system prompt",
+      EnableWriteTools: true,
+      EnableMCPTools: true,
+      EnableSubagentTools: true,
+    },
+    derived: {
+      EnableWriteTools: matchingTag(true, "write"),
+      EnableMCPTools: matchingTag(true, "MCP"),
+      EnableSubagentTools: matchingTag(true, "subagents"),
+    },
+  },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
   "cydo:UnsandboxedCommand": {
     name: "UnsandboxedCommand",

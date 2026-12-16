@@ -647,13 +647,17 @@ function ReadResult({
 const taskStatus = oneOf("pending", "in_progress", "completed");
 type TaskStatus = NonNullable<ReturnType<typeof taskStatus>>;
 
-const TASK_STATUS_GLYPH: Record<TaskStatus, string> = {
+type TodoStatus = TaskStatus | "skipped" | "failed";
+
+const TASK_STATUS_GLYPH: Record<TodoStatus, string> = {
   completed: "\u2713",
   in_progress: "\u25B6",
   pending: "\u25CB",
+  skipped: "\u2013",
+  failed: "\u2717",
 };
 
-function renderTaskStatusGlyph(status: TaskStatus): h.JSX.Element {
+function renderTaskStatusGlyph(status: TodoStatus): h.JSX.Element {
   return (
     <span class={`todo-status todo-${status}`}>
       {TASK_STATUS_GLYPH[status]}
@@ -1518,24 +1522,31 @@ const decodeTodo = object((fields) => {
   return { content, status };
 });
 
+function renderTodoList(
+  items: {
+    content: string;
+    status: TodoStatus | undefined;
+    rest: Record<string, unknown>;
+  }[],
+) {
+  return (
+    <div class="todo-list">
+      {items.map(({ status, content, rest }, i) => (
+        <div key={i}>
+          <div class={status ? `todo-item todo-${status}` : "todo-item"}>
+            {status && renderTaskStatusGlyph(status)}
+            <span class="todo-content">{content}</span>
+          </div>
+          {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const todoView: ToolInputView = (fields) => {
   const todos = fields.take("todos", arrayOf(decodeTodo, { nonEmpty: true }));
-  if (todos === undefined) return null;
-  return {
-    body: (
-      <div class="todo-list">
-        {todos.map(({ status, content, rest }, i) => (
-          <div key={i}>
-            <div class={status ? `todo-item todo-${status}` : "todo-item"}>
-              {status && renderTaskStatusGlyph(status)}
-              <span class="todo-content">{content}</span>
-            </div>
-            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
-          </div>
-        ))}
-      </div>
-    ),
-  };
+  return todos === undefined ? null : { body: renderTodoList(todos) };
 };
 
 const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
@@ -2028,12 +2039,214 @@ const agyEditFileView: ToolInputView = (fields, { result }) => {
   };
 };
 
+const agyStepStatus = oneOf(
+  "pending",
+  "in_progress",
+  "done",
+  "skipped",
+  "failed",
+);
+
+const decodeAgyStep = object((fields) => {
+  const title = fields.take("title", text);
+  const status = fields.take("status", agyStepStatus);
+  if (title === undefined) return undefined;
+  return {
+    content: title,
+    status: status === "done" ? ("completed" as const) : status,
+  };
+});
+
+const agyUpdateStepsView: ToolInputView = (fields) => {
+  const steps = fields.take(
+    "steps",
+    arrayOf(decodeAgyStep, { nonEmpty: true }),
+  );
+  return steps === undefined ? null : { body: renderTodoList(steps) };
+};
+
+const decodeAgyQuestion = object((fields) => {
+  const question = fields.take("question", text);
+  const options = fields.take("options", arrayOf(text, { nonEmpty: true }));
+  const multiSelect = fields.take("is_multi_select", oneOf(true));
+  if (question === undefined || options === undefined) return undefined;
+  return { question, options, multiSelect };
+});
+
+const agyAskQuestionView: ToolInputView = (fields) => {
+  const decoded = fields.take(
+    "questions",
+    arrayOf(decodeAgyQuestion, { nonEmpty: true }),
+  );
+  if (decoded === undefined) return null;
+  const questions: AskQuestionData[] = decoded.map(
+    ({ question, options, multiSelect, rest }) => ({
+      question,
+      header: null,
+      options: options.map((label) => ({ label })),
+      multiSelect: multiSelect ?? null,
+      ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+    }),
+  );
+  return {
+    subtitle:
+      questions.length > 1 && subtitleText(`${questions.length} questions`),
+    body: <AskUserQuestionInput questions={questions} answers={[]} />,
+  };
+};
+
+const agyInvokeSubagentView: ToolInputView = (fields) => {
+  const prompt = fields.take("Prompt", text);
+  if (prompt === undefined) return null;
+  const typeName = fields.take("TypeName", text);
+  const role = fields.take("Role", text);
+  const workspace = fields.take("Workspace", oneOf("branch", "share"));
+  const model = fields.take("Model", oneOf("flash_lite", "flash", "pro"));
+  return {
+    subtitle: (
+      <Fragment>
+        {typeName && subtitleTag(typeName)}
+        {role && subtitleText(role)}
+        {workspace && subtitleTag(`${workspace} workspace`)}
+        {model && subtitleTag(`model ${model}`)}
+      </Fragment>
+    ),
+    body: <Markdown text={prompt} />,
+  };
+};
+
+const agySendMessageView: ToolInputView = (fields) => {
+  const recipient = fields.take("Recipient", text);
+  const message = fields.take("Message", text);
+  return {
+    subtitle: recipient && subtitleText(` → ${recipient}`),
+    body: message && <Markdown text={message} />,
+  };
+};
+
+const agyManageTaskView: ToolInputView = (fields) => {
+  const action = fields.take(
+    "Action",
+    oneOf("list", "kill", "status", "send_input"),
+  );
+  const taskId = fields.take("TaskId", text);
+  const input = fields.take("Input", string);
+  return {
+    subtitle: (
+      <Fragment>
+        {action && subtitleTag(action)}
+        {taskId && subtitleText(taskId)}
+      </Fragment>
+    ),
+    body: input !== undefined && <pre class="write-content">{input}</pre>,
+  };
+};
+
+const agyManageSubagentsView: ToolInputView = (fields) => {
+  const action = fields.take("Action", oneOf("list", "kill", "kill_all"));
+  const ids = fields.take("ConversationIds", arrayOf(text, { nonEmpty: true }));
+  return {
+    subtitle: (
+      <Fragment>
+        {action && subtitleTag(action)}
+        {ids && subtitleText(ids.join(", "))}
+      </Fragment>
+    ),
+  };
+};
+
+const agyScheduleView: ToolInputView = (fields) => {
+  const prompt = fields.take("Prompt", text);
+  if (prompt === undefined) return null;
+  const duration = fields.take("DurationSeconds", number);
+  const cron = fields.take("CronExpression", text);
+  const max = fields.take("MaxIterations", number);
+  const daemon = fields.take("IsDaemon", oneOf(true));
+  const exact = fields.take("ExactTiming", oneOf(true));
+  const condition = fields.take("TimerCondition", (value) =>
+    value === "never" ? undefined : text(value),
+  );
+  return {
+    subtitle: (
+      <Fragment>
+        {duration !== undefined && subtitleTag(`${duration}s`)}
+        {cron && subtitleText(cron)}
+        {max !== undefined && subtitleTag(`max ${max}`)}
+        {daemon && subtitleTag("daemon")}
+        {exact && subtitleTag("exact")}
+        {condition && subtitleTag(`cancel on ${condition}`)}
+      </Fragment>
+    ),
+    body: <Markdown text={prompt} />,
+  };
+};
+
+const agyGenerateImageView: ToolInputView = (fields) => {
+  const prompt = fields.take("Prompt", text);
+  const imageName = fields.take("ImageName", text);
+  if (prompt === undefined || imageName === undefined) return null;
+  const paths = fields.take("ImagePaths", arrayOf(text, { nonEmpty: true }));
+  const ratio = fields.take(
+    "AspectRatio",
+    oneOf("2:3", "3:2", "3:4", "4:3", "9:16", "16:9"),
+  );
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleText(imageName)}
+        {ratio && subtitleTag(ratio)}
+      </Fragment>
+    ),
+    body: (
+      <Fragment>
+        <Markdown text={prompt} />
+        {paths?.map((path, i) => (
+          <div class="tool-input-field" key={i}>
+            <span class="field-label">image:</span> <PathDisplay path={path} />
+          </div>
+        ))}
+      </Fragment>
+    ),
+  };
+};
+
+const agyDefineSubagentView: ToolInputView = (fields) => {
+  const name = fields.take("Name", text);
+  if (name === undefined) return null;
+  const description = fields.take("Description", text);
+  const prompt = fields.take("SystemPrompt", text);
+  const write = fields.take("EnableWriteTools", oneOf(true));
+  const mcp = fields.take("EnableMCPTools", oneOf(true));
+  const subagents = fields.take("EnableSubagentTools", oneOf(true));
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleTag(name)}
+        {description && subtitleText(description)}
+        {write && subtitleTag("write")}
+        {mcp && subtitleTag("MCP")}
+        {subagents && subtitleTag("subagents")}
+      </Fragment>
+    ),
+    body: prompt && <Markdown text={prompt} />,
+  };
+};
+
 export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "agy/run_command": agyRunCommandView,
   "agy/read_file": agyReadFileView,
   "agy/write_file": agyWriteFileView,
   "agy/edit_file": agyEditFileView,
   "agy/search_web": textSubtitle("query"),
+  "agy/update_steps": agyUpdateStepsView,
+  "agy/ask_question": agyAskQuestionView,
+  "agy/invoke_subagent": agyInvokeSubagentView,
+  "agy/send_message": agySendMessageView,
+  "agy/manage_task": agyManageTaskView,
+  "agy/manage_subagents": agyManageSubagentsView,
+  "agy/schedule": agyScheduleView,
+  "agy/generate_image": agyGenerateImageView,
+  "agy/define_subagent": agyDefineSubagentView,
   "codex/fileChange": fileChangeView,
   "codex/apply_patch": applyPatchView,
   "codex/exec": execView,
@@ -2468,6 +2681,12 @@ const defaultExpandedTools = new Set([
   "agy/run_command",
   "agy/write_file",
   "agy/edit_file",
+  "agy/update_steps",
+  "agy/ask_question",
+  "agy/invoke_subagent",
+  "agy/send_message",
+  "agy/schedule",
+  "agy/generate_image",
 ]);
 const defaultExpandedResults = new Set([
   "claude/Bash",
@@ -2491,6 +2710,8 @@ const defaultExpandedResults = new Set([
   "claude/WebSearch",
   "codex/webSearch",
   "agy/search_web",
+  "agy/invoke_subagent",
+  "agy/generate_image",
   "claude/WebFetch",
   "claude/TaskOutput",
   "claude/TaskGet",
@@ -2517,6 +2738,15 @@ function hasReadOnlyCommandActions(result?: ToolResult): boolean {
           (action as Record<string, unknown>).type === "search"),
     )
   );
+}
+
+function defaultInputExpanded(
+  qKey: string,
+  input: Record<string, unknown>,
+): boolean {
+  return qKey === "agy/manage_task"
+    ? typeof input.Input === "string"
+    : defaultExpandedTools.has(qKey);
 }
 
 function defaultResultExpanded(
@@ -2830,7 +3060,7 @@ export const ToolCall = memo(
     const isAsk = askToolNames.has(qKey);
     const [requested, setRequested] = useState(false);
     const [inputOpen, setInputOpen] = useState(
-      isAsk ? !!result : defaultExpandedTools.has(qKey),
+      isAsk ? !!result : defaultInputExpanded(qKey, input),
     );
     // Auto-expand when result arrives for ask tools
     useEffect(() => {
