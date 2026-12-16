@@ -48,6 +48,12 @@ export const stallBeforeHeaders = "stall session before response headers";
 // question). Tests use it to hold a resumed turn open while they observe it.
 export const stallOnFollowupMarker = "stall-on-followup";
 
+function stripTaskFraming(body) {
+  const marker = "\n[END TASK DESCRIPTION]\n\n[TASK PROMPT]\n";
+  const start = body.indexOf(marker);
+  return start === -1 ? body : body.slice(start + marker.length);
+}
+
 export function matchUsageHeadersFixture(userText) {
   const latest = userText?.trim() ?? "";
   const sessionStart =
@@ -57,7 +63,8 @@ export function matchUsageHeadersFixture(userText) {
   // Strip the standard entry-point preface from the first user request.
   let prompt = latest;
   if (sessionStart) {
-    const [, entryPoint, body] = sessionStart;
+    const [, entryPoint, framedBody] = sessionStart;
+    const body = stripTaskFraming(framedBody);
     const separator = "The user's request follows.\n\n" + "-".repeat(80) + "\n\n";
     const start = entryPoint === "blank" ? -1 : body.indexOf(separator);
     prompt = start === -1 ? body.trim() : body.slice(start + separator.length).trim();
@@ -322,7 +329,7 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
     );
     if (m) {
       if (process.env.MOCK_STALL_SYSTEM) return { type: "stall" };
-      return matchPattern(m[1], messageBlocks);
+      return matchPattern(stripTaskFraming(m[1]), messageBlocks);
     }
   }
 
