@@ -2812,6 +2812,7 @@ unittest
 			case AgentDriver.codex: return app.runtimeState.registeredAgent("test");
 			case AgentDriver.copilot: return new CopilotAgent;
 			case AgentDriver.agy:
+			case AgentDriver.opencode:
 			case AgentDriver.pi: assert(false);
 			}
 		}

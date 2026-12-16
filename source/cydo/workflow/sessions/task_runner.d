@@ -40,7 +40,7 @@ import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessEx
 	markdownLiteral, translatedEventAs;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, driverSupportsPlanUsage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
-	driverSupportsEffort, parseUnsandboxedCommandExecution;
+	driverSupportsEffort, opencodeModelSeparator, parseUnsandboxedCommandExecution, validateOpenCodeModelEffort;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
@@ -5001,6 +5001,12 @@ public:
 		auto spec = agent.resolveModelSpec(modelClass);
 		if (!overrides.effort.isNull)
 			spec.effort = overrides.effort.get;
+		if (agent.driver == AgentDriver.opencode)
+		{
+			validateOpenCodeModelEffort(spec.model, spec.effort);
+			if (spec.model.length)
+				opencodeModelSeparator(spec.model);
+		}
 		enforce(spec.effort.length == 0 || driverSupportsEffort(agent.driver),
 			"Agent '" ~ agentName ~ "' does not support model effort. Clear the effort setting.");
 		return spec;
@@ -5253,6 +5259,9 @@ private:
 			break;
 		case AgentDriver.agy:
 			installHint = "https://antigravity.google";
+			break;
+		case AgentDriver.opencode:
+			installHint = "`npm install -g @opencode/cli@2.5.1`";
 			break;
 		}
 		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";

@@ -12,7 +12,7 @@ import std.typecons : Nullable, nullable;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.session : BackgroundWork;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONRequired,
+import cydo.foundation.json : JsonParser, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
 	SerializedObject, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
@@ -445,6 +445,47 @@ struct InboxItemDto
 	@JSONRequired JSONFragment payload;
 }
 
+struct InboxTime
+{
+	@JSONRequired long created;
+}
+
+struct InboxInfo
+{
+	@JSONRequired string id;
+	@JSONRequired string sessionID;
+	@JSONRequired InboxTime time;
+	@JSONRequired string type;
+	@JSONRequired string delivery;
+	@JSONRequired JSONFragment payload;
+}
+
+struct InboxResponse
+{
+	@JSONRequired JSONFragment[] data;
+}
+
+struct InboxAdmission
+{
+	@JSONRequired InboxInfo data;
+}
+
+// These native requests suspend progress until CyDo responds.
+bool requiresNativeReply(string type)
+{
+	return type == "permission.asked" || type == "form.created";
+}
+
+bool inboxLifecycleEvent(string type)
+{
+	return type.startsWith("session.inbox.") || type.startsWith("session.execution.");
+}
+
+private final class InboxProtocolFailure : Exception
+{
+	this(string message) { super(message); }
+}
+
 struct InboxEnqueuedData
 {
 	@JSONRequired string sessionID;
@@ -461,6 +502,29 @@ struct InboxRefData
 struct SessionBaseData
 {
 	@JSONRequired string sessionID;
+}
+
+struct SyntheticData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string text;
+	@JSONOptional string description;
+	@JSONOptional JSONFragment metadata;
+}
+
+struct InstructionsUpdatedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired JSONFragment delta;
+	@JSONOptional Nullable!string text;
+}
+
+struct SkillActivatedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string id;
+	@JSONRequired string name;
+	@JSONRequired string text;
 }
 
 struct ExecutionFailedData
@@ -1098,6 +1162,34 @@ string extractMetadataSource(JSONFragment metadata)
 	return null;
 }
 
+string recordIdFromEvent(string id)
+{
+	enforce(id.startsWith("evt_"), "Invalid OpenCode record event ID: " ~ id);
+	return "msg_" ~ id[4 .. $];
+}
+
+TranslatedEvent syntheticRecordRow(string id, string text, JSONFragment metadata, string raw,
+	double created, bool replay = false)
+{
+	auto item = ItemStartedEvent(item_id: id, item_type: "user_message", text: text,
+		content: [ContentBlock("text", text)], is_replay: replay, is_synthetic: true, uuid: id,
+		native_origin: extractMetadataSource(metadata));
+	return TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(created));
+}
+
+TranslatedEvent systemRecordRow(string id, string description, string text, string raw, double created)
+{
+	auto notice = AgentNoticeEvent(uuid: id, severity: TaskDiagnosticSeverity.info,
+		subject: description.length ? description : "System update", body: text);
+	return TranslatedEvent(toJson(notice), raw, epochMillisToAbsTime(created));
+}
+
+TranslatedEvent skillRecordRow(string name, string raw, double created)
+{
+	return TranslatedEvent(makeUnrecognizedEvent("OpenCode history record: skill (" ~ name ~ ")"),
+		raw, epochMillisToAbsTime(created));
+}
+
 private struct ShellToolMetadata
 {
 	string status;
@@ -1154,7 +1246,7 @@ final class OpencodeSessionFold
 	/// Hooks for session-level operations wired in Unit D.
 	void delegate(const ref PermissionAskedData, string raw) onPermissionAsked;
 	void delegate(const ref PermissionRepliedData, string raw) onPermissionReplied;
-	void delegate(const ref FormCreatedData, string raw) onFormCreated;
+	void delegate(const ref FormCreatedData, string directory, string raw) onFormCreated;
 
 	private string sessionId_;
 
@@ -1163,6 +1255,7 @@ final class OpencodeSessionFold
 	private bool executionHadStep_;
 	private bool executionHadOpener_;
 	private int stepCount_;
+	private string assistantText_;
 	private UsageInfo turnUsage_;
 	private double turnCost_ = 0.0;
 	private Nullable!SessionErrorInfo lastStepError_;
@@ -1175,23 +1268,27 @@ final class OpencodeSessionFold
 	private bool[string] openReasonings_;
 	private OpenToolState[string] openTools_;
 
-	// Inbox & submission correlation state
 	private struct PendingInbox
 	{
-		bool isUser;
-		bool isSynthetic;
-		string correlationId;
+		string type;
+		ItemStartedEvent message;
+		TranslatedEvent snapshotEcho;
+		bool fromSnapshot;
 	}
 	private PendingInbox[string] pendingInbox_;
-	private string[string] registeredCorrelations_;
+	private string[string] expectedEchoes_;
+	private bool[string] forbiddenEchoes_;
+	// CyDo admissions remain outstanding until delivery or cancellation.
+	private bool[string] outstandingAdmissions_;
+	void delegate(string) onProtocolFailure;
 
 	// Compaction streaming state
 	private int compactOutputChars_;
 
 	// Background work tracking: single monotonic per-shell record keyed by shellID
 	// merging native shell tool results, shell.created/exited/deleted, and
-	// experimental.job.updated (kind:"shell"). Once terminal state is observed for
-	// the shell or its job, no later running evidence revives it.
+	// experimental.job.updated (kind:"shell"). The running job identifies a
+	// background shell. Shell exit, rather than notification delivery, retires it.
 	private struct ShellRecord
 	{
 		string description;
@@ -1202,9 +1299,7 @@ final class OpencodeSessionFold
 
 		@property bool isActive() const
 		{
-			if (jobFinished)
-				return false;
-			return jobRunning || (shellRunning && !shellFinished);
+			return !shellFinished && (jobRunning || shellRunning);
 		}
 	}
 	private ShellRecord[string] shells_;
@@ -1218,12 +1313,32 @@ final class OpencodeSessionFold
 	@property bool inExecution() const { return inExecution_; }
 	@property int completedTurns() const { return completedTurns_; }
 
-	/// Register a CyDo submission's `correlation_id` keyed by the caller-chosen
-	/// OpenCode message `id` so the canonical echo and `user_message/consumed` carry it.
-	void registerSubmission(string messageId, string correlationId)
+	void expectEcho(string id, string correlation) { expectedEchoes_[id] = correlation; }
+	void forbidEcho(string id) { forbiddenEchoes_[id] = true; }
+
+	void seedInbox(const JSONFragment[] rows)
 	{
-		if (correlationId.length > 0)
-			registeredCorrelations_[messageId] = correlationId;
+		foreach (ref raw; rows)
+		{
+			auto row = jsonParse!InboxInfo(raw.json);
+			enforce(row.sessionID == sessionId_ && row.id.length && row.id !in pendingInbox_,
+				"Invalid OpenCode session inbox entry");
+			auto entry = inboxEntry(row.id, InboxItemDto(row.type, row.delivery, row.payload));
+			entry.fromSnapshot = true;
+			if (entry.message.uuid.length)
+				entry.snapshotEcho = TranslatedEvent(toJson(entry.message), raw.json.idup,
+					epochMillisToAbsTime(row.time.created));
+			pendingInbox_[row.id] = entry;
+		}
+	}
+
+	@property bool awaitingEcho() const { return expectedEchoes_.length != 0; }
+	@property bool hasOutstandingAdmissions() const { return awaitingEcho || outstandingAdmissions_.length != 0; }
+	@property bool hasPendingInbox() const { return pendingInbox_.length != 0; }
+
+	bool ownsShell(string id) const
+	{
+		return (id in shells_) !is null;
 	}
 
 	/// Look up an open tool call by its call ID (for `permission.asked`).
@@ -1270,6 +1385,38 @@ final class OpencodeSessionFold
 				return handleInboxDelivered(parseDurableEvent!(InboxRefData, 1)(rawJson), rawJson);
 			case "session.inbox.cancelled":
 				return handleInboxCancelled(parseDurableEvent!(InboxRefData, 1)(rawJson), rawJson);
+			case "session.synthetic":
+				auto ev = parseDurableEvent!SyntheticData(rawJson);
+				return [syntheticRecordRow(recordIdFromEvent(ev.id), ev.data.text, ev.data.metadata, rawJson, ev.created)];
+			case "session.instructions.updated":
+				auto ev = parseDurableEvent!(InstructionsUpdatedData, 2)(rawJson);
+				if (ev.data.text.isNull)
+					return null;
+				auto delta = JsonParser(ev.data.delta.json, 0);
+				delta.skipWhitespace();
+				delta.expect('{');
+				delta.skipWhitespace();
+				string[] sources;
+				while (delta.peek() != '}')
+				{
+					auto start = delta.mark();
+					delta.skipValue();
+					sources ~= jsonParse!string(delta.slice(start, delta.mark()));
+					delta.skipWhitespace();
+					delta.expect(':');
+					delta.skipWhitespace();
+					delta.skipValue();
+					delta.skipWhitespace();
+					if (delta.peek() == '}')
+						break;
+					delta.expect(',');
+					delta.skipWhitespace();
+				}
+				return [systemRecordRow(recordIdFromEvent(ev.id), "Instructions updated: " ~ sources.join(", "),
+					ev.data.text.get, rawJson, ev.created)];
+			case "session.skill.activated":
+				auto ev = parseDurableEvent!SkillActivatedData(rawJson);
+				return [skillRecordRow(ev.data.name, rawJson, ev.created)];
 			case "session.execution.started":
 				return handleExecutionStarted(parseDurableEvent!(SessionBaseData, 1)(rawJson), rawJson);
 			case "session.execution.succeeded":
@@ -1344,6 +1491,8 @@ final class OpencodeSessionFold
 			case "experimental.job.updated":
 				return handleJobUpdated(parseEphemeralEvent!JobUpdatedData(rawJson), rawJson);
 			default:
+				if (inboxLifecycleEvent(eventType))
+					throw new InboxProtocolFailure("Unknown OpenCode lifecycle event: " ~ eventType);
 				return [TranslatedEvent(
 					makeUnrecognizedEvent("Unsubscribed OpenCode event type: " ~ eventType),
 					rawJson)];
@@ -1351,131 +1500,110 @@ final class OpencodeSessionFold
 		}
 		catch (Exception e)
 		{
+			if (onProtocolFailure)
+			{
+				if (requiresNativeReply(eventType))
+					onProtocolFailure("Cannot answer OpenCode " ~ eventType ~ ": " ~ e.msg ~ " — " ~ rawJson);
+				else if (cast(InboxProtocolFailure) e || inboxLifecycleEvent(eventType))
+					onProtocolFailure(e.msg);
+			}
 			return [TranslatedEvent(
 				makeUnrecognizedEvent("Failed to decode OpenCode " ~ eventType ~ " event: " ~ e.msg),
 				rawJson)];
 		}
 	}
 
-	private TranslatedEvent[] handleInboxEnqueued(DurableEventEnvelope!InboxEnqueuedData ev, string raw)
+	private PendingInbox inboxEntry(string id, const InboxItemDto item, string correlation = null)
 	{
-		validateInboxDelivery(ev.data.item.delivery);
-		auto ts = epochMillisToAbsTime(ev.created);
-		auto id = ev.data.inboxID;
-
-		switch (ev.data.item.type)
+		validateInboxDelivery(item.delivery);
+		ItemStartedEvent message;
+		switch (item.type)
 		{
 		case "user":
-			auto payload = jsonParse!InboxUserPayload(ev.data.item.payload.json);
-			auto blocks = userContentBlocks(payload.text, payload.files);
-			string corrId;
-			if (auto p = id in registeredCorrelations_)
-			{
-				corrId = *p;
-				registeredCorrelations_.remove(id);
-			}
-			pendingInbox_[id] = PendingInbox(isUser: true, correlationId: corrId);
-			auto item = ItemStartedEvent(
-				item_id: id,
-				item_type: "user_message",
-				text: payload.text,
-				content: blocks,
-				uuid: id,
-				correlation_id: corrId,
-			);
-			return [TranslatedEvent(toJson(item), raw, ts)];
-
+			auto payload = jsonParse!InboxUserPayload(item.payload.json);
+			message = ItemStartedEvent(item_id: id, item_type: "user_message", text: payload.text,
+				content: userContentBlocks(payload.text, payload.files), uuid: id, correlation_id: correlation);
+			break;
 		case "synthetic":
-			auto payload = jsonParse!InboxSyntheticPayload(ev.data.item.payload.json);
-			auto source = extractMetadataSource(payload.metadata);
-			pendingInbox_[id] = PendingInbox(isSynthetic: true);
-			auto item = ItemStartedEvent(
-				item_id: id,
-				item_type: "user_message",
-				text: payload.text,
-				content: [ContentBlock("text", payload.text)],
-				is_synthetic: true,
-				uuid: id,
-				native_origin: source,
-			);
-			return [TranslatedEvent(toJson(item), raw, ts)];
-
+			auto payload = jsonParse!InboxSyntheticPayload(item.payload.json);
+			message = ItemStartedEvent(item_id: id, item_type: "user_message", text: payload.text,
+				content: [ContentBlock("text", payload.text)], is_synthetic: true, uuid: id,
+				native_origin: extractMetadataSource(payload.metadata));
+			break;
 		case "compaction":
-			jsonParse!InboxCompactionPayload(ev.data.item.payload.json);
-			pendingInbox_[id] = PendingInbox();
-			return null;
-
+			jsonParse!InboxCompactionPayload(item.payload.json);
+			break;
 		case "move":
-			jsonParse!InboxMovePayload(ev.data.item.payload.json);
-			pendingInbox_[id] = PendingInbox();
-			return null;
-
+			jsonParse!InboxMovePayload(item.payload.json);
+			break;
 		default:
-			return [TranslatedEvent(
-				makeUnrecognizedEvent("Unknown OpenCode inbox item type: " ~ ev.data.item.type),
-				raw, ts)];
+			throw new InboxProtocolFailure("Unknown OpenCode inbox item type: " ~ item.type);
 		}
+		return PendingInbox(item.type, message);
+	}
+
+	private TranslatedEvent[] handleInboxEnqueued(DurableEventEnvelope!InboxEnqueuedData ev, string raw)
+	{
+		auto id = ev.data.inboxID;
+		if (id in forbiddenEchoes_)
+			throw new InboxProtocolFailure("OpenCode enqueued a rejected submission: " ~ id);
+		auto expected = id in expectedEchoes_;
+		if (expected && ev.data.item.type != "user")
+			throw new InboxProtocolFailure("OpenCode echoed a user submission as " ~ ev.data.item.type ~ ": " ~ id);
+
+		auto entry = inboxEntry(id, ev.data.item, expected ? *expected : null);
+		if (auto existing = id in pendingInbox_)
+		{
+			if (existing.fromSnapshot && existing.type == entry.type)
+				return null;
+			throw new InboxProtocolFailure("OpenCode enqueued a duplicate inbox row: " ~ id);
+		}
+		if (expected)
+			outstandingAdmissions_[id] = true;
+		expectedEchoes_.remove(id);
+		pendingInbox_[id] = entry;
+		return entry.message.uuid.length
+			? [TranslatedEvent(toJson(entry.message), raw, epochMillisToAbsTime(ev.created))] : null;
 	}
 
 	private TranslatedEvent[] handleInboxDelivered(DurableEventEnvelope!InboxRefData ev, string raw)
 	{
 		auto ts = epochMillisToAbsTime(ev.created);
 		auto id = ev.data.inboxID;
-		auto entryPtr = id in pendingInbox_;
-		if (entryPtr is null)
-			return [TranslatedEvent(
-				makeUnrecognizedEvent("OpenCode session.inbox.delivered for unknown inboxID: " ~ id),
-				raw, ts)];
-		auto entry = *entryPtr;
+		auto pending = id in pendingInbox_;
+		if (!pending)
+			throw new InboxProtocolFailure("OpenCode session.inbox.delivered for unknown inboxID: " ~ id);
+		auto entry = *pending;
 		pendingInbox_.remove(id);
-
-		if (entry.isSynthetic)
-		{
-			if (inExecution_ && !executionHadStep_ && !executionHadOpener_)
-				executionHadOpener_ = true;
-			return null;
-		}
-		if (!entry.isUser)
+		outstandingAdmissions_.remove(id);
+		if (!entry.message.uuid.length)
 			return null;
 
-		string consumedAs;
-		if (inExecution_ && !executionHadStep_ && !executionHadOpener_)
-		{
-			consumedAs = "turn_start";
+		const opensTurn = inExecution_ && !executionHadStep_ && !executionHadOpener_;
+		if (opensTurn)
 			executionHadOpener_ = true;
-		}
-		else
-			consumedAs = "steering";
-
-		auto consumed = UserMessageConsumedEvent(
-			uuid: id,
-			consumed_as: consumedAs,
-			correlation_id: entry.correlationId,
-		);
-		return [TranslatedEvent(toJson(consumed), raw, ts)];
+		TranslatedEvent[] rows;
+		if (entry.fromSnapshot)
+			rows ~= entry.snapshotEcho;
+		if (entry.fromSnapshot || !entry.message.is_synthetic)
+			rows ~= TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id,
+				consumed_as: opensTurn ? "turn_start" : "steering", correlation_id: entry.message.correlation_id)), raw, ts);
+		return rows;
 	}
 
 	private TranslatedEvent[] handleInboxCancelled(DurableEventEnvelope!InboxRefData ev, string raw)
 	{
-		auto ts = epochMillisToAbsTime(ev.created);
 		auto id = ev.data.inboxID;
-		auto entryPtr = id in pendingInbox_;
-		if (entryPtr is null)
-			return [TranslatedEvent(
-				makeUnrecognizedEvent("OpenCode session.inbox.cancelled for unknown inboxID: " ~ id),
-				raw, ts)];
-		auto entry = *entryPtr;
+		auto pending = id in pendingInbox_;
+		if (!pending)
+			throw new InboxProtocolFailure("OpenCode session.inbox.cancelled for unknown inboxID: " ~ id);
+		auto entry = *pending;
 		pendingInbox_.remove(id);
-
-		if (!entry.isUser)
+		outstandingAdmissions_.remove(id);
+		if (entry.fromSnapshot || !entry.message.uuid.length)
 			return null;
-
-		auto consumed = UserMessageConsumedEvent(
-			uuid: id,
-			consumed_as: "cancelled",
-			correlation_id: entry.correlationId,
-		);
-		return [TranslatedEvent(toJson(consumed), raw, ts)];
+		return [TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id, consumed_as: "cancelled",
+			correlation_id: entry.message.correlation_id)), raw, epochMillisToAbsTime(ev.created))];
 	}
 
 	private TranslatedEvent[] handleExecutionStarted(DurableEventEnvelope!SessionBaseData ev, string raw)
@@ -1484,6 +1612,7 @@ final class OpencodeSessionFold
 		executionHadStep_ = false;
 		executionHadOpener_ = false;
 		stepCount_ = 0;
+		assistantText_ = null;
 		turnUsage_ = UsageInfo.init;
 		turnCost_ = 0.0;
 		lastStepError_.nullify();
@@ -1496,6 +1625,7 @@ final class OpencodeSessionFold
 		auto result = TurnResultEvent(
 			subtype: "success",
 			is_error: false,
+			result: assistantText_,
 			num_turns: stepCount_,
 			total_cost_usd: turnCost_,
 			usage: turnUsage_,
@@ -1555,6 +1685,7 @@ final class OpencodeSessionFold
 	private TranslatedEvent[] handleStepStarted(DurableEventEnvelope!StepStartedData ev, string raw)
 	{
 		executionHadStep_ = true;
+		assistantText_ = null;
 		++stepCount_;
 		currentModel_ = ev.data.model.providerID ~ "/" ~ ev.data.model.id;
 		return null;
@@ -1619,6 +1750,7 @@ final class OpencodeSessionFold
 		enforce((id in openTexts_) !is null,
 			"OpenCode session.text.ended without session.text.started for " ~ id);
 		openTexts_.remove(id);
+		assistantText_ ~= ev.data.text;
 		// OpenCode's terminal `ended.text` is authoritative and may replace streamed deltas
 		// (see opencode-src packages/ai/src/protocols/open-responses.ts ~1261, ~1337
 		// and packages/ai/test/response.test.ts:156).
@@ -1659,7 +1791,6 @@ final class OpencodeSessionFold
 		auto item = ItemStartedEvent(
 			item_id: ev.data.id,
 			item_type: "tool_use",
-			input: JSONFragment("{}"),
 		);
 		decomposeToolName(ev.data.name, item.name, item.tool_server, item.tool_source);
 		openTools_[ev.data.id] = OpenToolState(
@@ -1867,21 +1998,19 @@ final class OpencodeSessionFold
 	{
 		validateFormFields(ev.data.form.fields);
 		if (onFormCreated)
-			onFormCreated(ev.data, raw);
-		auto notice = AgentNoticeEvent(
-			severity: TaskDiagnosticSeverity.warning,
-			subject: "Unsupported OpenCode form cancelled",
-			body: ev.data.form.title,
-		);
-		return [TranslatedEvent(toJson(notice), raw, epochMillisToAbsTime(ev.created))];
+			onFormCreated(ev.data, ev.location.get(LocationRef.init).directory, raw);
+		return null;
 	}
 
 	private TranslatedEvent[] handleShellCreated(EphemeralEventEnvelope!ShellCreatedData ev, string raw)
 	{
 		validateShellStatus(ev.data.info.status);
-		validateJsonObject(ev.data.info.metadata.json, "shell.created.info.metadata");
+		@JSONPartial static struct Metadata { @JSONOptional bool background; }
+		auto metadata = jsonParse!Metadata(ev.data.info.metadata.json);
 		auto rec = &shells_.require(ev.data.info.id);
 		rec.description = ev.data.info.command;
+		if (ev.data.info.status == "running" && metadata.background)
+			rec.shellRunning = true;
 		return null;
 	}
 
@@ -1924,11 +2053,7 @@ final class OpencodeSessionFold
 				}
 			}
 			else
-			{
 				rec.jobFinished = true;
-				rec.jobRunning = false;
-				rec.shellRunning = false;
-			}
 			return null;
 
 		case "subagent":

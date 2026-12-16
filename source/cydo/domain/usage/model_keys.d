@@ -21,6 +21,7 @@ Nullable!string usageModelKey(AgentDriver driver, string model)
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
 		case AgentDriver.agy:
+		case AgentDriver.opencode:
 			return Nullable!string.init;
 	}
 }

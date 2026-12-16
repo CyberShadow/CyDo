@@ -492,6 +492,7 @@ describe("default visibility", () => {
     "cydo:Task": true,
     "cydo:UnsandboxedCommand": true,
     "cydo:WaitUntil": false,
+    "opencode/shell": true,
     "pi/bash": true,
     "pi/edit": true,
     "pi/find": false,
@@ -896,6 +897,7 @@ describe("default visibility", () => {
     ["cydo:Task", "agent", true],
     ["cydo:UnsandboxedCommand", "command", true],
     ["cydo:WaitUntil", undefined, true],
+    ["opencode/shell", "command", true],
     ["pi/bash", "command", true],
     ["pi/edit", "confirmation", false],
     ["pi/find", "local-read", false],
@@ -1611,6 +1613,14 @@ describe("tool input views", () => {
     const { sample, nested = [], derived = {} } = fixture;
     const leaves = inputLeaves(sample);
 
+    beforeEach(async () => {
+      const command = sample.command;
+      if (typeof command === "string")
+        await act(async () => {
+          await analyzeEmbedded(toolProgram("bash"), command);
+        });
+    });
+
     it("shows the sample in the specialized view", async () => {
       const root = roots.create();
       renderInput(root, fixture);
@@ -1693,7 +1703,9 @@ describe("tool input views", () => {
           ) {
             // The raw fallback can already show the text before parsing
             // completes. Populate the cache before rendering that command.
-            await analyzeEmbedded(toolProgram("bash"), value);
+            await act(async () => {
+              await analyzeEmbedded(toolProgram("bash"), value);
+            });
           }
           const rejectsCompletedAsk =
             fixture.name === "AskUserQuestion" &&
@@ -4371,12 +4383,15 @@ describe("ToolCall semantic shell output", () => {
   async function mountDefaultResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" | "pi" = "claude",
+    driver: "claude" | "codex" | "pi" | "opencode" = "claude",
   ): Promise<HTMLDivElement> {
     const root = roots.create();
-    const name = { claude: "Bash", codex: "commandExecution", pi: "bash" }[
-      driver
-    ];
+    const name = {
+      claude: "Bash",
+      codex: "commandExecution",
+      pi: "bash",
+      opencode: "shell",
+    }[driver];
     roots.render(
       h(ToolCall, {
         name,
@@ -4394,7 +4409,7 @@ describe("ToolCall semantic shell output", () => {
   async function mountResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" | "pi" = "claude",
+    driver: "claude" | "codex" | "pi" | "opencode" = "claude",
   ): Promise<HTMLDivElement> {
     const root = await mountDefaultResult(command, result, driver);
     if (!root.querySelector(".tool-result-container")) {
@@ -4420,6 +4435,23 @@ describe("ToolCall semantic shell output", () => {
         '[data-testid="semantic-shell-read"] ol[start="3"] > li',
       )?.textContent,
     ).toBe("Keep the marker");
+  });
+
+  it("renders a recorded OpenCode shell command and output", async () => {
+    const command = toolInputFixtures["opencode/shell"]!.sample
+      .command as string;
+    const root = await mountResult(
+      command,
+      makeResult(
+        { toolResult: { status: "completed", truncated: false, exit: 0 } },
+        "hello-shell\n",
+      ),
+      "opencode",
+    );
+    expect(root.textContent).toContain(command);
+    expect(root.querySelector(".tool-result-container")?.textContent).toContain(
+      "hello-shell",
+    );
   });
 
   it("shows the background notice when a running semantic write is backgrounded", async () => {

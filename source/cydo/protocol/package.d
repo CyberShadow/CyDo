@@ -2243,7 +2243,7 @@ struct AgentInfoEntry
 {
 	@WireSemantics(`user-chosen agent name (or driver name when no agents{} block)`)
 	string name;
-	@WireSemantics(`"claude", "codex", "copilot", "pi", or "agy".`)
+	@WireSemantics(`"claude", "codex", "copilot", "pi", "agy", or "opencode".`)
 	string driver;
 	@WireSemantics("The configured display name, the driver display name for an individual agent, or the pool name for a pool.")
 	string display_name;
@@ -2843,6 +2843,7 @@ struct BoundaryPatchEvent
 @WireSemantics("For Codex, an accepted steer's receipt is published before the live turn/result for the turn it targeted.")
 @WireSemantics("Pi's started reply accepts the opening submission; if the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic. Pi's handled reply accepts the submission, publishes its correlated user_message row live, and emits turn/result only when idle.")
 @WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
+@WireSemantics("OpenCode offers the receipt only on HTTP 200 with a matching admission. The canonical echo follows receipt settlement and carries correlation only when accepted. Inbox delivery confirms consumption. Parked native inbox rows appear when OpenCode delivers them after resume. End waits for the current execution and leaves the native inbox intact.")
 @WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the browser receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.

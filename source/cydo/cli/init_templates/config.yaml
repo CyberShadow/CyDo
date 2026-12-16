@@ -831,7 +831,7 @@ workspaces: {}
 ## Type: Driver name string.
 ## Default: Inferred if the entry name is a built-in driver name. Required for
 ##   custom names.
-## Accepted values: claude, codex, copilot, pi, agy.
+## Accepted values: claude, codex, copilot, pi, agy, opencode.
 # agents:
 #   claude-auto:
 #     driver: claude
@@ -892,7 +892,7 @@ workspaces: {}
 ## Type: Permissions mapping.
 ## Default: Inherits global settings.
 ## Accepted values: Any driver can set prompt_timeout. Claude and
-##   Antigravity can set policy. Only Claude supports auto_mode.
+##   Antigravity and OpenCode can set policy. Only Claude supports auto_mode.
 # agents:
 #   claude-auto:
 #     driver: claude
@@ -1039,6 +1039,15 @@ workspaces: {}
 #       large:
 #         model: gemini-4-neon
 #         effort: high
+## OpenCode uses provider/model IDs and model-defined effort variants.
+## XDG_DATA_HOME selects the profile used for OpenCode history and credentials.
+#   custom-opencode:
+#     driver: opencode
+#     model_aliases:
+#       large: {model: anthropic/claude-opus-4-6, effort: high}
+#     sandbox:
+#       env:
+#         XDG_DATA_HOME: ~/.local/share/opencode-work
 ## cydo-init: complete-example end
 
 ## ===========================================================================

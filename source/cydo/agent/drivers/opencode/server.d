@@ -19,7 +19,7 @@ import ae.sys.dataset : DataVec;
 import ae.utils.array : asBytes;
 import ae.utils.promise : Promise;
 
-import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, ProcessSpec;
+import cydo.agent.process : AgentProcess, FramingMode, InteractiveLaunch, ProcessPurpose, ProcessSpec;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
 
 /// Explicit event-type subscription list for `GET /api/event?types=...`.
@@ -29,6 +29,9 @@ immutable string[] subscribedEventTypes = [
 	"session.inbox.enqueued",
 	"session.inbox.delivered",
 	"session.inbox.cancelled",
+	"session.synthetic",
+	"session.instructions.updated",
+	"session.skill.activated",
 	"session.execution.started",
 	"session.execution.succeeded",
 	"session.execution.failed",
@@ -129,6 +132,12 @@ string eventStreamPath(const(string)[] types = subscribedEventTypes)
 	return path;
 }
 
+/// A request abandoned by the owner's explicit close.
+final class OpencodeHttpClosed : Exception
+{
+	this() { super("OpenCode HTTP client closed"); }
+}
+
 /// Raised when OpenCode returns a non-2xx HTTP status.
 final class OpencodeHttpException : Exception
 {
@@ -185,6 +194,7 @@ final class OpencodeHttpClient
 		string method;
 		string path;
 		string jsonBody;
+		string directory;
 		void delegate(HttpJsonResponse) onSuccess;
 		void delegate(Exception) onError;
 	}
@@ -201,25 +211,39 @@ final class OpencodeHttpClient
 		this.authHeader_ = basicAuthHeader(password);
 	}
 
+	private this() {}
+
+	/// Use a separately cancellable connection for requests that may depend on
+	/// native progress. Ordinary requests stay serialized to preserve mutation
+	/// and startup order. The EOF wait can depend on permission/form replies.
+	OpencodeHttpClient independent()
+	{
+		auto client = new OpencodeHttpClient;
+		client.baseUrl_ = baseUrl_;
+		client.authHeader_ = authHeader_;
+		return client;
+	}
+
 	@property string baseUrl() const { return baseUrl_; }
 	@property string authHeader() const { return authHeader_; }
 	@property bool closed() const { return closed_; }
 
-	private void enqueue(string method, string path, string jsonBody,
+	private void enqueue(string method, string path, string jsonBody, string directory,
 		void delegate(HttpJsonResponse) onSuccess, void delegate(Exception) onError)
 	{
-		enforce(!closed_, "OpenCode HTTP client closed");
-		queue_ ~= PendingRequest(method, path, jsonBody, onSuccess, onError);
+		if (closed_)
+			throw new OpencodeHttpClosed;
+		queue_ ~= PendingRequest(method, path, jsonBody, directory, onSuccess, onError);
 		schedulePump();
 	}
 
 	/// Send an authenticated HTTP request. Fails fast if the client is closed.
 	/// Rejects with `OpencodeHttpException` on any non-2xx status or with
 	/// `Exception` on transport error.
-	Promise!HttpJsonResponse request(string method, string path, string jsonBody = null)
+	Promise!HttpJsonResponse request(string method, string path, string jsonBody = null, string directory = null)
 	{
 		auto promise = new Promise!HttpJsonResponse;
-		enqueue(method, path, jsonBody,
+		enqueue(method, path, jsonBody, directory,
 			(HttpJsonResponse resp) { promise.fulfill(resp); },
 			(Exception e) { promise.reject(e); });
 		return promise;
@@ -241,7 +265,7 @@ final class OpencodeHttpClient
 	package(cydo) void requestJsonSync(T)(string method, string path, string jsonBody,
 		void delegate(T) onSuccess, void delegate(Exception) onError)
 	{
-		enqueue(method, path, jsonBody,
+		enqueue(method, path, jsonBody, null,
 			(HttpJsonResponse resp) {
 				T decoded;
 				try
@@ -272,7 +296,7 @@ final class OpencodeHttpClient
 		return requestJson!T("POST", path, toJson(payload));
 	}
 
-	/// Close the underlying keep-alive connection and reject in-flight and queued requests.
+	/// Close the active connection and reject in-flight and queued requests.
 	/// Idempotent: calling `close()` more than once is a no-op.
 	/// Uses `CancellableHttpClient.abort` so no queued or connecting request reaches the wire.
 	void close()
@@ -292,13 +316,13 @@ final class OpencodeHttpClient
 			c.abort("OpenCode HTTP client closed");
 		}
 		if (wasInFlight && active.onError !is null)
-			active.onError(new Exception("OpenCode HTTP client closed"));
+			active.onError(new OpencodeHttpClosed);
 
 		auto pending = queue_;
 		queue_ = null;
 		foreach (ref req; pending)
 			if (req.onError !is null)
-				req.onError(new Exception("OpenCode HTTP client closed"));
+				req.onError(new OpencodeHttpClosed);
 	}
 
 	private void pump()
@@ -310,15 +334,17 @@ final class OpencodeHttpClient
 		auto current = active_;
 		queue_ = queue_[1 .. $];
 
-		if (client_ is null)
-		{
-			client_ = new CancellableHttpClient(Duration.zero);
-			client_.keepAlive = true;
-		}
+		// OpenCode can retire idle JSON connections while a turn is still running.
+		client_ = new CancellableHttpClient(Duration.zero);
 
 		auto req = new HttpRequest(baseUrl_ ~ current.path);
 		req.method = current.method;
 		req.headers["Authorization"] = authHeader_;
+		if (current.directory.length)
+		{
+			import std.uri : encodeComponent;
+			req.headers["x-opencode-directory"] = encodeComponent(current.directory);
+		}
 		if (current.jsonBody !is null)
 		{
 			req.headers["Content-Type"] = "application/json";
@@ -328,9 +354,9 @@ final class OpencodeHttpClient
 		client_.handleResponse = (HttpResponse response, string disconnectReason) {
 			inFlight_ = false;
 			active_ = PendingRequest.init;
+			client_ = null;
 			if (response is null)
 			{
-				client_ = null;
 				current.onError(new Exception(
 					"OpenCode HTTP request failed: " ~ disconnectReason));
 			}
@@ -538,24 +564,21 @@ final class OpencodeServerLease
 	private bool exited_;
 
 	@property bool alive() const { return proc_ !is null && !exited_; }
-	@property AgentProcess process() { return proc_; }
+	@property inout(AgentProcess) process() inout { return proc_; }
 
 	version (unittest)
 	void start(string[] args, string[string] env, string workDir)
 	{
-		start(ProcessSpec(args, env, workDir));
+		start(InteractiveLaunch(ProcessSpec(args, env, workDir)));
 	}
 
-	void start(ProcessSpec launch, ProcessPurpose purpose = ProcessPurpose.agent)
+	void start(InteractiveLaunch launch, ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		enforce(lifecycle_ == Lifecycle.initial,
 			lifecycle_ == Lifecycle.started
 				? "OpenCode server lease already started"
 				: "OpenCode server lease already closed");
 		lifecycle_ = Lifecycle.started;
-
-		launch.env = launch.env.dup;
-		launch.env["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
 
 		proc_ = new AgentProcess(launch,
 			noStdin: false, mode: FramingMode.ndjson, logName: "opencode-serve",
@@ -670,7 +693,7 @@ version (unittest)
 	import ae.net.http.sse : SseConnection, startSseResponse;
 	import cydo.foundation.testing : HangGuard;
 
-	private struct LoopbackFixture
+	package struct LoopbackFixture
 	{
 		HttpServer server;
 		ushort port;
@@ -694,7 +717,7 @@ version (unittest)
 	}
 }
 
-@("OpenCode HTTP client sends Basic auth, reuses keep-alive connection, decodes typed JSON, and fails on non-2xx")
+@("OpenCode HTTP client sends Basic auth on each connection, decodes typed JSON, and fails on non-2xx")
 unittest
 {
 	string[] seenAuth;
@@ -762,7 +785,7 @@ unittest
 	enum expectedAuth = "Basic b3BlbmNvZGU6c2VjcmV0LXB3";
 	assert(seenAuth == [expectedAuth, expectedAuth, expectedAuth]);
 	assert(seenPaths == ["/api/ok", "/api/ok2", "/api/fail"]);
-	assert(seenConnections.length == 1, "expected sequential keep-alive connection reuse");
+	assert(seenConnections.length == 3, "expected one connection per JSON request");
 }
 
 @("OpenCode HTTP client close cancels in-flight connecting and queued requests before wire")

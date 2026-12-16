@@ -765,7 +765,7 @@ JS");
 			write(release, "");
 	}, 10.msecs);
 
-	session.sendBrowserMessage([ContentBlock("text", "first prompt")], "nonce", false, () => cast(Exception) null)
+	session.sendWithReceiptDecision([ContentBlock("text", "first prompt")], "nonce", false, () => cast(Exception) null)
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			accepted = true;

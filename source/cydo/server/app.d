@@ -107,9 +107,9 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
-import cydo.agent.process : ExecFailure, SandboxInitLaunch;
+import cydo.agent.process : ExecFailure;
 import cydo.agent.session : refuseUnacceptedImages, ActiveTurnInput, NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
-	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
+	MessageSource, ReceiptDecisionSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession;
@@ -2871,6 +2871,7 @@ class App
 		}
 		auto copilotSession = cast(CopilotSession) target;
 		auto copilot = browserOriginated && !outboxSubmission ? copilotSession : null;
+		auto receiptSession = (!copilotSession || copilot) ? cast(ReceiptDecisionSession) target : null;
 		SubmissionOutcome commitReceipt(AgentSubmissionReceipt receipt)
 		{
 			// The mapped session owns acceptance and output until it exits.
@@ -2927,7 +2928,7 @@ class App
 			return SubmissionOutcome();
 		}
 
-		Exception copilotCommitFailure;
+		Exception receiptCommitFailure;
 		if (copilotSession !is null && browserOriginated)
 			copilotSession.onUndeliveredTurn = () => taskSessionRunner.settleUndeliveredTurn(tid);
 		taskSessionRunner.recordPromptSubmission(tid, target);
@@ -2944,25 +2945,17 @@ class App
 				assert(activeTurn !is null);
 				submission = activeTurn.steerActiveTurn(content, nonce);
 			}
-			else if (copilot)
+			else if (receiptSession)
 			{
-				copilot.onAcceptedSubmissionFailed = (string correlationId) {
-					recoverFailedCopilotSubmission(tid, correlationId);
-				};
-				// This receipt decision runs inside the SDK reply. It must not
-				// synchronously invalidate lineage, stop the task or exit.
-				submission = copilot.sendBrowserMessage(content, nonce, isContextBootstrap, () {
-					if (sessionForTask(tid) is target && tasks[tid].history.generation != submissionGeneration)
-						return cast(Exception) new SubmissionHistoryCancelled(
-							"Submission was cancelled because task history changed");
-					try
-						return commitReceipt(AgentSubmissionReceipt.appServerAccepted).rejection;
-					catch (Exception failure)
-					{
-						copilotCommitFailure = failure;
-						throw failure;
-					}
-				});
+				if (copilot)
+					copilot.onAcceptedSubmissionFailed = (string correlationId) {
+						recoverFailedCopilotSubmission(tid, correlationId);
+					};
+				submission = receiptSession.sendWithReceiptDecision(content, nonce, isContextBootstrap,
+					() => decideInlineReceipt(sessionForTask(tid) is target
+						&& tasks[tid].history.generation != submissionGeneration,
+						() => commitReceipt(AgentSubmissionReceipt.appServerAccepted).rejection,
+						receiptCommitFailure), source);
 			}
 			else
 				submission = target.sendMessage(content, nonce, isContextBootstrap,
@@ -2979,11 +2972,11 @@ class App
 		// Attach directly so an already-rejected receipt releases before the next FIFO grant.
 		return submission.then((AgentSubmissionReceipt receipt) {
 			scope (exit) if (releaseSessionStart !is null) releaseSessionStart();
-			return copilot ? SubmissionOutcome() : commitReceipt(receipt);
+			return receiptSession ? SubmissionOutcome() : commitReceipt(receipt);
 		}, (Exception e) {
 			if (releaseSessionStart !is null)
 				releaseSessionStart();
-			if (copilotCommitFailure is e)
+			if (receiptCommitFailure is e)
 				throw e;
 			releaseReservation();
 			if (!cast(SubmissionHistoryCancelled) e && !taskSessionRunner.canWrite(tid, target))

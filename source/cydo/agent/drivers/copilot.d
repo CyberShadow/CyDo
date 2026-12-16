@@ -38,7 +38,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
 import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
+	MessageSource, ModelChange, ReceiptDecisionSession, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1271,7 +1271,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
 
-class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedToolCallCorrection
+class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedToolCallCorrection, ReceiptDecisionSession
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
@@ -1645,17 +1645,18 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		return enqueueSubmission(content, correlationId, isContextBootstrap, SubmissionOrigin.internal);
 	}
 
-	package(cydo) Promise!AgentSubmissionReceipt sendBrowserMessage(const(ContentBlock)[] content,
-		string correlationId, bool isContextBootstrap, Exception delegate() decideReceipt)
+	Promise!AgentSubmissionReceipt sendWithReceiptDecision(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, Exception delegate() decideReceipt,
+		MessageSource source = MessageSource.user)
 	{
 		assert(decideReceipt);
 		return enqueueSubmission(content, correlationId, isContextBootstrap, SubmissionOrigin.browser, decideReceipt);
 	}
 
-	version (unittest) private Promise!AgentSubmissionReceipt sendBrowserMessage(const(ContentBlock)[] content,
+	version (unittest) private Promise!AgentSubmissionReceipt sendWithReceiptDecision(const(ContentBlock)[] content,
 		string correlationId = null, bool isContextBootstrap = false)
 	{
-		return sendBrowserMessage(content, correlationId, isContextBootstrap, () => null);
+		return sendWithReceiptDecision(content, correlationId, isContextBootstrap, () => null);
 	}
 
 	private Promise!AgentSubmissionReceipt enqueueSubmission(const(ContentBlock)[] content,
@@ -2744,7 +2745,7 @@ unittest
 			emitted ~= event.translated;
 		};
 		auto submission = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "pre-ready")],
+			session.sendWithReceiptDecision([ContentBlock("text", "pre-ready")],
 				"pre-ready-nonce", true));
 		assertPending(submission);
 		assert(session.ledger.queuedCount == 1);
@@ -2805,7 +2806,7 @@ unittest
 			correlations ~= user.correlation_id;
 		};
 
-		session.sendBrowserMessage([ContentBlock("text", "first prompt")], "first-nonce", false, () {
+		session.sendWithReceiptDecision([ContentBlock("text", "first prompt")], "first-nonce", false, () {
 			firstAccepted = true;
 			return cast(Exception) null;
 		}).ignoreResult();
@@ -2817,7 +2818,7 @@ unittest
 		assert(firstAccepted && correlations == ["first-nonce"]);
 
 		session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
-		session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce", false, () {
+		session.sendWithReceiptDecision([ContentBlock("text", "second prompt")], "second-nonce", false, () {
 			secondAccepted = true;
 			return cast(Exception) null;
 		}).ignoreResult();
@@ -2844,10 +2845,10 @@ unittest
 		emitted = null;
 
 		auto rejected = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "reject me")], "reject"));
+			session.sendWithReceiptDecision([ContentBlock("text", "reject me")], "reject"));
 		auto rejectedRequest = connection.takeRequest("session.send");
 		auto successor = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "accept me")], "successor"));
+			session.sendWithReceiptDecision([ContentBlock("text", "accept me")], "successor"));
 		assertPending(rejected);
 		assertPending(successor);
 		assert(session.ledger.queuedCount == 1);
@@ -2887,11 +2888,11 @@ unittest
 		server.registerSession("lifecycle-" ~ label, session);
 
 		auto inFlight = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", label ~ " in flight")],
+			session.sendWithReceiptDecision([ContentBlock("text", label ~ " in flight")],
 				label ~ "-flight"));
 		auto captured = connection.takeRequest("session.send");
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", label ~ " queued")],
+			session.sendWithReceiptDecision([ContentBlock("text", label ~ " queued")],
 				label ~ "-queued"));
 		assert(session.ledger.awaitingEchoCount == 1
 			&& session.ledger.queuedCount == 1);
@@ -2925,7 +2926,7 @@ unittest
 			session.onOutput = null;
 			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"idle","timestamp":"2026-01-01T00:00:00Z","type":"session.idle","ephemeral":true,"parentId":"echo","data":{}}}}`);
 			auto successor = new TestCopilotSubmissionOutcome(
-				session.sendBrowserMessage([ContentBlock("text", "successor")]));
+				session.sendWithReceiptDecision([ContentBlock("text", "successor")]));
 			auto request = connection.takeRequest("session.send");
 			string[] echoes;
 			session.onOutput = (TranslatedEvent event) {
@@ -2972,10 +2973,10 @@ unittest
 		int[] ownerExits;
 		session.onExit = (int status) { ownerExits ~= status; };
 		auto inFlight = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "in flight")], "in-flight"));
+			session.sendWithReceiptDecision([ContentBlock("text", "in flight")], "in-flight"));
 		auto captured = connection.takeRequest("session.send");
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "queued")], "queued"));
+			session.sendWithReceiptDecision([ContentBlock("text", "queued")], "queued"));
 
 		foreach (attempt; 0 .. 2)
 			if (killOwner)
@@ -2984,7 +2985,7 @@ unittest
 				session.end(EndMode.finishTurn);
 		assert(session.alive && session.canKill && ownerExits.length == 0);
 		auto afterClose = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "too late")]));
+			session.sendWithReceiptDecision([ContentBlock("text", "too late")]));
 		if (!killOwner)
 		{
 			auto abortRequest = connection.takeRequest("session.abort");
@@ -3069,7 +3070,7 @@ unittest
 			"test-model", "/test/workdir");
 		server.registerSession("ping-failure", session);
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "wait for ping")],
+			session.sendWithReceiptDecision([ContentBlock("text", "wait for ping")],
 				"ping-queued"));
 		assertPending(queued);
 
@@ -3105,7 +3106,7 @@ unittest
 			exitStatuses ~= status;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "queued during auth")],
+			session.sendWithReceiptDecision([ContentBlock("text", "queued during auth")],
 				"auth-queued"));
 		assertPending(queued);
 
@@ -3157,7 +3158,7 @@ unittest
 			emitted ~= event.translated;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "queued setup")],
+			session.sendWithReceiptDecision([ContentBlock("text", "queued setup")],
 				"setup-queued"));
 		assertPending(queued);
 		assert(connection.sentMessages.length == 0);
@@ -3206,7 +3207,7 @@ unittest
 			endings ~= reason;
 		};
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendBrowserMessage([ContentBlock("text", "queued for MCP")], "mcp-queued"));
+			session.sendWithReceiptDecision([ContentBlock("text", "queued for MCP")], "mcp-queued"));
 
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
@@ -3344,7 +3345,7 @@ unittest
 	};
 	bool systemAccepted;
 	bool userAccepted;
-	session.sendBrowserMessage([ContentBlock("text", "[SYSTEM: internal reminder]")])
+	session.sendWithReceiptDecision([ContentBlock("text", "[SYSTEM: internal reminder]")])
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			systemAccepted = true;
@@ -3357,7 +3358,7 @@ unittest
 	// Copilot can declare the preceding turn idle before it emits that turn's
 	// native user echo. The next submission stays queued until the run closes.
 	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
-	session.sendBrowserMessage([ContentBlock("text", "ordinary prompt")], "user-nonce")
+	session.sendWithReceiptDecision([ContentBlock("text", "ordinary prompt")], "user-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			userAccepted = true;
@@ -3418,7 +3419,7 @@ unittest
 	};
 	bool firstAccepted;
 	bool secondAccepted;
-	session.sendBrowserMessage([ContentBlock("text", "first prompt")], "first-nonce")
+	session.sendWithReceiptDecision([ContentBlock("text", "first prompt")], "first-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			firstAccepted = true;
@@ -3433,7 +3434,7 @@ unittest
 	// Copilot can become idle before its first user.message event reaches us.
 	// Queue a second nonce-bearing prompt before the first native echo.
 	session.handleEvent(historyTestEvent("session.idle", "idle", "{}", true, session.core.lastDurableId.length ? session.core.lastDurableId : "startup"));
-	session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce")
+	session.sendWithReceiptDecision([ContentBlock("text", "second prompt")], "second-nonce")
 		.then((AgentSubmissionReceipt receipt) {
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			secondAccepted = true;
@@ -3538,7 +3539,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			};
 		session.onExit = (int status) { order ~= "exit"; };
 		auto content = [ContentBlock("text", prompt)];
-		auto submission = browser ? session.sendBrowserMessage(content, "nonce", false, () {
+		auto submission = browser ? session.sendWithReceiptDecision(content, "nonce", false, () {
 				order ~= "accepted";
 				return cast(Exception) null;
 			}) : session.sendMessage(content, "nonce");
@@ -3589,7 +3590,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 
 	void submit(string prompt, string nonce = null)
 	{
-		session.sendBrowserMessage([ContentBlock("text", prompt)], nonce.length ? nonce : prompt, false, () {
+		session.sendWithReceiptDecision([ContentBlock("text", prompt)], nonce.length ? nonce : prompt, false, () {
 			order ~= "accepted " ~ prompt;
 			return cast(Exception) null;
 		}).then((AgentSubmissionReceipt) {}, (Exception error) { rejections ~= error.msg; }).ignoreResult();
@@ -3698,7 +3699,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
 	auto test = TestCopilotImageSession("vision", false);
-	auto queued = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+	auto queued = new TestCopilotSubmissionOutcome(test.session.sendWithReceiptDecision(
 		[TestCopilotImageSession.image], "startup-image"));
 	JsonRpcResponse reply;
 	reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "catalog unavailable");
@@ -3717,7 +3718,7 @@ unittest
 
 	auto test = TestCopilotImageSession("vision", false);
 	test.finish();
-	auto receipt = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+	auto receipt = new TestCopilotSubmissionOutcome(test.session.sendWithReceiptDecision(
 		[TestCopilotImageSession.image], "image-only"));
 	auto request = test.connection.takeRequest("session.send");
 	auto params = jsonParse!(JSONFragment[string])(request.params.toJson());
@@ -3741,7 +3742,7 @@ unittest
 		if (!queuedDuringStartup)
 			test.finish();
 		Exception[] errors;
-		auto receipt = test.session.sendBrowserMessage([TestCopilotImageSession.image],
+		auto receipt = test.session.sendWithReceiptDecision([TestCopilotImageSession.image],
 			"unsupported-image", false, () {
 				assert(false, "An attachment refusal must never decide a receipt");
 				return cast(Exception) null;
@@ -3767,18 +3768,18 @@ unittest
 
 	auto test = TestCopilotImageSession("vision", false);
 	test.finish();
-	test.session.sendBrowserMessage([ContentBlock("text", "first turn")], "first").ignoreResult();
+	test.session.sendWithReceiptDecision([ContentBlock("text", "first turn")], "first").ignoreResult();
 	test.connection.respond(test.connection.takeRequest("session.send"), test.response());
 	drainNextTicks();
 	test.event("user.message", "first-echo", `{"content":"first turn"}`, null);
 	assert(test.session.inputState == InputState.busy && test.session.imageInputRefusal is null);
 
 	Exception refusal;
-	test.session.sendBrowserMessage([TestCopilotImageSession.image], "queued-image", false, () {
+	test.session.sendWithReceiptDecision([TestCopilotImageSession.image], "queued-image", false, () {
 		assert(false, "An attachment refusal must never decide a receipt");
 		return cast(Exception) null;
 	}).except((Exception error) { refusal = error; }).ignoreResult();
-	auto next = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+	auto next = new TestCopilotSubmissionOutcome(test.session.sendWithReceiptDecision(
 		[ContentBlock("text", "following prompt")], "following"));
 	test.event("session.model_change", "switch", `{"newModel":"text","previousModel":"vision","source":"user"}`,
 		"first-echo");
@@ -3843,7 +3844,7 @@ unittest
 	session.correctAbortedToolCall(body).then(() { fulfilled++; },
 		(Exception error) { assert(false, error.msg); }).ignoreResult();
 	auto queued = new TestCopilotSubmissionOutcome(
-		session.sendBrowserMessage([ContentBlock("text", "continue")], "continue-nonce"));
+		session.sendWithReceiptDecision([ContentBlock("text", "continue")], "continue-nonce"));
 
 	assert(connection.sentMessages.length == 0);
 	session.onSessionStarted("model", "/work");
@@ -4363,7 +4364,7 @@ unittest // A queued send waits through an idle before the first echo.
 		if (event.translated.canFind(`"item_type":"user_message"`))
 			test.order ~= jsonParse!ItemStartedEvent(event.translated).correlation_id;
 	};
-	test.session.sendBrowserMessage([ContentBlock("text", "second prompt")], "second-nonce", false, () {
+	test.session.sendWithReceiptDecision([ContentBlock("text", "second prompt")], "second-nonce", false, () {
 		test.order ~= "accepted second";
 		return cast(Exception) null;
 	}).ignoreResult();
@@ -4400,7 +4401,7 @@ unittest // A replay cannot consume an identical second send.
 			test.order ~= user.uuid ~ ":" ~ user.correlation_id;
 		}
 	};
-	test.session.sendBrowserMessage([ContentBlock("text", "prompt")], "identical-second", false, () {
+	test.session.sendWithReceiptDecision([ContentBlock("text", "prompt")], "identical-second", false, () {
 		test.order ~= "accepted second";
 		return cast(Exception) null;
 	}).ignoreResult();
@@ -4773,7 +4774,7 @@ unittest
 	connection.takeRequest("ping");
 	auto session = new CopilotSession(server, "sdk-eof", "model", "/work");
 	server.registerSession("sdk-eof", session);
-	auto queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
+	auto queued = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision(
 		[ContentBlock("text", "waiting for SDK readiness")], "sdk-eof-queued"));
 
 	connection.disconnect("SDK EOF", DisconnectType.graceful);
@@ -4892,7 +4893,7 @@ unittest
 			"model", "/work", SessionConfig.init);
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
-		auto queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
+		auto queued = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision(
 			[ContentBlock("text", "queued during setup")], "queued"));
 		int emitted;
 		session.onOutput = (TranslatedEvent) { ++emitted; };
@@ -4931,7 +4932,7 @@ unittest
 		};
 		TestCopilotSubmissionOutcome queued;
 		if (queueSubmission)
-			queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
+			queued = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision(
 				[ContentBlock("text", "queued during setup")], "queued"));
 		connection.acceptAuthentication();
 		connection.takeRequest(resumeId.length ? "session.resume" : "session.create");
@@ -4977,7 +4978,7 @@ unittest
 			exits ~= status;
 			order ~= "exit";
 		};
-		session.sendBrowserMessage([ContentBlock("text", "submitted")], "submitted")
+		session.sendWithReceiptDecision([ContentBlock("text", "submitted")], "submitted")
 			.then((AgentSubmissionReceipt receipt) {
 				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 				assert(exits.length == 0, "The send consumer must run before session exit");
@@ -5623,14 +5624,14 @@ unittest
 		JsonRpcResponse accepted;
 		accepted.result = jsonParse!(typeof(accepted.result))("{}");
 
-		auto a = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "A")]));
+		auto a = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision([ContentBlock("text", "A")]));
 		connection.respond(connection.takeRequest("session.send"), accepted);
 		drainNextTicksAndDueTimers();
 		sdkEvent("user.message", `{"content":"A"}`);
 		session.handleEvent(historyTestEvent("session.idle", "idle-a", "{}", true, to!string(eventId)));
-		auto b = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "B")]));
+		auto b = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision([ContentBlock("text", "B")]));
 		auto request = connection.takeRequest("session.send");
-		auto c = new TestCopilotSubmissionOutcome(session.sendBrowserMessage([ContentBlock("text", "C")]));
+		auto c = new TestCopilotSubmissionOutcome(session.sendWithReceiptDecision([ContentBlock("text", "C")]));
 
 		session.end(EndMode.finishTurn);
 		connection.takeRequest("session.abort");
@@ -6653,7 +6654,7 @@ unittest
 					continue;
 				if (!prequeueSecond || event.id != "u2")
 				{
-					session.sendBrowserMessage([ContentBlock("text", "prompt")]).ignoreResult();
+					session.sendWithReceiptDecision([ContentBlock("text", "prompt")]).ignoreResult();
 					++expectedNotifications;
 				}
 				auto reply = TestCopilotEchoOrder.success();
@@ -6663,7 +6664,7 @@ unittest
 				assert(!session.nativeUndoScopeBound);
 				if (prequeueSecond && event.id == "u")
 				{
-					session.sendBrowserMessage([ContentBlock("text", "prompt")]).ignoreResult();
+					session.sendWithReceiptDecision([ContentBlock("text", "prompt")]).ignoreResult();
 					session.handleEvent(idle("startup"));
 					assert(connection.sentMessages.length == 0);
 				}
@@ -7482,7 +7483,7 @@ unittest
 	test.reject();
 	drainNextTicks();
 	bool invalidated;
-	test.session.sendBrowserMessage([ContentBlock("text", "prompt")], "reentrant", false, () {
+	test.session.sendWithReceiptDecision([ContentBlock("text", "prompt")], "reentrant", false, () {
 		test.session.invalidatePendingSubmittedMessages();
 		invalidated = true;
 		return cast(Exception) null;
@@ -7902,7 +7903,7 @@ enum pathCap = 45_000;
 				observed.turn = true;
 			}
 			auto receipt = model.scripts[i].browser
-				? session.sendBrowserMessage(content, nonce(i), false, () {
+				? session.sendWithReceiptDecision(content, nonce(i), false, () {
 					if (throwOnReceipt[i])
 						throw receiptFailure;
 					if (refuseReceipt[i])

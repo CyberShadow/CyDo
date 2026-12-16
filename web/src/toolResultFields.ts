@@ -29,6 +29,52 @@ const knownResultFields: Record<string, Set<string>> = {
   "agy/run_command": new Set(["exitCode"]),
   // The process output includes the shell ID.
   "copilot/read_bash": new Set(["shellId"]),
+  "opencode/shell": new Set([
+    "status",
+    "exit",
+    "shellID",
+    "pid",
+    "interrupted",
+    "notice",
+    "signal",
+    "timeout",
+    "killed",
+  ]),
+  "opencode/edit": new Set(["files"]),
+  "opencode/glob": new Set(["count"]),
+  "opencode/grep": new Set(["matches"]),
+  "opencode/patch": new Set(["files"]),
+  "opencode/webfetch": new Set(["contentType"]),
+  "opencode/websearch": new Set(["provider"]),
+  "opencode/execute": new Set(["toolCalls", "error", "files"]),
+  "opencode/todowrite": new Set(["todos"]),
+  "opencode/skill": new Set(["name", "directory"]),
+  "opencode/question": new Set(["answers"]),
+  "opencode/read_mcp_resource": new Set(["server", "uri"]),
+  "opencode/classify": new Set(["model", "cost", "tokens"]),
+  "opencode/request_secret": new Set([
+    "name",
+    "scope",
+    "status",
+    "cancelled",
+    "skipped",
+  ]),
+  "opencode/generate_image": new Set([
+    "source",
+    "sessionID",
+    "path",
+    "model",
+    "jobID",
+    "state",
+  ]),
+  "opencode/generate_video": new Set([
+    "source",
+    "sessionID",
+    "path",
+    "model",
+    "jobID",
+    "state",
+  ]),
   "codex/commandExecution": new Set([
     "exitCode",
     "status",
@@ -346,7 +392,15 @@ export function unknownToolResultFields(
     envelopeFields ??
     knownResultFields[qualifiedToolKey(name, toolServer, driver)];
   return Object.fromEntries(
-    Object.entries(envelope).filter(([key]) => !known?.has(key)),
+    Object.entries(envelope).filter(
+      ([key]) =>
+        !known?.has(key) &&
+        // OpenCode's ToolOutput wrapper adds these to any tool result.
+        !(
+          driver === "opencode" &&
+          (key === "truncated" || key === "outputPath")
+        ),
+    ),
   );
 }
 

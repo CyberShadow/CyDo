@@ -2697,6 +2697,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   },
   "copilot/manage_schedule": { result: byAction("action", ["list"]) },
   "copilot/skill": { input: skillView, result: "confirmation" },
+  "opencode/shell": { input: shellView(), result: "command" },
   "pi/bash": { input: shellView(), result: "command" },
   "pi/read": { input: readView("path"), result: "local-read" },
   "pi/write": { input: writeView("path"), result: "confirmation" },

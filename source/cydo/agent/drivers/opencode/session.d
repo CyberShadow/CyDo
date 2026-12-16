@@ -1,0 +1,2463 @@
+module cydo.agent.drivers.opencode.session;
+
+import ae.net.asockets : onNextTick, socketManager;
+import core.lifetime : move;
+
+import ae.utils.vec : Vec;
+import ae.utils.promise : Promise, reject, resolve;
+import cydo.agent.contract;
+import cydo.agent.drivers.opencode.events;
+import cydo.agent.drivers.opencode.history : fetchLatestIdleMessage, fetchSessionHistory, idleMessageId;
+import cydo.agent.drivers.opencode.server;
+import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, InteractiveLaunch, ReadinessQueue, interactiveLaunch;
+import cydo.agent.session;
+import cydo.agent.session_output : SessionOutput;
+import cydo.domain.policy.permissions;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
+import cydo.protocol;
+import cydo.runtime.config : ModelSpec, ModelSpecFields, opencodeModelSeparator, validateOpenCodeModelEffort;
+import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
+import cydo.runtime.launch.types : MemoryKill, ProcessLaunch;
+import std.algorithm.searching : canFind;
+import std.array : join;
+import std.base64 : Base64;
+import std.conv : to;
+import std.exception : enforce;
+import std.file : mkdirRecurse, remove;
+import std.path : buildPath;
+import std.stdio : File;
+import std.string : startsWith, strip;
+import std.typecons : Nullable;
+import std.uuid : randomUUID;
+
+package enum opencodeTestedVersion = "2.5.1";
+
+private struct LocalMcp
+{
+	string type = "local";
+	string[] command;
+	string[string] environment;
+	bool codemode = false;
+}
+
+private struct OneShotAgent
+{
+	string mode = "primary";
+	PermissionRule[] permissions = [PermissionRule("*", "*", "deny")];
+}
+
+private struct OpenCodeConfig
+{
+	@JSONOptional string[] instructions;
+	@JSONOptional LocalMcp[string] mcp;
+	@JSONOptional PermissionRule[] permissions;
+	@JSONOptional OneShotAgent[string] agents;
+	string update = "disable";
+}
+
+private OpenCodeConfig sessionConfig(int tid, const ref SessionConfig config, string instructions)
+{
+	OpenCodeConfig generated;
+	generated.instructions = [instructions];
+	// tool/mcp.ts and tool/runtime.ts join the server and tool names with "_".
+	generated.mcp = ["mcp__cydo_": LocalMcp(command: [cydoBinaryPath, "mcp-server"], environment: [
+		"CYDO_TID": tid.to!string,
+		"CYDO_SOCKET": config.mcpSocketPath,
+		"CYDO_TOOL_PLACEHOLDERS": toJson(config.toolPlaceholders),
+		"CYDO_INCLUDE_TOOLS": config.includeTools.join(","),
+		"CYDO_MCP_ALLOW_EMPTY_CALL_ID": "1",
+	])];
+	generated.permissions = [
+		PermissionRule("*", "*", config.permissions.policy == "allow" ? "allow" : "ask"),
+		PermissionRule("mcp__cydo__*", "*", "allow"),
+		PermissionRule("question", "*", "deny"),
+		PermissionRule("subagent", "*", "deny"),
+	];
+	return generated;
+}
+
+private string permissionMode(string policy)
+{
+	return policy.length ? policy : "default";
+}
+
+@("OpenCode reports the default permission mode when no policy is configured")
+unittest
+{
+	assert(permissionMode(null) == "default");
+	assert(permissionMode("allow") == "allow");
+}
+
+private InteractiveLaunch command(ref ProcessLaunch launch, string[] arguments,
+	EnvironmentEntry[] trailingEnv = null)
+{
+	auto exe = launch.executablePath.length ? launch.executablePath : launch.requestedExecutable;
+	return interactiveLaunch(launch, [exe] ~ arguments,
+		launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice,
+		trailingEnv: trailingEnv);
+}
+
+private string parseVersion(string output)
+{
+	import std.regex : ctRegex, matchFirst;
+
+	auto match = output.strip.matchFirst(ctRegex!("^opencode v([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)$"));
+	enforce(!match.empty, "Unexpected OpenCode version output: " ~ output);
+	return match[1];
+}
+
+package Promise!string probeOpencodeVersion(ProcessLaunch launch)
+{
+	auto result = new Promise!string;
+	try
+	{
+		auto child = new AgentProcess(command(launch, ["--version"]), noStdin: true, logName: "opencode-version");
+		string stdout, stderr;
+		child.onStdoutLine = (line) { stdout ~= line ~ "\n"; };
+		child.onStderrLine = (line) { stderr ~= line ~ "\n"; };
+		child.onExit = (status) {
+			try
+			{
+				enforce(status == 0, "OpenCode version probe failed: " ~ stderr);
+				result.fulfill(parseVersion(stdout));
+			}
+			catch (Exception e)
+				result.reject(e);
+		};
+	}
+	catch (Exception e)
+		result.reject(e);
+	return result;
+}
+
+private void writeInstructions(string path, string content)
+{
+	import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_CLOEXEC;
+	import core.sys.posix.sys.stat : S_IRUSR, S_IWUSR;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+
+	auto fd = open(path.toStringz, O_CLOEXEC | O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR);
+	errnoEnforce(fd >= 0, "Create OpenCode instructions " ~ path);
+	scope (failure) remove(path);
+	File file;
+	file.fdopen(fd, "wb");
+	file.rawWrite(content);
+	file.close();
+}
+
+private string serverPassword()
+{
+	ubyte[32] bytes;
+	auto random = File("/dev/urandom", "rb");
+	enforce(random.rawRead(bytes[]).length == bytes.length, "Read OpenCode server password");
+	return Base64.encode(bytes[]).idup;
+}
+
+private ModelRef nativeModel(string model, string effort)
+{
+	auto separator = opencodeModelSeparator(model);
+	return ModelRef(model[0 .. separator], model[separator + 1 .. $], effort);
+}
+
+private ModelRef normalizeNativeModel(ModelRef model)
+{
+	// OpenCode projects an omitted effort as the default variant.
+	if (model.variant == "default")
+		model.variant = null;
+	return model;
+}
+
+private struct ModelRequest { ModelRef model; }
+
+@JSONPartial private struct EventScopeEnvelope
+{
+	@JSONRequired string id;
+	@JSONRequired string type;
+	@JSONRequired JSONFragment data;
+}
+
+private bool executionTerminal(string type)
+{
+	return type == "session.execution.succeeded" || type == "session.execution.failed"
+		|| type == "session.execution.interrupted";
+}
+
+private EventScopeEnvelope decodeEventScope(string raw)
+{
+	try
+		return jsonParse!EventScopeEnvelope(raw);
+	catch (Exception error)
+		throw new Exception(error.msg ~ " — " ~ raw);
+}
+
+private void requireEventSession(ref const EventScopeEnvelope event, OpencodeSessionFold fold)
+{
+	@JSONPartial static struct Scope { @JSONRequired string sessionID; }
+	@JSONPartial static struct Form { @JSONRequired Scope form; }
+	@JSONPartial static struct Job { @JSONRequired Scope info; }
+	@JSONPartial static struct ShellInfo { @JSONRequired Scope metadata; }
+	@JSONPartial static struct Shell { @JSONRequired ShellInfo info; }
+	string id;
+	auto data = event.data.json;
+	auto type = event.type;
+	if (type == "shell.exited" || type == "shell.deleted")
+	{
+		auto shell = readJsonDiscriminator(data, "id");
+		enforce(fold.ownsShell(shell), "OpenCode " ~ type ~ " belongs to unknown shell " ~ shell);
+		return;
+	}
+	if (type == "form.created")
+		id = jsonParse!Form(data).form.sessionID;
+	else if (type == "experimental.job.updated")
+		id = jsonParse!Job(data).info.sessionID;
+	else if (type == "shell.created")
+		id = jsonParse!Shell(data).info.metadata.sessionID;
+	else if (type.startsWith("session.") || type.startsWith("permission.") || type.startsWith("form."))
+		id = jsonParse!Scope(data).sessionID;
+	else
+		return;
+	enforce(id == fold.sessionId || (id == "global" && type.startsWith("form.")),
+		"OpenCode " ~ type ~ " belongs to session " ~ id ~ ", expected " ~ fold.sessionId);
+}
+
+private string formCancelPath(const ref FormCreatedData form)
+{
+	return "/api/session/" ~ form.form.sessionID ~ "/form/" ~ form.form.id;
+}
+
+private struct PermissionNotFound
+{
+	@JSONRequired @JSONName("_tag") string tag;
+	@JSONRequired @JSONName("requestID") string id;
+	@JSONRequired string message;
+}
+
+private struct FormAlreadySettled
+{
+	@JSONRequired @JSONName("_tag") string tag;
+	@JSONRequired string id;
+	@JSONRequired string message;
+}
+
+private bool isStaleSettlement(T)(Exception error, ushort status, string tag, string id)
+{
+	auto http = cast(OpencodeHttpException) error;
+	if (!http || http.statusCode != status)
+		return false;
+	try
+	{
+		auto body = jsonParse!T(http.responseBody);
+		return body.tag == tag && body.id == id;
+	}
+	catch (Exception)
+		return false;
+}
+
+private bool oneShotSucceeded(TurnResultEvent terminal)
+{
+	return terminal.end_reason == TurnEndReason.completed && !terminal.is_error;
+}
+
+private struct CreateSession
+{
+	LocationRef location;
+	@JSONOptional Nullable!ModelRef model;
+	@JSONOptional string agent;
+}
+
+// The public session record has location, timestamps and other view data.
+@JSONPartial
+private struct NativeSession
+{
+	@JSONRequired string id;
+	@JSONOptional ModelRef model;
+}
+
+private struct NativeSessionResponse
+{
+	@JSONRequired NativeSession data;
+}
+
+private struct PromptFile { string uri; }
+private struct CydoSource { string source; }
+private struct CydoMetadata { CydoSource cydo; }
+private struct Prompt
+{
+	string id;
+	string text;
+	@JSONOptional PromptFile[] files;
+	CydoMetadata metadata;
+	string delivery = "steer";
+}
+
+private Prompt userPrompt(const(ContentBlock)[] content, MessageSource source)
+{
+	Prompt prompt;
+	prompt.id = "msg_" ~ randomUUID().toString();
+	prompt.text = extractContentText(content);
+	prompt.metadata = CydoMetadata(CydoSource(source.to!string));
+	foreach (ref block; content)
+		if (block.type == "image")
+			prompt.files ~= PromptFile("data:" ~ block.media_type ~ ";base64," ~ block.data);
+	return prompt;
+}
+
+private class NativeServer
+{
+	OpencodeServerLease lease;
+	OpencodeHttpClient client, waitClient;
+	OpencodeEventSubscription events;
+	void delegate(string reason) onFailure;
+	void delegate(int status) onExit;
+
+	this()
+	{
+		lease = new OpencodeServerLease;
+		events = new OpencodeEventSubscription;
+	}
+
+	// Waiting for execution must leave the main client free to answer native requests.
+	Promise!void waitForIdle(string id)
+	{
+		if (!waitClient)
+			waitClient = client.independent();
+		return waitClient.request("POST", "/api/experimental/session/" ~ id ~ "/wait")
+			.then((response) {
+				enforce(response.status == 204, "OpenCode idle wait expected HTTP 204");
+			});
+	}
+
+	void start(ProcessLaunch launch, OpenCodeConfig config, bool subscribe = true)
+	{
+		auto password = serverPassword();
+		EnvironmentEntry[] overrides = [
+			EnvironmentEntry("OPENCODE_PASSWORD", password),
+			EnvironmentEntry("OPENCODE_CONFIG_CONTENT", toJson(config)),
+			EnvironmentEntry("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+		];
+
+		lease.onReady = (url) {
+			try
+			{
+				client = new OpencodeHttpClient(url, password);
+				if (subscribe)
+					events.connect(url, password);
+				else
+					events.onConnected(null);
+			}
+			catch (Exception error)
+				onFailure(error.msg);
+		};
+		lease.onReadyError = (reason) { onFailure(reason); };
+		events.onStartupError = (reason) { onFailure(reason); };
+		events.onStreamError = (reason) { onFailure(reason); };
+		lease.onExit = (status) {
+			events.markProcessExited();
+			events.close();
+			closeClients();
+			onExit(status);
+		};
+		lease.start(command(launch, ["serve", "--stdio", "--port", "0"], overrides));
+	}
+
+	void close()
+	{
+		events.close();
+		closeClients();
+		lease.close();
+	}
+
+	private void closeClients()
+	{
+		if (waitClient)
+			waitClient.close();
+		if (client)
+			client.close();
+	}
+}
+
+package Promise!DriverHistory readPassiveOpencodeHistory(DriverHistoryLaunch historyLaunch, string id)
+{
+	auto launch = historyLaunch.processLaunch;
+	auto result = new Promise!DriverHistory;
+	auto worker = new NativeServer;
+	DriverHistory replay;
+	Exception failure;
+	bool loaded;
+	worker.onFailure = (reason) { failure = new Exception(reason); worker.close(); };
+	worker.onExit = (status) {
+		if (failure)
+			result.reject(failure);
+		else if (!loaded || status != 0)
+			result.reject(new Exception("OpenCode history worker exited before completion"));
+		else
+			result.fulfill(replay);
+	};
+	worker.events.onConnected = (string) {
+		resolve().then(() => fetchSessionHistory(worker.client, id)).then((rows) {
+			return worker.client.request("GET", "/api/session/" ~ id).then((response) {
+				auto native = jsonParse!NativeSessionResponse(response.responseBody).data;
+				enforce(native.id == id, "OpenCode returned a different history session");
+				auto init = SessionInitEvent(session_id: id, cwd: launch.workDir,
+					model: native.model.id.length ? native.model.providerID ~ "/" ~ native.model.id : null,
+					permission_mode: permissionMode(historyLaunch.sessionConfig.permissions.policy), agent: "opencode");
+				replay = DriverHistory([TranslatedEvent(toJson(init), response.responseBody)] ~ rows);
+			});
+		}).then({
+			loaded = true;
+			worker.close();
+		}).except((Exception error) { failure = error; worker.close(); }).ignoreResult();
+	};
+	try
+		worker.start(launch, OpenCodeConfig.init, false);
+	catch (Exception e)
+		result.reject(e);
+	return result;
+}
+
+package Promise!string opencodeOneShot(ProcessLaunch launch, ModelSpec spec, string text)
+{
+	try
+		validateOpenCodeModelEffort(spec.model, spec.effort);
+	catch (Exception error)
+		return reject!string(error);
+
+	auto result = new Promise!string;
+	auto worker = new NativeServer;
+	string sessionPath;
+	OpencodeSessionFold fold;
+	string answer;
+	Exception failure;
+	bool deleting;
+	void finish(Exception error = null)
+	{
+		if (deleting)
+			return;
+		deleting = true;
+		failure = error;
+		if (sessionPath.length && worker.lease.alive)
+			resolve().then(() => worker.client.request("DELETE", sessionPath))
+				.then((response) { worker.close(); }).except((Exception cleanupError) {
+					if (failure is null)
+						failure = cleanupError;
+					worker.close();
+				}).ignoreResult();
+		else
+			worker.close();
+	}
+	worker.onFailure = (reason) { finish(new Exception(reason)); };
+	worker.onExit = (status) {
+		if (failure)
+			result.reject(failure);
+		else if (!deleting || status != 0)
+			result.reject(new Exception("OpenCode one-shot exited before completion"));
+		else
+			result.fulfill(answer);
+	};
+	string createdId;
+	worker.events.onEvent = (raw) {
+		resolve().then({
+			if (deleting)
+				return;
+			auto event = decodeEventScope(raw);
+			if (fold is null && event.type == "session.created")
+			{
+				auto id = decodeSessionCreatedEvent(raw).data.sessionID;
+				enforce(!createdId.length || createdId == id,
+					"OpenCode received session.created for another one-shot session");
+				createdId = id;
+				return;
+			}
+			enforce(fold !is null, "OpenCode one-shot event before session creation: " ~ raw);
+			try
+				requireEventSession(event, fold);
+			catch (Exception error)
+				throw new Exception(error.msg ~ ": " ~ raw);
+			enforce(!requiresNativeReply(event.type), "OpenCode one-shot cannot answer native request: " ~ raw);
+			foreach (row; fold.fold(raw))
+			{
+				auto kind = translatedEventHead(row.translated).type;
+				enforce(kind != "agent/unrecognized", "Unrecognized OpenCode one-shot event: " ~ raw);
+				if (kind != "turn/result")
+					continue;
+				auto terminal = translatedEventAs!TurnResultEvent(row.translated);
+				enforce(oneShotSucceeded(terminal), "OpenCode one-shot execution ended: " ~ terminal.subtype);
+				fetchSessionHistory(worker.client, fold.sessionId).then((rows) {
+					foreach (entry; rows)
+						if (translatedEventHead(entry.translated).type == "turn/result")
+							answer = translatedEventAs!TurnResultEvent(entry.translated).result;
+					finish();
+				}).except(&finish).ignoreResult();
+			}
+		}).except(&finish).ignoreResult();
+	};
+	worker.events.onConnected = (string) {
+		resolve().then({
+			CreateSession create;
+			create.location.directory = launch.workDir;
+			create.agent = "cydo-oneshot";
+			if (spec.model.length)
+				create.model = nativeModel(spec.model, spec.effort);
+			return worker.client.postJson!NativeSessionResponse("/api/session", create);
+		}).then((NativeSessionResponse response) {
+			sessionPath = "/api/session/" ~ response.data.id;
+			enforce(!createdId.length || createdId == response.data.id,
+				"OpenCode one-shot session.created did not match the created session");
+			fold = new OpencodeSessionFold(response.data.id);
+			auto prompt = userPrompt([ContentBlock("text", text)], MessageSource.harness);
+			return worker.client.request("POST", sessionPath ~ "/prompt", toJson(prompt));
+		}).except(&finish).ignoreResult();
+	};
+	try
+		worker.start(launch, OpenCodeConfig(agents: ["cydo-oneshot": OneShotAgent.init]));
+	catch (Exception error)
+		result.reject(error);
+	return result;
+}
+
+final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
+{
+	mixin ResourceSessionCallbacks;
+
+	private NativeServer server_;
+	private OpencodeSessionFold fold_;
+	private SessionOutput output_;
+	private SessionOutput.Barrier pauseOutput_;
+	private SessionEnding ending_;
+	private InputStateObserver state_;
+	private ReadinessQueue readiness_;
+	private string id_, createdId_, instructions_, failure_, version_;
+	private TranslatedEvent[] openingHistory_;
+	private ModelRef model_;
+	private string[string] permissions_;
+	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_, pauseChanged_;
+	private void delegate(int) exited_;
+	private void delegate(string) started_, persisted_, stderr_, withdraw_;
+	private Promise!string delegate(PermissionPrompt, PermissionEscalation) requestPermission_;
+	private ToolCallRuling delegate(ToolPermissionRequest) preTool_;
+	private bool opening_ = true;
+	private bool switching_;
+	private bool draining_;
+	private class Submission
+	{
+		Prompt prompt;
+		string correlation;
+		Exception delegate() decide;
+		Promise!AgentSubmissionReceipt receipt;
+		SessionOutput.Barrier barrier;
+		bool echoSeen;
+	}
+	private Vec!Submission queued_;
+	private Submission posted_;
+	private bool interruptPending_;
+	private bool closing_;
+	private bool eofStarted_, eofObserved_;
+	private Promise!void modelTerminal_;
+	private string eofIdleId_;
+	private bool[string] foldedIdleIds_;
+	private string[] openingFrames_;
+	private bool terminated_;
+
+	private this()
+	{
+		output_ = new SessionOutput;
+		server_ = new NativeServer;
+	}
+
+	this(int tid, string resumeId, ProcessLaunch launch, SessionConfig config,
+		Promise!string delegate(ProcessLaunch) versionFor)
+	{
+		this();
+		server_.onFailure = &fail;
+		server_.onExit = &processExited;
+		server_.lease.onStderr = (line) { if (stderr_) stderr_(line); };
+		server_.lease.onUnexpectedStdout = &unexpectedStdout;
+		server_.events.onEvent = &receiveEvent;
+		server_.events.onConnected = (string) { openSession(resumeId, launch.workDir, config); };
+		onNextTick(socketManager, {
+			if (ending_.begun)
+				return;
+			try
+			{
+				auto overlay = buildPath(launch.nativeHistoryProfile.root, "opencode", "cydo");
+				mkdirRecurse(overlay);
+				auto instructions = buildPath(overlay, randomUUID().toString() ~ ".txt");
+				writeInstructions(instructions, config.appendSystemPrompt);
+				instructions_ = instructions;
+				server_.start(launch, sessionConfig(tid, config, instructions_));
+				process.onReaped = { if (reaped_) reaped_(); };
+				process.onHeldReaped = { if (heldReaped_) heldReaped_(); };
+				if (workerSpawned_)
+					workerSpawned_();
+				versionFor(launch).then((actual) {
+					version_ = actual;
+					// The package version probe has no position in the native stream.
+					if (actual != opencodeTestedVersion && !ending_.begun)
+						output_.publish(TranslatedEvent(toJson(AgentNoticeEvent(
+							severity: TaskDiagnosticSeverity.warning, subject: "Untested OpenCode version",
+							body: "CyDo tested OpenCode " ~ opencodeTestedVersion ~ ". Running " ~ actual ~ ".")),
+							toJson(actual)));
+				}, (Exception error) { if (!closing_ && stderr_) stderr_(error.msg); }).ignoreResult();
+			}
+			catch (Exception error)
+				fail(error.msg);
+		});
+	}
+
+	private void unexpectedStdout(string line)
+	{
+		output_.sequence({
+			output_.publish(TranslatedEvent(makeUnrecognizedEvent("Unexpected OpenCode server stdout"), line));
+		});
+	}
+
+	private @property AgentProcess process() { return server_.lease.process; }
+	private @property string path() const { return "/api/session/" ~ id_; }
+
+	private void openSession(string resumeId, string directory, SessionConfig config)
+	{
+		CreateSession create;
+		resolve().then({
+			create.location.directory = directory;
+			validateOpenCodeModelEffort(config.model, config.effort);
+			if (config.model.length)
+				create.model = nativeModel(config.model, config.effort);
+			return resumeId.length
+				? server_.client.request("GET", "/api/session/" ~ resumeId)
+				: server_.client.request("POST", "/api/session", toJson(create));
+		}).then((response) {
+			auto raw = response.responseBody;
+			auto data = jsonParse!NativeSessionResponse(raw).data;
+			data.model = normalizeNativeModel(data.model);
+			if (ending_.begun)
+				return resolve();
+			// A default selection on resume keeps the native model, as in Pi.
+			auto selection = create.model.get(ModelRef.init);
+			auto selected = resumeId.length && selection.id.length && selection != data.model
+				? server_.client.request("POST", "/api/session/" ~ data.id ~ "/model",
+					toJson(ModelRequest(selection))).then((HttpJsonResponse) { data.model = selection; })
+				: resolve();
+			return selected.then({
+				// Take the replay before any resumed submission can reach OpenCode.
+				return resumeId.length ? fetchSessionHistory(server_.client, data.id)
+					: resolve(cast(TranslatedEvent[]) null);
+			}).then((rows) {
+				if (ending_.begun)
+					return resolve();
+				enforce(!createdId_.length || createdId_ == data.id,
+					"OpenCode session.created did not match the created session");
+				auto inbox = resumeId.length ? server_.client.request("GET", "/api/session/" ~ data.id ~ "/inbox")
+					: resolve(HttpJsonResponse.init);
+				return inbox.then((inboxResponse) {
+					if (ending_.begun)
+						return resolve();
+					return finishOpening(data, raw, directory, config, rows, inboxResponse.responseBody);
+				});
+			});
+		}).except((Exception error) { failRequest(error); }).ignoreResult();
+	}
+
+	private Promise!void finishOpening(NativeSession data, string raw, string directory, SessionConfig config,
+		TranslatedEvent[] rows, string inboxRaw = null)
+	{
+		id_ = data.id;
+		model_ = normalizeNativeModel(data.model);
+		fold_ = new OpencodeSessionFold(id_);
+		fold_.onProtocolFailure = &fail;
+		if (inboxRaw.length)
+			fold_.seedInbox(jsonParse!InboxResponse(inboxRaw).data);
+		fold_.onPermissionAsked = &askPermission;
+		fold_.onPermissionReplied = (const ref PermissionRepliedData permission, string) {
+			withdrawPermission(permission.requestID);
+		};
+		fold_.onFormCreated = &cancelForm;
+		auto init = TranslatedEvent(toJson(SessionInitEvent(session_id: id_,
+			model: model_.id.length ? model_.providerID ~ "/" ~ model_.id : null, cwd: directory, agent_version: version_,
+			permission_mode: permissionMode(config.permissions.policy), agent: "opencode", agent_name: config.agentName)),
+			raw);
+		// Native model-switched records need session/init even in replay.
+		openingHistory_ = [init] ~ rows;
+		foreach_reverse (ref row; rows)
+			if (translatedEventHead(row.translated).type == "turn/result")
+			{
+				foldedIdleIds_[idleMessageId(row.raw)] = true;
+				break;
+			}
+		if (started_)
+			started_(id_);
+		if (persisted_)
+			persisted_(id_);
+		output_.sequence({ output_.publish(init); });
+		foreach (frame; openingFrames_)
+			receiveEvent(frame);
+		openingFrames_ = null;
+		if (ending_.begun)
+			return resolve();
+		opening_ = false;
+		readiness_.open();
+		state_.update(inputState);
+		if (pauseChanged_)
+			pauseChanged_();
+		output_.whenIdle(&onOutputIdle);
+		return resolve();
+	}
+
+	private void receiveEvent(string raw)
+	{
+		EventScopeEnvelope event;
+		try
+		{
+			event = decodeEventScope(raw);
+			if (!fold_ && event.type != "session.created")
+			{
+				openingFrames_ ~= raw;
+				return;
+			}
+			if (posted_ && event.type == "session.inbox.enqueued")
+			{
+				requireEventSession(event, fold_);
+				if (readJsonDiscriminator(event.data.json, "inboxID") == posted_.prompt.id)
+					posted_.echoSeen = true;
+			}
+		}
+		catch (Exception error)
+		{
+			output_.sequence({
+				output_.publish(TranslatedEvent(makeUnrecognizedEvent(error.msg), raw));
+				fail(error.msg);
+				if (draining_)
+					output_.whenIdle(&onOutputIdle);
+			});
+			return;
+		}
+		output_.sequence({ handleEvent(raw, event); });
+	}
+
+	private void handleEvent(string raw, EventScopeEnvelope event)
+	{
+		scope (exit)
+			if (draining_)
+				output_.whenIdle(&onOutputIdle);
+		try
+		{
+			if (fold_ is null)
+			{
+				auto id = decodeSessionCreatedEvent(raw).data.sessionID;
+				enforce(!createdId_.length || createdId_ == id,
+					"OpenCode received session.created for another session while opening");
+				createdId_ = id;
+				return;
+			}
+			// Global forms belong to the root. Unit F replaces this check with
+			// routing blocking requests and other events to the owning fold.
+			requireEventSession(event, fold_);
+			if (executionTerminal(event.type))
+				enforce(event.id.startsWith("evt_"), "Invalid OpenCode terminal event ID");
+		}
+		catch (Exception error)
+		{
+			output_.publish(TranslatedEvent(makeUnrecognizedEvent(error.msg), raw));
+			if (fold_ && requiresNativeReply(event.type))
+				fail("Cannot answer OpenCode " ~ event.type ~ ": " ~ error.msg ~ " — " ~ raw);
+			else if (fold_ && inboxLifecycleEvent(event.type) && (draining_ || fold_.awaitingEcho
+				|| fold_.inExecution || fold_.hasPendingInbox))
+				fail(error.msg);
+			return;
+		}
+		auto wasExecuting = fold_.inExecution;
+		foreach (row; fold_.fold(raw))
+			output_.publish(row);
+		if (executionTerminal(event.type))
+		{
+			// Native message-updater projects terminals under SessionMessage.ID.fromEvent.
+			// Shutdown interruption deliberately has no idle record and cannot be an EOF target.
+			foldedIdleIds_["msg_" ~ event.id[4 .. $]] = true;
+		}
+		if (wasExecuting && !fold_.inExecution)
+		{
+			foreach (request; permissions_.keys)
+				withdrawPermission(request);
+			if (abandoned_)
+				abandoned_();
+			if (auto terminal = modelTerminal_)
+			{
+				modelTerminal_ = null;
+				terminal.fulfill();
+			}
+		}
+		state_.update(inputState);
+	}
+
+	@property InputState inputState()
+	{
+		if (opening_)
+			return InputState.starting;
+		return switching_ || inputClosed ? InputState.busy : InputState.ready;
+	}
+
+	@property void onInputStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
+
+	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
+		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
+		MessageSource source = MessageSource.harness)
+	{
+		return sendWithReceiptDecision(content, correlationId, isContextBootstrap, () => null, source);
+	}
+
+	Promise!AgentSubmissionReceipt sendWithReceiptDecision(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, Exception delegate() decideReceipt,
+		MessageSource source = MessageSource.user)
+	{
+		auto submission = new Submission;
+		submission.receipt = new Promise!AgentSubmissionReceipt;
+		submission.prompt = userPrompt(content, source);
+		submission.correlation = correlationId;
+		submission.decide = decideReceipt;
+		readiness_.wait({
+			queued_ ~= submission;
+			output_.whenIdle(&onOutputIdle);
+		}, (Exception error) { submission.receipt.reject(error); });
+		return submission.receipt;
+	}
+
+	private void onOutputIdle()
+	{
+		if (draining_)
+			advanceDrain();
+		else if (!ending_.begun && !closing_ && !opening_ && !posted_ && !switching_ && queued_.length)
+			dispatchSubmission();
+	}
+
+	private void dispatchSubmission()
+	{
+		auto submission = posted_ = queued_.front;
+		queued_.popFront();
+		submission.barrier = new SessionOutput.Barrier;
+		output_.hold(submission.barrier);
+		resolve().then(() => server_.client.request("POST", path ~ "/prompt", toJson(submission.prompt)))
+			.then((response) {
+				try
+				{
+					enforce(response.status == 200, "OpenCode prompt admission expected HTTP 200");
+					auto admission = jsonParse!InboxAdmission(response.responseBody).data;
+					enforce(admission.id == submission.prompt.id && admission.sessionID == id_
+						&& admission.type == "user", "OpenCode returned a mismatched prompt admission");
+					validateInboxDelivery(admission.delivery);
+					jsonParse!InboxUserPayload(admission.payload.json);
+				}
+				catch (Exception error)
+				{
+					settleSubmission(error, true);
+					return;
+				}
+				settleSubmission(null, false);
+			}, (Exception error) {
+				settleSubmission(error, !cast(OpencodeHttpException) error || submission.echoSeen);
+			}).ignoreResult();
+	}
+
+	private void settleSubmission(Exception refusal, bool lost)
+	{
+		auto submission = posted_;
+		posted_ = null;
+		auto id = submission.prompt.id;
+		if (lost)
+			fail(refusal.msg);
+		if (!refusal)
+		{
+			try
+				refusal = submission.decide();
+			catch (Exception error)
+				refusal = error;
+			fold_.expectEcho(id, refusal ? null : submission.correlation);
+		}
+		else if (submission.echoSeen)
+			fold_.expectEcho(id, null);
+		else
+			fold_.forbidEcho(id);
+		if (refusal)
+			submission.receipt.reject(refusal);
+		else
+			submission.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+		output_.commit(submission.barrier);
+		output_.whenIdle(&onOutputIdle);
+	}
+
+	private void rejectQueued(Exception reason)
+	{
+		auto queued = move(queued_);
+		foreach (submission; queued[])
+			submission.receipt.reject(reason);
+	}
+
+	void invalidatePendingSubmittedMessages() {}
+	@property string imageInputRefusal() { return null; }
+
+	Promise!void setModel(ModelChange change)
+	{
+		if (inputClosed || opening_ || switching_ || fold_.inExecution || posted_ || queued_.length
+			|| output_.hasHeldOutput)
+			return reject!void(new Exception(betweenTurnsRejection));
+
+		auto selection = change.model.get("");
+		auto effort = change.effort.get("");
+		if (!change.model.isNull && !selection.length && model_.id.length)
+			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
+		if (!selection.length && !effort.length && (change.effort.isNull || !model_.id.length))
+			return resolve();
+		try
+			validateOpenCodeModelEffort(selection.length ? selection : model_.id, effort);
+		catch (Exception error)
+			return reject!void(error);
+
+		struct ModelChangeSource { ModelRequest request; ushort status; }
+		ModelRequest request;
+		Promise!HttpJsonResponse writeModel()
+		{
+			if (closing_)
+				throw new OpencodeHttpClosed;
+			// Native idle can precede the terminal frame. Let the fold catch up
+			// before writing. An autonomous wake after native idle can still race
+			// the write, as with other drivers.
+			if (fold_.inExecution)
+			{
+				modelTerminal_ = new Promise!void;
+				return modelTerminal_.then(&writeModel);
+			}
+			return server_.client.request("POST", path ~ "/model", toJson(request));
+		}
+
+		switching_ = true;
+		return resolve().then({
+			request.model = selection.length ? nativeModel(selection, model_.variant) : model_;
+			// A present empty effort selects the explicit model's default
+			// variant. Only an omitted effort keeps the current variant.
+			if (!change.effort.isNull)
+				request.model.variant = effort.length ? effort : "default";
+			state_.update(inputState);
+			return fold_.hasOutstandingAdmissions ? server_.waitForIdle(id_) : resolve();
+		}).then(&writeModel).then((response) {
+			// OpenCode 2.5.1 returns 204, so the accepted request is our model state.
+			model_ = normalizeNativeModel(request.model);
+			// This HTTP model response has no position in the native stream.
+			output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(
+				model: model_.providerID ~ "/" ~ model_.id)), toJson(ModelChangeSource(request, response.status))));
+			switching_ = false;
+			state_.update(inputState);
+			output_.whenIdle(&onOutputIdle);
+		}).except((Exception error) {
+			switching_ = false;
+			state_.update(inputState);
+			output_.whenIdle(&onOutputIdle);
+			throw error;
+		});
+	}
+
+	private void advanceDrain()
+	{
+		if (posted_ || switching_ || interruptPending_ || closing_ || fold_.awaitingEcho)
+			return;
+		if (eofObserved_)
+		{
+			// A later background execution can be running when the captured terminal folds.
+			if (!eofIdleId_.length || eofIdleId_ in foldedIdleIds_)
+				closeLease();
+			return;
+		}
+		if (eofStarted_ || fold_.inExecution)
+			return;
+
+		// In pinned OpenCode 2.5.1 the experimental wait fences the coordinator,
+		// not SSE. The newest projected idle message identifies the terminal
+		// that the live stream still needs to deliver. A wake that completes
+		// between wait and lookup can supply that idle message. Its terminal
+		// already exists natively, so the stream only has to catch up.
+		eofStarted_ = true;
+		resolve().then(() => server_.waitForIdle(id_))
+			.then(() => fetchLatestIdleMessage(server_.waitClient, id_)).then((idleId) {
+				eofIdleId_ = idleId;
+				eofObserved_ = true;
+				output_.whenIdle(&onOutputIdle);
+			}).except((Exception error) { failRequest(error); }).ignoreResult();
+	}
+
+	void interrupt()
+	{
+		if (!inputClosed && !opening_ && !interruptPending_)
+			interruptRoot();
+	}
+
+	private void interruptRoot()
+	{
+		interruptPending_ = true;
+		struct InterruptResponse { @JSONRequired bool interrupted; }
+		resolve().then(() => server_.client.request("POST", path ~ "/interrupt")).then((response) {
+			enforce(response.status == 200, "OpenCode interrupt expected HTTP 200");
+			jsonParse!InterruptResponse(response.responseBody);
+			interruptPending_ = false;
+			output_.whenIdle(&onOutputIdle);
+		}).except((Exception error) {
+			interruptPending_ = false;
+			failRequest(error);
+		}).ignoreResult();
+	}
+
+	void end(EndMode mode)
+	{
+		if (frozen)
+			process.setFrozen(false);
+		releasePauseOutput();
+		if (ending_.begin(EndingCause.requested))
+		{
+			auto reason = new Exception("OpenCode session input is closed");
+			readiness_.close(reason);
+			rejectQueued(reason);
+			output_.sequence({ ending_.notify(null); });
+		}
+		if (mode == EndMode.terminate && !terminated_)
+		{
+			terminated_ = true;
+			if (canKill)
+				process.terminate();
+		}
+		if (mode == EndMode.terminate || opening_)
+		{
+			draining_ = false;
+			closeLease();
+		}
+		else if (!closing_)
+		{
+			draining_ = true;
+			output_.whenIdle(&onOutputIdle);
+		}
+		state_.update(inputState);
+	}
+
+	private void cancelModelTerminalWait()
+	{
+		if (auto terminal = modelTerminal_)
+		{
+			modelTerminal_ = null;
+			terminal.reject(new OpencodeHttpClosed);
+		}
+	}
+
+	private void closeLease()
+	{
+		if (closing_)
+			return;
+		closing_ = true;
+		cancelModelTerminalWait();
+		server_.close();
+		if (!process && !server_.client)
+			onNextTick(socketManager, { processExited(0); });
+	}
+
+	private void failRequest(Exception error, string raw = null)
+	{
+		if (!cast(OpencodeHttpClosed) error)
+			fail(raw.length ? error.msg ~ " — " ~ raw : error.msg);
+	}
+
+
+	private void fail(string reason)
+	{
+		if (closing_)
+			return;
+		draining_ = false;
+		if (ending_.begin(opening_ ? EndingCause.startupFailed : EndingCause.lost))
+		{
+			if (opening_)
+				failure_ = reason;
+			auto error = new Exception(reason);
+			readiness_.close(error);
+			rejectQueued(error);
+			output_.sequence({ ending_.notify(reason); });
+		}
+		else if (ending_.cause == EndingCause.requested)
+			output_.sequence({
+				if (ending_.handler)
+					ending_.handler(EndingCause.lost, reason);
+			});
+		closeLease();
+	}
+
+	private void processExited(int status)
+	{
+		closing_ = true;
+		cancelModelTerminalWait();
+		draining_ = false;
+		auto reason = new Exception("OpenCode process exited");
+		const notifyEnding = ending_.begin(EndingCause.exited);
+		if (notifyEnding)
+		{
+			readiness_.close(reason);
+		}
+		rejectQueued(reason);
+		output_.sequence({
+			if (instructions_.length)
+			{
+				try
+					remove(instructions_);
+				catch (Exception error)
+				{
+					if (stderr_)
+						stderr_(error.msg);
+				}
+				instructions_ = null;
+			}
+			foreach (request; permissions_.keys)
+				withdrawPermission(request);
+			if (notifyEnding)
+				ending_.notify(null);
+			if (exited_)
+				exited_(status);
+		});
+	}
+
+	private void cancelForm(const ref FormCreatedData form, string directory, string raw)
+	{
+		auto cancelPath = formCancelPath(form);
+		auto formId = form.form.id;
+		auto title = form.form.title;
+		// Global forms are scoped to the event's location. Session forms
+		// are routed using their session ID.
+		auto globalDirectory = form.form.sessionID == "global" ? directory : null;
+		resolve().then(() => server_.client.request("DELETE", cancelPath, null, globalDirectory))
+			.then((HttpJsonResponse) {
+				output_.sequence({
+					output_.publish(TranslatedEvent(toJson(AgentNoticeEvent(severity: TaskDiagnosticSeverity.warning,
+						subject: "Unsupported OpenCode form cancelled", body: title)), raw));
+				});
+			}).except((Exception error) {
+				if (!isStaleSettlement!FormAlreadySettled(error, 409, "FormAlreadySettledError", formId))
+					failRequest(error, raw);
+			}).ignoreResult();
+	}
+
+	private void askPermission(const ref PermissionAskedData request, string raw)
+	{
+		enforce(!request.source.isNull, "OpenCode permission has no tool source");
+		auto callId = request.source.get.id;
+		auto id = request.id;
+		auto tool = fold_.openTool(callId);
+		enforce(tool !is null, "OpenCode permission refers to an unknown tool " ~ callId);
+		auto ruling = preTool_(ToolPermissionRequest(callId, tool.name, tool.input));
+		void reply(bool allow)
+		{
+			resolve().then({
+				if (id !in permissions_)
+					return resolve();
+				struct Reply { string decision; }
+				return server_.client.request("POST", path ~ "/permission/" ~ id ~ "/reply",
+					toJson(Reply(allow ? "once" : "reject"))).then((HttpJsonResponse) {});
+			}).except((Exception error) {
+				if (isStaleSettlement!PermissionNotFound(error, 404, "PermissionNotFoundError", id))
+					withdrawPermission(id);
+				else
+					failRequest(error, raw);
+			}).ignoreResult();
+		}
+		permissions_[id] = callId;
+		final switch (ruling.decision)
+		{
+		case ToolCallDecision.allow:
+			reply(true);
+			break;
+		case ToolCallDecision.deny:
+			reply(false);
+			break;
+		case ToolCallDecision.ask:
+		case ToolCallDecision.classifier:
+			auto prompt = PermissionPrompt(callId, tool.name, tool.input,
+				request.message, tool.toolServer, tool.toolSource);
+			resolve().then(() => requestPermission_(prompt, PermissionEscalation.policyAsk))
+				.then((decisionJson) {
+					@JSONPartial static struct Decision { string behavior; }
+					reply(jsonParse!Decision(decisionJson).behavior == "allow");
+				}).except((Exception error) { failRequest(error, raw); }).ignoreResult();
+			break;
+		}
+	}
+
+	private void withdrawPermission(string id)
+	{
+		if (auto callId = id in permissions_)
+		{
+			auto toolUseId = *callId;
+			permissions_.remove(id);
+			if (withdraw_)
+				withdraw_(toolUseId);
+		}
+	}
+
+	Promise!DriverHistory readHistory(string id)
+	{
+		auto result = new Promise!DriverHistory;
+		readiness_.wait({
+			enforce(id == id_, "OpenCode live history must belong to its leased session");
+			result.fulfill(DriverHistory(openingHistory_));
+		}, (Exception error) { result.reject(error); });
+		return result;
+	}
+
+	void signalScopeKill() { process.signalScopeKill(); }
+	bool kill()
+	{
+		if (!process)
+			return false;
+		auto killed = process.kill();
+		releasePauseOutput();
+		return killed;
+	}
+	@property bool canKill() const { return server_.lease.alive; }
+	@property string pauseUnavailable() const
+	{
+		return fold_ ? server_.lease.process.pauseUnavailable : "Task is starting";
+	}
+	@property bool frozen() const { return server_.lease.alive && server_.lease.process.frozen; }
+	void setFrozen(bool frozen)
+	{
+		process.setFrozen(frozen);
+		if (frozen)
+		{
+			pauseOutput_ = new SessionOutput.Barrier;
+			output_.hold(pauseOutput_);
+		}
+		else
+			releasePauseOutput();
+	}
+
+	private void releasePauseOutput()
+	{
+		if (pauseOutput_)
+		{
+			output_.commit(pauseOutput_);
+			pauseOutput_ = null;
+		}
+	}
+
+	@property void onHeldReaped(void delegate() callback) { heldReaped_ = callback; }
+	@property void onPauseAvailabilityChanged(void delegate() callback) { pauseChanged_ = callback; }
+	@property void onReaped(void delegate() callback) { reaped_ = callback; }
+	@property string killScope() const { return "process"; }
+	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+	@property void onWorkerSpawned(void delegate() callback) { workerSpawned_ = callback; }
+	@property void onNativeSessionStarted(void delegate(string) callback) { started_ = callback; }
+	@property void onNativeSessionPersisted(void delegate(string) callback)
+	{
+		persisted_ = callback;
+		if (id_.length && callback)
+			callback(id_);
+	}
+	@property void onOutput(void delegate(TranslatedEvent) callback) { output_.sink = callback; }
+	@property void onStderr(void delegate(string) callback) { stderr_ = callback; }
+	@property string startupFailure() { return failure_; }
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
+	@property Nullable!ExecFailure execFailure() { return process ? process.execFailure : Nullable!ExecFailure.init; }
+	@property Nullable!MemoryKill memoryKill() { return process ? process.memoryKill : Nullable!MemoryKill.init; }
+	@property void onExit(void delegate(int) callback) { exited_ = callback; }
+	@property void onToolCallsAbandoned(void delegate() callback) { abandoned_ = callback; }
+	@property bool alive() { return server_.lease.alive; }
+	@property bool toolCallsSurviveStdinClose() { return true; }
+	@property bool inputClosed() { return ending_.begun; }
+	@property const(BackgroundWork)[] backgroundWork() { return fold_ ? fold_.backgroundWork() : null; }
+	@property void onToolPermissionRequest(Promise!string delegate(PermissionPrompt, PermissionEscalation) callback)
+	{
+		requestPermission_ = callback;
+	}
+	@property void onToolPermissionRequestWithdrawn(void delegate(string) callback) { withdraw_ = callback; }
+	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) callback) { preTool_ = callback; }
+}
+
+@("OpenCode generates ordered permissions and exposes the CyDo MCP tools directly")
+unittest
+{
+	SessionConfig config;
+	auto generated = sessionConfig(42, config, "/tmp/instructions");
+	assert(generated.permissions == [
+		PermissionRule("*", "*", "ask"),
+		PermissionRule("mcp__cydo__*", "*", "allow"),
+		PermissionRule("question", "*", "deny"),
+		PermissionRule("subagent", "*", "deny"),
+	]);
+	auto decoded = jsonParse!OpenCodeConfig(toJson(generated));
+	assert(decoded.instructions == ["/tmp/instructions"]);
+	assert(decoded.permissions == generated.permissions);
+	assert(!decoded.mcp["mcp__cydo_"].codemode);
+	assert(decoded.update == "disable");
+}
+
+@("OpenCode parses prefixed semver output")
+unittest
+{
+	import std.exception : assertThrown;
+	assert(parseVersion("opencode v2.5.1\n") == "2.5.1");
+	assert(parseVersion("opencode v2.5.1-alpha.1+test") == "2.5.1-alpha.1+test");
+	assertThrown!Exception(parseVersion("2.5.1"));
+}
+
+
+@("OpenCode model refs split provider and model and reject malformed selections")
+unittest
+{
+	import std.exception : assertThrown;
+	assert(nativeModel("anthropic/claude", "high") == ModelRef("anthropic", "claude", "high"));
+	foreach (invalid; ["missing-separator", "/only-model", "only-provider/"])
+		assertThrown!Exception(nativeModel(invalid, null));
+}
+
+@("OpenCode validates scope and shell ownership before folding live events")
+unittest
+{
+	auto session = new OpencodeSession;
+	session.id_ = "root";
+	session.fold_ = new OpencodeSessionFold("root");
+	TranslatedEvent[] rows;
+	session.onOutput = (row) { rows ~= row; };
+
+	foreach (type, data; [
+		"session.execution.started": `{"sessionID":"other"}`,
+		"form.cancelled": `{"sessionID":"other"}`,
+		"experimental.job.updated": `{"info":{"sessionID":"other"}}`,
+		"shell.created": `{"info":{"id":"foreign","metadata":{"sessionID":"other"}}}`,
+		"shell.exited": `{"id":"foreign","status":"exited","exit":0}`,
+		"shell.deleted": `{"id":"foreign"}`,
+	])
+	{
+		auto raw = `{"id":"evt_1","created":1,"type":` ~ toJson(type) ~ `,"data":` ~ data ~ "}";
+		auto count = rows.length;
+		session.receiveEvent(raw);
+		assert(rows.length == count + 1 && rows[$ - 1].raw == raw);
+		assert(translatedEventHead(rows[$ - 1].translated).type == "agent/unrecognized");
+	}
+	assert(!session.fold_.inExecution && !session.fold_.ownsShell("foreign"));
+
+	enum shellCreated = `{"id":"evt_2","created":2,"type":"shell.created","data":`
+		~ `{"info":{"id":"own","status":"running","command":"echo hi","cwd":"/work","shell":"sh",`
+		~ `"file":"/tmp/result","metadata":{"sessionID":"root"},"time":{"started":1}}}}`;
+	auto count = rows.length;
+	session.receiveEvent(shellCreated);
+	assert(session.fold_.ownsShell("own") && rows.length == count);
+	session.receiveEvent(`{"id":"evt_3","created":3,"type":"shell.exited","data":{"id":"own","status":"exited","exit":0}}`);
+	session.receiveEvent(`{"id":"evt_4","created":4,"type":"shell.deleted","data":{"id":"own"}}`);
+	assert(rows.length == count);
+}
+
+@("OpenCode cancels a global MCP form at its event location")
+unittest
+{
+	auto session = testSession();
+	session.fold_.onFormCreated = &session.cancelForm;
+	enum raw = `{"id":"evt_f","created":1,"type":"form.created","location":{"directory":"/moved/root with spaces"},`
+		~ `"data":{"form":{"id":"form_1","sessionID":"global","title":"mcp__cydo__verifier is requesting input",`
+		~ `"metadata":{"kind":"mcp-elicitation","server":"mcp__cydo__verifier","message":"Verifier form request"},`
+		~ `"fields":[{"key":"name","title":"name","required":true,"type":"string"}]}}}`;
+	int deletes, notices;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode global form at a moved location", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	fixture = LoopbackFixture.start((request, conn) {
+		assert(request.method == "DELETE" && request.resource == "/api/session/global/form/form_1");
+		assert(request.headers["x-opencode-directory"] == "%2Fmoved%2Froot%20with%20spaces");
+		++deletes;
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.NoContent;
+		conn.sendResponse(response);
+	});
+	session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	session.onOutput = (row) {
+		assert(translatedEventHead(row.translated).type == "agent/notice", row.translated);
+		assert(row.raw == raw && deletes == 1);
+		++notices;
+		session.end(EndMode.terminate);
+	};
+	session.receiveEvent(raw);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(deletes == 1 && notices == 1 && session.closing_ && session.server_.client.closed);
+}
+
+@("OpenCode one-shot fetches a successful terminal answer only")
+unittest
+{
+	assert(oneShotSucceeded(TurnResultEvent(subtype: "success", end_reason: TurnEndReason.completed)));
+	assert(!oneShotSucceeded(TurnResultEvent(subtype: "interrupted", end_reason: TurnEndReason.interrupted)));
+	assert(!oneShotSucceeded(TurnResultEvent(subtype: "error", is_error: true)));
+}
+
+@("OpenCode repeated End waits for a late accepted receipt and the running turn")
+unittest
+{
+	auto session = testSession();
+	bool accepted;
+	int terminals, echoes, waits;
+	session.onOutput = (row) {
+		auto kind = translatedEventHead(row.translated).type;
+		assert(kind != "agent/unrecognized", row.translated);
+		if (kind == "turn/result")
+			++terminals;
+		if (kind == "item/started")
+		{
+			++echoes;
+			assert(accepted && translatedEventAs!ItemStartedEvent(row.translated).correlation_id == "nonce");
+		}
+	};
+
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode admission drain", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	fixture = LoopbackFixture.start((request, conn) {
+		auto response = new HttpResponse;
+		if (request.resource == testSessionPath ~ "/prompt")
+		{
+			auto id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+			session.end(EndMode.finishTurn);
+			session.end(EndMode.finishTurn);
+			assert(!session.server_.client.closed);
+			inboxFrame(session, "enqueued", id);
+			setAdmissionResponse(response, id);
+		}
+		else if (isTestIdleLookup(request))
+			jsonResponse(response, completedMessagePage);
+		else
+		{
+			assert(request.method == "POST" && request.resource == testWaitPath && ++waits == 1);
+			assert(accepted && echoes == 1 && terminals == 1);
+			response.status = HttpStatusCode.NoContent;
+		}
+		conn.sendResponse(response);
+	});
+	session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	execution(session, "started");
+	session.sendWithReceiptDecision([ContentBlock("text", "hello")], "nonce", false, {
+		assert(session.ending_.begun && session.output_.hasHeldOutput);
+		return null;
+	}).then((AgentSubmissionReceipt receipt) {
+		assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+		accepted = true;
+		execution(session, "succeeded");
+	}).ignoreResult();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(session.closing_ && session.server_.client.closed && waits == 1);
+}
+
+version (unittest)
+{
+	import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
+	import ae.net.http.server : HttpServerConnection;
+	import ae.sys.data : Data;
+	import ae.sys.dataset : DataVec, joinData;
+	import cydo.foundation.testing : HangGuard, drainNextTicks;
+	import std.string : representation;
+
+	private enum testSessionPath = "/api/session/root";
+	private enum testWaitPath = "/api/experimental/session/root/wait";
+
+	private void jsonResponse(HttpResponse response, string body)
+	{
+		response.status = HttpStatusCode.OK;
+		response.headers["Content-Type"] = "application/json";
+		response.data = DataVec(Data(body.representation));
+	}
+
+	private string inboxRecord(string id, string type, string text)
+	{
+		return `{"id":` ~ toJson(id) ~ `,"sessionID":"root","time":{"created":1},"type":` ~ toJson(type)
+			~ `,"delivery":"steer","payload":{"text":` ~ toJson(text) ~ "}}";
+	}
+
+	private void setAdmissionResponse(HttpResponse response, string id)
+	{
+		jsonResponse(response, `{"data":` ~ inboxRecord(id, "user", "hello") ~ "}");
+	}
+
+	// GET /message?limit=200&order=desc responses from OpenCode 2.5.1:
+	// empty before admission, then a completed or interrupted execution.
+	private enum emptyMessagePage = `{"data":[],"cursor":{"previous":null,"next":null}}`;
+	private enum completedMessagePage = `{"data":[{"id":"msg_284cc2887001vksLRPfenWolkH","time":{"created":1797524301959},"type":"idle","outcome":"succeeded"},{"id":"msg_284cc2862001Ov92O2th74WeAF","time":{"created":1797524301929,"firstToken":1797524301948,"streamed":1797524301954,"completed":1797524301955},"type":"assistant","agent":"build","model":{"id":"claude-sonnet-4-6","providerID":"anthropic","variant":"default"},"content":[{"type":"text","text":"verification-eof-fence"}],"finish":"stop","rawFinish":"end_turn","cost":0.00036,"tokens":{"input":10,"output":22,"reasoning":0,"cache":{"read":0,"write":0}}},{"id":"msg_284cc2655001n6rJZuHqJJQl61","time":{"created":1797524301908},"text":"reply with \"verification-eof-fence\"","type":"user"}],"cursor":{"previous":"eyJpZCI6Im1zZ18yODRjYzI4ODcwMDF2a3NMUlBmZW5Xb2xrSCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0","next":"eyJpZCI6Im1zZ18yODRjYzI2NTUwMDFuNnJKWnVIcUpKUWw2MSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"}}`;
+	private enum interruptedMessagePage = `{"data":[{"id":"msg_284cd85cf001njIEUq5HZv9xIj","time":{"created":1797524391375},"type":"idle","outcome":"interrupted"},{"id":"msg_284cd83c3001fdHzgLo4Npgfyv","time":{"created":1797524391341},"text":"reply with \"verification-eof-fence\"","type":"user"}],"cursor":{"previous":"eyJpZCI6Im1zZ18yODRjZDg1Y2YwMDFuaklFVXE1SFp2OXhJaiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0","next":"eyJpZCI6Im1zZ18yODRjZDgzYzMwMDFmZEh6Z0xvNE5wZ2Z5diIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"}}`;
+	private enum completedEventId = "evt_284cc2887001vksLRPfenWolkH";
+	private enum interruptedEventId = "evt_284cd85cf001njIEUq5HZv9xIj";
+
+	private bool isTestIdleLookup(HttpRequest request)
+	{
+		return request.method == "GET" && request.resource == testSessionPath ~ "/message?limit=200&order=desc";
+	}
+
+	private string frameJson(string type, string data, long seq)
+	{
+		auto id = type == "session.execution.interrupted" ? interruptedEventId : completedEventId;
+		return `{"id":` ~ toJson(id) ~ `,"created":1,"type":` ~ toJson(type)
+			~ `,"durable":{"aggregateID":"root","seq":` ~ seq.to!string ~ `,"version":1},"data":` ~ data ~ "}";
+	}
+
+	private void frame(OpencodeSession session, string type, string data, long seq = 1)
+	{
+		session.receiveEvent(frameJson(type, data, seq));
+	}
+
+	private void execution(OpencodeSession session, string phase)
+	{
+		frame(session, "session.execution." ~ phase, phase == "interrupted"
+			? `{"sessionID":"root","reason":"user"}` : `{"sessionID":"root"}`);
+	}
+
+	private void inboxFrame(OpencodeSession session, string phase, string id, string type = "user")
+	{
+		auto data = `{"sessionID":"root","inboxID":` ~ toJson(id);
+		if (phase == "enqueued")
+			data ~= `,"item":{"type":` ~ toJson(type) ~ `,"delivery":"steer","payload":{"text":"hello"}}`;
+		frame(session, "session.inbox." ~ phase, data ~ "}");
+	}
+
+	private OpencodeSession testSession()
+	{
+		auto session = new OpencodeSession;
+		session.id_ = "root";
+		session.fold_ = new OpencodeSessionFold("root");
+		session.fold_.onProtocolFailure = &session.fail;
+		session.opening_ = false;
+		session.readiness_.open();
+		return session;
+	}
+}
+
+version (linux) version (unittest)
+private void assertOpencodeLeaseEnvironment(bool isolated, bool bubblewrap = false)
+{
+	import cydo.foundation.platform.process : resolveSpawnExecutable;
+	import cydo.foundation.testing : TestDir;
+	import std.conv : octal;
+	import std.file : readText, setAttributes, write;
+
+	auto scratch = TestDir("opencode-lease-env");
+	auto passwordFile = buildPath(scratch.path, "password");
+	auto configFile = buildPath(scratch.path, "config");
+	enum stalePassword = "configured stale password";
+	auto executable = buildPath(scratch.path, "lease-probe");
+	write(executable, "#!" ~ resolveSpawnExecutable("sh") ~ " -e\n" ~ q"SH
+		umask 077
+		printf '%s' "${OPENCODE_PASSWORD-}" > password
+		printf '%s' "${OPENCODE_CONFIG_CONTENT-}" > config
+		printf '%s' "${OPENCODE_DISABLE_AUTOUPDATE-}" > autoupdate
+		IFS= read -r readiness < readiness
+		printf '%s\n' "$readiness"
+		while IFS= read -r line; do :; done
+SH");
+	setAttributes(executable, octal!700);
+
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.core.cwd = scratch.path;
+	launch.core.replaceEnvironment = isolated;
+	launch.core.env = [
+		"OPENCODE_PASSWORD": stalePassword,
+		"OPENCODE_CONFIG_CONTENT": "{}",
+		"OPENCODE_DISABLE_AUTOUPDATE": "0",
+	];
+	launch.prepared = isolated;
+	if (bubblewrap)
+		launch.recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+
+	string previousPassword;
+	foreach (instruction; ["first lease = session instructions", "second lease = session instructions"])
+	{
+		string childPassword;
+		auto fixture = LoopbackFixture.start((request, conn) {
+			childPassword = readText(passwordFile);
+			auto response = new HttpResponse;
+			response.status = childPassword.length && request.headers.get("Authorization", "") == basicAuthHeader(childPassword)
+				? HttpStatusCode.NoContent : HttpStatusCode.Unauthorized;
+			conn.sendResponse(response);
+		});
+		scope (exit) fixture.stop();
+		write(buildPath(scratch.path, "readiness"), toJson(["url": fixture.baseUrl]) ~ "\n");
+
+		auto config = OpenCodeConfig(instructions: [instruction]);
+		auto worker = new NativeServer;
+		auto guard = HangGuard("OpenCode lease environment", { worker.lease.kill(); fixture.stop(); });
+		scope (exit) guard.cancel();
+		string failure;
+		bool authorized;
+		int[] exits;
+		worker.onFailure = (reason) { failure = reason; worker.close(); };
+		worker.onExit = (status) { exits ~= status; fixture.stop(); guard.cancel(); };
+		worker.events.onConnected = (string) {
+			worker.client.request("GET", "/").then((response) {
+				authorized = response.status == 204;
+				worker.close();
+			}, (error) { worker.onFailure(error.msg); }).ignoreResult();
+		};
+		worker.start(launch, config, false);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(failure is null, failure);
+		assert(authorized && exits == [0]);
+		assert(childPassword != stalePassword && childPassword != previousPassword,
+			"Expected a fresh password in the child");
+		assert(readText(configFile) == toJson(config), "Expected this lease's configuration in the child");
+		assert(readText(buildPath(scratch.path, "autoupdate")) == "1",
+			"Expected the lease to disable autoupdate in the child");
+		previousPassword = childPassword;
+	}
+}
+
+version (linux)
+@("OpenCode's direct and env-isolated children receive fresh lease credentials and config")
+unittest
+{
+	assertOpencodeLeaseEnvironment(false);
+	assertOpencodeLeaseEnvironment(true);
+}
+
+version (linux)
+@("OpenCode's Bubblewrap child receives fresh lease credentials and config")
+unittest
+{
+	import cydo.foundation.testing : externalTestsEnabled;
+
+	if (externalTestsEnabled("OpenCode lease environment in real bwrap"))
+		assertOpencodeLeaseEnvironment(true, true);
+}
+
+@("OpenCode delivers the terminal while the shell is active before folding a held background wake")
+unittest // D1
+{
+	auto session = testSession();
+	auto hold = new SessionOutput.Barrier;
+	session.output_.hold(hold);
+	string[] interesting;
+	session.onOutput = (row) {
+		auto type = translatedEventHead(row.translated).type;
+		assert(type != "agent/unrecognized", row.translated);
+		if (type == "turn/result")
+		{
+			interesting ~= type;
+			assert(session.backgroundWork.length == 1 && session.backgroundWork[0].id == "sh");
+		}
+		if (type == "item/started" && translatedEventAs!ItemStartedEvent(row.translated).is_synthetic)
+			interesting ~= "synthetic";
+		if (type == "turn/working")
+		{
+			if (interesting.length)
+				assert(!session.backgroundWork.length);
+			interesting ~= type;
+		}
+	};
+	execution(session, "started");
+	frame(session, "session.tool.input.started", `{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":"shell"}`);
+	frame(session, "session.tool.called", `{"sessionID":"root","assistantMessageID":"m1","id":"tool","input":{"command":"echo hello"},"executed":false}`);
+	session.receiveEvent(`{"id":"evt","created":1,"type":"session.tool.success","durable":{"aggregateID":"root","seq":1,"version":2},"data":{"sessionID":"root","assistantMessageID":"m1","id":"tool","content":[{"type":"text","text":"running"}],"metadata":{"status":"running","shellID":"sh"},"executed":false}}`);
+	execution(session, "succeeded");
+	session.receiveEvent(`{"id":"evt","created":2,"type":"shell.exited","data":{"id":"sh","status":"exited","exit":0}}`);
+	inboxFrame(session, "enqueued", "synthetic", "synthetic");
+	session.receiveEvent(`{"id":"evt","created":3,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job","sessionID":"root","status":"completed","time":{"started":1,"completed":2},"shellID":"sh","command":"echo hello"}}}`);
+	execution(session, "started");
+	inboxFrame(session, "delivered", "synthetic");
+	session.output_.commit(hold);
+	drainNextTicks();
+	assert(interesting == ["turn/working", "turn/result", "synthetic", "turn/working"], toJson(interesting));
+}
+
+@("OpenCode delivers a held terminal before exit and ending callbacks")
+unittest // D2
+{
+	auto session = testSession();
+	string[] order;
+	auto hold = new SessionOutput.Barrier;
+	session.output_.hold(hold);
+	session.onOutput = (row) { order ~= translatedEventHead(row.translated).type; };
+	session.onEnding = (cause, reason) {
+		assert(cause == EndingCause.exited);
+		order ~= "ending";
+	};
+	session.onExit = (status) {
+		assert(status == 0 && !session.fold_.inExecution);
+		order ~= "exit";
+	};
+	execution(session, "started");
+	execution(session, "succeeded");
+	session.processExited(0);
+	session.output_.commit(hold);
+	drainNextTicks();
+	assert(order == ["turn/working", "turn/result", "ending", "exit"], toJson(order));
+}
+
+@("OpenCode receipt settles only on matching HTTP admission and never correlates rejected echoes")
+unittest // D3, D11–D15
+{
+	foreach (index, status; [200, 201, 204, 409, 400, 0, 0])
+	{
+		auto session = testSession();
+		const sendsEcho = status == 200 || status == 400 || index == 5;
+		const accepted = status == 200;
+		string id;
+		bool earlierRow, decided, settled, ending, sawEcho, forbidden;
+		auto hold = new SessionOutput.Barrier;
+		session.output_.hold(hold);
+		session.onOutput = (row) {
+			auto kind = translatedEventHead(row.translated).type;
+			if (kind == "turn/working")
+				earlierRow = true;
+			else if (kind == "item/started")
+			{
+				assert(settled);
+				auto item = translatedEventAs!ItemStartedEvent(row.translated);
+				assert(item.uuid == id && item.correlation_id == (accepted ? "nonce" : null));
+				sawEcho = true;
+			}
+			else if (kind == "agent/unrecognized")
+			{
+				assert(status == 409 && row.raw.length);
+				forbidden = true;
+			}
+		};
+		session.onEnding = (cause, reason) {
+			assert(cause == EndingCause.lost && !accepted);
+			ending = true;
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode receipt boundaries", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(earlierRow && request.resource == testSessionPath ~ "/prompt");
+			id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+			if (sendsEcho)
+				inboxFrame(session, "enqueued", id);
+			assert(!sawEcho);
+			if (status == 0)
+			{
+				session.server_.client.close();
+				return;
+			}
+			auto response = new HttpResponse;
+			if (status == 200)
+				setAdmissionResponse(response, id);
+			else if (status == 201)
+			{
+				setAdmissionResponse(response, "wrong-id");
+				response.status = HttpStatusCode.OK;
+			}
+			else if (status == 204)
+				response.status = HttpStatusCode.NoContent;
+			else
+			{
+				jsonResponse(response, `{"error":"rejected by native server"}`);
+				response.status = cast(HttpStatusCode) status;
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		execution(session, "started");
+		session.sendWithReceiptDecision([ContentBlock("text", "hello")], "nonce", false, {
+			assert(accepted && !decided && !ending);
+			decided = true;
+			return null;
+		}).then((AgentSubmissionReceipt) {
+			assert(accepted && decided);
+			settled = true;
+			guard.cancel();
+			fixture.stop();
+		}, (Exception error) {
+			assert(!accepted && !decided);
+			settled = true;
+			if (status == 409)
+			{
+				assert(error.msg.canFind("rejected by native server") && !session.inputClosed);
+				inboxFrame(session, "enqueued", id);
+			}
+		}).ignoreResult();
+		assert(!earlierRow);
+		session.output_.commit(hold);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ != accepted && session.server_.client.closed != accepted);
+		assert(settled && sawEcho == sendsEcho && ending != accepted && forbidden == (status == 409));
+	}
+}
+
+@("OpenCode resume seeds parked rows silently and displays them upon native delivery")
+unittest
+{
+	foreach (parked; [false, true])
+	{
+		auto session = new OpencodeSession;
+		string[] requests, published;
+		const inboxJson = `{"data":[` ~ (parked ? inboxRecord("old-user", "user", "hello") : "") ~ "]}";
+		session.onOutput = (row) {
+			auto kind = translatedEventHead(row.translated).type;
+			assert(kind != "agent/unrecognized", row.translated);
+			published ~= kind;
+			if (kind == "item/started" && translatedEventAs!ItemStartedEvent(row.translated).uuid == "old-user")
+				assert(row.raw == inboxRecord("old-user", "user", "hello"));
+			if (kind == "user_message/consumed")
+			{
+				auto consumed = translatedEventAs!UserMessageConsumedEvent(row.translated);
+				assert(consumed.consumed_as == (parked && consumed.uuid != "old-user" ? "steering" : "turn_start"));
+				assert(consumed.correlation_id == (consumed.uuid == "old-user" ? null : "new-nonce"));
+			}
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode resume inbox snapshot", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(request.resource.startsWith(testSessionPath));
+			auto route = request.resource[testSessionPath.length .. $];
+			requests ~= route;
+			auto response = new HttpResponse;
+			switch (route)
+			{
+			case "":
+				jsonResponse(response, `{"data":{"id":"root"}}`);
+				break;
+			case "/message?limit=200&order=asc":
+				jsonResponse(response, `{"data":[],"cursor":{}}`);
+				break;
+			case "/inbox":
+				assert(request.method == "GET");
+				if (parked)
+					inboxFrame(session, "enqueued", "old-user"); // The same admission races the snapshot.
+				jsonResponse(response, inboxJson);
+				break;
+			case "/prompt":
+				assert(!session.opening_ && published == ["session/init"]);
+				auto id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+				inboxFrame(session, "enqueued", id);
+				execution(session, "started");
+				if (parked)
+					inboxFrame(session, "delivered", "old-user");
+				inboxFrame(session, "delivered", id);
+				setAdmissionResponse(response, id);
+				break;
+			default:
+				assert(false, route);
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.openSession("root", "/work", SessionConfig.init);
+		bool accepted;
+		session.sendMessage([ContentBlock("text", "new")], "new-nonce").then((AgentSubmissionReceipt) {
+			accepted = true;
+			guard.cancel();
+			fixture.stop();
+		}).ignoreResult();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(accepted && !session.closing_ && !session.server_.client.closed);
+		assert(requests == ["", "/message?limit=200&order=asc", "/inbox", "/prompt"]);
+		auto oldDelivery = parked ? ["item/started", "user_message/consumed"] : null;
+		assert(published == ["session/init", "item/started", "turn/working"] ~ oldDelivery
+			~ ["user_message/consumed"], toJson(published));
+	}
+}
+
+@("OpenCode EOF waits for delayed SSE until the native idle message has been folded")
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.time : msecs;
+
+	foreach (order; ["wait-first", "started-first", "sse-first"])
+	{
+		auto session = testSession();
+		int waits, lookups;
+		bool accepted;
+		string[] published;
+		session.onOutput = (row) {
+			auto kind = translatedEventHead(row.translated).type;
+			assert(kind != "agent/unrecognized", row.translated);
+			published ~= kind;
+			if (kind == "turn/result")
+				assert(translatedEventAs!TurnResultEvent(row.translated).result == "fenced reply");
+		};
+		enum root = `{"sessionID":"root"}`;
+		auto started = frameJson("session.execution.started", root, 2);
+		auto textStart = frameJson("session.text.started",
+			`{"sessionID":"root","assistantMessageID":"reply","ordinal":0}`, 3);
+		auto textEnd = frameJson("session.text.ended",
+			`{"sessionID":"root","assistantMessageID":"reply","ordinal":0,"text":"fenced reply"}`, 4);
+		auto terminal = frameJson("session.execution.succeeded", root, 5);
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode EOF catch-up", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		void releaseTerminal()
+		{
+			if (order == "wait-first")
+				session.receiveEvent(started);
+			session.receiveEvent(textStart);
+			session.receiveEvent(`{"id":"delta","created":2,"type":"session.text.delta","data":{"sessionID":"root","assistantMessageID":"reply","ordinal":0,"delta":"fenced reply"}}`);
+			session.receiveEvent(textEnd);
+			session.receiveEvent(terminal);
+		}
+		void releaseAfterSnapshot()
+		{
+			if (!session.eofObserved_)
+			{
+				if (!guard.fired())
+					setTimeout(&releaseAfterSnapshot, 1.msecs);
+				return;
+			}
+			assert(!session.closing_ && !session.server_.client.closed);
+			releaseTerminal();
+			assert(session.closing_);
+		}
+		fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			if (request.resource == testSessionPath ~ "/prompt")
+			{
+				auto id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+				inboxFrame(session, "enqueued", id);
+				setAdmissionResponse(response, id);
+			}
+			else if (isTestIdleLookup(request))
+			{
+				assert(++lookups == 1);
+				jsonResponse(response, completedMessagePage);
+				if (order != "sse-first")
+					setTimeout(&releaseAfterSnapshot, 1.msecs);
+			}
+			else
+			{
+				assert(request.method == "POST" && request.resource == testWaitPath && ++waits == 1);
+				assert(accepted && !session.fold_.inExecution && !session.fold_.awaitingEcho);
+				session.end(EndMode.finishTurn);
+				if (order != "wait-first")
+					session.receiveEvent(started);
+				if (order == "sse-first")
+				{
+					releaseTerminal();
+					// A later background wake is outside the completed execution's fence.
+					execution(session, "started");
+				}
+				response.status = HttpStatusCode.NoContent;
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.sendMessage([ContentBlock("text", "hello")], "nonce")
+			.then((AgentSubmissionReceipt) {
+				accepted = true;
+				session.end(EndMode.finishTurn);
+				session.end(EndMode.finishTurn);
+			}).ignoreResult();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ && session.server_.client.closed && waits == 1 && lookups == 1);
+		assert(published == ["item/started", "turn/working", "item/started", "item/delta", "item/completed", "turn/result"]
+			~ (order == "sse-first" ? ["turn/working"] : null), toJson(published));
+	}
+}
+
+@("OpenCode EOF wait does not block a permission reply needed for native progress")
+unittest
+{
+	enum permissionFrame = `{"id":"evt_permission","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"root","action":"shell","resources":["echo hello"],"source":{"type":"tool","messageID":"m1","id":"tool"}}}`;
+	foreach (dropReply; [false, true])
+	{
+		auto session = testSession();
+		session.fold_.onPermissionAsked = &session.askPermission;
+		session.onPreToolUse = (request) => ToolCallRuling(ToolCallDecision.allow);
+		HttpServerConnection waitConnection;
+		int replies, terminals;
+		bool lost;
+		session.onEnding = (cause, reason) {
+			if (cause == EndingCause.lost)
+			{
+				assert(dropReply && reason.canFind("OpenCode HTTP request failed") && reason.canFind(permissionFrame), reason);
+				lost = true;
+			}
+		};
+		session.onOutput = (row) {
+			auto kind = translatedEventHead(row.translated).type;
+			assert(kind != "agent/unrecognized", row.translated);
+			if (kind == "turn/result")
+				++terminals;
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode permission reply during EOF wait", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			if (request.resource == testWaitPath)
+			{
+				assert(waitConnection is null && request.method == "POST");
+				waitConnection = conn;
+				frame(session, "session.execution.started", `{"sessionID":"root"}`, 1);
+				frame(session, "session.tool.input.started",
+					`{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":"shell"}`, 2);
+				frame(session, "session.tool.called",
+					`{"sessionID":"root","assistantMessageID":"m1","id":"tool","input":{"command":"echo hello"},"executed":false}`, 3);
+				session.receiveEvent(permissionFrame);
+				return;
+			}
+			if (isTestIdleLookup(request))
+				jsonResponse(response, completedMessagePage);
+			else
+			{
+				assert(request.resource == testSessionPath ~ "/permission/ask/reply" && request.method == "POST");
+				assert(waitConnection && ++replies == 1 && !session.closing_);
+				if (dropReply)
+				{
+					conn.conn.disconnect("fixture dropped permission reply");
+					return;
+				}
+				frame(session, "session.execution.succeeded", `{"sessionID":"root"}`, 4);
+				response.status = HttpStatusCode.NoContent;
+				auto waited = new HttpResponse;
+				waited.status = HttpStatusCode.NoContent;
+				waitConnection.sendResponse(waited);
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ && session.server_.client.closed && replies == 1 && terminals == (dropReply ? 0 : 1) && lost == dropReply);
+	}
+}
+
+@("OpenCode accepts stale permission and form settlements for the matching request only")
+unittest
+{
+	enum permissionFrame = `{"id":"evt_permission","created":2,"type":"permission.asked","data":{"id":"per_probe","sessionID":"root","action":"shell","resources":["echo hello"],"source":{"type":"tool","messageID":"m1","id":"tool"}}}`;
+	enum formFrame = `{"id":"evt_form","created":2,"type":"form.created","data":{"form":{"id":"frm_probe","sessionID":"global","title":"Probe","fields":[{"key":"name","title":"Name","required":true,"type":"string"}]}}}`;
+	// Response bodies captured from the pinned 2.5.1 CLI.
+	enum stalePermission = `{"_tag":"PermissionNotFoundError","requestID":"per_probe","message":"Permission request not found: per_probe"}`;
+	enum staleForm = `{"_tag":"FormAlreadySettledError","id":"frm_probe","message":"Form already settled: frm_probe"}`;
+
+	foreach (permission; [true, false])
+	foreach (stale; [true, false])
+	{
+		auto session = testSession();
+		session.fold_.onPermissionAsked = &session.askPermission;
+		session.fold_.onFormCreated = &session.cancelForm;
+		session.onPreToolUse = (request) => ToolCallRuling(ToolCallDecision.allow);
+		auto raw = permission ? permissionFrame : formFrame;
+		int settlements, prompts, terminals;
+		bool nativeSettled, lost;
+		session.onOutput = (row) {
+			auto kind = translatedEventHead(row.translated).type;
+			assert(kind != "agent/unrecognized" && kind != "agent/notice", row.translated);
+			if (kind == "turn/result" && ++terminals == 2)
+				session.end(EndMode.terminate);
+		};
+		session.onEnding = (cause, reason) {
+			if (cause == EndingCause.lost)
+			{
+				assert(!stale && reason.canFind(raw), reason);
+				lost = true;
+			}
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode stale native settlement", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			if (request.resource == testSessionPath ~ "/interrupt")
+			{
+				assert(request.method == "POST" && !nativeSettled);
+				session.receiveEvent(raw);
+				// The driver queues the reply behind Interrupt. Native settlement
+				// happens before the next request, with its SSE terminal still held.
+				onNextTick(socketManager, {
+					nativeSettled = true;
+					jsonResponse(response, `{"interrupted":true}`);
+					conn.sendResponse(response);
+				});
+				return;
+			}
+			else if (request.resource == testSessionPath ~ "/prompt")
+			{
+				assert(stale && ++prompts == 1 && settlements == 1 && !session.closing_);
+				auto id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+				inboxFrame(session, "enqueued", id);
+				execution(session, "started");
+				inboxFrame(session, "delivered", id);
+				execution(session, "succeeded");
+				setAdmissionResponse(response, id);
+			}
+			else
+			{
+				assert(nativeSettled && ++settlements == 1 && session.fold_.inExecution);
+				if (permission)
+				{
+					assert(request.method == "POST" && request.resource == testSessionPath ~ "/permission/per_probe/reply");
+					jsonResponse(response, stale ? stalePermission
+						: `{"_tag":"PermissionNotFoundError","requestID":"per_other","message":"Permission request not found: per_other"}`);
+					response.status = HttpStatusCode.NotFound;
+				}
+				else
+				{
+					assert(request.method == "DELETE" && request.resource == "/api/session/global/form/frm_probe");
+					jsonResponse(response, stale ? staleForm
+						: `{"_tag":"FormNotFoundError","id":"frm_probe","message":"Form not found: frm_probe"}`);
+					response.status = stale ? HttpStatusCode.Conflict : HttpStatusCode.NotFound;
+				}
+				if (stale)
+				{
+					execution(session, "interrupted");
+					session.sendMessage([ContentBlock("text", "next turn")], "next").ignoreResult();
+				}
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		execution(session, "started");
+		frame(session, "session.tool.input.started",
+			`{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":"shell"}`);
+		frame(session, "session.tool.called",
+			`{"sessionID":"root","assistantMessageID":"m1","id":"tool","input":{"command":"echo hello"},"executed":false}`);
+		session.interrupt();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ && session.server_.client.closed && settlements == 1);
+		assert(lost == !stale && prompts == (stale ? 1 : 0) && terminals == (stale ? 2 : 0));
+	}
+}
+
+@("OpenCode loses the lease when it cannot answer a blocking native request")
+unittest
+{
+	foreach (raw; [
+		`{"created":2,"type":"permission.asked","data":{"sessionID":"root"}}`,
+		`{"id":"evt_ask","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"other","action":"shell","resources":["echo hello"]}}`,
+		`{"id":"evt_form","created":2,"type":"form.created","data":{"form":{"id":"form","sessionID":"other","title":"Elicitation","fields":[]}}}`,
+		`{"id":"evt_ask","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"root","action":"shell","resources":["echo hello"]}}`,
+		`{"id":"evt_ask","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"root","action":"shell","resources":["echo hello"],"source":{"type":"tool","messageID":"m1","id":"missing"}}}`,
+		`{"id":"evt_form","created":2,"type":"form.created","data":{"form":{"id":"form","sessionID":"global","title":"Elicitation","fields":[{}]}}}`,
+		`{"id":"evt_form","created":2,"type":"form.created","data":{"form":{"id":"form","sessionID":"root","title":"Elicitation","fields":[{}]}}}`,
+	])
+	{
+		auto session = testSession();
+		session.fold_.onPermissionAsked = &session.askPermission;
+		session.fold_.onFormCreated = (const ref FormCreatedData form, string directory, string raw) { assert(false); };
+		string diagnostic, loss;
+		int waits;
+		session.onOutput = (row) {
+			if (translatedEventHead(row.translated).type == "agent/unrecognized")
+				diagnostic = row.raw;
+		};
+		session.onEnding = (cause, reason) {
+			if (cause == EndingCause.lost)
+				loss = reason;
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode malformed blocking request during EOF", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(request.method == "POST" && request.resource == testWaitPath && ++waits == 1);
+			execution(session, "started");
+			session.receiveEvent(raw);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(waits == 1 && session.closing_ && session.server_.client.closed);
+		assert(diagnostic == raw && loss.canFind(raw), loss);
+	}
+}
+
+@("OpenCode fences model switches for an undelivered admission")
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.time : msecs;
+
+	foreach (scenario; ["successor", "late-terminal", "parked", "idle"])
+	{
+		auto session = testSession();
+		string id;
+		int waits, switches;
+		bool releasedWait, releasedTerminal, switched;
+		enum change = ModelChange(model: Nullable!string("anthropic/claude"));
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode model switch with an admitted steer", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		void releaseHeldTerminal()
+		{
+			if (!session.modelTerminal_)
+			{
+				if (!guard.fired())
+					setTimeout(&releaseHeldTerminal, 1.msecs);
+				return;
+			}
+			assert(session.fold_.inExecution && switches == 0);
+			releasedTerminal = true;
+			execution(session, "succeeded");
+		}
+
+		fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			assert(request.method == "POST");
+			if (request.resource == testSessionPath ~ "/prompt")
+			{
+				assert(scenario != "idle");
+				id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+				setAdmissionResponse(response, id);
+			}
+			else if (request.resource == testWaitPath)
+			{
+				assert(scenario != "idle" && ++waits == 1 && switches == 0);
+				response.status = HttpStatusCode.NoContent;
+				if (scenario == "successor")
+				{
+					// Queue the response only after the successor terminates.
+					// The separate connection could otherwise carry /model first.
+					setTimeout({
+						assert(!session.fold_.inExecution && switches == 0);
+						execution(session, "started");
+						inboxFrame(session, "delivered", id);
+						execution(session, "succeeded");
+						releasedWait = true;
+						conn.sendResponse(response);
+					}, 25.msecs);
+					return;
+				}
+				if (scenario == "late-terminal")
+				{
+					execution(session, "started");
+					inboxFrame(session, "delivered", id);
+					setTimeout(&releaseHeldTerminal, 1.msecs);
+				}
+				releasedWait = true;
+			}
+			else
+			{
+				assert(request.resource == testSessionPath ~ "/model" && ++switches == 1);
+				assert(waits == (scenario == "idle" ? 0 : 1));
+				assert(releasedWait == (scenario != "idle"));
+				assert(releasedTerminal == (scenario == "late-terminal"));
+				response.status = HttpStatusCode.NoContent;
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		auto ready = resolve();
+		if (scenario != "idle")
+		{
+			execution(session, "started");
+			ready = session.sendMessage([ContentBlock("text", "hello")], "nonce").then((AgentSubmissionReceipt) {
+				auto committed = new Promise!void;
+				onNextTick(socketManager, { committed.fulfill(); });
+				return committed;
+			}).then({
+				inboxFrame(session, "enqueued", id);
+				execution(session, scenario == "parked" ? "interrupted" : "succeeded");
+				assert(session.fold_.hasPendingInbox && !session.fold_.inExecution);
+			});
+		}
+		ready.then(() => session.setModel(change)).then({
+			switched = true;
+			session.end(EndMode.terminate);
+		}).ignoreResult();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(switched && switches == 1 && session.closing_ && session.server_.client.closed);
+	}
+}
+
+version (linux)
+@("OpenCode End thaws the process before releasing paused output")
+unittest // D8
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : TestDir;
+	import std.file : mkdir, readText, write;
+
+	auto session = testSession();
+	auto scratch = TestDir("opencode-paused-end");
+	enum scopePath = "/test.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/cgroup.freeze", "0");
+	write(dir ~ "/cgroup.kill", "0");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+
+	auto cleanup = new FixtureProcessCleanup;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode thaw before End drain", {
+		cleanup.kill();
+		session.releasePauseOutput();
+		fixture.stop();
+	});
+	scope (exit) fixture.stop();
+	int waits, terminals;
+	bool exited;
+	fixture = LoopbackFixture.start((request, conn) {
+		assert(!session.frozen && readText(dir ~ "/cgroup.freeze") == "0");
+		auto response = new HttpResponse;
+		if (isTestIdleLookup(request))
+			jsonResponse(response, completedMessagePage);
+		else
+		{
+			assert(request.method == "POST" && request.resource == testWaitPath);
+			assert(++waits == 1 && terminals == 1);
+			response.status = HttpStatusCode.NoContent;
+		}
+		conn.sendResponse(response);
+	});
+	session.onOutput = (row) {
+		assert(!session.frozen && readText(dir ~ "/cgroup.freeze") == "0");
+		switch (translatedEventHead(row.translated).type)
+		{
+		case "turn/result": ++terminals; break;
+		case "user_message/consumed": assert(false, row.translated);
+		case "agent/unrecognized": assert(false, row.translated);
+		default: break;
+		}
+	};
+	session.server_.lease.onExit = &session.processExited;
+	session.onExit = (status) {
+		assert(status == 0 && session.closing_ && session.server_.client.closed);
+		exited = true;
+		guard.cancel();
+		fixture.stop();
+	};
+	session.server_.lease.onReady = (url) {
+		session.server_.client = new OpencodeHttpClient(url, "test");
+		auto child = session.process;
+		attachMemoryScopeFixture(child, scratch.path, scopePath, {
+			session.setFrozen(true);
+			assert(session.frozen && readText(dir ~ "/cgroup.freeze") == "1");
+			child.beforeReadRelease = {
+				assert(session.pauseOutput_ !is null && !terminals && !waits);
+			};
+			execution(session, "started");
+			inboxFrame(session, "enqueued", "held", "synthetic");
+			session.end(EndMode.finishTurn);
+			execution(session, "succeeded");
+		});
+	};
+	auto script = "printf '%s\\n' " ~ "'" ~ (`{"url":` ~ toJson(fixture.baseUrl) ~ "}") ~ "'; cat >/dev/null";
+	session.server_.lease.start(["sh", "-ec", script], null, scratch.path);
+	cleanup.capture(session.process, false);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(exited && waits == 1 && terminals == 1);
+}
+
+@("OpenCode invalid expected echoes fail the lease with the original frame")
+unittest
+{
+	foreach (item; [
+		`{"type":"user","delivery":"steer","payload":{}}`,
+		`{"type":"synthetic","delivery":"steer","payload":{"text":"wrong kind"}}`,
+		`{"type":"user","delivery":"steer","payload":{"text":"wrong scope"}}`,
+	])
+	{
+		auto session = testSession();
+		session.fold_.expectEcho("expected", "nonce");
+		string[] rawDiagnostics;
+		session.onOutput = (row) {
+			assert(translatedEventHead(row.translated).type == "agent/unrecognized");
+			rawDiagnostics ~= row.raw;
+		};
+		auto fixture = LoopbackFixture.start((request, conn) { assert(false, request.resource); });
+		scope (exit) fixture.stop();
+		auto guard = HangGuard("OpenCode malformed echo drain", { session.server_.close(); fixture.stop(); });
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.end(EndMode.cancelTurn);
+		assert(!session.closing_);
+		auto root = item.canFind("wrong scope") ? "foreign" : "root";
+		auto raw = `{"id":"event","created":1,"type":"session.inbox.enqueued","durable":{"aggregateID":"root","seq":1,"version":1},"data":{"sessionID":`
+			~ toJson(root) ~ `,"inboxID":"expected","item":` ~ item ~ "}}";
+		session.receiveEvent(raw);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ && session.server_.client.closed && rawDiagnostics == [raw]);
+	}
+}
+
+@("OpenCode EOF closes an empty lease and preserves any parked steer")
+unittest
+{
+	foreach (parked; [false, true])
+	{
+		auto session = testSession();
+		int waits;
+		auto fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			if (isTestIdleLookup(request))
+				jsonResponse(response, parked ? interruptedMessagePage : emptyMessagePage);
+			else
+			{
+				assert(request.method == "POST" && request.resource == testWaitPath && ++waits == 1);
+				response.status = HttpStatusCode.NoContent;
+			}
+			conn.sendResponse(response);
+		});
+		scope (exit) fixture.stop();
+		auto guard = HangGuard("OpenCode EOF with parked steer", { session.server_.close(); fixture.stop(); });
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		if (parked)
+		{
+			execution(session, "started");
+			inboxFrame(session, "enqueued", "parked");
+			execution(session, "interrupted");
+		}
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(session.closing_ && session.server_.client.closed && waits == 1 && session.fold_.hasPendingInbox == parked);
+	}
+}
+
+@("OpenCode stdout diagnostics keep their place between held SSE frames")
+unittest
+{
+	auto session = testSession();
+	auto barrier = new SessionOutput.Barrier;
+	session.output_.hold(barrier);
+	string[] output;
+	session.onOutput = (row) {
+		output ~= translatedEventHead(row.translated).type;
+	};
+	execution(session, "started");
+	session.unexpectedStdout("unexpected");
+	execution(session, "succeeded");
+	assert(!output.length);
+	session.output_.commit(barrier);
+	drainNextTicks();
+	assert(output == ["turn/working", "agent/unrecognized", "turn/result"]);
+}
+
+@("OpenCode rejects default-model effort on launch, resume, one-shot and live changes")
+unittest
+{
+	enum message = "Select an explicit OpenCode model before changing effort.";
+	foreach (resumeId; ["", "root"])
+	{
+		auto session = new OpencodeSession;
+		SessionConfig config;
+		config.effort = "high";
+		session.openSession(resumeId, "/work", config);
+		drainNextTicks();
+		assert(session.closing_ && session.startupFailure == message);
+	}
+
+	string oneShotFailure, modelFailure;
+	opencodeOneShot(ProcessLaunch.init, ModelSpec(ModelSpecFields(null, "high")), "hello")
+		.then((string) { assert(false); }, (Exception e) { oneShotFailure = e.msg; }).ignoreResult();
+	auto session = testSession();
+	session.setModel(ModelChange(effort: Nullable!string("high")))
+		.then({ assert(false); }, (Exception e) { modelFailure = e.msg; }).ignoreResult();
+	drainNextTicks();
+	assert(oneShotFailure == message && modelFailure == message);
+}

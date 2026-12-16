@@ -96,6 +96,10 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 	auto core = resolvedProcessSpec(launch, argv);
 	if (trailingEnv.length)
 		core.trailingEnv = core.trailingEnv ~ trailingEnv;
+	// Antigravity uses the resolved configuration, independent of the ambient
+	// BROWSER. Explicit launch entries still take precedence over the default.
+	if (launch.nativeHistoryProfile.driver == AgentDriver.agy && "BROWSER" !in core.env)
+		core.trailingEnv = [EnvironmentEntry("BROWSER", "false")] ~ core.trailingEnv;
 	version (linux)
 		if (usesLinuxWrapper(launch))
 		{
@@ -112,8 +116,6 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 				wrapped.launcherEnv = core.env.dup;
 				foreach (entry; core.trailingEnv)
 					wrapped.launcherEnv[entry.name] = entry.value;
-				if ("BROWSER" !in wrapped.launcherEnv)
-					wrapped.launcherEnv["BROWSER"] = "false";
 				goto case AgentDriver.pi;
 			case AgentDriver.pi:
 				wrapped.launcherCwd = core.cwd;
@@ -124,8 +126,6 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 			return InteractiveLaunch(wrapped);
 		}
 
-	if (launch.nativeHistoryProfile.driver == AgentDriver.agy && "BROWSER" !in core.env)
-		core.trailingEnv = core.trailingEnv ~ EnvironmentEntry("BROWSER", "false");
 	return InteractiveLaunch(core);
 }
 

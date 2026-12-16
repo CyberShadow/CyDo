@@ -470,6 +470,12 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { intent: "Sample intent" },
   },
   "pi/bash": { name: "bash", driver: "pi", sample: { command: shell.command } },
+  // tests/data/opencode/shell.sse.ndjson, session.tool.called
+  "opencode/shell": {
+    name: "shell",
+    driver: "opencode",
+    sample: { command: "echo hello-shell" },
+  },
   "pi/read": {
     name: "read",
     driver: "pi",

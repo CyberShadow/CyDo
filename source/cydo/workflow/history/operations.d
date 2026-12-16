@@ -18,7 +18,8 @@ Nullable!CompactionMechanism compactionMechanism(AgentDriver driver)
 	case AgentDriver.codex: return Nullable!CompactionMechanism(CompactionMechanism.codex_native);
 	case AgentDriver.pi: return Nullable!CompactionMechanism(CompactionMechanism.pi_native);
 	case AgentDriver.copilot:
-	case AgentDriver.agy: return Nullable!CompactionMechanism.init;
+	case AgentDriver.agy:
+	case AgentDriver.opencode: return Nullable!CompactionMechanism.init;
 	}
 }
 
@@ -36,6 +37,7 @@ UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
 	case AgentDriver.codex:
 	case AgentDriver.pi:
 	case AgentDriver.agy:
+	case AgentDriver.opencode:
 		return UnjournaledSubmissionRecovery.reloadDraft;
 	}
 }
@@ -55,6 +57,7 @@ bool supportsRawEventEditing(Agent agent)
 	case AgentDriver.codex:
 	case AgentDriver.pi:
 	case AgentDriver.agy:
+	case AgentDriver.opencode:
 		return false;
 	}
 }
@@ -97,6 +100,9 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		return result;
 
 	case AgentDriver.pi:
+		return result;
+
+	case AgentDriver.opencode:
 		return result;
 
 	case AgentDriver.agy:

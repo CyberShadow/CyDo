@@ -1,0 +1,182 @@
+module cydo.agent.drivers.opencode;
+
+import ae.utils.promise : Promise, reject;
+import ae.utils.time.types : AbsTime;
+import cydo.agent.contract;
+import cydo.agent.session : AgentSession;
+import cydo.agent.drivers.opencode.session;
+import cydo.foundation.json : JSONFragment;
+import cydo.protocol;
+import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
+import cydo.runtime.launch.sandbox_paths;
+import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
+import cydo.runtime.launch.types;
+import std.typecons : Nullable;
+
+final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
+{
+	private ModelSpec[string] aliases_;
+	private Promise!string[string] versions_;
+
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	{
+		if ("PATH" !in env)
+		{
+			auto inheritedPath = effectiveEnvValue(env, "PATH");
+			if (inheritedPath.length)
+				env["PATH"] = inheritedPath;
+		}
+
+		auto binary = resolveExecutablePath(executableName(env), env);
+		if (binary.length)
+			foreach (path; executableMountPaths(binary))
+				paths.requireReadVisible(path, SandboxPathOrigin(
+					SandboxPathOriginKind.agentRequirement, "opencode", "OpenCode executable"));
+	}
+
+	@property string gitName() { return "OpenCode"; }
+	@property string gitEmail() { return "noreply@opencode.ai"; }
+	@property AgentDriver driver() { return AgentDriver.opencode; }
+	@property NativeHistoryRule nativeHistoryRule()
+	{
+		return NativeHistoryRule(AgentDriver.opencode, "XDG_DATA_HOME", ".local/share", [
+			NativeProfileSupportRequirement(".local/state/opencode", PathAccess.rw, "OpenCode PTY registrations"),
+			NativeProfileSupportRequirement(".cache/opencode", PathAccess.rw, "OpenCode cache"),
+			NativeProfileSupportRequirement(".config/opencode", PathAccess.ro, "OpenCode user configuration"),
+		]);
+	}
+
+	string executableName(string[string] env) { return effectiveEnvValue(env, "CYDO_OPENCODE_BIN", "opencode"); }
+	string unavailableReason(const ref ResolvedSandbox sandbox) { return null; }
+
+	string imageInputRefusal(TaskResourceKind kind) pure { return null; }
+
+	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		return TaskCapabilities(send: true, interrupt: true, stop: true, resume: true, draft: true,
+			configure: true, respond: true, manage: true, ask_target: true);
+	}
+
+	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
+		SessionConfig config = SessionConfig.init)
+	{
+		return new OpencodeSession(tid, resumeSessionId, launch, config, &versionFor);
+	}
+
+	private Promise!string versionFor(ProcessLaunch launch)
+	{
+		auto executable = launch.executablePath;
+		if (auto cached = executable in versions_)
+			return *cached;
+		auto probe = probeOpencodeVersion(launch);
+		versions_[executable] = probe;
+		probe.except((Exception) { versions_.remove(executable); }).ignoreResult();
+		return probe;
+	}
+
+	string extractResultText(string line)
+	{
+		return isTurnResult(line) ? translatedEventAs!TurnResultEvent(line).result : null;
+	}
+
+	bool isTurnResult(string line) { return translatedEventHead(line).type == "turn/result"; }
+
+	void setModelAliases(ModelSpec[string] aliases) { aliases_ = aliases; }
+	void setSystemKeyword(string keyword) {}
+
+	ModelSpec resolveModelSpec(string modelClass)
+	{
+		if (auto aliasSpec = modelClass in aliases_)
+			return *aliasSpec;
+		switch (modelClass)
+		{
+		case "", "small", "medium", "large":
+			return ModelSpec.init;
+		default:
+			return ModelSpec(ModelSpecFields(model: modelClass));
+		}
+	}
+
+	@property string lastMcpConfigPath() { return null; }
+	@property bool needsBash() { return false; }
+	@property bool supportsFileRevert() { return false; }
+	@property bool supportsLiveModelChange() { return true; }
+	@property bool supportsSteering() { return true; }
+	@property bool supportsDeveloperPrompt() { return true; }
+	@property const(string)[] effortLevels() { return null; }
+
+	string historyPath(string, const ref NativeHistoryProfile, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession);
+		return null;
+	}
+
+	void registerHistoryPath(string, string, const ref NativeHistoryProfile) {}
+	string createHistoryForkDestination(string, string, const ref NativeHistoryProfile) { return null; }
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content) { return null; }
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init) { return HistoryReplay.init; }
+	string rewriteSessionId(string line, string, string) { return line; }
+	bool[int] inactiveHistoryLines(string, string = null, HistoryTarget target = HistoryTarget.init) { return null; }
+	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string, int = 0) { return null; }
+	InterruptedToolCallRepair repairInterruptedToolCall(string[], string, string, JSONFragment) { return null; }
+	bool forkIdMatchesLine(string, int, string) { return false; }
+	bool[int] historyLinesDependentOn(string, scope bool delegate(int), string = null) { return null; }
+	@property bool supportsJsonlMessageEditing() const { return false; }
+	bool historyRecordIdMatchesLine(string, int, string) { return false; }
+	bool isForkableLine(string) { return false; }
+	bool isHistoryPrompt(string) { return false; }
+	Nullable!AbsTime workRecordTime(string) { return Nullable!AbsTime.init; }
+	RewindResult rewindFiles(string, string, ProcessLaunch) { return RewindResult(false, "OpenCode does not support file revert"); }
+	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile) { return null; }
+	string[string] readSessionNames(const ref NativeHistoryProfile profile) { return null; }
+	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }
+
+	Promise!DriverHistory loadHistory(string sessionId, const ref NativeHistoryProfile profile,
+		AgentSession delegate() currentOwner, const(bool[string]) delegate() liveTurnIds,
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession);
+		try
+		{
+			if (auto owner = cast(OpencodeSession) currentOwner())
+				return owner.readHistory(sessionId);
+			return readPassiveOpencodeHistory(obtainLaunch(), sessionId);
+		}
+		catch (Exception e)
+			return reject!DriverHistory(e);
+	}
+
+	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
+	{
+		return opencodeOneShot(launch, resolveModelSpec(modelClass), prompt);
+	}
+}
+
+@("OpenCode model classes default to the profile and aliases keep the effort")
+unittest
+{
+	auto agent = new OpencodeAgent;
+	foreach (name; ["small", "medium", "large"])
+		assert(agent.resolveModelSpec(name).model.length == 0);
+	assert(agent.resolveModelSpec("anthropic/claude-sonnet-4-6").model == "anthropic/claude-sonnet-4-6");
+	agent.setModelAliases(["small": ModelSpec(ModelSpecFields("anthropic/claude-haiku-4-5", "low"))]);
+	assert(agent.resolveModelSpec("small").effort == "low");
+}
+
+@("OpenCode keeps the shell PATH in its isolated environment")
+unittest
+{
+	import cydo.foundation.testing : ScopedEnv;
+
+	auto host = ScopedEnv(["PATH": "/opencode-test-bin"]);
+	auto agent = new OpencodeAgent;
+	SandboxPaths paths;
+	string[string] env;
+	agent.configureSandbox(paths, env);
+	assert(env["PATH"] == "/opencode-test-bin");
+
+	env["PATH"] = "/explicit-test-bin";
+	agent.configureSandbox(paths, env);
+	assert(env["PATH"] == "/explicit-test-bin");
+}

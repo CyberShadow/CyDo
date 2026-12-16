@@ -22,6 +22,14 @@ enum AgentSubmissionReceipt
 	appServerAccepted,
 }
 
+/// A driver that waits for the App's acceptance decision before releasing the echo.
+interface ReceiptDecisionSession
+{
+	Promise!AgentSubmissionReceipt sendWithReceiptDecision(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, Exception delegate() decideReceipt,
+		MessageSource source = MessageSource.user);
+}
+
 struct SubmissionOutcome
 {
 	@property bool cancelled() const { return cast(const SessionSubmissionCancelled) rejection !is null; }
@@ -94,8 +102,6 @@ package(cydo) final class TaskWakeFailed : Exception
 	}
 }
 
-/// Abstract agent session interface.
-/// Decouples the transport (WebSocket) from the agent implementation.
 /// Whom a message sent to the agent speaks for.
 enum MessageSource
 {
@@ -368,8 +374,10 @@ interface AgentSession
 	/// effort requested at launch or by the last successful CyDo write.
 	/// Codex supplies its stored model and effort on every new turn.
 	/// Rejects with a user-facing message when a dimension can't be applied
-	/// live, and with betweenTurnsRejection unless between turns. Sends
-	/// arriving during a switch are submitted in order after it settles.
+	/// live, and with betweenTurnsRejection when the fold shows an open turn.
+	/// OpenCode also waits for native idle before writing if a CyDo admission
+	/// is still undelivered. Sends arriving during a switch are submitted in
+	/// order after it settles.
 	/// Fulfils once the driver accepts the requested values. A model change
 	/// emits session/metadata through onOutput.
 	Promise!void setModel(ModelChange change);
@@ -382,10 +390,13 @@ interface AgentSession
 	/// matching successful turn/start response, whichever is handled first.
 	/// Codex steers and Copilot sends fulfill at their matching successful RPC
 	/// response.
+	/// OpenCode fulfills on HTTP 200 with the matching admission, subject to the
+	/// App's receipt decision. On loss after an echo it rejects and publishes the
+	/// native row without correlation.
 	/// Codex and Copilot also fulfill if the session is lost after a native echo.
 	/// This does not promise a flush, model-context entry, user echo, or turn
 	/// completion. Rejects when the session lifecycle is lost before that boundary.
-	/// Codex and Copilot send queued messages in submission order, after any
+	/// Codex, Copilot and OpenCode send queued messages in submission order, after any
 	/// preceding native output has reached the App.
 	/// correlationId is the nonce from the originating UI send (may be null).
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,

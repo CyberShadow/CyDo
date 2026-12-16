@@ -3,7 +3,7 @@ module cydo.agent.drivers.opencode.history;
 import std.conv : to;
 import std.typecons : Nullable;
 
-import ae.utils.promise : Promise;
+import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.opencode.events : AgentAttachmentInfo,
 	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, TokenUsageInfo,
@@ -328,6 +328,7 @@ final class OpencodeHistoryException : Exception
 final class OpencodeHistoryTranslator
 {
 	private int turnSteps_;
+	private string assistantText_;
 	private UsageInfo turnUsage_;
 	private double turnCost_ = 0.0;
 
@@ -438,6 +439,7 @@ final class OpencodeHistoryTranslator
 		auto ts = epochMillisToAbsTime(rec.time.created);
 
 		TranslatedEvent[] events;
+		string assistantText;
 		long textOrd = 0;
 		long reasoningOrd = 0;
 
@@ -448,6 +450,7 @@ final class OpencodeHistoryTranslator
 			{
 			case "text":
 				auto part = jsonParse!AssistantTextPart(partFrag.json);
+				assistantText ~= part.text;
 				auto id = textItemId(rec.id, textOrd++);
 				events ~= TranslatedEvent(toJson(ItemStartedEvent(
 					item_id: id, item_type: "text", text: part.text, is_replay: true)), raw, ts);
@@ -480,7 +483,6 @@ final class OpencodeHistoryTranslator
 					auto st = jsonParse!ToolStateCompleted(part.state.json);
 					validateJsonObject(st.input.json, "history.tool.completed.input");
 					validateOptionalJsonObject(st.metadata, "history.tool.completed.metadata");
-					started.input = st.input;
 					events ~= TranslatedEvent(toJson(started), raw, ts);
 					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
 						item_id: part.id, input: st.input)), raw, ts);
@@ -496,7 +498,6 @@ final class OpencodeHistoryTranslator
 					auto st = jsonParse!ToolStateError(part.state.json);
 					validateJsonObject(st.input.json, "history.tool.error.input");
 					validateOptionalJsonObject(st.metadata, "history.tool.error.metadata");
-					started.input = st.input;
 					events ~= TranslatedEvent(toJson(started), raw, ts);
 					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
 						item_id: part.id, input: st.input)), raw, ts);
@@ -512,7 +513,6 @@ final class OpencodeHistoryTranslator
 					auto st = jsonParse!ToolStateRunning(part.state.json);
 					validateJsonObject(st.input.json, "history.tool.running.input");
 					validateJsonObject(st.metadata.json, "history.tool.running.metadata");
-					started.input = st.input;
 					events ~= TranslatedEvent(toJson(started), raw, ts);
 					events ~= TranslatedEvent(toJson(ItemCompletedEvent(
 						item_id: part.id, input: st.input)), raw, ts);
@@ -520,7 +520,6 @@ final class OpencodeHistoryTranslator
 
 				case "streaming":
 					jsonParse!ToolStateStreaming(part.state.json);
-					started.input = JSONFragment("{}");
 					events ~= TranslatedEvent(toJson(started), raw, ts);
 					break;
 
@@ -538,6 +537,7 @@ final class OpencodeHistoryTranslator
 
 		// Commit turn accounting only after the entire assistant record has validated.
 		++turnSteps_;
+		assistantText_ = assistantText;
 		if (!rec.tokens.isNull)
 		{
 			auto t = rec.tokens.get;
@@ -594,6 +594,7 @@ final class OpencodeHistoryTranslator
 		{
 		case "succeeded":
 			result.subtype = "success";
+			result.result = assistantText_;
 			result.is_error = false;
 			result.end_reason = TurnEndReason.completed;
 			break;
@@ -618,6 +619,7 @@ final class OpencodeHistoryTranslator
 
 		// Clear accumulated totals only after the idle outcome has validated.
 		turnSteps_ = 0;
+		assistantText_ = null;
 		turnUsage_ = UsageInfo.init;
 		turnCost_ = 0.0;
 		return [TranslatedEvent(toJson(result), raw, ts)];
@@ -641,6 +643,33 @@ TranslatedEvent[] translateHistoryRecords(const JSONFragment[] records)
 	return events;
 }
 
+string idleMessageId(const(char)[] raw)
+{
+	if (readJsonDiscriminator(raw, "type") != "idle")
+		return null;
+	return jsonParse!IdleMessageRecord(raw).id;
+}
+
+Promise!string fetchLatestIdleMessage(OpencodeHttpClient client, string sessionId)
+{
+	import std.uri : encodeComponent;
+
+	Promise!string fetchPage(string query)
+	{
+		auto path = "/api/session/" ~ sessionId ~ "/message?limit=200&" ~ query;
+		return client.requestJson!MessagePage("GET", path).then((MessagePage page) {
+			foreach (ref record; page.data)
+				if (auto id = idleMessageId(record.json))
+					return resolve(id);
+			if (!page.data.length || !page.cursor.next.length)
+				return resolve(cast(string) null);
+			return fetchPage("cursor=" ~ encodeComponent(page.cursor.next));
+		});
+	}
+
+	return fetchPage("order=desc");
+}
+
 /// Fetch all pages of `GET /api/session/:id/message?order=asc&limit=200` using
 /// `cursor.next` pagination (omitting `order` when `cursor` is supplied) and
 /// translate them into `TranslatedEvent`s.
@@ -661,27 +690,32 @@ Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, strin
 		else
 			path ~= "&order=asc";
 
-		client.requestJsonSync!MessagePage("GET", path, null,
-			(MessagePage page) {
-				try
-				{
-					foreach (ref rec; page.data)
-						events ~= translator.translateRecord(rec.json.idup);
-				}
-				catch (Exception e)
-				{
+		try
+		{
+			client.requestJsonSync!MessagePage("GET", path, null,
+				(MessagePage page) {
+					try
+					{
+						foreach (ref rec; page.data)
+							events ~= translator.translateRecord(rec.json.idup);
+					}
+					catch (Exception e)
+					{
+						result.reject(e);
+						return;
+					}
+					if (page.data.length == 0 || page.cursor.next.length == 0)
+						result.fulfill(events);
+					else
+						fetchPage(page.cursor.next);
+				},
+				(Exception e) {
 					result.reject(e);
-					return;
-				}
-				if (page.data.length == 0 || page.cursor.next.length == 0)
-					result.fulfill(events);
-				else
-					fetchPage(page.cursor.next);
-			},
-			(Exception e) {
-				result.reject(e);
-			},
-		);
+				},
+			);
+		}
+		catch (Exception error)
+			result.reject(error);
 	}
 
 	fetchPage(null);
@@ -898,7 +932,7 @@ unittest
 	}
 }
 
-@("Shell call starts with empty input, completes input specifically at session.tool.called, and emits result")
+@("Shell call commits its input at session.tool.called and emits result")
 unittest
 {
 	auto fold = new OpencodeSessionFold("shell");
@@ -918,7 +952,7 @@ unittest
 			assert(s.item_type == "tool_use");
 			assert(s.name == "shell");
 			assert(s.tool_server.length == 0);
-			assert(s.input.json == "{}");
+			assert(!s.input.json.length);
 			assert(emitted[0].raw == line);
 			callId = s.item_id;
 			sawStart = true;
@@ -982,6 +1016,25 @@ unittest
 	assert(sawStart && sawInputEnded && sawCompletedAtCalled && sawProgress && sawResultAtSuccess);
 }
 
+@("OpenCode result text matches live and replay for background wakes")
+unittest
+{
+	OpencodeSessionFold fold;
+	auto live = foldFixture(import("opencode/background-shell.sse.ndjson"), fold);
+	auto replay = translateHistoryPage(import("opencode/background-shell.history.json"));
+	string[] results(TranslatedEvent[] rows)
+	{
+		string[] resultTexts;
+		foreach (ref row; rows)
+			if (translatedEventHead(row.translated).type == "turn/result")
+				resultTexts ~= translatedEventAs!TurnResultEvent(row.translated).result;
+		return resultTexts;
+	}
+	assert(results(live).length == 2);
+	assert(results(live) == results(replay));
+	assert(results(live)[1] == "Background command finished: bg-done");
+}
+
 @("CyDo MCP tool mcp__cydo__Ask decomposes to tool_server=cydo and name=Ask in live and history")
 unittest
 {
@@ -1002,6 +1055,7 @@ unittest
 					assert(s.tool_source == "mcp");
 					assert(s.tool_server == "cydo");
 					assert(s.name == "Ask");
+					assert(!s.input.json.length);
 					found = true;
 				}
 			}
@@ -1027,6 +1081,9 @@ unittest
 		auto evType = readJsonDiscriminator(line, "type");
 		auto emitted = fold.fold(line);
 
+		if (evType == "shell.created" || (evType == "experimental.job.updated" && succeededTurns == 0))
+			assert(fold.backgroundWork().length == 1, evType);
+
 		if (evType == "session.execution.started")
 		{
 			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "turn/working");
@@ -1042,6 +1099,7 @@ unittest
 			assert(emitted.length == 1 && translatedEventHead(emitted[0].translated).type == "turn/result");
 			auto tr = translatedEventAs!TurnResultEvent(emitted[0].translated);
 			assert(tr.subtype == "success" && tr.end_reason == TurnEndReason.completed);
+			assert(tr.result.length, "each execution in the background shell fixture ends with assistant text");
 			++succeededTurns;
 			if (succeededTurns == 1)
 				betweenFirstCloseAndShellExit = true;
@@ -1063,13 +1121,16 @@ unittest
 			}
 		}
 
+		if (betweenFirstCloseAndShellExit && evType == "shell.exited")
+		{
+			assert(fold.backgroundWork().length == 0);
+			betweenFirstCloseAndShellExit = false;
+		}
 		if (betweenFirstCloseAndShellExit)
 		{
 			assert(fold.backgroundWork().length > 0,
 				"backgroundWork must stay non-empty on frame: " ~ evType);
 			++checkedIntervalFrames;
-			if (evType == "shell.exited")
-				betweenFirstCloseAndShellExit = false;
 		}
 		if (evType == "experimental.job.updated" && succeededTurns == 1 && sawSyntheticWakeAtEnqueue)
 			bgEmptyAfterJobCompleted = fold.backgroundWork().length == 0;
@@ -1077,7 +1138,7 @@ unittest
 
 	assert(workingOpens == 2);
 	assert(succeededTurns == 2);
-	assert(checkedIntervalFrames >= 2);
+	assert(checkedIntervalFrames >= 1);
 	assert(sawSyntheticWakeAtEnqueue && sawSecondWorkingAfterWake);
 	assert(bgEmptyAfterJobCompleted);
 }
@@ -1086,9 +1147,9 @@ unittest
 unittest
 {
 	auto fold = new OpencodeSessionFold("sq");
-	fold.registerSubmission("msg_fixture_sq_1", "corr-1");
-	fold.registerSubmission("msg_fixture_steer", "corr-steer");
-	fold.registerSubmission("msg_fixture_queue", "corr-queue");
+	fold.expectEcho("msg_fixture_sq_1", "corr-1");
+	fold.expectEcho("msg_fixture_steer", "corr-steer");
+	fold.expectEcho("msg_fixture_queue", "corr-queue");
 
 	string[] timeline;
 	int turnResults = 0;
@@ -1306,11 +1367,11 @@ unittest
 	// 12. Schema-valid Form integer field accepts fractional numeric default/bounds (packages/schema/src/form.ts:76)
 	auto validFractionalIntForm = `{"id":"evt_10","created":1,"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"n","type":"integer","minimum":0.5,"maximum":9.5,"default":1.5}]}}}`;
 	auto evs10 = fold.fold(validFractionalIntForm);
-	assert(evs10.length == 1 && translatedEventHead(evs10[0].translated).type == "agent/notice" && evs10[0].raw == validFractionalIntForm);
+	assert(evs10.length == 0);
 
 	// 13. Per-variant union strictness: FileSource inline forbids uri, and rejected admission
 	//     leaves no pendingInbox_ or correlation state behind for later delivered/cancelled.
-	fold.registerSubmission("msg_f1", "corr-f1");
+	fold.expectEcho("msg_f1", "corr-f1");
 	auto badFileSource = `{"id":"evt_11","created":1,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_1","inboxID":"msg_f1","item":{"type":"user","delivery":"steer","payload":{"text":"hi","files":[{"data":"AAAA","mime":"image/png","source":{"type":"inline","uri":"file:///x"}}]}}}}`;
 	auto evs11 = fold.fold(badFileSource);
 	assert(evs11.length == 1 && translatedEventHead(evs11[0].translated).type == "agent/unrecognized" && evs11[0].raw == badFileSource);
@@ -1402,13 +1463,13 @@ unittest
 	assert(fold.backgroundWork().length == 0,
 		"non-shell tool metadata must not register persistent backgroundWork");
 
-	// Generic shell.created with opaque metadata.background alone must not register backgroundWork.
-	fold.fold(`{"id":"evt_4","created":4,"type":"shell.created","data":{"info":{"id":"sh_generic_1","status":"running","command":"sleep 10","cwd":"/tmp","shell":"/bin/sh","file":"/tmp/out","metadata":{"background":true},"time":{"started":4}}}}`);
+	// A shell.created with no background flag stays foreground.
+	fold.fold(`{"id":"evt_4","created":4,"type":"shell.created","data":{"info":{"id":"sh_generic_1","status":"running","command":"sleep 10","cwd":"/tmp","shell":"/bin/sh","file":"/tmp/out","metadata":{},"time":{"started":4}}}}`);
 	assert(fold.backgroundWork().length == 0,
-		"bare shell.created with metadata.background must not register persistent backgroundWork");
+		"foreground shell.created must not register persistent backgroundWork");
 
 	// Stale native shell tool.success(status:running) arriving AFTER shell.exited must not resurrect it;
-	// backgroundWork() clears once the terminal job update arrives.
+	// backgroundWork() clears on shell.exited even before the terminal job update.
 	auto raceFold = new OpencodeSessionFold("shell-race");
 	enum rd1 = `"durable":{"aggregateID":"shell-race","seq":1,"version":1}`;
 	enum rd2 = `"durable":{"aggregateID":"shell-race","seq":2,"version":2}`;
@@ -1417,8 +1478,8 @@ unittest
 	raceFold.fold(`{"id":"evt_3","created":3,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_1","sessionID":"shell-race","status":"running","time":{"started":3},"shellID":"sh_race_1","command":"echo fast"}}}`);
 	raceFold.fold(`{"id":"evt_4","created":4,"type":"shell.exited","data":{"id":"sh_race_1","status":"exited","exit":0}}`);
 	raceFold.fold(`{"id":"evt_5","created":5,"type":"session.tool.success",` ~ rd2 ~ `,"data":{"sessionID":"shell-race","assistantMessageID":"m1","id":"t_sh","content":[{"type":"text","text":"running"}],"metadata":{"status":"running","shellID":"sh_race_1"},"executed":false}}`);
-	assert(raceFold.backgroundWork().length == 1,
-		"job should still be tracked until terminal experimental.job.updated");
+	assert(raceFold.backgroundWork().length == 0,
+		"the exited background shell must stay cleared");
 	raceFold.fold(`{"id":"evt_6","created":6,"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"job_1","sessionID":"shell-race","status":"completed","time":{"started":3,"completed":6},"shellID":"sh_race_1","command":"echo fast"}}}`);
 	assert(raceFold.backgroundWork().length == 0,
 		"stale shell tool.success after shell.exited must not keep backgroundWork non-empty");
@@ -1683,7 +1744,7 @@ unittest
 {
 	enum d1 = `"durable":{"aggregateID":"ses_cancel","seq":1,"version":1}`;
 	auto fold = new OpencodeSessionFold("ses_cancel");
-	fold.registerSubmission("msg_c1", "corr-c1");
+	fold.expectEcho("msg_c1", "corr-c1");
 	auto enq = `{"id":"evt_1","created":1000,"type":"session.inbox.enqueued",` ~ d1 ~ `,"data":{"sessionID":"ses_cancel","inboxID":"msg_c1","item":{"type":"user","delivery":"steer","payload":{"text":"do work"}}}}`;
 	auto evs1 = fold.fold(enq);
 	assert(evs1.length == 1);

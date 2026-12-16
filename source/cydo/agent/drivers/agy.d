@@ -809,7 +809,7 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	opts.initializeParams.clientCapabilities = JSONFragment(clientCapabilities);
 	opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
 
-	// Keep the memory-limit wrapper in prefix. ACP memory-kill attribution
+	// Keep the memory-limit wrapper in the launch prefix. ACP memory-kill attribution
 	// is deferred until the session can report it for OOM recovery.
 	return new AcpProcess(
 		interactiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, trailingEnv: trailingEnv),
@@ -3632,6 +3632,76 @@ unittest
 }
 
 version (unittest) import cydo.foundation.testing : TestDir;
+
+version (linux) version (unittest)
+private void assertAgyBrowserInChild(bool isolated, bool bubblewrap = false, string inherited = null)
+{
+	import cydo.foundation.platform.process : resolveSpawnExecutable;
+	import cydo.foundation.testing : HangGuard, ScopedEnv;
+	import std.conv : octal;
+	import std.file : readText, setAttributes, write;
+
+	auto scratch = TestDir("agy-browser");
+	auto ambient = ScopedEnv(["BROWSER": inherited]);
+	auto executable = buildPath(scratch.path, "browser-probe");
+	write(executable, "#!" ~ resolveSpawnExecutable("sh") ~ " -e\n" ~ q"SH
+		printf '%s' "${BROWSER-unset}" > browser-value
+		for result in '{"protocolVersion":1}' '{}'; do
+			IFS= read -r request
+			id=${request#*'"id":'}
+			id=${id%%[!0-9]*}
+			printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+		done
+		while IFS= read -r line; do :; done
+SH");
+	setAttributes(executable, octal!700);
+
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.agy, scratch.sub("profile"));
+	launch.core.cwd = scratch.path;
+	launch.core.replaceEnvironment = isolated;
+	launch.prepared = isolated;
+	if (bubblewrap)
+		launch.recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+
+	foreach (configured; [false, true])
+	{
+		enum browser = "configured browser=fixture";
+		if (configured)
+			launch.core.env["BROWSER"] = browser;
+		auto handler = new TestAcpSessionHandler;
+		auto server = spawnAgyAcp(launch, handler, "agy-browser", "Antigravity");
+		auto guard = HangGuard("Antigravity browser probe", { server.kill(); });
+		scope (exit) guard.cancel();
+		server.onReady({ server.shutdown(); }, (error) { server.shutdown(); });
+		server.onReaped = { guard.cancel(); };
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(handler.startupErrors.length == 0, to!string(handler.startupErrors));
+		assert(handler.exits == [0], to!string(handler.exits));
+		assert(readText(buildPath(scratch.path, "browser-value")) == (configured ? browser : "false"));
+	}
+}
+
+version (linux)
+@("Antigravity's direct and env-isolated children default BROWSER to false and honor configuration")
+unittest
+{
+	assertAgyBrowserInChild(false);
+	assertAgyBrowserInChild(false, false, "inherited-browser");
+	assertAgyBrowserInChild(true);
+}
+
+version (linux)
+@("Antigravity's Bubblewrap child defaults BROWSER to false and honors configuration")
+unittest
+{
+	import cydo.foundation.testing : externalTestsEnabled;
+
+	if (externalTestsEnabled("Antigravity BROWSER in real bwrap"))
+		assertAgyBrowserInChild(true, true);
+}
 
 version (linux) version (unittest) package(cydo)
 void attachAgyUsageScopeFixture(AgySession session, string root, string path, void delegate() onAttached)

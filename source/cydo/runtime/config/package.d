@@ -71,7 +71,7 @@ struct SandboxConfig
 	@Optional SetInfo!string unsandboxed_command_execution;
 }
 
-enum AgentDriver { claude, codex, copilot, pi, agy }
+enum AgentDriver { claude, codex, copilot, pi, agy, opencode }
 
 bool driverSupportsPlanUsage(AgentDriver driver)
 {
@@ -91,6 +91,7 @@ Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 				UsagePollingPeriodFields(SetInfo!uint.init, SetInfo!Duration(20.minutes))));
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
+		case AgentDriver.opencode:
 			return Nullable!UsagePollingPeriod.init;
 	}
 }
@@ -107,7 +108,27 @@ bool driverSupportsEffort(AgentDriver driver)
 		case AgentDriver.copilot: return false;  // no reasoning-effort knob
 		case AgentDriver.pi:      return true;   // RPC set_thinking_level
 		case AgentDriver.agy:     return true;   // ACP `thought_level` config option
+		case AgentDriver.opencode: return true; // Model variant
 	}
+}
+
+void validateOpenCodeModelEffort(string model, string effort)
+{
+	import std.exception : enforce;
+
+	enforce(model.length || !effort.length,
+		"Select an explicit OpenCode model before changing effort.");
+}
+
+size_t opencodeModelSeparator(string model)
+{
+	import std.exception : enforce;
+	import std.string : indexOf;
+
+	auto separator = model.indexOf('/');
+	enforce(separator > 0 && separator + 1 < model.length,
+		"Invalid OpenCode model '" ~ model ~ "'. Use provider/model.");
+	return cast(size_t) separator;
 }
 
 /// The driver an agent entry resolves to: its explicit `driver:` field, or the
@@ -500,11 +521,13 @@ struct CydoConfig
 				if (period.timespan.set && period.timespan.value <= Duration.zero)
 					throw new Exception(source ~ ": timespan must be positive");
 			}
-			if (driver.get == AgentDriver.agy && ac.permissions.auto_mode.set)
+			if ((driver.get == AgentDriver.agy || driver.get == AgentDriver.opencode)
+				&& ac.permissions.auto_mode.set)
 				throw new Exception(format(
 					"agents['%s'].permissions.auto_mode: only Claude supports the permission classifier",
 					name));
 			if (driver.get != AgentDriver.claude && driver.get != AgentDriver.agy
+				&& driver.get != AgentDriver.opencode
 				&& (ac.permissions.policy.set || ac.permissions.auto_mode.set))
 				throw new Exception(format(
 					"agents['%s'].permissions: the %s driver does not consult a permission policy",

@@ -96,6 +96,20 @@ bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskA
 
 enum PreparedMessageDispatch { message, manualClaudeCompact, activeTurnOnly }
 
+/// The decision runs within the driver's receipt handler and must not re-enter it.
+Exception decideInlineReceipt(bool historyChanged, Exception delegate() commit, ref Exception commitFailure)
+{
+	if (historyChanged)
+		return new SubmissionHistoryCancelled("Submission was cancelled because task history changed");
+	try
+		return commit();
+	catch (Exception failure)
+	{
+		commitFailure = failure;
+		throw failure;
+	}
+}
+
 struct SessionSteeringHost
 {
 	RuntimeState runtimeState;
