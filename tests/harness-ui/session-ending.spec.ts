@@ -346,7 +346,7 @@ workspaces:
         if (
           args[0].endsWith("/agy") &&
           args[1] === "acp" &&
-          args.includes("--worker")
+          args.includes("--stdio")
         )
           workers.push(pid);
 

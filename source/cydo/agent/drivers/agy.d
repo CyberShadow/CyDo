@@ -742,7 +742,7 @@ private Exception agyStartupError(Exception error)
 private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName, bool bypassPermissions)
 {
 	string[] cmd = [
-		exe, "acp", "--stdio", "--worker", "--disable-telemetry",
+		exe, "acp", "--stdio", "--disable-telemetry",
 		"--gemini-dir", geminiDir, "--app-data-dir", appDataName,
 	];
 	if (bypassPermissions)
@@ -6038,4 +6038,22 @@ unittest
 		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
 		assert(f.published("item/completed").length == 1 && f.published("item/result").length == 1);
 	}
+}
+
+@("buildAgyAcpCmd launches plain ACP server without --worker")
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto base = buildAgyAcpCmd("/bin/agy", "/tmp/gemini", "app-data", false);
+	assert(base == [
+		"/bin/agy", "acp", "--stdio", "--disable-telemetry",
+		"--gemini-dir", "/tmp/gemini", "--app-data-dir", "app-data",
+	]);
+	assert(!base.canFind("--worker"));
+	assert(!base.canFind("--process-per-session"));
+	assert(!base.canFind("--dangerously-skip-permissions"));
+
+	auto bypass = buildAgyAcpCmd("/bin/agy", "/tmp/gemini", "app-data", true);
+	assert(bypass == base ~ ["--dangerously-skip-permissions"]);
 }
