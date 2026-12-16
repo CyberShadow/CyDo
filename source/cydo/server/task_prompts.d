@@ -151,7 +151,16 @@ final class TaskPrompts
 			epTemplate, td.overrides.prompt_template);
 		if (templateText !is null && source.text !is null)
 			*templateText = source.text;
-		return renderPromptSource(textContent, source, host.outputPath(td));
+		string[string] extraVars;
+		if (td.parentTid == 0 && td.entryPoint.length > 0)
+		{
+			if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
+			{
+				extraVars["singleton"] = singleton.name;
+				extraVars["steward_domain"] = singleton.steward_domain.strip;
+			}
+		}
+		return renderPromptSource(textContent, source, host.outputPath(td), extraVars);
 	}
 
 	void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
@@ -556,4 +565,43 @@ unittest // Without a role source, prompt rendering needs no agent or session.
 	auto task = TaskData(42, null, null);
 
 	assert(prompts.taskSystemPromptForMessage(&task, null, Nullable!string.init) is null);
+}
+
+unittest // Singleton startup renders singleton and steward_domain into prompts/steward.md.
+{
+	import std.algorithm : canFind;
+	import std.path : dirName;
+	import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState;
+	import cydo.domain.task_types.definition : SingletonAudience, packagedTaskTypesPath;
+	import cydo.runtime.config : AgentConfig;
+	import cydo.server.runtime_state : RuntimeStateHost;
+	import cydo.server.task_settings : TaskSettingsHost;
+
+	auto defsDir = dirName(packagedTaskTypesPath());
+	auto stewardType = TaskTypeDef(name: "steward");
+	auto docsSteward = SingletonDef("docs_steward", "steward", "prompts/steward.md",
+		"Documentation steward", SingletonAudience(SingletonAudience.Kind.types, ["plan_mode", "oversee"]),
+		"", "  User-facing documentation.  ");
+
+	auto runtime = new RuntimeState("", RuntimeStateHost.init);
+	runtime.testConfig.agents["claude"] = AgentConfig.init;
+	auto settings = new TaskSettings(TaskSettingsHost(
+		runtimeState: runtime,
+		taskAgent: (const TaskData*) => TaskAgent(name: TaskAgentName(TaskAgentState.configured, "claude", "claude")),
+	));
+	auto prompts = new TaskPrompts(TaskPromptsHost(
+		runtimeState: runtime,
+		taskSettings: settings,
+		promptSearchPath: (string) => [defsDir],
+		singletonsForProject: (string) => [docsSteward],
+		outputPath: (const TaskData*) => "/tmp/out/output.md",
+	));
+
+	auto td = TaskData(7, "local", "/tmp/project");
+	td.taskType = "steward";
+	td.entryPoint = "docs_steward";
+	auto rendered = prompts.renderFirstMessageTemplate(&td, &stewardType, "Start up.", "prompts/steward.md");
+	assert(rendered.canFind("`docs_steward` steward"), rendered);
+	assert(rendered.canFind("User-facing documentation."), rendered);
+	assert(rendered.canFind("Start up."), rendered);
 }

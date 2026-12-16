@@ -535,6 +535,11 @@ unittest
 			assert(entries.map!(entry => entry.target.name).array == ["agentic"], type.name);
 			assert(entries[0].edge.default_, type.name);
 		}
+		else if (type.name == "steward")
+		{
+			assert(entries.map!(entry => entry.target.name).array == ["agentic"], type.name);
+			assert(!entries[0].edge.default_, type.name);
+		}
 		else
 			assert(entries.length == 0, type.name);
 	}
@@ -578,12 +583,15 @@ version (unittest)
 		auto outputFile = buildPath(parentDirectory, "child-task", "output.md");
 		auto outputDir = dirName(outputFile);
 
-		void checkPrompt(ref TaskTypeDef role, string path, bool handoff = false)
+		void checkPrompt(ref TaskTypeDef role, string path, bool handoff = false,
+			string[string] extraVars = null)
 		{
 			auto source = promptTemplateSource(dirs, path);
 			string[string] vars = ["task_description": description,
 				"output_file": outputFile, "output_dir": outputDir];
 			string[string] extra;
+			foreach (k, v; extraVars)
+				extra[k] = vars[k] = v;
 			if (handoff)
 				extra["result_text"] = vars["result_text"] = result;
 			assert(renderPrompt(role, description, dirs, outputFile, path, extra)
@@ -667,7 +675,13 @@ version (unittest)
 		foreach (name; entries)
 		{
 			auto entry = catalog.entryPoints.byName(name);
-			checkPrompt(*catalog.types.byName(entry.resolvedType), entry.prompt_template);
+			string[string] singletonVars;
+			if (auto singleton = catalog.singletons.byName(name))
+			{
+				singletonVars["singleton"] = singleton.name;
+				singletonVars["steward_domain"] = singleton.steward_domain.strip;
+			}
+			checkPrompt(*catalog.types.byName(entry.resolvedType), entry.prompt_template, false, singletonVars);
 		}
 	}
 }

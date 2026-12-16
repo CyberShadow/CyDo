@@ -538,3 +538,17 @@ unittest // The default runner prepares a real checkout and its continuation ass
 	assert(fixture.tasks[Fixture.child].worktreeTid == Fixture.child);
 	assert(fixture.persistedOwners == [Fixture.child]);
 }
+
+unittest // Shipped steward type is CreateWorktree-eligible.
+{
+	import cydo.domain.task_types.definition : loadTaskTypes, packagedTaskTypesPath;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("wa-steward");
+	initTestRepo(gitEnv, scratch.path);
+
+	auto shipped = loadTaskTypes(packagedTaskTypesPath());
+	auto td = TaskData(10, "local", scratch.path);
+	td.taskType = "steward";
+	assert(createWorktreeUnavailableReason(&td, shipped.types) is null);
+}

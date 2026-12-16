@@ -7356,6 +7356,41 @@ unittest
 		});
 }
 
+unittest // Shipped steward type exposes CreateWorktree and grants writable common Git metadata.
+{
+	import std.algorithm : canFind;
+	import std.path : dirName;
+	import cydo.domain.task_types.catalog : TaskTypeCatalog;
+	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-steward-create-worktree",
+		(GitMetadataLaunchFixture fixture) {
+			auto packagedPath = packagedTaskTypesPath();
+			auto catalog = new TaskTypeCatalog(buildPath(fixture.root, "config"), dirName(packagedPath), packagedPath,
+				(string name) => [name]);
+			auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
+			auto typeDef = types.byName("steward");
+			assert(typeDef !is null && typeDef.read_only);
+
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			tasks[1].taskType = "steward";
+			tasks[1].agentName = "claude";
+
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout);
+			auto launch = runner.prepareTaskSessionLaunch(1,
+				new LinkedWorktreeSandboxTestAgent(), typeDef);
+
+			assert(launch.sessionConfig.includeTools.canFind("CreateWorktree"));
+			auto paths = launch.processLaunch.sandbox.paths;
+			assert(paths.exact(fixture.linkedGitDir).get.effectiveMode == PathMode.always_rw);
+			assert(paths.exact(fixture.commonGitDir).get.effectiveMode == PathMode.always_rw);
+		});
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();

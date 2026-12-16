@@ -32,7 +32,7 @@ Use the Create Sub-Tasks guidance below to choose a type.
 
 ## When an execute or work task returns
 
-You are the steward of the worktree. Before presenting results to the user,
+You own the worktree. Before presenting results to the user,
 verify the work is clean:
 
 1. **Review the implementation.** Skim the diff (`git -C <path> log --oneline`,

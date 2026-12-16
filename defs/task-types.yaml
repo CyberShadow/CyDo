@@ -722,3 +722,34 @@ task_types:
     model_class: large
     read_only: true
     output_type: [report]
+
+  # =========================================================================
+  # Stewards — stateful singleton review agents
+  #
+  # No steward singleton is shipped. Define stewards in a user or project
+  # overlay under singletons: with offered_to: [plan_mode, oversee].
+  # =========================================================================
+
+  steward:
+    icon: steward
+    system_prompt_template: system_prompts/steward.md
+    model_class: large
+    read_only: true
+    output_type: []
+    creatable_entry_points:
+      agentic: {}
+    creatable_tasks:
+      quick_research:
+        prompt_template: prompts/quick_research.md
+        result_note: "Read the output file for findings."
+      deep_research:
+        prompt_template: prompts/deep_research.md
+        result_note: "Read the output file for full findings."
+      plan:
+        prompt_template: prompts/plan.md
+        result_note: "Read the output file for full findings."
+      execute:
+        task_type: triage
+        worktree: require
+        prompt_template: prompts/triage.md
+        result_note: "Read the results. The worktree holds the commits to send to integrator."

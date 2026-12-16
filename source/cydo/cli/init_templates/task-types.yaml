@@ -127,7 +127,7 @@ task_types: {}
 ##   back to true to restore the definition. The blank type cannot be
 ##   disabled, and the integrator cannot name a disabled type.
 # task_types:
-#   plan_mode:
+#   bug_mode:
 #     enabled: false
 
 ## icon
@@ -137,7 +137,7 @@ task_types: {}
 ## Accepted values: check, dot, plus, question, archive, import, subtasks,
 ##   blank, conversation, plan-mode, bug-mode, write-mode, crate, plan,
 ##   quick-research, research, bug, reproduce, spike, test, work, triage,
-##   decompose, oversee, integrator, implement, verify, review.
+##   decompose, oversee, integrator, implement, verify, review, steward.
 ## Notes: Unknown keys produce no icon. The new-task picker uses only the
 ##   configured icon, without falling back to the task-type name.
 # task_types:
@@ -804,6 +804,15 @@ task_types: {}
 
 ## The research_desk singleton uses research_console from the complete task
 ## type block above. Its own name lets it coexist with the shipped integrator.
+##
+## The docs_steward singleton uses the shipped steward type and prompts/steward.md.
+## To add domain-specific instructions, copy prompts/steward.md to your user or
+## project defs/prompts/<name>.md and point prompt_template at it.
+## It lists [plan_mode, oversee] so plan_mode consults on plans before presenting
+## them and oversee consults on commits after review and verify pass; add other
+## types if you want the steward to see their edits too. The domain is read only
+## when the steward starts, so changing it takes archiving the steward task
+## (which also starts a fresh ledger).
 
 ## cydo-init: complete-example begin
 # singletons:
@@ -817,13 +826,14 @@ task_types: {}
 #       Send one question, with relevant paths and context if available.
 #       Expect a concise answer with supporting findings or open questions.
 #   docs_steward:
-#     task_type: research_console
-#     prompt_template: prompts/blank.md
+#     task_type: steward
+#     prompt_template: prompts/steward.md
 #     title: Documentation steward
-#     offered_to: [coordinator]
+#     offered_to: [plan_mode, oversee]
 #     steward_domain: |
 #       User-facing documentation: README, docs/, config template comments, and
-#       changelog fragments.
+#       changelog fragments. Consult on changes that add or alter user-visible
+#       behaviour, configuration, or CLI.
 #     description: |
 #       Include the changed files when requesting a documentation review.
 ## cydo-init: complete-example end

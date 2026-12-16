@@ -5799,6 +5799,37 @@ unittest
 		assert(f.singletonForTaskCalls == 1);
 	}
 
+	// Steward offered_to [plan_mode, oversee] refuses Request from write_mode and plan.
+	foreach (callerType; ["write_mode", "plan"])
+	{
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.taskTypes = [
+			TaskTypeDef(name: "write_mode"),
+			TaskTypeDef(name: "plan"),
+			TaskTypeDef(name: "plan_mode"),
+			TaskTypeDef(name: "oversee"),
+			TaskTypeDef(name: "steward"),
+		];
+		f.entryPointsByProject[f.tasks[1].projectPath] = [
+			UserEntryPointDef("direct", "write_mode"),
+			UserEntryPointDef("plan_mode", "plan_mode"),
+		];
+		f.singletons = [
+			SingletonDef("docs_steward", "steward", "prompts/steward.md", "Documentation steward",
+				SingletonAudience(SingletonAudience.Kind.types, ["plan_mode", "oversee"]),
+				"", "User-facing docs."),
+		];
+		f.tasks[1].taskType = callerType;
+		auto b = f.makeBackend();
+		McpResult refused;
+		b.handleRequest("1", new RecordingEnricher, "docs_steward", "check docs", new ToolCallCancellation)
+			.then((McpResult r) { refused = r; }).ignoreResult();
+		drainNextTicks();
+		assert(refused.isError && refused.text.canFind("Singleton 'docs_steward' is unavailable"), refused.text);
+		assert(f.singletonForTaskCalls == 0);
+	}
+
 	// A Request keeps its own enrichment destination across singleton startup.
 	{
 		auto batchScratch = TestDir("bi");

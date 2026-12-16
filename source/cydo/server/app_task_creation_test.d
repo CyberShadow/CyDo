@@ -2159,3 +2159,78 @@ unittest
 	assert(fixture.session.sendCalls == sendsBeforePreparationFailure
 		&& !fixture.app.taskAlive(failedTid));
 }
+
+unittest // Request creates a steward singleton and renders its name and domain via prompts/steward.md.
+{
+	import std.algorithm : canFind;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath, dirName;
+	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+
+	auto scratch = TestDir("steward-request-startup");
+	auto root = scratch.path;
+	auto project = buildPath(root, "project");
+	mkdirRecurse(buildPath(project, ".cydo"));
+	write(buildPath(project, ".cydo", "task-types.yaml"),
+		"singletons:\n"
+		~ "  docs_steward:\n"
+		~ "    task_type: steward\n"
+		~ "    prompt_template: prompts/steward.md\n"
+		~ "    title: Documentation steward\n"
+		~ "    offered_to: [plan_mode, oversee]\n"
+		~ "    steward_domain: User-facing documentation.\n");
+
+	auto fixture = new GatedSubmissionFixture(":memory:", project);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	app.runtimeState.testConfig.default_agent = "claude";
+	auto packagedPath = packagedTaskTypesPath();
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, dirName(packagedPath), packagedPath,
+		(string name) => (name == "claude") ? [name] : null);
+	auto caller = fixture.tid;
+	app.tasks[caller] = TaskData(caller, "local", project);
+	app.tasks[caller].agentName = "claude";
+	app.tasks[caller].taskType = "oversee";
+	app.tasks[caller].status = TaskStatus.active;
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent =
+		app.runtimeState.registeredAgent("claude");
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).onLaunch = (int tid) {
+		app.tasks[tid].status = TaskStatus.active;
+	};
+	app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
+		workDirectory: (const TaskData* task) => task.projectPath,
+		readPromptFile: &app.taskPrompts.readPromptFile,
+		findExistingSingleton: &app.taskCreation.findExistingSingleton,
+		singletonForTask: &app.taskCreation.singletonForTask,
+	));
+
+	McpResult[] results;
+	app.workflowTools.dispatchTool("Request", caller.to!string, "steward-request",
+		JSONFragment(`{"to":"docs_steward","message":"Review docs"}`), new ToolCallCancellation)
+		.then((McpResult r) { results ~= r; }).ignoreResult();
+	drainNextTicks();
+
+	assert(results.length == 0, results.length ? results[0].text : "");
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 2, format!"expected caller + steward singleton, got %d"(rows.length));
+	int stewardTid;
+	foreach (row; rows)
+		if (row.tid != caller)
+			stewardTid = row.tid;
+	assert(stewardTid > 0);
+	auto steward = stewardTid in app.tasks;
+	assert(steward !is null);
+	assert(steward.entryPoint == "docs_steward", steward.entryPoint);
+	assert(steward.taskType == "steward", steward.taskType);
+	assert(steward.title == "Documentation steward", steward.title);
+	assert(fixture.session.sendCalls >= 1);
+	auto firstMessage = extractContentText(fixture.session.contents[0]);
+	assert(firstMessage.canFind("You are this project's `docs_steward` steward."), firstMessage);
+	assert(firstMessage.canFind("User-facing documentation."), firstMessage);
+}

@@ -298,6 +298,61 @@ work should run in sub-tasks or background commands so it can keep receiving
 requests. The integrator follows the project's instructions for checking and
 landing work.
 
+### Stewards
+
+A singleton with a non-blank `steward_domain` is a steward. No steward
+singleton is shipped; define stewards in a user or project overlay using the
+shipped `steward` task type and `prompts/steward.md`:
+
+```yaml
+singletons:
+  docs_steward:
+    task_type: steward
+    prompt_template: prompts/steward.md
+    title: Documentation steward
+    offered_to: [plan_mode, oversee]
+    steward_domain: |
+      User-facing documentation: README, docs/, config template comments, and
+      changelog fragments. Consult on changes that add or alter user-visible
+      behaviour, configuration, or CLI.
+```
+
+Stewards use ordinary `offered_to` filtering. Set
+`offered_to: [plan_mode, oversee]` so `plan_mode` consults stewards on plans
+before presenting them to the user and `oversee` consults them on commits
+after review and verify pass. Plan sub-tasks, `decompose`, and implementers
+are not offered stewards, and direct-edit types (`write_mode`, `isolated`,
+`conversation`) are left to user review unless you add them to the list. Avoid
+`offered_to: interactive` for stewards: singleton types count as interactive
+because they start through system entry points, so `interactive` would offer
+the steward to other singletons such as `integrator`.
+
+When a session is offered stewards, CyDo renders them in a `## Stewards`
+section backed by `system_prompts/stewards.md` (overridable in user or project
+`defs/`) and sets the `stewards` prompt variable so role prompts such as
+`oversee.md` include steward consultation steps. `description` is optional for
+stewards; if provided, it is appended to the steward's guidance entry. Setting
+`steward_domain: ""` in an overlay only clears the steward guidance for
+callers (moving the entry to `## Singletons` and requiring a non-blank
+`description`). The singleton still starts with its configured `task_type` and
+`prompt_template`, so to turn it into a different ordinary singleton the
+overlay must also set `task_type`, `prompt_template`, and `description`; set
+`task_type: ""` to disable it entirely.
+
+On commit requests, a steward can contribute commits (such as documentation or
+checks for its domain) by creating a detached scratch worktree under its task
+directory, committing there, removing the scratch worktree before answering,
+and returning `base..tip` SHAs. The requester applies them right away with
+`git cherry-pick <base>..<tip>` (or has its implement sub-task do so when the
+requester is read-only). For upkeep independent of in-flight work, a steward
+uses `CreateWorktree` (or `execute`) and submits to `integrator`.
+
+Each steward keeps an in-flight ledger at `{{output_dir}}/ledger.md`. Its
+`steward_domain` is read only when the steward task starts; to apply a changed
+domain, archive the steward task so the next request starts a fresh one (with
+a new, empty ledger). Durable domain knowledge belongs in the repository as
+commits.
+
 ## Creating user tasks
 
 A task type can list named user entry points under

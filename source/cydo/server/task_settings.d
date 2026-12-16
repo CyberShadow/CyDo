@@ -127,7 +127,16 @@ final class TaskSettings
 				{
 					auto source = resolvePromptSource(def, dirs,
 						ep is null ? null : ep.prompt_template, replacement.prompt_template);
-					renderPromptSource(description, source, output);
+					string[string] extraVars;
+					if (td.parentTid == 0 && td.entryPoint.length > 0)
+					{
+						if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
+						{
+							extraVars["singleton"] = singleton.name;
+							extraVars["steward_domain"] = singleton.steward_domain.strip;
+						}
+					}
+					renderPromptSource(description, source, output, extraVars);
 				}
 				else
 				{

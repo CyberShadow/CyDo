@@ -28,7 +28,6 @@ Goal: mostly-autonomous software development while maintaining rigorous quality 
       - Dependencies
       - Approvals
         - Operator
-        - Stewards
       - Link to execution session
       - "Committable" flag - whether the work should be saved as an individual commit, or is part of a larger commit (parent issue)
         - When "committable" is true, execution runs in a new worktree
@@ -38,19 +37,16 @@ Goal: mostly-autonomous software development while maintaining rigorous quality 
   - Merge train - all commits must pass CI
 - CI can be slow, so it is handled by the system (optimized with a merge train) - not executed by agents directly
 - Stewards:
-  - Stateful agents which concern themselves with one aspect of the project
-  - Stewards review all plans and patches
-  - Any steward can reject any plan or patch
+  - Stateful singleton agents which concern themselves with one aspect of the project
+  - Consulted by the task types a project lists in `offered_to` (by default `plan_mode` on plans and `oversee` on commits)
   - Examples:
     - Steward of Vision (does this align with the project's overall vision?)
     - Steward of Documentation (does this include necessary documentation updates?)
     - Steward of Testing (does this include necessary tests?)
     - Steward of Security (does this introduce any potential security issues?)
     - Steward of Quality (does this plan use any known antipatterns?)
-  - Stewards are notified of landed changes, and maintain their own internal documentation and tooling of what they need to care about, especially regressions in that area
-  - Stewards can interrogate the agent which generated the artifact (plan/patch)
-  - For plans, stewards either approve or reject with a rationale
-  - For patches, stewards may approve, reject, or approve with a list of issues to be addressed in the future
+  - Maintain their own documentation and tooling in the repository via the integrator, and can contribute domain commits (`base..tip`) to in-flight changes
+  - Answer each plan or commit request with `approve`, `approve with follow-ups`, or `request changes`
 - Encourage splitting up work:
   - After an agent reads an issue description, the very first thing they must do is decide if it should be split up into multiple issues
 - Wrap Claude Code in headless mode (instead of e.g. tmux like Gas Town)
@@ -64,7 +60,7 @@ Goal: mostly-autonomous software development while maintaining rigorous quality 
 - User interaction is via a web interface
   - Task tree - how tasks have been recursively split up
   - Agent log - view agent logs for each task
-  - Work queue - for roles that do work synchronously (stewards), show their work queue
+  - Work queue - for singleton roles (stewards, integrator), show their work queue (future)
   - Pausing/stopping - operator can pause (next tool call will block) or halt (kill process) an agent
   - Live steering - allow injecting user messages into the agent session in real time
   - Interrogation - finished sessions can be forked to create an interactive session
@@ -158,7 +154,7 @@ on the type's continuation definitions.
 
 Deliverable: the full plan → triage → implement/decompose → review chain runs
 end-to-end without manual intervention. A full-auto toggle skips operator
-approval on continuation gates (stewards still review).
+approval on continuation gates.
 
 - On task exit, look up chosen continuation and spawn successor
 - keep_context: fork the session (reuse existing JSONL fork logic) so
@@ -181,20 +177,21 @@ including completed children for follow-up.
 
 ### 10. Stewards
 
-Stateful review agents that gate continuation spawning via approval.
-Stewards are expected to build on singletons, with parallel approval gates,
-notifications, session rotation, and a queue view still to add.
+Stateful singleton review agents, each configured with a declared
+`steward_domain` and offered to selected task types via `offered_to`.
 
-Deliverable: every plan and patch is reviewed by stewards before landing.
-Rejections feed back to the originating agent, which can rework and retry.
+Deliverable: plans and commits are consulted with relevant stewards before
+presentation or landing. Requested changes feed back through the normal fix
+and escalation loop, and upkeep lands via the integrator.
 
-- Approval gates on continuations invoke all stewards in parallel (reviews
-  are read-only)
-- Rejection modeled as a retryable tool call — agent reworks and resubmits
-- Knowledge bases loaded from `knowledge_base` path into steward sessions
-- Steward upkeep: notified of landed changes, maintain internal docs.
-  Upkeep tasks are serial (one at a time per steward); may require a task
-  queue.
+- Stewards are singletons with a `steward_domain`, sharing the shipped
+  `steward` task type and consulted through `Request`
+- Task types listed in `offered_to` (by default `plan_mode` on plans and
+  `oversee` on commits) consult stewards and receive `approve`,
+  `approve with follow-ups`, or `request changes`
+- On commit requests, stewards can contribute domain commits (`base..tip`)
+  applied by cherry-pick; standalone upkeep lands through `integrator`
+- Still future: automatic notifications of landed changes and a queue view
 
 ### 11. Merge train
 

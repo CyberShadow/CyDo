@@ -2218,7 +2218,7 @@ unittest // Exactly the shipped types whose workflows can require a worktree.
 	auto reaches = computeReachesRequiredWorktree(config.types);
 	auto eligible = reaches.keys.filter!(name => reaches[name]).array;
 	eligible.sort();
-	assert(eligible == ["bug_mode", "conversation", "plan_mode", "write_mode"],
+	assert(eligible == ["bug_mode", "conversation", "plan_mode", "steward", "write_mode"],
 		eligible.to!string);
 }
 
@@ -3665,6 +3665,78 @@ unittest // Steward singletons parse, demote via overlay, validate, and render g
 	assert(renderedOverride.canFind("User steward workflow (interactive) dir=/tmp/task.")
 		&& !renderedOverride.canFind("{%") && !renderedOverride.canFind("{{output_dir}}")
 		&& !renderedOverride.canFind("Shipped steward workflow."), renderedOverride);
+}
+
+unittest // Shipped defs with steward type and an overlay steward singleton route guidance and oversee prompt.
+{
+	import std.file : readText;
+	import std.path : dirName;
+
+	auto packagedPath = packagedTaskTypesPath();
+	auto defsDir = dirName(packagedPath);
+
+	// Shipped defs alone: steward type validates, no shipped type has ## Stewards.
+	auto shipped = loadTaskTypes(packagedPath);
+	assert(shipped.types.byName("steward") !is null);
+	auto shippedErrors = validateTaskTypes(shipped.types, shipped.entryPoints, shipped.singletons,
+		(string name) => [name], [defsDir]);
+	assert(shippedErrors.length == 0, shippedErrors.join("\n"));
+	foreach (ref def; shipped.types)
+	{
+		auto offered = singletonsOfferedTo(shipped.types, shipped.entryPoints, shipped.singletons, def.name);
+		auto vars = buildTaskGuidancePromptVars(shipped.types, def.name, offered, false, false, [defsDir]);
+		assert(!vars["generated_guidance"].canFind("## Stewards"), def.name);
+	}
+
+	auto overseeWithout = loadTaskTypeSystemPrompt(*shipped.types.byName("oversee"), shipped.types,
+		"oversee", [defsDir], false, false, "/tmp/out/output.md", null,
+		singletonsOfferedTo(shipped.types, shipped.entryPoints, shipped.singletons, "oversee"));
+	assert(!overseeWithout.canFind("Consult stewards"), overseeWithout);
+	assert(overseeWithout.canFind("Your only levers are sub-tasks and Ask."), overseeWithout);
+
+	// With docs_steward overlay on task_type: steward, offered_to: [plan_mode, oversee].
+	auto withSteward = composeTaskTypeLayers([
+		TaskTypeLayerSource(packagedPath, readText(packagedPath)),
+		TaskTypeLayerSource("overlay.yaml",
+			"singletons:\n"
+			~ "  docs_steward:\n"
+			~ "    task_type: steward\n"
+			~ "    prompt_template: prompts/steward.md\n"
+			~ "    title: Documentation steward\n"
+			~ "    offered_to: [plan_mode, oversee]\n"
+			~ "    steward_domain: User-facing documentation.\n"),
+	]);
+	auto overlayErrors = validateTaskTypes(withSteward.types, withSteward.entryPoints,
+		withSteward.singletons, (string name) => [name], [defsDir]);
+	assert(overlayErrors.length == 0, overlayErrors.join("\n"));
+
+	foreach (included; ["plan_mode", "oversee"])
+	{
+		auto offered = singletonsOfferedTo(withSteward.types, withSteward.entryPoints,
+			withSteward.singletons, included);
+		auto vars = buildTaskGuidancePromptVars(withSteward.types, included, offered, false, false, [defsDir]);
+		assert(vars["generated_guidance"].canFind("## Stewards")
+			&& vars["generated_guidance"].canFind("### docs_steward"), included);
+	}
+
+	foreach (excluded; ["conversation", "write_mode", "isolated", "decompose", "plan",
+		"implement", "review", "verify", "integrator", "steward"])
+	{
+		auto offered = singletonsOfferedTo(withSteward.types, withSteward.entryPoints,
+			withSteward.singletons, excluded);
+		auto vars = buildTaskGuidancePromptVars(withSteward.types, excluded, offered, false, false, [defsDir]);
+		assert(!vars["generated_guidance"].canFind("## Stewards"), excluded);
+	}
+
+	auto overseeWith = loadTaskTypeSystemPrompt(*withSteward.types.byName("oversee"), withSteward.types,
+		"oversee", [defsDir], false, false, "/tmp/out/output.md", null,
+		singletonsOfferedTo(withSteward.types, withSteward.entryPoints, withSteward.singletons, "oversee"));
+	import std.string : indexOf;
+	assert(overseeWith.canFind("Consult stewards") && overseeWith.canFind("steward follow-ups"), overseeWith);
+	assert(overseeWith.canFind("Your only levers are sub-tasks, Ask, and\n  Request (to stewards)."), overseeWith);
+	auto failIdx = overseeWith.indexOf("If either flags issues");
+	auto consultIdx = overseeWith.indexOf("4a. **Consult stewards**");
+	assert(failIdx >= 0 && consultIdx >= 0 && failIdx < consultIdx, overseeWith);
 }
 
 unittest

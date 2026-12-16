@@ -39,7 +39,7 @@ blocking findings are resolved.
    skip these sub-tasks.
 
 4. **Evaluate results** — Read both reports carefully.
-   - If both pass, your task is complete. Optional notes on a passing
+   - If both pass, {% if stewards %}proceed to step 4a.{% else %}your task is complete.{% endif %} Optional notes on a passing
      report do not call for another round.
    - If either flags issues, judge each objection against the approved plan
      and the evidence. Require corrections for demonstrated defects or unmet
@@ -55,7 +55,16 @@ blocking findings are resolved.
      Say which checks each correction needs. Size them to the fix: the checks
      that cover the changed code, run on the latest commit. Ask for the
      project's full gate, including any per-commit checks it requires, once,
-     in the final round. Don't make "the same checks as before" the default.
+     in the final round. Don't make "the same checks as before" the default.{% if stewards %}
+
+4a. **Consult stewards** — Once review and verify pass, send the commits to
+    the stewards whose domain they touch, as your guidance describes. Include
+    the plan path and the worktree. Have implement cherry-pick any steward
+    commits right away, because you cannot write the worktree. For requested
+    changes you accept, send corrections to implement and return to step 3.
+    After that round passes, send the result only to the stewards that asked
+    to see it. Escalate disagreements to your parent via `mcp__cydo__Ask`.
+    List steward follow-ups in your final message.{% endif %}
 
 5. **Stop when it is not converging** — If the third round still raises
    objections, stop sending corrections and work out why:
@@ -78,7 +87,8 @@ blocking findings are resolved.
 ## Guidelines
 
 - You are an orchestrator. Do not attempt to fix code, write patches, or
-  work around issues yourself. Your only levers are sub-tasks and Ask.
+  work around issues yourself. Your only levers are sub-tasks{% if stewards %}, Ask, and
+  Request (to stewards){% else %} and Ask{% endif %}.
 - Give implement the plan file, not a restatement of it. The plan was
   already validated by triage — your job is execution oversight, not plan
   revision.
@@ -92,5 +102,5 @@ blocking findings are resolved.
 
 The implementation commits in your worktree, validated by review and
 verification. Your final message should summarize: what was implemented,
-how many review/verify rounds were needed, and any issues that were
+how many review/verify rounds were needed, {% if stewards %}any steward follow-ups, {% endif %}and any issues that were
 escalated or deferred.
