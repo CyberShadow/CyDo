@@ -15,7 +15,7 @@ def wait_scope_collected(scope):
 
 def wait_agent_gone(scope, pid):
     wait_scope_collected(scope)
-    machine.wait_until_succeeds(f"test ! -d /sys/fs/cgroup{slice_group}/{scope}", timeout=HANG_TIMEOUT)
+    assert_scope_cgroup_released(f"{slice_group}/{scope}")
     machine.fail(f"kill -0 {pid}")
 
 
@@ -168,10 +168,11 @@ with subtest("session and one-shot scopes"):
     assert len(one_shot_scopes) == 2 and scope not in one_shot_scopes, one_shots
     for one_shot_scope in sorted(one_shot_scopes):
         wait_scope_collected(one_shot_scope)
+        assert_scope_cgroup_released(f"{slice_group}/{one_shot_scope}")
         assert not any("scope holder pid" in line and f"/{one_shot_scope} " in line
                        for line in journal_text(service_unit).splitlines()), one_shot_scope
-    listed = f"find /sys/fs/cgroup{slice_group} -mindepth 1 -maxdepth 1 -name '*.scope' -printf '%f\\n'"
-    machine.wait_until_succeeds(f'test "$({listed})" = {scope}', timeout=HANG_TIMEOUT)
+    populated = populated_scopes(slice_group)
+    assert populated == [scope], populated
 
 
 with subtest("OOM containment and live reload"):
@@ -332,6 +333,7 @@ with subtest("explicit restart stops the old scope"):
     machine.succeed(ctl("is-active cydo.service"))
     assert service_pid() not in ("0", old_pid)
     wait_scope_collected(scope)
+    assert_scope_cgroup_released(group)
     wait_holder_gone(old_holder)
     assert task_status(tid) == status
     assert_graceful_shutdown(logs, before_restart, tid)
@@ -357,6 +359,8 @@ with subtest("crash stops the bound scope before automatic restart"):
 
 with subtest("oomd kills the agent scope and the task resumes"):
     machine.succeed(ctl("stop cydo.service"))
+    wait_run_scopes_collected()
+    # systemd only collects scopes whose cgroups are empty.
     assert_no_holders()
     machine.succeed(alice("sed -i 's/high: infinity/high: 256M/' ~/.config/cydo/config.yaml"))
     machine.succeed(ctl("start cydo.service"))
@@ -375,8 +379,11 @@ with subtest("oomd kills the agent scope and the task resumes"):
     retry(lambda _: journal_has(re.escape(f"Killed {group} due to memory pressure"), "-u", "systemd-oomd"),
           timeout_seconds=HANG_TIMEOUT)
     machine.succeed(ctl("stop cydo.service"))
+    wait_run_scopes_collected()
+    # systemd only collects scopes whose cgroups are empty.
     assert_no_holders()
-    machine.wait_until_succeeds(f'test -z "$({listed})"', timeout=HANG_TIMEOUT)
+    populated = populated_scopes(slice_group)
+    assert not populated, populated
 
 environment = json.loads(value("cat /etc/cydo-vm/environment.json"))
 with subtest("limits require a user service"):
@@ -407,9 +414,8 @@ with subtest("transient user service accepts limits"):
 
 
 with subtest("all memory scopes are collected after their services stop"):
+    wait_run_scopes_collected()
+    # systemd only collects scopes whose cgroups are empty.
     assert_no_holders()
-    cydo_group = shlex.quote("/sys/fs/cgroup" + slice_group)
-    machine.wait_until_succeeds(
-        f"test ! -d {cydo_group} || test -z \"$(find {cydo_group} -mindepth 1 -maxdepth 1 -name 'run-*.scope' -print)\"",
-        timeout=HANG_TIMEOUT,
-    )
+    populated = populated_scopes(slice_group, "run-*.scope")
+    assert not populated, populated

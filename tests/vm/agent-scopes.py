@@ -105,9 +105,10 @@ def wait_frozen(group, frozen):
 def wait_collected(group):
     scope = group.rsplit("/", 1)[-1]
     machine.wait_until_succeeds(
-        alice(f'test "$(systemctl --user show {scope} -p LoadState --value)" = not-found')
-        + f" && test ! -e /sys/fs/cgroup{group}", timeout=30,
+        alice(f'test "$(systemctl --user show {scope} -p LoadState --value)" = not-found'),
+        timeout=30,
     )
+    assert_scope_cgroup_released(group)
 
 
 def completed_turns(tid):

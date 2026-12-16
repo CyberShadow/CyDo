@@ -100,6 +100,88 @@ def service_pid():
     return value(ctl("show cydo.service -p MainPID --value"))
 
 
+CGROUP_READER = """
+import errno
+from pathlib import Path
+import sys
+
+def read_cgroup_file(path):
+    try:
+        return path.read_text()
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENODEV):
+            raise
+        try:
+            path.parent.stat()
+        except FileNotFoundError:
+            return None
+        raise
+"""
+
+
+def cgroup_file(group, name):
+    script = CGROUP_READER + """
+path = Path(sys.argv[1])
+contents = read_cgroup_file(path)
+assert contents is not None, path
+print(contents, end="")
+"""
+    return value(shlex.join(["python3", "-I", "-c", script, f"/sys/fs/cgroup{group}/{name}"]))
+
+
+def assert_scope_cgroup_released(group):
+    script = CGROUP_READER + """
+leaf = Path(sys.argv[1])
+events = read_cgroup_file(leaf / "cgroup.events")
+assert events is None or "populated 0" in events.splitlines(), (leaf, events)
+"""
+    leaf = f"/sys/fs/cgroup{group}"
+    command = shlex.join(["python3", "-I", "-c", script, leaf])
+    status, diagnostic = machine.execute(command + " 2>&1", timeout=HANG_TIMEOUT)
+    assert status == 0, (group, diagnostic, [
+        (name, machine.execute(shlex.join([
+            "python3", "-I", "-c",
+            CGROUP_READER + "print(read_cgroup_file(Path(sys.argv[1])))",
+            f"{leaf}/{name}",
+        ]) + " 2>&1", timeout=HANG_TIMEOUT))
+        for name in ("cgroup.procs", "cgroup.events", "cgroup.stat")
+    ])
+
+
+def wait_run_scopes_collected():
+    # A propagated scope stop is ordered after the service stop that systemctl waits for.
+    retry(lambda _: not value(ctl("list-units --all --plain --no-legend 'run-*.scope'")),
+          timeout_seconds=HANG_TIMEOUT)
+
+
+def populated_scopes(group, pattern="*.scope"):
+    script = CGROUP_READER + """
+from fnmatch import fnmatchcase
+import os
+
+def directories(path):
+    try:
+        with os.scandir(path) as scan:
+            return sorted(Path(entry.path) for entry in scan if entry.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return []
+
+root = Path(sys.argv[1])
+parent_pattern, _, scope_pattern = sys.argv[2].rpartition("/")
+parents = [path for path in directories(root) if fnmatchcase(path.name, parent_pattern)] if parent_pattern else [root]
+for parent in parents:
+    for scope in directories(parent):
+        if not fnmatchcase(scope.name, scope_pattern):
+            continue
+        events = read_cgroup_file(scope / "cgroup.events")
+        if events is not None and "populated 1" in events.splitlines():
+            print(scope.name)
+"""
+    return value(shlex.join([
+        "python3", "-I", "-c", script, f"/sys/fs/cgroup{group}", pattern,
+    ])).splitlines()
+
+
 SCOPE_SNAPSHOT = r"""
 import json
 from os import readlink

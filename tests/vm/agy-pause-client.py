@@ -1,4 +1,6 @@
+import errno
 import json
+import os
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -55,18 +57,40 @@ def create_ready(label):
     return tid
 
 
+def scope_directories(path, prefix, suffix):
+    try:
+        with os.scandir(path) as scan:
+            return [Path(entry.path) for entry in scan
+                    if entry.name.startswith(prefix) and entry.name.endswith(suffix)
+                    and entry.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return []
+
+
 def assert_frozen():
     deadline = monotonic() + HANG_TIMEOUT
     while monotonic() < deadline:
-        for path in scopes.glob("cydo_*.slice/run-*.scope/cgroup.events"):
-            try:
-                if "frozen 1" in path.read_text().splitlines():
-                    for pid in (path.parent / "cgroup.procs").read_text().split():
+        for instance in scope_directories(scopes, "cydo_", ".slice"):
+            for scope in scope_directories(instance, "run-", ".scope"):
+                try:
+                    if "frozen 1" not in (scope / "cgroup.events").read_text().splitlines():
+                        continue
+                    pids = (scope / "cgroup.procs").read_text().split()
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ENODEV):
+                        raise
+                    try:
+                        scope.stat()
+                    except FileNotFoundError:
+                        continue
+                    raise
+                for pid in pids:
+                    try:
                         args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                        if b"--acp" in args or b"acp" in args:
-                            return
-            except FileNotFoundError:
-                continue
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if b"--acp" in args or b"acp" in args:
+                        return
         sleep(0.1)
     raise AssertionError("Antigravity worker was not frozen in its scope")
 
