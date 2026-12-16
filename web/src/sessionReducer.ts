@@ -1882,6 +1882,7 @@ function reduceItemStarted(
   state.messages = b.array(state.messages);
   const msg = b.object(state.messages[msgIdx]!);
   state.messages[msgIdx] = msg;
+  if (event.uuid) msg.nativeId = event.uuid;
 
   // Block keys must be globally unique. Item IDs (e.g. "cc-block-0") are only
   // unique within a turn, so scope them with the message ID.
@@ -2301,8 +2302,8 @@ function reduceTurnStop(
   if (event.is_sidechain) updated.isSidechain = event.is_sidechain;
   const stopExtras = getExtras(event);
   updated.extraFields = mergeExtras(stopExtras, updated.extraFields);
-  if (updated.nativeId !== undefined)
-    throw new Error("Assistant message already has a native identity");
+  if (updated.nativeId !== undefined && updated.nativeId !== event.uuid)
+    throw new Error("Assistant stop disagrees with its native identity");
   updated.nativeId = event.uuid;
   if (event.uuid) updated.uuid ??= event.uuid;
 

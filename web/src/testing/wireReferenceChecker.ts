@@ -425,6 +425,8 @@ export function createWireReferenceChecker(configuredDriver = "") {
             items: new Map<string, number>(),
             embedded: false,
           };
+          if (event.uuid)
+            context.set(row.origin, { id: event.uuid, position: row.origin });
           const origin = row.items.get(event.item_id) ?? seq;
           row.items.set(event.item_id, origin);
           items.set(event.item_id, { origin, row });

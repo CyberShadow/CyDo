@@ -838,6 +838,12 @@ struct ReferenceIndex
                     row = streams[ownedParent] = seq;
                     assistantRows[row] = AssistantRow(scopeId: ownedParent);
                 }
+                if (e.uuid.length)
+                {
+                    auto uuid = ownString(e.uuid);
+                    addMessageIdentity(uuid, DisplayOrder(row), row);
+                    assistantRows[row].contextIds[uuid] = true;
+                }
                 auto blocks = &assistantRows[row].blocks;
                 auto prior = e.item_id in *blocks;
                 Item item = prior ? *prior : Item(seq, row, e.item_type == "tool_use");

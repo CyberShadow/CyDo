@@ -1000,6 +1000,7 @@ struct JsonlTracker
 					}
 
 		ClaudeCodeAgent.HistoryMessageSequence messages;
+		ClaudeCodeAgent.HistoryMessageLineage lineage;
 		ClaudeHistoryRowEligibility eligibility;
 		try
 		{
@@ -1007,7 +1008,7 @@ struct JsonlTracker
 			{
 				if (!includeClaudeContextRow(eligibility, input, (input.line in inactive) !is null))
 					continue;
-				auto observesMessage = ClaudeCodeAgent.observeHistoryMessageRow(messages, input.row, input.probe, input.line);
+				auto observesMessage = ClaudeCodeAgent.observeHistoryMessageRow(messages, lineage, input.row, input.probe, input.line);
 				if (!pending.length || (input.probe.kind == ClaudeCodeAgent.HistoryRowKind.assistant && !observesMessage))
 					continue;
 				ClaudeCodeAgent.visitPersistedHistoryRow(input.probe, input.line,
@@ -5945,4 +5946,139 @@ unittest
 	append(path, legacyResumeContinuation ~ "\n");
 	tracker.ingestMirrorRows(1, [legacyResumeContinuation]);
 	assert(received == [legacyResumeContinuation]);
+}
+
+version (unittest)
+private enum legacyClaudeTrackerRows = [
+	`{"type":"user","uuid":"root","message":{"content":"Prompt"}}`,
+	`{"type":"assistant","uuid":"X1","parentUuid":"root","message":{"id":"X","content":[{"type":"text","text":"X start"}]}}`,
+	`{"type":"assistant","uuid":"Y1","parentUuid":"root","message":{"id":"Y","content":[{"type":"text","text":"Y start"}]}}`,
+	`{"type":"assistant","uuid":"X2","parentUuid":"X1","message":{"id":"X","content":[{"type":"text","text":"X end"}]}}`,
+	`{"type":"assistant","uuid":"Y2","parentUuid":"Y1","message":{"id":"Y","content":[{"type":"text","text":"Y end"}]}}`,
+];
+
+@("Claude tracker attaches a legacy transcript with lineage-proven reentry and publishes later replies")
+unittest
+{
+	import cydo.domain.storage.persistence : LoadedHistory;
+	import std.array : join;
+	import std.file : write;
+
+	auto dir = TestDir("jt");
+	auto path = buildPath(dir.path, "history.jsonl");
+	auto prefix = legacyClaudeTrackerRows.join("\n") ~ "\n";
+	enum prompt = `{"type":"user","uuid":"next","parentUuid":"Y2","message":{"role":"user","content":"Next prompt"}}`;
+	enum head = `{"type":"assistant","uuid":"Z1","parentUuid":"next","apiBlockIndex":0,"message":{"id":"Z","content":[{"type":"text","text":"First block"}]}}`;
+	enum tail = `{"type":"assistant","uuid":"Z2","parentUuid":"Z1","apiBlockIndex":1,"message":{"id":"Z","content":[{"type":"text","text":"Second block"}]}}`;
+
+	foreach (mirror; [true, false])
+	{
+		write(path, prefix);
+		auto task = TaskData(1, "", "");
+		task.history.reset(Watermark.atBytes(prefix.length));
+		task.history.load((ulong) => LoadedHistory.init);
+		auto agent = new ClaudeCodeAgent;
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, agent, true);
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+		string[] published, diagnostics;
+		tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+			assert(seq == 7 && boundary.kind == HistoryBoundaryKind.agent_turn);
+			published ~= boundary.anchor;
+		};
+		startTestClaudeFeed(tracker, 1, path);
+		assert(diagnostics.length == 0 && published.length == 0);
+
+		tracker.noteLiveBoundaryCandidate(1, 7, `{"type":"turn/stop","uuid":"Z","api_block_count":2}`);
+		void append(string[] rows)
+		{
+			File(path, "a").write(rows.join("\n") ~ "\n");
+			if (mirror)
+				tracker.ingestMirrorRows(1, rows);
+			else
+				tracker.finalReconcileJsonlIfPresent(1);
+		}
+		append([prompt, head]);
+		assert(diagnostics.length == 0 && published.length == 0);
+		append([tail]);
+		assert(diagnostics.length == 0 && published == ["Z"]);
+	}
+}
+
+@("Claude tracker rejects reentry without a lineage proof on attach")
+unittest
+{
+	import std.array : join, replace;
+	import std.file : write;
+
+	auto dir = TestDir("jt");
+	auto path = buildPath(dir.path, "history.jsonl");
+	auto rows = legacyClaudeTrackerRows[0 .. 4].dup;
+	rows[2] = rows[2].replace(`"parentUuid":"root"`, `"parentUuid":"X1"`);
+	rows[3] = rows[3].replace(`"parentUuid":"X1"`, `"parentUuid":"Y1"`);
+	auto content = rows.join("\n") ~ "\n";
+	write(path, content);
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(content.length));
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent, true);
+	string[] diagnostics;
+	tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+	startTestClaudeFeed(tracker, 1, path);
+	assert(diagnostics == ["Claude API message records must be contiguous among boundaries [line 4, field message.id]"]);
+}
+
+@("Claude tracker rebuild ignores unrelated forward references and rejects malformed rows")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+
+	auto dir = TestDir("jt");
+	auto path = buildPath(dir.path, "history.jsonl");
+	enum forwardReference = `{"type":"progress","uuid":"P","parentUuid":"X2"}`;
+	enum malformed = `{"type":"assistant","uuid":"F1","parentUuid":"root","apiBlockIndex":null,"message":{"id":"foreign","content":[{"type":"text","text":"malformed"}]}}`;
+	auto validRows = legacyClaudeTrackerRows[0 .. 3] ~ [forwardReference] ~ legacyClaudeTrackerRows[3 .. $];
+	auto invalidRows = legacyClaudeTrackerRows[0 .. 4] ~ [malformed] ~ legacyClaudeTrackerRows[4 .. $];
+	foreach (rows; [validRows, invalidRows])
+	{
+		auto content = rows.join("\n") ~ "\n";
+		write(path, content);
+		auto task = TaskData(1, "", "");
+		task.history.reset(Watermark.atBytes(content.length));
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent, true);
+		string[] diagnostics;
+		tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+		startTestClaudeFeed(tracker, 1, path);
+		assert(diagnostics == (rows == validRows ? []
+			: ["Claude history row has an undecodable classification field [line 5, field apiBlockIndex]"]));
+	}
+}
+
+@("Claude incremental tracker rejects legacy reentry even with linked parents")
+unittest
+{
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent);
+	string[] diagnostics;
+	tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+	startTestClaudeFeed(tracker, 1);
+	tracker.ingestMirrorRows(1, legacyClaudeTrackerRows[0 .. 3]);
+	assert(diagnostics.length == 0);
+	tracker.ingestMirrorRows(1, legacyClaudeTrackerRows[3 .. 4]);
+	assert(diagnostics == ["Claude API message records must be contiguous among boundaries [field message.id]"]);
 }

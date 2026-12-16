@@ -1036,10 +1036,12 @@ class HistoryEventPipeline
 		bool readClaudeFile;
 		auto replayContent = (string content, string claudeVerdictContent) {
 			auto claude = cast(ClaudeCodeAgent) ta;
-			auto replay = scratch !is null && claude !is null
+			bool[string] reentered;
+			auto replay = claude !is null && target.kind != TaskResourceKind.claude_subagent
 				? claude.createHistoryReplay((int first, int last) {
-					firstByLastLine[last] = first;
-				})
+					if (scratch !is null)
+						firstByLastLine[last] = first;
+				}, (string id) { reentered[id] = true; })
 				: ta.createHistoryReplay(target);
 			if (replay.flushHistoryReplay !is null)
 			{
@@ -1229,6 +1231,9 @@ class HistoryEventPipeline
 							continue;
 						}
 					}
+					// Reentered messages span other branches and have no sound suffix cut.
+					if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && boundary.anchor in reentered)
+						continue;
 					if (boundary.anchor in claudeAnchors)
 						throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
 							line, claudeBoundaryField(boundary.kind));
@@ -7602,4 +7607,165 @@ unittest
 		assert(failure && failure.field == "message.id"
 			&& failure.physicalLine.get == legacyResumePrefixLength + 1, row);
 	}
+}
+
+version (unittest)
+private enum legacyClaudeSnapshotContent = q"JSONL
+{"type":"user","uuid":"root","parentUuid":null,"message":{"role":"user","content":"Prompt"}}
+{"type":"assistant","uuid":"X1","parentUuid":"root","message":{"id":"X","role":"assistant","content":[{"type":"text","text":"Sibling start"}]}}
+{"type":"assistant","uuid":"Y1","parentUuid":"root","message":{"id":"Y","role":"assistant","content":[{"type":"text","text":"Active start"}]}}
+{"type":"assistant","uuid":"X2","parentUuid":"X1","message":{"id":"X","role":"assistant","content":[{"type":"text","text":"Sibling end"}]}}
+{"type":"assistant","uuid":"Y2","parentUuid":"Y1","message":{"id":"Y","role":"assistant","content":[{"type":"text","text":"Active end"}]}}
+JSONL";
+
+version (unittest)
+private void withLoadedLegacyClaudeHistory(string content,
+	scope void delegate(ref TaskData, HistoryEventPipeline, HistoryAccess) check)
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("hp");
+	auto path = buildPath(dir.path, "history.jsonl");
+	write(path, content);
+	auto task = TaskData(1, "local", dir.path);
+	task.agentName = "claude";
+	task.agentSessionId = "session";
+	task.history.reset(Watermark.atBytes(content.length));
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir.path), "session", path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
+		broadcastHistoryOperations: (int) {},
+		makeTaskDiagnosticEventJson: (string subject, string body) =>
+			toJson(["type": "cydo/task_diagnostic", "subject": subject, "body": body])));
+	pipeline.ensureHistoryLoaded(1);
+	assert(task.history.isLoaded);
+	check(task, pipeline, access);
+}
+
+@("Claude snapshot replays both legacy assistant lineages without turn boundaries")
+unittest
+{
+	withLoadedLegacyClaudeHistory(legacyClaudeSnapshotContent,
+		(ref TaskData task, HistoryEventPipeline pipeline, HistoryAccess access) {
+			auto snapshot = pipeline.validateHistorySnapshot(1, access, legacyClaudeSnapshotContent);
+			assert(snapshot.boundaries.length == 1);
+			auto boundary = snapshot.boundaries[0].boundary;
+			assert(boundary.kind == HistoryBoundaryKind.user && boundary.anchor == "root");
+
+			string[] stops;
+			foreach (ref const(Data) entry; task.history)
+			{
+				auto event = parseTaskEnvelope!HistoryBoundaryEvent(cast(string) entry.toGC()).event;
+				assert(event.type != "cydo/task_diagnostic");
+				if (event.type == "turn/stop")
+				{
+					assert(event.history_boundary.anchor.length == 0);
+					stops ~= event.uuid;
+				}
+			}
+			assert(stops == ["X", "Y", "X", "Y"]);
+		});
+}
+
+@("Claude snapshot keeps the turn boundary for a later non-interleaved message")
+unittest
+{
+	enum content = legacyClaudeSnapshotContent ~
+		`{"type":"assistant","uuid":"Z1","parentUuid":"Y2","message":{"id":"Z","content":[{"type":"text","text":"Later reply"}]}}` ~ "\n";
+	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline pipeline, HistoryAccess access) {
+		auto snapshot = pipeline.validateHistorySnapshot(1, access, content);
+		assert(snapshot.boundaries.length == 2);
+		auto boundary = snapshot.boundaries[1].boundary;
+		assert(boundary.kind == HistoryBoundaryKind.agent_turn && boundary.anchor == "Z");
+	});
+}
+
+@("Claude context attached to a legacy message resolves to its latest display row")
+unittest
+{
+	enum content = legacyClaudeSnapshotContent ~
+		`{"type":"attachment","uuid":"context","parentUuid":"X1","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"hook_success"}}` ~ "\n";
+	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline, HistoryAccess) {
+		int[] xRows, bases;
+		foreach (i, ref const(Data) entry; task.history)
+		{
+			auto event = parseTaskEnvelope!HistoryBoundaryEvent(cast(string) entry.toGC()).event;
+			if (event.type == "turn/stop" && event.uuid == "X")
+				xRows ~= task.history.baseAt(i).row;
+			if (event.type == "agent/context" && event.uuid == "context")
+				bases ~= task.history.baseAt(i).primary;
+		}
+		assert(xRows.length == 2 && xRows[0] >= 0 && xRows[0] < xRows[1]);
+		assert(bases == [xRows[$ - 1]]);
+	});
+}
+
+@("Claude context resolves to a returning segment before its deferred stop")
+unittest
+{
+	import std.array : replace;
+
+	enum context = `{"type":"attachment","uuid":"open-context","parentUuid":"X1","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"hook_additional_context"},"rendered":[{"content":"synthetic hook context"}]}`;
+	auto content = legacyClaudeSnapshotContent.replace(`{"type":"assistant","uuid":"Y2"`,
+		context ~ "\n" ~ `{"type":"assistant","uuid":"Y2"`);
+	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline, HistoryAccess) {
+		size_t[] stops;
+		size_t contextSeq;
+		foreach (i, ref const(Data) entry; task.history)
+		{
+			auto event = parseTaskEnvelope!HistoryBoundaryEvent(cast(string) entry.toGC()).event;
+			if (event.type == "turn/stop" && event.uuid == "X")
+				stops ~= i;
+			if (event.type == "agent/context" && event.uuid == "open-context")
+				contextSeq = i;
+		}
+		assert(stops.length == 2 && stops[0] < contextSeq && contextSeq < stops[1]);
+		auto row = task.history.baseAt(stops[1]).row;
+		assert(row >= 0 && row == task.history.baseAt(contextSeq).primary);
+	});
+}
+
+@("Claude history rejects an undecodable assistant row while a returning segment is open")
+unittest
+{
+	import std.array : replace;
+	import std.exception : collectException;
+
+	enum foreign = `{"type":"assistant","uuid":"F1","parentUuid":"root","apiBlockIndex":null,"message":{"id":"foreign","content":[{"type":"text","text":"malformed"}]}}`;
+	auto content = legacyClaudeSnapshotContent.replace(`{"type":"assistant","uuid":"Y2"`,
+		foreign ~ "\n" ~ `{"type":"assistant","uuid":"Y2"`);
+	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline pipeline, HistoryAccess access) {
+		enum message = "Claude history row has an undecodable classification field [line 5, field apiBlockIndex]";
+		auto error = collectException!ClaudeHistoryError(pipeline.validateHistorySnapshot(1, access, content));
+		assert(error !is null && error.field == "apiBlockIndex" && error.physicalLine == 5 && error.msg == message);
+
+		@JSONPartial static struct Diagnostic { string type, body; }
+		assert(task.history.length == 1);
+		auto event = parseTaskEnvelope!Diagnostic(cast(string) task.history[0].toGC()).event;
+		assert(event.type == "cydo/task_diagnostic" && event.body == message);
+	});
+}
+
+@("Claude file history reports the contiguity diagnostic for same-lineage reuse")
+unittest
+{
+	import std.array : replace;
+
+	auto content = legacyClaudeSnapshotContent.replace(`"parentUuid":"root","message":{"id":"Y"`,
+		`"parentUuid":"X1","message":{"id":"Y"`).replace(`"parentUuid":"X1","message":{"id":"X"`,
+		`"parentUuid":"Y1","message":{"id":"X"`);
+	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline, HistoryAccess) {
+		@JSONPartial static struct Diagnostic { string type, body; }
+		assert(task.history.length == 1);
+		auto event = parseTaskEnvelope!Diagnostic(cast(string) task.history[0].toGC()).event;
+		assert(event.type == "cydo/task_diagnostic");
+		assert(event.body == "Claude API message records must be contiguous among boundaries [line 4, field message.id]");
+	});
 }

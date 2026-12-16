@@ -2562,6 +2562,37 @@ describe("assistant row references", () => {
     item_type: "text",
   } satisfies ItemStartedEvent;
 
+  it("attaches context to a named open assistant row and checks its stop", () => {
+    const open = reduceStoredMessage(
+      makeState(),
+      { ...start, uuid: "X" },
+      1,
+      undefined,
+      { rowBase: 1 },
+    );
+    const context = {
+      type: "agent/context",
+      uuid: "context",
+      category: "hook_additional_context",
+      kind: "model_context",
+      owner: { kind: "message", id: "X" },
+      model_text: ["Context for the returning reply"],
+    } satisfies AgentContextEvent;
+    const named = reduceStoredMessage(open, context, 2, undefined, { base: 1 });
+    const stop = (uuid: string) =>
+      reduceStoredMessage(named, { type: "turn/stop", uuid }, 3, undefined, {
+        rowBase: 1,
+      });
+
+    expect(stop("X").messages[0]).toMatchObject({
+      nativeId: "X",
+      contextRecords: [context],
+    });
+    expect(() => stop("Y")).toThrow(
+      "Assistant stop disagrees with its native identity",
+    );
+  });
+
   it("preserves the original block on a start naming its base", () => {
     let state = reduceStoredMessage(makeState(), start, 1, undefined, {
       rowBase: 1,

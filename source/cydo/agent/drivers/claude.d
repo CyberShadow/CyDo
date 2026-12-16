@@ -1312,10 +1312,12 @@ class ClaudeCodeAgent : Agent
 			subagent ? &replay.finishHistoryReplay : null);
 	}
 
-	package(cydo) HistoryReplay createHistoryReplay(void delegate(int, int) onMessageSpan)
+	package(cydo) HistoryReplay createHistoryReplay(void delegate(int, int) onMessageSpan,
+		void delegate(string) onReentry)
 	{
 		auto replay = new ClaudeHistoryReplay(false);
 		replay.onMessageSpan = onMessageSpan;
+		replay.onReentry = onReentry;
 		return HistoryReplay(&replay.translateHistoryLine, &replay.finishHistoryReplay);
 	}
 
@@ -1349,10 +1351,105 @@ class ClaudeCodeAgent : Agent
 			return endsHistoryMessage(kind) || (openIndexed && isHistoryQueueRow(kind));
 		}
 
+		void reopen(string id, bool indexed)
+		{
+			assert(id in seen);
+			openId = id;
+			openIndexed = indexed;
+		}
+
 		void close()
 		{
 			openId = null;
 			openIndexed = false;
+		}
+	}
+
+	/**
+	 * API message members must be contiguous along their own parentUuid lineage.
+	 * The legacy concurrent-replies plan (CyDo task 67613) admits reentry only
+	 * for unindexed rows whose chain reaches the latest emitting member without
+	 * crossing another message or a turn barrier. Legacy writers append parents
+	 * first, so every observed step must go to a smaller ordinal. Continue past
+	 * the target to catch cycles that close through its ancestry. The proof uses
+	 * only rows seen through the returning row so replaying a prefix agrees with
+	 * replaying the full file.
+	 */
+	package(cydo) static struct HistoryMessageLineage
+	{
+		private struct Node
+		{
+			string raw, parent, owner;
+			size_t ordinal;
+			bool barrier;
+		}
+
+		private Node[string] nodes;
+		private string[string] lastMember;
+		private size_t nextOrdinal;
+
+		private bool provesReentry(const ref HistoryRow row, size_t ordinal)
+		{
+			auto last = row.messageId in lastMember;
+			if (row.wire.apiBlockIndex.json.length || last is null || !last.length)
+				return false;
+			bool reachedMember;
+			for (auto uuid = transcriptUuid(row.parentUuid); uuid.length; )
+			{
+				auto node = uuid in nodes;
+				if (node is null)
+					break;
+				if (node.ordinal >= ordinal)
+					return false;
+				if (!reachedMember)
+				{
+					if (node.barrier || (node.owner.length && node.owner != row.messageId))
+						return false;
+					reachedMember = uuid == *last;
+				}
+				ordinal = node.ordinal;
+				uuid = node.parent;
+			}
+			return reachedMember;
+		}
+
+		private size_t record(string raw, const ref HistoryRow row)
+		{
+			auto ordinal = nextOrdinal++;
+			if (row.uuid.length)
+			{
+				if (auto previous = row.uuid in nodes)
+				{
+					if (previous.raw != raw)
+						previous.barrier = true;
+				}
+				else
+					nodes[row.uuid] = Node(raw, transcriptUuid(row.parentUuid),
+						row.kind == HistoryRowKind.assistant ? row.messageId : null,
+						ordinal, endsHistoryMessage(row.kind));
+			}
+			return ordinal;
+		}
+
+		private bool observe(ref HistoryMessageSequence messages, string raw,
+			const ref HistoryRow row, int line, bool member)
+		{
+			requireHistoryClassification(row, line);
+			auto ordinal = record(raw, row);
+			bool reentered;
+			if (member)
+			{
+				auto indexed = row.apiBlockIndex >= 0 || row.joinedApiReply;
+				reentered = !messages.continues(row.messageId) && (row.messageId in messages.seen);
+				if (reentered && provesReentry(row, ordinal))
+					messages.reopen(row.messageId, indexed);
+				else
+					messages.observe(row.messageId, line, indexed);
+				lastMember[row.messageId] = row.uuid;
+			}
+			else if (messages.endsAt(row.kind))
+				messages.close();
+			return reentered;
 		}
 	}
 
@@ -1367,20 +1464,16 @@ class ClaudeCodeAgent : Agent
 	}
 
 	package(cydo) static bool observeHistoryMessageRow(ref HistoryMessageSequence messages,
-		string line, const ref HistoryRow row, int lineNum)
+		ref HistoryMessageLineage lineage, string line, const ref HistoryRow row, int lineNum)
 	{
-		requireHistoryClassification(row, lineNum);
+		bool member;
 		if (row.kind == HistoryRowKind.assistant)
 		{
 			auto projection = projectClaudeHistoryEvent(line, row, 0);
-			if (!emitsHistoryMessage(row, projection, lineNum))
-				return false;
-			messages.observe(row.messageId, lineNum, row.apiBlockIndex >= 0 || row.joinedApiReply);
-			return true;
+			member = emitsHistoryMessage(row, projection, lineNum);
 		}
-		if (messages.endsAt(row.kind))
-			messages.close();
-		return false;
+		lineage.observe(messages, line, row, lineNum, member);
+		return member;
 	}
 
 	private static final class ClaudeHistoryReplay
@@ -1388,11 +1481,14 @@ class ClaudeCodeAgent : Agent
 		private struct HistoryMessage
 		{
 			int firstLine;
-			size_t blockCount;
 			TranslatedEvent stop;
+			bool needsIdentity;
 		}
 		private HistoryMessage pendingHistoryMessage_;
 		HistoryMessageSequence messages;
+		private HistoryMessageLineage lineage;
+		private size_t[string] blockCounts;
+		private void delegate(string) onReentry;
 		private void delegate(int, int) onMessageSpan;
 		private ClaudeContextChains context_;
 		private immutable bool subagentRoot_;
@@ -1409,11 +1505,13 @@ class ClaudeCodeAgent : Agent
 			auto kind = row.kind;
 			if (kind == HistoryRowKind.detachedSidechain
 				|| (row.type == "attachment" && row.structuralError.length))
+			{
+				lineage.record(line, row);
 				return context_.translate(line, row, lineNum);
-			requireHistoryClassification(row, lineNum);
+			}
 			bool continuation = kind == HistoryRowKind.assistant
 				&& messages.continues(row.messageId);
-			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
+			auto base = kind == HistoryRowKind.assistant ? blockCounts.get(row.messageId, 0) : 0;
 			auto projection = projectClaudeHistoryEvent(line, row, base,
 				subagentRoot_ && row.parent_tool_use_id.length == 0);
 			auto context = context_.translate(line, row, lineNum, &projection);
@@ -1422,28 +1520,37 @@ class ClaudeCodeAgent : Agent
 			if (row.type == "attachment")
 				foreach (ref event; events)
 					event.sourceLine = lineNum;
-			if (kind == HistoryRowKind.assistant)
+			bool member = kind == HistoryRowKind.assistant && emitsHistoryMessage(row, projection, lineNum);
+			auto endsMessage = messages.endsAt(kind);
+			auto reentered = lineage.observe(messages, line, row, lineNum, member);
+			if (reentered && onReentry !is null)
+				onReentry(row.messageId);
+			if (member)
 			{
-				if (!emitsHistoryMessage(row, projection, lineNum))
-					return events ~ context;
 				assert(translatedEventAs!EventType(events[$ - 1].translated).type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
 				auto firstLine = continuation ? pendingHistoryMessage_.firstLine : lineNum;
+				bool needsIdentity = reentered || (continuation && pendingHistoryMessage_.needsIdentity);
+				if (needsIdentity && items.length)
+				{
+					auto opener = translatedEventAs!ItemStartedEvent(items[0].translated);
+					opener.uuid = row.messageId;
+					items[0].translated = toJson(opener);
+					needsIdentity = false;
+				}
 				TranslatedEvent[] previous;
-				if (!messages.observe(row.messageId, lineNum, row.apiBlockIndex >= 0 || row.joinedApiReply))
+				if (!continuation)
 					previous = finishPendingHistoryMessage();
 				auto stop = events[$ - 1];
 				stop.sourceLine = lineNum;
-				pendingHistoryMessage_ = HistoryMessage(firstLine, base + items.length / 2, stop);
+				blockCounts[row.messageId] = base + items.length / 2;
+				pendingHistoryMessage_ = HistoryMessage(firstLine, stop, needsIdentity);
 				return previous ~ items ~ context;
 			}
 
-			if (messages.endsAt(kind))
-			{
-				messages.close();
+			if (endsMessage)
 				return finishPendingHistoryMessage() ~ events ~ context;
-			}
 			return events ~ context;
 		}
 
@@ -14655,4 +14762,154 @@ unittest
 			~ marker ~ "}");
 		assert(parsed.structuralErrorField == "retractedMessageUuids");
 	}
+}
+
+version (unittest)
+private string legacyClaudeReplayMember(string uuid, string parent, string id, string index = "")
+{
+	import std.format : format;
+	return format!(`{"type":"assistant","uuid":"%s","parentUuid":"%s",%s"message":{"id":"%s","content":[{"type":"text","text":"reply"}]}}`)(uuid, parent, index, id);
+}
+
+@("Claude replay reopens a legacy message whose lineage proves reentry")
+unittest
+{
+	@JSONPartial static struct Event
+	{
+		string type;
+		@JSONOptional string item_id, uuid;
+	}
+
+	void check(string[] rows, string[] expectedStops, string[] expectedItems, string[] expectedReentries)
+	{
+		auto replay = new ClaudeCodeAgent.ClaudeHistoryReplay(false);
+		string[] reentries;
+		replay.onReentry = (string id) { reentries ~= id; };
+		TranslatedEvent[] events;
+		foreach (i, row; rows)
+			events ~= replay.translateHistoryLine(row, cast(int) i + 1);
+		events ~= replay.finishHistoryReplay();
+
+		string[] ids, stops;
+		foreach (event; events)
+		{
+			auto view = jsonParse!Event(event.translated);
+			if (view.type == "turn/stop")
+				stops ~= view.uuid;
+			if (view.type == "item/started")
+				ids ~= view.item_id;
+		}
+		assert(stops == expectedStops);
+		assert(ids == expectedItems);
+		assert(reentries == expectedReentries);
+	}
+
+	auto x = legacyClaudeReplayMember("X1", "root", "X");
+	auto y = legacyClaudeReplayMember("Y1", "root", "Y");
+	auto returnX = legacyClaudeReplayMember("X2", "X1", "X");
+	auto returnY = legacyClaudeReplayMember("Y2", "Y1", "Y");
+	foreach (bridge; ["",
+		`{"type":"progress","uuid":"P","parentUuid":"X2"}`,
+		`{"type":"attachment","uuid":"P","parentUuid":"X2","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"hook_success"}}`])
+	{
+		auto middle = bridge.length ? [bridge] : [];
+		check([x, y] ~ middle ~ [returnX, returnY], ["X", "Y", "X", "Y"],
+			["cc-hist-0", "cc-hist-0", "cc-hist-1", "cc-hist-1"], ["X", "Y"]);
+	}
+	check([legacyClaudeReplayMember("X1", "ghost", "X"), y, returnX],
+		["X", "Y", "X"], ["cc-hist-0", "cc-hist-0", "cc-hist-1"], ["X"]);
+}
+
+@("Claude replay accepts a tool result on a legacy message's lineage")
+unittest
+{
+	auto replay = new ClaudeCodeAgent.ClaudeHistoryReplay(false);
+	string[] reentries;
+	replay.onReentry = (string id) { reentries ~= id; };
+	auto rows = [
+		`{"type":"assistant","uuid":"X1","parentUuid":"root","message":{"id":"X","content":[{"type":"tool_use","id":"tool","name":"Read","input":{"file_path":"file"}}]}}`,
+		`{"type":"user","uuid":"R","parentUuid":"X1","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"ok"}]}}`,
+		legacyClaudeReplayMember("Y1", "root", "Y"),
+		legacyClaudeReplayMember("X2", "R", "X"),
+	];
+	foreach (i, row; rows)
+		replay.translateHistoryLine(row, cast(int) i + 1);
+	replay.finishHistoryReplay();
+	assert(reentries == ["X"]);
+}
+
+@("Claude replay rejects reentry without a lineage proof")
+unittest
+{
+	import std.array : replace;
+
+	string[] failures;
+	auto x = legacyClaudeReplayMember("X1", "root", "X");
+	auto y = legacyClaudeReplayMember("Y1", "root", "Y");
+
+	void check(string name, string[] prefix, string parent, string index = "", string uuid = "X2")
+	{
+		auto replay = new ClaudeCodeAgent.ClaudeHistoryReplay(false);
+		foreach (i, row; prefix)
+			replay.translateHistoryLine(row, cast(int) i + 1);
+		auto line = cast(int) prefix.length + 1;
+		try
+			replay.translateHistoryLine(legacyClaudeReplayMember(uuid, parent, "X", index), line);
+		catch (ClaudeHistoryError error)
+		{
+			assert(error.field == "message.id" && error.physicalLine == line, name ~ ": " ~ error.msg);
+			return;
+		}
+		failures ~= name;
+	}
+
+	check("another message on the lineage", [x, legacyClaudeReplayMember("Y1", "X1", "Y")], "Y1");
+	check("prompt on the lineage", [x,
+		`{"type":"user","uuid":"P","parentUuid":"X1","message":{"content":"prompt"}}`], "P");
+	check("unknown parent", [x, y], "missing");
+	check("indexed reentry", [x, y], "X1", `"apiBlockIndex":1,`);
+	check("fork before latest member", [x, legacyClaudeReplayMember("X1b", "X1", "X"), y], "X1");
+	check("cycle", [x, y,
+		`{"type":"progress","uuid":"A","parentUuid":"B"}`,
+		`{"type":"progress","uuid":"B","parentUuid":"A"}`], "A");
+	check("conflicting duplicate UUID", [x, y,
+		`{"type":"progress","uuid":"A","parentUuid":"X1"}`,
+		`{"type":"progress","uuid":"A","parentUuid":"root"}`], "A");
+	check("self-cycle through the incoming row", [x, y], "X1", "", "X1");
+	check("two-node cycle through the incoming row", [x, y,
+		`{"type":"progress","uuid":"A","parentUuid":"X1"}`,
+		`{"type":"progress","uuid":"B","parentUuid":"A"}`], "B", "", "A");
+	check("conflicting assistant content for one UUID", [x, x.replace("reply", "different"), y], "X1");
+	enum toolUse = `{"type":"assistant","uuid":"X1","parentUuid":"root","message":{"id":"X","content":[{"type":"tool_use","id":"T","name":"Read","input":{"file_path":"file"}}]}}`;
+	enum toolResult = `{"type":"user","uuid":"R","parentUuid":"X1","message":{"content":[{"type":"tool_result","tool_use_id":"T","content":"first result"}]}}`;
+	check("conflicting tool result content for one UUID",
+		[toolUse, y, toolResult, toolResult.replace("first result", "different result")], "R");
+	check("explicit negative block index", [x, y], "X1", `"apiBlockIndex":-1,`);
+	check("fresh return closes a cycle through the previous member",
+		[legacyClaudeReplayMember("X1", "X2", "X"), y], "X1");
+	check("cycle through the previous member and a bridge", [
+		`{"type":"progress","uuid":"A","parentUuid":"X2"}`,
+		legacyClaudeReplayMember("X1", "A", "X"), y], "X1");
+	check("cycle beyond the previous member", [legacyClaudeReplayMember("X1", "A", "X"), y,
+		`{"type":"progress","uuid":"A","parentUuid":"X1"}`], "X1");
+	check("self-cycle at the previous member", [legacyClaudeReplayMember("X1", "X1", "X"), y], "X1");
+	check("five-node cycle beyond the previous member", [legacyClaudeReplayMember("X1", "A1", "X"), y,
+		`{"type":"progress","uuid":"A1","parentUuid":"A2"}`,
+		`{"type":"progress","uuid":"A2","parentUuid":"A3"}`,
+		`{"type":"progress","uuid":"A3","parentUuid":"A4"}`,
+		`{"type":"progress","uuid":"A4","parentUuid":"X1"}`], "X1");
+	check("foreign non-emitting assistant on the lineage", [x, y,
+		legacyClaudeReplayMember("A", "X1", "F", `"timestamp":{},`)], "A");
+
+	// A nested assistant can share the native message ID without sharing item numbering.
+	auto replay = new ClaudeCodeAgent.ClaudeHistoryReplay(false);
+	replay.translateHistoryLine(x, 1);
+	auto events = replay.translateHistoryLine(
+		`{"type":"assistant","uuid":"N1","parentUuid":"X1","parent_tool_use_id":"T","message":{"id":"X","content":[{"type":"text","text":"nested"}]}}`, 2);
+	@JSONPartial static struct Item { string item_id; }
+	if (jsonParse!Item(events[0].translated).item_id != "cc-hist-0")
+		failures ~= "nested assistant block offset";
+
+	import std.array : join;
+	assert(!failures.length, failures.join("\n"));
 }

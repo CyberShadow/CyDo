@@ -1203,6 +1203,7 @@ struct ItemStartedEvent
 	@JSONOptional string[] meta_kinds;
 	@JSONOptional bool is_steering;
 	@JSONOptional bool pending;
+	@WireSemantics(`On a root assistant item start, uuid is the native message identity of the row it opens. That row's turn/stop carries the same uuid. Claude history replay sets it only on the first visible item of a reentered message's segment.`)
 	@JSONOptional string uuid;
 	@WireSemantics(`Native submission identity for matching a user echo to an earlier submission or receipt.`)
 	@JSONOptional string native_submission_uuid;

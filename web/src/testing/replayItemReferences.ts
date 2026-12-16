@@ -120,6 +120,8 @@ export function replayItemReferences(
             blocks: new Map<string, Item>(),
             embedded: false,
           };
+          if (event.uuid)
+            context.set(row.seq, { id: event.uuid, position: row.seq });
           const previous = row.blocks.get(event.item_id);
           const item = previous ?? {
             seq,
