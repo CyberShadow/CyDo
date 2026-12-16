@@ -87,9 +87,10 @@ stop and escalate.
      smaller than assumed?
    - Are the assumptions behind the *remaining* units still valid?
 
-   When a completed unit is a stage the plan marks as independently landable,
-   use **mcp__cydo__Ask** to ask your parent to land it before starting units
-   that build on it. Base the following units on the landed result.
+   When a completed unit is the stage the plan says lands first, use
+   **mcp__cydo__Ask** to ask your parent to land it before starting units
+   that build on it. Base the following units on the landed result. Do not
+   ask to land other units early.
 
 7. **Interrogate if needed** — If a result is unclear, suspicious, or
    incomplete, use **mcp__cydo__Ask** against the completed task's session to

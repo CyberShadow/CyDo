@@ -70,12 +70,15 @@ Your plan must include:
   support, or other foundational pieces needed by this plan, list them here.
   Each prerequisite becomes its own task during decomposition. Write "None" if
   all necessary infrastructure already exists.
-- **Landing order** — if the change restructures code that other work also
-  edits (shared interfaces, central modules, protocol or schema), separate
-  that restructuring into a stage that can land first without changing
-  behaviour. Order the remaining stages so each one is as additive and local
-  as possible. Say which stages can land independently. Write "Single stage"
-  if the change is small or self-contained.
+- **Landing order** — "Single stage" is the default. Split out a stage that
+  lands first only when the change pairs a wide restructuring of code that
+  other work also edits (shared interfaces, central modules, protocol or
+  schema) with feature work that then becomes focused and local. That first
+  stage must not change behaviour and should be quick to implement and
+  review, so landing it early keeps the long-running feature work from
+  conflicting with everything else. Do not split for any other reason: each
+  landing costs its own review, verification and integration run. Name the
+  stage that lands first, if any.
 - **Approach** — the design and rationale for key decisions
 - **Decisions to confirm** — choices you made that the user might reasonably
   make differently, each with the alternative you set aside and why. Write
