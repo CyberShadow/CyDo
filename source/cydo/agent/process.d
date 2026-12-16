@@ -2783,7 +2783,7 @@ unittest
 	stdThreadLocalLog = log;
 	withAgentProcessRegistryForTest({
 		auto launch = SandboxInitLaunch([], ["/bin/sh", "-c", "echo ready; read -r release; exit 23"]);
-		launch.memoryScopeSlice = "cydo-test.slice";
+		launch.memoryScopeSlice = "cydo_test.slice";
 		auto child = new AgentProcess(launch, logName: "unscoped agent");
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("unscoped agent exit and registry drain", &fixture.kill);

@@ -1489,7 +1489,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	auto bwrap = buildPath(bin, "bwrap");
 	write(bwrap, "");
 
-	enum slice = "cydo-test.slice";
+	enum slice = "cydo_test.slice";
 	auto scopePart = [systemdRun, "--user", "--scope", "--quiet", "--collect",
 		"--expand-environment=no", "--slice=" ~ slice, "--property=OOMPolicy=continue",
 		"--property=MemoryAccounting=yes",

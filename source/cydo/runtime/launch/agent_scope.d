@@ -24,7 +24,9 @@ import std.typecons : Nullable, Tuple;
 
 string agentSliceName(string configDir)
 {
-	return "cydo-" ~ sha256Of(configDir).toHexString[0 .. 12].toLower ~ ".slice";
+	// Use an underscore so systemd places the slice directly under -.slice
+	// (sibling of app.slice) rather than nesting it under cydo.slice.
+	return "cydo_" ~ sha256Of(configDir).toHexString[0 .. 12].toLower ~ ".slice";
 }
 
 Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
@@ -328,7 +330,7 @@ unittest // Scope limits merge field by field, including explicit infinity.
 
 	CydoConfig config;
 	SandboxConfig agent, workspace;
-	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo_test.slice", "cydo.service"));
 
 	config.sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("8G"), true);
 	agent.limits.memory.high = SetInfo!MemorySize(MemorySize.fromString("6G"), true);
@@ -449,7 +451,7 @@ unittest // Scopes without limits enable accounting and apply the default proces
 	assert(AgentScope.init.processesMax == defaultTaskProcessesMax);
 
 	CydoConfig config;
-	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo_test.slice", "cydo.service"));
 	SandboxConfig agent, workspace;
 	ResolvedSandbox sandbox;
 	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
@@ -458,7 +460,7 @@ unittest // Scopes without limits enable accounting and apply the default proces
 	assert(limits.max.isNull && limits.high.isNull && limits.swapMax.isNull);
 	assert(sandbox.agentScope.get.processesMax == defaultTaskProcessesMax);
 	auto args = agentScopePrefix(sandbox);
-	assert(args.canFind("--slice=cydo-test.slice"));
+	assert(args.canFind("--slice=cydo_test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
 	assert(args.canFind("--property=Before=cydo.service"));
@@ -504,12 +506,12 @@ unittest // Aggregate limits still place the agent in a scope tied to the servic
 
 	CydoConfig config;
 	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
-	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo_test.slice", "cydo.service"));
 	SandboxConfig agent, workspace;
 	ResolvedSandbox sandbox;
 	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
 	auto args = agentScopePrefix(sandbox);
-	assert(args.canFind("--slice=cydo-test.slice"));
+	assert(args.canFind("--slice=cydo_test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
 	assert(args.canFind("--property=Before=cydo.service"));
@@ -539,14 +541,15 @@ unittest
 {
 	import std.exception : assertThrown;
 
-	enum slice = "cydo-abc.slice";
+	enum slice = "cydo_abc.slice";
 	enum parent = "/user.slice/user-1000.slice/user@1000.service/";
-	enum path = parent ~ "cydo.slice/" ~ slice ~ "/run-r1.scope";
+	enum path = parent ~ slice ~ "/run-r1.scope";
+	assert(agentSliceName("/config").startsWith("cydo_") && !agentSliceName("/config").canFind("-"));
 	assert(agentScopeCgroupPath("0::" ~ path ~ "\n", slice) == path);
 	foreach (invalid; [
-		"0::" ~ parent ~ "cydo.slice/cydo-other.slice/run-r1.scope",
-		"0::" ~ parent ~ "cydo.slice/" ~ slice ~ "/run-r1.service",
-		"0::" ~ parent ~ "cydo.slice/" ~ slice ~ "/deep.slice/run-r1.scope",
+		"0::" ~ parent ~ "cydo_other.slice/run-r1.scope",
+		"0::" ~ parent ~ slice ~ "/run-r1.service",
+		"0::" ~ parent ~ slice ~ "/deep.slice/run-r1.scope",
 		"0::" ~ parent ~ "app.slice/run-r1.scope",
 		"2:memory:/agent\n1:name=systemd:/agent\n",
 		"0::/",

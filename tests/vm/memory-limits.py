@@ -146,9 +146,10 @@ with subtest("user service and instance slice"):
     listen_line = f"{listen_log} http://localhost:3940"
     machine.wait_until_succeeds(service_logs + " | grep -Fq " + shlex.quote(listen_line), timeout=HANG_TIMEOUT)
     messages = value(service_logs)
-    match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
+    match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
     slice_name = match[1]
+    assert properties(slice_name, "Slice") == {"Slice": "-.slice"}
     assert properties(slice_name, "MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax") == {
         "MemoryMax": "3221225472", "MemoryHigh": "2684354560", "MemorySwapMax": "infinity", "TasksMax": "4096"
     }
@@ -160,7 +161,7 @@ with subtest("session and one-shot scopes"):
     assert created["assistant_text"] == literal, created
     assert created["title"] == literal, created
     slice_group = properties(slice_name, "ControlGroup")["ControlGroup"]
-    assert slice_group.endswith(f"/user@1000.service/cydo.slice/{slice_name}"), slice_group
+    assert slice_group.endswith(f"/user@1000.service/{slice_name}"), slice_group
     pid, group, scope = session_scope()
     members = scope_members(group)
     executables = [process["exe"] for process in members.values()]
@@ -388,8 +389,8 @@ with subtest("transient user service accepts limits"):
 
 with subtest("all memory scopes are collected after their services stop"):
     assert_no_holders()
-    cydo_group = shlex.quote("/sys/fs/cgroup" + slice_group.rsplit("/", 1)[0])
+    cydo_group = shlex.quote("/sys/fs/cgroup" + slice_group)
     machine.wait_until_succeeds(
-        f"test ! -d {cydo_group} || test -z \"$(find {cydo_group} -mindepth 2 -maxdepth 2 -name 'run-*.scope' -print)\"",
+        f"test ! -d {cydo_group} || test -z \"$(find {cydo_group} -mindepth 1 -maxdepth 1 -name 'run-*.scope' -print)\"",
         timeout=HANG_TIMEOUT,
     )

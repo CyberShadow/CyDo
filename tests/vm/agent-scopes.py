@@ -41,7 +41,7 @@ def task_scope(tid, slice_name):
     pid = int(value(task_pattern(tid)))
     cgroup = value(f"cat /proc/{pid}/cgroup")
     instance = properties(slice_name, "ControlGroup")["ControlGroup"]
-    assert instance.endswith(f"/user@1000.service/cydo.slice/{slice_name}"), instance
+    assert instance.endswith(f"/user@1000.service/{slice_name}"), instance
     assert re.fullmatch(re.escape("0::" + instance) + r"/run-[^/]+\.scope", cgroup), cgroup
     group = cgroup.removeprefix("0::")
     members = scope_members(group)
@@ -132,9 +132,10 @@ with subtest("starting without limits clears the previous slice limits"):
     machine.wait_for_open_port(3940)
     service_logs = f"journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=cydo.service _PID={service_pid()}"
     messages = value(service_logs)
-    match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice)", messages)
+    match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice)", messages)
     assert match, messages
     slice_name = match[1]
+    assert properties(slice_name, "Slice") == {"Slice": "-.slice"}
     assert properties(slice_name, *slice_limits) == (unlimited | {"MemoryMax": "2147483648", "TasksMax": "4096"})
 
     machine.succeed(ctl("stop cydo.service"))

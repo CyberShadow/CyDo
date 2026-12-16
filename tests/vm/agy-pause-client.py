@@ -7,7 +7,7 @@ from websockets.sync.client import connect
 
 HANG_TIMEOUT = 540
 project = Path("/home/alice/ws/proj")
-scopes = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cydo.slice")
+scopes = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service")
 
 
 def send(kind, **fields):
@@ -58,7 +58,7 @@ def create_ready(label):
 def assert_frozen():
     deadline = monotonic() + HANG_TIMEOUT
     while monotonic() < deadline:
-        for path in scopes.glob("*/run-*.scope/cgroup.events"):
+        for path in scopes.glob("cydo_*.slice/run-*.scope/cgroup.events"):
             try:
                 if "frozen 1" in path.read_text().splitlines():
                     for pid in (path.parent / "cgroup.procs").read_text().split():

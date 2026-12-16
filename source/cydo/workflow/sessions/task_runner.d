@@ -5321,7 +5321,7 @@ unittest
 			write(systemdRun, "#!/bin/sh\nexit 1\n");
 			setAttributes(systemdRun, octal!700);
 			auto path = ScopedEnv(["PATH": fixture.root ~ ":" ~ environment.get("PATH")]);
-			auto scopeHost = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+			auto scopeHost = Nullable!AgentScopeHost(AgentScopeHost("cydo_test.slice", "cydo.service"));
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
 				driver: AgentDriver.codex, scopeHost: scopeHost);

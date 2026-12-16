@@ -821,7 +821,7 @@ version (linux) unittest // A host scopes either workspace, with limits from the
 	config.workspaces = [limited, WorkspaceConfig("unlimited", root)];
 
 	auto agent = createConfiguredAgent(config, "codex");
-	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo_test.slice", "cydo.service"));
 	void verifyLaunch(string workspace, Nullable!AgentScopeHost scopeHost, string firstArg,
 		string[] memoryProperties)
 	{

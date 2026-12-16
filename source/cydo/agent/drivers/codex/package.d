@@ -7179,7 +7179,7 @@ unittest
 	import cydo.runtime.launch.types : AgentScope, AgentScopeHost;
 	import std.exception : collectException;
 
-	enum slice = "cydo-test.slice";
+	enum slice = "cydo_test.slice";
 	ProcessLaunch launch;
 	launch.wrapperPrefix = ["systemd-run", "--user", "--scope", "--slice=" ~ slice, "--"];
 	launch.cmdPrefix = launch.wrapperPrefix;
@@ -9154,7 +9154,7 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 SH");
 	assert(chmod(launch.executablePath.toStringz, octal!755) == 0);
 	AgentScope agentScope;
-	agentScope.host.slice = "cydo-test.slice";
+	agentScope.host.slice = "cydo_test.slice";
 	launch.sandbox.agentScope = agentScope;
 
 	auto agent = new CodexAgent;
