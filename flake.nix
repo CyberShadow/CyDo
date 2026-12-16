@@ -547,10 +547,11 @@
       # Outer ns: --map-root-user to gain CAP_SYS_ADMIN for mounting.
       # Inner ns: --map-user=1000 because some agent CLIs refuse to run
       # as root.
-      runInTmpfsNs = pkgs: { mapGroup ? false }: body: ''
+      runInTmpfsNs = pkgs: { mapGroup ? false, outerSetup ? "" }: body: ''
         ${pkgs.util-linux}/bin/unshare --user --map-root-user --mount bash <<'OUTER_NS'
         ${pkgs.util-linux}/bin/mount -t tmpfs tmpfs /tmp || { echo "FATAL: tmpfs mount failed" >&2; exit 1; }
         chmod 1777 /tmp
+        ${outerSetup}
         ${pkgs.util-linux}/bin/unshare --user --map-user=1000${pkgs.lib.optionalString mapGroup " --map-group=1000"} bash <<'INNER_NS'
         ${body}
         INNER_NS
@@ -1337,6 +1338,7 @@
           let
             testMatch = "${specFile}:${toString line}";
             codexFileAuth = kind == "harness" && stem == "codex-file-auth";
+            codexDateRollover = kind == "harness" && stem == "codex-date-rollover";
             testRunner = {
               playwright = {
                 inputs = [ (playwrightForE2e pkgs) ];
@@ -1402,7 +1404,14 @@
 
             # Real bwrap needs the build sandbox's user namespace. The inner
             # uid mapping used by the other cells prevents bwrap from spawning.
-            buildPhase = (if stem == "agy-real-sandbox" then lib.id else runInTmpfsNs pkgs {}) ''
+            buildPhase = (if stem == "agy-real-sandbox" then lib.id else runInTmpfsNs pkgs {
+              outerSetup = lib.optionalString codexDateRollover ''
+                cp -a --no-preserve=ownership /etc /tmp/cell-etc &&
+                ${pkgs.util-linux}/bin/mount --bind /tmp/cell-etc /etc &&
+                cp ${pkgs.tzdata}/share/zoneinfo/Etc/GMT+12 /etc/localtime &&
+                chmod u+w /etc/localtime || exit 1
+              '';
+            }) ''
               CELL_START=$EPOCHREALTIME
               ${lib.optionalString profile ''
               ${pkgs.python3}/bin/python3 ${./docs/tools/e2e-cell-memory.py} "$NIX_BUILD_TOP/memory.jsonl" &
@@ -1729,6 +1738,8 @@
             passthru = lib.optionalAttrs (!profile) {
               profile = mkCell (cell // { profile = true; });
             };
+          } // lib.optionalAttrs codexDateRollover {
+            CYDO_TEST_ROLLOVER_ZONE = "${pkgs.tzdata}/share/zoneinfo/Pacific/Kiritimati";
           } // lib.optionalAttrs (runner == "playwright") {
             FONTCONFIG_FILE = browserFontConfig pkgs;
             CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";

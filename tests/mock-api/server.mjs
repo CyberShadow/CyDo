@@ -1132,7 +1132,90 @@ function isCodexCompactionSummaryText(text) {
   );
 }
 
-function isResponsesContextOnlyText(text) {
+function asciiLowerCase(text) {
+  return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+// Rust str::trim uses Unicode White_Space, which differs from JavaScript trim.
+function rustTrim(text) {
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+// context-fragments/src/fragment.rs: matches_marked_text.
+function markedCodexContext(open, close) {
+  return (text) =>
+    asciiLowerCase(text.slice(0, open.length)) === open &&
+    asciiLowerCase(text.slice(-close.length)) === close;
+}
+
+// Keep these matchers aligned with the pinned Codex version: rust-v0.171.0,
+// codex-rs/core/src/context/contextual_user_message.rs.
+const CODEX_CONTEXTUAL_USER_FRAGMENT_MATCHERS = {
+  // core/src/context/user_instructions.rs
+  userInstructions: markedCodexContext("# agents.md instructions", "</instructions>"),
+  // core/src/context/world_state/environment.rs
+  environmentsState: markedCodexContext("<environment_context>", "</environment_context>"),
+  // context-fragments/src/additional_context.rs
+  additionalContext(text) {
+    const open = "<external_";
+    if (!text.startsWith(open)) return false;
+    const end = text.indexOf(">", open.length);
+    if (end === -1) return false;
+    const key = text.slice(open.length, end);
+    return text.slice(end + 1).endsWith(`</external_${key}>`);
+  },
+  // core/src/context/agent_message_board_notification.rs
+  agentMessageBoardNotification: markedCodexContext(
+    "<agent_message_board_notification>",
+    "</agent_message_board_notification>",
+  ),
+  // ext/skills/src/fragments.rs
+  skillInstructions: markedCodexContext("<skill>", "</skill>"),
+  // core/src/context/user_shell_command.rs
+  userShellCommand: markedCodexContext("<user_shell_command>", "</user_shell_command>"),
+  // core/src/context/turn_aborted.rs
+  turnAborted: markedCodexContext("<turn_aborted>", "</turn_aborted>"),
+  // core/src/context/subagent_notification.rs
+  subagentNotification: markedCodexContext("<subagent_notification>", "</subagent_notification>"),
+  // core/src/context/internal_model_context.rs
+  internalModelContext(text) {
+    return (
+      (text.startsWith("<goal_context>") && text.endsWith("</goal_context>")) ||
+      (/^<codex_internal_context source="[a-z][a-z0-9_]*">/.test(text) &&
+        text.endsWith("</codex_internal_context>"))
+    );
+  },
+  // core/src/context/recommended_plugins_instructions.rs
+  recommendedPlugins: markedCodexContext("<recommended_plugins>", "</recommended_plugins>"),
+  // core/src/context/legacy_unified_exec_process_limit_warning.rs
+  legacyUnifiedExecProcessLimitWarning: (text) =>
+    text.startsWith("Warning: The maximum number of unified exec processes you can keep open is"),
+  // core/src/context/legacy_apply_patch_exec_command_warning.rs
+  legacyApplyPatchExecCommandWarning: (text) =>
+    text.startsWith("Warning: apply_patch was requested via ") &&
+    text.endsWith("Use the apply_patch tool instead of exec_command."),
+  // core/src/context/legacy_model_mismatch_warning.rs
+  legacyModelMismatchWarning: (text) =>
+    text.startsWith("Warning: Your account was flagged for potentially high-risk cyber activity"),
+};
+const codexContextualUserFragmentMatchers = Object.values(CODEX_CONTEXTUAL_USER_FRAGMENT_MATCHERS);
+
+function isCodexContextualUserMessage(item) {
+  return (
+    item?.type === "message" &&
+    item.role === "user" &&
+    Array.isArray(item.content) &&
+    item.content.some((part) => {
+      if (part.type !== "input_text") return false;
+      const text = rustTrim(part.text);
+      return codexContextualUserFragmentMatchers.some((matches) => matches(text));
+    })
+  );
+}
+
+function isResponsesContextOnlyItem(item) {
+  if (isCodexContextualUserMessage(item)) return true;
+  const text = extractPromptTextSpan(item);
   return isCydoTaskReminderText(text) || isCodexCompactionSummaryText(text);
 }
 
@@ -1180,11 +1263,12 @@ function lastPromptInputItem(input) {
   return input.findLast((item) => extractPromptTextSpan(item) !== null);
 }
 
+function isResponsesIntentItem(item) {
+  return extractPromptTextSpan(item) !== null && !isResponsesContextOnlyItem(item);
+}
+
 function lastIntentInputItem(input) {
-  return input.findLast((item) => {
-    const text = extractPromptTextSpan(item);
-    return text !== null && !isResponsesContextOnlyText(text);
-  });
+  return input.findLast(isResponsesIntentItem);
 }
 
 // Check if the input array contains tool output AFTER the last user message.
@@ -1193,9 +1277,7 @@ function lastIntentInputItem(input) {
 function hasToolOutput(input) {
   let lastUserIdx = -1;
   for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractPromptTextSpan(input[i]);
-    if (text === null) continue;
-    if (isResponsesContextOnlyText(text)) continue;
+    if (!isResponsesIntentItem(input[i])) continue;
     lastUserIdx = i;
     break;
   }
@@ -1235,7 +1317,7 @@ function handleResponses(req, res) {
     const requestedModel = parsed.model || "unknown";
     const userItem = lastPromptInputItem(input);
     const userText = extractPromptTextSpan(userItem);
-    const intentItem = isResponsesContextOnlyText(userText)
+    const intentItem = isResponsesContextOnlyItem(userItem)
       ? (lastIntentInputItem(input) ?? userItem)
       : userItem;
     const intentText = extractPromptTextSpan(intentItem);
@@ -1355,10 +1437,7 @@ function handleResponses(req, res) {
       return;
     }
 
-    const fixtureInputIndex = input.findLastIndex((item) => {
-      const text = extractPromptTextSpan(item);
-      return text !== null && !isResponsesContextOnlyText(text);
-    });
+    const fixtureInputIndex = input.findLastIndex(isResponsesIntentItem);
     const fixtureInput = input[fixtureInputIndex];
     const fixtureText = extractPromptTextSpan(fixtureInput);
     const fixtureIntent = fixtureText === intentText ? intent : null;
