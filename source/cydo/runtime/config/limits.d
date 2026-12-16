@@ -141,10 +141,82 @@ struct SwapLimitsConfig
 	}
 }
 
+struct ProcessCount
+{
+	private enum Kind { count, infinity }
+	private Kind kind;
+	private ulong amount;
+
+	enum maxFiniteCount = 4_194_304UL;
+
+	static ProcessCount count(ulong n) pure nothrow @nogc
+	{
+		assert(n >= 1 && n <= maxFiniteCount);
+		return ProcessCount(Kind.count, n);
+	}
+
+	static ProcessCount fromYAML(scope ConfigParser!ProcessCount parser)
+	{
+		import std.exception : enforce;
+		import std.format : format;
+
+		switch (parser.node.tag)
+		{
+			case "tag:yaml.org,2002:int":
+				auto n = parser.parseAs!long;
+				enforce(n >= 1 && cast(ulong) n <= maxFiniteCount,
+					format("Invalid process count: %d (use 1–4194304 or infinity)", n));
+				return ProcessCount(Kind.count, cast(ulong) n);
+			case "tag:yaml.org,2002:str":
+				return fromString(parser.parseAs!string);
+			default:
+				throw new Exception("Expected a process count string or integer");
+		}
+	}
+
+	static ProcessCount fromString(string value)
+	{
+		import std.algorithm : all;
+		import std.conv : to;
+		import std.exception : enforce;
+
+		if (value == "infinity")
+			return ProcessCount(Kind.infinity, 0);
+
+		auto diagnostic = "Invalid process count: " ~ value ~ " (use 1–4194304 or infinity)";
+		enforce(value.length && value.all!(c => c >= '0' && c <= '9'), diagnostic);
+		auto amount = value.to!ulong;
+		enforce(amount >= 1 && amount <= maxFiniteCount, diagnostic);
+		return ProcessCount(Kind.count, amount);
+	}
+
+	string toSystemd() const
+	{
+		import std.conv : to;
+
+		final switch (kind)
+		{
+			case Kind.count: return amount.to!string;
+			case Kind.infinity: return "infinity";
+		}
+	}
+}
+
+struct ProcessLimitsConfig
+{
+	@Optional SetInfo!ProcessCount max;
+
+	bool anySet() const
+	{
+		return max.set;
+	}
+}
+
 struct LimitsConfig
 {
 	@Optional MemoryLimitsConfig memory;
 	@Optional SwapLimitsConfig swap;
+	@Optional ProcessLimitsConfig processes;
 
 	void validate(string path) const
 	{
@@ -153,7 +225,7 @@ struct LimitsConfig
 
 	bool anySet() const
 	{
-		return memory.anySet() || swap.anySet();
+		return memory.anySet() || swap.anySet() || processes.anySet();
 	}
 }
 
@@ -195,6 +267,39 @@ unittest // Each configuration layer can enable agent limits on its own.
 	workspace.workspaces = [WorkspaceConfig.init];
 	workspace.workspaces[0].sandbox.limits.swap.max = limit;
 	assert(agentLimitsConfigured(workspace));
+
+	auto procLimit = SetInfo!ProcessCount(ProcessCount.fromString("infinity"), true);
+
+	CydoConfig totalProc;
+	totalProc.total_agent_limits.processes.max = procLimit;
+	assert(agentLimitsConfigured(totalProc));
+
+	CydoConfig globalProc;
+	globalProc.sandbox.limits.processes.max = procLimit;
+	assert(agentLimitsConfigured(globalProc));
+
+	CydoConfig agentProc;
+	agentProc.agents["claude"] = AgentConfig.init;
+	agentProc.agents["claude"].sandbox.limits.processes.max = procLimit;
+	assert(agentLimitsConfigured(agentProc));
+
+	CydoConfig workspaceProc;
+	workspaceProc.workspaces = [WorkspaceConfig.init];
+	workspaceProc.workspaces[0].sandbox.limits.processes.max = procLimit;
+	assert(agentLimitsConfigured(workspaceProc));
+}
+
+unittest // Process counts render in systemd's canonical form and reject invalid inputs.
+{
+	import std.exception : assertThrown;
+
+	foreach (input, expected; [
+		"1": "1", "8192": "8192", "4194304": "4194304", "infinity": "infinity",
+	])
+		assert(ProcessCount.fromString(input).toSystemd() == expected, input);
+
+	foreach (input; ["0", "0%", "50%", "100%", "101%", "4194305", "-1", "+1", "0x10", "1.5%", "8K", "abc", ""])
+		assertThrown(ProcessCount.fromString(input), "Accepted invalid process count: " ~ input);
 }
 
 unittest // Memory sizes render in systemd's canonical form.

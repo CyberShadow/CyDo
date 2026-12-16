@@ -5,7 +5,7 @@ import std.typecons : Nullable;
 import cydo.protocol : TaskOverrides;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.config : AgentDriver, MemorySize;
+import cydo.runtime.config : AgentDriver, MemorySize, ProcessCount;
 
 struct MemoryEventCounts
 {
@@ -57,10 +57,16 @@ struct AgentScopeHost
 	string boundUnit;
 }
 
+/// Built-in per-scope TasksMax default: covers heavy parallel builds and
+/// Playwright runs with headroom while stopping fork bombs before they starve
+/// the user session.
+enum defaultTaskProcessesMax = ProcessCount.count(8192);
+
 struct AgentScope
 {
 	MemoryLimits memory;
 	AgentScopeHost host;
+	ProcessCount processesMax = defaultTaskProcessesMax;
 }
 
 struct RuntimeDirBase

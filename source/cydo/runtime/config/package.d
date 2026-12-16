@@ -13,7 +13,7 @@ import core.time : Duration, days, hours, minutes, seconds;
 import std.typecons : Nullable;
 
 public import cydo.runtime.config.limits : LimitsConfig, MemoryLimitsConfig, MemorySize,
-	SwapLimitsConfig, agentLimitsConfigured;
+	ProcessCount, ProcessLimitsConfig, SwapLimitsConfig, agentLimitsConfigured;
 public import cydo.runtime.config.paths : configPath;
 
 enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file, dev }
@@ -1113,6 +1113,37 @@ version (unittest)
 				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 				assert(error.msg.canFind(expected), error.msg);
 			}
+		});
+	}
+
+	version (linux) unittest // Process limits parse YAML ints/strings and reject invalid values across all sites.
+	{
+		import std.exception : collectException;
+		import std.format : format;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			foreach (scalar, expected; ["8192": "8192", "+1": "1", "0x10": "16",
+				"infinity": "infinity"])
+			{
+				write(path, "workspaces: {}\nsandbox: {limits: {processes: {max: " ~ scalar ~ "}}}\n");
+				assert(loadConfig(configDir).sandbox.limits.processes.max.value.toSystemd() == expected, scalar);
+			}
+
+			foreach (layout; [
+				"workspaces: {}\nsandbox: {limits: {processes: {max: %s}}}\n",
+				"workspaces: {}\nagents: {claude: {sandbox: {limits: {processes: {max: %s}}}}}\n",
+				"workspaces: {local: {root: /tmp, sandbox: {limits: {processes: {max: %s}}}}}\n",
+				"workspaces: {}\ntotal_agent_limits: {processes: {max: %s}}\n",
+			])
+				foreach (scalar; ["0", "4194305", "'50%'", "'100%'", "true", "[1]", "1e3"])
+				{
+					write(path, format(layout, scalar));
+					auto error = collectException!ConfigFileException(loadConfig(configDir));
+					assert(error !is null, scalar);
+					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+					assert(error.msg.canFind("processes.max"), error.msg);
+				}
 		});
 	}
 

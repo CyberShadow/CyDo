@@ -9,11 +9,11 @@ workspaces:
     root: /home/alice/ws
     sandbox:
       allow_privileged_task_overrides: true
-total_agent_limits: {memory: {max: 2G}}
+total_agent_limits: {memory: {max: 2G}, processes: {max: 4096}}
 """)
 
 config_path = "/home/alice/.config/cydo/config.yaml"
-slice_limits = ("MemoryMax", "MemoryHigh", "MemorySwapMax")
+slice_limits = ("MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax")
 unlimited = dict.fromkeys(slice_limits, "infinity")
 
 
@@ -48,6 +48,8 @@ def task_scope(tid, slice_name):
     assert members[pid]["exe"] == "claude", members
     holder = scope_holder(members)
     assert members[holder]["exe"] == "cydo", members
+    scope = group.rsplit("/", 1)[-1]
+    assert properties(scope, "TasksMax") == {"TasksMax": "8192"}
     return pid, group, holder
 
 
@@ -133,7 +135,7 @@ with subtest("starting without limits clears the previous slice limits"):
     match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice)", messages)
     assert match, messages
     slice_name = match[1]
-    assert properties(slice_name, *slice_limits) == (unlimited | {"MemoryMax": "2147483648"})
+    assert properties(slice_name, *slice_limits) == (unlimited | {"MemoryMax": "2147483648", "TasksMax": "4096"})
 
     machine.succeed(ctl("stop cydo.service"))
     assert properties(slice_name, "MemoryMax") == {"MemoryMax": "2147483648"}

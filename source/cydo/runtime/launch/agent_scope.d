@@ -7,7 +7,8 @@ version (linux):
 import core.sys.posix.unistd : getuid;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
-import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox;
+import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox,
+	defaultTaskProcessesMax;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.conv : to;
 import std.digest.sha : sha256Of;
@@ -34,6 +35,7 @@ Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
 		return Nullable!AgentScope.init;
 
 	MemoryLimits memory;
+	auto processesMax = defaultTaskProcessesMax;
 	foreach (layer; [config.sandbox.limits, agentLayer.limits, workspaceLayer.limits])
 	{
 		if (layer.memory.max.set)
@@ -42,9 +44,11 @@ Nullable!AgentScope resolveAgentScope(const ref CydoConfig config,
 			memory.high = layer.memory.high.value;
 		if (layer.swap.max.set)
 			memory.swapMax = layer.swap.max.value;
+		if (layer.processes.max.set)
+			processesMax = layer.processes.max.value;
 	}
 
-	return Nullable!AgentScope(AgentScope(memory, host.get));
+	return Nullable!AgentScope(AgentScope(memory, host.get, processesMax));
 }
 
 string findSystemdRun()
@@ -75,6 +79,7 @@ string[] agentScopePrefix(const ref ResolvedSandbox sandbox)
 		args ~= "--property=MemoryHigh=" ~ limits.high.get.toSystemd();
 	if (!limits.swapMax.isNull)
 		args ~= "--property=MemorySwapMax=" ~ limits.swapMax.get.toSystemd();
+	args ~= "--property=TasksMax=" ~ scopeConfig.processesMax.toSystemd();
 	return args ~ "--";
 }
 
@@ -149,11 +154,13 @@ void requireMainProcess(string unit)
 	enforce(mainPid == pid, "CyDo PID " ~ pid ~ " is not MainPID " ~ mainPid ~ " of " ~ unit ~ serviceRemedy);
 }
 
-private void requireMemoryControllerDelegated(string cgroupRoot)
+private void requireControllersDelegated(string cgroupRoot)
 {
 	auto group = runSystemctl(["systemctl", "--user", "show", "--property=ControlGroup", "--value"]).strip;
 	auto controllers = readText(cgroupRoot ~ group ~ "/cgroup.controllers").split();
-	enforce(controllers.canFind("memory"), "The systemd user manager lacks memory controller delegation");
+	foreach (controller; ["memory", "pids"])
+		enforce(controllers.canFind(controller),
+			"The systemd user manager lacks " ~ controller ~ " controller delegation");
 }
 
 private string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice)
@@ -162,7 +169,8 @@ private string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string s
 	return ["systemctl", "--user", "set-property", "--runtime", "--", slice,
 		"MemoryMax=" ~ (limits.memory.max.set ? limits.memory.max.value.toSystemd() : "infinity"),
 		"MemoryHigh=" ~ (limits.memory.high.set ? limits.memory.high.value.toSystemd() : "infinity"),
-		"MemorySwapMax=" ~ (limits.swap.max.set ? limits.swap.max.value.toSystemd() : "infinity")];
+		"MemorySwapMax=" ~ (limits.swap.max.set ? limits.swap.max.value.toSystemd() : "infinity"),
+		"TasksMax=" ~ (limits.processes.max.set ? limits.processes.max.value.toSystemd() : "infinity")];
 }
 
 private void requireSupportedSystemd()
@@ -197,7 +205,7 @@ private Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScop
 		findSystemdRun();
 		requireSupportedSystemd();
 		requireMainProcess(unit);
-		requireMemoryControllerDelegated(cgroupRoot);
+		requireControllersDelegated(cgroupRoot);
 		auto slice = agentSliceName(configDir);
 		runSystemctl(agentSliceSetPropertyArgs(config, slice));
 		if (requireHost)
@@ -251,11 +259,11 @@ unittest // The scope probe validates the first version line and reconciles the 
 		~ thisProcessID.to!string ~ ";;\n"
 		~ "'--user show --property=ControlGroup --value') printf '%s\\n' '/user-manager';;\n"
 		~ "'--user set-property --runtime -- " ~ slice
-		~ " MemoryMax=infinity MemoryHigh=infinity MemorySwapMax=infinity') "
+		~ " MemoryMax=infinity MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity') "
 		~ "test -z \"$TEST_SYSTEMD_RECONCILE_ERROR\" || "
 		~ "{ printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1; };;\n"
 		~ "'--user set-property --runtime -- " ~ slice
-		~ " MemoryMax=2147483648 MemoryHigh=infinity MemorySwapMax=infinity') "
+		~ " MemoryMax=2147483648 MemoryHigh=infinity MemorySwapMax=infinity TasksMax=infinity') "
 		~ "printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1;;\n"
 		~ "*) exit 1;;\nesac\n");
 	setAttributes(systemctl, octal!700);
@@ -297,6 +305,20 @@ unittest // The scope probe validates the first version line and reconciles the 
 	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup, scratch.path));
 	assert(error !is null);
 	assert(error.msg == probe.reason, error.msg);
+
+	import cydo.runtime.config : ProcessCount;
+	write(buildPath(scratch.path, "user-manager", "cgroup.controllers"), "cpu memory\n");
+	auto okVersion = ScopedEnv(["TEST_SYSTEMD_VERSION": "systemd 254 (test)"]);
+	CydoConfig unconfigured;
+	auto missingPids = probeAgentScopeHost("/config", unconfigured, false, cgroup, scratch.path);
+	assert(missingPids.host.isNull);
+	assert(missingPids.reason.canFind("pids controller delegation"), missingPids.reason);
+
+	CydoConfig withProcLimit;
+	withProcLimit.sandbox.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("4096"), true);
+	auto pidsError = collectException(probeAgentScopeHost("/config", withProcLimit, true, cgroup, scratch.path));
+	assert(pidsError !is null);
+	assert(pidsError.msg.canFind("pids controller delegation"), pidsError.msg);
 }
 
 unittest // Scope limits merge field by field, including explicit infinity.
@@ -392,7 +414,7 @@ unittest // The user manager must identify this process as MainPID.
 unittest // Setting only the aggregate maximum clears the other slice limits.
 {
 	import configy.attributes : SetInfo;
-	import cydo.runtime.config : MemorySize;
+	import cydo.runtime.config : MemorySize, ProcessCount;
 
 	CydoConfig config;
 	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
@@ -400,11 +422,17 @@ unittest // Setting only the aggregate maximum clears the other slice limits.
 	assert(agentSliceSetPropertyArgs(config, slice) == [
 		"systemctl", "--user", "set-property", "--runtime", "--", slice,
 		"MemoryMax=25769803776", "MemoryHigh=infinity", "MemorySwapMax=infinity",
+		"TasksMax=infinity",
 	]);
+
+	config.total_agent_limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("16384"), true);
+	assert(agentSliceSetPropertyArgs(config, slice)[$ - 1] == "TasksMax=16384");
 }
 
-unittest // Scopes without limits enable accounting without adding memory limits.
+unittest // Scopes without limits enable accounting and apply the default process cap.
 {
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : ProcessCount;
 	import std.algorithm : filter;
 	import std.array : array;
 	import std.conv : octal;
@@ -418,6 +446,8 @@ unittest // Scopes without limits enable accounting without adding memory limits
 	write(systemdRun, "#!/bin/sh\nexit 0\n");
 	setAttributes(systemdRun, octal!700);
 
+	assert(AgentScope.init.processesMax == defaultTaskProcessesMax);
+
 	CydoConfig config;
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
 	SandboxConfig agent, workspace;
@@ -426,6 +456,7 @@ unittest // Scopes without limits enable accounting without adding memory limits
 	assert(!sandbox.agentScope.isNull);
 	const limits = sandbox.agentScope.get.memory;
 	assert(limits.max.isNull && limits.high.isNull && limits.swapMax.isNull);
+	assert(sandbox.agentScope.get.processesMax == defaultTaskProcessesMax);
 	auto args = agentScopePrefix(sandbox);
 	assert(args.canFind("--slice=cydo-test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
@@ -435,6 +466,21 @@ unittest // Scopes without limits enable accounting without adding memory limits
 		== ["--property=MemoryAccounting=yes"]);
 	assert(args.filter!(arg => arg.startsWith("--property=OOM")).array
 		== ["--property=OOMPolicy=continue"]);
+	assert(args.filter!(arg => arg.startsWith("--property=TasksMax=")).array
+		== ["--property=TasksMax=8192"]);
+
+	config.sandbox.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("4096"), true);
+	workspace.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("infinity"), true);
+	sandbox.agentScope = resolveAgentScope(config, agent, workspace, host);
+	assert(agentScopePrefix(sandbox).filter!(arg => arg.startsWith("--property=TasksMax=")).array
+		== ["--property=TasksMax=infinity"]);
+
+	CydoConfig emptyConfig;
+	SandboxConfig agentOnly, emptyWorkspace;
+	agentOnly.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("2048"), true);
+	sandbox.agentScope = resolveAgentScope(emptyConfig, agentOnly, emptyWorkspace, host);
+	assert(agentScopePrefix(sandbox).filter!(arg => arg.startsWith("--property=TasksMax=")).array
+		== ["--property=TasksMax=2048"]);
 }
 
 unittest // Aggregate limits still place the agent in a scope tied to the service.

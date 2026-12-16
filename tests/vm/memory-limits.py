@@ -45,6 +45,7 @@ def session_scope(memory_high="infinity"):
         "MemoryMax": "1073741824",
         "MemoryHigh": memory_high,
         "MemorySwapMax": "0",
+        "TasksMax": "256",
         "OOMPolicy": "continue",
         "BindsTo": "cydo.service",
         "StopPropagatedFrom": "cydo.service",
@@ -120,6 +121,7 @@ def task_status(tid):
 prepare_workspace("""  limits:
     memory: {max: 1G, high: 768M}
     swap: {max: 0}
+    processes: {max: 256}
 default_agent: claude
 log_level: trace
 workspaces:
@@ -130,6 +132,7 @@ workspaces:
         memory: {high: infinity}
 total_agent_limits:
   memory: {max: 3G, high: 2560M}
+  processes: {max: 4096}
 """)
 listen_log = "CyDo server listening on"
 
@@ -146,8 +149,8 @@ with subtest("user service and instance slice"):
     match = re.search(r"Agent limits use (cydo-[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
     slice_name = match[1]
-    assert properties(slice_name, "MemoryMax", "MemoryHigh", "MemorySwapMax") == {
-        "MemoryMax": "3221225472", "MemoryHigh": "2684354560", "MemorySwapMax": "infinity"
+    assert properties(slice_name, "MemoryMax", "MemoryHigh", "MemorySwapMax", "TasksMax") == {
+        "MemoryMax": "3221225472", "MemoryHigh": "2684354560", "MemorySwapMax": "infinity", "TasksMax": "4096"
     }
 
 with subtest("session and one-shot scopes"):
@@ -205,6 +208,18 @@ with subtest("OOM containment and live reload"):
     machine.wait_until_succeeds(reload_logs + " | grep -q 'Config reloaded successfully'", timeout=HANG_TIMEOUT)
     assert "Config reload rejected" not in value(reload_logs)
     assert properties(scope, "MemoryMax")["MemoryMax"] == "1073741824"
+
+with subtest("process limit stops a fork flood without killing the agent"):
+    response = client("send", tid, "run command python3 /etc/static/cydo-vm/fork-flood.py")
+    assert response["assistant_text"] == "Done.", response
+    outputs = json.dumps(response["tool_outputs"])
+    assert "fork-failed errno=11" in outputs and "fork-flood-unbounded" not in outputs, response
+    assert value(f"cat /sys/fs/cgroup{group}/pids.max") == "256"
+    pids_events = dict(line.split() for line in value(f"cat /sys/fs/cgroup{group}/pids.events").splitlines())
+    assert int(pids_events["max"]) >= 1, pids_events
+    assert session_scope() == (pid, group, scope)
+    assert scope_holder(scope_members(group)) == holder
+    assert client("send", tid, 'reply with "after-fork-flood"')["assistant_text"] == "after-fork-flood"
 
 with subtest("kernel OOM of Claude resumes the task"):
     # Let Claude start Bash first so that the allocator inherits Bash's

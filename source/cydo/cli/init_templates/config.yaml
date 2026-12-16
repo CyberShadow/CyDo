@@ -253,6 +253,7 @@ workspaces: {}
 #       limits:
 #         memory: {max: 8G, high: infinity}
 #         swap: {max: 0}
+#         processes: {max: 4096}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
@@ -530,16 +531,32 @@ workspaces: {}
 ## max bounds swap use (systemd MemorySwapMax=). Uses the same units and
 ## numeric bounds as memory, except that percentages are of swap and zero
 ## bytes or 0% is allowed.
+##
+## ### processes
+## max sets systemd TasksMax= for the task's scope and counts threads as well
+## as processes. Use an integer 1–4194304 or infinity. Zero and percentages
+## are rejected.
+## Default: 8192 whenever agents are scoped, including with no limits
+## configured. Setting infinity removes the cap, systemd's own per-unit
+## default included.
+## When the cap is hit, new processes and threads in the task fail with
+## "Resource temporarily unavailable". The agent shares the cap with its
+## commands, and Codex tasks of a workspace share one app-server scope.
+## Configuring processes.max requires the systemd user service, like memory
+## limits.
 
 # sandbox:
 #   limits:
 #     memory: {max: 8G, high: 4G}
 #     swap: {max: 0}
+#     processes: {max: 4096}
 
 ## Running CyDo as a systemd user service
 ## Agent limits require systemd 254 or later, cgroup v2, and delegation of
-## the memory controller. CyDo must be the main process of a user service so
-## systemd stops its agents when CyDo stops, restarts, or crashes.
+## the memory and pids controllers (the stock user@.service delegates both).
+## CyDo must be the main process of a user service so systemd stops its agents
+## when CyDo stops, restarts, or crashes. Every scope gets the default process
+## cap of 8192.
 ## The release tarball and the Nix flake's service package include a unit,
 ## cydo.service. docs/deployment.md describes installing it and running
 ## CyDo as a transient service.
@@ -551,6 +568,7 @@ workspaces: {}
 ## total_agent_limits
 ## Aggregate limits shared by agents in this CyDo instance's slice.
 ## Uses the same fields, units, and numeric bounds as sandbox.limits.
+## processes.max sets TasksMax= on the instance slice (unlimited by default).
 ## Changes apply live to the slice and to agents launched afterwards.
 ## Title generation, the suggestion shadow run, and server-run Bash use the
 ## session's launch settings until the task is relaunched. If scoping was off
@@ -560,6 +578,7 @@ workspaces: {}
 # total_agent_limits:
 #   memory: {max: 24G, high: 20G}
 #   swap: {max: 0}
+#   processes: {max: 16384}
 
 ## ---------------------------------------------------------------------------
 ## Complete example
@@ -572,6 +591,7 @@ workspaces: {}
 #   limits:
 #     memory: {max: 8G, high: 4G}
 #     swap: {max: 0}
+#     processes: {max: 4096}
 #   isolate_filesystem: true
 #   unsandboxed_command_execution: no
 #   isolate_processes: true
@@ -594,6 +614,7 @@ workspaces: {}
 # total_agent_limits:
 #   memory: {max: 24G, high: 20G}
 #   swap: {max: 0}
+#   processes: {max: 16384}
 ## cydo-init: complete-example end
 
 ## ===========================================================================
@@ -960,6 +981,7 @@ workspaces: {}
 #       limits:
 #         memory: {max: 8G, high: infinity}
 #         swap: {max: 0}
+#         processes: {max: 4096}
 #       isolate_filesystem: true
 #       unsandboxed_command_execution: no
 #       isolate_processes: true

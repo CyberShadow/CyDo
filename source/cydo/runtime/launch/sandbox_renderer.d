@@ -1494,7 +1494,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 		"--expand-environment=no", "--slice=" ~ slice, "--property=OOMPolicy=continue",
 		"--property=MemoryAccounting=yes",
 		"--property=BindsTo=cydo.service", "--property=StopPropagatedFrom=cydo.service",
-		"--property=Before=cydo.service", "--property=MemoryMax=8589934592", "--"];
+		"--property=Before=cydo.service", "--property=MemoryMax=8589934592", "--property=TasksMax=8192", "--"];
 	MemoryLimits limits;
 	limits.max = MemorySize.fromString("8G");
 	auto agentScope = AgentScope(limits, AgentScopeHost(slice, "cydo.service"));

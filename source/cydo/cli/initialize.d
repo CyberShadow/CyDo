@@ -10,7 +10,8 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 	byName, loadTaskTypes;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
 	GitIdentityConfig, HistoryUiConfig, LimitsConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
-	ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig, UiConfig, UsageUiConfig, WorkspaceConfig;
+	ProcessLimitsConfig, ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig, UiConfig,
+	UsageUiConfig, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
 import dyaml.node : Node;
@@ -361,9 +362,11 @@ version (linux) unittest
 	assertKeys!LimitsConfig(at(root, ["sandbox", "limits"]));
 	assertKeys!MemoryLimitsConfig(at(root, ["sandbox", "limits", "memory"]));
 	assertKeys!SwapLimitsConfig(at(root, ["sandbox", "limits", "swap"]));
+	assertKeys!ProcessLimitsConfig(at(root, ["sandbox", "limits", "processes"]));
 	assertKeys!LimitsConfig(at(root, ["total_agent_limits"]));
 	assertKeys!MemoryLimitsConfig(at(root, ["total_agent_limits", "memory"]));
 	assertKeys!SwapLimitsConfig(at(root, ["total_agent_limits", "swap"]));
+	assertKeys!ProcessLimitsConfig(at(root, ["total_agent_limits", "processes"]));
 	foreach (path; [["agents", "custom-codex", "sandbox"],
 		["workspaces", "example-project", "sandbox"]])
 	{
@@ -372,6 +375,7 @@ version (linux) unittest
 		assertKeys!LimitsConfig(at(root, path ~ "limits"));
 		assertKeys!MemoryLimitsConfig(at(root, path ~ ["limits", "memory"]));
 		assertKeys!SwapLimitsConfig(at(root, path ~ ["limits", "swap"]));
+		assertKeys!ProcessLimitsConfig(at(root, path ~ ["limits", "processes"]));
 	}
 	assertKeys!ProjectDiscoveryConfig(at(root, ["workspaces", "example-project", "project_discovery"]));
 	assertKeys!PermissionsConfig(at(root, ["permissions"]));

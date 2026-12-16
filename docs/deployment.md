@@ -151,7 +151,7 @@ Environment=CYDO_TLS_CERT=/path/to/fullchain.pem CYDO_TLS_KEY=/path/to/key.pem
 Uncaught errors are logged with a stack trace. Read the log with
 `journalctl --user -u cydo`.
 
-As a user service, CyDo can apply per-agent memory limits. See
+As a user service, CyDo can apply per-agent memory and process limits. See
 `sandbox.limits` and `total_agent_limits` in the config.yaml template
 for the settings and their systemd requirements.
 
