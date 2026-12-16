@@ -33,9 +33,7 @@ pkgs.testers.runNixOSTest {
     """))
     machine.succeed(ctl("start cydo.service"))
     machine.wait_for_open_port(3940)
-    status, _ = machine.execute(redirected(alice("python3 /etc/cydo-vm/agy-pause-client.py")))
-    print(stdout().decode())
-    assert status == 0, status
+    print(value(alice("python3 /etc/cydo-vm/agy-pause-client.py")))
     machine.succeed(ctl("stop cydo.service"))
   '';
 }

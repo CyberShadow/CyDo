@@ -317,8 +317,8 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
             f"set -e; echo $$ > /sys/fs/cgroup{old_group}/cgroup.procs; "
             + "exec python3 -c " + shlex.quote("data = bytearray(2 * 1024**3)")
         )
-        status, _ = machine.execute(redirected("bash -c " + shlex.quote(allocator)))
-        assert status == 137, (status, stdout().decode())
+        status, diagnostics = output_result("bash -c " + shlex.quote(allocator))
+        assert status == 137, (status, diagnostics.decode())
         wait_agent_gone(old_scope, old_members)
         # The kernel prints the kill record after sending SIGKILL.
         retry(lambda _: journal_has(rf"Killed process {old_pid} \(claude\)", "-k"),
@@ -436,10 +436,10 @@ with subtest("limits require a user service"):
         ([], "systemd user service"),
         (["systemd-run", "--user", "--scope"], "scope, not a service"),
     ]:
-        status, _ = machine.execute(redirected(alice(shlex.join([
+        status, data = output_result(alice(shlex.join([
             "timeout", str(HANG_TIMEOUT), *prefix, "env", *environment, "cydo",
-        ]) + " 2>&1")))
-        diagnostics = stdout().decode()
+        ]) + " 2>&1"))
+        diagnostics = data.decode()
         assert status not in (0, 124), diagnostics
         assert expected in diagnostics and "systemd-run" in diagnostics, diagnostics
         assert listen_log not in diagnostics, diagnostics

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import shlex
@@ -24,17 +25,93 @@ def ctl(command):
 
 # QEMU can drop stdout sent over the virtconsole when the host falls behind.
 # Read command output through the VM's shared directory.
+SHARED_STDOUT = "/tmp/shared/stdout"
+TRANSPORT_REPORT = "cydo-vm-report"
+TRANSPORT_REPORTER = r'''
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+path, status = sys.argv[1], int(sys.argv[2])
+data = Path(path).read_bytes()
+
+# ENOENT and ESRCH mean that the process or descriptor is gone, so it no
+# longer holds the file. Any other error fails the transport.
+GONE = (FileNotFoundError, ProcessLookupError)
+
+def holds(proc_fd):
+    descriptors = os.open("fd", os.O_RDONLY | os.O_DIRECTORY, dir_fd=proc_fd)
+    try:
+        for fd in os.listdir(descriptors):
+            try:
+                if os.readlink(fd, dir_fd=descriptors) == path:
+                    return True
+            except GONE:
+                continue
+        return False
+    finally:
+        os.close(descriptors)
+
+# This snapshot can miss an fd handed off by a fork followed by an exit.
+holders = []
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdecimal():
+        continue
+    try:
+        proc_fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
+    except GONE:
+        continue
+    try:
+        try:
+            if not holds(proc_fd):
+                continue
+        except GONE:
+            continue
+        try:
+            with os.fdopen(os.open("cmdline", os.O_RDONLY, dir_fd=proc_fd), "rb") as file:
+                cmdline = file.read().decode(errors="surrogateescape").split("\0")[:-1]
+        except GONE:
+            cmdline = None  # It exited after the scan saw it holding the file.
+        holders.append({"pid": int(proc.name), "cmdline": cmdline})
+    finally:
+        os.close(proc_fd)
+
+report = json.dumps({"status": status, "size": len(data),
+                     "sha256": hashlib.sha256(data).hexdigest(), "holders": holders})
+print("cydo-vm-report", report, hashlib.sha256(report.encode()).hexdigest())
+'''
+
 def redirected(command):
-    return "exec >/tmp/shared/stdout; " + command
+    # Run the payload like the driver does. The outer status check cannot suspend its errexit.
+    payload = shlex.quote("set -euo pipefail; " + command)
+    return f"""exec 4>{SHARED_STDOUT}
+status=0
+bash -c {payload} >&4 4>&- || status=$?
+exec 4>&- python3 -I -c {shlex.quote(TRANSPORT_REPORTER)} {SHARED_STDOUT} "$status"
+"""
 
+def parse_report(command, report):
+    frame = re.fullmatch(rf"{TRANSPORT_REPORT} (\{{.*\}}) ([0-9a-f]{{64}})\n", report)
+    assert frame and hashlib.sha256(frame[1].encode()).hexdigest() == frame[2], (command, "damaged transport report", report)
+    return json.loads(frame[1])
 
-def stdout():
-    return (machine.shared_dir / "stdout").read_bytes()
+def output_result(command):
+    report = machine.succeed(redirected(command), timeout=HANG_TIMEOUT)
+    result = parse_report(command, report)
+    assert not result["holders"], (command, "shared stdout still open", result["holders"])
+    data = (machine.shared_dir / "stdout").read_bytes()
+    expected = result["size"], result["sha256"]
+    actual = len(data), hashlib.sha256(data).hexdigest()
+    assert actual == expected, (command, "shared stdout mismatch", expected, actual)
+    return result["status"], data
 
 
 def output(command):
-    machine.succeed(redirected(command))
-    return stdout()
+    status, data = output_result(command)
+    assert status == 0, (command, status, data)
+    return data
 
 
 def value(command):
@@ -50,9 +127,25 @@ def journal_query(*args, message_contains=None):
 
 
 def journal(*match, message_contains=None):
-    records = output(journal_query("--all", "-o", "json", *match, message_contains=message_contains)).split(b"\n")
-    assert records.pop() == b""
-    entries = [json.loads(record) for record in records]
+    data = output(journal_query("--all", "-o", "json", *match, message_contains=message_contains))
+    records = data.split(b"\n")
+    assert records.pop() == b"", (match, len(data), data[-200:])
+    entries = []
+    for index, record in enumerate(records):
+        try:
+            entries.append(json.loads(record.decode("utf-8")))
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            offset = (len(error.doc[:error.pos].encode("utf-8"))
+                      if isinstance(error, json.JSONDecodeError) else error.start)
+            raise AssertionError({
+                "query": match,
+                "file_size": len(data),
+                "record_index": index,
+                "offset": offset,
+                "record": record[max(0, offset - 1024):offset + 1024],
+                "previous": records[index - 1][:200] if index else None,
+                "next": records[index + 1][:200] if index + 1 < len(records) else None,
+            }) from error
     if message_contains is not None:
         return [entry for entry in entries if message_contains in str(entry.get("MESSAGE"))]
     return entries
