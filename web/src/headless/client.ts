@@ -75,6 +75,7 @@ export class HarnessClient {
     { tid: number; accepted: boolean }
   >();
   private failure?: Error;
+  onTaskEvent?: (tid: number, event: TaskEventEnvelope["event"]) => void;
   private expectedServerError?: {
     matches: (frame: ErrorMessage) => boolean;
     receive: (frame: ErrorMessage) => void;
@@ -139,6 +140,7 @@ export class HarnessClient {
               );
               if (!this.historyRequests.isDeleted(tid))
                 this.model.applyEvent(tid, event, seq, ts, refs, cursor);
+              this.onTaskEvent?.(tid, event);
             },
             onUnconfirmedUserMessage: (
               tid,
