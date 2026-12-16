@@ -77,12 +77,13 @@ def journal_has(pattern, *match):
     return status == 0
 
 
-def timestamp(fragment, *match):
+def timestamp(*match):
     entries = journal(*match)
-    times = [int(entry["__MONOTONIC_TIMESTAMP"]) for entry in entries
-             if fragment in str(entry.get("MESSAGE"))]
-    assert times, (fragment, match, entries)
-    return max(times)
+    assert len(entries) == 1, (match, entries)
+    return int(entries[0]["__MONOTONIC_TIMESTAMP"])
+
+
+UNIT_STARTED = "MESSAGE_ID=39f53479d3a045ac8e11786248231fbf"
 
 
 def properties(unit, *names):

@@ -345,16 +345,25 @@ with subtest("crash stops the bound scope before automatic restart"):
     pid, group, scope = session_scope()
     old_holder = scope_holder(scope_members(group))
     old_pid = service_pid()
-    machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"))
-    wait_agent_gone(scope, pid)
-    wait_holder_gone(old_holder)
-    machine.wait_for_open_port(3940)
-    machine.succeed(ctl("is-active cydo.service"))
-    assert service_pid() not in ("0", old_pid)
-    # Both entries are from the same user systemd manager.
-    scope_stop = timestamp("Stopped ", f"USER_UNIT={scope}")
-    service_start = timestamp("Started ", "USER_UNIT=cydo.service")
-    assert scope_stop < service_start
+    log_level = value(ctl("log-level"))
+    machine.succeed(ctl("log-level debug"))
+    try:
+        after = f"--after-cursor={journal_cursor()}"
+        machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"))
+        wait_agent_gone(scope, pid)
+        wait_holder_gone(old_holder)
+        machine.wait_for_open_port(3940)
+        machine.succeed(ctl("is-active cydo.service"))
+        assert service_pid() not in ("0", old_pid)
+        # Natural scope death logs no Stopped job message.
+        scope_unit = f"USER_UNIT={scope}"
+        failures = journal(after, scope_unit, "MESSAGE_ID=d9b373ed55a64feb8242e02dbe79a49c")
+        assert not failures, failures
+        scope_stop = timestamp(after, scope_unit, "MESSAGE_ID=7ad2d189f7e94e70a38c781354912448")
+        service_start = timestamp(after, "USER_UNIT=cydo.service", UNIT_STARTED)
+        assert scope_stop < service_start, (scope_stop, service_start)
+    finally:
+        machine.succeed(ctl(f"log-level {shlex.quote(log_level)}"))
     assert_only_current_holder()
 
 with subtest("oomd kills the agent scope and the task resumes"):
