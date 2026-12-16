@@ -424,7 +424,7 @@ export function TaskSettingsForm({
     if (mode === "existing" && preview === undefined) {
       if (effectiveTemplate === null)
         return (
-          <p class="task-settings-note">This task type has no system prompt.</p>
+          <p class="task-settings-note">The rendered preview is loading.</p>
         );
       return (
         <>

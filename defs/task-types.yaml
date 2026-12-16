@@ -78,7 +78,7 @@
 user_entry_points:
   blank:
     task_type: blank
-    description: "Raw agent session with no prompt wrapping or tool restrictions"
+    description: "Plain agent session — just the agent, without CyDo's planning, delegation, or review"
     prompt_template: prompts/blank.md
   direct:
     task_type: write_mode

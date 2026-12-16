@@ -1,9 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { parseTestAgent, type AgentType } from "./agent";
+
+// CyDo passes --system-prompt-snapshot off when it appends a developer prompt.
+export function enableClaudePromptSnapshots(): () => void {
+  const dir = "/tmp/cydo-test-workspace/.cydo/defs/system_prompts";
+  const master = join(dir, "master.md");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(master, "", { flag: "wx" });
+  return () => rmSync(master);
+}
 
 export const defaultBackendDbPath = "/tmp/cydo-backend/data/cydo/cydo.db";
 

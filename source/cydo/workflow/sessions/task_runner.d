@@ -5157,6 +5157,8 @@ version (unittest) package(cydo) TaskTypeCatalog gitMetadataTaskCatalog(
 	auto defsDir = buildPath(fixture.root, "defs");
 	mkdirRecurse(buildPath(defsDir, "prompts"));
 	write(buildPath(defsDir, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(defsDir, "system_prompts"));
+	write(buildPath(defsDir, "system_prompts", "master.md"), "{{ role_prompt }}");
 	write(buildPath(defsDir, "task-types.yaml"), yaml);
 	return new TaskTypeCatalog(buildPath(fixture.root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
 		(string name) => (name == "claude") ? [name] : null);
@@ -5658,6 +5660,8 @@ unittest
 	auto defsDir = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defsDir, "prompts"));
 	write(buildPath(defsDir, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(defsDir, "system_prompts"));
+	write(buildPath(defsDir, "system_prompts", "master.md"), "{{ role_prompt }}");
 	write(buildPath(defsDir, "task-types.yaml"),
 		"task_types:\n  conversation:\n    model_class: large\n");
 	auto catalog = new TaskTypeCatalog(buildPath(root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
@@ -9041,19 +9045,44 @@ unittest
 	assert(unisolated.loosenedFields == ["isolate_environment"]);
 }
 
+@("Only task-owned launches deliver the blank developer prompt")
+unittest
+{
+	import std.file : write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-blank-developer-prompt", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  blank: {model_class: large}\n");
+		enum master = "Blank launch master";
+		write(buildPath(fixture.root, "defs", "system_prompts", "master.md"), master);
+		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("blank");
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		tasks[1].agentName = "claude";
+		tasks[1].taskType = "blank";
+		auto agent = new LinkedWorktreeSandboxTestAgent;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
+			"", fixture.linkedCheckout, lookupAgent: (int) => agent);
+
+		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
+		scope (exit) launchSandbox.cleanup(operation.processLaunch.sandbox);
+		assert(operation.sessionConfig.appendSystemPrompt is null);
+
+		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
+		scope (exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
+		assert(launch.sessionConfig.appendSystemPrompt == master);
+	});
+}
+
 unittest // Only launches that render developer prompts check the stored role template.
 {
 	import cydo.foundation.json : jsonParse;
 	import configy.attributes : SetInfo;
-	import std.file : mkdirRecurse, write;
 
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-template-gate", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: large}\n");
-		auto systemPrompts = buildPath(fixture.root, "defs", "system_prompts");
-		mkdirRecurse(systemPrompts);
-		write(buildPath(systemPrompts, "master.md"), "{{ role_prompt }}");
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
 		TaskData[int] tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);

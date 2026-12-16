@@ -1715,7 +1715,8 @@
               export CYDO_BIN="${cydoTest}/bin/cydo"
               ${lib.optionalString (kind == "harness-ui" && agentType == "codex"
                   && builtins.elem stem [ "codex-compaction" "undo-codex-compaction" ]) ''
-              export CYDO_CODEX_COMPACT_LIMIT=10000
+              # Leave room for the reinjected system prompt after compaction.
+              export CYDO_CODEX_COMPACT_LIMIT=20000
               ''}
 
               cp -r $src /tmp/tests

@@ -69,7 +69,7 @@ import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, selectRuntimeDirBase;
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, ContinuationDef,
 	OutputType, WorktreeMode, byName, isInteractive, loadTaskTypes,
-	renderPrompt, renderContinuationPrompt, substituteVars, loadSystemPrompt,
+	renderPrompt, renderContinuationPrompt, substituteVars,
 	loadProjectMemory, resolveAgent;
 import cydo.foundation.system.framing : tryParseSystemFraming, tryExtractSubject,
 	stripTaskSystemPromptWrapper, ParsedSystemFraming, CompiledTemplate, compileTemplate,

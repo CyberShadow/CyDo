@@ -1604,9 +1604,7 @@ it.each(["Inherited source", null])(
     expect(root.textContent).not.toContain("Rendered override");
     expect(root.textContent).not.toContain("Waiting for prompt preview");
     if (source === null) {
-      expect(root.textContent).toContain(
-        "This task type has no system prompt.",
-      );
+      expect(root.textContent).toContain("The rendered preview is loading.");
     } else {
       expect(root.querySelector("pre")?.textContent).toBe(source);
       expect(root.textContent).toContain(

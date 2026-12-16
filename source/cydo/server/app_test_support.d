@@ -1368,11 +1368,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	auto defs = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(defs, "system_prompts"));
+	write(buildPath(defs, "system_prompts", "master.md"), "{{role_prompt}}");
 	if (senderPurpose || heldEnd)
 	{
-		mkdirRecurse(buildPath(defs, "system_prompts"));
 		write(buildPath(defs, "system_prompts", "role.md"), "Task role");
-		write(buildPath(defs, "system_prompts", "master.md"), "{{role_prompt}}");
 		write(buildPath(defs, "prompts", "approve_and_retry.md"), "Retry {{tool_name}}");
 		write(buildPath(defs, "prompts", "background_work_reminder.md"), "{{background_work}}");
 	}
@@ -4837,6 +4837,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "prompts"));
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(root, "system_prompts"));
+	write(buildPath(root, "system_prompts", "master.md"), "{{ role_prompt }}");
 	bool holdDuringLaunch = retry == RejectedYieldRetry.holdDuringLaunch;
 	bool heldReceipt = retry == RejectedYieldRetry.heldReceiptAccepted || retry == RejectedYieldRetry.heldReceiptRejected;
 	if (holdDuringLaunch || heldReceipt)
@@ -5247,6 +5249,8 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure(bo
 	mkdirRecurse(buildPath(scratch.path, "prompts"));
 	write(buildPath(scratch.path, "prompts", "start.md"), "{{ task_description }}");
 	write(buildPath(scratch.path, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(scratch.path, "system_prompts"));
+	write(buildPath(scratch.path, "system_prompts", "master.md"), "{{ role_prompt }}");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, scratch.path, definitions, (string name) => [name]);
 	bool failPreparation = true;
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(

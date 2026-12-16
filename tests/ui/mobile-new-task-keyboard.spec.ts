@@ -29,7 +29,8 @@ test("mobile new-task description can scroll into view after layout resize", asy
     };
   });
   expect(top).toBeGreaterThanOrEqual(visibleTop);
-  expect(bottom).toBeLessThanOrEqual(visibleBottom);
+  // Wrapped descriptions can leave a fractional pixel after scrollIntoView.
+  expect(bottom).toBeLessThan(visibleBottom + 1);
 });
 
 function fieldHeight(field: Locator) {

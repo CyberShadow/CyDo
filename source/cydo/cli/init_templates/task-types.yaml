@@ -165,7 +165,7 @@ task_types: {}
 ## system_prompt_template
 ## Purpose: Supplies the role prompt.
 ## Type: Path string relative to defs.
-## Default: No custom role prompt.
+## Default: No custom role prompt. The system prompt master still applies.
 ## Notes: The role template receives task_type and generated_guidance, plus
 ##   output_file and output_dir when supplied. The master template also
 ##   receives role_prompt and assembles overridable, blankable sections from

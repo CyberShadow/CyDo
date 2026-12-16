@@ -721,7 +721,7 @@ package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths)
 			UserEntryPointDef ep;
 			ep.name = "blank";
 			ep.task_type = "blank";
-			ep.description = "Raw agent session with no prompt wrapping or tool restrictions";
+			ep.description = "Plain agent session — just the agent, without CyDo's planning, delegation, or review";
 			ep.prompt_template = "prompts/blank.md";
 			result.user_entry_points = ep ~ result.user_entry_points;
 		}
@@ -2702,24 +2702,16 @@ string renderPromptSource(string description, TaskTemplateSource source,
 	return renderTaskTemplate(source, vars);
 }
 
-/// Load and render a system prompt template from disk. Returns null if the
-/// type has no system_prompt_template or the role prompt file does not exist.
-/// Wraps the role prompt in system_prompts/master.md and substitutes
-/// {{output_file}}, {{output_dir}}, and extraVars.
-string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
-	string outputFile = "", string[string] extraVars = null)
-{
-	return renderSystemPromptSource(def, typesDirs, resolveSystemPromptSource(def, typesDirs),
-		outputFile, extraVars);
-}
-
+/// Render the system prompt master with the optional role prompt.
 string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 	TaskTemplateSource source, string outputFile = "", string[string] extraVars = null)
 {
 	import std.path : dirName;
 
-	if (source.text is null && source.overrideField.length == 0)
-		return null;
+	auto hasRole = source.text !is null || source.overrideField.length != 0;
+	if (!hasRole)
+		enforce!PromptConfigException(def.system_prompt_template.length == 0, format(
+			"Task type '%s' role template '%s' not found.", def.name, def.system_prompt_template));
 	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards"])
 		if (key !in extraVars)
 			throw new Exception(format(
@@ -2734,9 +2726,7 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 	}
 	foreach (k, v; extraVars)
 		vars[k] = v;
-	auto rolePrompt = renderTaskTemplate(source, vars);
-
-	vars["role_prompt"] = rolePrompt;
+	vars["role_prompt"] = hasRole ? renderTaskTemplate(source, vars) : "";
 	return renderSystemPromptMaster(def.name, typesDirs, vars);
 }
 
@@ -3329,7 +3319,7 @@ unittest
 	assert(formatGeneratedTaskGuidance(types, task.name, []) == "");
 }
 
-/// Build the generated vars required by loadSystemPrompt() for task guidance.
+/// Build the generated vars required by renderSystemPromptSource() for task guidance.
 string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeName,
 	SingletonDef[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
 	string outputFile = "", string[string] extraVars = null)
@@ -3849,6 +3839,59 @@ unittest // The shipped master renders sections in order and teaches suggestion 
 	}
 }
 
+@("Blank renders shipped guidance and respects the suggestion flags")
+unittest
+{
+	import std.path : dirName;
+	import std.string : startsWith;
+
+	auto path = packagedTaskTypesPath();
+	auto catalog = loadTaskTypes(path);
+	auto def = *catalog.types.byName("blank");
+	assert(def.system_prompt_template.length == 0);
+	auto offered = singletonsOfferedTo(catalog.types, catalog.entryPoints, catalog.singletons, def.name);
+	assert(offered.length > 0);
+
+	foreach (singletons; [offered, null])
+		foreach (interactive; [false, true])
+			foreach (suggestions; [false, true])
+			{
+				auto rendered = loadTaskTypeSystemPrompt(def, catalog.types, def.name, [dirName(path)],
+					interactive, suggestions, singletons: singletons);
+				auto firstHeading = singletons.length > 0
+					? "## CyDo Task And Tool Guidance" : "## Linking Local Files";
+				assert(rendered.startsWith(firstHeading), rendered);
+				assert(!rendered.canFind("\n\n\n"), rendered);
+				assert(rendered.canFind("## Linking Local Files"), rendered);
+				assert(rendered.canFind("## Referring to Commits"), rendered);
+				assert(rendered.canFind("## Referring to CyDo Tasks"), rendered);
+				assert(rendered.canFind("## Suggesting Replies") == (interactive && suggestions), rendered);
+			}
+}
+
+@("A missing configured role fails unless an explicit empty role replaces it")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : mkdirRecurse, write;
+
+	auto scratch = TestDir("prompt-role");
+	auto masterDir = buildPath(scratch.path, "system_prompts");
+	mkdirRecurse(masterDir);
+	write(buildPath(masterDir, "master.md"), "Master: {{ role_prompt }}");
+	auto def = TaskTypeDef(name: "worker", system_prompt_template: "missing.md");
+	auto dirs = [scratch.path];
+
+	auto error = collectException!PromptConfigException(
+		loadTaskTypeSystemPrompt(def, [def], def.name, dirs, false, false));
+	assert(error !is null);
+	assert(error.msg.canFind(def.system_prompt_template), error.msg);
+
+	auto rendered = loadTaskTypeSystemPrompt(def, [def], def.name, dirs, false, false,
+		sourceOverride: Nullable!string(""));
+	assert(rendered == "Master: ", rendered);
+}
+
 unittest // The shipped master omits the guidance heading when generated_guidance is empty.
 {
 	import std.file : readText;
@@ -4004,36 +4047,21 @@ unittest // Each required system prompt variable must be supplied, even if its v
 	}
 }
 
+@("A missing system prompt master reports the searched path")
 unittest
 {
-	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
-	import std.path : buildPath;
+	import std.exception : collectException;
+	import std.file : write;
 
-	auto scratch = TestDir("tt");
-	auto tmp = buildPath(scratch.path, "cydo-test-loadsystemprompt-missing-master");
-	scope (exit) { if (exists(tmp)) rmdirRecurse(tmp); }
-	mkdirRecurse(buildPath(tmp, "system_prompts"));
+	auto scratch = TestDir("prompt-master");
+	write(buildPath(scratch.path, "role.md"), "Role prompt");
+	auto def = TaskTypeDef(name: "implement", system_prompt_template: "role.md");
 
-	write(buildPath(tmp, "system_prompts", "role.md"), "Role prompt");
-
-	TaskTypeDef def;
-	def.name = "implement";
-	def.system_prompt_template = "system_prompts/role.md";
-
-	bool threw;
-	try
-	{
-		loadSystemPrompt(def, [tmp], "", [
-			"generated_guidance": "Detailed guidance", "interactive": "", "suggestions": "", "stewards": "",
-		]);
-	}
-	catch (Exception e)
-	{
-		threw = true;
-		assert(e.msg.canFind("system prompt master template"), e.msg);
-		assert(e.msg.canFind(buildPath(tmp, "system_prompts", "master.md")), e.msg);
-	}
-	assert(threw);
+	auto error = collectException!PromptConfigException(
+		loadTaskTypeSystemPrompt(def, [def], def.name, [scratch.path], false, false));
+	assert(error !is null);
+	assert(error.msg.canFind("system prompt master template"), error.msg);
+	assert(error.msg.canFind(buildPath(scratch.path, "system_prompts", "master.md")), error.msg);
 }
 
 unittest

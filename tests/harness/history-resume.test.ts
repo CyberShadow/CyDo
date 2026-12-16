@@ -8,6 +8,7 @@ import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import type { HistoryCheckpoint, TaskState } from "../../web/src/types";
 import { harnessTest } from "../lib/harness";
+import { enableClaudePromptSnapshots } from "../lib/history";
 import { activeStatusBand, assistantText } from "../lib/rendered-fixtures";
 import {
   confirmConversationUndo,
@@ -116,6 +117,8 @@ for (const tailOnly of [false, true]) {
     async ({ client, agentType }) => {
       for (const file of [prefixRelease, tailRelease, endRelease])
         rmSync(file, { force: true });
+      const restoreMaster =
+        agentType === "claude" ? enableClaudePromptSnapshots() : undefined;
       const peer = new HarnessClient();
       try {
         const tid = await client.createTask(
@@ -207,6 +210,7 @@ for (const tailOnly of [false, true]) {
         }
       } finally {
         peer.close();
+        restoreMaster?.();
         for (const file of [prefixRelease, tailRelease, endRelease])
           rmSync(file, { force: true });
       }

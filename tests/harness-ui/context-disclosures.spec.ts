@@ -18,7 +18,7 @@ import {
   type AgentType,
 } from "./fixtures";
 
-import { claudeHasEnqueued } from "../lib/history";
+import { claudeHasEnqueued, enableClaudePromptSnapshots } from "../lib/history";
 
 type TranscriptRow = {
   type: string;
@@ -249,6 +249,7 @@ test(
         { matcher: "Bash", hooks: [hook("PostToolUse", "ctx-tool-marker")] },
       ],
     });
+    const restoreMaster = enableClaudePromptSnapshots();
     try {
       await enterSession(page);
       await sendMessage(page, firstPrompt);
@@ -436,6 +437,7 @@ test(
       );
     } finally {
       rmSync(release, { force: true });
+      restoreMaster();
       restoreSettings();
     }
   },
@@ -550,6 +552,7 @@ test(
         { hooks: [{ type: "command", command: "echo ctx-undo-marker" }] },
       ],
     });
+    const restoreMaster = enableClaudePromptSnapshots();
     try {
       await enterSession(page);
       await sendMessage(page, keptPrompt);
@@ -606,6 +609,7 @@ test(
         await snapshot(page),
       );
     } finally {
+      restoreMaster();
       restoreSettings();
     }
   },

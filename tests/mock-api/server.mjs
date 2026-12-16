@@ -1375,6 +1375,15 @@ function handleResponses(req, res) {
       return;
     }
 
+    // A standalone manual-compaction reminder acknowledges the new context.
+    if (
+      isCydoTaskReminderText(userText) &&
+      intentText === 'Please reply with "compact-undo-target"'
+    ) {
+      oaiStreamTextResponse(res, "Done.");
+      return;
+    }
+
     // Terminal usage-limit failure: Codex maps a 429 with
     // {"error":{"type":"usage_limit_reached"}} to a fatal UsageLimitReached
     // turn error (no retries).

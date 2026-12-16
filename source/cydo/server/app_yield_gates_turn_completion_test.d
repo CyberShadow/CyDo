@@ -231,6 +231,8 @@ unittest
 	write(buildPath(overrideDefs, startupPrompt), `{{ read_file("relative.md") }}`);
 	write(buildPath(defs, "prompts", "singleton_request.md"), "{{message}}");
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(defs, "system_prompts"));
+	write(buildPath(defs, "system_prompts", "master.md"), "{{ role_prompt }}");
 	auto configPath = buildPath(defs, "task-types.yaml");
 	write(configPath,
 		"task_types:\n"
@@ -404,6 +406,8 @@ unittest
 	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "gates"));
 	mkdirRecurse(buildPath(root, "prompts"));
+	mkdirRecurse(buildPath(root, "system_prompts"));
+	write(buildPath(root, "system_prompts", "master.md"), "{{ role_prompt }}");
 	write(buildPath(root, "gates", "missing_outputs.md"), "{{missing_outputs}}");
 	write(buildPath(root, "prompts", "start.md"), "{{task_description}}");
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");

@@ -417,13 +417,13 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
       (request) =>
         request.userText?.startsWith(
           "[SYSTEM: Task prompt: conversation -> test_handoff]",
-        ) && request.userText.includes("\n\ncall handoff done test-prompt\n"),
+        ) && request.userText.includes("\n[TASK PROMPT]\ncall handoff done test-prompt\n"),
     );
     const successor = requests.find(
       (request) =>
         request.userText?.startsWith(
           "[SYSTEM: Handoff: test_handoff -> done]",
-        ) && request.userText.includes("\n\ntest-prompt\n"),
+        ) && request.userText.includes("\n[TASK PROMPT]\ntest-prompt\n"),
     );
     expect(source?.threadId).toBeTruthy();
     expect(successor?.threadId).toBeTruthy();

@@ -620,6 +620,37 @@ version (unittest)
 				checkPrompt(*catalog.types.byName(edge.task_type), edge.prompt_template, true);
 		}
 
+		foreach (ref role; catalog.types)
+		{
+			auto name = role.name;
+			bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
+			auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
+				userFacing, suggestions, dirs, outputFile);
+			vars["task_type"] = name;
+			vars["output_file"] = outputFile;
+			vars["output_dir"] = outputDir;
+			vars["role_prompt"] = role.system_prompt_template.length > 0
+				? renderStrictExample(promptTemplateSource(dirs, role.system_prompt_template), vars)
+				: "";
+			auto rendered = loadTaskTypeSystemPrompt(role, catalog.types, name, dirs,
+				userFacing, suggestions, outputFile,
+				null, catalog.singletons);
+			assert(rendered == renderSystemPromptMaster(name, dirs, vars), name);
+			auto firstText = vars["role_prompt"].strip;
+			if (role.system_prompt_template.length == 0)
+				firstText = vars["generated_guidance"].length > 0
+					? "## CyDo Task And Tool Guidance" : "## Linking Local Files";
+			assert(rendered.startsWith(firstText), name);
+			foreach (heading; [
+				"## Linking Local Files",
+				"## Referring to Commits",
+				"## Referring to CyDo Tasks",
+			])
+				assert(rendered.canFind(heading), name);
+			assert(rendered.canFind("## CyDo Task And Tool Guidance")
+				== (vars["generated_guidance"].length > 0), name);
+		}
+
 		foreach (name; roles)
 		{
 			auto role = catalog.types.byName(name);
@@ -634,31 +665,6 @@ version (unittest)
 					["workspace": workspaceName, "agent": resolved]).strip);
 				if (name == "coordinator")
 					assert(modelClass == (resolved == "codex" ? "small" : "large"));
-			}
-
-			if (role.system_prompt_template.length > 0)
-			{
-				bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
-				auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
-					userFacing, suggestions, dirs, outputFile);
-				vars["task_type"] = name;
-				vars["output_file"] = outputFile;
-				vars["output_dir"] = outputDir;
-				vars["role_prompt"] = renderStrictExample(
-					promptTemplateSource(dirs, role.system_prompt_template), vars);
-				auto rendered = loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs,
-					userFacing, suggestions, outputFile,
-					null, catalog.singletons);
-				assert(rendered == renderSystemPromptMaster(name, dirs, vars));
-				assert(rendered.startsWith(vars["role_prompt"].strip), name);
-				foreach (heading; [
-					"## Linking Local Files",
-					"## Referring to Commits",
-					"## Referring to CyDo Tasks",
-				])
-					assert(rendered.canFind(heading), name);
-				assert(rendered.canFind("## CyDo Task And Tool Guidance")
-					== (vars["generated_guidance"].length > 0), name);
 			}
 
 			foreach (ref edge; role.creatable_tasks)

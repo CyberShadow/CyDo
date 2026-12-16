@@ -206,6 +206,77 @@ unittest
 	assert(response.status == HttpStatusCode.SwitchingProtocols && completed);
 }
 
+@("Blank prompt previews embed the master for Codex and preserve the original description")
+unittest
+{
+	import cydo.foundation.system.framing : ParsedSystemFraming, tryParseSystemFraming;
+	import cydo.protocol : CydoMeta;
+	import cydo.protocol.user_event : UserEventInput;
+	import std.string : strip;
+
+	auto scratch = TestDir("blank-preview");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	app.runtimeState.testConfig.system_keyword = "SYSTEM";
+
+	auto defs = buildPath(scratch.path, "defs");
+	enum master = "Blank preview master";
+	mkdirRecurse(buildPath(defs, "system_prompts"));
+	write(buildPath(defs, "system_prompts", "master.md"), master);
+	mkdirRecurse(buildPath(defs, "prompts"));
+	write(buildPath(defs, "prompts", "blank.md"), "{{ task_description }}");
+	auto definitions = buildPath(defs, "task-types.yaml");
+	write(definitions, "task_types: {}\n");
+	auto catalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
+	app.taskTypeCatalog = catalog;
+	catalog.reloadGlobal();
+	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => app.config.system_keyword,
+		projectPathForTask: (int tid) => app.tasks[tid].projectPath,
+		entryPointsForProject: &catalog.getEntryPointsForProject,
+		loadTemplateText: &app.taskPrompts.loadTemplateText,
+	));
+
+	auto task = &app.tasks[fixture.tid];
+	task.taskType = "blank";
+	task.entryPoint = "blank";
+	task.status = TaskStatus.pending;
+	task.firstSubmissionAccepted = false;
+	enum description = "Original blank preview request";
+	auto request = WsMessage(type: "request_task_prompts", tid: task.tid,
+		content: JSONFragment(toJson(description)));
+
+	foreach (agentName; ["test", "claude"])
+	{
+		task.agentName = agentName;
+		fixture.socket.sent = null;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(fixture.socket.sent.length == 1);
+		auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		assert(preview.system_prompt.outcome == TaskPromptOutcome.rendered, toJson(preview));
+		assert(preview.system_prompt.text == master && preview.system_prompt_template.isNull);
+		assert(preview.first_message.outcome == TaskPromptOutcome.rendered, toJson(preview));
+
+		ParsedSystemFraming framing;
+		assert(tryParseSystemFraming("SYSTEM", preview.first_message.text, framing), preview.first_message.text);
+		assert(framing.subject == sessionStartSubject("blank"));
+		if (agentName == "test")
+		{
+			assert(framing.body.strip == "[TASK DESCRIPTION]\n" ~ master
+				~ "\n\n[END TASK DESCRIPTION]\n\n[TASK PROMPT]\n" ~ description, framing.body);
+			auto event = UserEventInput(type: "item/started", item_type: "user_message",
+				text: JSONFragment(toJson(preview.first_message.text)));
+			auto replayMeta = app.systemMessageNormalizer.replayMetaJson(event, task.tid);
+			assert(replayMeta !is null);
+			assert(jsonParse!CydoMeta(replayMeta).vars.get("task_description", "") == description);
+		}
+		else
+			assert(framing.body.strip == description, framing.body);
+	}
+}
+
 @("First browser message receives one correlated rejection when a required worktree cannot be created")
 unittest
 {
@@ -1561,7 +1632,7 @@ unittest
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.overrides == amendment.overrides);
 		auto afterSwitch = readPreview();
 		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
-		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.none && afterSwitch.system_prompt_template.isNull);
+		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.rendered && afterSwitch.system_prompt_template.isNull);
 		assert(afterSwitch.first_message.text.canFind("later binding Blank prompt"));
 		fixture.app.clientHub.subscribe(fixture.socket, amendmentTid, Nullable!HistoryOperations.init, fixture.app.tasks[amendmentTid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;

@@ -283,6 +283,7 @@ struct TaskPromptsMessage
 	string type = "task_prompts";
 	int tid;
 	TaskPromptPreview first_message;
+	@WireSemantics(`For the system prompt, none means the task's type is absent from the catalog and no role override is set. A catalogued type without a role template still renders the master, with system_prompt_template set to null.`)
 	TaskPromptPreview system_prompt;
 	string first_message_template = "";
 	Nullable!string system_prompt_template;

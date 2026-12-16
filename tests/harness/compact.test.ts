@@ -776,16 +776,18 @@ harnessTest(
   },
 );
 
-for (const { title, entryPoint, target } of [
+for (const { title, entryPoint, target, messagesRemovedAfterCompaction } of [
   {
     title: "refuses an Undo scope opened before Codex manual compaction",
     entryPoint: "agentic",
     target: "compact-undo-target",
+    messagesRemovedAfterCompaction: 2,
   },
   {
     title: "refuses an Undo scope after the Codex compaction reminder fails",
     entryPoint: "sysprompt_mode_a",
     target: "COMPACT_UNDO_REMINDER_FAILURE_FIXTURE",
+    messagesRemovedAfterCompaction: 1,
   },
 ]) {
   // Codex Undo scopes protect native rollback across manual compaction.
@@ -838,7 +840,8 @@ for (const { title, entryPoint, target } of [
 
       const fresh = await previewUndo(client, tid, anchor);
       assert.equal(fresh.kind, original.kind);
-      assert.equal(fresh.messagesRemoved, original.messagesRemoved);
+      // A delivered reminder occupies its own turn after manual compaction.
+      assert.equal(fresh.messagesRemoved, messagesRemovedAfterCompaction);
       assert.notEqual(fresh.scope, original.scope);
       await confirmConversationUndo(client, tid, fresh);
 

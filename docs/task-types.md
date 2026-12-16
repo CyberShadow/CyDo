@@ -220,7 +220,10 @@ Keep these DJinja rules in mind when writing expressions:
 ### System Prompt Master and Sections
 
 `system_prompts/master.md` assembles the system prompt from `role_prompt` and
-five section templates under `system_prompts/master/`:
+five section templates under `system_prompts/master/`. The master applies to
+every catalogued type. For types without a role template, `role_prompt` is empty.
+
+The shipped sections are:
 
 - `system_prompts/master/guidance.md` — CyDo task and tool guidance (omitted when `generated_guidance` is empty)
 - `system_prompts/master/local_files.md` — linking local files
