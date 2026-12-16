@@ -1118,8 +1118,8 @@ class App
 		auto listenSocket = serverEnv.listenSocket;
 		auto listenAddress = serverEnv.listenAddressOrDefault;
 		auto boundPort = transport.listen(listenSocket, listenAddress,
-			listenSocket ? 0 : serverEnv.listenPortOrDefault);
-		controlServer = new ControlServer(auth, listenSocket ? null : listenAddress, boundPort,
+			listenSocket !is null ? 0 : serverEnv.listenPortOrDefault);
+		controlServer = new ControlServer(auth, listenSocket !is null ? null : listenAddress, boundPort,
 			transport.tls, controlDirectory(runtimeBase));
 	}
 

@@ -15,6 +15,7 @@ import std.string : icmp, representation, startsWith;
 import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextTick, socketManager;
+import ae.net.endpoint : SocketEndpoint;
 import ae.net.http.common : HttpRequest, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
 import ae.net.http.server : HttpServer, HttpServerConnection, HttpsServer;
@@ -63,6 +64,13 @@ private enum webSocketMaxMessageSize = 16 * 1024 * 1024;
 private enum webSocketPingInterval = 1.minutes;
 // Match the project hang budget so event-loop stalls do not drop live clients.
 private enum webSocketPongTimeout = 540.seconds;
+
+// TODO: Remove once Phobos renders abstract UnixAddress names with a leading @
+// (https://github.com/dlang/phobos/pull/11195).
+private string renderUnixAddress(string name)
+{
+	return "unix:" ~ (name.length && name[0] == '\0' ? "@" ~ name[1 .. $] : name);
+}
 
 struct DraftImageUploadResult
 {
@@ -236,7 +244,7 @@ class TransportAdapter
 	ushort listen(string unixSocket, string address, ushort port)
 	{
 		assert(server_ !is null);
-		if (unixSocket)
+		if (unixSocket !is null)
 		{
 			import std.path : absolutePath;
 			import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
@@ -247,7 +255,12 @@ class TransportAdapter
 
 			auto addr = new UnixAddress(unixSocket);
 			server_.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM, cast(ProtocolType) 0, addr, unixSocket)]);
-			infof("CyDo server listening on unix:%s", unixSocket);
+			foreach (endpoint; server_.localEndpoints)
+			{
+				auto bound = cast(SocketEndpoint) endpoint;
+				assert(bound !is null);
+				infof("CyDo server listening on %s", renderUnixAddress(bound.address.toString()));
+			}
 			return 0;
 		}
 
@@ -1501,6 +1514,40 @@ unittest
 	assertMcpCleanupFailureEscapes(false, false);
 	assertMcpCleanupFailureEscapes(false, true);
 	assertDeferredRawSourceReplyOwnsItsRequest();
+}
+
+version (linux) unittest // An empty Unix socket path requests a connectable abstract address.
+{
+	import std.socket : Socket;
+
+	auto gate = new AuthGate(false, null, Nullable!PasswordCredential.init);
+	auto adapter = new TransportAdapter("", WebSocketCallbacks.init, null, null, McpCallbacks.init, gate);
+	adapter.startHttpServer(null, null);
+	scope (exit) adapter.server_.close();
+
+	string path = "socket"[0 .. 0];
+	assert(path !is null && path.length == 0);
+	auto port = adapter.listen(path, "127.0.0.1", 0);
+	assert(port == 0);
+	auto endpoints = adapter.server_.localEndpoints;
+	assert(endpoints.length == 1);
+	auto endpoint = cast(SocketEndpoint) endpoints[0];
+	assert(endpoint !is null);
+	auto bound = endpoint.address;
+	assert(bound.addressFamily == AddressFamily.UNIX);
+
+	auto client = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+	scope (exit) client.close();
+	client.connect(bound);
+
+	auto rendered = renderUnixAddress(bound.toString());
+	assert(rendered.startsWith("unix:@"), rendered);
+	assert(!rendered.canFind('\0'));
+}
+
+unittest // Pathname socket addresses retain their path when rendered.
+{
+	assert(renderUnixAddress("/run/cydo/http.sock") == "unix:/run/cydo/http.sock");
 }
 
 version (unittest) package(cydo) struct WebSocketTestObserver

@@ -35,6 +35,7 @@ a [drop-in](#environment-and-logs).
 - `CYDO_LISTEN_SOCKET` sets a Unix socket path for a reverse proxy and overrides
   the TCP address and port. Relative paths resolve against the working
   directory. CyDo deletes any existing file at the path before binding.
+  On Linux, an empty value lets the kernel choose an abstract socket name, which CyDo logs.
   The TCP loopback restriction for disabled authentication does not apply to
   Unix sockets. In this mode, `cydo open` cannot produce a login link.
 - `CYDO_TLS_CERT` and `CYDO_TLS_KEY` are paths to the PEM certificate chain
