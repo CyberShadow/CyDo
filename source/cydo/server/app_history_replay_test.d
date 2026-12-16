@@ -453,7 +453,7 @@ unittest
 		fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
 		drainNextTicks();
 	}
-	assert(td.nativeSubmissionCount == 3 && td.pendingSubmissions == [
+	assert(td.nativeSubmissionCount == 3 && td.pendingSubmissions[] == [
 		PendingSubmission("accepted queue message queue-one-nonce",
 			fixture.session.nativeSubmissionUuids[0]),
 		PendingSubmission("accepted queue message queue-two-nonce",
@@ -462,7 +462,7 @@ unittest
 			fixture.session.nativeSubmissionUuids[2]),
 	]);
 
-	auto pendingSubmissions = td.pendingSubmissions.dup;
+	auto pendingSubmissions = td.pendingSubmissions[].dup;
 	auto nativeSubmissionCount = td.nativeSubmissionCount;
 	auto historyGeneration = td.history.generation;
 	string[] historyPrefix;
@@ -480,7 +480,7 @@ unittest
 
 	fixture.session.reject(3, "newer submission rejected");
 	drainNextTicks();
-	assert(td.pendingSubmissions == pendingSubmissions);
+	assert(td.pendingSubmissions[] == pendingSubmissions);
 	assert(td.nativeSubmissionCount == nativeSubmissionCount + 1);
 	assert(td.history.generation == historyGeneration
 		&& td.history.length == historyPrefix.length + 1);

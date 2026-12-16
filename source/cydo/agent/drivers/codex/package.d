@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+import core.lifetime : move;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
@@ -21,7 +23,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial,
 	jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import cydo.foundation.json : SerializedObject;
-import cydo.foundation.queue : popFrontClearing, truncateClearing;
+import ae.utils.vec : Vec;
 
 package(cydo) alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
@@ -629,7 +631,7 @@ class CodexAgent : DriverServedHistoryAgent
 			if (auto gate = codexHome in appServerStartupGates)
 				if (auto active = (*gate).active)
 					if (active.request.server is server)
-						foreach (waiter; (*gate).queue)
+						foreach (waiter; (*gate).queue[])
 							notifyStartupWait(codexHome, server, waiter.server);
 		};
 		startupRequest = queueAppServerStartup(codexHome, server);
@@ -671,7 +673,8 @@ class CodexAgent : DriverServedHistoryAgent
 			return;
 		while ((*gate).queue.length > 0)
 		{
-			auto request = popFrontClearing((*gate).queue);
+			auto request = (*gate).queue.front;
+			(*gate).queue.popFront();
 			if (request.cancelled)
 				continue;
 			auto lease = new AppServerStartupLease(codexHome, request);
@@ -710,10 +713,10 @@ class CodexAgent : DriverServedHistoryAgent
 		auto gate = request.codexHome in appServerStartupGates;
 		if (gate is null)
 			return;
-		foreach (i, queued; (*gate).queue)
+		foreach (i, queued; (*gate).queue[])
 			if (queued is request)
 			{
-				(*gate).queue = (*gate).queue[0 .. i] ~ (*gate).queue[i + 1 .. $];
+				(*gate).queue.remove(i);
 				break;
 			}
 	}
@@ -1714,7 +1717,7 @@ unittest
 private class AppServerStartupGate
 {
 	AppServerStartupLease active;
-	AppServerStartupRequest[] queue;
+	Vec!AppServerStartupRequest queue;
 }
 
 private class AppServerStartupRequest
@@ -1876,10 +1879,10 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	}
 
 	// Records pending thread readiness or a request response.
-	private PendingMessage[] pendingMessages_;
+	private Vec!PendingMessage pendingMessages_;
 	private PendingMessage[] inFlightMessages_;
 	// Track sent submissions in the order their native echoes are expected.
-	private PendingMessage[] expectedEchoMessages_;
+	private Vec!PendingMessage expectedEchoMessages_;
 	private bool[string] matchedUserEchoIds_;
 	private bool startInFlight_;
 	// Queued input waits for the reminder result even after turn/start is accepted.
@@ -2082,7 +2085,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		import std.algorithm : any;
 
 		return observedTurn_.id.length > 0 || turnInProgress || inFlightMessages_.length > 0
-			|| expectedEchoMessages_.any!(submission => submission.echoLifetime == EchoLifetime.awaiting);
+			|| expectedEchoMessages_[].any!(submission => submission.echoLifetime == EchoLifetime.awaiting);
 	}
 
 	protected Promise!JsonRpcResponse sendCodexRequest(string method, string params,
@@ -2247,11 +2250,10 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private void removeExpectedEchoMessage(PendingMessage submission)
 	{
-		foreach (i, candidate; expectedEchoMessages_)
+		foreach (i, candidate; expectedEchoMessages_[])
 			if (candidate is submission)
 			{
-				expectedEchoMessages_ = expectedEchoMessages_[0 .. i]
-					~ expectedEchoMessages_[i + 1 .. $];
+				expectedEchoMessages_.remove(i);
 				return;
 			}
 		assert(false, "Codex submission response has no expected user echo");
@@ -2262,7 +2264,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		import std.algorithm : canFind;
 
 		size_t kept;
-		foreach (submission; expectedEchoMessages_)
+		foreach (submission; expectedEchoMessages_[])
 		{
 			if (submission.turnId == turnId && submission.echoLifetime == EchoLifetime.awaiting)
 			{
@@ -2273,7 +2275,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			}
 			expectedEchoMessages_[kept++] = submission;
 		}
-		truncateClearing(expectedEchoMessages_, kept);
+		expectedEchoMessages_.length = kept;
 	}
 
 	private void takeAcceptedReply(PendingMessage submission)
@@ -2303,9 +2305,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private void rejectQueuedMessages(Exception error)
 	{
-		auto queued = pendingMessages_;
-		updateThreadIdle(() { pendingMessages_ = null; });
-		foreach (submission; queued)
+		Vec!PendingMessage queued;
+		updateThreadIdle(() { queued = move(pendingMessages_); });
+		foreach (submission; queued[])
 			rejectSubmission(submission, error);
 	}
 
@@ -2615,11 +2617,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private void trackSubmission(PendingMessage submission)
 	{
-		foreach (expected; expectedEchoMessages_)
+		foreach (expected; expectedEchoMessages_[])
 			assert(expected.wireId != submission.wireId,
 				"Codex duplicate expected user echo identity");
 		updateThreadIdle(() {
-			popFrontClearing(pendingMessages_);
+			pendingMessages_.popFront();
 			inFlightMessages_ ~= submission;
 			expectedEchoMessages_ ~= submission;
 			if (submission.operation == SubmissionOperation.starting)
@@ -2966,7 +2968,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 		updateThreadIdle(() {
 			if (isCompactionReminder)
-				pendingMessages_ = [submission] ~ pendingMessages_;
+				pendingMessages_ = Vec!PendingMessage(submission, pendingMessages_);
 			else
 				pendingMessages_ ~= submission;
 		});
@@ -2980,7 +2982,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return;
 		auto error = new SubmissionHistoryCancelled("Codex message submission was invalidated");
 		rejectQueuedMessages(error);
-		foreach (submission; expectedEchoMessages_)
+		foreach (submission; expectedEchoMessages_[])
 		{
 			submission.cancelled = true;
 			rejectSubmission(submission, error);
@@ -3442,7 +3444,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 				return;
 			}
 			PendingMessage submission;
-			foreach (expected; expectedEchoMessages_)
+			foreach (expected; expectedEchoMessages_[])
 				if (item.clientId.length == 0 ? expected.isContextBootstrap
 					: !expected.isContextBootstrap && expected.wireId == item.clientId)
 				{
@@ -4285,12 +4287,12 @@ unittest
 		[ContentBlock("text", "first")], "first", "first-nonce", false);
 	auto second = new CodexSession.PendingMessage(
 		[ContentBlock("text", "second")], "second", "second-nonce", false);
-	session.expectedEchoMessages_ = [first, second];
+	session.expectedEchoMessages_ ~= [first, second];
 	auto outOfOrder = jsonParse!StartedNotification(
 		`{"params":{"turnId":"turn-1","item":{"id":"native-second","type":"userMessage","clientId":"second-nonce","content":[{"type":"text","text":"second"}]}}}`);
 	session.handleItemStarted(outOfOrder.params, "second");
 	assert(second.nativeEchoSeen && !first.nativeEchoSeen);
-	assert(session.expectedEchoMessages_ == [first]);
+	assert(session.expectedEchoMessages_[] == [first]);
 
 	foreach (unknown; ["unknown", null])
 	{

@@ -1,6 +1,6 @@
 module cydo.runtime.image.converter;
 
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import ae.utils.promise : Promise, Result, reject, resolve, toResult;
 
@@ -85,7 +85,7 @@ version (linux)
 		private Filter decode;
 		private Filter clean;
 		private bool retired;
-		private Conversion[] queue;
+		private Vec!Conversion queue;
 		private HeicConversionStatus conversionStatus =
 			HeicConversionStatus(false, "checking the HEIC converter");
 
@@ -222,7 +222,7 @@ version (linux)
 			retired = true;
 			conversionStatus = HeicConversionStatus(false,
 				new FilterFailure(FilterFailureKind.reconfigured).msg);
-			foreach (conversion; queue)
+			foreach (conversion; queue[])
 				conversion.result.reject(new FilterFailure(FilterFailureKind.reconfigured));
 			queue = null;
 		}
@@ -270,7 +270,7 @@ version (linux)
 				}).toResult().then((Result!(immutable(ubyte)[]) result) {
 					if (retired)
 						return;
-					popFrontClearing(queue);
+					queue.popFront();
 					conversion.result.resolve(result);
 					if (queue.length)
 						startConversion();

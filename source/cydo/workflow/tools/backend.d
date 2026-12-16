@@ -2,6 +2,8 @@ module cydo.workflow.tools.backend;
 
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
 
+import core.lifetime : move;
+
 import cydo.agent.contract : UncorrelatedMcpAgent;
 import cydo.agent.resolver : TaskAgent, TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
@@ -20,7 +22,7 @@ import std.typecons : Nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
-import cydo.foundation.queue : popFrontClearing, removeAtClearing, removeIfClearing;
+import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
@@ -372,7 +374,7 @@ private:
 		Promise!PermissionDecision promise;
 		PermissionPromptDraft draft;
 	}
-	QueuedPermissionPrompt[][int] permissionPromptQueues_;
+	Vec!QueuedPermissionPrompt[int] permissionPromptQueues_;
 	/// Only the visible prompt of each task can have a timer.
 	TimerTask[int] permissionPromptTimeouts_;
 	package(cydo) BatchRegistry batchRegistry_;
@@ -392,7 +394,7 @@ private:
 	}
 	package(cydo) QuestionRecord[int] questions_;
 	SubtaskResultDelivery subtaskResultDelivery_;
-	TerminalProcess[] activeTerminals_;
+	Vec!TerminalProcess activeTerminals_;
 	private ulong nextUnsandboxedCommandPromptId_;
 
 public:
@@ -981,7 +983,7 @@ public:
 
 		auto promise = new Promise!McpResult;
 		terminal.onExit = () {
-			removeIfClearing!(t => t is terminal)(activeTerminals_);
+			activeTerminals_.remove((TerminalProcess t) => t is terminal);
 			auto output = terminal.output();
 			promise.fulfill(McpResult(output, terminal.exitCode() != 0));
 		};
@@ -1117,7 +1119,7 @@ public:
 			}
 			activeTerminals_ ~= terminal;
 			terminal.onExit = () {
-				removeIfClearing!(t => t is terminal)(activeTerminals_);
+				activeTerminals_.remove((TerminalProcess t) => t is terminal);
 				if (settled)
 					return;
 				timer.cancel();
@@ -1645,7 +1647,7 @@ public:
 		if (queue is null)
 			return;
 
-		foreach (index, entry; *queue)
+		foreach (index, entry; (*queue)[])
 		{
 			if (entry.prompt.toolUseId != toolUseId)
 				continue;
@@ -1655,7 +1657,7 @@ public:
 				settleHead(tid, decision);
 			else
 			{
-				removeAtClearing(*queue, index);
+				queue.remove(index);
 				entry.promise.fulfill(decision);
 			}
 			return;
@@ -1904,7 +1906,8 @@ public:
 	{
 		cancelPermissionPromptTimeout(tid);
 		auto queue = tid in permissionPromptQueues_;
-		auto promise = popFrontClearing(*queue).promise;
+		auto promise = queue.front.promise;
+		queue.popFront();
 		if ((*queue).length > 0)
 			showHead(tid);
 		else
@@ -2340,11 +2343,11 @@ public:
 	{
 		if (auto pending = tid in permissionPromptQueues_)
 		{
-			auto queue = *pending;
+			auto queue = move(*pending);
 			permissionPromptQueues_.remove(tid);
 			cancelPermissionPromptTimeout(tid);
 			clearSettledPermissionPrompt(tid, host_.getTask(tid));
-			foreach (entry; queue)
+			foreach (entry; queue[])
 				entry.promise.fulfill(PermissionDecision(false, "Task exited"));
 		}
 	}
@@ -2497,7 +2500,7 @@ public:
 
 	void killActiveTerminals()
 	{
-		foreach (t; activeTerminals_)
+		foreach (t; activeTerminals_[])
 			t.forceKill();
 		activeTerminals_ = null;
 	}
@@ -3273,11 +3276,10 @@ private:
 		Duration timeout)
 	{
 		auto promise = new Promise!PermissionDecision;
-		auto queue = permissionPromptQueues_.get(tid, null);
-		foreach (entry; queue)
+		auto queue = &permissionPromptQueues_.require(tid);
+		foreach (entry; (*queue)[])
 			assert(entry.prompt.toolUseId != prompt.toolUseId, "Duplicate permission prompt ID");
-		queue ~= QueuedPermissionPrompt(prompt, timeout, SysTime.init, promise);
-		permissionPromptQueues_[tid] = queue;
+		*queue ~= QueuedPermissionPrompt(prompt, timeout, SysTime.init, promise);
 		if (queue.length == 1)
 			showHead(tid);
 		return promise;
@@ -14757,7 +14759,7 @@ unittest
 	b.promptUserForPermission(tid, PermissionPrompt("tool-2", "Bash", JSONFragment(`{"cmd":"second"}`)), Duration.zero).ignoreResult();
 	b.promptUserForPermission(tid, PermissionPrompt("tool-3", "Bash", JSONFragment(`{"cmd":"third"}`)), Duration.zero).ignoreResult();
 
-	auto backing = b.permissionPromptQueues_[tid];
+	auto backing = b.permissionPromptQueues_[tid][];
 	assert(backing.length == 3 && backing[0].promise !is null && backing[2].promise !is null);
 
 	b.withdrawToolPermissionPrompt(tid, "tool-3");

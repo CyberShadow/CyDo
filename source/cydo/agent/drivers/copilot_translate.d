@@ -1,9 +1,11 @@
 module cydo.agent.drivers.copilot_translate;
 
+import core.lifetime : move;
+
 import std.algorithm : any, canFind, startsWith;
 import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import ae.utils.promise : Promise;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session : AgentSubmissionReceipt;
@@ -590,7 +592,7 @@ final class Correction
 
 struct CopilotSendLedger
 {
-	private Submission[] queued_;
+	private Vec!Submission queued_;
 	private Submission[] written;
 	private bool[string] unrepresentedRoots;
 	private Correction correction_;
@@ -657,7 +659,8 @@ struct CopilotSendLedger
 	Submission dispatchHead()
 	{
 		assert(queued_.length && !unresolvedDispatch && !correction_);
-		auto submission = popFrontClearing(queued_);
+		auto submission = queued_.front;
+		queued_.popFront();
 		submission.phase = SubmissionPhase.dispatched;
 		written ~= submission;
 		return submission;
@@ -815,14 +818,13 @@ struct CopilotSendLedger
 			if (correction.phase == CorrectionPhase.pending || correction.echoNativeId.length)
 				correction_ = null;
 		}
-		return CpClosedWrites(rejected, correction);
+		return CpClosedWrites(move(rejected), correction);
 	}
 
-	Submission[] closeQueue()
+	Vec!Submission closeQueue()
 	{
-		auto rejected = queued_;
-		queued_ = null;
-		foreach (submission; rejected)
+		auto rejected = move(queued_);
+		foreach (submission; rejected[])
 		{
 			submission.phase = SubmissionPhase.terminal;
 		}
@@ -843,13 +845,13 @@ struct CopilotSendLedger
 		correction_ = null;
 		unrepresentedRoots = null;
 		closeTurn();
-		return CpClosedWrites(rejected, correction && !correction.cancelled ? correction : null);
+		return CpClosedWrites(move(rejected), correction && !correction.cancelled ? correction : null);
 	}
 }
 
 struct CpClosedWrites
 {
-	Submission[] submissions;
+	Vec!Submission submissions;
 	Correction correction;
 }
 

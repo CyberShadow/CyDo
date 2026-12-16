@@ -1,14 +1,14 @@
 module cydo.workflow.workspace.tree_turns;
 
 import ae.utils.promise : Promise, resolve;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 
 package(cydo):
 
 /// FIFO mutual exclusion for worktree operations keyed by task tree root.
 final class TreeTurns
 {
-	private Promise!void[][int] waiting_;
+	private Vec!(Promise!void)[int] waiting_;
 
 	bool held(int rootTid)
 	{
@@ -23,7 +23,7 @@ final class TreeTurns
 			*queue ~= waiter;
 			return waiter;
 		}
-		waiting_[rootTid] = null;
+		waiting_[rootTid] = Vec!(Promise!void).init;
 		return resolve();
 	}
 
@@ -35,7 +35,8 @@ final class TreeTurns
 			waiting_.remove(rootTid);
 		else
 		{
-			auto next = popFrontClearing(*queue);
+			auto next = queue.front;
+			queue.popFront();
 			next.fulfill();
 		}
 	}

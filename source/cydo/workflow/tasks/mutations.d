@@ -2256,7 +2256,7 @@ private:
 			if (entry.boundary.kind == HistoryBoundaryKind.user && entry.firstLine < firstRemovedLine)
 				retained++;
 		if (retained < td.pendingSubmissions.length)
-			td.pendingSubmissions = td.pendingSubmissions[0 .. retained].dup;
+			td.pendingSubmissions.length = retained;
 	}
 
 	/// Preserve the history about to be undone as a completed "(pre-undo)"
@@ -5353,7 +5353,7 @@ unittest
 	task.agentName = "rewind-claude";
 	task.agentSessionId = "session";
 	task.history.reset(Watermark.atBytes(original.length));
-	task.pendingSubmissions = [PendingSubmission("keep", "first"), PendingSubmission("trim", "second")];
+	task.pendingSubmissions ~= [PendingSubmission("keep", "first"), PendingSubmission("trim", "second")];
 	auto originalLineage = task.history.lineage;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
 		task.agentSessionId, path);
@@ -5425,7 +5425,7 @@ unittest
 	assert(diagnostics.length == 0);
 	assert(task.nativeUndoState == NativeUndoState.idle && updated);
 	assert(publishedUndoStates == [NativeUndoState.inFlight, NativeUndoState.idle]);
-	assert(task.pendingSubmissions == [PendingSubmission("keep", "first")]);
+	assert(task.pendingSubmissions[] == [PendingSubmission("keep", "first")]);
 	assert(task.history.lineage > originalLineage);
 	assert(task.history.watermark == Watermark.atBytes((original ~ rewind).length));
 }

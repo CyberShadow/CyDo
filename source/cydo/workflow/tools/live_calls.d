@@ -23,7 +23,7 @@ import std.datetime : Clock;
 import std.logger : tracef;
 
 import cydo.foundation.json : toJson;
-import cydo.foundation.queue : removeAtClearing;
+import ae.utils.vec : Vec;
 import ae.utils.time.types : AbsTime;
 
 import cydo.mcp : ToolCallCancellation;
@@ -48,7 +48,7 @@ private final class SessionToolCalls
 	LiveToolCallsHost host;
 	int tid;
 	bool closed;
-	LiveToolCall[] admitted;
+	Vec!LiveToolCall admitted;
 	ulong[string] turnStarts;
 	private struct HeldEnrichment
 	{
@@ -103,7 +103,7 @@ private final class SessionToolCalls
 
 	void abandon()
 	{
-		foreach (call; admitted.dup)
+		foreach (call; admitted[].dup)
 			call.cancellation_.cancel();
 	}
 
@@ -200,7 +200,7 @@ final class LiveToolCalls
 		if (session is null || itemId.length == 0)
 			return null;
 		LiveToolCall found;
-		foreach (call; session.admitted)
+		foreach (call; session.admitted[])
 			if (call.itemId_ == itemId && !call.cancellation_.cancelled)
 			{
 				assert(found is null, "Duplicate admitted tool call ID");
@@ -217,9 +217,9 @@ final class LiveToolCalls
 		call.settled_ = true;
 		if (auto session = call.session_)
 		{
-			auto index = session.admitted.countUntil(call);
+			auto index = session.admitted[].countUntil(call);
 			assert(index >= 0);
-			removeAtClearing(session.admitted, cast(size_t) index);
+			session.admitted.remove(cast(size_t) index);
 			call.session_ = null;
 		}
 	}

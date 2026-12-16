@@ -1,4 +1,6 @@
 module cydo.agent.drivers.agy;
+import core.lifetime : move;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 import core.time : Duration, msecs, seconds;
@@ -18,7 +20,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, SerializedObject, toJson;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
@@ -867,13 +869,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	private AgyWorkerLifecycle lifecycle_;
 	private InputStateObserver inputStateObserver_;
-	private void delegate()[] opening_;
+	private Vec!(void delegate()) opening_;
 	private JSONFragment[] openingSource_;
 	private TranslatedEvent[] resumedHistoryEvents_;
 	private ReadinessQueue historyReady_;
 	private string startupFailure_;
 	private Nullable!ExecFailure execFailure_;
-	private QueuedPrompt[] pendingPrompts_;
+	private Vec!QueuedPrompt pendingPrompts_;
 
 	private void delegate() onWorkerSpawned_;
 	private void delegate(string) onNativeSessionStarted_;
@@ -1197,7 +1199,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		case AgyStep.continueOpening:
 			if (opening_.length > 0)
 			{
-				auto op = popFrontClearing(opening_);
+				auto op = opening_.front;
+				opening_.popFront();
 				op();
 			}
 			else
@@ -1217,7 +1220,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				if (lifecycle_.next(server_.boundSessionId.length > 0,
 					!server_.inputClosed, pendingPrompts_.length > 0) != AgyStep.dispatchPrompt)
 					return;
-				auto next = popFrontClearing(pendingPrompts_);
+				auto next = pendingPrompts_.front;
+				pendingPrompts_.popFront();
 				dispatchPrompt(next);
 			});
 			break;
@@ -1367,10 +1371,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	private void rejectPendingPrompts(Exception e)
 	{
-		auto queued = pendingPrompts_;
-		pendingPrompts_ = null;
+		auto queued = move(pendingPrompts_);
 		notifyInputState();
-		foreach (ref p; queued)
+		foreach (ref p; queued[])
 			p.receipt.reject(e);
 	}
 

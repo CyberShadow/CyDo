@@ -12,7 +12,7 @@ import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, expandTilde;
 import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -1418,7 +1418,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private bool killed_;
 	private bool nativeSessionStartedNotified_;
 
-	private SdkEvent[] pendingSdkEvents;
+	private Vec!SdkEvent pendingSdkEvents;
 	package(cydo) void delegate(string nonce) onAcceptedSubmissionFailed;
 	package(cydo) void delegate() onUndeliveredTurn;
 	private bool[string] matchedUserEchoIds;
@@ -1723,7 +1723,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		auto error = new SubmissionHistoryCancelled("Copilot message submission was invalidated");
 		apply(() {
 			auto cancelled = ledger.invalidate();
-			foreach (submission; cancelled.submissions)
+			foreach (submission; cancelled.submissions[])
 				submission.promise.reject(error);
 			if (cancelled.correction)
 				cancelled.correction.result.reject(error);
@@ -1769,7 +1769,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		orderlyStop_ = true;
 		apply(() {
 			closing_ = true;
-			foreach (submission; ledger.closeQueue())
+			auto rejected = ledger.closeQueue();
+			foreach (submission; rejected[])
 				submission.promise.reject(new Exception(
 					"Copilot session closed before accepting message submission"));
 		});
@@ -2018,7 +2019,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 			auto messageId = submissionIdFor(event);
 			if (messageId.length && ledger.awaitingReply(messageId))
 				return;
-			popFrontClearing(pendingSdkEvents);
+			pendingSdkEvents.popFront();
 			handleReadyEvent(event, messageId);
 		}
 	}
@@ -2195,7 +2196,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private void closeWrites(Exception sendError, Exception correctionError)
 	{
 		auto closed = ledger.close();
-		foreach (submission; closed.submissions)
+		foreach (submission; closed.submissions[])
 			submission.promise.reject(sendError);
 		if (closed.correction)
 			closed.correction.result.reject(correctionError);

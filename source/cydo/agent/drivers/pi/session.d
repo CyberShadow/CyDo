@@ -1,7 +1,9 @@
 module cydo.agent.drivers.pi.session;
 
+import core.lifetime : move;
+
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
-import cydo.foundation.queue : popBackClearing, popFrontClearing;
+import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.pi.rpc;
@@ -117,7 +119,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		Promise!AgentSubmissionReceipt receipt;
 		SessionOutput.Barrier barrier;
 	}
-	private Submission[] queued, echoes;
+	private Vec!Submission queued, echoes;
 	private Submission inFlight;
 	private enum AbortState { none, deferred, sent }
 	private AbortState abort;
@@ -578,7 +580,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private Submission[] retained()
 	{
-		return echoes.filter!(s => s.accepted && s.steering).array;
+		return echoes[].filter!(s => s.accepted && s.steering).array;
 	}
 
 	private bool finishingTurn()
@@ -603,7 +605,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			auto reply = parseReply!ClearQueueReply(record);
 			enforce(clearState == QueueClear.reported && reply.steering == before && !reply.followUp.length,
 				"Pi clear_queue reply does not match the queue before clearing");
-			assert(echoes == submissions);
+			assert(echoes[] == submissions);
 			echoes = null;
 			if (ending.begun && !finishingTurn())
 				return;
@@ -614,7 +616,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 				submission.queuePushReported = false;
 				submission.redelivery = true;
 			}
-			queued = submissions ~ queued;
+			queued = Vec!Submission(submissions, queued);
 			output.whenIdle(&sendNext);
 		});
 	}
@@ -643,7 +645,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		}
 		if (queued.length == 0)
 			return;
-		auto submission = inFlight = popFrontClearing(queued);
+		auto submission = inFlight = queued.front;
+		queued.popFront();
 		// Pi reports text pushes and removals separately from echo delivery.
 		echoes ~= submission;
 		writeRpc(submission.prompt, (record, failure) {
@@ -698,11 +701,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			enforce(!runActive, "Pi started a run while one was active");
 			enforce(echoId.length == 0 && echoes[$ - 1] is submission,
 				"Pi started a prompt while echoing another submission");
-			enforce(!echoes[0 .. $ - 1].any!(s => !s.accepted || !s.steering),
+			enforce(!echoes[][0 .. $ - 1].any!(s => !s.accepted || !s.steering),
 				"Pi started a run with an outstanding non-steering echo");
 			// If this prompt was already in flight at settlement, Pi can
 			// start it before we clear and redrive the retained steers.
-			echoes = [submission] ~ echoes[0 .. $ - 1];
+			echoes.popBack();
+			echoes = Vec!Submission(submission, echoes);
 			runActive = true;
 		}
 		else
@@ -722,7 +726,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		enforce(echoes.length > 0 && echoes[$ - 1] is submission && !submission.accepted,
 			"Pi rejected an echoed submission");
-		popBackClearing(echoes);
+		echoes.popBack();
 		if (submission.redelivery)
 			emit(AgentNoticeEvent(severity: TaskDiagnosticSeverity.error,
 				subject: "Pi refused to redeliver a queued message", body: markdownLiteral(failure.msg)), null);
@@ -813,7 +817,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		case RecordType.agent_settled:
 			enforce(runActive, "Pi settled without an active run");
 			enforce(echoId.length == 0, "Pi settled a run during a user echo");
-			enforce(!echoes.any!(s => s.accepted && !s.steering),
+			enforce(!echoes[].any!(s => s.accepted && !s.steering),
 				"Pi settled a run without echoing its prompt");
 			runActive = false;
 			// A steer after a complete assistant stop can replay as two turns.
@@ -874,7 +878,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			{
 				enforce(echoId.length > 0, "Pi ended a user echo without starting it");
 				matchEcho(record.message, raw);
-				popFrontClearing(echoes);
+				echoes.popFront();
 				echoId = null;
 				confirmFirstJournal();
 				break;
@@ -971,7 +975,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return phase == Phase.running && !ending.begun && canWrite()
 			&& !runActive && manualCompaction is null && !switchingModel && inFlight is null
 			&& abort == AbortState.none && clearing == QueueClear.none && !queued.length
-			&& !echoes.any!(s => s.accepted && s.steering);
+			&& !echoes[].any!(s => s.accepted && s.steering);
 	}
 
 	private void notifyIdleChanged(bool wasIdle)
@@ -1233,9 +1237,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		if (!ending.begin(cause))
 			return;
 		stopDefaultsProbe();
-		auto unsent = queued;
-		queued = null;
-		foreach (submission; unsent)
+		auto unsent = move(queued);
+		foreach (submission; unsent[])
 		{
 			if (!submission.redelivery)
 				submission.receipt.reject(new Exception("Pi session closed before sending the prompt"));
@@ -1332,7 +1335,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return phase == Phase.running && ending.begun && ending.cause == EndingCause.requested && !inputClosed()
 			&& !runActive && manualCompaction is null && !switchingModel && pending.length == 0
 			&& (!finishingTurn() || (clearing == QueueClear.none
-				&& !echoes.any!(s => s.accepted && s.steering) && !queued.any!(s => s.redelivery)));
+				&& !echoes[].any!(s => s.accepted && s.steering) && !queued[].any!(s => s.redelivery)));
 	}
 
 	Promise!void setModel(ModelChange change)
@@ -1440,7 +1443,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		if (phase == Phase.starting)
 			return InputState.starting;
 		return promptDispatchBlocked || queued.length || output.hasHeldOutput
-			|| (!runActive && echoes.any!(s => s.accepted && s.steering))
+			|| (!runActive && echoes[].any!(s => s.accepted && s.steering))
 			? InputState.busy : InputState.ready;
 	}
 

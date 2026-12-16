@@ -22,7 +22,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : as;
 import cydo.foundation.json : JsonParser, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
@@ -221,7 +221,7 @@ class HistoryEventPipeline
 
 	private static final class HistoryQueue
 	{
-		PendingHistory[] pending;
+		Vec!PendingHistory pending;
 		bool[WebSocketAdapter] deferredResourceReloads;
 		WebSocketAdapter[string] bufferedOrigins;
 		bool completingDriverLoad;
@@ -389,7 +389,7 @@ class HistoryEventPipeline
 		if (entry is null)
 			return false;
 		auto queue = *entry;
-		foreach (ref item; queue.pending)
+		foreach (ref item; queue.pending[])
 		{
 			if (item.deferredSender == sender
 				|| (item.reply !is null && item.reply.requester == sender))
@@ -513,7 +513,7 @@ class HistoryEventPipeline
 				else if (continuationFailure is null)
 					continuationFailure = failure;
 			}
-			popFrontClearing(queue.pending);
+			queue.pending.popFront();
 			if (next.reply !is null)
 				finishResourceReload(tid, queue, next.reply.requester);
 		}
@@ -768,7 +768,7 @@ class HistoryEventPipeline
 		auto queue = historyQueues_.get(tid, null);
 		bool[WebSocketAdapter] requesters;
 		if (queue !is null)
-			foreach (ref pending; queue.pending)
+			foreach (ref pending; queue.pending[])
 				if (pending.reply !is null)
 					requesters[pending.reply.requester] = true;
 
@@ -812,7 +812,7 @@ class HistoryEventPipeline
 	private void finishResourceReload(int tid, HistoryQueue queue, WebSocketAdapter ws)
 	{
 		if (ws !in queue.deferredResourceReloads ||
-			queue.pending.canFind!(pending => pending.reply !is null && pending.reply.requester is ws))
+			queue.pending[].canFind!(pending => pending.reply !is null && pending.reply.requester is ws))
 			return;
 		queue.deferredResourceReloads.remove(ws);
 		if (auto task = host_.getTask(tid))
@@ -862,7 +862,7 @@ class HistoryEventPipeline
 	private void publishBufferedHistory(Sequences)(int tid, TaskData* task, HistoryQueue queue, Sequences sequences)
 	{
 		HistoryReply[WebSocketAdapter] replies;
-		foreach (ref pending; queue.pending)
+		foreach (ref pending; queue.pending[])
 			if (pending.reply !is null && pending.reply.requester !in replies)
 				replies[pending.reply.requester] = pending.reply;
 		auto excluded = replies.keys;
@@ -1327,7 +1327,7 @@ class HistoryEventPipeline
 			if (scratch is null && recoverHistoryRows && !hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
 			{
 				import std.datetime : Clock;
-				foreach (submission; td.pendingSubmissions[cast(size_t) userMsgFromJsonl .. $])
+				foreach (submission; td.pendingSubmissions[][cast(size_t) userMsgFromJsonl .. $])
 				{
 					// Claude already assigned an identity before delivery.
 					auto uuid = submission.nativeUuid.length > 0
@@ -4452,7 +4452,7 @@ unittest
 	fixture.pipeline.appendUnconfirmedUserMessage(fixture.tid,
 		[ContentBlock("text", "provisional")], null, null, "nonce");
 	assert(fixture.reads.length == 1 && fixture.sent.length == 0);
-	assert(fixture.task.pendingSubmissions == [PendingSubmission("provisional")]);
+	assert(fixture.task.pendingSubmissions[] == [PendingSubmission("provisional")]);
 	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid,
 		TranslatedEvent(`{"type":"turn/stop"}`, "agent raw"));
 	fixture.reads[0].fulfill(DriverHistory(
@@ -7193,7 +7193,7 @@ unittest
 		f.task.history.reset(Watermark.driverServed());
 	});
 	f.pipeline.whenHistoryLoaded(f.tid, () { ran++; });
-	auto backing = f.pipeline.historyQueues_[f.tid].pending;
+	auto backing = f.pipeline.historyQueues_[f.tid].pending[];
 	assert(backing.length == 2 && backing[0].continuation !is null && backing[1].continuation !is null);
 
 	f.reads[0].fulfill(DriverHistory.init);

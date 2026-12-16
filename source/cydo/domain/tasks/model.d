@@ -11,6 +11,8 @@ struct ProjectRepoResolution
 
 private ProjectRepoResolution[string] projectRepoResolutionCache;
 
+import core.lifetime : move;
+
 import core.atomic : atomicOp;
 
 import std.datetime.systime : SysTime;
@@ -18,7 +20,7 @@ import std.datetime.systime : SysTime;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
-import cydo.foundation.queue : popFrontClearing, removeAtClearing, removeIfClearing;
+import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
@@ -1488,7 +1490,7 @@ final class TaskProcessQueue
 				onRejected(error);
 		}
 	}
-	private Wake[] wakes_;
+	private Vec!Wake wakes_;
 	private void delegate() onPendingChanged_;
 
 	void observePendingChanges(void delegate() callback)
@@ -1506,12 +1508,12 @@ final class TaskProcessQueue
 	@property bool deadPending() const { return pendingDead_.length > 0; }
 	@property bool alivePending() const
 	{
-		return wakes_.any!(wake => !wake.superseded);
+		return wakes_[].any!(wake => !wake.superseded);
 	}
 
 	bool userWakePending(Nullable!ulong generation = Nullable!ulong.init) const
 	{
-		return wakes_.any!(wake => wake.isLiveUserWake(generation));
+		return wakes_[].any!(wake => wake.isLiveUserWake(generation));
 	}
 
 	/// Closed input can be observed before the owner enqueues Dead.
@@ -1562,13 +1564,12 @@ final class TaskProcessQueue
 			requestDead().ignoreResult();
 			return;
 		}
-		auto pending = wakes_;
-		wakes_ = null;
-		foreach (wake; pending)
+		auto pending = move(wakes_);
+		foreach (wake; pending[])
 			++wake.ticket;
 		if (onPendingChanged_)
 			onPendingChanged_();
-		foreach (wake; pending)
+		foreach (wake; pending[])
 			wake.reject(new SessionSubmissionCancelled(wakeSupersededReason));
 	}
 
@@ -1577,7 +1578,7 @@ final class TaskProcessQueue
 	{
 		if (!userWakePending)
 			return false;
-		foreach (wake; wakes_)
+		foreach (wake; wakes_[])
 			if (!wake.reopenGeneration.isNull)
 				wake.superseded = true;
 		if (onPendingChanged_)
@@ -1590,11 +1591,10 @@ final class TaskProcessQueue
 		assert(!closed_);
 		closed_ = true;
 		const wasAlivePending = alivePending;
-		auto pending = wakes_;
-		wakes_ = null;
+		auto pending = move(wakes_);
 		if (wasAlivePending && onPendingChanged_)
 			onPendingChanged_();
-		foreach (wake; pending)
+		foreach (wake; pending[])
 		{
 			wake.refusedOnShutdown = true;
 			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
@@ -1607,7 +1607,7 @@ final class TaskProcessQueue
 		void removeHead()
 		{
 			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
-			popFrontClearing(wakes_);
+			wakes_.popFront();
 			if (onPendingChanged_ && !wake.superseded
 				&& (!alivePending || (!wake.reopenGeneration.isNull && !userWakePending(wake.reopenGeneration))))
 				onPendingChanged_();
@@ -1650,9 +1650,8 @@ final class TaskProcessQueue
 		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
 		const wasAlivePending = alivePending;
 		const hadUserWake = userWakePending;
-		auto pending = wakes_;
-		wakes_ = null;
-		foreach (wake; pending)
+		auto pending = move(wakes_);
+		foreach (wake; pending[])
 			if (wake.sessionBound || !reopen)
 			{
 				++wake.ticket;
@@ -1705,7 +1704,7 @@ final class TaskProcessQueue
 		const wasAlivePending = alivePending;
 		pendingDead_[request] = true;
 		if (supersedes && wasAlivePending)
-			foreach (wake; wakes_)
+			foreach (wake; wakes_[])
 				wake.superseded = true;
 		if ((pendingDead_.length == 1 || wasAlivePending != alivePending) && onPendingChanged_)
 			onPendingChanged_();
@@ -1913,7 +1912,7 @@ unittest
 	auto queue = new TaskProcessQueue(state => spawn);
 	queue.requestAlive(() => resolve()).ignoreResult();
 	queue.requestAlive(() => resolve()).ignoreResult();
-	auto backing = queue.wakes_;
+	auto backing = queue.wakes_[];
 	assert(backing.length == 2 && backing[0] !is null && backing[1] !is null);
 
 	spawn.fulfill(ProcessState.Alive);
@@ -2897,7 +2896,7 @@ struct TaskData
 
 	void clearCopilotBrowserSubmissions()
 	{
-		removeIfClearing!(entry => entry.browserCorrelation.length != 0)(pendingSubmissions);
+		pendingSubmissions.remove((PendingSubmission entry) => entry.browserCorrelation.length != 0);
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
@@ -2996,10 +2995,10 @@ struct TaskData
 
 		assert(uuid in nativeSubmissions, "withdrawn native submission must be reserved");
 		cancelUnobservedNativeSubmission(uuid, generation);
-		auto index = pendingSubmissions.countUntil!(entry => entry.nativeUuid == uuid);
+		auto index = pendingSubmissions[].countUntil!(entry => entry.nativeUuid == uuid);
 		// Acceptance may still be pending when the CLI confirms withdrawal.
 		if (index >= 0)
-			removeAtClearing(pendingSubmissions, cast(size_t) index);
+			pendingSubmissions.remove(cast(size_t) index);
 	}
 
 	NativeSubmissionObservation observeNativeStdout(string uuid, ulong generation)
@@ -3100,9 +3099,11 @@ struct TaskData
 		import std.algorithm : countUntil;
 
 		assert(correlationId.length);
-		auto index = pendingSubmissions.countUntil!(entry => entry.browserCorrelation == correlationId);
+		auto index = pendingSubmissions[].countUntil!(entry => entry.browserCorrelation == correlationId);
 		assert(index >= 0, "Copilot receipt has no pending submission");
-		return removeAtClearing(pendingSubmissions, cast(size_t) index);
+		auto submission = pendingSubmissions[cast(size_t) index];
+		pendingSubmissions.remove(cast(size_t) index);
+		return submission;
 	}
 
 	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)
@@ -3187,7 +3188,7 @@ struct TaskData
 
 	/// Accepted prompts for file-backed replay recovery and pre-echo Copilot
 	/// browser receipts for draft recovery.
-	PendingSubmission[] pendingSubmissions;
+	Vec!PendingSubmission pendingSubmissions;
 	string error;  // last stderr text on non-zero exit; cleared on restart
 }
 

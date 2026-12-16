@@ -1,7 +1,7 @@
 module cydo.agent.session_output;
 
 import ae.net.asockets : onNextTick, socketManager;
-import cydo.foundation.queue : popFrontClearing;
+import ae.utils.vec : Vec;
 import cydo.protocol : TranslatedEvent;
 
 /// Publish in native order, holding the stream until submission acceptance.
@@ -30,7 +30,7 @@ package(cydo.agent) final class SessionOutput
 	}
 
 	private void delegate(TranslatedEvent) sink_;
-	private Entry[] held;
+	private Vec!Entry held;
 	private bool flushing_;
 	private void delegate() idleAction_;
 	void delegate() onHoldChanged;
@@ -123,7 +123,7 @@ package(cydo.agent) final class SessionOutput
 				auto entry = held[0];
 				if (entry.barrier && !entry.barrier.committed)
 					return;
-				popFrontClearing(held);
+				held.popFront();
 				if (entry.action)
 					entry.action();
 				else if (sink_)
