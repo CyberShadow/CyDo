@@ -425,7 +425,9 @@ unittest
 	assert(researchDesk.task_type == "research_console");
 	assert(researchDesk.prompt_template == "prompts/blank.md");
 
+	import dyaml.node : NodeID;
 	string[] audiences;
+	bool sawAudienceList = false;
 	foreach (example; [yaml] ~ examples.snippets)
 	{
 		auto sample = loadYamlString(example, "task-types example.yaml");
@@ -433,10 +435,22 @@ unittest
 			continue;
 		foreach (Node name, Node singleton; sample["singletons"])
 			if (nodeKeys(singleton).canFind("offered_to"))
-				audiences ~= singleton["offered_to"].as!string;
+			{
+				auto offered = singleton["offered_to"];
+				if (offered.nodeID == NodeID.sequence)
+				{
+					sawAudienceList = true;
+					assert(offered.length > 0);
+					foreach (Node item; offered)
+						assert(item.nodeID == NodeID.scalar && item.as!string.length > 0);
+				}
+				else
+					audiences ~= offered.as!string;
+			}
 	}
+	assert(sawAudienceList);
 	import std.algorithm : uniq;
-	assertEnum!SingletonAudience(audiences.sort.uniq.array);
+	assert(audiences.sort.uniq.array == ["all", "interactive"]);
 	string[] outputs;
 	foreach (task; parsed.task_types)
 		foreach (output; task.output_type)

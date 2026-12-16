@@ -748,15 +748,23 @@ task_types: {}
 
 ## offered_to
 ## Purpose: Chooses which sessions may request the singleton.
-## Type: Audience string.
+## Type: Audience string or list of task type names.
 ## Default: interactive.
-## Accepted values: interactive, all.
+## Accepted values: interactive, all, or a non-empty list of task type names.
 ## Notes: interactive includes types started by user or system entry points
 ##   and types reachable from them through named keep-context transitions.
-##   all also includes autonomous types. Both exclude the target type.
+##   all also includes autonomous types. A list offers the singleton exactly
+##   to those types, interactive or autonomous; listed names must be known
+##   types other than the singleton's own. An overlay value replaces the
+##   inherited one; lists are not merged, and an empty offered_to: inherits
+##   the previous audience.
 # singletons:
 #   research_desk:
 #     offered_to: all
+
+# singletons:
+#   research_desk:
+#     offered_to: [coordinator]
 
 ## description
 ## Purpose: Tells callers what to send and what the answer means.

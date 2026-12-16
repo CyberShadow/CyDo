@@ -272,6 +272,26 @@ unittest
 	assert(!description.canFind("Report the resulting commit."));
 	assert(!description.canFind("Report actionable findings."));
 	assert(countCodePoints(description) < mcpToolDescriptionMaxChars);
+
+	// List audience includes listed autonomous type and excludes unlisted type.
+	TaskTypeDef unlisted;
+	unlisted.name = "unlisted";
+	auto listTypes = [task, unlisted];
+	auto listSingletons = [
+		SingletonDef("desk", "desk_role", "", "",
+			SingletonAudience(SingletonAudience.Kind.types, ["isolated"]),
+			"Help listed types."),
+	];
+	auto listedSummary = formatCompactSingletonToolSummary(
+		singletonsOfferedTo(listTypes, [], listSingletons, "isolated"));
+	auto listedTools = buildRenderedCydoToolsList(listTypes, [], "isolated", listedSummary).tools;
+	auto listedReq = listedTools.filter!(tool => tool.name == "Request").array;
+	assert(listedReq.length == 1 && listedReq[0].description.canFind("- desk: Help listed types."));
+
+	auto unlistedSummary = formatCompactSingletonToolSummary(
+		singletonsOfferedTo(listTypes, [], listSingletons, "unlisted"));
+	auto unlistedTools = buildRenderedCydoToolsList(listTypes, [], "unlisted", unlistedSummary).tools;
+	assert(!unlistedTools.canFind!(tool => tool.name == "Request"));
 }
 
 unittest

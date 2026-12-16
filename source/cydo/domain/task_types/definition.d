@@ -15,6 +15,7 @@ version (unittest) import std.path : buildPath;
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import configy.attributes : Key, Name, Optional, SetInfo;
+import configy.read : ConfigParser;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
@@ -203,10 +204,59 @@ struct TaskTypesFile
 	@Optional @Key("name") SingletonDef[] singletons;
 }
 
-enum SingletonAudience : string
+struct SingletonAudience
 {
-	interactive = "interactive",
-	all = "all",
+	enum Kind { interactive, all, types }
+	Kind kind;
+	string[] types; /// Non-empty exactly when kind == Kind.types.
+
+	enum interactive = SingletonAudience(Kind.interactive);
+	enum all = SingletonAudience(Kind.all);
+
+	static SingletonAudience fromYAML(scope ConfigParser!SingletonAudience parser)
+	{
+		import dyaml.node : NodeID;
+
+		enum invalidMessage = "expected `interactive`, `all`, or a list of task type names";
+		switch (parser.node.nodeID)
+		{
+			case NodeID.scalar:
+				auto value = parser.parseAs!string;
+				if (value == "interactive")
+					return interactive;
+				if (value == "all")
+					return all;
+				throw new Exception(invalidMessage);
+			case NodeID.sequence:
+				auto list = parser.parseAs!(string[]);
+				if (list.length == 0)
+					throw new Exception("offered_to list cannot be empty (use `task_type: \"\"` to disable)");
+				bool[string] seen;
+				foreach (item; list)
+				{
+					if (item in seen)
+						throw new Exception(format("duplicate task type '%s' in offered_to", item));
+					seen[item] = true;
+				}
+				return SingletonAudience(Kind.types, list);
+			default:
+				throw new Exception(invalidMessage);
+		}
+	}
+
+	/// Whether a caller of `typeName` (interactive or not) is in the audience.
+	bool admits(string typeName, bool callerInteractive) const
+	{
+		final switch (kind)
+		{
+			case Kind.interactive:
+				return callerInteractive;
+			case Kind.all:
+				return true;
+			case Kind.types:
+				return types.canFind(typeName);
+		}
+	}
 }
 
 struct SingletonDef
@@ -423,7 +473,7 @@ SingletonDef[] singletonsOfferedTo(TaskTypeDef[] types, UserEntryPointDef[] entr
 {
 	auto interactive = isInteractive(types, entryPoints, typeName);
 	return singletons.filter!(s => s.task_type != typeName
-		&& (s.offered_to == SingletonAudience.all || interactive)).array;
+		&& s.offered_to.admits(typeName, interactive)).array;
 }
 
 unittest
@@ -460,6 +510,23 @@ unittest
 		"integrator") == [interactiveOnly]);
 	assert(singletonsOfferedTo(types, entryPoints, [interactiveIntegrator, interactiveOnly],
 		"reviewer") == [interactiveIntegrator]);
+
+	TaskTypeDef autonomousA;
+	autonomousA.name = "autonomousA";
+	TaskTypeDef interactiveB;
+	interactiveB.name = "interactiveB";
+	TaskTypeDef unlistedAuto;
+	unlistedAuto.name = "unlistedAuto";
+	auto listTypes = types ~ [autonomousA, interactiveB, unlistedAuto];
+	auto listEntryPoints = entryPoints ~ [UserEntryPointDef("b", "interactiveB")];
+	auto listSingleton = SingletonDef("desk", "reviewer", "", "",
+		SingletonAudience(SingletonAudience.Kind.types, ["autonomousA", "interactiveB"]));
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "autonomousA") == [listSingleton]);
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "interactiveB") == [listSingleton]);
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "conversation").length == 0);
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "unlistedAuto").length == 0);
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "integrator").length == 0);
+	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "reviewer").length == 0);
 }
 
 string formatCompactSingletonToolSummary(SingletonDef[] singletons)
@@ -622,6 +689,19 @@ package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths)
 				continue;
 			enforce(result.task_types.byName(singleton.task_type) !is null,
 				atYamlNode(target, "singletons: '" ~ singleton.name ~ "' has unknown task type '" ~ singleton.task_type ~ "'"));
+			if (singleton.offered_to.kind == SingletonAudience.Kind.types)
+			{
+				auto offeredNode = root["singletons"][singleton.name]["offered_to"];
+				foreach (offeredType; singleton.offered_to.types)
+				{
+					enforce(result.task_types.byName(offeredType) !is null,
+						atYamlNode(offeredNode, format("singletons: '%s' offered_to names unknown task type '%s'",
+							singleton.name, offeredType)));
+					enforce(offeredType != singleton.task_type,
+						atYamlNode(offeredNode, format("singletons: '%s' offered_to lists its own task type '%s'",
+							singleton.name, offeredType)));
+				}
+			}
 			UserEntryPointDef ep;
 			ep.name = singleton.name;
 			ep.task_type = singleton.task_type;
@@ -810,6 +890,116 @@ unittest // A mapping overlay fills in a null base definition.
 	]);
 	auto sample = config.types.byName("sample");
 	assert(sample !is null && sample.icon == "overlay");
+}
+
+unittest // Singleton offered_to parses scalar and list forms and validates listed type names.
+{
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "singleton-offered-to.yaml");
+
+	// Valid list, scalar, and omitted forms.
+	write(path,
+		"task_types:\n  a: {}\n  b: {}\n  desk_role: {}\n"
+		~ "singletons:\n"
+		~ "  listed:\n    task_type: desk_role\n    prompt_template: p.md\n    title: Listed\n    offered_to: [a, b]\n"
+		~ "  inter:\n    task_type: desk_role\n    prompt_template: p.md\n    title: Inter\n    offered_to: interactive\n"
+		~ "  every:\n    task_type: desk_role\n    prompt_template: p.md\n    title: Every\n    offered_to: all\n"
+		~ "  omitted:\n    task_type: desk_role\n    prompt_template: p.md\n    title: Omitted\n");
+	auto config = loadTaskTypes(path);
+	auto listed = config.singletons.byName("listed");
+	assert(listed !is null && listed.offered_to.kind == SingletonAudience.Kind.types
+		&& listed.offered_to.types == ["a", "b"]);
+	assert(config.singletons.byName("inter").offered_to == SingletonAudience.interactive);
+	assert(config.singletons.byName("every").offered_to == SingletonAudience.all);
+	assert(config.singletons.byName("omitted").offered_to == SingletonAudience.interactive);
+
+	// Invalid shapes, empty list, duplicate entries.
+	foreach (offered; ["bogus", "{x: 1}", "[]", "[a, a]"])
+	{
+		write(path,
+			"task_types:\n  a: {}\n  desk_role: {}\n"
+			~ "singletons:\n  s:\n    task_type: desk_role\n    prompt_template: p.md\n"
+			~ "    title: S\n    offered_to: " ~ offered ~ "\n");
+		auto err = collectException!ConfigFileException(loadTaskTypes(path));
+		assert(err !is null, offered);
+		assert(err.msg.canFind(path ~ "(8:"), err.msg);
+	}
+
+	// Unknown type name in offered_to list.
+	write(path,
+		"task_types:\n  a: {}\n  desk_role: {}\n"
+		~ "singletons:\n  s:\n    task_type: desk_role\n    prompt_template: p.md\n"
+		~ "    title: S\n    offered_to: [a, ghost]\n");
+	auto unknownErr = collectException!ConfigFileException(loadTaskTypes(path));
+	assert(unknownErr !is null
+		&& unknownErr.msg.canFind("singletons: 's' offered_to names unknown task type 'ghost'")
+		&& unknownErr.msg.canFind(path ~ ":9"), unknownErr.msg);
+
+	// Own task_type in offered_to list.
+	write(path,
+		"task_types:\n  a: {}\n  desk_role: {}\n"
+		~ "singletons:\n  s:\n    task_type: desk_role\n    prompt_template: p.md\n"
+		~ "    title: S\n    offered_to: [a, desk_role]\n");
+	auto ownErr = collectException!ConfigFileException(loadTaskTypes(path));
+	assert(ownErr !is null
+		&& ownErr.msg.canFind("singletons: 's' offered_to lists its own task type 'desk_role'")
+		&& ownErr.msg.canFind(path ~ ":9"), ownErr.msg);
+
+	// Type disabled via enabled: false is rejected as unknown.
+	write(path,
+		"task_types:\n  a:\n    enabled: false\n  desk_role: {}\n"
+		~ "singletons:\n  s:\n    task_type: desk_role\n    prompt_template: p.md\n"
+		~ "    title: S\n    offered_to: [a]\n");
+	auto disabledErr = collectException!ConfigFileException(loadTaskTypes(path));
+	assert(disabledErr !is null
+		&& disabledErr.msg.canFind("singletons: 's' offered_to names unknown task type 'a'"), disabledErr.msg);
+
+	// Disabled singleton skips offered_to name validation.
+	write(path,
+		"task_types:\n  desk_role: {}\n"
+		~ "singletons:\n  s:\n    task_type: \"\"\n    prompt_template: p.md\n"
+		~ "    title: S\n    offered_to: [ghost]\n");
+	auto disabledSingleton = loadTaskTypes(path);
+	assert(disabledSingleton.singletons.length == 0);
+}
+
+unittest // Overlay offered_to replaces inherited scalar or list without concatenating.
+{
+	enum types = "task_types:\n  x: {}\n  y: {}\n  z: {}\n  desk_role: {}\n";
+	auto makeLayer(string name, string offeredLine)
+	{
+		return TaskTypeLayerSource(name,
+			types ~ "singletons:\n  s:\n    task_type: desk_role\n    prompt_template: p.md\n    title: S\n"
+			~ offeredLine);
+	}
+
+	auto interToList = composeTaskTypeLayers([
+		makeLayer("base.yaml", "    offered_to: interactive\n"),
+		TaskTypeLayerSource("overlay.yaml", "singletons:\n  s:\n    offered_to: [x]\n"),
+	]);
+	assert(interToList.singletons.byName("s").offered_to == SingletonAudience(SingletonAudience.Kind.types, ["x"]));
+
+	auto listToList = composeTaskTypeLayers([
+		makeLayer("base.yaml", "    offered_to: [x, y]\n"),
+		TaskTypeLayerSource("overlay.yaml", "singletons:\n  s:\n    offered_to: [z]\n"),
+	]);
+	assert(listToList.singletons.byName("s").offered_to == SingletonAudience(SingletonAudience.Kind.types, ["z"]));
+
+	auto listToAll = composeTaskTypeLayers([
+		makeLayer("base.yaml", "    offered_to: [x]\n"),
+		TaskTypeLayerSource("overlay.yaml", "singletons:\n  s:\n    offered_to: all\n"),
+	]);
+	assert(listToAll.singletons.byName("s").offered_to == SingletonAudience.all);
+
+	auto listToNull = composeTaskTypeLayers([
+		makeLayer("base.yaml", "    offered_to: [x]\n"),
+		TaskTypeLayerSource("overlay.yaml", "singletons:\n  s:\n    offered_to:\n"),
+	]);
+	assert(listToNull.singletons.byName("s").offered_to == SingletonAudience(SingletonAudience.Kind.types, ["x"]));
 }
 
 unittest // An absent layer is skipped while an existing dangling link is unreadable.
@@ -2973,6 +3163,23 @@ private enum string createSubTasksPolicy =
 	~ "work by default; review or independently verify them when the workflow, uncertainty, "
 	~ "or risk warrants it.\n\n";
 
+private string audienceNote(ref const SingletonDef singleton, const TaskTypeDef* def)
+{
+	final switch (singleton.offered_to.kind)
+	{
+		case SingletonAudience.Kind.all:
+			return "";
+		case SingletonAudience.Kind.interactive:
+			return " Your sub-tasks cannot send to it.";
+		case SingletonAudience.Kind.types:
+			if (def !is null)
+				foreach (ref edge; def.creatable_tasks)
+					if (singleton.offered_to.types.canFind(edge.resolvedType))
+						return "";
+			return " Your sub-tasks cannot send to it.";
+	}
+}
+
 /// Build the full task/mode/handoff guidance injected into session instructions.
 string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
 	SingletonDef[] singletons = null)
@@ -3000,10 +3207,8 @@ string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
 		result ~= "## Singletons\n\n";
 		foreach (ref singleton; singletons)
 		{
-			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.description.strip;
-			if (singleton.offered_to == SingletonAudience.interactive)
-				result ~= " Your sub-tasks cannot send to it.";
-			result ~= "\n\n";
+			result ~= "### " ~ singleton.name ~ "\n\n" ~ singleton.description.strip
+				~ audienceNote(singleton, def) ~ "\n\n";
 		}
 	}
 
@@ -3239,6 +3444,44 @@ unittest
 	assert(!continuationGuidance.canFind("## Handoffs"), continuationGuidance);
 
 	assert(formatGeneratedTaskGuidance(types, "no-outgoing") == "");
+}
+
+unittest // formatGeneratedTaskGuidance appends the sub-task note based on audience and creatable targets.
+{
+	TaskTypeDef childListed;
+	childListed.name = "child_listed";
+	TaskTypeDef childUnlisted;
+	childUnlisted.name = "child_unlisted";
+
+	TaskTypeDef callerWithListedChild;
+	callerWithListedChild.name = "caller_listed";
+	callerWithListedChild.creatable_tasks = [CreatableTaskDef("sub", "child_listed")];
+
+	TaskTypeDef callerWithUnlistedChild;
+	callerWithUnlistedChild.name = "caller_unlisted";
+	callerWithUnlistedChild.creatable_tasks = [CreatableTaskDef("sub", "child_unlisted")];
+
+	auto types = [callerWithListedChild, callerWithUnlistedChild, childListed, childUnlisted];
+	auto listSingleton = SingletonDef("desk", "role", "", "",
+		SingletonAudience(SingletonAudience.Kind.types, ["caller_listed", "caller_unlisted", "child_listed"]),
+		"Help with desk tasks.");
+	auto interactiveSingleton = SingletonDef("inter", "role", "", "",
+		SingletonAudience.interactive, "Interactive only.");
+	auto allSingleton = SingletonDef("every", "role", "", "",
+		SingletonAudience.all, "Everyone.");
+
+	auto gListed = formatGeneratedTaskGuidance(types, "caller_listed", [listSingleton]);
+	assert(gListed.canFind("Help with desk tasks.\n"), gListed);
+	assert(!gListed.canFind("Your sub-tasks cannot send to it."), gListed);
+
+	auto gUnlisted = formatGeneratedTaskGuidance(types, "caller_unlisted", [listSingleton]);
+	assert(gUnlisted.canFind("Help with desk tasks. Your sub-tasks cannot send to it.\n"), gUnlisted);
+
+	auto gInter = formatGeneratedTaskGuidance(types, "caller_listed", [interactiveSingleton]);
+	assert(gInter.canFind("Interactive only. Your sub-tasks cannot send to it.\n"), gInter);
+
+	auto gAll = formatGeneratedTaskGuidance(types, "caller_listed", [allSingleton]);
+	assert(gAll.canFind("Everyone.\n") && !gAll.canFind("Your sub-tasks cannot send to it."), gAll);
 }
 
 unittest

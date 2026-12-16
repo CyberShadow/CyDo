@@ -271,11 +271,14 @@ sidebar. The description tells callers what to send and what its answer means.
 A project overlay can disable a singleton by setting its `task_type` to `""`.
 
 By default, `offered_to: interactive` gives interactive sessions access.
-`offered_to: all` includes sub-tasks as well. A session can request other
-singletons, and its own type is excluded. Singleton types are interactive and
-keep their sessions open. CyDo starts them through system entry points that
-are hidden on the new-task page. CyDo does not flag a singleton for attention
-when its turn ends.
+`offered_to: all` includes sub-tasks as well. You can also pass a non-empty
+list of task type names (for example `offered_to: [plan_mode, oversee]`) to
+offer the singleton only to those types, whether interactive or autonomous.
+An overlay value replaces the inherited `offered_to` outright; lists are not
+merged, and an empty `offered_to:` inherits the previous audience. A session can request other singletons, and its own type is excluded.
+Singleton types are interactive and keep their sessions open. CyDo starts them
+through system entry points that are hidden on the new-task page. CyDo does
+not flag a singleton for attention when its turn ends.
 After a restart, an idle singleton with no work to recover stays stopped
 until its next request resumes the same session.
 

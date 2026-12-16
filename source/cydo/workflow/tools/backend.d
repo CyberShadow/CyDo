@@ -5775,6 +5775,30 @@ unittest
 		assert(call.events.length == 0);
 	}
 
+	// List audience: unlisted interactive caller is refused; listed autonomous caller succeeds.
+	{
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.taskTypes ~= TaskTypeDef(name: "listed");
+		f.entryPointsByProject[f.tasks[1].projectPath] = [UserEntryPointDef("start", "parent")];
+		f.singletons = [
+			SingletonDef("integrator", "child", "", "", SingletonAudience(SingletonAudience.Kind.types, ["listed"])),
+		];
+		auto b = f.makeBackend();
+		McpResult refused;
+		b.handleRequest("1", new RecordingEnricher, "integrator", "help", new ToolCallCancellation).then((McpResult r) {
+			refused = r;
+		}).ignoreResult();
+		drainNextTicks();
+		assert(refused.isError && refused.text == "Singleton 'integrator' is unavailable. Valid targets: (none)", refused.text);
+		assert(f.singletonForTaskCalls == 0);
+
+		f.tasks[1].taskType = "listed";
+		b.handleRequest("1", new RecordingEnricher, "integrator", "help", new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		assert(f.singletonForTaskCalls == 1);
+	}
+
 	// A Request keeps its own enrichment destination across singleton startup.
 	{
 		auto batchScratch = TestDir("bi");
