@@ -42,17 +42,10 @@ harnessTest(
       return true;
     });
 
-    await client.waitFor("reply to the in-flight submission", () => {
-      const rejection = client.frames.find(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "cydo/submission_rejected" &&
-          frame.correlation_id === nonce,
-      );
-      assert.equal(rejection, undefined, JSON.stringify(rejection));
-      return assistantText(view, "after-exit")
+    await client.waitFor("reply to the in-flight submission", () =>
+      assistantText(view, "after-exit")
         .count()
-        .then((count) => count > 0);
-    });
+        .then((count) => count > 0),
+    );
   },
 );

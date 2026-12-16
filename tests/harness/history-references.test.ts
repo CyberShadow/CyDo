@@ -268,9 +268,9 @@ harnessTest(
     try {
       await other.waitForTaskList();
       const rejectedText = "Unsubscribed message must never be stored";
-      other.sendMessage(tid, rejectedText);
-      const nonce = other.sentFrames.at(-1)?.correlation_id;
-      assert.equal(typeof nonce, "string");
+      const nonce = other.sendMessage(tid, rejectedText, [], {
+        expectRejection: true,
+      });
       const rejection = await other.waitForOne("unsubscribed rejection", () =>
         taskWireFrames(other, tid).filter(
           (frame) =>

@@ -69,7 +69,9 @@ workspaces:
     const before = readGeminiRequests().length;
 
     const tid = await client.createTask(agentType);
-    client.sendMessage(tid, "This task requires Google account sign-in");
+    client.sendMessage(tid, "This task requires Google account sign-in", [], {
+      expectRejection: true,
+    });
     const reason = agent.unavailable_reason;
     await client.waitFor("task diagnostic carries the catalog reason", () =>
       client.frames.some(
@@ -112,7 +114,9 @@ harnessTest(
       await client.reconnect();
 
       const tid = await client.createTask(agentType);
-      client.sendMessage(tid, "This task needs a Google account");
+      client.sendMessage(tid, "This task needs a Google account", [], {
+        expectRejection: true,
+      });
       const instruction =
         "Sign in to Antigravity with a Google account by running `agy acp --login` in a terminal, then retry.";
       const nativeError =

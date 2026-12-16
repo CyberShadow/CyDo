@@ -236,6 +236,8 @@ harnessTest(
           const nonce = client.sendMessage(
             tid,
             "Please reply with fenced-browser-marker",
+            [],
+            { expectRejection: true },
           );
           const joined = beginResume(client, tid);
           if (stop === "task Kill") client.killTask(tid, "task");

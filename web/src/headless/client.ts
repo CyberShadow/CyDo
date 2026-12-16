@@ -68,6 +68,7 @@ export class HarnessClient {
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
+  private readonly sentMessageNonces = new Set<string>();
   private readonly heldHistoryReloads = new Map<number, boolean>();
   private readonly atomicCreates = new Set<string>();
   private readonly createdTasks = new Map<
@@ -182,6 +183,14 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
+    if (
+      msg.type === "cydo/submission_rejected" &&
+      this.sentMessageNonces.has(msg.correlation_id)
+    ) {
+      throw new Error(
+        `Submission ${msg.correlation_id} for task ${msg.tid} rejected (${msg.kind}): ${msg.reason}`,
+      );
+    }
     this.historyRequests.receive(msg);
     const historyTid =
       msg.type === "task_history_end" ||
@@ -483,8 +492,14 @@ export class HarnessClient {
     return { error: result.error };
   }
 
-  sendMessage(tid: number, text: string, attachments: ContentBlock[] = []) {
+  sendMessage(
+    tid: number,
+    text: string,
+    attachments: ContentBlock[] = [],
+    options: { expectRejection?: boolean } = {},
+  ) {
     const correlation_id = crypto.randomUUID();
+    if (!options.expectRejection) this.sentMessageNonces.add(correlation_id);
     this.send({
       type: "message",
       tid,

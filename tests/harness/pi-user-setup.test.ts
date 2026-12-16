@@ -198,7 +198,9 @@ harnessTest(
         () => existsSync(started) && client.tasks.get(tid)?.turnWorking === true
       );
       const cursor = client.frames.length;
-      const correlation = client.sendMessage(tid, skillCommand);
+      const correlation = client.sendMessage(tid, skillCommand, [], {
+        expectRejection: true,
+      });
       await client.waitFor("rewritten steer is rejected", () =>
         client.rawFrames.some((raw) => {
           const frame = raw as { type?: string; correlation_id?: string };

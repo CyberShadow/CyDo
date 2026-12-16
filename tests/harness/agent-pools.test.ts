@@ -455,7 +455,9 @@ harnessTest(
       [poolDraft, "rr"],
       [agentDraft, "removable"],
     ] as const) {
-      client.sendMessage(tid, "This draft needs a configured agent");
+      client.sendMessage(tid, "This draft needs a configured agent", [], {
+        expectRejection: true,
+      });
       await client.waitFor("draft launch failure", () => {
         const task = client.tasks.get(tid);
         return (
@@ -566,7 +568,9 @@ harnessTest(
       fresh.close();
     }
 
-    client.sendMessage(tid, "Resume this Codex task");
+    client.sendMessage(tid, "Resume this Codex task", [], {
+      expectRejection: true,
+    });
     await client.waitFor("task refuses the replacement pool", () => {
       const task = client.tasks.get(tid);
       return (
@@ -578,7 +582,9 @@ harnessTest(
     });
     const liveStatus = client.tasks.get(liveTid)?.status;
     const since = client.rawFrames.length;
-    client.sendMessage(liveTid, "Try to use the old agent while it is live");
+    client.sendMessage(liveTid, "Try to use the old agent while it is live", [], {
+      expectRejection: true,
+    });
     await client.waitFor("live task refuses the replacement pool", () =>
       client.rawFrames.slice(since).some((raw) => {
         const frame = raw as { type?: string; tid?: number; reason?: string };
