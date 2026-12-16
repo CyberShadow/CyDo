@@ -5737,6 +5737,22 @@ a.task-link:hover,
   margin-left: auto;
 }
 
+@media (width > 520px) {
+  .tool-header:has(> .task-link-chip):has(> .btn-background) {
+    justify-content: flex-end;
+  }
+
+  .tool-header:has(> .btn-background)
+    > :not(.task-link-chip):has(+ .task-link-chip) {
+    margin-right: auto;
+  }
+
+  .tool-header:has(> .btn-background) > .task-link-chip,
+  .tool-header > .task-link-chip ~ .btn-background {
+    margin-left: 0;
+  }
+}
+
 .tool-header:has(> .task-link-chip) {
   flex-wrap: wrap;
 }
