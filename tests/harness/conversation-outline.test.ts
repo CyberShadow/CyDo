@@ -69,10 +69,10 @@ harnessTest(
   },
 );
 
-// Pi and agy do not support conversation undo.
+// Pi, Antigravity, and OpenCode do not support conversation undo.
 harnessTest(
   "overview drops the undone turn after replay",
-  { except: ["pi", "agy"], because: "Pi and agy do not support conversation undo" },
+  { except: ["pi", "agy", "opencode"], because: "Pi, Antigravity, and OpenCode do not support conversation undo" },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, prompt("outline-kept"));
     await waitForReply(client, tid, "outline-kept");

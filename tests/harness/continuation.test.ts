@@ -545,7 +545,8 @@ harnessTest(
       return;
     }
 
-    if (agentType === "agy") return;
+    // Antigravity and OpenCode serve history through their native servers.
+    if (agentType === "agy" || agentType === "opencode") return;
 
     const history = readHistoryFile(historyPathForTask(tid));
     if (agentType === "copilot") {
@@ -641,7 +642,8 @@ harnessTest(
       assert.ok(source?.threadId);
       assert.ok(successor?.threadId);
       assert.notEqual(successor.threadId, source.threadId);
-    } else if (agentType === "agy" || agentType === "copilot") {
+    // OpenCode serves history through its native server.
+    } else if (agentType === "agy" || agentType === "opencode" || agentType === "copilot") {
       const source = lookupTaskSession(sourceTid);
       const successor = lookupTaskSession(successorTid);
       assert.ok(source.sessionId);

@@ -29,6 +29,10 @@ interface AnthropicRequest {
   priorUserTextBlocks: string[];
   systemText: string[];
   tools: { name: string }[];
+  messages: {
+    role: string;
+    content: string | { type: string; text?: string }[];
+  }[];
 }
 
 function capturedRequest(
@@ -46,11 +50,11 @@ function capturedRequest(
   return request;
 }
 
-// Claude and Pi can change their advertised tool set when resuming a session.
+// Claude, Pi, and OpenCode can change their advertised tool set when resuming a session.
 harnessTest(
   "resumes a stopped task with the new type and its existing conversation",
   {
-    only: ["claude", "pi"],
+    only: ["claude", "pi", "opencode"],
     because:
       "Uses the Anthropic capture to verify the changed tool set on resume",
   },
@@ -117,7 +121,31 @@ harnessTest(
     assert.ok(!resumed.tools.some((tool) => tool.name === switchMode));
     const roleMarker = "CYDO_TEST_SYSTEM_PROMPT_MARKER";
     assert.ok(!first.systemText.join("\n").includes(roleMarker));
-    assert.ok(resumed.systemText.join("\n").includes(roleMarker));
+    if (agentType === "opencode") {
+      // OpenCode sends changed instructions on resume in a user-role
+      // <system-update> block instead of putting them in the system field.
+      const userText = (request: AnthropicRequest) =>
+        request.messages
+          .filter(({ role }) => role === "user")
+          .flatMap(({ content }) =>
+            typeof content === "string"
+              ? [content]
+              : content.flatMap(({ type, text }) =>
+                  type === "text" && text !== undefined ? [text] : [],
+                ),
+          );
+      assert.ok(!userText(first).some((text) => text.includes(roleMarker)));
+      assert.ok(
+        userText(resumed).some(
+          (text) =>
+            text.startsWith("<system-update>") &&
+            text.includes("New instructions apply from:") &&
+            text.includes(roleMarker),
+        ),
+      );
+    } else {
+      assert.ok(resumed.systemText.join("\n").includes(roleMarker));
+    }
   },
 );
 

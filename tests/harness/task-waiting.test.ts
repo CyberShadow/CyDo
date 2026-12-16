@@ -450,13 +450,13 @@ harnessTest(
   },
 );
 
-// Antigravity MCP calls carry no item ID, so a call cannot be addressed.
+// Antigravity and OpenCode MCP calls carry no item ID, so a call cannot be addressed.
 harnessTest(
   "Backgrounding a blocked Task delivers child results after the turn",
   {
-    except: ["agy"],
+    except: ["agy", "opencode"],
     because:
-      "Antigravity MCP calls carry no item ID, so a call cannot be addressed.",
+      "Antigravity and OpenCode MCP calls carry no item ID, so a call cannot be addressed.",
   },
   async ({ client, agentType, backend }) => {
     const gate = join(backend.wsDir, `held-question-${randomUUID()}`);

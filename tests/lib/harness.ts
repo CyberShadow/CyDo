@@ -58,6 +58,21 @@ export function harnessTest(title: string, options: Options, body: Body) {
   tests.push({ title, options, body });
 }
 
+export function sendDirectMessage(
+  client: HarnessClient,
+  tid: number,
+  text: string,
+) {
+  const correlation_id = crypto.randomUUID();
+  client.send({
+    type: "message",
+    tid,
+    content: [{ type: "text", text }],
+    correlation_id,
+  });
+  return correlation_id;
+}
+
 export function commandResults(
   client: HarnessClient,
   tid: number,

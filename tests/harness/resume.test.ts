@@ -25,6 +25,7 @@ import {
   findTaskSession,
   historyPathForTask,
   historyRecordsIfPresent,
+  opencodeAssistantRecords,
   queryLiveBackendDb,
   readHistoryFile,
 } from "../lib/history";
@@ -78,6 +79,12 @@ async function restart(
 type NativeText = { type: string; text?: string };
 
 function persistedReplyCount(tid: number, agentType: AgentType) {
+  if (agentType === "opencode")
+    return (opencodeAssistantRecords(tid) ?? []).flatMap((row) =>
+      row.content.filter(
+        (block) => block.type === "text" && block.text?.includes("Done."),
+      ),
+    ).length;
   const raw = readHistoryFile(historyPathForTask(tid));
   const lines = raw.split("\n");
   // Like the rollout reader, omit a torn record at the end of a killed session.
@@ -346,8 +353,14 @@ harnessTest(
     // master resume.spec.ts:300
     await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
-    await client.waitFor("native restart-alive turn end", () =>
-      historyRecordsIfPresent(tid)?.some((row) => {
+    await client.waitFor("native restart-alive turn end", () => {
+      if (agentType === "opencode")
+        return opencodeAssistantRecords(tid)?.some((row) =>
+          row.finish === "stop" && row.content.some(
+            (block) => block.type === "text" && block.text?.includes("restart-alive"),
+          ),
+        );
+      return historyRecordsIfPresent(tid)?.some((row) => {
         switch (agentType) {
           case "agy":
             return (
@@ -376,10 +389,10 @@ harnessTest(
           case "codex":
             return row.type === "assistant.turn_end";
         }
-      }),
-    );
-    if (agentType === "pi") await client.waitForTurnIdle(tid);
-    if (agentType === "agy") await client.waitForTurnIdle(tid);
+      });
+    });
+    if (agentType === "pi" || agentType === "agy" || agentType === "opencode")
+      await client.waitForTurnIdle(tid);
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");

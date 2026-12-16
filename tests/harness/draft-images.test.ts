@@ -14,11 +14,11 @@ const png = Uint8Array.from(
   ),
 );
 
-// The mock emits this image acknowledgment for Claude and Pi.
+// The mock emits this image acknowledgment for Claude, Pi, and OpenCode.
 harnessTest(
   "delivers a referenced draft image and consumes it on acceptance",
   {
-    only: ["claude", "pi"],
+    only: ["claude", "pi", "opencode"],
     because: "Uses the Anthropic mock’s image acknowledgment",
   },
   async ({ client, agentType }) => {

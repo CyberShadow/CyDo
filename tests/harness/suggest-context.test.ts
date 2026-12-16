@@ -136,11 +136,11 @@ harnessTest(
   },
 );
 
-// Offline undo uses file-backed conversation history edits and auto-resume.
+// Offline undo requires file-backed history edits and auto-resume, which OpenCode lacks.
 harnessTest(
   "a post-undo shadow reaches a client that replays after the wake",
   {
-    except: ["codex", "pi", "agy"],
+    except: ["codex", "pi", "agy", "opencode"],
     because: "Requires file-backed conversation undo with auto-resume.",
   },
   async ({ client, agentType, backend }) => {

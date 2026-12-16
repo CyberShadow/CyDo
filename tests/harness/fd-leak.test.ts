@@ -87,11 +87,14 @@ harnessTest(
   { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
     await waitForStartupDiscovery(client);
+    // The first AgentProcess initializes ae's process-lifetime reaper sockets.
+    const dataHome = backend.env.XDG_DATA_HOME!;
+    await runSessionCycle(client, agentType, backend.pid, dataHome, "reaper-warmup");
 
     const fdDetailsBefore = getFdDetails(backend.pid);
     const beforeSet = new Set(fdDetailsBefore);
 
-    await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, "fd-leak-test");
+    await runSessionCycle(client, agentType, backend.pid, dataHome, "fd-leak-test");
 
     // Compare FD identity (fd number + readlink target, where socket/pipe
     // inodes are unique) rather than raw counts so a startup AnchorSocket
@@ -119,6 +122,8 @@ harnessTest(
   { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
     await waitForStartupDiscovery(client);
+    const dataHome = backend.env.XDG_DATA_HOME!;
+    await runSessionCycle(client, agentType, backend.pid, dataHome, "reaper-warmup");
 
     const fdDetailsBaseline = getFdDetails(backend.pid);
     const baselineSet = new Set(fdDetailsBaseline);
@@ -126,7 +131,7 @@ harnessTest(
     const fdCounts: number[] = [fdDetailsBaseline.length];
 
     for (let i = 0; i < cycles; i++) {
-      await runSessionCycle(client, agentType, backend.pid, backend.env.XDG_DATA_HOME!, `cycle-${i}`);
+      await runSessionCycle(client, agentType, backend.pid, dataHome, `cycle-${i}`);
 
       // Allow at most 1 new FD entry outside the baseline so a startup FD
       // closing after the baseline cannot widen the tolerated slack.

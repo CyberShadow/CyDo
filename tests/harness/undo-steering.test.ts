@@ -10,12 +10,12 @@ import {
 
 // Codex excluded: the assertion targets queue-operation history, while
 // Codex uses a different steering protocol (1e61bd05).
-// This test requires undo to remove queued steering history. Agy has no JSONL undo.
+// This test requires undo to remove queued steering history. Antigravity and OpenCode have no JSONL undo.
 harnessTest(
   "undo removes preceding queue-operation lines from steering message",
   {
-    except: ["codex", "pi", "agy"],
-    because: "Requires steering history undo, which Codex, Pi, and agy lack.",
+    except: ["codex", "pi", "agy", "opencode"],
+    because: "Requires steering history undo, which Codex, Pi, Antigravity, and OpenCode lack.",
   },
   async ({ client, agentType }) => {
     // master undo-steering.spec.ts:15

@@ -474,6 +474,7 @@
       e2eSpecInputs = {
         "harness/codex-compaction-reminder.test.ts" = [ "codex-steer-relay.mjs" ];
         "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
+        "harness/opencode-driver.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
         "harness-ui/outbox.spec.ts" = [ "lib/blocked-command.ts" "lib/outbox-requests.ts" ];
         "ui/optimistic-message.spec.ts" = [ "lib/outbox-requests.ts" ];
@@ -1711,6 +1712,39 @@
               ''}
               ''}
 
+              ${lib.optionalString (agentType == "opencode") ''
+              export XDG_DATA_HOME=/tmp/cydo-backend/data
+              export XDG_CONFIG_HOME=/tmp/opencode-profile/config
+              export XDG_CACHE_HOME=/tmp/opencode-profile/cache
+              export XDG_STATE_HOME=/tmp/opencode-profile/state
+              export OPENCODE_DISABLE_MODELS_FETCH=1
+              export MOCK_OPENCODE_PORT=9003
+              mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME/opencode" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+              cat > "$XDG_CONFIG_HOME/opencode/opencode.json" <<'OPENCODE_CONFIG'
+              {
+                "providers": {
+                  "anthropic": {
+                    "settings": {"baseURL": "http://127.0.0.1:9003/v1", "apiKey": "test-key-mock"},
+                    "models": {
+                      "claude-sonnet-4-6": {
+                        "id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6",
+                        "limit": {"context": 200000, "output": 16384}
+                      },
+                      "claude-opus-4-6": {
+                        "id": "claude-opus-4-6", "name": "Claude Opus 4.6",
+                        "limit": {"context": 200000, "output": 16384}
+                      }
+                    }
+                  }
+                },
+                "model": "anthropic/claude-sonnet-4-6",
+                "agents": {"title": {"model": "anthropic/claude-sonnet-4-6"}},
+                "update": "disable",
+                "lsp": false
+              }
+              OPENCODE_CONFIG
+              ''}
+
               export MOCK_ANTHROPIC_CAPTURE=/tmp/mock-anthropic-requests.ndjson
               rm -f "$MOCK_ANTHROPIC_CAPTURE"
               export MOCK_OPENAI_CAPTURE=/tmp/mock-openai-requests.ndjson
@@ -1994,12 +2028,12 @@
               "Playwright manifest contains errors: ${builtins.toJSON report.errors}";
             report;
 
-          allAgents = [ "claude" "codex" "copilot" "pi" "agy" ];
+          allAgents = [ "claude" "codex" "copilot" "pi" "agy" "opencode" ];
           defaultTestAgent = builtins.fromJSON (builtins.readFile ./tests/default-agent.json);
           kinds = {
             harness    = { runner = "node";       agents = allAgents; };
             backend    = { runner = "node";       agents = [ defaultTestAgent ]; };
-            harness-ui = { runner = "playwright"; agents = allAgents; };
+            harness-ui = { runner = "playwright"; agents = lib.remove "opencode" allAgents; };
             ui         = { runner = "playwright"; agents = [ defaultTestAgent ]; };
             failure    = { runner = "playwright"; agents = [ "failure" ]; };
           };
@@ -2245,12 +2279,18 @@
               2> >(${pkgs.coreutils}/bin/tee -a /tmp/pi-stderr.log >&2)
           '';
 
+          opencodeForTests = pkgs.writeShellScriptBin "opencode" ''
+            exec ${pkgs.opencode-cli}/bin/opencode "$@" \
+              2> >(${pkgs.coreutils}/bin/tee -a /tmp/opencode-stderr.log >&2)
+          '';
+
           agentConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
             codex   = { agentType = "codex";  claudeBin = null; extraNativeBuildInputs = []; };
             copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilotForTests ]; };
             pi      = { agentType = "pi"; claudeBin = null; extraNativeBuildInputs = [ piForTests pkgs.openssl ]; };
             agy     = { agentType = "agy";    claudeBin = null; extraNativeBuildInputs = [ pkgs.agy-cli ]; };
+            opencode = { agentType = "opencode"; claudeBin = null; extraNativeBuildInputs = [ opencodeForTests ]; };
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 

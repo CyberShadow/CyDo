@@ -35,3 +35,8 @@ sandbox:
     PI_CODING_AGENT_DIR: '{{ env.PI_CODING_AGENT_DIR if "PI_CODING_AGENT_DIR" in env else "" }}'
     NODE_EXTRA_CA_CERTS: '{{ env.NODE_EXTRA_CA_CERTS if "NODE_EXTRA_CA_CERTS" in env else "" }}'
     PI_OFFLINE: '{{ env.PI_OFFLINE if "PI_OFFLINE" in env else "" }}'
+    XDG_DATA_HOME: '{{ env.XDG_DATA_HOME if "XDG_DATA_HOME" in env else "" }}'
+    XDG_CONFIG_HOME: '{{ env.XDG_CONFIG_HOME if "XDG_CONFIG_HOME" in env else "" }}'
+    XDG_CACHE_HOME: '{{ env.XDG_CACHE_HOME if "XDG_CACHE_HOME" in env else "" }}'
+    XDG_STATE_HOME: '{{ env.XDG_STATE_HOME if "XDG_STATE_HOME" in env else "" }}'
+    OPENCODE_DISABLE_MODELS_FETCH: '{{ env.OPENCODE_DISABLE_MODELS_FETCH if "OPENCODE_DISABLE_MODELS_FETCH" in env else "" }}'

@@ -155,12 +155,12 @@ async function expectCompactRejected(
   await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
 }
 
-// Copilot and Antigravity have no manual compaction capability.
+// Copilot, Antigravity, and OpenCode have no manual compaction capability.
 harnessTest(
   "compacts an idle task and accepts a follow-up",
   {
-    except: ["copilot", "agy"],
-    because: "Manual compaction supports Claude, Codex, and Pi",
+    except: ["copilot", "agy", "opencode"],
+    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType, true);
@@ -235,12 +235,12 @@ harnessTest(
   },
 );
 
-// The live driver determines the compaction mechanism and instruction support.
+// The live driver determines the compaction mechanism and instruction support. OpenCode has no manual compaction.
 harnessTest(
   "compacts with the live driver after config reload",
   {
-    except: ["copilot", "agy"],
-    because: "Claude, Codex, and Pi have distinct manual compaction mechanisms",
+    except: ["copilot", "agy", "opencode"],
+    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
   },
   async ({ client, agentType, backend }) => {
     const tid = await startIdleTask(client, agentType, true);
@@ -286,6 +286,7 @@ agents:
         pi: "pi_native",
         copilot: undefined,
         agy: undefined,
+      opencode: undefined,
       }[agentType],
     );
     assert.equal(compact?.ready, true);
@@ -657,12 +658,12 @@ harnessTest(
   },
 );
 
-// Claude and Codex expose a compact operation whose readiness changes mid-turn.
+// Claude and Codex expose a compact operation whose readiness changes mid-turn. OpenCode has no manual compaction.
 harnessTest(
   "rejects compaction while an agent waits for an answer",
   {
-    except: ["copilot", "pi", "agy"],
-    because: "Manual compaction supports Claude and Codex",
+    except: ["copilot", "pi", "agy", "opencode"],
+    because: "Only Claude and Codex expose this manual compaction readiness transition",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -754,12 +755,12 @@ harnessTest(
   },
 );
 
-// Supported drivers expose the compact operation even after the session ends.
+// Supported drivers expose Compact even after the session ends. OpenCode lacks manual compaction.
 harnessTest(
   "rejects compaction after the task ends",
   {
-    except: ["copilot", "agy"],
-    because: "Manual compaction supports Claude, Codex, and Pi",
+    except: ["copilot", "agy", "opencode"],
+    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -775,12 +776,12 @@ harnessTest(
   },
 );
 
-// Copilot and Antigravity publish history operations without manual compaction.
+// Copilot, Antigravity, and OpenCode publish history operations without manual compaction.
 harnessTest(
   "omits and rejects unsupported compaction",
   {
-    only: ["copilot", "agy"],
-    because: "CyDo does not support manual compaction for Copilot or Antigravity",
+    only: ["copilot", "agy", "opencode"],
+    because: "CyDo does not support manual compaction for Copilot, Antigravity, or OpenCode",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -1059,12 +1060,12 @@ agents:
   },
 );
 
-// Each supported driver sends a provider request for its compaction summary.
+// Each supported driver sends a provider request for its compaction summary. OpenCode lacks manual compaction.
 harnessTest(
   "preserves the task report when manual compaction fails",
   {
-    except: ["copilot", "agy"],
-    because: "Claude, Codex, and Pi send compaction summary requests",
+    except: ["copilot", "agy", "opencode"],
+    because: "OpenCode, Antigravity, and Copilot do not send manual compaction summary requests",
   },
   async ({ client, agentType, backend }) => {
     if (agentType === "pi") shortenPiCompactionWindow();

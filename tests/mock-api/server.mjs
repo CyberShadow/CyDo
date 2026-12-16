@@ -131,7 +131,11 @@ function streamTextResponse(
   };
   if (hold === "echo") {
     holdResponseUntilFile(res, "history-resume-prefix.release", () => streamBlock(0));
-  } else if (hold && res.socket?.server !== piServer) {
+  } else if (
+    hold &&
+    res.socket?.server !== piServer &&
+    res.socket?.server !== opencodeServer
+  ) {
     // Claude emits its initial transcript mirror as it starts streaming.
     // Finish delivering this context before opening the resumable text block.
     openBlock(0);
@@ -385,6 +389,8 @@ function anthropicTool(res, name, input) {
             newString: input.new_string,
           },
         };
+      case "verify_askform":
+        return { name, input };
       default:
         if (name.startsWith("mcp__cydo__")) return { name, input };
         throw new Error(`Unsupported OpenCode fixture tool: ${name}`);
@@ -2228,6 +2234,16 @@ function handleMessages(req, res) {
     // before defaulting to "Done."
     if (isToolResult) {
       const origText = findOriginalUserText(messages);
+      const wakeCommand = isOpencodeRequest(res) &&
+        origText?.match(/call ask start opencode background wake (.+)/i)?.[1];
+      if (wakeCommand && messages.length <= 3) {
+        streamToolUseResponse(res, "Bash", {
+          command: wakeCommand.trim(),
+          description: "Running command",
+          background: true,
+        }, model);
+        return;
+      }
       if (origText && /fork multi-block rounds fixture/i.test(origText)) {
         if (messages.length <= 3) {
           streamMultiToolUseResponse(
@@ -2414,7 +2430,20 @@ function handleMessages(req, res) {
           return inner.split("\n").some((line) => line.trim() === "bg-done");
         })();
       if (bgDoneNotice) {
-        streamTextResponse(res, "Background command finished: bg-done", model);
+        const finish = () =>
+          streamTextResponse(res, "Background command finished: bg-done", model);
+        if (originalText?.includes("call ask start opencode background wake")) {
+          // Keep the autonomous turn open while the harness releases the receipt.
+          const release = "/tmp/cydo-test-workspace/opencode-wake-reply.release";
+          const timer = setInterval(() => {
+            if (!existsSync(release)) return;
+            clearInterval(timer);
+            finish();
+          }, 15);
+          res.on("close", () => clearInterval(timer));
+        } else {
+          finish();
+        }
         return;
       }
     }

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 LOG_GLOB = "/nix/var/log/nix/drvs/*/*-cydo-integration-*"
 TAIL_BYTES = 64 * 1024  # the stats line is printed right before the build ends
 
-AGENTS = {"claude", "codex", "copilot", "pi"}
+AGENTS = {"claude", "codex", "copilot", "pi", "opencode"}
 KIND_AGENTS = {
     "harness-ui": AGENTS,
     "ui": AGENTS,

@@ -107,6 +107,7 @@ export function requestPrompts(agentType: AgentType, ...prompts: string[]) {
     claude: process.env.MOCK_ANTHROPIC_CAPTURE,
     codex: process.env.MOCK_OPENAI_CAPTURE,
     copilot: "/tmp/copilot-proxy.log",
+    opencode: process.env.MOCK_ANTHROPIC_CAPTURE,
     pi: process.env.MOCK_ANTHROPIC_CAPTURE,
   }[agentType];
   assert.ok(capture, `Missing mock API request log for ${agentType}`);
@@ -128,7 +129,18 @@ export function requestPrompts(agentType: AgentType, ...prompts: string[]) {
             ? readPrompts({ messages: JSON.parse(captured) })
             : [];
         }
-        return readPrompts(JSON.parse(line));
+        const request: ProviderRequest = JSON.parse(line);
+        // OpenCode's title worker quotes the prompt in a separate request.
+        if (
+          agentType === "opencode" &&
+          request.messages?.length === 1 &&
+          request.messages[0]?.role === "user" &&
+          /^Here is the first message of the conversation:\n\n<message>\n[\s\S]*\n<\/message>\n\nReply with only the title\.$/.test(
+            request.userText ?? "",
+          )
+        )
+          return [];
+        return readPrompts(request);
       });
   };
 }

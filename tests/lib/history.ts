@@ -113,6 +113,8 @@ function historyPathForSession({
           ) ?? undefined)
         : undefined;
     }
+    case "opencode":
+      return undefined;
     case "agy": {
       const full = `/tmp/agy-test-home/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`;
       return existsSync(full)
@@ -162,6 +164,30 @@ function readHistoryRecordsIfPresent(
   const lines = raw.split("\n");
   lines.pop();
   return lines.filter(Boolean).map((line) => JSON.parse(line));
+}
+
+export function opencodeAssistantRecords(tid: number) {
+  const task = findTaskSession(tid, defaultBackendDbPath);
+  if (!task) return undefined;
+  assert.equal(task.agentType, "opencode");
+  assert.match(task.sessionId, /^ses_[a-zA-Z0-9]+$/);
+  const data = process.env.XDG_DATA_HOME;
+  assert.ok(data, "The OpenCode cell must configure XDG_DATA_HOME");
+  const db = join(data, "opencode", "opencode.db");
+  if (!existsSync(db)) return undefined;
+  const rows = queryLiveBackendDb<{ finish: string | null; content: string }>(
+    db,
+    `SELECT json_extract(message.data, '$.finish') AS finish,
+      (SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
+        FROM session_part part WHERE part.message_id = message.id) AS content
+      FROM session_message message
+      WHERE message.session_id = '${task.sessionId}' AND message.type = 'assistant'
+      ORDER BY message.seq;`,
+  );
+  return rows.map(({ finish, content }) => ({
+    finish,
+    content: JSON.parse(content) as Array<{ type: string; text?: string }>,
+  }));
 }
 
 export function historyRecordsIfPresent(tid: number): any[] | undefined {

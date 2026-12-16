@@ -69,6 +69,7 @@ harnessTest("tool call flow", {}, async ({ client, agentType }) => {
     copilot: "Bash",
     pi: "bash",
     agy: "run_command",
+    opencode: "shell",
   }[agentType];
   const tool = [...client.tasks.get(tid)!.blocks.values()].find(
     (block) => block.type === "tool_use" && block.name === name,

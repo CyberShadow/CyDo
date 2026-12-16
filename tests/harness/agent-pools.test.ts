@@ -28,6 +28,7 @@ const profileVars = {
   copilot: "COPILOT_HOME",
   pi: "PI_CODING_AGENT_DIR",
   agy: "ANTIGRAVITY_APP_DATA_DIR",
+  opencode: "XDG_DATA_HOME",
 };
 const scoreFormula = `
         {%- set ns = namespace(headroom=100, blocked=now) -%}
