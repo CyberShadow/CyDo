@@ -67,8 +67,11 @@ task_types: {}
 ##    ~/.config/cydo/defs/system_prompts/my_task.md and set
 ##    system_prompt_template to system_prompts/my_task.md. For example,
 ##    write "Help the user explore the research question." CyDo renders
-##    role prompts through system_prompts/master.md. Claude and Copilot
-##    receive the prompt at launch. Codex gets it in task message framing.
+##    role prompts through system_prompts/master.md, which is assembled
+##    from system_prompts/master/*.md sections (each overridable or
+##    blankable; see docs/task-types.md). Claude, Copilot, Pi and
+##    Antigravity receive the prompt at launch. Codex gets it in task
+##    message framing.
 ## 4. Use paths relative to a defs directory. Lookup prefers the project
 ##    .cydo/defs/, project packs, ~/.config/cydo/defs/, user packs, then
 ##    the shipped definitions.
@@ -178,7 +181,9 @@ task_types: {}
 ## Default: No custom role prompt.
 ## Notes: The role template receives generated_guidance, plus knowledge_base
 ##   when set and output_file and output_dir when supplied. The master
-##   template also receives role_prompt. Claude and Copilot receive the
+##   template also receives role_prompt and assembles overridable,
+##   blankable sections from system_prompts/master/*.md (see
+##   docs/task-types.md). Claude, Copilot, Pi and Antigravity receive the
 ##   rendered prompt at launch. Codex gets it in task message framing.
 # task_types:
 #   approval_steward:

@@ -184,8 +184,10 @@ taken as it is. The path is absolute or starts with `~`:
 ```
 
 CyDo rejects the file-loading tags `include`, `import`, `from … import`,
-and `extends` in templates. Use `read_file` to insert file contents where
-that helper is available.
+and `extends` in templates. Use `read_file` to insert external file contents
+where that helper is available, or `include_prompt` inside
+`system_prompts/master.md` and its sections to include files through the prompt
+search path.
 
 Use `| trim` to remove leading and trailing whitespace from a string.
 
@@ -196,7 +198,9 @@ Missing values, non-numeric arguments, and NaN raise an error. For example,
 between 0 and 100.
 
 Prompt templates, `agent:` and `model_class:` expressions, and sandbox
-environment templates also provide `read_file(path)`.
+environment templates also provide `read_file(path)` and `sections(a, b, ...)`.
+`sections(...)` strips each positional argument, drops empty strings, and joins
+the rest with a blank line (`"\n\n"`).
 Project discovery expressions provide `has_entry(name)`, `has_file(name)`
 and `has_dir(name)` to check paths relative to the directory being scanned.
 Helper names are reserved where available. Helpers take precedence over
@@ -212,6 +216,30 @@ Keep these DJinja rules in mind when writing expressions:
   `10 / 4.0`.
 - Floats render with six significant digits. For example, `1700000000.5`
   renders as `1.7e+09`. Keep Unix timestamp arithmetic in integers.
+
+### System Prompt Master and Sections
+
+`system_prompts/master.md` assembles the system prompt from `role_prompt` and
+five section templates under `system_prompts/master/`:
+
+- `system_prompts/master/guidance.md` — CyDo task and tool guidance (omitted when `generated_guidance` is empty)
+- `system_prompts/master/local_files.md` — linking local files
+- `system_prompts/master/commits.md` — referring to commits
+- `system_prompts/master/task_links.md` — referring to CyDo tasks
+- `system_prompts/master/suggestions.md` — reply suggestions (included when `interactive` and `suggestions` are both set)
+
+Each section file resolves through the same prompt search path as other
+templates. Placing an empty file at a higher-priority layer removes that
+section, and writing `{{ default }}` inside a section override extends the
+lower-priority section.
+
+The master and its sections receive `role_prompt`, `generated_guidance`,
+`interactive`, and `suggestions`, plus `output_file`, `output_dir`, and
+`knowledge_base` when set. Inside `system_prompts/master.md` and files it
+includes, `include_prompt(name)` resolves `name` through the prompt search path
+and renders it with the same variables and helpers. Missing files, absolute
+paths, `..` path segments, and recursive includes raise an error. `sections(...)`
+joins non-empty stripped sections with blank lines.
 
 ## Singletons
 

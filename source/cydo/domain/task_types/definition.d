@@ -19,7 +19,7 @@ import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecuti
 	evaluateUnsandboxedCommandExecution;
 
 import cydo.foundation.text.template_functions : ParsedTemplateOverride, PromptConfigException,
-	TemplateHelpers, parseTemplateAst = parseTemplateOverride, renderStrictTemplate;
+	TemplateHelpers, loadTemplate, parseTemplateAst = parseTemplateOverride, renderStrictTemplate;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
 import std.algorithm : canFind, filter, map, reverse, sort;
@@ -2233,20 +2233,6 @@ unittest
 	assertThrown(promptTemplateSource(dirs, "prompts/b.md"));
 }
 
-private TemplateNode parsePromptTemplate(string text)
-{
-	import std.conv : ConvException;
-	import std.utf : UTFException;
-	import cydo.foundation.text.template_functions : loadTemplate;
-
-	try
-		return loadTemplate(text);
-	catch (ConvException e)
-		throw new PromptConfigException("Invalid numeric literal in prompt template: " ~ e.msg, e);
-	catch (UTFException e)
-		throw new PromptConfigException("Invalid UTF-8 in prompt template: " ~ e.msg, e);
-}
-
 struct PromptTemplate
 {
 	string text;
@@ -2256,7 +2242,7 @@ struct PromptTemplate
 PromptTemplate parsePromptTemplateText(string text)
 {
 	try
-		return PromptTemplate(text, parsePromptTemplate(text));
+		return PromptTemplate(text, loadTemplate(text));
 	catch (PromptConfigException e)
 		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
 }
@@ -2391,7 +2377,7 @@ private TaskTemplateSource resolveTemplateSource(string[] typesDirs, string name
 
 private ParsedTemplateOverride parseTemplateOverride(string source)
 {
-	return parseTemplateAst(parsePromptTemplate(source));
+	return parseTemplateAst(loadTemplate(source));
 }
 
 private ParsedTemplateOverride parseTaskTemplateOverride(string source, string field)
@@ -2422,7 +2408,8 @@ private bool[string] promptVariableNames(string[string] vars)
 	return names;
 }
 
-private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool checkEvaluatedNames)
+private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool checkEvaluatedNames,
+	string delegate(string) resolveInclude = null)
 {
 	import djinja.exception : JinjaException;
 	import uninode.node : UniNodeException;
@@ -2430,7 +2417,7 @@ private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool 
 	auto data = serialize(vars);
 	auto names = checkEvaluatedNames ? promptVariableNames(vars) : null;
 	try
-		return renderStrictTemplate(ast, data, names, TemplateHelpers.fileReading, checkEvaluatedNames);
+		return renderStrictTemplate(ast, data, names, TemplateHelpers.fileReading, checkEvaluatedNames, resolveInclude);
 	// Djinja and its value model report template input errors separately.
 	catch (JinjaException e)
 		throw new PromptConfigException("Cannot render template: " ~ e.msg, e);
@@ -2501,7 +2488,7 @@ string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 	TaskTemplateSource source, string outputFile = "", string[string] extraVars = null)
 {
-	import std.path : buildPath, dirName;
+	import std.path : dirName;
 
 	if (source.text is null && source.overrideField.length == 0)
 		return null;
@@ -2522,13 +2509,32 @@ string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 		vars[k] = v;
 	auto rolePrompt = renderTaskTemplate(source, vars);
 
-	auto masterText = promptTemplateSource(typesDirs, "system_prompts/master.md");
+	vars["role_prompt"] = rolePrompt;
+	return renderSystemPromptMaster(def.name, typesDirs, vars);
+}
+
+package(cydo) string renderSystemPromptMaster(string taskType, string[] typesDirs, string[string] vars)
+{
+	import std.algorithm : splitter;
+	import std.path : buildPath, isAbsolute;
+
+	string resolveInclude(string name)
+	{
+		enforce!PromptConfigException(name.length && !name.isAbsolute
+			&& !name.splitter('/').canFind(".."), "Invalid prompt template path: " ~ name);
+		auto source = promptTemplateSource(typesDirs, name);
+		enforce!PromptConfigException(source !is null, format(
+			"Cannot resolve prompt template '%s'. Searched: %s", name,
+			typesDirs.map!(dir => buildPath(dir, name)).join(", ")));
+		return source;
+	}
+
+	enum masterName = "system_prompts/master.md";
+	auto masterText = promptTemplateSource(typesDirs, masterName);
 	enforce!PromptConfigException(masterText !is null, format(
 		"Task type '%s' could not resolve system prompt master template. Searched: %s",
-		def.name, typesDirs.map!(dir => buildPath(dir, "system_prompts/master.md")).join(", ")));
-
-	vars["role_prompt"] = rolePrompt;
-	return substituteVars(masterText, vars);
+		taskType, typesDirs.map!(dir => buildPath(dir, masterName)).join(", ")));
+	return renderPromptTemplate(loadTemplate(masterText), vars, true, &resolveInclude);
 }
 
 /// Ensure MEMORY.md exists for a task that uses project memory.
@@ -3285,38 +3291,140 @@ unittest
 	assert(rendered.canFind(buildPath(tmp, "out")), rendered);
 }
 
-unittest // The shipped master teaches suggestion tags only when both flags are set.
+unittest // The shipped master renders sections in order and teaches suggestion tags only when both flags are set.
 {
 	import std.file : readText;
 	import std.path : dirName;
-	import std.string : indexOf;
+	import std.string : endsWith, indexOf, startsWith;
 
 	auto config = loadTaskTypes(packagedTaskTypesPath());
 	auto defsDir = dirName(packagedTaskTypesPath());
-	auto def = *config.types.byName("conversation");
-	auto master = readText(buildPath(defsDir, "system_prompts", "master.md"));
-	auto role = readText(buildPath(defsDir, def.system_prompt_template));
+	auto def = *config.types.byName("plan");
 	auto output = "/tmp/result.md";
-	auto guidance = formatGeneratedTaskGuidance(config.types, def.name);
-
-	// Render the original template prefix, including its terminating newline.
-	auto boundary = master.indexOf("\n{% if interactive and suggestions");
-	assert(boundary >= 0);
-	auto expected = substituteVars(master[0 .. boundary + 1], [
-		"role_prompt": substituteVars(role, ["output_dir": dirName(output)]),
-		"generated_guidance": guidance,
-	]);
+	auto role = substituteVars(readText(buildPath(defsDir, def.system_prompt_template)),
+		["output_file": output, "output_dir": dirName(output)]);
 
 	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], true, true, output);
+	assert(enabled.startsWith(role.strip), enabled);
+	assert(!enabled.canFind("\n\n\n"), enabled);
+	assert(enabled.endsWith("\n") && !enabled.endsWith("\n\n"), enabled);
 	assert(enabled.canFind("<suggestion>dispatch this as a sub-task</suggestion>"), enabled);
 
+	auto guidancePos = enabled.indexOf("## CyDo Task And Tool Guidance");
+	auto filesPos = enabled.indexOf("## Linking Local Files");
+	auto commitsPos = enabled.indexOf("## Referring to Commits");
+	auto tasksPos = enabled.indexOf("## Referring to CyDo Tasks");
+	auto suggestionsBoundary = enabled.indexOf("\n\n## Suggesting Replies");
+	assert(guidancePos > 0 && filesPos > guidancePos && commitsPos > filesPos
+		&& tasksPos > commitsPos && suggestionsBoundary > tasksPos, enabled);
+
+	auto expectedDisabled = enabled[0 .. suggestionsBoundary] ~ "\n";
+	assert(!expectedDisabled.canFind("## Suggesting Replies"), expectedDisabled);
+	assert(!expectedDisabled.canFind("<suggestion"), expectedDisabled);
 	foreach (flags; [[false, true], [true, false], [false, false]])
 	{
 		auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir],
 			flags[0], flags[1], output);
-		assert(!disabled.canFind("<suggestion"), disabled);
-		assert(disabled == expected, "Disabling the suggestion instruction changed the original prompt");
+		assert(disabled == expectedDisabled, disabled);
 	}
+}
+
+unittest // The shipped master omits the guidance heading when generated_guidance is empty.
+{
+	import std.file : readText;
+	import std.path : dirName;
+
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto defsDir = dirName(packagedTaskTypesPath());
+	auto def = *config.types.byName("integrator");
+	assert(formatGeneratedTaskGuidance(config.types, def.name).length == 0);
+
+	auto output = "/tmp/result.md";
+	auto role = substituteVars(readText(buildPath(defsDir, def.system_prompt_template)),
+		["output_file": output, "output_dir": dirName(output)]).strip;
+	auto expected = [
+		role,
+		readText(buildPath(defsDir, "system_prompts", "master", "local_files.md")).strip,
+		readText(buildPath(defsDir, "system_prompts", "master", "commits.md")).strip,
+		readText(buildPath(defsDir, "system_prompts", "master", "task_links.md")).strip,
+	].join("\n\n") ~ "\n";
+
+	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], false, false, output);
+	assert(rendered == expected, rendered);
+	assert(!rendered.canFind("## CyDo Task And Tool Guidance"), rendered);
+}
+
+unittest // Master sections support layered overrides, nested includes, and fail-fast validation.
+{
+	import std.exception : collectException;
+	import std.file : mkdirRecurse, readText, write;
+	import std.path : dirName;
+
+	auto overlay = TestDir("prompt-sections");
+	auto defsDir = dirName(packagedTaskTypesPath());
+	auto dirs = [overlay.path, defsDir];
+	auto commitsPath = buildPath(overlay.path, "system_prompts", "master", "commits.md");
+	mkdirRecurse(dirName(commitsPath));
+
+	auto def = TaskTypeDef(name: "custom", system_prompt_template: "role.md");
+	write(buildPath(overlay.path, "role.md"), "Role text\n");
+	string render(string guidance = "")
+	{
+		return loadTaskTypeSystemPrompt(def, [def], def.name, dirs, true, false,
+			extraVars: ["generated_guidance": guidance]);
+	}
+
+	auto localFiles = readText(buildPath(defsDir, "system_prompts", "master", "local_files.md")).strip;
+	auto commits = readText(buildPath(defsDir, "system_prompts", "master", "commits.md")).strip;
+	auto taskLinks = readText(buildPath(defsDir, "system_prompts", "master", "task_links.md")).strip;
+	assert(render() == ["Role text", localFiles, commits, taskLinks].join("\n\n") ~ "\n");
+
+	// Empty section override removes only that section with no triple newline.
+	write(commitsPath, "");
+	assert(render() == ["Role text", localFiles, taskLinks].join("\n\n") ~ "\n");
+
+	// {{ default }} extends the shipped section.
+	write(commitsPath, "{{ default }}\nExtra commit rule.");
+	assert(render() == ["Role text", localFiles, commits ~ "\n\nExtra commit rule.", taskLinks].join("\n\n") ~ "\n");
+
+	// Nested include_prompt renders with the same variables.
+	write(commitsPath, `{{ include_prompt("nested.md") }}`);
+	write(buildPath(overlay.path, "nested.md"), "Nested: {{ role_prompt | trim }}");
+	assert(render() == ["Role text", localFiles, "Nested: Role text", taskLinks].join("\n\n") ~ "\n");
+
+	// Missing include fails fast and lists every searched path.
+	write(commitsPath, `{{ include_prompt("absent.md") }}`);
+	auto missingErr = collectException!PromptConfigException(render());
+	assert(missingErr !is null);
+	foreach (dir; dirs)
+		assert(missingErr.msg.canFind(buildPath(dir, "absent.md")), missingErr.msg);
+
+	// Self-inclusion is rejected as recursive.
+	write(commitsPath, `{{ include_prompt("system_prompts/master/commits.md") }}`);
+	auto recursiveErr = collectException!PromptConfigException(render());
+	assert(recursiveErr !is null && recursiveErr.msg.canFind("Recursive prompt include"),
+		recursiveErr is null ? "no exception" : recursiveErr.msg);
+
+	// Parent traversal and absolute paths are rejected.
+	foreach (badPath; ["../x.md", "/etc/hosts"])
+	{
+		write(commitsPath, `{{ include_prompt("` ~ badPath ~ `") }}`);
+		auto pathErr = collectException!PromptConfigException(render());
+		assert(pathErr !is null && pathErr.msg.canFind("Invalid prompt template path"),
+			pathErr is null ? "no exception for " ~ badPath : pathErr.msg);
+	}
+
+	// Unknown variable inside a section throws.
+	write(commitsPath, "{{ nonexistent_section_var }}");
+	auto varErr = collectException!PromptConfigException(render());
+	assert(varErr !is null && varErr.msg.canFind("Unknown template variable"),
+		varErr is null ? "no exception" : varErr.msg);
+
+	// Malformed numeric literal inside an included section normalizes to PromptConfigException.
+	write(commitsPath, "{{ 99999999999999999999 }}");
+	auto overflowErr = collectException!PromptConfigException(render());
+	assert(overflowErr !is null && overflowErr.msg.canFind("Invalid numeric literal"),
+		overflowErr is null ? "no exception" : overflowErr.msg);
 }
 
 unittest // Each required system prompt variable must be supplied, even if its value is empty.

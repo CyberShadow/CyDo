@@ -523,7 +523,7 @@ version (unittest)
 {
 	import cydo.domain.task_types.definition : TaskTypeConfig, buildTaskGuidancePromptVars,
 		isUserFacingTask, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
-		renderPrompt, resolveAgent, resolveModelClass, substituteVars;
+		renderPrompt, renderSystemPromptMaster, resolveAgent, resolveModelClass, substituteVars;
 	private string renderStrictExample(string source, string[string] variables)
 	{
 		return substituteVars(source, variables);
@@ -615,10 +615,19 @@ version (unittest)
 					vars["knowledge_base"] = role.knowledge_base;
 				vars["role_prompt"] = renderStrictExample(
 					promptTemplateSource(dirs, role.system_prompt_template), vars);
-				assert(loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs,
+				auto rendered = loadTaskTypeSystemPrompt(*role, catalog.types, name, dirs,
 					userFacing, suggestions, outputFile,
-					null, catalog.singletons)
-					== renderStrictExample(promptTemplateSource(dirs, "system_prompts/master.md"), vars));
+					null, catalog.singletons);
+				assert(rendered == renderSystemPromptMaster(name, dirs, vars));
+				assert(rendered.startsWith(vars["role_prompt"].strip), name);
+				foreach (heading; [
+					"## Linking Local Files",
+					"## Referring to Commits",
+					"## Referring to CyDo Tasks",
+				])
+					assert(rendered.canFind(heading), name);
+				assert(rendered.canFind("## CyDo Task And Tool Guidance")
+					== (vars["generated_guidance"].length > 0), name);
 			}
 
 			foreach (ref edge; role.creatable_tasks)

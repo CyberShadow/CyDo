@@ -33,10 +33,16 @@ final class PromptConfigException : Exception
 
 TemplateNode loadTemplate(string text)
 {
+	import std.conv : ConvException;
+
 	try
 		return loadData(text);
 	catch (JinjaException e)
 		throw new PromptConfigException("Invalid template: " ~ e.msg, e);
+	catch (ConvException e)
+		throw new PromptConfigException("Invalid numeric literal in prompt template: " ~ e.msg, e);
+	catch (UTFException e)
+		throw new PromptConfigException("Invalid UTF-8 in prompt template: " ~ e.msg, e);
 	catch (FileException e)
 		throw new PromptConfigException("Cannot load template input: " ~ e.msg, e);
 }
@@ -64,6 +70,7 @@ private alias templateHelpers = AliasSeq!(
 	TemplateHelper!(min, TemplateHelpers.common),
 	TemplateHelper!(max, TemplateHelpers.common),
 	TemplateHelper!(read_file, TemplateHelpers.fileReading),
+	TemplateHelper!(sections, TemplateHelpers.fileReading),
 	TemplateHelper!(has_entry, TemplateHelpers.discovery),
 	TemplateHelper!(has_file, TemplateHelpers.discovery),
 	TemplateHelper!(has_dir, TemplateHelpers.discovery),
@@ -133,6 +140,17 @@ private string read_file(string path)
 }
 
 
+private string sections(UniNode varargs, UniNode kwargs)
+{
+	import std.algorithm : filter, map;
+	import std.array : join;
+	import std.string : strip;
+
+	enforce!PromptConfigException(kwargs.length == 0, "sections takes only positional arguments");
+	return varargs.getSequence.map!(value => value.get!string.strip)
+		.filter!(value => value.length != 0).join("\n\n");
+}
+
 private UniNode min(UniNode varargs, UniNode kwargs)
 {
 	return numericExtreme!"<"(varargs, kwargs);
@@ -192,10 +210,21 @@ private final class StrictTemplateRenderer : Render
 }
 
 string renderStrictTemplate(TemplateNode ast, UniNode data, const bool[string] knownNames,
-	TemplateHelpers helpers, bool checkEvaluatedNames = true)
+	TemplateHelpers helpers, bool checkEvaluatedNames = true,
+	string delegate(string) resolveInclude = null, string[] included = null)
 {
-	return createTemplateRenderer!StrictTemplateRenderer(ast, helpers, knownNames, checkEvaluatedNames)
-		.render(data);
+	auto renderer = createTemplateRenderer!StrictTemplateRenderer(ast, helpers, knownNames, checkEvaluatedNames);
+	if (resolveInclude !is null)
+	{
+		string include(string name)
+		{
+			enforce!PromptConfigException(!included.canFind(name), "Recursive prompt include: " ~ name);
+			return renderStrictTemplate(loadTemplate(resolveInclude(name)), data, knownNames,
+				helpers, checkEvaluatedNames, resolveInclude, included ~ name);
+		}
+		renderer.registerFunction!include("include_prompt");
+	}
+	return renderer.render(data);
 }
 
 struct ParsedTemplateOverride
@@ -451,9 +480,26 @@ unittest // Strict validation recognizes the helpers registered for its context.
 
 		checkHelper("unknown_helper()", "unknown_helper", false);
 		checkHelper(`read_file("/example")`, "read_file", helpers == TemplateHelpers.fileReading);
+		checkHelper(`sections("a", "b")`, "sections", helpers == TemplateHelpers.fileReading);
 		foreach (name; ["has_entry", "has_file", "has_dir"])
 			checkHelper(name ~ `("example")`, name, helpers == TemplateHelpers.discovery);
 	}
+}
+
+unittest // sections strips arguments, drops empty or whitespace-only items, and rejects kwargs.
+{
+	import std.exception : assertThrown;
+
+	auto ast = loadTemplate(`{{ sections("  first \n", "", " \t\n ", "\nsecond  ", "third") }}`);
+	assert(createTemplateRenderer(ast, TemplateHelpers.fileReading).render(UniNode.emptyMapping)
+		== "first\n\nsecond\n\nthird");
+
+	auto emptyAst = loadTemplate(`{{ sections("", "   \n\t ") }}`);
+	assert(createTemplateRenderer(emptyAst, TemplateHelpers.fileReading).render(UniNode.emptyMapping) == "");
+
+	auto kwargsAst = loadTemplate(`{{ sections("a", sep="\n") }}`);
+	assertThrown!PromptConfigException(
+		createTemplateRenderer(kwargsAst, TemplateHelpers.fileReading).render(UniNode.emptyMapping));
 }
 
 unittest // Discovery predicates use the directory of each render.
