@@ -130,8 +130,7 @@ def restart_nudges(tid):
 with subtest("starting without limits clears the previous slice limits"):
     machine.succeed(ctl("start cydo.service"))
     machine.wait_for_open_port(3940)
-    service_logs = f"journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=cydo.service _PID={service_pid()}"
-    messages = value(service_logs)
+    messages = journal_text("_SYSTEMD_USER_UNIT=cydo.service", f"_PID={service_pid()}")
     match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice)", messages)
     assert match, messages
     slice_name = match[1]
@@ -192,17 +191,17 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     signal_target, = [member for member in members
                       if member != bwrap and members[member]["argv"][1:2] == ["sandbox-init"]]
     old_pid = service_pid()
-    cursor = json.loads(value(f"journalctl --no-pager -n 1 -o json _PID={old_pid}"))["__CURSOR"]
+    cursor = journal_cursor(f"_PID={old_pid}")
     started = time.monotonic()
     machine.succeed(ctl("restart cydo.service"), timeout=30)
     assert time.monotonic() - started < 30
     wait_collected(group)
     machine.fail(f"test -e /proc/{pid}")
-    journal = ["journalctl", "--no-pager", "-o", "cat", f"--after-cursor={cursor}"]
+    after = f"--after-cursor={cursor}"
     scope = group.rsplit("/", 1)[-1]
-    manager_logs = value(shlex.join(journal + ["USER_UNIT=cydo.service", f"USER_UNIT={scope}"]))
+    manager_logs = journal_text(after, "USER_UNIT=cydo.service", f"USER_UNIT={scope}")
     assert "Stopping timed out" not in manager_logs, manager_logs
-    old_logs = value(shlex.join(journal + ["_SYSTEMD_USER_UNIT=cydo.service", f"_PID={old_pid}"]))
+    old_logs = journal_text(after, "_SYSTEMD_USER_UNIT=cydo.service", f"_PID={old_pid}")
     assert "shutdown() complete" in old_logs, old_logs
     assert re.search(rf"signal SIGTERM to claude pid {signal_target}\b", old_logs), old_logs
     assert not re.search(rf"signal SIGKILL to claude pid (?:{bwrap}|{signal_target}|{pid})\b", old_logs), old_logs

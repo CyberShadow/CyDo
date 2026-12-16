@@ -40,6 +40,51 @@ def value(command):
     return output(command).decode().strip()
 
 
+def journal_query(*args, message_contains=None):
+    query = "journalctl --sync && " + shlex.join(["journalctl", "--no-pager", *args])
+    if message_contains is not None:
+        # Keep the query status via pipefail, even when the filter finds nothing.
+        query += ' | { grep -F -- ' + shlex.quote(message_contains) + ' || test "$?" -eq 1; }'
+    return query
+
+
+def journal(*match, message_contains=None):
+    records = output(journal_query("--all", "-o", "json", *match, message_contains=message_contains)).split(b"\n")
+    assert records.pop() == b""
+    entries = [json.loads(record) for record in records]
+    if message_contains is not None:
+        return [entry for entry in entries if message_contains in str(entry.get("MESSAGE"))]
+    return entries
+
+
+
+def journal_text(*match):
+    return value(journal_query("-o", "cat", *match))
+
+
+def journal_cursor(*match):
+    return json.loads(value(journal_query("-n", "1", "-o", "json", *match)))["__CURSOR"]
+
+
+def journal_has(pattern, *match):
+    query = journal_query("-o", "cat", *match)
+    command = (
+        f'messages=$({query}) || exit 2; '
+        f'printf "%s" "$messages" | grep -Ec -- {shlex.quote(pattern)} >/dev/null'
+    )
+    status, diagnostic = machine.execute(command, timeout=HANG_TIMEOUT)
+    assert status in (0, 1), (status, query, pattern, diagnostic)
+    return status == 0
+
+
+def timestamp(fragment, *match):
+    entries = journal(*match)
+    times = [int(entry["__MONOTONIC_TIMESTAMP"]) for entry in entries
+             if fragment in str(entry.get("MESSAGE"))]
+    assert times, (fragment, match, entries)
+    return max(times)
+
+
 def properties(unit, *names):
     options = " ".join(f"-p {name}" for name in names)
     return dict(line.split("=", 1) for line in value(ctl(f"show {unit} {options}")).splitlines())

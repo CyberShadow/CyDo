@@ -1,16 +1,5 @@
 import re
 
-def journal(*match):
-    records = output(shlex.join(["journalctl", "--no-pager", "--all", "-o", "json", *match])).split(b"\n")
-    assert records.pop() == b""
-    return [json.loads(record) for record in records]
-
-
-def timestamp(entries, fragment):
-    return max(int(entry["__MONOTONIC_TIMESTAMP"]) for entry in entries
-               if fragment in str(entry.get("MESSAGE")))
-
-
 def assert_graceful_shutdown(logs, after, tid):
     entries = journal(logs, f"--after-cursor={after}")
     assert any("shutdown() complete" in str(entry.get("MESSAGE")) for entry in entries)
@@ -144,10 +133,10 @@ with subtest("user service and instance slice"):
     machine.wait_for_open_port(3940)
     machine.succeed(ctl("is-active cydo.service"))
     assert value(f"cat /proc/{service_pid()}/cgroup").endswith("app.slice/cydo.service")
-    service_logs = "journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=cydo.service"
+    service_unit = "_SYSTEMD_USER_UNIT=cydo.service"
     listen_line = f"{listen_log} http://localhost:3940"
-    machine.wait_until_succeeds(service_logs + " | grep -Fq " + shlex.quote(listen_line), timeout=HANG_TIMEOUT)
-    messages = value(service_logs)
+    retry(lambda _: journal_has(re.escape(listen_line), service_unit), timeout_seconds=HANG_TIMEOUT)
+    messages = journal_text(service_unit)
     match = re.search(r"Agent limits use (cydo_[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
     slice_name = match[1]
@@ -180,7 +169,7 @@ with subtest("session and one-shot scopes"):
     for one_shot_scope in sorted(one_shot_scopes):
         wait_scope_collected(one_shot_scope)
         assert not any("scope holder pid" in line and f"/{one_shot_scope} " in line
-                       for line in value(service_logs).splitlines()), one_shot_scope
+                       for line in journal_text(service_unit).splitlines()), one_shot_scope
     listed = f"find /sys/fs/cgroup{slice_group} -mindepth 1 -maxdepth 1 -name '*.scope' -printf '%f\\n'"
     machine.wait_until_succeeds(f'test "$({listed})" = {scope}', timeout=HANG_TIMEOUT)
 
@@ -198,18 +187,16 @@ with subtest("OOM containment and live reload"):
     assert not recovery_messages(tid)
     assert client("send", tid, 'reply with "still-alive"')["assistant_text"] == "still-alive"
     assert session_scope() == (pid, group, scope)
-    logs = "_SYSTEMD_USER_UNIT=cydo.service"
-    before_reload = journal(logs)[-1]["__CURSOR"]
+    logs = service_unit
+    before_reload = journal_cursor(logs)
     machine.succeed(alice("sed -i 's/max: 3G/max: 2G/' ~/.config/cydo/config.yaml"))
     machine.wait_until_succeeds(
         alice(f'test "$(systemctl --user show {slice_name} -p MemoryMax --value)" = 2147483648'),
         timeout=HANG_TIMEOUT,
     )
-    reload_logs = shlex.join([
-        "journalctl", "--no-pager", "-o", "cat", logs, f"--after-cursor={before_reload}",
-    ])
-    machine.wait_until_succeeds(reload_logs + " | grep -q 'Config reloaded successfully'", timeout=HANG_TIMEOUT)
-    assert "Config reload rejected" not in value(reload_logs)
+    reload_match = (logs, f"--after-cursor={before_reload}")
+    retry(lambda _: journal_has("Config reloaded successfully", *reload_match), timeout_seconds=HANG_TIMEOUT)
+    assert not journal_has("Config reload rejected", *reload_match)
     assert properties(scope, "MemoryMax")["MemoryMax"] == "1073741824"
 
     machine.succeed(alice("printf '  cpu: {weight: 25}\\n' >> ~/.config/cydo/config.yaml"))
@@ -251,8 +238,23 @@ with subtest("kernel OOM of Claude resumes the task"):
     old_pid = pid
     pid, group, scope = session_scope()
     assert pid != old_pid
-    assert f"Killed process {old_pid} (claude)" in value("journalctl --no-pager -k")
-    assert re.search(r"memory kill of claude pid -?\d+: MemoryKill\(kernelTaskLimit,", value(service_logs))
+    # The kernel prints the kill record after sending SIGKILL.
+    retry(lambda _: journal_has(rf"Killed process {old_pid} \(claude\)", "-k"),
+          timeout_seconds=HANG_TIMEOUT)
+    # CyDo logs the memory kill at reap, before submitting the recovery turn.
+    if not journal_has(r"memory kill of claude pid -?[0-9]+: MemoryKill\(kernelTaskLimit,", service_unit):
+        diagnostic_errors: list[Exception] = [AssertionError("Missing kernel task memory-kill journal message")]
+        for label, diagnose in (
+            ("memory_kills", lambda: journal(message_contains="memory kill of claude pid")),
+            ("suppression", lambda: journal("MESSAGE_ID=a596d6fe7bfa4994828e72309e95d61e")),
+            ("journal_files", lambda: value("ls -l /var/log/journal/*/")),
+        ):
+            try:
+                print(f"{label}: {diagnose()}", flush=True)
+            except Exception as error:
+                print(f"{label} failed: {error}", flush=True)
+                diagnostic_errors.append(error)
+        raise ExceptionGroup("Kernel OOM journal diagnostics", diagnostic_errors)
     assert client("send", tid, 'reply with "after-kernel-oom"')["assistant_text"] == "after-kernel-oom"
 
 
@@ -275,7 +277,9 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
         assert status == 137, (status, stdout().decode())
         wait_agent_gone(old_scope, old_pid)
         wait_holder_gone(old_holder)
-        assert f"Killed process {old_pid} (claude)" in value("journalctl --no-pager -k")
+        # The kernel prints the kill record after sending SIGKILL.
+        retry(lambda _: journal_has(rf"Killed process {old_pid} \(claude\)", "-k"),
+              timeout_seconds=HANG_TIMEOUT)
         diagnostic = f"resumed automatically ({attempt} of 3)"
         machine.wait_until_succeeds(history + " | grep -Fq " + shlex.quote(diagnostic), timeout=HANG_TIMEOUT)
         machine.wait_until_succeeds("pgrep -f '^[^ ]+/cydo scope-holder$'", timeout=HANG_TIMEOUT)
@@ -300,7 +304,7 @@ with subtest("graceful stop preserves the task"):
     status = task_status(tid)
     assert status == "alive", status
     logs = f"_PID={service_pid()}"
-    before_stop = journal(logs)[-1]["__CURSOR"]
+    before_stop = journal_cursor(logs)
     machine.succeed(ctl("stop cydo.service"))
     # systemctl waits for the requested service job. With Before=cydo.service,
     # the propagated scope stop is ordered after that service stop job.
@@ -321,7 +325,7 @@ with subtest("explicit restart stops the old scope"):
     old_holder = scope_holder(scope_members(group))
     old_pid = service_pid()
     logs = f"_PID={old_pid}"
-    before_restart = journal(logs)[-1]["__CURSOR"]
+    before_restart = journal_cursor(logs)
     machine.succeed(ctl("restart cydo.service"))
     machine.fail(f"kill -0 {pid}")
     machine.fail(ctl(f"is-active -- {scope}"))
@@ -346,8 +350,8 @@ with subtest("crash stops the bound scope before automatic restart"):
     machine.succeed(ctl("is-active cydo.service"))
     assert service_pid() not in ("0", old_pid)
     # Both entries are from the same user systemd manager.
-    scope_stop = timestamp(journal(f"USER_UNIT={scope}"), "Stopped ")
-    service_start = timestamp(journal("USER_UNIT=cydo.service"), "Started ")
+    scope_stop = timestamp("Stopped ", f"USER_UNIT={scope}")
+    service_start = timestamp("Started ", "USER_UNIT=cydo.service")
     assert scope_stop < service_start
     assert_only_current_holder()
 
@@ -367,7 +371,9 @@ with subtest("oomd kills the agent scope and the task resumes"):
     wait_holder_gone(holder)
     reason = "systemd-oomd killed every process of this session"
     wait_for_recovery(tid, reason)
-    assert f"Killed {group} due to memory pressure" in value("journalctl --no-pager -u systemd-oomd")
+    # oomd-manager logs the record after oomd_cgroup_kill returns.
+    retry(lambda _: journal_has(re.escape(f"Killed {group} due to memory pressure"), "-u", "systemd-oomd"),
+          timeout_seconds=HANG_TIMEOUT)
     machine.succeed(ctl("stop cydo.service"))
     assert_no_holders()
     machine.wait_until_succeeds(f'test -z "$({listed})"', timeout=HANG_TIMEOUT)
