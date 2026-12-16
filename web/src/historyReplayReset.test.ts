@@ -1437,6 +1437,13 @@ it("restores only the submitted Claude prompt from an anchored undo suffix", () 
     },
     { ...user("meta", "Claude metadata"), is_meta: true },
     { ...user("summary", "Summary"), isCompactSummary: true },
+    {
+      ...user(
+        "notification",
+        "<task-notification><status>completed</status><summary>Background task completed</summary></task-notification>",
+      ),
+      native_origin: "task-notification",
+    },
   ];
   const task: TaskState = {
     ...makeTaskState(1, true, true),

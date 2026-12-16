@@ -16,7 +16,8 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
     !message.isSynthetic &&
     !message.isMeta &&
     message.localCommandRecovery?.role !== "output" &&
-    !message.isCompactSummary
+    !message.isCompactSummary &&
+    !message.nativeOrigin
   );
 }
 
