@@ -1810,6 +1810,35 @@ describe("submission acknowledgement routing", () => {
     assertWire(connection, tid, "quick-first-send", "quick-second-send");
   });
 
+  it("keeps the replacement request when an older history request fails", async () => {
+    const tid = 42;
+    const { connection, task } = await seedOrdinaryTask(tid);
+    testState.hidden = false;
+    testState.uuid = "before-reload";
+    await act(() => {
+      manager!.send(task.uuid, "First");
+    });
+    observeInvalidation(connection, tid);
+    connection.onControlMessage?.({ type: "task_reload", tid, reason: "exit" });
+    await flushAnimationFrames();
+    expect(connection.requestHistory).toHaveBeenCalledTimes(2);
+
+    historyError(connection, tid);
+    testState.uuid = "after-reload";
+    await act(() => {
+      manager!.send(task.uuid, "Second");
+    });
+    expect(connection.requestHistory).toHaveBeenCalledTimes(2);
+    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
+      "before-reload",
+      "after-reload",
+    ]);
+
+    replyWithEmptyHistory(connection, tid);
+    await flushAnimationFrames();
+    expect(connection.requestHistory).toHaveBeenCalledTimes(2);
+  });
+
   it("does not resend an already written nonce when reloads surround a history reply", async () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid);
