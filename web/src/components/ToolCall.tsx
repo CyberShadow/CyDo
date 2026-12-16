@@ -2888,85 +2888,59 @@ function TaskResultMarkdown({
 
 export function CarrierWaitSection({
   waiting,
-  answer = false,
-  taskLevel = false,
+  caller,
 }: {
   waiting: CarrierWait;
-  answer?: boolean;
-  taskLevel?: boolean;
+  caller: "call" | "answer" | "task";
 }) {
   const { batches, questions, queued_events } = waiting;
   return (
     <div class="tool-result-section tool-waiting" data-testid="cydo-waiting">
       <div class="tool-result-label">
-        {answer ? "Answer delivered, still waiting on" : "Waiting on"}
+        {caller === "answer"
+          ? "Answer delivered, still waiting on"
+          : "Waiting on"}
       </div>
       <div class="tool-result-container">
-        {batches.map(({ batch_id, running, finished }) => {
-          const progress = (
-            <span>
-              · {finished} of {running.length + finished} finished
-            </span>
-          );
-          return (
-            <div
-              key={batch_id}
-              class="tool-waiting-row"
-              data-testid="cydo-waiting-running"
+        {batches.map(({ batch_id, running, finished }) => (
+          <div key={batch_id} data-testid="cydo-waiting-running">
+            <TaskLinkCaption
+              caption={`Sub-tasks · ${finished} of ${finished + running.length} finished`}
             >
-              Sub-tasks running:
-              {running.map((tid, index) => {
-                const link = (
+              <div class="tool-waiting-links">
+                {running.map((tid) => (
                   <TaskLink
-                    layout="chip"
+                    key={tid}
+                    layout="row"
                     tid={tid}
                     testId="cydo-waiting-task-link"
                   />
-                );
-                return (
-                  <Fragment key={tid}>
-                    {" "}
-                    {index === running.length - 1 ? (
-                      <span class="tool-waiting-chip-group">
-                        {link}
-                        {progress}
-                      </span>
-                    ) : (
-                      link
-                    )}
-                  </Fragment>
-                );
-              })}
-              {running.length === 0 && <> {progress}</>}
-            </div>
-          );
-        })}
+                ))}
+              </div>
+            </TaskLinkCaption>
+          </div>
+        ))}
         {questions.map(({ qid, target_tid }) => (
-          <div
-            key={qid}
-            class="tool-waiting-row"
-            data-testid="cydo-waiting-question"
-          >
-            <span class="tool-waiting-chip-group">
-              <span>Answer to question {qid} from</span>
+          <div key={qid} data-testid="cydo-waiting-question">
+            <TaskLinkCaption caption={`Question ${qid} — answer from`}>
               <TaskLink
-                layout="chip"
+                layout="row"
                 tid={target_tid}
                 testId="cydo-waiting-task-link"
               />
-            </span>
+            </TaskLinkCaption>
           </div>
         ))}
         {queued_events > 0 && (
-          <div data-testid="cydo-waiting-queued">
-            {queued_events} queued {queued_events === 1 ? "event" : "events"}{" "}
-            {!taskLevel && "this call does not take"}
+          <div class="tool-waiting-note" data-testid="cydo-waiting-queued">
+            {queued_events} queued {queued_events === 1 ? "event" : "events"}
+            {caller !== "task" && " this call does not take"}
           </div>
         )}
         {batches.length === 0 &&
           questions.length === 0 &&
           queued_events === 0 && (
-            <div>
+            <div class="tool-waiting-note">
               No outstanding sub-tasks or questions; waiting for incoming
               questions
             </div>
@@ -3535,7 +3509,7 @@ export const ToolCall = memo(
           addsCarrierWaitDetails(qKey, enrichment.waiting, enrichment) && (
             <CarrierWaitSection
               waiting={enrichment.waiting}
-              answer={qKey === "cydo:Answer"}
+              caller={qKey === "cydo:Answer" ? "answer" : "call"}
             />
           )}
         {result && hasResultContent && (

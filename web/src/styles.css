@@ -2131,26 +2131,19 @@ button.task-bar-title {
   padding: 8px 12px;
 }
 
+.tool-waiting .tool-result-container,
+.tool-waiting-links {
+  display: grid;
+  /* Keep long task titles from widening the container. */
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .tool-waiting .tool-result-container {
-  font-size: 12px;
+  gap: 8px;
 }
 
-.tool-waiting-row {
-  font-size: var(--object-font-size);
-}
-
-.tool-waiting .task-link-chip {
-  display: inline-flex;
-  vertical-align: middle;
-}
-
-.tool-waiting-chip-group {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  gap: 0.25em;
-  vertical-align: middle;
-  white-space: nowrap;
+.tool-waiting-links {
+  gap: 3px;
 }
 
 .tool-streaming {
@@ -5742,8 +5735,7 @@ a.task-link:hover,
   color: var(--text-dim);
 }
 
-:is(.tool-call, .task-waiting)
-  .task-link-chip:not(.markdown-task-reference > .task-link-chip) {
+.tool-call .task-link-chip:not(.markdown-task-reference > .task-link-chip) {
   padding: 2px 10px;
 }
 
@@ -5783,10 +5775,14 @@ a.task-link:hover,
   margin-bottom: 4px;
 }
 
-.task-link-caption {
-  margin-bottom: 3px;
+.task-link-caption,
+.tool-waiting-note {
   font-size: 11px;
   color: var(--text-dim);
+}
+
+.task-link-caption {
+  margin-bottom: 3px;
 }
 
 @media (max-width: 520px) {

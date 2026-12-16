@@ -877,11 +877,9 @@ harnessTest(
         await expect(waiting).toContainText("Answer delivered, still waiting on");
         const running = waiting.locator('[data-testid="cydo-waiting-running"]');
         await expect(running).toContainText("1 of 2 finished");
-        await expect(running.locator("a.task-link-chip")).toHaveCount(1);
-        await expect(running.locator("a.task-link-chip")).toHaveAttribute(
-          "href",
-          "/task/2",
-        );
+        const link = running.locator('[data-testid="cydo-waiting-task-link"]');
+        await expect(link).toHaveCount(1);
+        await expect(link).toHaveAttribute("href", "/task/2");
       }
 
       await expectAnswerWait();

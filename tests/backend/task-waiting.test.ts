@@ -46,12 +46,12 @@ harnessTest(
       async () => (await waiting.count()) > 0,
     );
     const question = waiting.locator('[data-testid="cydo-waiting-question"]');
-    await expect(question).toContainText("Answer to question");
+    await expect(question).toContainText("Question ");
     await expect(question.locator(waitTaskLink)).toHaveAttribute(
       "href",
       `/task/${parent}`,
     );
-    const qid = (await question.textContent())?.match(/question (\d+)/)?.[1];
+    const qid = (await question.textContent())?.match(/Question (\d+)/)?.[1];
     assert.ok(qid);
 
     client.sendMessage(parent, `call answer ${qid} restart-reply`);

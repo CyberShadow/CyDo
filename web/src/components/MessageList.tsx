@@ -788,7 +788,7 @@ const MessageView = memo(
             <div class="message task-waiting" data-testid="task-waiting">
               <CarrierWaitSection
                 waiting={(msg.rawSource as CydoTaskWaitingEvent).waiting}
-                taskLevel
+                caller="task"
               />
             </div>
           );

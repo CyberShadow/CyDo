@@ -4091,6 +4091,9 @@ describe("callTargetTid", () => {
 describe("CyDo carrier wait", () => {
   const roots = ownedRoots();
   const selector = '[data-testid="cydo-waiting"]';
+  const runningGroup = '[data-testid="cydo-waiting-running"]';
+  const waitTaskLink = '[data-testid="cydo-waiting-task-link"]';
+  const rowLink = `a.task-link-row${waitTaskLink}`;
   const empty = { batches: [], questions: [], queued_events: 0 };
   const batches = [{ batch_id: 2, running: [3, 4], finished: 1 }];
   const questions = [{ qid: 42, target_tid: 7 }];
@@ -4153,24 +4156,45 @@ describe("CyDo carrier wait", () => {
   });
 
   it("shows running child links and the finished count when Task also has an open question", () => {
-    const row = renderWait({ ...empty, batches, questions })?.querySelector(
-      '[data-testid="cydo-waiting-running"]',
-    );
-    expect(row?.textContent).toContain("1 of 3 finished");
+    const waiting = renderWait({ ...empty, batches, questions })!;
+    const row = waiting.querySelector(runningGroup)!;
+    expect(row.textContent).toContain("Sub-tasks · 1 of 3 finished");
     expect(
-      Array.from(row!.querySelectorAll("a.task-link-chip"), (link) =>
+      Array.from(row.querySelectorAll(rowLink), (link) =>
         link.getAttribute("href"),
       ),
     ).toEqual(["/task/3", "/task/4"]);
+    expect(waiting.querySelector(".task-link-chip")).toBeNull();
   });
 
-  it("shows the wait when Task is waiting on a second batch", () => {
+  it("shows the second batch's progress and links in running order", () => {
+    const waiting = renderWait({
+      ...empty,
+      batches: [...batches, { batch_id: 3, running: [8, 6], finished: 0 }],
+    })!;
+    expect(waiting.querySelector(".tool-result-label")?.textContent).toBe(
+      "Waiting on",
+    );
+    const groups = waiting.querySelectorAll(runningGroup);
+    expect(groups).toHaveLength(2);
+    const second = groups[1]!;
+    expect(second.textContent).toContain("Sub-tasks · 0 of 2 finished");
     expect(
-      renderWait({
-        ...empty,
-        batches: [...batches, { batch_id: 3, running: [6], finished: 0 }],
-      }),
-    ).not.toBeNull();
+      Array.from(second.querySelectorAll(rowLink), (link) =>
+        link.getAttribute("href"),
+      ),
+    ).toEqual(["/task/8", "/task/6"]);
+  });
+
+  it("shows only the progress caption for a finished batch", () => {
+    const waiting = renderWait(
+      { ...empty, batches: [{ batch_id: 2, running: [], finished: 2 }] },
+      "Ask",
+    )!;
+    expect(waiting.querySelector(runningGroup)?.textContent).toBe(
+      "Sub-tasks · 2 of 2 finished",
+    );
+    expect(waiting.querySelectorAll(waitTaskLink)).toHaveLength(0);
   });
 
   it("hides the wait when Ask is waiting only on its own question", () => {
@@ -4204,9 +4228,10 @@ describe("CyDo carrier wait", () => {
   });
 
   it("shows that a blocked Answer has delivered its reply", () => {
-    expect(
-      renderWait({ ...empty, questions }, "Answer")?.textContent,
-    ).toContain("Answer delivered, still waiting on");
+    const waiting = renderWait({ ...empty, questions }, "Answer")!;
+    expect(waiting.querySelector(".tool-result-label")?.textContent).toBe(
+      "Answer delivered, still waiting on",
+    );
   });
 
   it("shows the question ID and target link when Ask is also waiting on a batch", () => {
@@ -4214,10 +4239,10 @@ describe("CyDo carrier wait", () => {
       { ...empty, batches, questions },
       "Ask",
     )?.querySelector('[data-testid="cydo-waiting-question"]');
-    expect(row?.textContent).toContain("Answer to question 42 from");
-    expect(row?.querySelector("a.task-link-chip")?.getAttribute("href")).toBe(
-      "/task/7",
-    );
+    expect(row?.textContent).toContain("Question 42 — answer from");
+    const links = row!.querySelectorAll(rowLink);
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute("href")).toBe("/task/7");
   });
 
   it("counts queued events", () => {
