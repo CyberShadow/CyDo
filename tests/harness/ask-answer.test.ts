@@ -941,8 +941,10 @@ harnessTest(
       ).toBeVisible();
       // master ask-answer.spec.ts:1524
       await client.waitFor(
-        "parent waits for its outstanding children",
-        () => client.tasks.get(parent)?.status === "waiting",
+        "parent awaits the user while owing child's question",
+        () =>
+          client.tasks.get(parent)?.status === "alive" &&
+          client.tasks.get(parent)?.needsAttention === true,
       );
       const start = client.frames.length;
       client.sendMessage(parent, `call ask ${child} held non-direct question?`);

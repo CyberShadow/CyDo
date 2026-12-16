@@ -968,9 +968,7 @@ class App
 			finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
 				jsonlTracker.finalReconcileJsonlIfPresent(tid, resolution);
 			},
-			stopJsonlWatch: (int tid) {
-				jsonlTracker.stopJsonlWatch(tid);
-			},
+			stopJsonlWatch: (int tid) => jsonlTracker.stopJsonlWatch(tid),
 			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
 			publishUndoTurnChange: &historyOperationsPublisher.publishUndoTurnChange,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
@@ -978,6 +976,7 @@ class App
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			isSingletonTask: &taskCreation.isSingletonTask,
 			hasOutstandingWork: &workflowTools.hasOutstandingWork,
+			awaitsUserAnswer: &workflowTools.awaitsUserAnswer,
 			breakWaitCycles: &workflowTools.breakWaitCycles,
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,

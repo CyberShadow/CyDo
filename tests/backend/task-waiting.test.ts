@@ -21,11 +21,12 @@ harnessTest(
     );
     const childMessages = currentMessageList(taskView(client, child));
     await client.waitFor(
-      "child's Ask is blocked and parent is idle waiting",
+      "child's Ask is blocked and parent awaits the user",
       () =>
         client.tasks.get(child)?.status === "waiting" &&
         client.toolBlocks(child, "cydo:Ask").some((block) => !block.result) &&
-        client.tasks.get(parent)?.status === "waiting" &&
+        client.tasks.get(parent)?.status === "alive" &&
+        client.tasks.get(parent)?.needsAttention === true &&
         client.tasks.get(parent)?.isProcessing === false,
     );
     await client.reloadHistory(child);

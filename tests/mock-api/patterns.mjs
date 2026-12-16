@@ -635,27 +635,35 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       },
     };
 
-  // One child stays busy while the other releases the parent's Task carrier.
-  match = userText.match(/\bcall held-question-test (\/[\w./-]+)(?=\s|$)/);
-  if (match)
+  // One or two children stay busy while another releases the parent's Task carrier.
+  match = userText.match(
+    /\bcall held-question-test (\/[\w./-]+)(?: (\/[\w./-]+))?(?=\s|$)/,
+  );
+  if (match) {
+    const tasks = [
+      {
+        task_type: "research",
+        prompt: `run held-question gate ${match[1]}`,
+        description: "Busy child",
+      },
+    ];
+    if (match[2])
+      tasks.push({
+        task_type: "research",
+        prompt: `run held-question gate ${match[2]}`,
+        description: "Second busy child",
+      });
+    tasks.push({
+      task_type: "research",
+      prompt: "call ask am I doing this right?",
+      description: "Questioning child",
+    });
     return {
       type: "tool_call",
       name: "mcp__cydo__Task",
-      input: {
-        tasks: [
-          {
-            task_type: "research",
-            prompt: `run held-question gate ${match[1]}`,
-            description: "Busy child",
-          },
-          {
-            task_type: "research",
-            prompt: "call ask am I doing this right?",
-            description: "Questioning child",
-          },
-        ],
-      },
+      input: { tasks },
     };
+  }
 
   // "call busy-child-test" → two children:
   //   - child A (tid+1): creates a grandchild that stalls → becomes "waiting"

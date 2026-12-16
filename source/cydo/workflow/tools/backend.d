@@ -2680,13 +2680,20 @@ private:
 		return earliest == int.max ? 0 : earliest;
 	}
 
+	private bool isHumanDriven(const TaskData* task) =>
+		task.turns.userOwned || isInteractiveTask(task);
+
+	public bool awaitsUserAnswer(int tid) =>
+		isHumanDriven(requireTask(tid, "User answer check requires a live task"))
+			&& presentedQuestionFor(tid) != 0;
+
 	public bool breakWaitCycles(int tid, AgentSession target)
 	{
 		import std.algorithm : canFind;
 
 		// A human driver can answer questions while the task is waiting.
 		auto task = requireTask(tid, "Cycle detection requires a live task");
-		if (task.turns.userOwned || isInteractiveTask(task))
+		if (isHumanDriven(task))
 			return false;
 
 		auto wait = describeWait(tid);
@@ -12864,6 +12871,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
 			hasOutstandingWork: &b.hasOutstandingWork,
+			awaitsUserAnswer: &b.awaitsUserAnswer,
 			breakWaitCycles: &b.breakWaitCycles,
 			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
 			sendBackgroundWorkReminder: (int tid, AgentSession target, const(BackgroundWork)[] work) {
@@ -13322,7 +13330,8 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 				assert(runner.writableSession(t) is originalSession && task.turns.endRequested);
 				assert(diskScans == 1 && gateRetries == 0 && diagnostics == 0);
 				if (scenario == Case.lateEndBatch)
-					assert(task.turns.owed.isNull && task.status == statusBeforeRegistration);
+					assert(task.turns.owed.isNull && task.status == TaskStatus.waiting
+						&& task.turns.idleWaitingOnCydo);
 				return;
 			}
 
@@ -13672,7 +13681,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			assert(outputChecks == 0 && diskScans == 0 && !originalSession.inputClosed);
 			return;
 		}
-		if (scenario == Case.stopInteractive)
+		if (scenario == Case.stopInteractive || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles)
 			assert(task.status == TaskStatus.alive && aliveTurns == 1 && task.turns.quiescent);
 		else
 			assert(task.status == TaskStatus.waiting && aliveTurns == 0 && task.turns.quiescent);
@@ -13692,8 +13701,10 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			if (scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles)
 			{
 				assert(reminders.length == 0 && childAnswers.length == 0 && secondChildAnswers.length == 0);
+				assert(!task.turns.idleWaitingOnCydo && task.turns.owed.isNull);
 				assert(b.questions_[childQid].state == QuestionState.open && !b.questions_[childQid].reminded);
 				assert(b.questions_[secondChildQid].state == QuestionState.open && !b.questions_[secondChildQid].reminded);
+				assertRepeatSettlement();
 			}
 			assert(b.questions_[unrelatedQid].state == QuestionState.open && !b.questions_[unrelatedQid].reminded);
 			return;
@@ -14757,4 +14768,416 @@ unittest
 	assert(b.permissionPromptQueues_[tid].length == 1
 		&& b.permissionPromptQueues_[tid][0].prompt.toolUseId == "tool-2");
 	assert(backing[0] == typeof(backing[0]).init);
+}
+
+@("Interactive root owing a presented child question settles alive with needsAttention")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
+		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
+		withGitMetadataLaunchFixture;
+
+	enum root = 1, child = 2;
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-interactive-owed-ask", (GitMetadataLaunchFixture git) {
+		auto f = new BatchInvariantFixture(git.root);
+		foreach (tid; 1 .. 3)
+		{
+			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
+			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
+			f.tasks[tid].status = TaskStatus.active;
+			f.persistence.setStatus(tid, "active");
+		}
+		auto task = root in f.tasks;
+		task.taskType = "runner";
+		task.agentName = "fake";
+		TaskTypeDef interactiveType;
+		interactiveType.name = "runner";
+		interactiveType.agent = "fake";
+		f.taskTypes ~= interactiveType;
+		f.entryPointsByProject[task.projectPath] = [UserEntryPointDef("runner", "runner", "Runner")];
+		f.tasks[child].parentTid = root;
+		f.tasks[child].relationType = "subtask";
+
+		auto b = f.makeBackend();
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in f.tasks,
+			persistStatus: &f.persistence.setLifecycleStatus,
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		b.host_.transitionTaskFrom = &lifecycle.applyTransition;
+		b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notice) {
+			lifecycle.applyTransition(tid, [from], to, notice);
+		};
+		b.host_.persistResultText = &f.persistence.setResultText;
+		import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: lifecycle.getTask,
+			devMode: () => true,
+			suggestionsEnabled: () => false,
+		));
+		b.host_.derivedTextJobs = () => jobs;
+		b.host_.isSingletonTask = (const TaskData*) => false;
+		bool[] persistedAttention;
+		b.host_.persistNeedsAttention = (int tid, bool value) {
+			if (tid == root)
+				persistedAttention ~= value;
+		};
+		CydoTaskWaitingEvent[] waitingEvents;
+		b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent ev) {
+			if (tid == root)
+				waitingEvents ~= ev;
+		};
+
+		auto config = new CydoConfig;
+		int aliveTurns;
+		string[] deliveries;
+		auto host = TaskSessionRunnerHost(
+			getTask: lifecycle.getTask,
+			currentConfig: () => config,
+			taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner:\n    model_class: large\n"),
+			hasLiveBatchOwner: &b.hasLiveBatchOwner,
+			hasPendingChildQuestion: &b.hasPendingChildQuestion,
+			hasOutstandingWork: &b.hasOutstandingWork,
+			awaitsUserAnswer: &b.awaitsUserAnswer,
+			breakWaitCycles: &b.breakWaitCycles,
+			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
+			onTaskTurnCompletedAlive: (int tid) {
+				aliveTurns++;
+				b.onTaskTurnCompletedAlive(tid);
+			},
+			pump: &b.pump,
+			persistResultText: &f.persistence.setResultText,
+			transitionTaskFrom: &lifecycle.applyTransition,
+			evaluateDiskUsage: (int tid) => resolve(DiskEvaluation.init),
+			taskDir: (const TaskData*) => git.root,
+			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
+			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
+			recordChildTerminal: &b.recordChildTerminal,
+		);
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(host, agent);
+		auto runner = new FollowUpExitRunner(git.root, host);
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(root));
+		task.turns.onIdleWaitChanged = () => b.publishTaskWaiting(root);
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		b.host_.resettleIdle = &runner.resettleIdle;
+		auto fixtureWake = b.host_.wakeSession;
+		b.host_.wakeSession = (int tid, TaskWakeWrite write) =>
+			tid == root ? runner.wakeSession(tid, write) : fixtureWake(tid, write);
+		b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) {
+			assert(runner.sessionForTask(tid) is target);
+			foreach (block; content)
+				deliveries ~= block.text;
+			auto recipient = tid in f.tasks;
+			if (recipient.status != TaskStatus.active)
+				lifecycle.applyTransition(tid, [TaskStatus.waiting, TaskStatus.alive, TaskStatus.completed],
+					TaskStatus.active, TaskNotificationChange.preserve);
+			return resolve(receiveForTest(recipient, claim, SubmissionOutcome(), true, commit));
+		};
+
+		runner.resumeTask(root).ignoreResult();
+		drainNextTicks();
+		auto session = agent.session;
+
+		// Root spawns child, child Asks root, root ends its turn to ask the user.
+		task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+		McpResult[] taskResults, childAnswers;
+		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(child)], new ToolCallCancellation)
+			.then((McpResult result) { taskResults ~= result; }).ignoreResult();
+		drainNextTicks();
+		b.handleAsk("2", new RecordingEnricher, "Need user decision", root, new ToolCallCancellation)
+			.then((McpResult result) { childAnswers ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(taskResults.length == 1 && !taskResults[0].isError);
+		auto qid = parseMailboxIncomingEvent!QuestionResult(taskResults[0]).qid;
+		b.onToolCallDelivered("1", taskResults[0]);
+
+		session.result(false, "Asking the user before answering child");
+		drainNextTicks();
+		assert(task.status == TaskStatus.alive && task.needsAttention && aliveTurns == 1);
+		assert(persistedAttention == [true] && task.turns.owed.isNull);
+		assert(!task.turns.idleWaitingOnCydo && waitingEvents.length == 0);
+		assert(b.questions_[qid].state == QuestionState.open && !b.questions_[qid].reminded);
+		assert(!session.inputClosed && childAnswers.length == 0);
+
+		// Child's later result is still delivered as a turn even though root was alive.
+		f.tasks[child].resultText = "child finished";
+		assert(b.finalizeCompletedSubTask(child));
+		drainNextTicks();
+		assert(deliveries.length == 1 && deliveries[0].canFind("child finished"));
+		assert(task.status == TaskStatus.active && task.turns.turnPurpose == TurnPurpose.mainWork);
+		session.result(false, "summarized child result");
+		drainNextTicks();
+		assert(task.status == TaskStatus.alive && task.needsAttention && aliveTurns == 2);
+		assert(!session.inputClosed);
+	});
+}
+
+@("Held End still waits for outstanding work even when interactive root owes a presented question")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
+		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
+		withGitMetadataLaunchFixture;
+
+	enum root = 1, child = 2;
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-interactive-owed-held-end", (GitMetadataLaunchFixture git) {
+		auto f = new BatchInvariantFixture(git.root);
+		foreach (tid; 1 .. 3)
+		{
+			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
+			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
+			f.tasks[tid].status = TaskStatus.active;
+			f.persistence.setStatus(tid, "active");
+		}
+		auto task = root in f.tasks;
+		task.taskType = "runner";
+		task.agentName = "fake";
+		TaskTypeDef interactiveType;
+		interactiveType.name = "runner";
+		interactiveType.agent = "fake";
+		f.taskTypes ~= interactiveType;
+		f.entryPointsByProject[task.projectPath] = [UserEntryPointDef("runner", "runner", "Runner")];
+		f.tasks[child].parentTid = root;
+		f.tasks[child].relationType = "subtask";
+
+		auto b = f.makeBackend();
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in f.tasks,
+			persistStatus: &f.persistence.setLifecycleStatus,
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		b.host_.transitionTaskFrom = &lifecycle.applyTransition;
+		b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notice) {
+			lifecycle.applyTransition(tid, [from], to, notice);
+		};
+		import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: lifecycle.getTask,
+			devMode: () => true,
+			suggestionsEnabled: () => false,
+		));
+		b.host_.derivedTextJobs = () => jobs;
+		b.host_.isSingletonTask = (const TaskData*) => false;
+		CydoTaskWaitingEvent[] waitingEvents;
+		b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent ev) {
+			if (tid == root)
+				waitingEvents ~= ev;
+		};
+
+		auto config = new CydoConfig;
+		int aliveTurns, diskScans;
+		auto host = TaskSessionRunnerHost(
+			getTask: lifecycle.getTask,
+			currentConfig: () => config,
+			taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner:\n    model_class: large\n"),
+			hasLiveBatchOwner: &b.hasLiveBatchOwner,
+			hasPendingChildQuestion: &b.hasPendingChildQuestion,
+			hasOutstandingWork: &b.hasOutstandingWork,
+			awaitsUserAnswer: &b.awaitsUserAnswer,
+			breakWaitCycles: &b.breakWaitCycles,
+			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
+			onTaskTurnCompletedAlive: (int tid) {
+				aliveTurns++;
+				b.onTaskTurnCompletedAlive(tid);
+			},
+			pump: &b.pump,
+			persistResultText: &f.persistence.setResultText,
+			transitionTaskFrom: &lifecycle.applyTransition,
+			evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
+			taskDir: (const TaskData*) => git.root,
+			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
+			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
+			recordChildTerminal: &b.recordChildTerminal,
+		);
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(host, agent);
+		auto runner = new FollowUpExitRunner(git.root, host);
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(root));
+		task.turns.onIdleWaitChanged = () => b.publishTaskWaiting(root);
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		b.host_.resettleIdle = &runner.resettleIdle;
+
+		runner.resumeTask(root).ignoreResult();
+		drainNextTicks();
+		auto session = agent.session;
+
+		task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+		McpResult[] taskResults;
+		b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(child)], new ToolCallCancellation)
+			.then((McpResult result) { taskResults ~= result; }).ignoreResult();
+		drainNextTicks();
+		b.handleAsk("2", new RecordingEnricher, "Need user decision", root, new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		b.onToolCallDelivered("1", taskResults[0]);
+
+		// Request End before the turn finishes: End must hold and wait on the child.
+		runner.requestTaskEnd(root);
+		session.result(false, "ended while End requested");
+		drainNextTicks();
+		assert(task.status == TaskStatus.waiting && task.turns.endRequested);
+		assert(aliveTurns == 0 && !task.needsAttention && diskScans == 0 && !session.inputClosed);
+		assert(task.turns.idleWaitingOnCydo && waitingEvents.length == 1 && waitingEvents[0].waiting.batches.length == 1);
+	});
+}
+
+@("Re-entering CyDo wait after alive awaits-user settlement transitions to waiting and preserves attention")
+unittest
+{
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
+		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
+		withGitMetadataLaunchFixture;
+	import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
+
+	enum root = 1, asker = 2, sibling = 3;
+	foreach (pressEnd; [true, false])
+	{
+		auto gitEnv = testGitEnvironment();
+		withGitMetadataLaunchFixture(gitEnv, "cydo-interactive-owed-reentry", (GitMetadataLaunchFixture git) {
+			auto f = new BatchInvariantFixture(git.root);
+			foreach (tid; 1 .. 4)
+			{
+				assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
+				f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
+				f.tasks[tid].status = TaskStatus.active;
+				f.persistence.setStatus(tid, "active");
+			}
+			auto task = root in f.tasks;
+			task.taskType = "runner";
+			task.agentName = "fake";
+			TaskTypeDef interactiveType;
+			interactiveType.name = "runner";
+			interactiveType.agent = "fake";
+			f.taskTypes ~= interactiveType;
+			f.entryPointsByProject[task.projectPath] = [UserEntryPointDef("runner", "runner", "Runner")];
+			foreach (cid; [asker, sibling])
+			{
+				f.tasks[cid].parentTid = root;
+				f.tasks[cid].relationType = "subtask";
+			}
+
+			auto b = f.makeBackend();
+			bool[] persistedAttention;
+			auto lifecycle = TaskLifecycle(
+				getTask: (int tid) => tid in f.tasks,
+				persistStatus: &f.persistence.setLifecycleStatus,
+				persistNeedsAttention: (int tid, bool value) {
+					if (tid == root)
+						persistedAttention ~= value;
+				},
+				onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+			);
+			b.host_.transitionTaskFrom = &lifecycle.applyTransition;
+			b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notice) {
+				lifecycle.applyTransition(tid, [from], to, notice);
+			};
+			b.host_.persistNeedsAttention = lifecycle.persistNeedsAttention;
+			auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+				getTask: lifecycle.getTask,
+				devMode: () => true,
+				suggestionsEnabled: () => false,
+			));
+			b.host_.derivedTextJobs = () => jobs;
+			b.host_.isSingletonTask = (const TaskData*) => false;
+			CydoTaskWaitingEvent[] waitingEvents;
+			b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent ev) {
+				if (tid == root)
+					waitingEvents ~= ev;
+			};
+
+			auto config = new CydoConfig;
+			int aliveTurns, diskScans;
+			auto host = TaskSessionRunnerHost(
+				getTask: lifecycle.getTask,
+				currentConfig: () => config,
+				taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner:\n    model_class: large\n"),
+				hasLiveBatchOwner: &b.hasLiveBatchOwner,
+				hasPendingChildQuestion: &b.hasPendingChildQuestion,
+				hasOutstandingWork: &b.hasOutstandingWork,
+				awaitsUserAnswer: &b.awaitsUserAnswer,
+				breakWaitCycles: &b.breakWaitCycles,
+				sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
+				onTaskTurnCompletedAlive: (int tid) {
+					aliveTurns++;
+					b.onTaskTurnCompletedAlive(tid);
+				},
+				pump: &b.pump,
+				persistResultText: &f.persistence.setResultText,
+				transitionTaskFrom: &lifecycle.applyTransition,
+				evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
+				taskDir: (const TaskData*) => git.root,
+				resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
+				finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
+				recordChildTerminal: &b.recordChildTerminal,
+			);
+			auto agent = new YieldGateTestAgent;
+			configureControllableSessionHost(host, agent);
+			auto runner = new FollowUpExitRunner(git.root, host);
+			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(root));
+			task.turns.onIdleWaitChanged = () => b.publishTaskWaiting(root);
+			b.host_.sessionForTask = &runner.sessionForTask;
+			b.host_.canWrite = &runner.canWrite;
+			b.host_.resettleIdle = &runner.resettleIdle;
+
+			runner.resumeTask(root).ignoreResult();
+			drainNextTicks();
+			auto session = agent.session;
+
+			// Root settles alive with needsAttention while owing asker's question and sibling is busy.
+			task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+			McpResult[] taskResults;
+			b.registerBatchAndAwait("1", new RecordingEnricher,
+				[LaunchedTask(asker), LaunchedTask(sibling)], new ToolCallCancellation)
+				.then((McpResult result) { taskResults ~= result; }).ignoreResult();
+			drainNextTicks();
+			b.handleAsk("2", new RecordingEnricher, "Need user decision", root, new ToolCallCancellation).ignoreResult();
+			drainNextTicks();
+			b.onToolCallDelivered("1", taskResults[0]);
+
+			session.result(false, "Asking the user before answering child");
+			drainNextTicks();
+			assert(task.status == TaskStatus.alive && task.needsAttention && aliveTurns == 1);
+			assert(task.turns.owed.isNull && !task.turns.idleWaitingOnCydo && waitingEvents.length == 0);
+			assert(persistedAttention == [true]);
+
+			if (pressEnd)
+			{
+				// Repro (a): user presses End while sibling is busy and question is still open.
+				runner.requestTaskEnd(root);
+				drainNextTicks();
+				assert(task.turns.endRequested && diskScans == 0 && !session.inputClosed);
+				assert(task.status == TaskStatus.waiting && task.needsAttention);
+				assert(task.turns.idleWaitingOnCydo && waitingEvents.length == 1);
+				assert(waitingEvents[0].waiting.batches.length == 1 && waitingEvents[0].waiting.batches[0].finished == 0);
+				assert(persistedAttention == [true]);
+			}
+			else
+			{
+				// Repro (b): asker's question is withdrawn while sibling is still running.
+				lifecycle.applyTransition(asker, [TaskStatus.waiting], TaskStatus.failed, TaskNotificationChange.preserve);
+				b.recordChildTerminal(asker);
+				drainNextTicks();
+				assert(!session.inputClosed && aliveTurns == 1);
+				assert(task.status == TaskStatus.waiting && task.needsAttention);
+				assert(task.turns.idleWaitingOnCydo && waitingEvents.length == 1);
+				assert(waitingEvents[0].waiting.batches.length == 1 && waitingEvents[0].waiting.batches[0].finished == 1);
+				assert(persistedAttention == [true]);
+			}
+		});
+	}
 }

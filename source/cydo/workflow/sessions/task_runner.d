@@ -601,6 +601,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) abandonTreeWork;
 	bool delegate(const TaskData* td) isSingletonTask;
 	bool delegate(int tid) hasOutstandingWork;
+	bool delegate(int tid) awaitsUserAnswer;
 	bool delegate(int tid, AgentSession target) breakWaitCycles;
 	void delegate(int tid, string title) nativeTitleObserved;
 	bool delegate() shuttingDown;
@@ -906,6 +907,8 @@ class TaskSessionRunner
 		{
 			if (host_.hasOutstandingWork is null)
 				host_.hasOutstandingWork = (int) => false;
+			if (host_.awaitsUserAnswer is null)
+				host_.awaitsUserAnswer = (int) => false;
 			if (host_.breakWaitCycles is null)
 				host_.breakWaitCycles = (int, AgentSession) => false;
 			if (host_.nativeTitleObserved is null)
@@ -4297,6 +4300,12 @@ public:
 		{
 			requestDead(tid, userEnd: current.turns.endRequested).ignoreResult();
 		}
+		void settleAlive()
+		{
+			if (!owed.isNull)
+				current.turns.takeResult();
+			host_.onTaskTurnCompletedAlive(tid);
+		}
 		if (current.status == TaskStatus.failed || (owed.isNull && exitKeepsStatus(current.status)))
 		{
 			closeSettledSession();
@@ -4326,8 +4335,17 @@ public:
 				host_.publishTaskSnapshot(tid);
 				return;
 			}
+			if (!current.turns.endRequested && host_.awaitsUserAnswer(tid))
+			{
+				current.turns.setIdleWaitingOnCydo(false);
+				if (!owed.isNull || current.status != TaskStatus.alive)
+					settleAlive();
+				else
+					host_.publishTaskSnapshot(tid);
+				return;
+			}
 			current.turns.setIdleWaitingOnCydo(waitingOnCydo);
-			if (owed.isNull || current.status == TaskStatus.waiting)
+			if (current.status == TaskStatus.waiting || (!waitingOnCydo && owed.isNull))
 				host_.publishTaskSnapshot(tid);
 			else
 				host_.transitionTaskFrom(tid,
@@ -4374,8 +4392,7 @@ public:
 			runEndGates(tid);
 		else if (!owed.isNull)
 		{
-			current.turns.takeResult();
-			host_.onTaskTurnCompletedAlive(tid);
+			settleAlive();
 			return;
 		}
 
