@@ -1729,6 +1729,37 @@ it("keeps the fork inside the archived ordinary owner's subtree", () => {
   ]);
 });
 
+describe("Sidebar Antigravity subagents", () => {
+  const roots = ownedRoots();
+
+  it("renders a subtask icon at each level of the owner's subagent tree", () => {
+    const root = roots.create();
+    roots.render(
+      sidebar({
+        tasks: [
+          task(1),
+          task(2, { parentTid: 1, resourceKind: "agy_subagent" }),
+          task(3, { parentTid: 2, resourceKind: "agy_subagent" }),
+        ],
+        tasksLoading: false,
+        activeTaskId: null,
+        onSelectTask: vi.fn(),
+        getTaskHref: (id) => `/task/${id}`,
+      }),
+      root,
+    );
+
+    for (const [tid, depth] of [
+      [2, 1],
+      [3, 2],
+    ] as const) {
+      const row = root.querySelector(`.sidebar-item[data-tid="${tid}"]`);
+      expect(row?.querySelectorAll(".tree-connectors svg")).toHaveLength(depth);
+      expect(row?.querySelector(".task-type-icon-subtasks")).not.toBeNull();
+    }
+  });
+});
+
 it("keeps nested virtual resources under their immediate parents", () => {
   const owner = task(1);
   const parent = task(2, { parentTid: 1, resourceKind: "claude_subagent" });

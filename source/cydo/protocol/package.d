@@ -355,6 +355,7 @@ enum TaskResourceKind : string
 	claude_pre_undo = "claude_pre_undo",
 	codex_thread = "codex_thread",
 	copilot_subagent = "copilot_subagent",
+	agy_subagent = "agy_subagent",
 }
 
 struct TaskCapabilities

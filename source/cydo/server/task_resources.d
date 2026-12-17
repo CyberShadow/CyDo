@@ -34,6 +34,11 @@ struct TaskResourcesHost
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 }
 
+private bool requiresLaunchToolUse(TaskResourceKind kind) pure
+{
+	return kind == TaskResourceKind.claude_subagent || kind == TaskResourceKind.agy_subagent;
+}
+
 final class TaskResources
 {
 	private TaskResourcesHost host;
@@ -63,8 +68,8 @@ final class TaskResources
 			enforce(task.status == TaskStatus.completed || task.status == TaskStatus.failed,
 				"Virtual task requires a terminal persisted status");
 			enforce(task.resource.id.length != 0, "Virtual task requires a native resource id");
-			enforce(task.resource.kind != TaskResourceKind.claude_subagent || task.resourceToolUseId.length > 0,
-				"Claude subagent requires its launch tool-use ID");
+			enforce(!requiresLaunchToolUse(task.resource.kind) || task.resourceToolUseId.length > 0,
+				TaskSessionRunner.resourceKindSubject(task.resource.kind) ~ " requires its launch tool-use ID");
 			auto owner = ownerTid(task, host.getTask);
 			auto resources = &byOwner.require(owner);
 			enforce(task.resource !in *resources, "Duplicate virtual task resource");
@@ -130,7 +135,7 @@ final class TaskResources
 		{
 			auto resource = discovery.resource;
 			if (!resource.isVirtual || !resource.id.length || ![EnumMembers!TaskResourceKind].canFind(resource.kind)
-				|| !discovery.title.length || (resource.kind == TaskResourceKind.claude_subagent && !discovery.toolUseId.length))
+				|| !discovery.title.length || (requiresLaunchToolUse(resource.kind) && !discovery.toolUseId.length))
 				return "Invalid launch identity.";
 			if (indexed !is null)
 				if (auto tid = resource in *indexed)
@@ -325,8 +330,8 @@ final class TaskResources
 				&& [EnumMembers!TaskResourceKind].canFind(discovery.resource.kind),
 				"Discovery requires a kind and durable native id");
 			enforce(discovery.title.length > 0, "Resource discovery requires a title");
-			enforce(discovery.resource.kind != TaskResourceKind.claude_subagent || discovery.toolUseId.length > 0,
-				"Claude subagent requires its launch tool-use ID");
+			enforce(!requiresLaunchToolUse(discovery.resource.kind) || discovery.toolUseId.length > 0,
+				TaskSessionRunner.resourceKindSubject(discovery.resource.kind) ~ " requires its launch tool-use ID");
 			enforce(discovery.resource !in discoveries, "Duplicate resource discovery in batch");
 			discoveries[discovery.resource] = discovery;
 		}

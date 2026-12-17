@@ -3,6 +3,7 @@ const resourceIcons = {
   claude_pre_undo: "archive",
   codex_thread: "conversation",
   copilot_subagent: "work",
+  agy_subagent: "subtasks",
 } as const;
 
 import { DraftIndicator } from "./TaskTypeIcon";

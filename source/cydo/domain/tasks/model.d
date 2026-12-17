@@ -2714,6 +2714,7 @@ bool runStateFromOwnerHost(TaskResourceKind kind) pure
 	final switch (kind)
 	{
 	case TaskResourceKind.codex_thread:
+	case TaskResourceKind.agy_subagent:
 		return true;
 	case TaskResourceKind.whole_session:
 	case TaskResourceKind.claude_subagent:
@@ -4571,6 +4572,7 @@ unittest
 unittest
 {
 	assert(runStateFromOwnerHost(TaskResourceKind.codex_thread));
+	assert(runStateFromOwnerHost(TaskResourceKind.agy_subagent));
 	assert(!runStateFromOwnerHost(TaskResourceKind.whole_session));
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_subagent));
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_pre_undo));

@@ -87,3 +87,70 @@ unittest
 	auto error = collectException(resources.indexLoaded());
 	assert(error !is null && error.msg == "Virtual task must not own a session or use a worktree");
 }
+
+@("Antigravity subagent allocation requires a launch tool-use ID")
+unittest
+{
+	import cydo.agent.contract : ResourceDiscovery;
+	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
+
+	TaskData owner = TaskData(1, "local", "/repo");
+	owner.agentSessionId = "owner-session";
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
+	auto resources = new TaskResources(TaskResourcesHost(
+		getTask: tid => tid == owner.tid ? &owner : null,
+		taskSessionRunner: () => runner,
+		withMutationTransaction: (scope void delegate()) {
+			assert(0, "Invalid discovery reached the allocation transaction");
+		},
+	));
+	auto child = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.agy_subagent, "child"), title: "Child");
+
+	auto error = collectException(resources.allocate(owner.tid, [child]));
+	assert(error !is null && error.msg == "Antigravity subagent requires its launch tool-use ID");
+}
+
+@("Antigravity subagent rediscovery rejects a changed launch tool-use ID")
+unittest
+{
+	import cydo.agent.contract : ResourceDiscovery, TaskHistoryResolution;
+	import cydo.foundation.json : toJson;
+	import cydo.protocol : TaskDiagnosticEvent;
+	import cydo.server.task_resources : ResourceDiscoveryOrigin;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
+
+	TaskData[int] tasks = [
+		1: TaskData(1, "local", "/repo"),
+		2: loadedSubagent(2, 1, "child"),
+	];
+	tasks[1].agentSessionId = "owner-session";
+	tasks[2].resource.kind = TaskResourceKind.agy_subagent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: tid => tid in tasks));
+	string[] diagnostics;
+	auto resources = new TaskResources(TaskResourcesHost(
+		getTask: tid => tid in tasks,
+		forEachTask: (scope void delegate(ref TaskData) visit) {
+			foreach (ref task; tasks)
+				visit(task);
+		},
+		configureHistoryDriver: (ref TaskData task) {
+			task.history.resetResource(TaskHistoryResolution.missingResource());
+		},
+		taskSessionRunner: () => runner,
+		historyPipeline: () => pipeline,
+		makeTaskDiagnosticEventJson: (string subject, string body) {
+			diagnostics ~= body;
+			return toJson(TaskDiagnosticEvent(subject: subject, body: body));
+		},
+	));
+	resources.indexLoaded();
+
+	auto child = ResourceDiscovery(resource: tasks[2].resource,
+		title: "Child", toolUseId: "different-tool");
+	assert(resources.discover(1, [child], ResourceDiscoveryOrigin.historyReplay).length == 0);
+	assert(diagnostics == ["child: Launch identity changed."]);
+	assert(tasks[2].resourceToolUseId == "tool-child");
+}

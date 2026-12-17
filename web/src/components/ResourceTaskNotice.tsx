@@ -8,6 +8,7 @@ const resourceLabels = {
   claude_pre_undo: ["pre-undo history", "Claude"],
   codex_thread: ["child thread", "Codex"],
   copilot_subagent: ["subagent", "Copilot"],
+  agy_subagent: ["subagent", "Antigravity"],
 } as const;
 
 export function ResourceTaskNotice({

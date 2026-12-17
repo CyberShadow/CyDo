@@ -81,6 +81,35 @@ unittest
 	}
 }
 
+@("Antigravity subagent capabilities follow the owner and route state")
+unittest
+{
+	import std.conv : text;
+	import cydo.agent.drivers.agy : AgyAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	auto agy = new AgyAgent;
+	TaskData task;
+	task.status = TaskStatus.completed;
+	task.resource.kind = TaskResourceKind.agy_subagent;
+	foreach (running; [false, true])
+	foreach (ownerAlive; [false, true])
+	foreach (routeAttached; [false, true])
+	foreach (routeInputOpen; [false, true])
+	foreach (directInput; [typeof(task.resourceDirectInput).init,
+		typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
+	{
+		task.resourceNativeRun.running = running;
+		task.resourceDirectInput = directInput;
+		const expected = TaskCapabilities(manage: true,
+			interrupt: running, respond: ownerAlive && routeAttached);
+		assert(taskCapabilities(task, agy, ownerAlive, routeAttached, routeInputOpen) == expected,
+			text("Antigravity subagent capabilities: ownerAlive=", ownerAlive,
+				", routeAttached=", routeAttached, ", running=", running,
+				", routeInputOpen=", routeInputOpen, ", directInput=", directInput));
+	}
+}
+
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;

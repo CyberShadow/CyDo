@@ -2158,6 +2158,9 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
+		if (kind == TaskResourceKind.agy_subagent)
+			return TaskCapabilities(manage: true, interrupt: state.resourceRunning,
+				respond: state.ownerAlive && state.routeAttached);
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(
 			send: true, interrupt: true, stop: true, resume: true, draft: true,

@@ -1402,6 +1402,8 @@ class TaskSessionRunner
 			return AgentDriver.codex;
 		case TaskResourceKind.copilot_subagent:
 			return AgentDriver.copilot;
+		case TaskResourceKind.agy_subagent:
+			return AgentDriver.agy;
 		case TaskResourceKind.whole_session:
 			assert(0, "Whole sessions have no resource driver");
 		}
@@ -1419,6 +1421,8 @@ class TaskSessionRunner
 			return "Codex child thread";
 		case TaskResourceKind.copilot_subagent:
 			return "Copilot subagent";
+		case TaskResourceKind.agy_subagent:
+			return "Antigravity subagent";
 		case TaskResourceKind.whole_session:
 			assert(0, "Whole sessions have no resource subject");
 		}
