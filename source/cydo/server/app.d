@@ -19,7 +19,7 @@ import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConf
 import ae.utils.main : main;
 
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -98,7 +98,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : TaskStateMessage;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -283,11 +283,12 @@ class App
 			persistDraft: (tid, draft) => persistence.writeDraft(tid, draft),
 			broadcast: &clientHub.broadcast,
 			sendToSubscribedExcept: &clientHub.sendToSubscribedExcept,
-			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
+			finishTaskWrite: (ws, json, error) => clientHub.finishTaskWrite(ws, json, error),
 			replaceAskUserDraft: (tid, id, draft) => workflowTools.replaceAskUserDraft(tid, id, draft),
 			replacePermissionDraft: (tid, id, draft) => workflowTools.replacePermissionDraft(tid, id, draft),
 		));
 		taskSettings = new TaskSettings(TaskSettingsHost(
+			reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskList: taskList,
 			taskAgent: td => taskAgent(td),
@@ -305,7 +306,8 @@ class App
 			cancelTitleGeneration: tid => derivedTextJobs.cancelTitleGeneration(tid),
 			persistTitle: (tid, title) => persistence.setTitle(tid, title),
 			broadcastTitleUpdate: (tid, title) => broadcastTitleUpdate(tid, title),
-			finishTaskWrite: (ws, json, error, field, notice) => finishTaskWrite(ws, json, error, field, notice),
+			finishTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice),
+			finishAsyncTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice, true),
 			failFast: e => failFast(e),
 			taskRunning: (ref const TaskData td) => taskRunning(td),
 			isUnstartedDraft: task => isUnstartedDraft(task),
@@ -317,6 +319,7 @@ class App
 				commitTaskSelection(task, type, entry, agent, overrides),
 		));
 		taskPrompts = new TaskPrompts(TaskPromptsHost(
+			reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskSettings: taskSettings,
 			getTask: tid => tid in tasks,
@@ -349,6 +352,7 @@ class App
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		taskTypeSubscriptions = new TaskTypeSubscriptions(TaskTypeSubscriptionsHost(
+			reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskSettings: taskSettings,
 			notices: notices,
@@ -379,6 +383,7 @@ class App
 			&lookupTask, () => taskSessionRunner, () => historyPipeline,
 			&touchAndPersistLastActive, &taskList.broadcastTaskUpdate, &failFast));
 		sessionSteering = new SessionSteering(SessionSteeringHost(
+			reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskList: taskList,
 			taskPrompts: taskPrompts,
@@ -408,7 +413,7 @@ class App
 			generateSuggestions: (tid) { derivedTextJobs.generateSuggestions(tid); },
 			pumpWorkflow: (tid) { workflowTools.pump(tid); },
 			taskCanStop: (ref TaskData task) => currentTaskCapabilities(task).stop,
-			finishTaskWrite: (ws, json, error) => finishTaskWrite(ws, json, error),
+			finishTaskWrite: (ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true),
 			taskLaunchRefusal: &taskLaunchRefusal,
 		));
 		taskResources = new TaskResources(TaskResourcesHost(
@@ -527,6 +532,7 @@ class App
 		transport = new TransportAdapter(
 			webDistDir,
 			WebSocketCallbacks(
+				hub: clientHub,
 				onAccepted: &onWebSocketAccepted,
 				onMessage: &handleWsMessage,
 				onDisconnected: &onWebSocketDisconnected,
@@ -560,8 +566,8 @@ class App
 				persistence.setArchived(tid, archived);
 			},
 			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
-			sendError: (WebSocketAdapter ws, int tid, string message) {
-				ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			sendError: (Client ws, int tid, string message) {
+				clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 			},
 			sendAsyncError: &sendAsyncArchiveError,
 			markArchiveQueued: &markArchiveQueued,
@@ -806,6 +812,8 @@ class App
 		));
 		taskWaitingPublisher = &workflowTools.publishTaskWaiting;
 		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &clientHub.sendTo,
+			clientConnected: &clientHub.isConnected,
 			liveToolStarted: &liveToolCalls.toolStarted,
 			liveTurnEnded: &liveToolCalls.turnEnded,
 			discoverResources: &taskResources.discoverFromHistory,
@@ -833,7 +841,7 @@ class App
 			isSubscribed: &clientHub.isSubscribed,
 			subscribers: &clientHub.subscribers,
 			sendBufferedHistory: &clientHub.sendToSubscribedExcept,
-			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations, ulong generation) {
+			subscribe: (Client ws, int tid, Nullable!HistoryOperations operations, ulong generation) {
 				clientHub.subscribe(ws, tid, operations, generation);
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
@@ -1215,7 +1223,7 @@ class App
 		infof("shutdown() complete");
 	}
 
-	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "",
+	package(cydo.server) void onWebSocketAccepted(Client ws, string frontendBuildId = "",
 		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0)
 	{
 		if (feed == WebSocketFeed.attention)
@@ -1223,20 +1231,20 @@ class App
 
 		draftSync.connectionOpened(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
+		clientHub.reply(ws, Data(runtimeState.serverStatusMessage().representation));
 		clientHub.add(ws);
-		ws.send(Data(runtimeState.serverStatusMessage().representation));
-		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
+		clientHub.reply(ws, Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		taskTypeSubscriptions.serve(ws, "", "");
-		ws.send(Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
+		clientHub.reply(ws, Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
 		taskList.startBootstrap(ws, focusTid, clientHub);
-		ws.send(Data(notices.listMessage().representation));
+		clientHub.reply(ws, Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
-			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
+			clientHub.reply(ws, Data(toJson(ScanStatusMessage("scan_status", true)).representation));
 		foreach (payload; usageSnapshots)
-			ws.send(Data(payload.representation));
+			clientHub.reply(ws, Data(payload.representation));
 	}
 
-	package(cydo.server) void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
+	package(cydo.server) void onWebSocketDisconnected(Client ws, string reason, DisconnectType type)
 	{
 		draftSync.connectionClosed(ws, reason, type);
 		taskList.cancelBootstrap(ws);
@@ -1512,7 +1520,7 @@ class App
 		return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused;
 	}
 
-	package(cydo.server) void handleWsMessage(WebSocketAdapter ws, string text)
+	package(cydo.server) void handleWsMessage(Client ws, string text)
 	{
 		WsMessage json;
 		RequestHistory historyRequest;
@@ -1557,7 +1565,7 @@ class App
 				json.tid = cast(int) tid.integer;
 			json.dry_run = dryRun !is null && dryRun.type == JSONType.true_;
 			json.correlation_id = id.str;
-			TaskMutationService.rejectUndoTask(ws, json,
+			TaskMutationService.rejectUndoTask((Data data) => clientHub.reply(ws, data), json,
 				json.dry_run ? "Invalid undo preview request" : "Invalid undo request");
 			return;
 		}
@@ -1567,7 +1575,7 @@ class App
 			|| json.type == WsRequestType.set_task_type || json.type == WsRequestType.set_draft_selection;
 		if (settingWrite && json.correlation_id.length == 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
+			clientHub.reply(ws, Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
 			return;
 		}
 
@@ -1580,7 +1588,8 @@ class App
 		if (paused && json.type != WsRequestType.seal_draft
 			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
 			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
-				(socket, request, reason) => finishTaskWrite(socket, request, reason)))
+				(socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason),
+				&clientHub.reply))
 			return;
 		if (task !is null && json.type == WsRequestType.kill)
 		{
@@ -1592,7 +1601,7 @@ class App
 					task.status == TaskStatus.importable
 						? TaskRefusal(TaskRefusal.Kind.importable, "Import this session before using task commands")
 						: TaskRefusal(TaskRefusal.Kind.unsupported)));
-				return reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)),
+				return reportTaskRefusal(MutationReplySocket((Data data) => clientHub.reply(ws, data)),
 					json.tid, decision, json.type);
 			}
 		}
@@ -1607,7 +1616,7 @@ class App
 				if (json.type == WsRequestType.seal_draft)
 				{
 					if (auto reason = sealRefusal(*task, paused, decision))
-						return finishTaskWrite(ws, json, reason);
+						return clientHub.finishTaskWrite(ws, json, reason);
 				}
 				else if (!decision.admitted)
 				{
@@ -1615,16 +1624,16 @@ class App
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
 							|| json.type == WsRequestType.resume || settingWrite))
-						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
+						return clientHub.finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					auto reply = json.type == WsRequestType.undo_task
-						? MutationReplySocket.forUndo((Data data) => ws.send(data), json)
-						: MutationReplySocket((Data data) => ws.send(data));
+						? MutationReplySocket.forUndo((Data data) => clientHub.reply(ws, data), json)
+						: MutationReplySocket((Data data) => clientHub.reply(ws, data));
 					return reportTaskRefusal(reply, json.tid, decision, json.type);
 				}
 			}
 			else if (task.status == TaskStatus.importable)
 			{
-				ws.send(Data(toJson(ErrorMessage("error", "Import this session before using task commands", json.tid)).representation));
+				clientHub.reply(ws, Data(toJson(ErrorMessage("error", "Import this session before using task commands", json.tid)).representation));
 				return;
 			}
 		}
@@ -1641,13 +1650,13 @@ class App
 					: json.type == WsRequestType.pause ? taskSessionRunner.pauseTask(json.tid)
 					: taskSessionRunner.unpauseTask(json.tid);
 				if (reason !is null)
-					ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+					clientHub.reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 				break;
 			case WsRequestType.check_condition_wait:
 				auto refusal = task is null ? "Task does not exist"
 					: conditionWaits.checkNow(json.tid);
 				if (refusal !is null)
-					ws.send(Data(toJson(ErrorMessage("error", refusal, json.tid)).representation));
+					clientHub.reply(ws, Data(toJson(ErrorMessage("error", refusal, json.tid)).representation));
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
@@ -1675,7 +1684,7 @@ class App
 				if (task !is null)
 					outbox.beforeSeal(*task);
 				auto error = task is null ? "Task does not exist" : outbox.seal(*task, json);
-				finishTaskWrite(ws, json, error);
+				clientHub.finishTaskWrite(ws, json, error);
 				if (!error.length)
 					outbox.schedule(json.tid);
 				break;
@@ -1683,7 +1692,7 @@ class App
 			case WsRequestType.recall_outbox_item:
 			{
 				auto error = task is null ? "Task does not exist" : outbox.recall(*task, json);
-				finishTaskWrite(ws, json, error);
+				clientHub.finishTaskWrite(ws, json, error);
 				if (!error.length)
 					outbox.schedule(json.tid);
 				break;
@@ -1745,14 +1754,6 @@ class App
 	{
 		return task !is null && !task.resource.isVirtual && !task.firstSubmissionAccepted
 			&& task.status == TaskStatus.pending && !task.agentBound && !taskRunning(*task);
-	}
-
-	private void finishTaskWrite(WebSocketAdapter ws, WsMessage json, string error = null,
-		string errorField = null, string notice = null)
-	{
-		if (json.correlation_id.length)
-			clientHub.sendTo(ws, Data(toJson(TaskWriteResultMessage(
-				"task_write_result", json.tid, json.correlation_id, error, errorField, notice)).representation));
 	}
 
 	private string validateHistoryProfile(int tid, ConfiguredNativeHistoryContext context,
@@ -1913,9 +1914,8 @@ class App
 		});
 	}
 
-	package(cydo.server) void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
+	package(cydo.server) void handleRequestHistory(Client ws, RequestHistory json)
 	{
-		import ae.net.asockets : ConnectionState;
 		const startBefore = json.start_before;
 		if (!json.resume.isNull && (json.resume.get.window_start < 0
 			|| json.resume.get.window_start > json.resume.get.length))
@@ -2116,7 +2116,7 @@ class App
 				taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType);
 	}
 
-	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
+	private void handleInterruptMsg(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto task = tid in tasks;
@@ -2124,7 +2124,7 @@ class App
 			return;
 		void reportError(Exception e)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
+			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
 		}
 
 		if (runStateFromOwnerHost(task.resource.kind))
@@ -2143,7 +2143,7 @@ class App
 			taskSessionRunner.interruptTask(tid);
 	}
 
-	private void handleBackgroundToolCallMsg(WebSocketAdapter ws, WsMessage json)
+	private void handleBackgroundToolCallMsg(Client ws, WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "background_tool_call requires tool_use_id");
 		auto tid = json.tid;
@@ -2185,7 +2185,7 @@ class App
 	{
 		return archiveManager.isTransitioning(tid);
 	}
-	private void handleSetArchivedMsg(WebSocketAdapter ws, WsMessage json)
+	private void handleSetArchivedMsg(Client ws, WsMessage json)
 	{
 		auto content = json.content.json;
 		bool archived = content.length && content[0] == '"' && jsonParse!string(content) == "true";
@@ -2245,22 +2245,22 @@ class App
 		draftImages.upload(tid, id, name, mediaType, bytes, runtimeState.heicConverter, ready);
 	}
 
-	private void handleRemoveDraftImages(WebSocketAdapter ws, WsMessage json)
+	private void handleRemoveDraftImages(Client ws, WsMessage json)
 	{
 		auto task = json.tid in tasks;
 		if (task is null)
-			return finishTaskWrite(ws, json, "Task does not exist");
+			return clientHub.finishTaskWrite(ws, json, "Task does not exist");
 
 		draftImages.remove(*task, json.ids);
-		finishTaskWrite(ws, json);
+		clientHub.finishTaskWrite(ws, json);
 	}
 
-	private void handleSuggestionOutcomeMsg(WebSocketAdapter ws, WsMessage json)
+	private void handleSuggestionOutcomeMsg(Client ws, WsMessage json)
 	{
 		if (auto error = derivedTextJobs.recordSuggestionOutcome(
 			json.tid, json.trace_id, json.chip_text,
 			json.action.isNull ? "" : cast(string) json.action.get, json.note))
-			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
+			clientHub.reply(ws, Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
 	package(cydo.server) void handleDeleteTaskMsg(WsMessage json)
@@ -2310,25 +2310,25 @@ class App
 		historyPipeline.taskDeleted(tid);
 	}
 
-	private void handleForkTaskMsg(WebSocketAdapter ws, WsMessage json)
+	private void handleForkTaskMsg(Client ws, WsMessage json)
 	{
 		historyPipeline.prepareRewindView(json.tid);
 		taskMutationService.handleForkTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
-	package(cydo.server) void handleUndoTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleUndoTaskMsg(Client ws, WsMessage json)
 	{
 		taskMutationService.handleUndoTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
-	package(cydo.server) void handleEditMessage(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleEditMessage(Client ws, WsMessage json)
 	{
-		taskMutationService.handleEditMessage(ws, json);
+		taskMutationService.handleEditMessage((Data data) => clientHub.reply(ws, data), json);
 	}
 
-	package(cydo.server) void handleEditRawEvent(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handleEditRawEvent(Client ws, WsMessage json)
 	{
-		taskMutationService.handleEditRawEvent(ws, json);
+		taskMutationService.handleEditRawEvent((Data data) => clientHub.reply(ws, data), json);
 	}
 
 	/// Send a user message to a task's agent session.
@@ -2626,7 +2626,7 @@ class App
 		return true;
 	}
 
-	package(cydo.server) void sendAsyncArchiveError(WebSocketAdapter ws, int tid, string message)
+	package(cydo.server) void sendAsyncArchiveError(Client ws, int tid, string message)
 	{
 		clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 	}
@@ -2984,7 +2984,7 @@ class App
 		}
 	}
 
-	package(cydo.server) void publishResourceHistoryReset(int tid, scope WebSocketAdapter[] awaitingReply)
+	package(cydo.server) void publishResourceHistoryReset(int tid, scope Client[] awaitingReply)
 	{
 		emitTaskReload(tid, TaskReloadReason.history_lineage, null, awaitingReply);
 		taskList.broadcastTaskUpdate(tid);
@@ -3355,7 +3355,7 @@ class App
 	}
 
 	private void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor,
-		scope WebSocketAdapter[] awaitingReply)
+		scope Client[] awaitingReply)
 	{
 		if (tid !in tasks)
 			return;
@@ -3488,11 +3488,11 @@ class App
 		return null;
 	}
 
-	package(cydo.server) void handlePromoteTaskMsg(WebSocketAdapter ws, WsMessage json)
+	package(cydo.server) void handlePromoteTaskMsg(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto rejectPromotion = (string message) {
-			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 		};
 		if (tid < 0 || tid !in tasks)
 			return;
@@ -3796,7 +3796,7 @@ class App
 		clientHub.broadcast(toJson(FocusHintMessage("focus_hint", fromTid, toTid)));
 	}
 
-	private void unicastFocusHint(WebSocketAdapter ws, int fromTid, int toTid)
+	private void unicastFocusHint(Client ws, int fromTid, int toTid)
 	{
 		import cydo.foundation.json : toJson;
 		clientHub.sendTo(ws, Data(toJson(FocusHintMessage("focus_hint", fromTid, toTid)).representation));

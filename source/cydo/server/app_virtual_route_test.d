@@ -3,7 +3,7 @@ module cydo.server.app_virtual_route_test;
 version (unittest):
 
 import ae.net.asockets : DisconnectType;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.utils.promise : Promise, resolve;
 import ae.sys.data : Data;
 import configy.attributes : SetInfo;
@@ -211,7 +211,7 @@ private final class VirtualRouteHistoryFixture
 		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.resourceFeedActivity = (int) {};
 		// Keep the socket subscribed so it observes the installed generation.
-		pipeline.host_.resourceHistoryInvalidated = (int id, scope WebSocketAdapter[]) {
+		pipeline.host_.resourceHistoryInvalidated = (int id, scope Client[]) {
 			if (id == tid)
 				syncSubscriptionGeneration();
 		};
@@ -273,9 +273,9 @@ private final class VirtualRouteHistoryFixture
 	void syncSubscriptionGeneration()
 	{
 		const gen = task.history.deliveryGeneration;
-		base.app.clientHub.recordHistoryDelivery(base.socket, task.tid,
+		base.app.clientHub.recordHistoryDelivery(base.socket.client, task.tid,
 			HistoryReplayDelivery(gen, 0));
-		base.app.clientHub.subscribe(base.socket, task.tid, Nullable!HistoryOperations.init, gen);
+		base.app.clientHub.subscribe(base.socket.client, task.tid, Nullable!HistoryOperations.init, gen);
 	}
 
 	void close()
@@ -289,13 +289,13 @@ private final class VirtualRouteHistoryFixture
 		reads[0].fulfill(DriverHistory.init);
 		drainNextTicks();
 		assertInstalled(0);
-		assert(base.app.clientHub.isSubscribed(base.socket, task.tid));
+		assert(base.app.clientHub.isSubscribed(base.socket.client, task.tid));
 		before = base.socket.sent.length;
 	}
 
 	void submit(string draftImageId = null, string correlation = nonce)
 	{
-		base.app.handleWsMessage(base.socket, toJson(WsMessage(
+		base.app.handleWsMessage(base.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: task.tid, base_rev: Nullable!long(task.draftRev),
 			item_id: correlation, text: prompt, correlation_id: correlation,
 			image_ids: draftImageId.length ? [draftImageId] : null)));
@@ -344,8 +344,8 @@ private final class VirtualRouteHistoryFixture
 		auto app = base.app;
 		auto reloads = publications("task_reload");
 		assert(reloads.length == 1 && jsonParse!TaskReloadMessage(reloads[0]).tid == task.tid);
-		assert(!app.clientHub.isSubscribed(base.socket, task.tid));
-		app.handleWsMessage(base.socket, toJson(RequestHistory(tid: task.tid)));
+		assert(!app.clientHub.isSubscribed(base.socket.client, task.tid));
+		app.handleWsMessage(base.socket.client, toJson(RequestHistory(tid: task.tid)));
 		assert(reads.length == 2 && !task.history.isLoaded);
 	}
 
@@ -360,7 +360,7 @@ private final class VirtualRouteHistoryFixture
 		}
 		reads[read].fulfill(history);
 		drainNextTicks();
-		assert(base.app.clientHub.isSubscribed(base.socket, task.tid));
+		assert(base.app.clientHub.isSubscribed(base.socket.client, task.tid));
 		assert(itemAt(historyFrames[0], 0).text == "replayed prefix");
 	}
 
@@ -740,7 +740,7 @@ unittest
 	auto f = new VirtualRouteHistoryFixture(scratch.path);
 	scope (exit) f.close();
 	f.appendReceipt();
-	f.pipeline.handleRequestHistory(f.base.socket, f.task.tid, 1);
+	f.pipeline.handleRequestHistory(f.base.socket.client, f.task.tid, 1);
 	f.route.emitEcho(f.prompt, f.nonce);
 	drainNextTicks();
 	assert(f.frames.length == 0);
@@ -975,7 +975,7 @@ unittest
 	assert(prompt.type == "permission_prompt" && prompt.tid == f.task.tid && prompt.tool_use_id == "t1");
 	assert(f.task.hasPendingQuestion && !app.tasks[f.base.tid].hasPendingQuestion);
 
-	app.handleWsMessage(f.base.socket, toJson(WsMessage(type: "permission_prompt_response",
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: "permission_prompt_response",
 		tid: f.task.tid, tool_use_id: "t1", content: JSONFragment(toJson(`{"behavior":"allow"}`)))));
 	drainNextTicks();
 	assert(jsonParse!PermissionAllow(decision).behavior == "allow");
@@ -1074,7 +1074,7 @@ unittest
 	scope (exit) f.close();
 	f.loadForSend();
 
-	f.base.app.handleWsMessage(f.base.socket, toJson(WsMessage(
+	f.base.app.handleWsMessage(f.base.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
 		item_id: f.nonce, text: f.prompt, correlation_id: "seal")));
 	drainNextTicks();
@@ -1122,7 +1122,7 @@ unittest
 	auto app = f.base.app;
 	const tid = f.task.tid;
 	enum imageId = "00000000-0000-4000-8000-000000000201";
-	app.handleWsMessage(f.base.socket, toJson(WsMessage(type: "set_draft", tid: tid,
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: "set_draft", tid: tid,
 		base_rev: Nullable!long(f.task.draftRev), content: JSONFragment(toJson(f.prompt)))));
 	f.base.uploadTestDraftPng(tid, imageId);
 	auto image = app.persistence.loadDraftImage(tid, imageId).get;

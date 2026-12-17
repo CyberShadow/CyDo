@@ -24,7 +24,6 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -381,7 +380,7 @@ unittest
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, ws);
-	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
+	app.clientHub.subscribe(ws.client, tid, Nullable!HistoryOperations(
 		app.historyOperationsPublisher.forTask(tid)), app.tasks[tid].history.deliveryGeneration);
 
 	task.beginConfirmedNativeUndo((int) {});
@@ -437,9 +436,9 @@ unittest
 	message.tid = fixture.tid;
 	message.seq = 0;
 	message.anchor = "enqueue-1";
-	service.handleEditRawEvent(fixture.socket, message);
+	service.handleEditRawEvent((Data data) => app.clientHub.reply(fixture.socket.client, data), message);
 	assert(fixture.socket.sent[$ - 1].canFind("Editing events is not supported for this agent"));
-	service.handleEditMessage(fixture.socket, message);
+	service.handleEditMessage((Data data) => app.clientHub.reply(fixture.socket.client, data), message);
 	assert(fixture.socket.sent[$ - 1].canFind("Editing messages is not supported for this agent"));
 	assert(!td.history.isLoaded);
 }
@@ -491,7 +490,7 @@ unittest
 	auto caps = app.currentTaskCapabilities(*task);
 	assert(!caps.edit_message && !caps.edit_raw_event);
 	auto repliesBefore = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_message", tid: tid,
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "edit_message", tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement")))));
 	assert(fixture.socket.sent.length == repliesBefore + 1);
 	auto reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
@@ -500,7 +499,7 @@ unittest
 	assert(readText(path) == original);
 
 	enum replacement = `{"type":"user.message","id":"user-id","data":{"content":"replacement"}}`;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_raw_event", tid: tid,
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "edit_raw_event", tid: tid,
 		seq: 0, content: JSONFragment(toJson(replacement)))));
 	reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(fixture.socket.sent.length == repliesBefore + 2);
@@ -533,7 +532,11 @@ unittest
 	auto tid = fixture.tid;
 	auto agent = new CapabilityTestAgent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
-	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: (int tid) => tid in app.tasks));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		getTask: (int tid) => tid in app.tasks,
+	));
 	AgentConfig testConfig;
 	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	app.runtimeState.testConfig.agents["test"] = testConfig;
@@ -565,7 +568,7 @@ unittest
 			dry_run: preview, correlation_id: preview ? "capability-preview"
 				: settingWrite ? "capability-write" : null);
 		auto before = socket.sent.length;
-		app.handleWsMessage(socket, toJson(message));
+		app.handleWsMessage(socket.client, toJson(message));
 		assert(socket.sent.length == before + 1, command);
 		if (settingWrite)
 		{
@@ -595,7 +598,7 @@ unittest
 	agent.caps.send = false;
 	enum nonce = "00000000-0000-4000-8000-000000000093";
 	auto send = testSealDraft(app, tid, "not admitted", nonce);
-	app.handleWsMessage(socket, toJson(send));
+	app.handleWsMessage(socket.client, toJson(send));
 	assert(socket.sent.length == 1);
 	assertTaskWriteResult(socket.sent[0], send, "This task does not support seal_draft");
 	assertDenied!"interrupt"(["interrupt"]);
@@ -683,7 +686,7 @@ unittest
 
 		auto refusal = format!"This conversation is already open in task %d"(task.tid);
 		socket.sent = null;
-		app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "local"));
+		app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "local"));
 		assert(jsonParse!ErrorMessage(socket.sent[0]).message
 			== refusal);
 		assert(app.tasks[fixture.tid].status == TaskStatus.importable);
@@ -911,7 +914,9 @@ unittest
 	auto disconnected = new TestWebSocket;
 	scope (exit)
 		disconnected.disconnectIfConnected("test complete", DisconnectType.requested);
-	app.handleWsMessage(disconnected, toJson(RequestHistory(tid: tid, workspace: "local")));
+	disconnected.client = app.clientHub.register(disconnected);
+	disconnected.handleDisconnect = (reason, type) => app.clientHub.unregister(disconnected.client);
+	app.handleWsMessage(disconnected.client, toJson(RequestHistory(tid: tid, workspace: "local")));
 	fixture.requestHistory();
 	assert(fixture.driverReads == 1 && app.tasks[tid].history.isLoading);
 
@@ -1059,7 +1064,7 @@ unittest
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	app.handleWsMessage(fixture.base.socket,
+	app.handleWsMessage(fixture.base.socket.client,
 		toJson(WsMessage(type: "promote_task", tid: tid, workspace: "local")));
 	assert(app.tasks[tid].status == TaskStatus.completed);
 	fixture.base.socket.sent = null;
@@ -1123,17 +1128,17 @@ unittest
 		auto app = fixture.app;
 		foreach (socket; [origin, rejected, subscriber, liveSubscriber])
 			registerTestWebSocket(app, socket);
-		app.clientHub.subscribe(subscriber, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
-		app.clientHub.subscribe(liveSubscriber, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
+		app.clientHub.subscribe(subscriber.client, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
+		app.clientHub.subscribe(liveSubscriber.client, fixture.tid, Nullable!HistoryOperations.init, app.tasks[fixture.tid].history.deliveryGeneration);
 		fixture.blockedRead = new Promise!DriverHistory;
 		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"`(fixture.tid);
-		app.handleWsMessage(reader, request ~ "}");
+		app.handleWsMessage(reader.client, request ~ "}");
 		app.tasks[fixture.tid].status = TaskStatus.active;
 		auto invalidRequest = request ~ "," ~ invalid ~ "}";
-		app.handleWsMessage(origin, invalidRequest);
-		app.handleWsMessage(rejected, invalidRequest);
-		app.handleWsMessage(subscriber, invalidRequest);
-		app.handleWsMessage(origin, request ~ "}");
+		app.handleWsMessage(origin.client, invalidRequest);
+		app.handleWsMessage(rejected.client, invalidRequest);
+		app.handleWsMessage(subscriber.client, invalidRequest);
+		app.handleWsMessage(origin.client, request ~ "}");
 		enum nonce = "00000000-0000-4000-8000-000000000001";
 		app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
 			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true);
@@ -1188,16 +1193,16 @@ unittest
 		foreach (socket; [subscriber, observer, outsider, origin])
 			registerTestWebSocket(app, socket);
 		auto tid = fixture.tid;
-		app.clientHub.subscribe(subscriber, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
-		app.clientHub.subscribe(observer, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(subscriber.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(observer.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 		fixture.blockedRead = new Promise!DriverHistory;
 		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"}`(tid);
 		auto invalid = format!`{"type":"request_history","tid":%d,"max_events":-1}`(tid);
-		app.handleWsMessage(reader, request);
+		app.handleWsMessage(reader.client, request);
 		app.tasks[tid].status = TaskStatus.active;
-		app.handleWsMessage(subscriber, rejectRequest ? invalid : request);
-		app.handleWsMessage(outsider, invalid);
+		app.handleWsMessage(subscriber.client, rejectRequest ? invalid : request);
+		app.handleWsMessage(outsider.client, invalid);
 		enum nonce = "00000000-0000-4000-8000-000000000001";
 		app.historyPipeline.appendUnconfirmedUserMessage(tid,
 			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true);
@@ -1251,8 +1256,8 @@ unittest
 	fixture.blockedRead = new Promise!DriverHistory;
 	socket.sent.length = 0;
 	auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"}`(fixture.tid);
-	app.handleWsMessage(socket, request);
-	app.handleWsMessage(socket, request);
+	app.handleWsMessage(socket.client, request);
+	app.handleWsMessage(socket.client, request);
 	assert(fixture.driverReads == 1 && socket.sent.length == 0);
 
 	ImportableReconciliationCommit publish;
@@ -1271,7 +1276,7 @@ unittest
 	}
 
 	// The client sent this request before it received task_deleted.
-	app.handleWsMessage(socket, request);
+	app.handleWsMessage(socket.client, request);
 	assert(socket.sent.length == 4 && fixture.driverReads == 1);
 	auto crossing = jsonParse!ErrorMessage(socket.sent[3]);
 	assert(crossing.type == "error" && crossing.tid == fixture.tid && crossing.operation == "request_history");
@@ -1282,7 +1287,7 @@ unittest
 
 	auto nextTid = fixture.base.tid;
 	app.tasks[nextTid].history.reset(Watermark.none());
-	app.handleWsMessage(socket, format!`{"type":"request_history","tid":%d}`(nextTid));
+	app.handleWsMessage(socket.client, format!`{"type":"request_history","tid":%d}`(nextTid));
 	auto survivor = jsonParse!TaskHistoryEndMessage(socket.sent[$ - 1]);
 	assert(survivor.type == "task_history_end" && survivor.tid == nextTid);
 }
@@ -1383,9 +1388,9 @@ unittest
 	auto agent = app.taskSessionRunner.taskAgent(tid);
 	auto operations = app.historyOperationsPublisher.forTask(tid);
 	assert(operations == HistoryOperations.init);
-	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations(operations), app.tasks[tid].history.deliveryGeneration);
+	app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations(operations), app.tasks[tid].history.deliveryGeneration);
 
-	app.handleWsMessage(socket, toJson(WsMessage(type: "promote_task",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "promote_task",
 		tid: tid, workspace: "local")));
 	drainNextTicks();
 
@@ -1412,7 +1417,7 @@ unittest
 	enum sendNonce = "00000000-0000-4000-8000-000000000094";
 	auto beforeSend = socket.sent.length;
 	auto send = testSealDraft(app, fixture.tid, "not admitted", sendNonce);
-	app.handleWsMessage(socket, toJson(send));
+	app.handleWsMessage(socket.client, toJson(send));
 	assert(socket.sent.length == beforeSend + 1);
 	assertTaskWriteResult(socket.sent[$ - 1], send, "Import this session before using task commands");
 	foreach (command; ["create_task", "resume", "interrupt", "unsend_message",
@@ -1430,7 +1435,7 @@ unittest
 			message.dry_run = dryRun;
 			message.correlation_id = command == "undo_task" ? "offer-undo" : null;
 			auto before = socket.sent.length;
-			app.handleWsMessage(socket, toJson(message));
+			app.handleWsMessage(socket.client, toJson(message));
 			assert(socket.sent.length == before + 1, command);
 			auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 			const settingWrite = command == "set_entry_point" || command == "set_agent_name"
@@ -1451,7 +1456,7 @@ unittest
 	foreach (dryRun; [true, false])
 	{
 		auto before = socket.sent.length;
-		app.handleWsMessage(socket, `{"type":"undo_task","tid":`
+		app.handleWsMessage(socket.client, `{"type":"undo_task","tid":`
 			~ to!string(fixture.tid) ~ `,"unexpected_field":true,"dry_run":`
 			~ to!string(dryRun) ~ `,"correlation_id":"malformed-undo"}`);
 		assert(socket.sent.length == before + 1);
@@ -1464,7 +1469,7 @@ unittest
 
 	assert(task.status == TaskStatus.importable && fixture.driverReads == 0);
 
-	app.handleWsMessage(socket, `{"type":"request_history","tid":`
+	app.handleWsMessage(socket.client, `{"type":"request_history","tid":`
 		~ to!string(fixture.tid) ~ `,"workspace":"local"}`);
 	drainNextTicks();
 	assert(fixture.driverReads == 1 && task.history.isLoaded);
@@ -1478,14 +1483,14 @@ unittest
 
 	message.type = "promote_task";
 	message.correlation_id = null;
-	app.handleWsMessage(socket, toJson(message));
+	app.handleWsMessage(socket.client, toJson(message));
 	assert(task.status == TaskStatus.completed && task.workspace == "local");
 
 	assert(task.description.length == 0);
 	auto importedTitle = task.title;
 	assert(importedTitle.length > 0);
 	auto before = socket.sent.length;
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
 	assert(socket.sent.length == before + 1);
 	auto error = jsonParse!TaskWriteResultMessage(socket.sent[$ - 1]);
@@ -1562,19 +1567,19 @@ unittest
 
 	auto socket = fixture.base.socket;
 	auto before = socket.sent.length;
-	app.handleRequestHistory(socket, RequestHistory(tid: fixture.tid, workspace: "local"));
-	app.handleRequestHistory(socket, RequestHistory(tid: fixture.tid, workspace: "other"));
+	app.handleRequestHistory(socket.client, RequestHistory(tid: fixture.tid, workspace: "local"));
+	app.handleRequestHistory(socket.client, RequestHistory(tid: fixture.tid, workspace: "other"));
 	assert(socket.sent.length == before, "The rejection must wait for the older preview bundle");
 	drainNextTicks();
 	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 2]).type == "task_history_end");
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == fixture.tid && error.operation == "request_history");
 
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "other"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "other"));
 	error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == fixture.tid && error.message.canFind("into workspace 'other'"));
 	assert(task.status == TaskStatus.importable && task.workspace == "");
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "local"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "local"));
 	assert(task.status == TaskStatus.completed && task.workspace == "local");
 }
 
@@ -1654,10 +1659,10 @@ unittest
 	assert(updated, "A destination change must publish even when browse_only stays false");
 	drainNextTicks();
 
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
 	assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == outsideWorkspaceReason);
 	assert(task.status == TaskStatus.importable);
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "retained"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "retained"));
 	assert(task.status == TaskStatus.completed && task.workspace == "retained");
 }
 
@@ -1686,7 +1691,7 @@ unittest
 			assertThrown!Exception(app.resolveImportPreview(*task, "local"));
 		else
 		{
-			app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
+			app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
 			assert(jsonParse!ErrorMessage(socket.sent[0]).message
 				== "The imported session history is no longer available");
 		}
@@ -1733,7 +1738,7 @@ unittest
 	WsMessage message;
 	message.tid = fixture.tid;
 	message.workspace = "local";
-	app.handlePromoteTaskMsg(fixture.base.socket, message);
+	app.handlePromoteTaskMsg(fixture.base.socket.client, message);
 	assert(td.status == TaskStatus.completed && td.workspace == "local");
 
 	bool loaded;
@@ -1769,9 +1774,9 @@ unittest
 	message.tid = fixture.tid;
 	message.anchor = "message-id";
 	message.seq = 0;
-	app.handleEditMessage(socket, message);
+	app.handleEditMessage(socket.client, message);
 	auto messageReply = socket.sent[$ - 1];
-	app.handleEditRawEvent(socket, message);
+	app.handleEditRawEvent(socket.client, message);
 	auto eventReply = socket.sent[$ - 1];
 	assert(messageReply.canFind("Editing messages is not supported for this agent")
 		&& eventReply.canFind("Editing events is not supported for this agent"),
@@ -1788,7 +1793,7 @@ unittest
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto point = ResumePoint(serverEpoch(), app.tasks[tid].history.generation, 0);
-	app.handleWsMessage(fixture.base.socket, toJson(RequestHistory(tid: tid,
+	app.handleWsMessage(fixture.base.socket.client, toJson(RequestHistory(tid: tid,
 		resume: Nullable!ResumePoint(point))));
 	drainNextTicks();
 	assert(jsonParse!TaskHistoryStartMessage(fixture.base.socket.sent[0]).type == "task_history_start");

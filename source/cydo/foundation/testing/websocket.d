@@ -3,6 +3,7 @@ module cydo.foundation.testing.websocket;
 version (unittest):
 
 import core.time : MonoTime;
+import cydo.foundation.client : Client;
 import std.string : representation;
 
 import ae.net.asockets : ConnectionState, DisconnectType, IConnection, onNextTick, socketManager;
@@ -70,6 +71,7 @@ final class TestWebSocket : WebSocketAdapter
 		@property void handleBufferFlushed(void delegate() value) {}
 	}
 
+	Client client;
 	string[] sent;
 	private void delegate(string) onSend_;
 	private Peer peer;

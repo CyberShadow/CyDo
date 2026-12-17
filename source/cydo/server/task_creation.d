@@ -4,7 +4,7 @@ import std.exception : enforce;
 import std.format : format;
 import std.string : representation;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
@@ -43,8 +43,8 @@ struct TaskCreationHost
 	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
 	string delegate(string projectPath) taskTypeLoadRefusal;
-	void delegate(WebSocketAdapter ws, Data payload) sendTo;
-	void delegate(WebSocketAdapter ws, int fromTid, int toTid) unicastFocusHint;
+	void delegate(Client ws, Data payload) sendTo;
+	void delegate(Client ws, int fromTid, int toTid) unicastFocusHint;
 	Promise!SubmissionOutcome delegate(int tid, ContentBlock[] blocks) submitInitialMessage;
 }
 
@@ -61,7 +61,7 @@ final class TaskCreation
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
 	// Correlated browser creates use the task-write result for refusals.
-	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason, string errorField = null)
+	private void rejectBrowserTaskCreation(Client ws, string correlationId, string reason, string errorField = null)
 	{
 		if (correlationId.length == 0)
 			host.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
@@ -70,7 +70,7 @@ final class TaskCreation
 				error: reason, error_field: errorField)).representation));
 	}
 
-	void createTask(WebSocketAdapter ws, WsMessage json)
+	void createTask(Client ws, WsMessage json)
 	{
 		string projectPath;
 		if (json.project_path.length > 0)
@@ -105,7 +105,7 @@ final class TaskCreation
 		createBrowserTask(ws, json, projectPath, ep);
 	}
 
-	private const(UserEntryPointDef)* validateBrowserEntryPoint(WebSocketAdapter ws,
+	private const(UserEntryPointDef)* validateBrowserEntryPoint(Client ws,
 		string projectPath, string entryPoint, string correlationId)
 	{
 		if (auto refusal = host.taskTypeLoadRefusal(projectPath))
@@ -122,7 +122,7 @@ final class TaskCreation
 		return null;
 	}
 
-	private void createBrowserTask(WebSocketAdapter ws, WsMessage json, string projectPath,
+	private void createBrowserTask(Client ws, WsMessage json, string projectPath,
 		const UserEntryPointDef* ep)
 	{
 		string agentName;
@@ -407,14 +407,14 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 
 unittest // Browser creation refusals report the error without creating a task.
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 	import cydo.runtime.config : WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
 
 	auto state = new RuntimeState(null, RuntimeStateHost.init);
 	state.testConfig.workspaces = [WorkspaceConfig(name: "main", root: "/workspace")];
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 	auto creation = new TaskCreation(TaskCreationHost(
 		runtimeState: state,
 		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
@@ -422,9 +422,9 @@ unittest // Browser creation refusals report the error without creating a task.
 		},
 		entryPointsForProject: (string) => [UserEntryPointDef(name: "start")],
 		taskTypeLoadRefusal: (string project) => string.init,
-		sendTo: (WebSocketAdapter ws, Data payload) {
+		sendTo: (Client ws, Data payload) {
 			assert(ws is socket);
-			ws.send(payload);
+			(cast(TestClient) ws).sendForTest(payload);
 		},
 	));
 

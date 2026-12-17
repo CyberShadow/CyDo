@@ -20,7 +20,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -698,7 +698,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		});
 		scope (failure) socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
-		app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		app.tasks[tid].processQueue = new TaskProcessQueue(
 			(ProcessState state) { return resolve(state); },
 			ProcessState.Alive,
@@ -752,6 +752,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			publicationOrder ~= "unconfirmed";
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			subscribers: &app.clientHub.subscribers,
 			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			getTask: (int lookupTid) {
@@ -794,7 +796,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return app.planHistoryBroadcast(broadcastTid, event);
 			},
 			isSubscribed: &app.clientHub.isSubscribed,
-			subscribe: (WebSocketAdapter ws, int id, Nullable!HistoryOperations operations, ulong generation) {
+			subscribe: (Client ws, int id, Nullable!HistoryOperations operations, ulong generation) {
 				app.clientHub.subscribe(ws, id, operations, generation);
 			},
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
@@ -928,14 +930,14 @@ JSONL";
 				HistoryAccess(agent, profile, td.agentSessionId, path));
 		});
 		td.history.reset(watermarkFromPath(path));
-		fixture.app.clientHub.subscribe(fixture.socket, fixture.tid, Nullable!HistoryOperations.init, td.history.deliveryGeneration);
+		fixture.app.clientHub.subscribe(fixture.socket.client, fixture.tid, Nullable!HistoryOperations.init, td.history.deliveryGeneration);
 		assert(!td.history.isLoaded);
 		verify(fixture);
 	}
 
 	package(cydo.server) void submitBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
 	{
-		fixture.app.handleWsMessage(fixture.socket,
+		fixture.app.handleWsMessage(fixture.socket.client,
 			toJson(testSealDraft(fixture.app, fixture.tid, "browser submission", nonce)));
 		drainNextTicks();
 	}
@@ -983,6 +985,8 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 			app.tasks[survivor].status = TaskStatus.active;
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			getTask: (int tid) => tid in app.tasks,
 		));
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
@@ -1358,7 +1362,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		currentAgentScopeHost: () => fixture.app.runtimeState.agentScopeHost,
 		broadcastTask: (int tid, TranslatedEvent event) {
 			if (noticeOnly)
-				fixture.app.clientHub.sendTo(fixture.socket, Data(event.translated.representation));
+				fixture.app.clientHub.sendTo(fixture.socket.client, Data(event.translated.representation));
 		},
 		publishTaskSnapshot: (int tid) {
 			fixture.app.outbox.lifecycleChanged(tid);
@@ -1475,7 +1479,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	message.agent_name = agentName;
 	message.correlation_id = "00000000-0000-4000-8000-00000000003b";
 	message.entry_point = "direct";
-	fixture.app.taskCreation.createTask(fixture.socket, message);
+	fixture.app.taskCreation.createTask(fixture.socket.client, message);
 
 	int createdTid;
 	foreach (row; fixture.app.persistence.loadTasks())
@@ -1483,13 +1487,13 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			createdTid = row.tid;
 	auto task = &fixture.app.tasks[createdTid];
 	auto originalLineage = task.history.lineage;
-	fixture.app.clientHub.subscribe(fixture.socket, createdTid,
+	fixture.app.clientHub.subscribe(fixture.socket.client, createdTid,
 		Nullable!HistoryOperations.init, task.history.deliveryGeneration);
 	void seal(string text, string itemId)
 	{
 		auto request = WsMessage(type: "seal_draft", tid: createdTid, item_id: itemId,
 			text: text, base_rev: nullable(task.draftRev), correlation_id: itemId);
-		fixture.app.handleWsMessage(fixture.socket, cast(string) toJson(request));
+		fixture.app.handleWsMessage(fixture.socket.client, cast(string) toJson(request));
 		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	}
 
@@ -1539,7 +1543,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	}
 	if (scenario == "send then delete")
 	{
-		fixture.app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
+		fixture.app.clientHub.subscribe(fixture.socket.client, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 		seal("pending message", "00000000-0000-4000-8000-000000000101");
 		auto deletingQueue = task.processQueue;
 		assert(task.status == TaskStatus.pending && task.outbox.length == 1);
@@ -1665,7 +1669,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto app = fixture.app;
 			auto request = WsMessage(type: "close_stdin", tid: createdTid);
 			auto wire = cast(string) toJson(request);
-			void end() { app.handleWsMessage(fixture.socket, wire); }
+			void end() { app.handleWsMessage(fixture.socket.client, wire); }
 			void assertHeld()
 			{
 				assert(task.turns.endRequested);
@@ -2345,7 +2349,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(task.outbox.length == 1 && old.sendCalls == 1);
 				auto other = new TestWebSocket;
 				scope (exit) other.disconnectIfConnected("test complete", DisconnectType.requested);
-				app.handleWsMessage(other, wire);
+				registerTestWebSocket(app, other);
+				app.handleWsMessage(other.client, wire);
 				assertClose();
 				assertReturned("queued");
 				assert(old.sendCalls == 1);
@@ -2360,7 +2365,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assertHeld();
 				auto other = new TestWebSocket;
 				scope (exit) other.disconnectIfConnected("test complete", DisconnectType.requested);
-				app.handleWsMessage(other, wire);
+				registerTestWebSocket(app, other);
+				app.handleWsMessage(other.client, wire);
 				assert(task.processQueue.deadPending);
 				assertClose();
 				end();
@@ -2482,7 +2488,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assert(!task.turns.endRequested && !task.processQueue.deadPending && old.closes == 0);
 				assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.end_requested);
-				app.clientHub.subscribe(fixture.socket, createdTid, Nullable!HistoryOperations.init, task.history.deliveryGeneration);
+				app.clientHub.subscribe(fixture.socket.client, createdTid, Nullable!HistoryOperations.init, task.history.deliveryGeneration);
 				seal("new session",
 					"00000000-0000-4000-8000-000000000252");
 				drainNextTicks();
@@ -2518,7 +2524,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			switch (scenario)
 			{
 			case "purpose: approve retry":
-				app.sessionSteering.approveRetry(fixture.socket, WsMessage(tid: createdTid,
+				app.sessionSteering.approveRetry(fixture.socket.client, WsMessage(tid: createdTid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
 				break;
 			case "purpose: compaction":
@@ -2873,7 +2879,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (end)
 				runner.endTask(createdTid);
 			else
-				fixture.app.handleWsMessage(fixture.socket, (cast(string) toJson(WsMessage(type: "kill",
+				fixture.app.handleWsMessage(fixture.socket.client, (cast(string) toJson(WsMessage(type: "kill",
 					tid: createdTid, scope_: Nullable!KillScope(KillScope.task)))));
 			drainNextTicks();
 			assert(old.closes == (end ? 1 : 0));
@@ -3035,7 +3041,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		auto tab = new TestWebSocket;
 		scope (exit) tab.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(fixture.app, tab);
-		fixture.app.clientHub.subscribe(tab, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
+		fixture.app.clientHub.subscribe(tab.client, createdTid, Nullable!HistoryOperations.init, fixture.app.tasks[createdTid].history.deliveryGeneration);
 		auto request = WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task));
 		enum followUp = "stale tab prompt";
 		enum followUpId = "00000000-0000-4000-8000-000000000106";
@@ -3045,7 +3051,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.alive_ = false;
 			task.agentSessionId = "retired-owner-session";
 			fixture.app.runtimeState.testConfig.suggestions = false;
-			fixture.app.sessionSteering.resumeTask(fixture.socket, request);
+			fixture.app.sessionSteering.resumeTask(fixture.socket.client, request);
 			assert(task.processQueue.alivePending);
 		}
 
@@ -3069,12 +3075,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					old.reapedForTest = true;
 					old.reapedHandler();
 				}
-				app.sessionSteering.killTask(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(old.stops == (old.reapedForTest ? 0 : 1));
 			}
 			auto resumeRequest = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-supersession");
 			auto before = fixture.socket.sent.length;
-			app.sessionSteering.resumeTask(fixture.socket, resumeRequest);
+			app.sessionSteering.resumeTask(fixture.socket.client, resumeRequest);
 			assert(runner.sessionForTask(createdTid) is old);
 			old.deliverServerExit(0);
 			drainNextTicks();
@@ -3104,7 +3110,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				runner.startTask(createdTid, userReopen: true).ignoreResult();
 				assert(task.processQueue.alivePending);
 				before = fixture.socket.sent.length;
-				app.sessionSteering.resumeTask(fixture.socket, first);
+				app.sessionSteering.resumeTask(fixture.socket.client, first);
 				assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 				old.deliverServerExit(0);
 				drainNextTicks();
@@ -3116,15 +3122,15 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 			task.agentSessionId = "retired-owner-session";
 			auto second = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-second");
-			app.sessionSteering.resumeTask(fixture.socket, first);
-			app.sessionSteering.resumeTask(fixture.socket, second);
+			app.sessionSteering.resumeTask(fixture.socket.client, first);
+			app.sessionSteering.resumeTask(fixture.socket.client, second);
 			assert(task.processQueue.alivePending);
 			auto beforeStop = tab.sent.length;
 			if (scenario == "Kill cancels Resumes after reap")
 			{
 				old.reapedForTest = true;
 				old.reapedHandler();
-				app.sessionSteering.killTask(fixture.socket, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
+				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(!task.sessionKilled && old.stops == 0);
 			}
 			else
@@ -3144,7 +3150,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					assert(row.status == "completed");
 			auto fresh = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-stop");
 			before = fixture.socket.sent.length;
-			app.sessionSteering.resumeTask(fixture.socket, fresh);
+			app.sessionSteering.resumeTask(fixture.socket.client, fresh);
 			drainNextTicks();
 			replies = resumeReplies(fixture.socket.sent[before .. $]);
 			assert(replies.length == 1 && latestSession !is old);
@@ -3170,7 +3176,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (manual)
 			{
 				fixture.app.runtimeState.testConfig.suggestions = false;
-				fixture.app.sessionSteering.resumeTask(fixture.socket, request);
+				fixture.app.sessionSteering.resumeTask(fixture.socket.client, request);
 				drainNextTicks();
 				assert(task.turns.userOwned, "Resume must take ownership of a finished child");
 			}
@@ -3309,7 +3315,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				seal("second queued prompt", "00000000-0000-4000-8000-000000000108");
 		}
 		else if (kill)
-			fixture.app.handleWsMessage(fixture.socket, cast(string) toJson(WsMessage(type: "kill",
+			fixture.app.handleWsMessage(fixture.socket.client, cast(string) toJson(WsMessage(type: "kill",
 				tid: createdTid, scope_: Nullable!KillScope(KillScope.task))));
 		else if (!crash)
 			runner.endTask(createdTid);
@@ -3745,13 +3751,13 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	enum undoPauseReason = "Undo is in progress";
 	assert(initialPauseReason != undoPauseReason);
 
-	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
+	app.handleWsMessage(fixture.socket.client, `{"type":"undo_task","tid":` ~ to!string(tid)
 		~ `,"anchor":"dead","dry_run":true,"correlation_id":"undo-preview"}`);
 	driver.answer(`{"canRewind":false}`);
 	auto preview = jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
 	enum undoCorrelation = "undo-confirmation";
 	const beforeAdmission = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
+	app.handleWsMessage(fixture.socket.client, `{"type":"undo_task","tid":` ~ to!string(tid)
 		~ `,"anchor":"dead","revert_conversation":true,"expected_scope":` ~ toJson(preview.scope_)
 		~ `,"correlation_id":"` ~ undoCorrelation ~ `"}`);
 	drainNextTicks();
@@ -3862,11 +3868,11 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 			auto sender = new TestWebSocket;
 			scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
 			registerTestWebSocket(app, sender);
-			app.clientHub.subscribe(sender, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+			app.clientHub.subscribe(sender.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 			// The retired session is no longer mapped when the next user seals.
 			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 			enum correlation = "00000000-0000-4000-8000-000000000003";
-			app.handleWsMessage(sender, toJson(testSealDraft(app, tid, "blocked by undo", correlation)));
+			app.handleWsMessage(sender.client, toJson(testSealDraft(app, tid, "blocked by undo", correlation)));
 			drainNextTicks();
 			auto returns = testOutboxReturns(sender.sent);
 			assert(returns.length == 1 && returns[0].reason.canFind("sends are blocked only in this running CyDo process"), toJson(sender.sent));
@@ -4293,6 +4299,8 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			getTask: (int tid) => tid in app.tasks,
 			resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
 			injectAgentNameIntoSessionInit: (string translated, string agentName) => translated,
@@ -4368,6 +4376,8 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			getTask: (int taskId) => taskId in app.tasks,
 			resolveTaskHistory: &app.resolveTaskHistory,
 			normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
@@ -4378,7 +4388,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			isSubscribed: &app.clientHub.isSubscribed,
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
-			subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations, ulong generation) {},
+			subscribe: (Client ws, int taskId, Nullable!HistoryOperations, ulong generation) {},
 			onHistorySubscribed: (int taskId) {},
 			injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 			broadcastHistoryOperations: (int taskId) {},
@@ -4435,7 +4445,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 
 	void requestHistory(string workspace = "local")
 	{
-		app.handleWsMessage(base.socket,
+		app.handleWsMessage(base.socket.client,
 			toJson(RequestHistory(type: "request_history", tid: tid, workspace: workspace)));
 		drainNextTicks();
 	}
@@ -4816,7 +4826,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			WsMessage stop;
 			stop.tid = child;
 			stop.scope_ = Nullable!KillScope(KillScope.task);
-			app.sessionSteering.killTask(fixture.socket, stop);
+			app.sessionSteering.killTask(fixture.socket.client, stop);
 			assert(task.wasKilledByUser);
 		}
 		else
@@ -4859,7 +4869,7 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 		app.persistence.setLifecycleStatus(tid, task.status, "");
 	}
 	enum prompt = "late receipt";
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, prompt, nonce)));
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, prompt, nonce)));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.nativeSubmissionCount == 1);
 
@@ -4952,7 +4962,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 
 	auto create = WsMessage(type: "create_task", agent_name: "test", workspace: "local",
 		project_path: scratch.path, entry_point: "direct", correlation_id: "create");
-	app.handleWsMessage(fixture.socket, toJson(create));
+	app.handleWsMessage(fixture.socket.client, toJson(create));
 	drainNextTicks();
 
 	auto created = fixture.socket.sent.find!(frame => frame.canFind(`"type":"task_created"`));
@@ -4960,7 +4970,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 	auto tid = jsonParse!TaskCreatedMessage(created[0]).tid;
 	auto task = &app.tasks[tid];
 	assert(task.status == TaskStatus.pending);
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, prompt, nonce)));
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, prompt, nonce)));
 	drainNextTicks();
 
 	auto returns = testOutboxReturns(fixture.socket.sent);
@@ -4973,7 +4983,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 
 	failPreparation = false;
 	enum retry = "00000000-0000-4000-8000-0000000000f5";
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, prompt, retry)));
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, prompt, retry)));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1, "The sealed prompt should dispatch after preparation recovers");
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -5004,7 +5014,9 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 	));
 	app.initializeDraftImageService();
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -5099,6 +5111,8 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 		subscribers: &app.clientHub.subscribers,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 		getTask: &app.lookupTask,
@@ -5215,7 +5229,7 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 
 	void send(WsMessage request)
 	{
-		app.handleWsMessage(base.socket, toJson(request));
+		app.handleWsMessage(base.socket.client, toJson(request));
 	}
 
 	void assertRejected(WsMessage request, string[] details, string field)
@@ -5304,7 +5318,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 			enum nonce = "00000000-0000-4000-8000-000000000075";
 			auto status = task.status;
 			auto request = testSealDraft(app, fixture.tid, "hello", nonce);
-			app.handleWsMessage(fixture.socket, toJson(request));
+			app.handleWsMessage(fixture.socket.client, toJson(request));
 			drainNextTicks();
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, removedTestAgentReason);
 			assert(task.status == status && task.error.length == 0 && task.draftRev == request.base_rev.get);
@@ -5351,7 +5365,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	task.launch.nativeHistoryProfile.root = task.projectPath;
 	enum nonce = "00000000-0000-4000-8000-000000000077";
 	auto request = testSealDraft(app, fixture.tid, "blocked", nonce);
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	drainNextTicks();
 	auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request, result.error);
@@ -5370,8 +5384,8 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	next.history.reset(Watermark.none());
 	next.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
 	auto message = testSealDraft(app, nextTid, "follow-up", "00000000-0000-4000-8000-000000000078");
-	app.clientHub.subscribe(fixture.socket, nextTid, Nullable!HistoryOperations.init, app.tasks[nextTid].history.deliveryGeneration);
-	app.handleWsMessage(fixture.socket, toJson(message));
+	app.clientHub.subscribe(fixture.socket.client, nextTid, Nullable!HistoryOperations.init, app.tasks[nextTid].history.deliveryGeneration);
+	app.handleWsMessage(fixture.socket.client, toJson(message));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -5429,7 +5443,7 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 	auto request = WsMessage(type: "set_task_type", tid: tid,
 		correlation_id: "pool-type-change", task_type: "conversation");
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	drainNextTicks();
 	assert(fixture.socket.sent.length > 0);
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
@@ -5461,13 +5475,17 @@ version (unittest) package(cydo.server) final class CodexResourceOwnerForTest : 
 version (unittest) package(cydo.server) void registerTestWebSocket(App app, TestWebSocket ws,
 	string frontendBuildId = "", bool sendInitialSnapshots = false)
 {
-	ws.handleDisconnect = (reason, type) => app.onWebSocketDisconnected(ws, reason, type);
+	ws.client = app.clientHub.register(ws);
+	ws.handleDisconnect = (reason, type) {
+		app.onWebSocketDisconnected(ws.client, reason, type);
+		app.clientHub.unregister(ws.client);
+	};
 	if (sendInitialSnapshots)
-		app.onWebSocketAccepted(ws, frontendBuildId);
+		app.onWebSocketAccepted(ws.client, frontendBuildId);
 	else
 	{
-		app.draftSync.connectionOpened(ws, frontendBuildId);
-		app.clientHub.add(ws);
+		app.draftSync.connectionOpened(ws.client, frontendBuildId);
+		app.clientHub.add(ws.client);
 	}
 }
 
@@ -5528,7 +5546,7 @@ unittest
 
 		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 1, reason);
@@ -5613,13 +5631,13 @@ unittest
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "queued-resume");
 		auto live = WsMessage(type: "resume", tid: tid, correlation_id: "mapped-resume");
 		auto before = fixture.socket.sent.length;
-		app.sessionSteering.resumeTask(fixture.socket, first);
-		app.sessionSteering.resumeTask(fixture.socket, second);
+		app.sessionSteering.resumeTask(fixture.socket.client, first);
+		app.sessionSteering.resumeTask(fixture.socket.client, second);
 		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
 		drainNextTicks();
 		assert(launches == 1 && runner.sessionForTask(tid) is session);
 		assert(task.status == TaskStatus.alive && resumeReplies(fixture.socket.sent[before .. $]).length == 0);
-		app.sessionSteering.resumeTask(fixture.socket, live);
+		app.sessionSteering.resumeTask(fixture.socket.client, live);
 		drainNextTicks();
 		assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 
@@ -5730,11 +5748,11 @@ SH", "resume-claude-initialize", release, mode, drain]);
 		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "joined-resume");
 		auto before = requester.sent.length;
-		app.handleWsMessage(requester, toJson(first));
+		app.handleWsMessage(requester.client, toJson(first));
 		drainNextTicks();
 		assert(launches == 1 && runner.sessionForTask(tid) is session);
 		scope (failure) session.kill();
-		app.handleWsMessage(requester, toJson(second));
+		app.handleWsMessage(requester.client, toJson(second));
 		drainNextTicks();
 		assert(launches == 1 && resumeReplies(requester.sent[before .. $]).length == 0);
 
@@ -5779,7 +5797,7 @@ unittest
 
 	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "live-resume");
 	auto before = fixture.socket.sent.length;
-	app.sessionSteering.resumeTask(fixture.socket, request);
+	app.sessionSteering.resumeTask(fixture.socket.client, request);
 	drainNextTicks();
 	auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 	assert(replies.length == 1);
@@ -5820,12 +5838,12 @@ unittest
 
 		auto request = WsMessage(type: "resume", tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
 		auto before = fixture.socket.sent.length;
-		app.sessionSteering.resumeTask(fixture.socket, request);
+		app.sessionSteering.resumeTask(fixture.socket.client, request);
 		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
 		if (stop == "legacy disconnect")
 			fixture.socket.disconnectIfConnected("requester left", DisconnectType.requested);
 		if (stop == "kill")
-			app.sessionSteering.killTask(fixture.socket, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
+			app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
 		else
 			app.sessionSteering.closeStdin(WsMessage(tid: tid));
 		drainNextTicks();
@@ -5875,11 +5893,11 @@ unittest
 
 		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-resume");
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(task.processQueue.alivePending && task.processQueue.userWakePending);
 		assert(task.currentUserWakePending);
 		auto kill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));
-		app.handleWsMessage(fixture.socket, toJson(kill));
+		app.handleWsMessage(fixture.socket.client, toJson(kill));
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 1);
@@ -5921,8 +5939,8 @@ unittest
 		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-fresh-resume");
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "second-fresh-resume");
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(first));
-		app.handleWsMessage(fixture.socket, toJson(second));
+		app.handleWsMessage(fixture.socket.client, toJson(first));
+		app.handleWsMessage(fixture.socket.client, toJson(second));
 		drainNextTicks();
 		assert(launches == 1 && resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 		replacement.startupFailure_ = "Handshake refused";
@@ -5970,7 +5988,7 @@ unittest
 		runner.installControllableSession(tid, old, agent, profile, task.agentSessionId);
 		auto send(WsMessage request)
 		{
-			app.handleWsMessage(fixture.socket, toJson(request));
+			app.handleWsMessage(fixture.socket.client, toJson(request));
 		}
 		auto subtreeKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.subtree));
 		auto taskKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));

@@ -12,7 +12,7 @@ import std.string : representation;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter, Switch;
 
 import ae.net.asockets : socketManager, DisconnectType;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data, setGCThreshold;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;

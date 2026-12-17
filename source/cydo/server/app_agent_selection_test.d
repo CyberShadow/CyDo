@@ -23,7 +23,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -390,25 +390,25 @@ unittest
 	));
 	app.runtimeState.testConfig.workspaces = [];
 	auto beforeFork = app.persistence.loadTasks().length;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
 	auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(refusal.tid == tid && refusal.message == "Fork failed: " ~ app.taskLaunchRefusal(*task));
 	assert(!exists(destination.path) && app.persistence.loadTasks().length == beforeFork);
 	task.agentSessionId = "";
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
 	refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(refusal.tid == tid && refusal.message == "Task has no agent session ID");
 	assert(!exists(destination.path) && app.persistence.loadTasks().length == beforeFork);
 	task.agentSessionId = "source";
 	fixture.configureInitialSubmission(projectScratch.path);
 
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid,
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid,
 		anchor: "00000000-0000-4000-8000-000000000003"));
 	assert(!exists(destination.path) && readText(path) == complete ~ torn);
 	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message
 		== "Fork failed: message UUID not found in task history");
 
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
 	assert(readText(destination.path) == complete.replace(`"sessionId":"source"`, `"sessionId":"child"`));
 }
 
@@ -437,7 +437,7 @@ unittest
 	}, ProcessState.Dead);
 
 	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	drainNextTicks();
 
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request, outsideWorkspaceReason);
@@ -535,7 +535,7 @@ unittest
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
 	fixture.socket.sent = null;
 
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid,
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid,
 		"hold the receipt", "00000000-0000-4000-8000-000000000250")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && app.tasks[tid].processing);
@@ -871,27 +871,27 @@ YAML");
 	fixture.socket.sent = null;
 	auto request = WsMessage(type: "set_entry_point", tid: task.tid,
 		entry_point: "empty_default", correlation_id: "preserve-saved-agent");
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.agentName == "claude" && task.entryPoint == "empty_default");
 
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude", "test"], true);
 	request.entry_point = "empty_intersection";
 	request.correlation_id = "redefault-disallowed-agent";
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.agentName == "test" && task.entryPoint == "empty_intersection");
 
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
 	request = WsMessage(type: "set_agent_name", tid: task.tid, agent_name: "test",
 		correlation_id: "reject-disallowed-noop");
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(rejected.error_field == "agent" && rejected.error.canFind("cannot use agent 'test'"));
 	fixture.socket.sent = null;
 	request = WsMessage(type: "set_draft_selection", tid: task.tid, entry_point: "disallowed_default",
 		correlation_id: "reject-disallowed-draft-selection");
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(rejected.error.canFind("resolved to 'test'")
 		&& rejected.error.canFind("allowed agents: [claude]"));
@@ -906,7 +906,7 @@ YAML");
 	app.runtimeState.testConfig.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	task.overrides.prompt_template = "Stored prompt";
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	auto refused = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(refused.error.canFind("sandbox.allow_privileged_task_overrides")
 		&& refused.error.canFind("copilot"));
@@ -916,7 +916,7 @@ YAML");
 	task.overrides.prompt_template.nullify();
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(result.notice.canFind("Agent switched to copilot") && result.notice.canFind("Reset overrides: Effort"));
@@ -934,7 +934,7 @@ YAML");
 	request.type = "set_draft_selection";
 	request.entry_point = "empty_default";
 	request.correlation_id = "change-draft-type";
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.taskType == "empty_default" && task.entryPoint == "empty_default" && task.agentName == "copilot");
 	auto pendingUpdate = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
@@ -964,7 +964,7 @@ YAML");
 	{
 		auto before = app.persistence.loadTasks()[0];
 		fixture.socket.sent = null;
-		app.handleWsMessage(fixture.socket, toJson(msg));
+		app.handleWsMessage(fixture.socket.client, toJson(msg));
 		assert(fixture.socket.sent.length == (errorPart.length || !publishes ? 1 : 2),
 			format("%s", fixture.socket.sent));
 		auto receipt = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
@@ -1026,7 +1026,7 @@ YAML");
 	auto missingId = select("no_effort");
 	missingId.correlation_id = null;
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(missingId));
+	app.handleWsMessage(fixture.socket.client, toJson(missingId));
 	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message.canFind("requires correlation_id"));
 
 	task.status = TaskStatus.pending;
@@ -1082,7 +1082,7 @@ YAML");
 	auto stoppedAgentChange = WsMessage(type: "set_agent_name", tid: task.tid,
 		agent_name: "limited", correlation_id: "stopped-restricted-agent");
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(stoppedAgentChange));
+	app.handleWsMessage(fixture.socket.client, toJson(stoppedAgentChange));
 	assert(fixture.socket.sent.length == 1);
 	auto stoppedError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 	assert(stoppedError.error_field == "agent" && stoppedError.error.canFind("sandbox.allow_privileged_task_overrides")
@@ -1103,7 +1103,7 @@ unittest
 	app.importableScanGeneration_++;
 	auto rows = app.persistence.loadTasks();
 
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "missing"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "missing"));
 	assert(socket.sent.length == 2, toJson(socket.sent));
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	auto update = jsonParse!TaskUpdatedMessage(socket.sent[1]);
@@ -1112,7 +1112,7 @@ unittest
 	assert(app.tasks[tid].status == TaskStatus.importable && app.persistence.loadTasks() == rows);
 
 	socket.sent = null;
-	app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
 	assert(socket.sent.length == 1, toJson(socket.sent));
 	error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.tid == tid && error.message == "This importable session offer is no longer current");
@@ -1694,7 +1694,7 @@ unittest
 
 	auto first = testSealDraft(app, fixture.tid, "hold the first receipt",
 		"00000000-0000-4000-8000-000000000079");
-	app.handleWsMessage(fixture.socket, toJson(first));
+	app.handleWsMessage(fixture.socket.client, toJson(first));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
 	assert(app.taskAlive(fixture.tid));
@@ -1702,7 +1702,7 @@ unittest
 	app.runtimeState.testConfig.agents.remove("test");
 	auto second = testSealDraft(app, fixture.tid, "send before the first receipt",
 		"00000000-0000-4000-8000-00000000007a");
-	app.handleWsMessage(fixture.socket, toJson(second));
+	app.handleWsMessage(fixture.socket.client, toJson(second));
 	drainNextTicks();
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], second, "Unknown configured agent: test");
 	assert(task.outbox.length == 0 && fixture.session.sendCalls == 1);
@@ -1957,7 +1957,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
-		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {
@@ -2038,7 +2038,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
-		sendAsyncError: (WebSocketAdapter, int tid, string message) { refusals ~= message; },
+		sendAsyncError: (Client, int tid, string message) { refusals ~= message; },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) => resolve(plan.goal));
@@ -2110,14 +2110,14 @@ unittest
 
 	enum nonce = "00000000-0000-4000-8000-000000000093";
 	auto request = testSealDraft(app, tid, "hello", nonce);
-	app.handleWsMessage(socket, toJson(request));
+	app.handleWsMessage(socket.client, toJson(request));
 	assert(socket.sent.length == 1);
 	assertTaskWriteResult(socket.sent[0], request, "This task does not support seal_draft");
 
 	foreach (command; ["undo_task", "resume"])
 	{
 		auto before = socket.sent.length;
-		app.handleWsMessage(socket, toJson(WsMessage(type: command, tid: tid)));
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: command, tid: tid)));
 		assert(socket.sent.length == before + 1, command);
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == tid);
@@ -2162,7 +2162,7 @@ unittest
 	auto interrupt = toJson(WsMessage(type: "interrupt", tid: tid));
 
 	auto before = socket.sent.length;
-	app.handleWsMessage(socket, interrupt);
+	app.handleWsMessage(socket.client, interrupt);
 	auto request = f.connection.takeRequest("turn/interrupt");
 	assert(toJson(request.params) == `{"threadId":"child","turnId":""}`);
 	drainNextTicks();
@@ -2291,7 +2291,7 @@ unittest
 		broadcastFocusHint: (int, int) {},
 	));
 	auto before = fixture.socket.sent.length;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: tid, anchor: "through:first"));
 	assert(historyReady !is null && fixture.socket.sent.length == before);
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
 	assert(!app.currentTaskCapabilities(*task).fork);
@@ -2306,7 +2306,7 @@ unittest
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root;
 	historyReady = null;
 	before = fixture.socket.sent.length;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: tid, anchor: "through:first"));
 	assert(historyReady !is null);
 	historyReady();
 	assert(forkTid != 0 && fixture.socket.sent.length == before, toJson(fixture.socket.sent));
@@ -2388,10 +2388,10 @@ unittest
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.handleWsMessage(socket, toJson(WsMessage(type: "fork_task", tid: tid)));
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "fork_task", tid: tid)));
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "This task does not support fork_task");
-	app.archiveManager.handleSetArchived(socket, tid, true);
+	app.archiveManager.handleSetArchived(socket.client, tid, true);
 	drainNextTicks();
 	error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == format!"Cannot archive: task %d is still running"(tid));
@@ -2474,7 +2474,9 @@ unittest
 	CodexResourceOwnerForTest session;
 	int reads, invalidations;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess.driverServed(agent, profile, app.tasks[owner].agentSessionId, HistoryTarget(resource.kind, resource.id))),
@@ -2488,7 +2490,7 @@ unittest
 			assert(reads == 2 && resource.id in session.children);
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int tid, WebSocketAdapter[]) {
+		resourceHistoryInvalidated: (int tid, Client[]) {
 			++invalidations;
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
@@ -2544,7 +2546,7 @@ unittest
 	CodexResourceOwnerForTest session;
 	int reads, invalidations;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess.driverServed(agent, profile, app.tasks[owner].agentSessionId, HistoryTarget(resource.kind, resource.id))),
@@ -2552,7 +2554,7 @@ unittest
 			++reads;
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int tid, WebSocketAdapter[]) {
+		resourceHistoryInvalidated: (int tid, Client[]) {
 			++invalidations;
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
@@ -2611,7 +2613,9 @@ unittest
 		makeCodexResourceOwnerForTest!CodexResourceOwnerForTest(owner, app.tasks[owner].agentSessionId);
 	int reads;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int tid) {
 			auto resource = app.tasks[tid].resource;
@@ -2622,7 +2626,7 @@ unittest
 			++reads;
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int, WebSocketAdapter[]) { assert(0, "Discovery must not invalidate the loaded prefix"); },
+		resourceHistoryInvalidated: (int, Client[]) { assert(0, "Discovery must not invalidate the loaded prefix"); },
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
@@ -2686,7 +2690,7 @@ unittest
 		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
 		{
 			auto first = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: task.tid,
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: task.tid,
 				tool_use_id: "pending-permission", content: JSONFragment(toJson(`{"behavior":"allow"}`)))));
 			auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[first]);
 			assert(refusal.type == "error" && refusal.message == reason);
@@ -2753,7 +2757,7 @@ unittest
 	assert(!cap.fork && !cap.undo);
 	foreach (command; ["fork_task", "undo_task"])
 	{
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: tid,
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: tid,
 			anchor: anchor, dry_run: command == "undo_task")));
 		auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 		auto prefix = command == "fork_task" ? "Fork failed: " : "Undo failed: ";
@@ -2761,7 +2765,7 @@ unittest
 	}
 	assert(child == 0);
 	app.runtimeState.testConfig.workspaces = workspaces;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "fork_task", tid: tid, anchor: anchor)));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "fork_task", tid: tid, anchor: anchor)));
 	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
 
@@ -3055,7 +3059,7 @@ unittest
 		string[] entries;
 		TaskActionDecision[] handlerDecisions;
 		Nullable!TaskActionDecision gateDecision;
-		app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(fixture.socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		app.interceptTaskCommand = (string command, Nullable!TaskActionDecision decision) {
 			gateDecision = decision;
 			entries ~= command;
@@ -3104,7 +3108,7 @@ unittest
 			handlerDecisions = null;
 			gateDecision.nullify();
 			fixture.socket.sent = null;
-			app.handleWsMessage(fixture.socket, command == "seal_draft"
+			app.handleWsMessage(fixture.socket.client, command == "seal_draft"
 				? format!`{"type":"seal_draft","tid":%d,"base_rev":0,"item_id":"00000000-0000-4000-8000-000000000002","text":"matrix message","image_ids":[],"composer":"","correlation_id":"%s"}`(
 					tid, request.correlation_id)
 				: toJson(request));
@@ -3202,6 +3206,8 @@ unittest
 	write(path, `{"type":"assistant","uuid":"70bffad0-15d8-4dee-9cd3-b2d6ee5a12b1","message":{"role":"assistant","id":"msg_ask","content":[{"type":"tool_use","id":"tool_ask","name":"AskUserQuestion","input":{"questions":[{"question":"Choose","options":[]}]}}]}}` ~ "\n");
 	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, app.tasks[owner].agentSessionId, path)),
@@ -3209,7 +3215,7 @@ unittest
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		publishTaskSnapshot: (int) {},
 		broadcastHistoryOperations: (int) {},
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		subscribers: (int) => cast(Client[]) null,
 	));
 	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, "cut");
 	auto discovered = app.taskResources.discover(owner, [ResourceDiscovery(resource, title: "Backup")],

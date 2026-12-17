@@ -20,7 +20,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -182,7 +182,7 @@ import cydo.server.app_test_support;
 		auto request = WsMessage(type: "set_task_title", tid: fixture.tid,
 			title: " Provisional title ", correlation_id: "same-title");
 		fixture.socket.sent = null;
-		fixture.app.taskSettings.setTaskTitle(fixture.socket, request);
+		fixture.app.taskSettings.setTaskTitle(fixture.socket.client, request);
 		assert(fixture.socket.sent.length == 1);
 		assertTaskWriteResult(fixture.socket.sent[0], request);
 		assert(td.titleGenHandle is pending && !td.titleGenDone);
@@ -228,7 +228,7 @@ unittest
 	auto observer = new TestWebSocket();
 	scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, observer);
-	app.clientHub.subscribe(observer, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+	app.clientHub.subscribe(observer.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	auto request = WsMessage(type: "set_task_type", tid: tid,
 		correlation_id: "type-change", task_type: "conversation");
@@ -241,7 +241,7 @@ unittest
 		auto agentName = task.agentName;
 		auto overrides = task.overrides;
 		fixture.socket.sent = null;
-		app.handleWsMessage(fixture.socket, toJson(write));
+		app.handleWsMessage(fixture.socket.client, toJson(write));
 		assert(fixture.socket.sent.length == 1);
 		assertTaskWriteResult(fixture.socket.sent[0], write, error);
 		if (error !is null && field !is null)
@@ -265,7 +265,7 @@ unittest
 
 	invalid.correlation_id = null;
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(invalid));
+	app.handleWsMessage(fixture.socket.client, toJson(invalid));
 	assert(fixture.socket.sent.length == 1);
 	assert(jsonParse!ErrorMessage(fixture.socket.sent[0]).message == "set_task_type requires correlation_id");
 	assert(observer.sent.length == 0);
@@ -289,7 +289,7 @@ unittest
 	TaskSettingsMessage settings()
 	{
 		fixture.socket.sent = null;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_settings", tid: tid)));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_settings", tid: tid)));
 		assert(fixture.socket.sent.length == 1);
 		auto result = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
 		assert(result.type == "task_settings" && result.tid == tid && result.task_type == task.taskType);
@@ -360,7 +360,7 @@ unittest
 	workspaceConfig.allowed_agents = SetInfo!(string[])(["claude"], true);
 
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	drainNextTicks();
 	auto row = app.persistence.loadTasks()[0];
 	assert(task.agentName == "claude" && row.agentName == "claude");
@@ -446,7 +446,7 @@ unittest
 	auto request = WsMessage(type: "set_task_type", tid: tid,
 		correlation_id: "change-with-child", task_type: "blank");
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	drainNextTicks();
 	assert(parent.taskType == "blank" && parent.entryPoint == "agentic");
@@ -495,7 +495,7 @@ unittest // A deferred first submission uses the override after its type and ent
 	app.taskPrompts.renderSessionStartMessage(task, blocks, "first request", null, rendered, metadata);
 	assert(rendered is blocks && metadata is null);
 	task.overrides.prompt_template = "{{ default }}";
-	app.handleWsMessage(fixture.socket,
+	app.handleWsMessage(fixture.socket.client,
 		toJson(testSealDraft(app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 0 && task.description.length == 0);
@@ -505,7 +505,7 @@ unittest // A deferred first submission uses the override after its type and ent
 
 	task.overrides.prompt_template = "Override instruction for {{ task_description }}";
 
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000213")));
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000213")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 	assert(extractContentText(fixture.session.contents[0]).canFind(
@@ -699,12 +699,12 @@ unittest
 		auto status = task.status;
 		if (manualRecovery)
 		{
-			fixture.app.sessionSteering.resumeTask(fixture.socket, request);
+			fixture.app.sessionSteering.resumeTask(fixture.socket.client, request);
 			task.processQueue.requestDead().ignoreResult();
 		}
 		else
 		{
-			fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113")));
+			fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113")));
 			fixture.app.taskSessionRunner.requestTaskEnd(fixture.tid);
 		}
 		drainNextTicks();
@@ -1144,7 +1144,7 @@ unittest
 			correlation_id: "live-model", overrides: TaskOverrides(
 				model_class: Nullable!string("claude-opus-4-8")));
 		auto oldRow = app.persistence.loadTasks()[0].overrides;
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(task.overrides == TaskOverrides.init);
 		assert(app.persistence.loadTasks()[0].overrides == oldRow);
 
@@ -1164,7 +1164,7 @@ unittest
 		auto concurrent = request;
 		concurrent.correlation_id = "concurrent-model";
 		concurrent.overrides.model_class = "claude-sonnet-4-6";
-		app.handleWsMessage(fixture.socket, toJson(concurrent));
+		app.handleWsMessage(fixture.socket.client, toJson(concurrent));
 		assert(session.requests.length == 1);
 		assert(fixture.socket.sent.length == 1);
 		auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
@@ -1247,7 +1247,7 @@ unittest
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "effort-after-mode-switch",
 		overrides: TaskOverrides(effort: Nullable!string("low")));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1);
 	assert(session.requests[0].model.isNull && session.requests[0].effort.get == "low");
 	session.gate.fulfill();
@@ -1292,7 +1292,7 @@ unittest
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "explicit-reloaded-default",
 		overrides: TaskOverrides(model_class: Nullable!string("model-b")));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && session.requests[0].model.get == "model-b");
 	assert(!session.requests[0].effort.isNull && session.requests[0].effort.get == "");
 	assert(task.overrides == TaskOverrides.init);
@@ -1305,7 +1305,7 @@ unittest
 	app.taskTypeCatalog.reloadProjects();
 	request.correlation_id = "reset-to-current-default";
 	request.overrides = TaskOverrides.init;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 2 && session.requests[1].model.get == "model-c");
 	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
 	session.gate.fulfill();
@@ -1349,7 +1349,7 @@ unittest
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "explicit-mode-effort",
 		overrides: TaskOverrides(effort: Nullable!string("high")));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && session.requests[0].model.isNull);
 	assert(session.requests[0].effort.get == "high");
 	session.gate.fulfill();
@@ -1360,7 +1360,7 @@ unittest
 	app.persistence.setTaskType(tid, task.taskType);
 	request.correlation_id = "reset-effort";
 	request.overrides = TaskOverrides.init;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 2 && session.requests[1].model.isNull);
 	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
 	enum error = "Effort can't be cleared on a running task. End the task to clear it.";
@@ -1405,7 +1405,7 @@ unittest
 		auto count = session.requests.length;
 		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: id,
 			overrides: overrides);
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(session.requests.length == count + 1);
 		assert(session.requests[$ - 1] == expected);
 		if (!expected.model.isNull && expected.model.get is null)
@@ -1427,7 +1427,7 @@ unittest
 	apply("effort-only-with-default", empty, ModelChange(effort: Nullable!string("")));
 	auto count = session.requests.length;
 	auto identical = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "identical-live");
-	app.handleWsMessage(fixture.socket, toJson(identical));
+	app.handleWsMessage(fixture.socket.client, toJson(identical));
 	assert(session.requests.length == count);
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], identical);
 }
@@ -1468,7 +1468,7 @@ unittest
 				overrides.model_class = "bad-alias";
 			auto request = WsMessage(type: "set_task_overrides", tid: tid,
 				correlation_id: field, overrides: overrides);
-			app.handleWsMessage(fixture.socket, toJson(request));
+			app.handleWsMessage(fixture.socket.client, toJson(request));
 			assert(session.requests.length == 0 && task.overrides == TaskOverrides.init);
 			assert(app.persistence.loadTasks()[0].overrides == before);
 			auto reply = fixture.socket.sent[$ - 1];
@@ -1505,7 +1505,7 @@ unittest
 	{
 		auto before = session.requests.length;
 		request.overrides.effort = raw;
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(session.requests.length == before + 1 && session.requests[$ - 1].effort.get == raw);
 		session.gate.fulfill();
 		drainNextTicks();
@@ -1514,7 +1514,7 @@ unittest
 	}
 
 	request.overrides = TaskOverrides(model_class: Nullable!string("padded-effort"));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 5 && session.requests[$ - 1].effort.get == " low ");
 	session.gate.fulfill();
 	drainNextTicks();
@@ -1538,7 +1538,7 @@ unittest
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "custom-effort",
 		overrides: TaskOverrides(effort: Nullable!string("model-defined-effort")));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && session.requests[0].model.isNull);
 	assert(session.requests[0].effort.get == "model-defined-effort");
 	session.gate.fulfill();
@@ -1566,11 +1566,11 @@ unittest
 
 	app.tasks[tid].agentName = "test";
 	enum nonce = "00000000-0000-4000-8000-000000000020";
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, "prompt", nonce)));
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, "prompt", nonce)));
 	drainNextTicks();
 	assert(session.sendCalls == 1 && app.tasks[tid].sending.get.id == nonce);
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 0 && fixture.socket.sent.length == before + 1);
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request, betweenTurnsRejection);
 	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]).error_field == "model_class");
@@ -1579,7 +1579,7 @@ unittest
 	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(app.tasks[tid].sending.isNull);
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1);
 	session.gate.fulfill();
 	drainNextTicks();
@@ -1607,12 +1607,12 @@ unittest
 	original.model_class = "original-model";
 	app.tasks[tid].overrides = original;
 	app.persistence.setOverrides(tid, toJson(original));
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && fixture.socket.sent.length == 0);
 	auto unchanged = request;
 	unchanged.correlation_id = "same-as-persisted";
 	unchanged.overrides = original;
-	app.handleWsMessage(fixture.socket, toJson(unchanged));
+	app.handleWsMessage(fixture.socket.client, toJson(unchanged));
 	assert(session.requests.length == 1 && fixture.socket.sent.length == 1);
 	assertTaskWriteResult(fixture.socket.sent[0], unchanged, "A model change is already in progress");
 	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field is null);
@@ -1643,7 +1643,7 @@ unittest
 		correlation_id: "live-model", overrides: TaskOverrides(
 			model_class: Nullable!string("live-model")));
 
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(app.taskSettings.modelChangeInProgress(tid));
 	session.deliverServerExit(1);
 	session.gate.reject(new Exception("Claude exited before answering"));
@@ -1652,12 +1652,12 @@ unittest
 	assertTaskWriteResult(fixture.socket.sent[0], request, "Claude exited before answering");
 	assert(app.tasks[tid].overrides == TaskOverrides.init);
 	request.correlation_id = "dead-model";
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1);
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
 	request.correlation_id = "dead-effort";
 	request.overrides.effort = "low";
-	app.handleWsMessage(fixture.socket, toJson(request));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1);
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);

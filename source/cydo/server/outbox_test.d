@@ -6,7 +6,7 @@ import std.algorithm : find;
 import std.typecons : nullable;
 import std.json : JSONType, parseJSON;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import cydo.foundation.json : JSONFragment, jsonParse;
 
 import cydo.agent.contract : Agent;
@@ -225,7 +225,7 @@ unittest
 		lookupTask: (int tid) => &fixture.task,
 		persistDraft: (int tid, string draft) { fixture.store.writeDraft(tid, draft); },
 		broadcast: (string) { assert(false, "stale writes must not broadcast"); },
-		finishTaskWrite: (WebSocketAdapter, WsMessage request, string error) {
+		finishTaskWrite: (Client, WsMessage request, string error) {
 			assert(request.correlation_id == "stale");
 			errors ~= error;
 		},
@@ -295,7 +295,7 @@ private void checkDrainReceipts(bool ending, bool succeeds)
 	void seal(string id, string text)
 	{
 		import cydo.foundation.json : toJson;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: id, text: text,
 			base_rev: nullable(task.draftRev))));
 	}
@@ -351,7 +351,7 @@ private void checkDrainReceipts(bool ending, bool succeeds)
 		assert(task.outbox.length == 0 && task.draft == "second\n\nrecalled");
 		enum afterEndId = "19982a2a-0b1c-4a95-9973-9eb3c52f0fab";
 		import cydo.foundation.json : toJson;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: afterEndId, text: "after End",
 			composer: task.draft, base_rev: nullable(task.draftRev))));
 		drainNextTicks();
@@ -383,7 +383,7 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: task.tid, item_id: firstId, text: "recall head",
 		base_rev: nullable(task.draftRev))));
 	onNextTick(socketManager, {
@@ -427,7 +427,7 @@ unittest
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		task.turns.observeTurn();
 
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: task.tid, item_id: firstId, text: "mid-turn",
 			base_rev: nullable(task.draftRev))));
 		drainNextTicks();
@@ -531,8 +531,8 @@ unittest
 	task.processQueue.observePendingChanges(() => app.schedulePauseAvailability(tid));
 
 	auto resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
-	app.handleWsMessage(fixture.socket, toJson(resume));
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(resume));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "deferred prompt",
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -626,7 +626,7 @@ private void checkResealedFirstSubmission(bool throwsOnFirstDispatch)
 	auto task = fixture.tid in app.tasks;
 	void seal(string id, string text)
 	{
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: task.tid, item_id: id, text: text,
 			base_rev: nullable(task.draftRev))));
 	}
@@ -711,7 +711,7 @@ unittest
 			~ " AND NEW.status = 'active' AND NEW.description = 'first'"
 			~ (idBeforeAcceptance ? " AND NEW.agent_session_id = 'outbox-native-id'" : " AND NEW.agent_session_id IS NULL")
 			~ "); END;");
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: firstId, text: "first",
 			base_rev: nullable(task.draftRev))));
 		drainNextTicks();
@@ -759,7 +759,7 @@ unittest
 		auto tid = fixture.tid;
 		auto task = tid in app.tasks;
 		task.agentName = "test";
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: firstId, text: "sealed",
 			base_rev: nullable(task.draftRev))));
 		string reason;
@@ -882,7 +882,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		});
 	fixture.session.starting = true;
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "recall me",
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -939,7 +939,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		return;
 	}
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "recall_outbox_item", tid: tid, item_id: firstId)));
 	drainNextTicks();
 	assert(fixture.session.closed_ && fixture.session.sendCalls == 0);
@@ -953,7 +953,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		return;
 	}
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: secondId, text: "after End",
 		composer: task.draft, base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -1039,7 +1039,7 @@ private void checkLifecycleBoundary(LifecycleBoundary boundary)
 
 	void seal(string id, string text)
 	{
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: id, text: text, correlation_id: id,
 			composer: task.draft, base_rev: nullable(task.draftRev))));
 	}
@@ -1163,7 +1163,7 @@ unittest
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
 	task.history.reset(Watermark.driverServed());
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "buffered prompt",
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -1172,7 +1172,7 @@ unittest
 	assert(task.sending.get.id == firstId && task.sendingReceiptAccepted);
 	assert(fixture.submissionMessages.length == 0 && app.persistence.loadOutbox().length == 0);
 	assert(task.history.isLoading);
-	app.handleRequestHistory(fixture.socket, RequestHistory(tid: tid, start_before: 0));
+	app.handleRequestHistory(fixture.socket.client, RequestHistory(tid: tid, start_before: 0));
 	task.ending = true;
 	app.outbox.lifecycleChanged(tid);
 	drainNextTicks();
@@ -1230,7 +1230,7 @@ unittest
 		return resolve(ProcessState.Alive);
 	});
 	fixture.session.starting = true;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -1251,7 +1251,7 @@ unittest
 	assert(fixture.session.sendCalls == 1 && fixture.session.sources == [MessageSource.harness]);
 	assert(!task.firstSubmissionAccepted && !fixture.session.inputClosed);
 
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "recall_outbox_item", tid: tid, item_id: firstId)));
 	drainNextTicks();
 	assert(task.draft == "user's unreleased draft");
@@ -1312,7 +1312,7 @@ unittest
 	assert(runner.unpauseTask(tid) is null && !task.paused && !session.frozen);
 
 	enum prompt = "Send after the failed Kill";
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: prompt,
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -1361,7 +1361,7 @@ unittest
 		return resolve(ProcessState.Alive);
 	});
 	fixture.session.starting = true;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
 		base_rev: nullable(task.draftRev))));
 	drainNextTicks();
@@ -1377,15 +1377,15 @@ unittest
 	));
 	int started;
 	string failure;
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: secondId, text: "another draft",
 		base_rev: nullable(task.draftRev))));
 	creation.singletonForTask(tid, "service").then((int id) { started = id; },
 		(Exception error) { failure = error.msg; }).ignoreResult();
 	assert(task.processQueue.alivePending && fixture.session.sendCalls == 0);
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "recall_outbox_item", tid: tid, item_id: firstId)));
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "recall_outbox_item", tid: tid, item_id: secondId)));
 	drainNextTicks();
 	assert(task.draft == "another draft\n\nuser's unreleased draft");
@@ -1454,7 +1454,7 @@ unittest
 		if (outcome == "launch refusal")
 			sleeper.agent.createFailure = "Agent launcher is unavailable";
 
-		f.app.handleWsMessage(f.socket, toJson(WsMessage(
+		f.app.handleWsMessage(f.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: f.tid, correlation_id: "seal-sleep",
 			base_rev: nullable(td.draftRev), item_id: firstId, text: "sealed wake")));
 		drainNextTicks();
@@ -1472,7 +1472,7 @@ unittest
 		if (outcome == "recall during startup")
 		{
 			assert(writes == 0 && td.outbox.length == 1);
-			f.app.handleWsMessage(f.socket, toJson(WsMessage(
+			f.app.handleWsMessage(f.socket.client, toJson(WsMessage(
 				type: "recall_outbox_item", tid: f.tid, correlation_id: "recall-sleep",
 				item_id: firstId)));
 			drainNextTicks();

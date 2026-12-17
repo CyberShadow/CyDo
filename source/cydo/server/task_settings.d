@@ -7,7 +7,7 @@ import std.logger : infof;
 import std.typecons : Nullable;
 import std.string : representation, strip;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 import ae.utils.promise : Promise;
@@ -61,6 +61,7 @@ private string taskSelectionNotice(string agentNotice, const TaskOverrideDrop[] 
 
 struct TaskSettingsHost
 {
+	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
 	TaskList taskList;
 	TaskAgent delegate(const TaskData* task) taskAgent;
@@ -78,7 +79,8 @@ struct TaskSettingsHost
 	void delegate(int tid) cancelTitleGeneration;
 	void delegate(int tid, string title) persistTitle;
 	void delegate(int tid, string title) broadcastTitleUpdate;
-	void delegate(WebSocketAdapter ws, WsMessage json, string error, string errorField, string notice) finishTaskWrite;
+	void delegate(Client ws, WsMessage json, string error, string errorField, string notice) finishTaskWrite;
+	void delegate(Client ws, WsMessage json, string error, string errorField, string notice) finishAsyncTaskWrite;
 	void delegate(Exception e) failFast;
 	bool delegate(ref const TaskData td) taskRunning;
 	bool delegate(TaskData* task) isUnstartedDraft;
@@ -272,7 +274,7 @@ final class TaskSettings
 			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace), errorField);
 	}
 
-	void setTaskOverrides(WebSocketAdapter ws, WsMessage json)
+	void setTaskOverrides(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -288,12 +290,13 @@ final class TaskSettings
 		if (changed.length == 0)
 			return host.finishTaskWrite(ws, json, null, null, null);
 
-		void persist()
+		void persist(bool asynchronous)
 		{
 			host.getTask(tid).overrides = json.overrides;
 			host.persistTaskOverrides(tid, json.overrides);
 			host.taskList.broadcastTaskUpdate(tid);
-			host.finishTaskWrite(ws, json, null, null, null);
+			auto finish = asynchronous ? host.finishAsyncTaskWrite : host.finishTaskWrite;
+			finish(ws, json, null, null, null);
 		}
 
 		auto session = host.sessionForTask(tid);
@@ -349,26 +352,27 @@ final class TaskSettings
 			return host.finishTaskWrite(ws, json, e.msg, errorField, null);
 
 		if (!alive)
-			return persist();
+			return persist(false);
 
 		liveModelWrites[tid] = true;
-		void rejectSwitch(Exception e)
-		{
-			liveModelWrites.remove(tid);
-			host.finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
-		}
 		Promise!void switched;
 		try
 			switched = session.setModel(change);
 		catch (Exception e)
-			return rejectSwitch(e);
+		{
+			liveModelWrites.remove(tid);
+			return host.finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
+		}
 		switched.then(() {
 			liveModelWrites.remove(tid);
-			persist();
-		}, &rejectSwitch).except(host.failFast).ignoreResult();
+			persist(true);
+		}, (Exception e) {
+			liveModelWrites.remove(tid);
+			host.finishAsyncTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
+		}).except(host.failFast).ignoreResult();
 	}
 
-	void setTaskTitle(WebSocketAdapter ws, WsMessage json)
+	void setTaskTitle(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -392,7 +396,7 @@ final class TaskSettings
 		host.finishTaskWrite(ws, json, null, null, null);
 	}
 
-	void requestTaskSettings(WebSocketAdapter ws, WsMessage json)
+	void requestTaskSettings(Client ws, WsMessage json)
 	{
 		try
 		{
@@ -408,14 +412,14 @@ final class TaskSettings
 			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
 				host.promptSearchPath(td.projectPath));
-			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
+			host.reply(ws, Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
 				task_types: taskTypeChangeChoice(td), defaults: defaults, overrides: td.overrides)).representation));
 		}
 		catch (Exception e)
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
+			host.reply(ws, Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
 	}
 
-	void setTaskType(WebSocketAdapter ws, WsMessage json)
+	void setTaskType(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -469,7 +473,7 @@ final class TaskSettings
 		host.finishTaskWrite(ws, json, null, null, null);
 	}
 
-	void setEntryPoint(WebSocketAdapter ws, WsMessage json)
+	void setEntryPoint(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -493,7 +497,7 @@ final class TaskSettings
 		host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 	}
 
-	void setAgentName(WebSocketAdapter ws, WsMessage json)
+	void setAgentName(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -541,7 +545,7 @@ final class TaskSettings
 		host.finishTaskWrite(ws, json, null, null, null);
 	}
 
-	void setDraftSelection(WebSocketAdapter ws, WsMessage json)
+	void setDraftSelection(Client ws, WsMessage json)
 	{
 		if (json.agent_name !is null && !json.agent_name.length)
 			return host.finishTaskWrite(ws, json, "Unknown agent: ", "agent", null);
@@ -1188,7 +1192,7 @@ unittest
 
 unittest // Title writes validate, skip unchanged titles, and publish changes in order.
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
 	TaskData[int] tasks;
@@ -1197,8 +1201,8 @@ unittest // Title writes validate, skip unchanged titles, and publish changes in
 	task.title = "Original";
 	task.titleGenDone = true;
 
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 	string[] calls;
 	string expectedError, expectedField, expectedTitle;
 	WsMessage request;
@@ -1255,7 +1259,7 @@ unittest // Draft model overrides persist in order without a live session.
 
 	import cydo.agent.resolver : testTaskAgent;
 	import cydo.foundation.testing : TestDir;
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 	import cydo.protocol : TaskCapabilities;
 	import cydo.runtime.config : configPath;
 	import cydo.server.config_resolution : loadRuntimeConfig;
@@ -1279,8 +1283,8 @@ unittest // Draft model overrides persist in order without a live session.
 	task.agentName = "claude";
 	auto replacement = jsonParse!TaskOverrides(`{"model_class":"small"}`);
 
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 	string[] calls;
 	size_t taskLookups, sessionLookups, validationCalls;
 	TaskSettings settings;
@@ -1362,7 +1366,7 @@ unittest // Draft model overrides persist in order without a live session.
 
 unittest // Draft selection rejects started tasks and explicitly empty agent names.
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
 	TaskData[int] tasks;
@@ -1371,8 +1375,8 @@ unittest // Draft selection rejects started tasks and explicitly empty agent nam
 	task.firstSubmissionAccepted = true;
 	task.entryPoint = "original";
 
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 	WsMessage request;
 	string expectedError, expectedField;
 	size_t replies;
@@ -1408,7 +1412,7 @@ unittest // Draft selection rejects started tasks and explicitly empty agent nam
 
 unittest // Running tasks and unsubmitted drafts refuse type changes without persisting.
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
 	TaskData[int] tasks;
@@ -1417,8 +1421,8 @@ unittest // Running tasks and unsubmitted drafts refuse type changes without per
 	task.taskType = "original";
 	task.firstSubmissionAccepted = true;
 
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 	auto request = WsMessage(type: "set_task_type", tid: tid, task_type: "replacement",
 		correlation_id: "type-write");
 	bool running = true;

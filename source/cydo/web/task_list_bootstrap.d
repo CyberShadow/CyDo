@@ -5,7 +5,7 @@ import std.algorithm : canFind;
 import std.logger : infof;
 import std.string : representation;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.sys.data : Data;
 
@@ -15,19 +15,19 @@ import cydo.web.snapshots : TaskListPlacement, buildTasksList, planTaskListPacke
 
 final class TaskListBootstrap
 {
-	private WebSocketAdapter ws;
+	private Client ws;
 	private int focusTid;
 	private bool[int] listed;
 	private size_t nextPacket;
 	private TimerTask pending;
 	private ClientHub hub;
 	private TaskListPlacement[] delegate() capturePlacements;
-	private TaskListEntry[] delegate(int[] tids, WebSocketAdapter ws) buildRows;
+	private TaskListEntry[] delegate(int[] tids, Client ws) buildRows;
 	private void delegate() finish;
 
-	this(WebSocketAdapter ws, int focusTid, ClientHub hub,
+	this(Client ws, int focusTid, ClientHub hub,
 		TaskListPlacement[] delegate() capturePlacements,
-		TaskListEntry[] delegate(int[], WebSocketAdapter) buildRows, void delegate() finish)
+		TaskListEntry[] delegate(int[], Client) buildRows, void delegate() finish)
 	{
 		this.ws = ws;
 		this.focusTid = focusTid;

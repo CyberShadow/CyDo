@@ -21,7 +21,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -276,11 +276,11 @@ unittest
 	// The outbox returns seals refused by native undo, whether idle or during a turn.
 	import cydo.foundation.testing : drainNextTicks;
 	auto first = testSealDraft(app, tid, "idle send", "00000000-0000-4000-8000-000000000020");
-	app.handleWsMessage(ws, toJson(first));
+	app.handleWsMessage(ws.client, toJson(first));
 	drainNextTicks();
 	app.tasks[tid].turns.observeTurn();
 	auto second = testSealDraft(app, tid, "active send", "00000000-0000-4000-8000-000000000021");
-	app.handleWsMessage(ws, toJson(second));
+	app.handleWsMessage(ws.client, toJson(second));
 	drainNextTicks();
 	auto returns = testOutboxReturns(ws.sent);
 	assert(returns.length == 2);
@@ -305,7 +305,7 @@ unittest
 
 	app.tasks[tid].markNativeUndoUnverified((int) {});
 	auto third = testSealDraft(app, tid, "unverified send", "00000000-0000-4000-8000-000000000001");
-	app.handleWsMessage(ws, toJson(third));
+	app.handleWsMessage(ws.client, toJson(third));
 	drainNextTicks();
 	returns = testOutboxReturns(ws.sent[beforeFunnel .. $]);
 	assert(returns.length == 1 && returns[0].reason.canFind("may already have changed or lost history")
@@ -998,6 +998,8 @@ unittest
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
 	Promise!DriverHistory read;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: (int taskId) => taskId in app.tasks,
 		injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 		resolveTaskHistory: (int taskId) => task.history.isDriverServed
@@ -1007,7 +1009,7 @@ unittest
 		historyOperations: (int taskId, Agent historyAgent) => HistoryOperations.init,
 		normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations operations, ulong generation) {},
+		subscribe: (Client ws, int taskId, Nullable!HistoryOperations operations, ulong generation) {},
 		onHistorySubscribed: (int taskId) {},
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -1015,9 +1017,9 @@ unittest
 	auto socket = new TestWebSocket;
 	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+	app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
-	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
+	app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
 
 	assert(socket.sent.length == 7);
 	auto header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
@@ -1027,18 +1029,18 @@ unittest
 	assert(socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 
 	socket.sent.length = 0;
-	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`);
+	app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`);
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
 	assert(error.message == "History start_before exceeds history length");
-	assert(app.clientHub.isSubscribed(socket, tid));
+	assert(app.clientHub.isSubscribed(socket.client, tid));
 
 	auto fresh = new TestWebSocket;
 	scope(exit) fresh.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, fresh);
 	enum outside = `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`;
-	app.handleWsMessage(fresh, outside);
+	app.handleWsMessage(fresh.client, outside);
 	assert(fresh.sent.length == 1);
 	auto freshError = jsonParse!ErrorMessage(fresh.sent[0]);
 	assert(freshError.tid == tid && freshError.operation == "request_history");
@@ -1048,8 +1050,8 @@ unittest
 	socket.sent.length = 0;
 	task.history.reset(Watermark.driverServed());
 	read = new Promise!DriverHistory;
-	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2}`);
-	app.handleWsMessage(fresh, outside);
+	app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2}`);
+	app.handleWsMessage(fresh.client, outside);
 	assert(fresh.sent.length == 0 && socket.sent.length == 0);
 	read.fulfill(DriverHistory([TranslatedEvent(user, "fresh")], 0));
 	drainNextTicks();
@@ -1071,8 +1073,8 @@ unittest
 		socket.sent.length = 0;
 		task.history.reset(Watermark.driverServed());
 		read = new Promise!DriverHistory;
-		app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2}`);
-		app.handleWsMessage(socket, invalid);
+		app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2}`);
+		app.handleWsMessage(socket.client, invalid);
 		assert(socket.sent.length == 0, "The error must wait for the earlier history request: " ~ invalid);
 
 		read.fulfill(DriverHistory([], 0));
@@ -1179,8 +1181,12 @@ unittest
 
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	ws.handleDisconnect = (reason, type) => app.onWebSocketDisconnected(ws, reason, type);
-	app.onWebSocketAccepted(ws, "", WebSocketFeed.app, 999);
+	ws.client = app.clientHub.register(ws);
+	ws.handleDisconnect = (reason, type) {
+		app.onWebSocketDisconnected(ws.client, reason, type);
+		app.clientHub.unregister(ws.client);
+	};
+	app.onWebSocketAccepted(ws.client, "", WebSocketFeed.app, 999);
 	assert(ws.sent.length == 6);
 	assert(jsonParse!FrameHeader(ws.sent[5]).type == "notices_list");
 	drainNextTicksAndDueTimers();
@@ -1276,7 +1282,7 @@ unittest
 		reloadAndCheckCwd("main", alternateRoot, null, true);
 
 		string[int] directories;
-		foreach (entry; app.taskList.buildCurrentTaskListRows(app.tasks.keys, ws))
+		foreach (entry; app.taskList.buildCurrentTaskListRows(app.tasks.keys, ws.client))
 			directories[entry.tid] = entry.effective_cwd;
 		assert(directories.length == app.tasks.length);
 		assert(3 in directories && directories[3] is null);
@@ -1403,7 +1409,7 @@ unittest
 	scope (exit)
 		socket.disconnectIfConnected();
 	registerTestWebSocket(app, socket);
-	assert(app.clientHub.snapshotConnections() == [socket]);
+	assert(app.clientHub.snapshotConnections() == [socket.client]);
 
 	expireWebSocketDeadline(socket);
 	drainNextTicksAndDueTimers();
@@ -1415,7 +1421,7 @@ unittest
 	assert(socket.state == ConnectionState.disconnected);
 	assert(socket.disconnectReason == "Time-out");
 	assert(app.clientHub.snapshotConnections().length == 0);
-	app.clientHub.sendTo(socket, Data("late delivery".representation));
+	app.clientHub.sendTo(socket.client, Data("late delivery".representation));
 	assert(socket.sent.length == 0);
 }
 
@@ -1497,12 +1503,14 @@ unittest
 				app.taskList.broadcastTaskUpdate(20);
 			});
 		});
+		peer.client = app.clientHub.register(peer);
 		peer.handleDisconnect = (string reason, DisconnectType type) {
-			app.onWebSocketDisconnected(peer, reason, type);
+			app.onWebSocketDisconnected(peer.client, reason, type);
+			app.clientHub.unregister(peer.client);
 		};
 		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
 
-		app.onWebSocketAccepted(peer, "frontend-test", WebSocketFeed.app, 12);
+		app.onWebSocketAccepted(peer.client, "frontend-test", WebSocketFeed.app, 12);
 		assert(packets.length == 1 && drainedPackets == 0);
 		assert(packets[0].tasks.map!(entry => entry.tid).array.sort().release
 			== [fixture.tid, 10, 11, 12, 13, 30, 40]);
@@ -1548,7 +1556,7 @@ unittest
 
 		assert(31 !in listed && 40 in listed);
 		assert(20 in listed && 21 in listed && 22 in listed);
-		auto currentRows = app.taskList.buildCurrentTaskListRows(app.tasks.keys, peer);
+		auto currentRows = app.taskList.buildCurrentTaskListRows(app.tasks.keys, peer.client);
 		assert(catalog.length == currentRows.length);
 		foreach (entry; currentRows)
 		{
@@ -1578,10 +1586,7 @@ unittest
 	app.tasks[fixture.tid].agentName = "test";
 
 	auto peer = new TestWebSocket;
-	peer.handleDisconnect = (string reason, DisconnectType type) {
-		app.onWebSocketDisconnected(peer, reason, type);
-	};
-	app.onWebSocketAccepted(peer);
+	registerTestWebSocket(app, peer, "", true);
 	auto frameCount = peer.sent.length;
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	auto lookups = runner.sessionForTaskLookups.dup;

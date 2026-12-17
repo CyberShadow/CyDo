@@ -2,7 +2,7 @@ module cydo.server.task_type_subscriptions;
 
 import std.string : representation;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
@@ -16,24 +16,25 @@ import cydo.web.snapshots : buildTaskTypesList, buildTaskTypesListForProject;
 
 struct TaskTypeSubscriptionsHost
 {
+	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
 	TaskSettings taskSettings;
 	NoticeBoard notices;
 	TaskTypeCatalog delegate() taskTypeCatalog;
-	void delegate(WebSocketAdapter, Data) sendTo;
+	void delegate(Client, Data) sendTo;
 }
 
 final class TaskTypeSubscriptions
 {
 	private TaskTypeSubscriptionsHost host;
-	private bool[WebSocketAdapter][string][string] subscribers;
+	private bool[Client][string][string] subscribers;
 
 	this(TaskTypeSubscriptionsHost host)
 	{
 		this.host = host;
 	}
 
-	void request(WebSocketAdapter ws, WsMessage json)
+	void request(Client ws, WsMessage json)
 	{
 		string projectPath;
 		if (json.project_path.length)
@@ -42,7 +43,7 @@ final class TaskTypeSubscriptions
 				projectPath = canonicalProjectPath(json.project_path);
 			catch (Exception)
 			{
-				ws.send(Data(toJson(ErrorMessage("error",
+				host.reply(ws, Data(toJson(ErrorMessage("error",
 					"Project path must be an existing directory")).representation));
 				return;
 			}
@@ -50,7 +51,7 @@ final class TaskTypeSubscriptions
 		serve(ws, json.workspace, projectPath);
 	}
 
-	void connectionClosed(WebSocketAdapter ws)
+	void connectionClosed(Client ws)
 	{
 		foreach (projectPath; subscribers.keys)
 		{
@@ -85,7 +86,7 @@ final class TaskTypeSubscriptions
 		return snapshot;
 	}
 
-	void serve(WebSocketAdapter ws, string workspace, string projectPath)
+	void serve(Client ws, string workspace, string projectPath)
 	{
 		subscribers[projectPath][workspace][ws] = true;
 		host.sendTo(ws, Data(snapshot(workspace, projectPath).representation));
@@ -115,7 +116,7 @@ import std.json : parseJSON;
 import std.path : buildPath;
 
 import cydo.foundation.testing : TestDir;
-import cydo.foundation.testing.websocket : TestWebSocket;
+import cydo.foundation.client : TestClient;
 import cydo.runtime.config : AgentConfig;
 import cydo.server.notices : NoticeBoardHost, encodeNoticeKey;
 import cydo.server.runtime_state : RuntimeStateHost;
@@ -162,11 +163,12 @@ YAML");
 			taskSettings: new TaskSettings(TaskSettingsHost(runtimeState: state)),
 			notices: notices,
 			taskTypeCatalog: () => catalog,
-			sendTo: (ws, payload) => ws.send(payload),
+			reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
+			sendTo: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		));
 	}
 
-	void subscribe(TestWebSocket socket, string path)
+	void subscribe(TestClient socket, string path)
 	{
 		subscriptions.request(socket, WsMessage(type: "request_task_types",
 			workspace: workspace, project_path: path));
@@ -183,14 +185,14 @@ YAML");
 unittest
 {
 	auto fixture = SubscriptionFixture("task-type-broadcast");
-	auto first = new TestWebSocket;
-	auto second = new TestWebSocket;
-	auto other = new TestWebSocket;
+	auto first = new TestClient;
+	auto second = new TestClient;
+	auto other = new TestClient;
 	scope (exit)
 	{
-		first.disconnectIfConnected();
-		second.disconnectIfConnected();
-		other.disconnectIfConnected();
+		first.disconnect();
+		second.disconnect();
+		other.disconnect();
 	}
 
 	fixture.subscribe(first, fixture.project);
@@ -216,14 +218,14 @@ unittest
 unittest
 {
 	auto fixture = SubscriptionFixture("task-type-notice");
-	auto first = new TestWebSocket;
-	auto second = new TestWebSocket;
-	auto other = new TestWebSocket;
+	auto first = new TestClient;
+	auto second = new TestClient;
+	auto other = new TestClient;
 	scope (exit)
 	{
-		first.disconnectIfConnected();
-		second.disconnectIfConnected();
-		other.disconnectIfConnected();
+		first.disconnect();
+		second.disconnect();
+		other.disconnect();
 	}
 
 	fixture.subscribe(first, fixture.project);
@@ -246,8 +248,8 @@ unittest
 unittest
 {
 	auto fixture = SubscriptionFixture("task-type-invalid");
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 
 	fixture.subscribe(socket, buildPath(fixture.project, "missing"));
 

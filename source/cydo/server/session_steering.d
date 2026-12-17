@@ -8,7 +8,7 @@ import std.logger : errorf, warningf;
 import std.string : representation;
 
 import ae.net.asockets : onNextTick, socketManager;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
@@ -66,8 +66,8 @@ private bool rejectsPausedCommand(string command, Nullable!TaskAction action)
 	return !action.isNull && [PausedActions].canFind(action.get);
 }
 
-bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskAction action,
-	void delegate(WebSocketAdapter, WsMessage, string) finishTaskWrite)
+bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction action,
+	void delegate(Client, WsMessage, string) finishTaskWrite, void delegate(Client, Data) reply)
 {
 	if (!rejectsPausedCommand(json.type, action))
 		return false;
@@ -75,7 +75,7 @@ bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskA
 	switch (json.type)
 	{
 		case WsRequestType.undo_task:
-			TaskMutationService.rejectUndoTask(ws, json, reason);
+			TaskMutationService.rejectUndoTask((Data data) => reply(ws, data), json, reason);
 			return true;
 		case WsRequestType.resume:
 			if (!json.correlation_id.length)
@@ -89,7 +89,7 @@ bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskA
 				goto case WsRequestType.set_task_overrides;
 			goto default;
 		default:
-			ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+			reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 			return true;
 	}
 }
@@ -112,6 +112,7 @@ Exception decideInlineReceipt(bool historyChanged, Exception delegate() commit, 
 
 struct SessionSteeringHost
 {
+	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
 	TaskList taskList;
 	TaskPrompts taskPrompts;
@@ -120,7 +121,7 @@ struct SessionSteeringHost
 	HistoryEventPipeline delegate() historyPipeline;
 	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
 	string delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
-	void delegate(WebSocketAdapter ws, Data payload) sendTo;
+	void delegate(Client ws, Data payload) sendTo;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendWaitCancellation;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
@@ -140,7 +141,7 @@ struct SessionSteeringHost
 	void delegate(int tid) generateSuggestions;
 	void delegate(int tid) pumpWorkflow;
 	bool delegate(ref TaskData task) taskCanStop;
-	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
+	void delegate(Client ws, WsMessage json, string error) finishTaskWrite;
 	string delegate(ref const TaskData td) taskLaunchRefusal;
 }
 
@@ -185,7 +186,7 @@ final class SessionSteering
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
-	void resumeTask(WebSocketAdapter ws, WsMessage json)
+	void resumeTask(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		void reply(string reason = null)
@@ -225,7 +226,7 @@ final class SessionSteering
 		host.taskSessionRunner().requestTaskEnd(tid);
 	}
 
-	void killTask(WebSocketAdapter ws, WsMessage json)
+	void killTask(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = tid >= 0 ? host.getTask(tid) : null;
@@ -233,7 +234,7 @@ final class SessionSteering
 			return;
 		if (json.scope_.isNull)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
+			host.reply(ws, Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
 			return;
 		}
 		string reason;
@@ -254,13 +255,13 @@ final class SessionSteering
 			if (host.getTask(changedTid) !is null)
 				host.taskList.broadcastTaskUpdate(changedTid);
 		if (reason)
-			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+			host.reply(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 
 	/// Withdraw a user message the agent has queued but not yet consumed.
 	/// On success every client drops the message (a "cancelled" queue
 	/// confirmation); the requesting client returns its text to the composer.
-	void unsendMessage(WebSocketAdapter ws, WsMessage json)
+	void unsendMessage(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host.getTask(tid);
@@ -272,12 +273,12 @@ final class SessionSteering
 		}
 		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(tid);
 		if (claude is null)
-			return ws.send(Data(toJson(ErrorMessage("error",
+			return host.reply(ws, Data(toJson(ErrorMessage("error",
 				"Only messages queued in a running Claude session can be un-sent", tid)).representation));
 		auto nonce = json.correlation_id;
 		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
 		if (uuid.length == 0)
-			return ws.send(Data(toJson(ErrorMessage("error",
+			return host.reply(ws, Data(toJson(ErrorMessage("error",
 				"The message was already delivered", tid)).representation));
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
@@ -307,7 +308,7 @@ final class SessionSteering
 	/// A person overrules the auto mode classifier's denial of a tool call:
 	/// tell the agent it may retry exactly that call. `content` holds the
 	/// call (`{"tool_name":…,"input":…}`).
-	void approveRetry(WebSocketAdapter ws, WsMessage json)
+	void approveRetry(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0)
@@ -338,13 +339,16 @@ final class SessionSteering
 		}).except(host.failFast).ignoreResult();
 	}
 
-	void compactTask(WebSocketAdapter ws, WsMessage json)
+	void compactTask(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		void refuse(string reason)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+			host.reply(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
+		auto refuseAsync = (string reason) {
+			host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
+		};
 		if (host.getTask(tid) is null)
 			return refuse("Task is no longer available");
 		auto target = host.taskSessionRunner().sessionForTask(tid);
@@ -379,20 +383,20 @@ final class SessionSteering
 						if (auto current = host.taskSessionRunner().liveHistoryBinding(tid, claude))
 							current.manualClaudeCompaction = false;
 						host.historyOperations.schedule(tid);
-						refuse(outcome.rejection.msg);
+						refuseAsync(outcome.rejection.msg);
 					}
 				}).except(host.failFast).ignoreResult();
 		}
 		else if (auto pi = cast(PiSession) target)
 		{
 			assert(operation.mechanism == CompactionMechanism.pi_native);
-			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), &refuse);
+			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), refuseAsync);
 		}
 		else
 		{
 			auto codex = cast(CodexSession) target;
 			assert(codex !is null && operation.mechanism == CompactionMechanism.codex_native);
-			startCodexCompaction(tid, codex, claim, &refuse);
+			startCodexCompaction(tid, codex, claim, refuseAsync);
 		}
 	}
 
@@ -598,7 +602,7 @@ version (unittest)
 {
 	import cydo.foundation.json : JSONFragment, JSONOptional;
 
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 	import cydo.server.runtime_state : RuntimeStateHost;
 	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
 }
@@ -610,6 +614,7 @@ unittest
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
 	bool taskFound;
 	auto steering = new SessionSteering(SessionSteeringHost(
+		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		getTask: (tid) {
 			auto task = tid in tasks;
 			taskFound = task !is null;
@@ -620,8 +625,8 @@ unittest
 			return runner;
 		},
 	));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 
 	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 2));
 	assert(socket.sent.length == 0);
@@ -657,6 +662,7 @@ unittest
 		publishTaskSnapshot: (int) { assert(false, "Approve-retry claimed a turn"); },
 	));
 	auto steering = new SessionSteering(SessionSteeringHost(
+		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		getTask: (tid) {
 			assert(tid >= 0, "Approve-retry looked up a negative task id");
 			return tid in tasks;
@@ -668,8 +674,8 @@ unittest
 			assert(false, "Approve-retry sent to a task without a writable session");
 		},
 	));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 
 	foreach (tid; [-1, 2])
 	{
@@ -705,6 +711,7 @@ unittest
 	alias SendPrepared = typeof(SessionSteeringHost.init.sendPreparedTaskMessage);
 	bool taskFound;
 	auto steering = new SessionSteering(SessionSteeringHost(
+		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		getTask: (tid) {
 			auto task = tid in tasks;
 			taskFound = task !is null;
@@ -737,13 +744,14 @@ unittest
 {
 	TaskData[int] tasks;
 	auto steering = new SessionSteering(SessionSteeringHost(
+		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		getTask: tid => tid in tasks,
 		taskSessionRunner: delegate TaskSessionRunner() {
 			assert(false, "Manual compaction inspected the session for a missing task");
 		},
 	));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 
 	steering.compactTask(socket, WsMessage(type: "compact_task", tid: 1));
 	assert(socket.sent.length == 1);

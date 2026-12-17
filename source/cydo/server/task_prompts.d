@@ -5,7 +5,7 @@ import std.file : FileException;
 import std.string : representation, strip;
 import std.typecons : Nullable;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 
@@ -55,6 +55,7 @@ SubmissionOutcome preparePrompt(scope void delegate() prepare)
 
 struct TaskPromptsHost
 {
+	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
 	TaskSettings taskSettings;
 	TaskData* delegate(int tid) getTask;
@@ -80,7 +81,7 @@ final class TaskPrompts
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
-	void requestTaskPrompts(WebSocketAdapter ws, WsMessage json)
+	void requestTaskPrompts(Client ws, WsMessage json)
 	{
 		TaskPromptsMessage result;
 		result.tid = json.tid;
@@ -138,7 +139,7 @@ final class TaskPrompts
 			result.first_message = failure;
 			result.system_prompt = failure;
 		}
-		ws.send(Data(toJson(result).representation));
+		host.reply(ws, Data(toJson(result).representation));
 	}
 
 	void validateFirstMessageOverride(const TaskData* task)
@@ -535,15 +536,18 @@ unittest
 unittest // An unknown task gets one reply with a diagnostic for each preview.
 {
 	import cydo.foundation.json : jsonParse;
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 	import cydo.protocol : TaskPromptPreview, TaskPromptsMessage, WsMessage;
 	import cydo.domain.tasks.model : TaskData;
 
 	enum tid = 42;
 	TaskData[int] tasks;
-	auto prompts = new TaskPrompts(TaskPromptsHost(getTask: id => id in tasks));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected();
+	auto prompts = new TaskPrompts(TaskPromptsHost(
+		getTask: id => id in tasks,
+		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
+	));
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
 
 	prompts.requestTaskPrompts(socket, WsMessage(type: "request_task_prompts", tid: tid));
 

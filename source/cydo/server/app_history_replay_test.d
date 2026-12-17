@@ -18,7 +18,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -470,9 +470,9 @@ unittest
 
 	enum rejected = "00000000-0000-4000-8000-000000000011";
 	enum unrelated = "00000000-0000-4000-8000-000000000012";
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid,
 		"rejected newer message", rejected)));
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid,
 		"unrelated pending message", unrelated)));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 4 && td.sending.get.id == rejected);
@@ -718,7 +718,7 @@ unittest
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, projectScratch.path), "attachment-session", path)));
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
-	fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
+	fixture.app.clientHub.subscribe(fixture.socket.client, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"Run the hook"}}`;
 	enum first = `{"type":"attachment","uuid":"first","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -1260,7 +1260,7 @@ unittest
 		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
 		oldReceiptRejected = true;
 	}).ignoreResult();
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid,
 		"old rejected prompt", "00000000-0000-4000-8000-000000000013")));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 3);
@@ -1288,9 +1288,9 @@ unittest
 	assert(returns.length == 1 && returns[0].reason == "Message submission invalidated");
 	assert(fixture.app.tasks[fixture.tid].sending.isNull);
 
-	fixture.app.clientHub.subscribe(fixture.socket, fixture.tid, Nullable!HistoryOperations.init,
+	fixture.app.clientHub.subscribe(fixture.socket.client, fixture.tid, Nullable!HistoryOperations.init,
 		fixture.app.tasks[fixture.tid].history.deliveryGeneration);
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid,
 		"new generation prompt", freshNonce)));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 4);
@@ -1341,7 +1341,7 @@ unittest
 	enum uuid = "00000000-0000-4000-8000-000000000099";
 	enum nonce = "00000000-0000-4000-8000-000000000098";
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
-	app.sessionSteering.unsendMessage(fixture.socket,
+	app.sessionSteering.unsendMessage(fixture.socket.client,
 		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: nonce));
 	assert(session.withdrawnUuid == uuid);
 	app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
@@ -1457,6 +1457,8 @@ version (unittest)
 			task.history.reset(historyWatermark(access));
 
 			app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+				sendTo: &app.clientHub.sendTo,
+				clientConnected: &app.clientHub.isConnected,
 				getTask: &app.lookupTask,
 				resolveTaskHistory: &app.resolveTaskHistory,
 				reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
@@ -1480,7 +1482,7 @@ version (unittest)
 
 		void request(TestWebSocket requester, Nullable!ResumePoint resume = Nullable!ResumePoint.init)
 		{
-			app.handleRequestHistory(requester, RequestHistory(tid: tid, resume: resume));
+			app.handleRequestHistory(requester.client, RequestHistory(tid: tid, resume: resume));
 		}
 
 		void disconnect(TestWebSocket requester)
@@ -1506,7 +1508,7 @@ version (unittest)
 			request(socket);
 			drainNextTicks();
 			assert(task.history.isLoaded && task.history.length > 0);
-			assert(app.clientHub.isSubscribed(socket, tid));
+			assert(app.clientHub.isSubscribed(socket.client, tid));
 		}
 	}
 }
@@ -1540,7 +1542,7 @@ unittest
 		TaskHistoryResumeMessage("task_history_resume", test.tid, point.epoch,
 			point.generation, point.length, point.length));
 	assert(jsonParse!TaskHistoryEndMessage(fresh.sent[$ - 1]).type == "task_history_end");
-	assert(test.app.clientHub.isSubscribed(fresh, test.tid));
+	assert(test.app.clientHub.isSubscribed(fresh.client, test.tid));
 	assert(!release.isWaiting() && test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(!test.timer.prod(deadline));
 }
@@ -1600,7 +1602,7 @@ unittest
 	}
 	test.request(fresh);
 	drainNextTicks();
-	assert(test.task.history.isLoaded && test.app.clientHub.isSubscribed(fresh, test.tid));
+	assert(test.task.history.isLoaded && test.app.clientHub.isSubscribed(fresh.client, test.tid));
 	size_t failures;
 	foreach (frame; fresh.sent)
 	{
@@ -1621,7 +1623,7 @@ unittest
 	auto remaining = new TestWebSocket;
 	registerTestWebSocket(test.app, remaining);
 	test.request(remaining);
-	assert(test.app.clientHub.isSubscribed(remaining, test.tid));
+	assert(test.app.clientHub.isSubscribed(remaining.client, test.tid));
 
 	test.disconnect(test.socket);
 	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
@@ -1723,7 +1725,7 @@ unittest
 	// Native Codex fork failure calls this deletion callback directly.
 	test.app.deleteWorkflowTask(test.tid);
 	assert(test.tid !in test.app.tasks);
-	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
+	assert(!test.app.clientHub.isSubscribed(test.socket.client, test.tid));
 	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(!test.timer.prod(MonoTime.currTime + 5.minutes));
 }
@@ -1771,7 +1773,7 @@ unittest
 			test.task.history.reset(Watermark.unreadable());
 		}
 		test.request(test.socket);
-		assert(test.task.history.isLoaded && test.app.clientHub.isSubscribed(test.socket, test.tid));
+		assert(test.task.history.isLoaded && test.app.clientHub.isSubscribed(test.socket.client, test.tid));
 		auto generation = test.task.history.generation;
 
 		test.disconnect(test.socket);
@@ -1790,7 +1792,7 @@ unittest
 	auto generation = test.task.history.generation;
 
 	test.app.historyLineage.resetHistoryWatermarkAfterExit(test.tid);
-	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
+	assert(!test.app.clientHub.isSubscribed(test.socket.client, test.tid));
 	assert(!test.task.history.isLoaded && test.task.history.generation != generation);
 	assert(test.socket.sent.length == 1);
 	auto message = jsonParse!TaskReloadMessage(test.socket.sent[0]);
@@ -1828,6 +1830,8 @@ version (unittest) private final class ResumeFixture
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid, turn_working_ts: Nullable!long(42),
 			suggestion_trace_id: Nullable!string("resume-trace"));
+		pipeline.host_.sendTo = &hub.sendTo;
+		pipeline.host_.clientConnected = &hub.isConnected;
 		pipeline.host_.subscribe = &hub.subscribe;
 		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
@@ -1846,13 +1850,13 @@ version (unittest) private final class ResumeFixture
 
 	void close()
 	{
-		hub.remove(ws);
+		hub.remove(ws.client);
 		ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	}
 
 	void requestHistory(int maxEvents = 0)
 	{
-		app.handleWsMessage(ws, toJson(RequestHistory(tid: tid, max_events: maxEvents)));
+		app.handleWsMessage(ws.client, toJson(RequestHistory(tid: tid, max_events: maxEvents)));
 	}
 
 	TaskHistoryStartMessage open()
@@ -1901,7 +1905,7 @@ version (unittest) private final class ResumeFixture
 
 	void resume(ResumePoint point, int maxEvents = 0, int taskId = tid)
 	{
-		app.handleWsMessage(ws, toJson(RequestHistory(tid: taskId,
+		app.handleWsMessage(ws.client, toJson(RequestHistory(tid: taskId,
 			max_events: maxEvents, resume: Nullable!ResumePoint(point))));
 	}
 
@@ -1918,9 +1922,9 @@ version (unittest) private final class ResumeFixture
 		assert(state.type == "task_state" && state.tid == tid && state.turn_working_ts.get == 42);
 		assert(state.suggestion_trace_id.get == "resume-trace");
 		assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]) == TaskHistoryEndMessage("task_history_end", tid));
-		auto cut = hub.lastHistoryDelivery(ws, tid).get;
+		auto cut = hub.lastHistoryDelivery(ws.client, tid).get;
 		assert(cut.generation == point.generation && cut.length == length);
-		assert(hub.isSubscribed(ws, tid));
+		assert(hub.isSubscribed(ws.client, tid));
 		return header;
 	}
 
@@ -2025,7 +2029,7 @@ unittest
 		assert(f.ws.sent.length == 1);
 		auto error = jsonParse!ErrorMessage(f.ws.sent[0]);
 		assert(error.type == "error" && error.tid == f.tid && error.operation == "request_history");
-		assert(!f.hub.isSubscribed(f.ws, f.tid));
+		assert(!f.hub.isSubscribed(f.ws.client, f.tid));
 		f.ws.sent = null;
 	}
 }
@@ -2070,8 +2074,8 @@ unittest
 	assert(start.type == "task_history_start" && start.generation != point.generation);
 	assert(f.assertDelta(f.ws.sent[1], 0, 4) == "kept");
 	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[$-1]).type == "task_history_end");
-	assert(f.hub.isSubscribed(f.ws, f.tid));
-	assert(f.hub.lastHistoryDelivery(f.ws, f.tid).get.generation == start.generation);
+	assert(f.hub.isSubscribed(f.ws.client, f.tid));
+	assert(f.hub.lastHistoryDelivery(f.ws.client, f.tid).get.generation == start.generation);
 	f.ws.sent = null;
 	f.delta("live", "next-item");
 	assert(f.assertDelta(f.ws.sent[0], 1, 4) == "live");
@@ -2207,9 +2211,9 @@ unittest
 	scope(exit) f.close();
 	auto observer = new TestWebSocket;
 	scope(exit) observer.disconnect("test complete", DisconnectType.requested);
-	f.hub.add(observer);
+	addTestClient(f.hub, observer);
 	const generation = f.task.history.generation;
-	f.hub.subscribe(observer, f.tid, Nullable!HistoryOperations.init, generation);
+	f.hub.subscribe(observer.client, f.tid, Nullable!HistoryOperations.init, generation);
 
 	f.pipeline.whenHistoryLoaded(f.tid, () {});
 	f.delta("abc");
@@ -2219,7 +2223,7 @@ unittest
 	assert(observer.sent.length == 1);
 	assert(f.assertDelta(observer.sent[0], 0, 3) == "abc");
 
-	f.hub.remove(observer);
+	f.hub.remove(observer.client);
 	f.delta("de");
 	assert(!f.task.history.isIssued(0, 5));
 	auto point = ResumePoint(serverEpoch(), generation, 1, Nullable!ulong(3));
@@ -2331,7 +2335,7 @@ unittest
 		auto request = RequestHistory(tid: tid);
 		if (resume)
 			request.resume = Nullable!ResumePoint(ResumePoint(serverEpoch(), generation, 0));
-		app.handleWsMessage(fixture.socket, toJson(request));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
 
 		auto frames = fixture.socket.sent;
 		assert(frames.length == 5, toJson(frames));

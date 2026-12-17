@@ -7,17 +7,104 @@ import std.algorithm : canFind;
 import std.string : representation;
 import std.typecons : Nullable;
 
+import cydo.foundation.client : Client;
+version (unittest) import cydo.foundation.client : TestClient;
+import ae.net.asockets : ConnectionState, DisconnectType, disconnectable;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
 import cydo.domain.tasks.model : HistoryReplayDelivery;
-import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadMessage, TaskReloadReason;
+import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadMessage, TaskReloadReason, TaskWriteResultMessage, WsMessage;
 
 class ClientHub
 {
-	private WebSocketAdapter[] clients;
-	private WebSocketAdapter[] attentionClients;
+	private WebSocketAdapter[Client] sockets;
+	void delegate() beforeSend;
+	version (unittest) void delegate() beforeFakeSend;
+
+	this(void delegate() beforeSend = null)
+	{
+		this.beforeSend = beforeSend;
+	}
+
+	Client register(WebSocketAdapter ws)
+	{
+		auto client = new Client;
+		sockets[client] = ws;
+		return client;
+	}
+
+	void unregister(Client client)
+	{
+		sockets.remove(client);
+	}
+
+	bool isConnected(Client client)
+	{
+		version (unittest)
+			if (auto fake = cast(TestClient) client)
+				return fake.state == ConnectionState.connected;
+		return client in sockets && sockets[client].state == ConnectionState.connected;
+	}
+
+	void disconnect(Client client, string reason)
+	{
+		version (unittest)
+			if (auto fake = cast(TestClient) client)
+			{
+				if (fake.state.disconnectable)
+					fake.disconnect(reason);
+				return;
+			}
+		if (auto socket = client in sockets)
+			if ((*socket).state.disconnectable)
+				(*socket).disconnect(reason);
+	}
+
+	private void emit(Client client, Data payload)
+	{
+		version (unittest)
+			if (auto fake = cast(TestClient) client)
+			{
+				if (beforeFakeSend) beforeFakeSend();
+				fake.sendForTest(payload);
+				return;
+			}
+		auto socket = client in sockets;
+		assert(socket !is null, "WebSocket send requires a registered client");
+		(*socket).send(payload);
+	}
+
+	/// Synchronous reply while the client is registered. Use sendTo after an await.
+	void reply(Client client, Data payload)
+	{
+		if (beforeSend) beforeSend();
+		emit(client, payload);
+	}
+
+	void finishTaskWrite(Client ws, WsMessage json, string error = null,
+		string errorField = null, string notice = null, bool asynchronous = false)
+	{
+		if (json.correlation_id.length)
+		{
+			auto payload = Data(toJson(TaskWriteResultMessage(
+				"task_write_result", json.tid, json.correlation_id, error, errorField, notice)).representation);
+			if (asynchronous)
+				sendTo(ws, payload);
+			else
+				reply(ws, payload);
+		}
+	}
+
+	void sendAttentionTo(Client client, Data payload)
+	{
+		if (beforeSend) beforeSend();
+		emit(client, payload);
+	}
+
+	private Client[] clients;
+	private Client[] attentionClients;
 	/// Each subscription records the last history operations sent to that client.
 	/// INVARIANT: task history is authoritative; live delivery is only an
 	/// optimization for clients that have caught up. History requests for a task
@@ -35,16 +122,16 @@ class ClientHub
 		ulong generation;
 		bool active;
 	}
-	private Subscription[int][WebSocketAdapter] clientSubscriptions;
+	private Subscription[int][Client] clientSubscriptions;
 	void delegate(int tid) onSubscriptionsEnded;
 	void delegate(int tid) onSubscriptionStarted;
 
-	void add(WebSocketAdapter ws)
+	void add(Client ws)
 	{
 		clients ~= ws;
 	}
 
-	void remove(WebSocketAdapter ws)
+	void remove(Client ws)
 	{
 		import std.algorithm : countUntil;
 
@@ -59,12 +146,12 @@ class ClientHub
 		clientSubscriptions.remove(ws);
 	}
 
-	void addAttention(WebSocketAdapter ws)
+	void addAttention(Client ws)
 	{
 		attentionClients ~= ws;
 	}
 
-	void removeAttention(WebSocketAdapter ws)
+	void removeAttention(Client ws)
 	{
 		import std.algorithm : countUntil;
 
@@ -77,29 +164,28 @@ class ClientHub
 
 	void sendAttention(Data payload)
 	{
+		if (beforeSend) beforeSend();
 		foreach (ws; attentionClients)
-			ws.send(payload);
+			emit(ws, payload);
 	}
 
-	WebSocketAdapter[] snapshotConnections()
+	Client[] snapshotConnections()
 	{
 		return clients ~ attentionClients;
 	}
 
 	void disconnectAll()
 	{
-		import ae.net.asockets : disconnectable;
 		foreach (ws; snapshotConnections())
 		{
 			if (ws is null)
 				continue;
 			remove(ws);
-			if (ws.state.disconnectable)
-				ws.disconnect("shutting down");
+			disconnect(ws, "shutting down");
 		}
 	}
 
-	void subscribe(WebSocketAdapter ws, int tid,
+	void subscribe(Client ws, int tid,
 		Nullable!HistoryOperations operations, ulong generation)
 	{
 		auto entry = &clientSubscriptions.require(ws).require(tid);
@@ -111,13 +197,13 @@ class ClientHub
 			onSubscriptionStarted(tid);
 	}
 
-	void recordHistoryDelivery(WebSocketAdapter ws, int tid, HistoryReplayDelivery delivery)
+	void recordHistoryDelivery(Client ws, int tid, HistoryReplayDelivery delivery)
 	{
 		auto entry = &clientSubscriptions.require(ws).require(tid);
 		entry.delivery = Nullable!HistoryReplayDelivery(delivery);
 	}
 
-	Nullable!HistoryReplayDelivery lastHistoryDelivery(WebSocketAdapter ws, int tid)
+	Nullable!HistoryReplayDelivery lastHistoryDelivery(Client ws, int tid)
 	{
 		if (auto subs = ws in clientSubscriptions)
 			if (auto entry = tid in *subs)
@@ -125,7 +211,7 @@ class ClientHub
 		return Nullable!HistoryReplayDelivery.init;
 	}
 
-	bool isSubscribed(WebSocketAdapter ws, int tid)
+	bool isSubscribed(Client ws, int tid)
 	{
 		if (auto subs = ws in clientSubscriptions)
 			if (auto entry = tid in *subs)
@@ -133,9 +219,9 @@ class ClientHub
 		return false;
 	}
 
-	WebSocketAdapter[] subscribers(int tid)
+	Client[] subscribers(int tid)
 	{
-		WebSocketAdapter[] result;
+		Client[] result;
 		foreach (ws; clients)
 			if (isSubscribed(ws, tid))
 				result ~= ws;
@@ -144,6 +230,7 @@ class ClientHub
 
 	void sendHistoryOperations(int tid, HistoryOperations operations, bool undoHistoryAppended = false)
 	{
+		if (beforeSend) beforeSend();
 		Data payload;
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
@@ -156,20 +243,22 @@ class ClientHub
 						payload = Data(toJson(HistoryOperationsMessage(
 							"history_operations", tid, operations, undoHistoryAppended)).representation);
 					entry.operations = operations;
-					ws.send(payload);
+					emit(ws, payload);
 				}
 	}
 
 	void broadcastTaskReload(int tid, TaskReloadReason reason, string undoAnchor,
-		scope WebSocketAdapter[] awaitingReply)
+		scope Client[] awaitingReply)
 	{
-		broadcast(toJson(TaskReloadMessage("task_reload", tid, reason, undoAnchor)), awaitingReply);
+		if (beforeSend) beforeSend();
+		broadcastFrame(toJson(TaskReloadMessage("task_reload", tid, reason, undoAnchor)), awaitingReply);
 	}
 
-	void reloadResourceSubscriber(WebSocketAdapter ws, int tid)
+	void reloadResourceSubscriber(Client ws, int tid)
 	{
+		if (beforeSend) beforeSend();
 		unsubscribe(ws, tid);
-		sendTo(ws, Data(toJson(TaskReloadMessage("task_reload", tid,
+		sendConnected(ws, Data(toJson(TaskReloadMessage("task_reload", tid,
 			TaskReloadReason.history_lineage)).representation));
 	}
 
@@ -180,7 +269,7 @@ class ClientHub
 				deactivate(tid, *entry);
 	}
 
-	void unsubscribe(WebSocketAdapter ws, int tid)
+	void unsubscribe(Client ws, int tid)
 	{
 		if (auto subs = ws in clientSubscriptions)
 			if (auto entry = tid in *subs)
@@ -211,6 +300,7 @@ class ClientHub
 	void sendToSubscribed(int tid, Data payload, Nullable!ulong generation,
 		scope void delegate() onEnqueued = null)
 	{
+		if (beforeSend) beforeSend();
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
 				if (auto entry = tid in *subs)
@@ -218,7 +308,7 @@ class ClientHub
 					{
 						if (!generation.isNull)
 							assert(entry.generation == generation.get, "History subscription generation mismatch");
-						ws.send(payload);
+						emit(ws, payload);
 						if (onEnqueued !is null)
 						{
 							onEnqueued();
@@ -227,22 +317,24 @@ class ClientHub
 					}
 	}
 
-	void sendToSubscribedExcept(int tid, WebSocketAdapter excludedWs, Data payload)
+	void sendToSubscribedExcept(int tid, Client excludedWs, Data payload)
 	{
+		if (beforeSend) beforeSend();
 		foreach (ws; clients)
 			if (ws !is excludedWs)
 				if (auto subs = ws in clientSubscriptions)
 					if (auto entry = tid in *subs)
-						if (entry.active) ws.send(payload);
+						if (entry.active) emit(ws, payload);
 	}
 
-	void sendToSubscribedExcept(int tid, Data payload, scope WebSocketAdapter[] excluded, ulong generation,
+	void sendToSubscribedExcept(int tid, Data payload, scope Client[] excluded, ulong generation,
 		scope void delegate() onEnqueued = null)
 	{
+		if (beforeSend) beforeSend();
 		import std.algorithm : canFind;
 
 		foreach (ws; clients)
-			if (!excluded.canFind(ws) && sendSequencedToSubscriber(ws, tid, payload, generation))
+			if (!excluded.canFind(ws) && emitSequencedToSubscriber(ws, tid, payload, generation))
 				if (onEnqueued !is null)
 				{
 					onEnqueued();
@@ -250,14 +342,20 @@ class ClientHub
 				}
 	}
 
-	bool sendSequencedToSubscriber(WebSocketAdapter ws, int tid, Data payload, ulong generation)
+	bool sendSequencedToSubscriber(Client ws, int tid, Data payload, ulong generation)
+	{
+		if (beforeSend) beforeSend();
+		return emitSequencedToSubscriber(ws, tid, payload, generation);
+	}
+
+	private bool emitSequencedToSubscriber(Client ws, int tid, Data payload, ulong generation)
 	{
 		if (auto subs = ws in clientSubscriptions)
 			if (auto entry = tid in *subs)
 				if (entry.active)
 				{
 					assert(entry.generation == generation, "History subscription generation mismatch");
-					ws.send(payload);
+					emit(ws, payload);
 					return true;
 				}
 		return false;
@@ -268,34 +366,48 @@ class ClientHub
 	/// disconnect, so a socket absent here has gone away and must not be
 	/// sent to. Callers that hold a `ws` across an async continuation use
 	/// this instead of `ws.send` directly.
-	void sendTo(WebSocketAdapter ws, Data payload)
+	void sendTo(Client ws, Data payload)
+	{
+		if (beforeSend) beforeSend();
+		sendConnected(ws, payload);
+	}
+
+	private void sendConnected(Client ws, Data payload)
 	{
 		foreach (client; clients)
 			if (client is ws)
 			{
-				client.send(payload);
+				emit(client, payload);
 				return;
 			}
 	}
 
-	void broadcastExcept(WebSocketAdapter excludedWs, Data payload)
+	void broadcastExcept(Client excludedWs, Data payload)
 	{
+		if (beforeSend) beforeSend();
 		foreach (ws; clients)
 			if (ws !is excludedWs)
-				ws.send(payload);
+				emit(ws, payload);
 	}
 
 	void broadcast(string payload)
 	{
-		broadcast(payload, null);
+		if (beforeSend) beforeSend();
+		broadcastFrame(payload, null);
 	}
 
-	void broadcast(string payload, scope WebSocketAdapter[] excluded)
+	void broadcast(string payload, scope Client[] excluded)
+	{
+		if (beforeSend) beforeSend();
+		broadcastFrame(payload, excluded);
+	}
+
+	private void broadcastFrame(string payload, scope Client[] excluded)
 	{
 		auto data = Data(payload.representation);
 		foreach (ws; clients)
 			if (!excluded.canFind(ws))
-				ws.send(data);
+				emit(ws, data);
 	}
 
 	bool hasSubscribers(int tid)
@@ -310,32 +422,71 @@ class ClientHub
 
 version (unittest) package(cydo) void addTestClient(ClientHub hub, TestWebSocket ws)
 {
-	ws.handleDisconnect = (reason, type) => hub.remove(ws);
-	hub.add(ws);
+	ws.client = hub.register(ws);
+	ws.handleDisconnect = (reason, type) {
+		hub.remove(ws.client);
+		hub.unregister(ws.client);
+	};
+	hub.add(ws.client);
 }
 
 unittest
 {
-	auto hub = new ClientHub();
-	auto excluded = new TestWebSocket();
-	scope (exit) excluded.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto included = new TestWebSocket();
-	scope (exit) included.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto unsubscribed = new TestWebSocket();
-	scope (exit) unsubscribed.disconnectIfConnected("test complete", DisconnectType.requested);
-	addTestClient(hub, excluded);
-	addTestClient(hub, included);
-	addTestClient(hub, unsubscribed);
+	auto excluded = new TestClient;
+	auto included = new TestClient;
+	auto unsubscribed = new TestClient;
+	auto attention = new TestClient;
+	Client token = included;
+	static assert(!__traits(compiles, token.send(Data.init)));
+
+	int barriers;
+	auto hub = new ClientHub({ ++barriers; });
+	hub.add(excluded);
+	hub.add(included);
+	hub.add(unsubscribed);
+	hub.addAttention(attention);
 	hub.subscribe(excluded, 7, Nullable!HistoryOperations.init, 1);
 	hub.subscribe(included, 7, Nullable!HistoryOperations.init, 1);
+	auto payload = Data("payload".representation);
 
-	hub.broadcastExcept(excluded, Data("payload".representation));
+	int expected;
+	hub.beforeFakeSend = { assert(barriers == expected); };
+	void check(scope void delegate() send, size_t excludedCount, size_t includedCount,
+		size_t unsubscribedCount, size_t attentionCount)
+	{
+		auto counts()
+		{
+			return [excluded.sent.length, included.sent.length,
+				unsubscribed.sent.length, attention.sent.length];
+		}
 
-	assert(excluded.sent.length == 0);
-	assert(included.sent.length == 1);
-	assert(included.sent[0] == "payload");
-	assert(unsubscribed.sent.length == 1);
-	assert(unsubscribed.sent[0] == "payload");
+		auto before = counts();
+		++expected;
+		send();
+		assert(barriers == expected);
+		auto after = counts();
+		assert(after == [before[0] + excludedCount, before[1] + includedCount,
+			before[2] + unsubscribedCount, before[3] + attentionCount]);
+	}
+
+	check({ hub.broadcastExcept(excluded, payload); }, 0, 1, 1, 0);
+	check({ hub.broadcast("payload"); }, 1, 1, 1, 0);
+	check({ hub.sendTo(included, payload); }, 0, 1, 0, 0);
+	check({ hub.reply(included, payload); }, 0, 1, 0, 0);
+	check({ hub.sendToSubscribed(7, payload); }, 1, 1, 0, 0);
+	check({ hub.sendToSubscribedExcept(7, excluded, payload); }, 0, 1, 0, 0);
+	check({ hub.sendToSubscribedExcept(7, payload, [cast(Client) excluded], 1); }, 0, 1, 0, 0);
+	check({ hub.sendAttention(payload); }, 0, 0, 0, 1);
+	check({ hub.sendAttentionTo(attention, payload); }, 0, 0, 0, 1);
+	check({ hub.sendHistoryOperations(7, HistoryOperations.init); }, 1, 1, 0, 0);
+	check({ hub.finishTaskWrite(included, WsMessage(correlation_id: "nonce")); }, 0, 1, 0, 0);
+	check({ hub.finishTaskWrite(included, WsMessage(correlation_id: "nonce"), asynchronous: true); }, 0, 1, 0, 0);
+	check({ hub.broadcast("payload", [cast(Client) excluded]); }, 0, 1, 1, 0);
+	check({ hub.broadcastTaskReload(7, TaskReloadReason.history_lineage, null, [cast(Client) excluded]); }, 0, 1, 1, 0);
+	check({ hub.sendToSubscribed(7, payload, Nullable!ulong(1)); }, 1, 1, 0, 0);
+	check({ assert(hub.sendSequencedToSubscriber(included, 7, payload, 1)); }, 0, 1, 0, 0);
+	check({ hub.reloadResourceSubscriber(included, 7); }, 0, 1, 0, 0);
+	assert(!hub.isSubscribed(included, 7));
 }
 
 @("Removing sockets reports only the last active subscription for each task")
@@ -344,10 +495,10 @@ unittest
 	import std.algorithm : sort;
 
 	auto hub = new ClientHub;
-	auto first = new TestWebSocket;
-	auto last = new TestWebSocket;
-	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
-	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto first = new TestClient;
+	auto last = new TestClient;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	scope (exit) last.disconnect("test complete", DisconnectType.requested);
 	int[] ended;
 	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
 	hub.add(first);
@@ -367,10 +518,10 @@ unittest
 unittest
 {
 	auto hub = new ClientHub;
-	auto first = new TestWebSocket;
-	auto last = new TestWebSocket;
-	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
-	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto first = new TestClient;
+	auto last = new TestClient;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	scope (exit) last.disconnect("test complete", DisconnectType.requested);
 	int[] ended;
 	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
 	hub.add(first);
@@ -392,10 +543,10 @@ unittest
 unittest
 {
 	auto hub = new ClientHub;
-	auto first = new TestWebSocket;
-	auto last = new TestWebSocket;
-	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
-	scope (exit) last.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto first = new TestClient;
+	auto last = new TestClient;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	scope (exit) last.disconnect("test complete", DisconnectType.requested);
 	int[] ended;
 	hub.onSubscriptionsEnded = (int tid) { ended ~= tid; };
 	hub.add(first);
@@ -417,16 +568,15 @@ unittest
 	first = new TestWebSocket((string) {
 		first.disconnect("broken pipe", DisconnectType.error);
 	});
-	first.handleDisconnect = (string, DisconnectType) { hub.remove(first); };
 	auto survivor = new TestWebSocket;
 	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
 	scope (exit) survivor.disconnectIfConnected("test complete", DisconnectType.requested);
-	hub.add(first);
-	hub.add(survivor);
+	addTestClient(hub, first);
+	addTestClient(hub, survivor);
 	auto before = hub.clients;
 
 	hub.broadcast(`{"type":"ping"}`);
 	assert(survivor.sent == [`{"type":"ping"}`]);
-	assert(hub.snapshotConnections() == [survivor]);
+	assert(hub.snapshotConnections() == [survivor.client]);
 	assert(hub.clients.ptr !is before.ptr);
 }

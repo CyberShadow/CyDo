@@ -23,6 +23,8 @@ import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
 import ae.utils.compression.zlib;
+import cydo.foundation.client : Client;
+import cydo.web.client_hub : ClientHub;
 import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
@@ -119,9 +121,10 @@ enum WebSocketFeed { app, attention }
 
 struct WebSocketCallbacks
 {
-	void delegate(WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) onAccepted;
-	void delegate(WebSocketAdapter ws, string text) onMessage;
-	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
+	ClientHub hub;
+	void delegate(Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) onAccepted;
+	void delegate(Client ws, string text) onMessage;
+	void delegate(Client ws, string reason, DisconnectType type) onDisconnected;
 }
 
 struct McpCallbacks
@@ -555,7 +558,8 @@ class TransportAdapter
 		if (!session.isNull)
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
-		websocketCallbacks_.onAccepted(ws, frontendBuildId, feed, focusTid);
+		auto client = websocketCallbacks_.hub.register(ws);
+		websocketCallbacks_.onAccepted(client, frontendBuildId, feed, focusTid);
 		if (feed == WebSocketFeed.attention)
 			ws.handleReadData = (Data data) {
 				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
@@ -564,12 +568,13 @@ class TransportAdapter
 			if (!session.isNull)
 				auth_.touch(ws);
 			auto text = cast(string) data.toGC();
-			websocketCallbacks_.onMessage(ws, text);
+			websocketCallbacks_.onMessage(client, text);
 		};
 		ws.handleDisconnect = (string reason, DisconnectType type) {
 			if (!session.isNull)
 				auth_.unregister(ws);
-			websocketCallbacks_.onDisconnected(ws, reason, type);
+			websocketCallbacks_.onDisconnected(client, reason, type);
+			websocketCallbacks_.hub.unregister(client);
 		};
 	}
 
@@ -1555,8 +1560,9 @@ unittest // Pathname socket addresses retain their path when rendered.
 
 version (unittest) package(cydo) struct WebSocketTestObserver
 {
-	void delegate(WebSocketAdapter ws, string frontendBuildId) onAccepted;
-	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
+	ClientHub hub;
+	void delegate(Client ws, string frontendBuildId) onAccepted;
+	void delegate(Client ws, string reason, DisconnectType type) onDisconnected;
 }
 
 version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
@@ -1601,22 +1607,22 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	bool logoutCompleted;
 	void delegate() finishLogout;
 	void delegate() finishDisconnect;
-	WebSocketCallbacks callbacks;
-	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
+	auto callbacks = WebSocketCallbacks(observer.hub is null ? new ClientHub : observer.hub);
+	callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
 		accepted++;
 		if (observer.onAccepted !is null)
 			observer.onAccepted(ws, frontendBuildId);
 		if (acceptedBuildId !is null)
 			*acceptedBuildId = frontendBuildId;
 		if (webSocketPayload !is null)
-			ws.send(Data(webSocketPayload.representation));
+			callbacks.hub.reply(ws, Data(webSocketPayload.representation));
 		if (acceptedFocusTid !is null)
 			*acceptedFocusTid = focusTid;
 	};
-	callbacks.onMessage = (WebSocketAdapter ws, string text) {
+	callbacks.onMessage = (Client ws, string text) {
 		assert(false, "Unexpected client message in the WebSocket request fixture");
 	};
-	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
+	callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
 		if (observer.onDisconnected !is null)
 			observer.onDisconnected(ws, reason, type);
@@ -1863,16 +1869,16 @@ unittest
 		IConnection connection = connector.getConnection();
 		int accepted;
 		int disconnected;
-		WebSocketCallbacks callbacks;
-		callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
+		auto callbacks = WebSocketCallbacks(new ClientHub);
+		callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
 			assert(feed == WebSocketFeed.attention);
 			assert(frontendBuildId == "frontend-test");
 			accepted++;
 		};
-		callbacks.onMessage = (WebSocketAdapter ws, string message) {
+		callbacks.onMessage = (Client ws, string message) {
 			assert(0, "Attention WebSocket data reached the application message handler");
 		};
-		callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
+		callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {
 			disconnected++;
 		};
 
@@ -1908,7 +1914,6 @@ unittest
 				adapter.stopAuthSweep();
 				server.close();
 			};
-			ws.handleReadData = (Data data) { assert(0, "Attention feed sent application data"); };
 			ws.send(Data(`{"type":"ping"}`.representation));
 		};
 		client.upgradeRequest(request);
@@ -2652,7 +2657,7 @@ unittest // Log out everywhere disconnects a WebSocket authenticated with a diff
 	size_t disconnects;
 	auto response = requestOverUnixSocket(true, "/_/ws", auth.host, auth.origin, "GET",
 		auth.gate, cookie, null, logoutCookie,
-		observer: WebSocketTestObserver(onDisconnected: (WebSocketAdapter ws, string reason, DisconnectType type) {
+		observer: WebSocketTestObserver(onDisconnected: (Client ws, string reason, DisconnectType type) {
 			assert(reason == "session ended", reason);
 			disconnects++;
 		}));

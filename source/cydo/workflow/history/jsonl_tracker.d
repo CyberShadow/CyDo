@@ -27,7 +27,6 @@ import std.stdio : File;
 import std.string : representation;
 import std.typecons : Nullable;
 
-import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.sys.timing : setTimeout, TimerTask;
 

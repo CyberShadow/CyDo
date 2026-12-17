@@ -2,7 +2,7 @@ module cydo.server.attention_feed;
 
 import std.string : representation;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
@@ -12,16 +12,16 @@ import cydo.web.client_hub : ClientHub;
 
 package(cydo):
 
-void openAttentionFeed(ClientHub hub, WebSocketAdapter ws,
+void openAttentionFeed(ClientHub hub, Client ws,
 	scope void delegate(scope void delegate(ref TaskData)) forEachTask)
 {
-	hub.addAttention(ws);
 	int[] tids;
 	forEachTask((ref TaskData task) {
 		if (task.needsAttention)
 			tids ~= task.tid;
 	});
-	ws.send(Data(toJson(AttentionSnapshotMessage("attention_snapshot", tids)).representation));
+	hub.sendAttentionTo(ws, Data(toJson(AttentionSnapshotMessage("attention_snapshot", tids)).representation));
+	hub.addAttention(ws);
 }
 
 void publishTaskAttention(ClientHub hub, const TaskData* task)

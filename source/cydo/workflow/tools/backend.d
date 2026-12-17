@@ -8650,7 +8650,7 @@ unittest
 // Archive remains blocked until the parent receives the batch results.
 unittest
 {
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.workflow.workspace.archive_manager :
 		ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 
@@ -8698,7 +8698,7 @@ unittest
 				persistedTasks ~= tid;
 			},
 			broadcastTaskUpdate: (int tid) {},
-			sendAsyncError: (WebSocketAdapter ws, int tid, string message) {
+			sendAsyncError: (Client ws, int tid, string message) {
 				assert(tid == requestedTid);
 				errors ~= message;
 			},
@@ -11961,7 +11961,7 @@ unittest
 // A require edge waits for archive restoration and reuses the restored checkout.
 unittest
 {
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.workflow.workspace.archive_manager :
 		ArchiveExecutionPlan, ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 	import cydo.workflow.workspace.worktree : addWorktree, archiveWorktree, hasArchiveRef;
@@ -12003,7 +12003,7 @@ unittest
 		},
 		persistArchived: (int tid, bool archived) { assert(tid == 1 && !archived); },
 		broadcastTaskUpdate: (int tid) {},
-		sendAsyncError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+		sendAsyncError: (Client ws, int tid, string message) { assert(false, message); },
 		markArchiveQueued: (int tid, bool goal) { snapshots[tid].archiving = true; },
 		pendingBatchParent: (int tid) => 0,
 	), f.turns, (ArchiveExecutionPlan plan) {
@@ -12238,7 +12238,7 @@ unittest
 version (unittest)
 private final class ArchiveFirstWorktreeFixture
 {
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.workflow.workspace.archive_manager :
 		ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 	import cydo.workflow.workspace.worktree : addWorktree, hasArchiveRef;
@@ -12301,7 +12301,7 @@ private final class ArchiveFirstWorktreeFixture
 			},
 			persistArchived: &f.batch.persistence.setArchived,
 			broadcastTaskUpdate: (int tid) {},
-			sendAsyncError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+			sendAsyncError: (Client ws, int tid, string message) { assert(false, message); },
 			markArchiveQueued: (int tid, bool goal) {
 				f.batch.tasks[tid].archiving = true;
 				f.batch.tasks[tid].archivingTo = goal;

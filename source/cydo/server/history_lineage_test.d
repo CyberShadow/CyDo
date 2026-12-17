@@ -96,7 +96,7 @@ private final class Fixture
 
 	void subscribe()
 	{
-		hub.subscribe(ws, tid, Nullable!HistoryOperations.init, task.history.deliveryGeneration);
+		hub.subscribe(ws.client, tid, Nullable!HistoryOperations.init, task.history.deliveryGeneration);
 	}
 
 	void expire()

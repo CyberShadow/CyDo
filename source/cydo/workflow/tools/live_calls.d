@@ -1,12 +1,12 @@
 module cydo.workflow.tools.live_calls;
 
-version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+version (unittest) import cydo.foundation.client : TestClient;
 
 version (unittest)
 {
 	import std.typecons : Nullable;
 
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.foundation.json : jsonParse;
 
 	import cydo.agent.contract : Agent;
@@ -671,11 +671,11 @@ unittest
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string translated, int tid) => translated;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
-	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations, ulong generation) {};
+	pipeline.host_.subscribe = (Client ws, int tid, Nullable!HistoryOperations, ulong generation) {};
 	pipeline.host_.onHistorySubscribed = (int tid) {};
 
-	auto ws = new TestWebSocket;
-	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto ws = new TestClient;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
 	pipeline.handleRequestHistory(ws, f.driver.tid);
 	f.enrich();
 	f.append(start);

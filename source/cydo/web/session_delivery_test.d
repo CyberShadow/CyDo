@@ -89,7 +89,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.foundation.testing : drainNextTicks;
 	import ae.net.asockets : DisconnectType;
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.domain.tasks.model : parseTaskStatus, Watermark;
 	import cydo.protocol : TaskHistoryStartMessage;
 	import cydo.web.client_hub : ClientHub, addTestClient;
@@ -371,6 +371,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		{
 			auto hub = new ClientHub;
 			pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+				sendTo: &hub.sendTo,
+				clientConnected: &hub.isConnected,
 				getTask: host.getTask,
 				resolveTaskHistory: (int tid) => TaskHistoryResolution.noSession(),
 				normalizeKnownSystemMessageMeta: (string event, int tid) => event,
@@ -380,7 +382,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				onHistorySubscribed: (int tid) {},
 			));
 			addTestClient(hub, ws);
-			hub.subscribe(ws, 2, Nullable!HistoryOperations.init, child.history.generation);
+			hub.subscribe(ws.client, 2, Nullable!HistoryOperations.init, child.history.generation);
 			host.resetHistoryWatermarkAfterExit = (int tid) {
 				child.history.reset(Watermark.none());
 				hub.unsubscribeAll(tid);
@@ -587,7 +589,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				@JSONPartial struct ReloadProbe { string type; int tid; string reason; }
 				auto announcement = jsonParse!ReloadProbe(ws.sent[0]);
 				assert(announcement.type == "task_reload" && announcement.tid == 2 && announcement.reason == TaskReloadReason.exit);
-				pipeline.handleRequestHistory(ws, 2);
+				pipeline.handleRequestHistory(ws.client, 2);
 				assert(ws.sent.length == 4);
 				assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).tid == 2);
 			}
@@ -1231,7 +1233,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	import ae.sys.data : Data;
 	import ae.net.asockets : DisconnectType;
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.protocol : HistoryOperations;
 	import cydo.web.snapshots : buildTaskEntry;
@@ -1293,7 +1295,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	addTestClient(hub, ws);
-	hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
+	hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, task.history.generation);
 	int startupHistoryResets;
 	int historyUnsubscriptions;
 	int historyReloads;
@@ -1306,8 +1308,10 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, path));
 	}
 	task.history.reset(Watermark.none());
-	hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
+	hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, task.history.generation);
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &hub.sendTo,
+		clientConnected: &hub.isConnected,
 		getTask: runner.host_.getTask,
 		planBroadcast: (int tid, TranslatedEvent event) => HistoryBroadcastPlan.init,
 		sendToSubscribed: &hub.sendToSubscribed,
@@ -1501,7 +1505,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	string replayOnlyEvent()
 	{
 		auto start = ws.sent.length;
-		historyPipeline.handleRequestHistory(ws, 1);
+		historyPipeline.handleRequestHistory(ws.client, 1);
 		auto frames = ws.sent[start .. $];
 		assert(frames.length == 4);
 		assert(jsonParse!TaskHistoryStartMessage(frames[0]).type == "task_history_start");
@@ -1742,7 +1746,7 @@ unittest
 		scope(exit)
 			ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		addTestClient(hub, ws);
-		hub.subscribe(ws, 1, Nullable!HistoryOperations.init, task.history.generation);
+		hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, task.history.generation);
 		with (runner.host_)
 		{
 
@@ -1821,7 +1825,7 @@ unittest
 			"The runner must handle the session exit and settle the stop");
 		assert(reloads == 0 && fullHistoryResets == 0,
 			"Undo owns the post-stop history reload");
-		assert(hub.isSubscribed(ws, 1),
+		assert(hub.isSubscribed(ws.client, 1),
 			"The old subscription must survive until undo finalization");
 		if (agent.driver == AgentDriver.claude)
 		{

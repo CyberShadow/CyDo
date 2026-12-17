@@ -11226,7 +11226,7 @@ unittest
 @("A routed method-not-found read installs a stable empty prefix before live turns")
 unittest
 {
-	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.foundation.client : Client;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
 	import cydo.agent.contract : DriverHistory, HistoryTarget;
 	import cydo.protocol : RawHistorySource;
@@ -11255,7 +11255,7 @@ unittest
 	TaskSessionRunner runner;
 	int reads, opens;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &lookup,
 		resolveTaskHistory: (int id) => TaskHistoryResolution.access(
 			HistoryAccess.driverServed(f.agent, profile, "owner", target)),

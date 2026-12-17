@@ -7,7 +7,7 @@ import std.string : representation;
 import std.typecons : Nullable;
 
 import ae.net.asockets : DisconnectType;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
@@ -22,8 +22,8 @@ struct DraftSyncHost
 	TaskData* delegate(int tid) lookupTask;
 	void delegate(int tid, string draft) persistDraft;
 	void delegate(string payload) broadcast;
-	void delegate(int tid, WebSocketAdapter except, Data payload) sendToSubscribedExcept;
-	void delegate(WebSocketAdapter ws, WsMessage json, string error) finishTaskWrite;
+	void delegate(int tid, Client except, Data payload) sendToSubscribedExcept;
+	void delegate(Client ws, WsMessage json, string error) finishTaskWrite;
 	Nullable!AskUserQuestionDraft delegate(int tid, string toolUseId,
 		AskUserQuestionDraft draft) replaceAskUserDraft;
 	Nullable!PermissionPromptDraft delegate(int tid, string toolUseId,
@@ -39,14 +39,14 @@ final class DraftSync
 		string buildId;
 	}
 	private ulong nextConnectionId;
-	private Connection[WebSocketAdapter] connections;
+	private Connection[Client] connections;
 
 	this(DraftSyncHost host)
 	{
 		this.host = host;
 	}
 
-	void connectionOpened(WebSocketAdapter ws, string frontendBuildId)
+	void connectionOpened(Client ws, string frontendBuildId)
 	{
 		auto connection = Connection(++nextConnectionId,
 			frontendBuildId.length ? frontendBuildId : "-");
@@ -54,7 +54,7 @@ final class DraftSync
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
 	}
 
-	void connectionClosed(WebSocketAdapter ws, string reason, DisconnectType type)
+	void connectionClosed(Client ws, string reason, DisconnectType type)
 	{
 		if (auto connection = ws in connections)
 		{
@@ -64,7 +64,7 @@ final class DraftSync
 		}
 	}
 
-	void setDraft(WebSocketAdapter senderWs, WsMessage json)
+	void setDraft(Client senderWs, WsMessage json)
 	{
 		auto tid = json.tid;
 		TaskData* td;
@@ -97,7 +97,7 @@ final class DraftSync
 		host.finishTaskWrite(senderWs, json, null);
 	}
 
-	void setAskUserDraft(WebSocketAdapter ws, WsMessage json)
+	void setAskUserDraft(Client ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!AskUserQuestionDraft(json.draft);
 		auto oldDraft = host.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
@@ -108,7 +108,7 @@ final class DraftSync
 			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Question is no longer active" : null);
 	}
 
-	void setPermissionDraft(WebSocketAdapter ws, WsMessage json)
+	void setPermissionDraft(Client ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
 		auto oldDraft = host.replacePermissionDraft(json.tid, json.tool_use_id, draft);
@@ -202,7 +202,7 @@ unittest // Reject malformed answer drafts before passing them to the workflow.
 			replacements ~= draft;
 			return Nullable!AskUserQuestionDraft.init;
 		},
-		sendToSubscribedExcept: (int, WebSocketAdapter, Data) { broadcasts++; },
+		sendToSubscribedExcept: (int, Client, Data) { broadcasts++; },
 	));
 	foreach (draft; [
 		`null`,
@@ -260,7 +260,7 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 			replacements ~= [draft];
 			return Nullable!(PermissionPromptDraft).init;
 		},
-		sendToSubscribedExcept: (int, WebSocketAdapter, Data) { broadcasts++; },
+		sendToSubscribedExcept: (int, Client, Data) { broadcasts++; },
 	));
 	foreach (draft; [
 		`null`,
@@ -289,9 +289,9 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 @("Prompt draft writes acknowledge their edit after broadcasting to peers")
 unittest
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
-	auto sender = new TestWebSocket;
+	auto sender = new TestClient;
 	scope (exit) sender.disconnect("test complete", DisconnectType.requested);
 	string[] changes;
 	auto sync = new DraftSync(DraftSyncHost(
@@ -300,11 +300,11 @@ unittest
 		replacePermissionDraft: (int tid, string toolUseId, PermissionPromptDraft draft) =>
 			toolUseId == "permission" ? Nullable!PermissionPromptDraft(PermissionPromptDraft.init)
 				: Nullable!PermissionPromptDraft.init,
-		sendToSubscribedExcept: (int tid, WebSocketAdapter except, Data data) {
+		sendToSubscribedExcept: (int tid, Client except, Data data) {
 			assert(tid == 42 && except is sender);
 			changes ~= "peer";
 		},
-		finishTaskWrite: (WebSocketAdapter ws, WsMessage json, string error) {
+		finishTaskWrite: (Client ws, WsMessage json, string error) {
 			assert(ws is sender && json.tid == 42);
 			changes ~= json.correlation_id ~ (error.length ? ":error" : ":ok");
 		},
@@ -321,10 +321,10 @@ unittest
 @("Draft writes persist and broadcast before acknowledging the sender")
 unittest
 {
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
-	auto sender = new TestWebSocket;
-	scope (exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto sender = new TestClient;
+	scope (exit) sender.disconnect("test complete", DisconnectType.requested);
 	auto task = TaskData(42, "", "");
 	task.draft = "old";
 	string[] events;
@@ -342,7 +342,7 @@ unittest
 				== DraftUpdatedMessage(tid: 42, rev: 1, text: "new", correlation_id: "saved"));
 			events ~= "broadcast";
 		},
-		finishTaskWrite: (WebSocketAdapter ws, WsMessage request, string error) {
+		finishTaskWrite: (Client ws, WsMessage request, string error) {
 			assert(ws is sender);
 			assert(request.tid != task.tid || error is null);
 			events ~= format!"receipt tid=%d correlation=%s error=%s"(
@@ -370,17 +370,17 @@ unittest
 unittest
 {
 	import std.algorithm : endsWith;
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
 	auto previousLogger = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLogger;
 	auto logger = new DraftTestLogger;
 	stdThreadLocalLog = logger;
 
-	auto sender = new TestWebSocket;
-	scope (exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto unregistered = new TestWebSocket;
-	scope (exit) unregistered.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto sender = new TestClient;
+	scope (exit) sender.disconnect("test complete", DisconnectType.requested);
+	auto unregistered = new TestClient;
+	scope (exit) unregistered.disconnect("test complete", DisconnectType.requested);
 	auto task = TaskData(42, "", "");
 	task.draft = "seed";
 	string[] events;
@@ -395,13 +395,13 @@ unittest
 			assert(update.rev == task.draftRev && update.text == task.draft);
 			events ~= update.text.length ? "broadcast write" : "broadcast clear";
 		},
-		finishTaskWrite: (WebSocketAdapter, WsMessage, string error) {
+		finishTaskWrite: (Client, WsMessage, string error) {
 			assert(error is null);
 			events ~= "receipt";
 		},
 	));
 
-	void save(WebSocketAdapter ws, string draft, string rawTrigger = null)
+	void save(Client ws, string draft, string rawTrigger = null)
 	{
 		auto writeCount = logger.writes.length;
 		events = [];

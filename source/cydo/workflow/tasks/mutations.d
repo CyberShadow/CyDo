@@ -2,7 +2,7 @@ module cydo.workflow.tasks.mutations;
 
 version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 
-version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+version (unittest) import cydo.foundation.client : TestClient;
 
 import cydo.runtime.launch.types : MemoryKill;
 
@@ -19,7 +19,7 @@ import std.string : representation;
 import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
@@ -454,9 +454,9 @@ public:
 		return undoScope(count, historyRowAt(snapshot.content, entry.firstLine) ~ rows);
 	}
 
-	static void rejectUndoTask(WebSocketAdapter ws, WsMessage request, string message)
+	static void rejectUndoTask(MutationReply reply, WsMessage request, string message)
 	{
-		MutationReplySocket.forUndo((Data data) => ws.send(data), request)
+		MutationReplySocket.forUndo(reply, request)
 			.sendError(request.tid, message);
 	}
 
@@ -649,7 +649,7 @@ public:
 		}
 	}
 
-	void handleEditMessage(WebSocketAdapter ws, WsMessage json)
+	void handleEditMessage(MutationReply reply, WsMessage json)
 	{
 		import std.algorithm : startsWith;
 
@@ -659,26 +659,26 @@ public:
 			return;
 		if (td.status == TaskStatus.sleeping)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
 			return;
 		}
 		if (td.agentSessionId.length == 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
 		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Stop the session before editing messages", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Stop the session before editing messages", tid)).representation));
 			return;
 		}
 
 		auto decision = host_.admitTaskAction(tid, TaskAction.edit_message);
 		if (!decision.admitted)
-			return host_.reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)), tid, decision);
+			return host_.reportTaskRefusal(MutationReplySocket(reply), tid, decision);
 
 		HistoryAccess access;
-		if (!requireHistoryAccess(MutationReplySocket((Data data) => ws.send(data)), tid,
+		if (!requireHistoryAccess(MutationReplySocket(reply), tid,
 			"Message UUID not found in history", access))
 			return;
 		auto ta = access.agent;
@@ -693,7 +693,7 @@ public:
 		}
 		if (targetUuid.length == 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
 			return;
 		}
 
@@ -713,7 +713,7 @@ public:
 				}
 				catch (ClaudeHistoryError error)
 				{
-					ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
+					reply(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
 					return;
 				}
 				if (rewritten.length > 0)
@@ -738,12 +738,12 @@ public:
 		}
 		catch (AmbiguousClaudePromptUuid error)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
 			return;
 		}
 		if (!edited)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
 			return;
 		}
 
@@ -753,7 +753,7 @@ public:
 		host_.broadcastTaskUpdate(tid);
 	}
 
-	void handleEditRawEvent(WebSocketAdapter ws, WsMessage json)
+	void handleEditRawEvent(MutationReply reply, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
@@ -761,39 +761,39 @@ public:
 			return;
 		if (td.status == TaskStatus.sleeping)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
 			return;
 		}
 		if (td.agentSessionId.length == 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
 		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Stop the session before editing events", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Stop the session before editing events", tid)).representation));
 			return;
 		}
 
 		auto seq = json.seq;
 		if (seq < 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Invalid seq number", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Invalid seq number", tid)).representation));
 			return;
 		}
 
 		auto decision = host_.admitTaskAction(tid, TaskAction.edit_raw_event);
 		if (!decision.admitted)
-			return host_.reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)), tid, decision);
+			return host_.reportTaskRefusal(MutationReplySocket(reply), tid, decision);
 
 		HistoryAccess access;
-		if (!requireHistoryAccess(MutationReplySocket((Data data) => ws.send(data)), tid,
+		if (!requireHistoryAccess(MutationReplySocket(reply), tid,
 			"Raw event not found in JSONL file", access))
 			return;
 		host_.ensureHistoryLoaded(tid);
 		if (seq >= td.history.length || td.history.rawAt(seq) is null)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Seq out of range or no raw source", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Seq out of range or no raw source", tid)).representation));
 			return;
 		}
 
@@ -810,14 +810,14 @@ public:
 		}
 		catch (Exception e)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
 			return;
 		}
 
 		auto edited = spliceJsonlByLine(jsonlPath, sourceLine, compactLines, ta.driver == AgentDriver.claude);
 		if (!edited)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Raw event not found in JSONL file", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Raw event not found in JSONL file", tid)).representation));
 			return;
 		}
 
@@ -4748,9 +4748,9 @@ unittest
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastTaskUpdate: (int) {},
 	));
-	auto socket = new TestWebSocket;
-	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid,
+	auto socket = new TestClient;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	service.handleEditMessage(&socket.sendForTest, WsMessage(type: "edit_message", tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement"))));
 	assert(readText(path) == original);
 	assert(socket.sent.length == 1);
@@ -4791,16 +4791,16 @@ unittest
 		readHistorySnapshot: (int, HistoryAccess) => snapshot,
 	));
 
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 	MutationReply reply = (Data data) { socket.sent ~= cast(string) data.toGC(); };
 	service.handleForkTaskMsg(reply, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
 		dry_run: true, revert_conversation: true));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
 		revert_conversation: true, revert_files: true));
-	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
-	service.handleEditRawEvent(socket, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+	service.handleEditMessage(&socket.sendForTest, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
 	assert(socket.sent.length == 5);
 	foreach (raw; socket.sent)
 		assert(jsonParse!ErrorMessage(raw).type == "error");
@@ -6902,21 +6902,18 @@ unittest
 @("A sleeping task refuses undo and both edit mutations")
 unittest
 {
-	import ae.net.asockets : DisconnectType;
-
 	enum tid = 1;
 	auto task = TaskData(tid, "local", "/project");
 	task.status = TaskStatus.sleeping;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: id => id == tid ? &task : null,
 	));
-	auto socket = new TestWebSocket;
-	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	MutationReply reply = (Data data) { socket.sent ~= cast(string) data.toGC(); };
+	auto socket = new TestClient;
+	MutationReply reply = (Data data) => socket.sendForTest(data);
 
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt"));
-	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
-	service.handleEditRawEvent(socket, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+	service.handleEditMessage(reply, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(reply, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
 
 	assert(socket.sent.length == 3);
 	assert(jsonParse!ErrorMessage(socket.sent[0]).message == "Wake or end the wait before undoing");

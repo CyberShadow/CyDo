@@ -18,7 +18,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -283,6 +283,8 @@ unittest // An archived task refuses live-file reads before building a launch or
 	task.archived = true;
 	task.history.reset(Watermark.driverServed());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: (int id) => id in app.tasks,
 		resolveTaskHistory: delegate TaskHistoryResolution(int id) {
 			assert(0, "An archived live-file read must not resolve cold history");
@@ -429,12 +431,12 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	task.status = TaskStatus.pending;
 	task.description = "";
 	task.firstSubmissionAccepted = false;
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "Preset title")));
-	app.handleWsMessage(socket, toJson(testSealDraft(app, fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014")));
+	app.handleWsMessage(socket.client, toJson(testSealDraft(app, fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.description == "");
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
 	assert(task.title == "" && !task.titleGenDone);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -512,7 +514,7 @@ unittest
 
 	void send(string id, Nullable!string chip, SuggestionOutcomeAction action, string sentText)
 	{
-		app.handleWsMessage(socket, toJson(WsMessage(
+		app.handleWsMessage(socket.client, toJson(WsMessage(
 			type: "suggestion_outcome", tid: tid, trace_id: id,
 			chip_text: chip, action: Nullable!SuggestionOutcomeAction(action), note: sentText)));
 	}
@@ -535,7 +537,7 @@ unittest
 	assert(!exists(clickPath));
 	app.runtimeState.testConfig.dev_mode = true;
 	auto beforeFeedback = socket.sent.length;
-	app.handleWsMessage(socket, format(
+	app.handleWsMessage(socket.client, format(
 		`{"type":"suggestion_feedback","tid":%d,"trace_id":"%s","note":"bad"}`,
 		tid, clicked));
 	assert(socket.sent.length == beforeFeedback);
@@ -545,7 +547,7 @@ unittest
 	assert(!exists(buildPath(root, wrongTask, "outcome.json")));
 
 	auto beforeMissingChip = socket.sent.length;
-	app.handleWsMessage(socket, format(
+	app.handleWsMessage(socket.client, format(
 		`{"type":"suggestion_outcome","tid":%d,"trace_id":"%s","action":"click","note":"Run lint"}`,
 		tid, clicked));
 	assert(socket.sent.length == beforeMissingChip + 1);

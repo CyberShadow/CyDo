@@ -20,7 +20,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -386,7 +386,7 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto error = new Exception("could not publish accepted browser submission");
 	fixture.submissionPublicationFailure = error;
-	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "browser message", "00000000-0000-4000-8000-0000000000f2")));
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid, "browser message", "00000000-0000-4000-8000-0000000000f2")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -437,7 +437,7 @@ unittest
 			{
 				td.firstSubmissionAccepted = false;
 				td.description = "";
-				app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, fixture.tid,
+				app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, fixture.tid,
 					"first message", "00000000-0000-4000-8000-0000000000f4")));
 			}
 			else
@@ -584,10 +584,10 @@ unittest
 			{
 			case Sender.approveRetry:
 				import std.exception : assertThrown;
-				assertThrown(app.sessionSteering.approveRetry(fixture.socket, WsMessage(
+				assertThrown(app.sessionSteering.approveRetry(fixture.socket.client, WsMessage(
 					type: "approve_retry", tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":[]}}`))));
-				app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
+				app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"},"extra":true}`))));
 				break;
 			case Sender.compaction:
@@ -679,7 +679,7 @@ unittest
 			persistTaskPaused: (int, bool) { ++pauseWrites; },
 		));
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
 
 		assert(task.paused == paused && session.frozen == paused && pauseWrites == 0);
@@ -755,7 +755,7 @@ unittest
 			pump: (int tid) { assert(tid == fixture.tid); ++pumps; return false; },
 			onTaskTurnCompletedAlive: (int tid) { ++completions; },
 		));
-	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, fixture.tid,
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, fixture.tid,
 		"browser message refused", "00000000-0000-4000-8000-00000000005a")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && pumps == 0);
@@ -936,7 +936,7 @@ unittest
 				td.description = "";
 				td.firstSubmissionAccepted = false;
 				td.entryPoint = "direct";
-				app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, "browser message", "00000000-0000-4000-8000-0000000000f3")));
+				app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, "browser message", "00000000-0000-4000-8000-0000000000f3")));
 				subject = "Message returned to the composer";
 				break;
 			case Sender.compaction:
@@ -1038,13 +1038,13 @@ unittest
 	registerTestWebSocket(app, socket);
 	auto remove = WsMessage(type: "remove_draft_images", tid: tid, ids: [existing],
 		correlation_id: "remove-image");
-	app.handleWsMessage(socket, toJson(remove));
+	app.handleWsMessage(socket.client, toJson(remove));
 	assert(socket.sent.length == 1);
 	assertTaskWriteResult(socket.sent[0], remove, "This task does not support remove_draft_images");
 
 	foreach (command; ["set_ask_user_draft", "set_permission_draft"])
 	{
-		app.handleWsMessage(socket, toJson(WsMessage(type: command, tid: tid)));
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: command, tid: tid)));
 		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This task does not support " ~ command);
 	}
 	assert(socket.sent.length == 3);
@@ -1404,7 +1404,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
-		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {
@@ -1538,7 +1538,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
-		sendAsyncError: (WebSocketAdapter, int id, string message) { errors ~= tuple(id, message); },
+		sendAsyncError: (Client, int id, string message) { errors ~= tuple(id, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {
@@ -1600,7 +1600,7 @@ unittest
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
-		sendAsyncError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
 	), new TreeTurns, (ArchiveExecutionPlan plan) {
@@ -1709,7 +1709,9 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -1795,7 +1797,9 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -1893,7 +1897,9 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -1980,7 +1986,9 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2077,7 +2085,9 @@ unittest
 		app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 			NativeHistoryProfile(AgentDriver.claude, root));
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			subscribers: (int) => cast(WebSocketAdapter[]) null,
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
+			subscribers: (int) => cast(Client[]) null,
 			getTask: &app.lookupTask,
 			resolveTaskHistory: &app.resolveTaskHistory,
 			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2180,7 +2190,9 @@ unittest
 	app.tasks[tid] = move(task);
 
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -2202,7 +2214,7 @@ unittest
 	assert(update.task.tid == tid && !update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
-	app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate",
+	app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "alternate",
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
@@ -2210,7 +2222,7 @@ unittest
 	assert(update.task.tid == tid && update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
-	app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "claude",
+	app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "claude",
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
@@ -2355,6 +2367,8 @@ unittest
 				NativeHistoryProfile(AgentDriver.claude, root));
 		void delegate(ref TaskHistoryResolution) afterProbe;
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			subscribers: &app.clientHub.subscribers,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 			getTask: &app.lookupTask,
@@ -2371,7 +2385,7 @@ unittest
 			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
-			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
+			subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
 				app.clientHub.subscribe(ws, tid, ops, generation),
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
@@ -2405,7 +2419,7 @@ unittest
 		void request(int total)
 		{
 			auto start = fixture.socket.sent.length;
-			app.historyPipeline.handleRequestHistory(fixture.socket, tid);
+			app.historyPipeline.handleRequestHistory(fixture.socket.client, tid);
 			auto frames = fixture.socket.sent[start .. $];
 			assert(frames.count!(frame => jsonParse!TestPublicationProbe(frame).type == "task_history_start") == 1);
 			assert(frames.count!(frame => jsonParse!TestPublicationProbe(frame).type == "task_history_start"
@@ -2434,7 +2448,7 @@ unittest
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			auto start = fixture.socket.sent.length;
 			app.tasks[owner].workspace = workspace;
-			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
@@ -2577,11 +2591,11 @@ unittest
 		else if (scenario == "unopened")
 		{
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
-			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "alternate", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 			assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing);
 			write(path, prefix ~ "\n");
-			app.taskSettings.setAgentName(writer, WsMessage(tid: owner, agent_name: "claude", correlation_id: "agent-change"));
+			app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "claude", correlation_id: "agent-change"));
 			assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
 			assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing);
 			assert(!app.tasks[tid].history.isLoaded);
@@ -2594,7 +2608,7 @@ unittest
 			app.taskResources.testIndex = null;
 			app.taskResources.initializeLoaded();
 			import cydo.web.snapshots : buildTasksList;
-			auto packet = buildTasksList(app.taskList.buildCurrentTaskListRows(app.tasks.keys, fixture.socket), true);
+			auto packet = buildTasksList(app.taskList.buildCurrentTaskListRows(app.tasks.keys, fixture.socket.client), true);
 			assert(app.tasks[tid].resourceMissing);
 			assert(jsonParse!TasksListMessage(packet).tasks.any!(entry =>
 				entry.tid == tid && entry.resource_missing));
@@ -2674,7 +2688,7 @@ unittest
 					fixture.session.deliverServerExit(0);
 					drainNextTicks();
 				};
-				app.historyPipeline.handleRequestHistory(fixture.socket, tid);
+				app.historyPipeline.handleRequestHistory(fixture.socket.client, tid);
 			}
 			auto frames = fixture.socket.sent[start .. $];
 			assert(!frames.any!(frame => jsonParse!TestPublicationProbe(frame).type == "task_reload"));
@@ -2942,7 +2956,7 @@ unittest
 		auto access = app.resolveTaskHistory(tid).requireAccess();
 		assert(access.path == ownerAccess.path && access.byteLimit.get == markers[i].offset);
 		fixture.socket.sent.length = 0;
-		app.handleWsMessage(fixture.socket, format!`{"type":"request_history","tid":%d,"max_events":1}`(tid));
+		app.handleWsMessage(fixture.socket.client, format!`{"type":"request_history","tid":%d,"max_events":1}`(tid));
 		auto header = jsonParse!TaskHistoryStartMessage(fixture.socket.sent[0]);
 		assert(header.type == "task_history_start" && header.tid == tid);
 		assert(header.window_start > 0 && header.total < header.history_length);
@@ -3028,6 +3042,8 @@ unittest
 	task.status = TaskStatus.importable;
 	task.history.reset(watermarkFromPath(access.path));
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		discoverResources: (int, ResourceDiscovery[]) {
@@ -3038,10 +3054,10 @@ unittest
 		broadcastHistoryOperations: (int) {},
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations, ulong generation) {},
+		subscribe: (Client, int, Nullable!HistoryOperations, ulong generation) {},
 		onHistorySubscribed: (int) {},
 	));
-	pipeline.handleRequestHistory(fixture.socket, tid,
+	pipeline.handleRequestHistory(fixture.socket.client, tid,
 		resolvePreview: (ref TaskData) => Nullable!HistoryAccess(access));
 	auto markers = claudeRewindMarkers(capture);
 	assert(markers.length == 2);
@@ -3227,12 +3243,12 @@ unittest
 		broadcastFocusHint: (int, int) {},
 	));
 	auto before = fixture.socket.sent.length;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: view, anchor: cut));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: view, anchor: cut));
 	assert(child == 0 && fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == view && error.message == "Fork failed: Test destination rejection");
 	rejectDestination = false;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: view, anchor: cut));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: view, anchor: cut));
 
 	assert(child != 0, toJson(fixture.socket.sent));
 	auto fork = &app.tasks[child];
@@ -3283,7 +3299,7 @@ unittest
 	assert(contains(view, "first"));
 	auto changed = capture.replace(`"text":"first"`, `"text":"FRESH"`);
 	assert(changed != capture && changed.length == capture.length);
-	app.clientHub.subscribe(fixture.socket, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
+	app.clientHub.subscribe(fixture.socket.client, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
 	assert(app.clientHub.hasSubscribers(view));
 	auto first = fixture.socket.sent.length;
 	write(access.path, changed);
@@ -3333,7 +3349,7 @@ unittest
 	app.historyPipeline.ensureHistoryLoaded(owner);
 	auto view = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
 	app.historyPipeline.ensureHistoryLoaded(view);
-	app.clientHub.subscribe(fixture.socket, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
+	app.clientHub.subscribe(fixture.socket.client, view, Nullable!HistoryOperations.init, app.tasks[view].history.deliveryGeneration);
 	assert(app.tasks[view].history.isLoaded && app.clientHub.hasSubscribers(view));
 	auto generation = app.tasks[view].history.generation;
 	auto first = fixture.socket.sent.length;
@@ -3428,6 +3444,8 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
 	assert(app.resolveTaskHistory(owner).requireAccess().agent is agent);
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 	));
@@ -3528,7 +3546,9 @@ unittest
 	agent.registerHistoryPath(sessionId, ownerPath, profile);
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
@@ -3648,6 +3668,8 @@ unittest
 	fixture.resolveHistoryWith((int) =>
 		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
@@ -3711,6 +3733,8 @@ unittest
 	fixture.resolveHistoryWith((int) =>
 		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
@@ -3865,7 +3889,7 @@ unittest
 				return resolve();
 			}).ignoreResult();
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: root,
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: root,
 			scope_: Nullable!KillScope(KillScope.subtree))));
 		drainNextTicks();
 
@@ -3882,7 +3906,7 @@ unittest
 
 		if (!frozen)
 		{
-			app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, root, "Send after scope failure",
+			app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, root, "Send after scope failure",
 				"00000000-0000-4000-8000-0000000000f4")));
 			drainNextTicks();
 			assert(session.sendCalls == 1 && session.sources == [MessageSource.user]);
@@ -4088,6 +4112,8 @@ unittest
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		subscribers: &app.clientHub.subscribers,
 		isSubscribed: &app.clientHub.isSubscribed,
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
@@ -4102,7 +4128,7 @@ unittest
 		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
-		subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
+		subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
 			app.clientHub.subscribe(ws, tid, ops, generation),
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
@@ -4241,7 +4267,7 @@ unittest
 
 	// Cold open after settle leaves the sentinel unchanged and surfaces the retained dropped-rows diagnostic.
 	assertUnchanged(() {
-		app.historyPipeline.handleRequestHistory(fixture.socket, child);
+		app.historyPipeline.handleRequestHistory(fixture.socket.client, child);
 	}, expectUnopened: false);
 	assert(app.tasks[child].history.isLoaded);
 	size_t countDroppedDiagnostic(int tid)

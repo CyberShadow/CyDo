@@ -1,6 +1,6 @@
 module cydo.server.task_list;
 
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 import std.exception : enforce;
@@ -96,7 +96,7 @@ struct TaskListHost
 	TaskLaunchAvailability delegate(ref const TaskData td,
 		scope const(NativeSessionOwners)* owners) launchAvailability;
 	void delegate(string payload) broadcast;
-	void delegate(WebSocketAdapter except, Data payload) broadcastExcept;
+	void delegate(Client except, Data payload) broadcastExcept;
 }
 
 final class TaskList
@@ -104,7 +104,7 @@ final class TaskList
 	private TaskListHost host;
 	private TaskLaunchAvailability[int] published;
 	private bool[int]* collecting;
-	private TaskListBootstrap[WebSocketAdapter] bootstraps;
+	private TaskListBootstrap[Client] bootstraps;
 	version (unittest) void delegate() onBuildTaskListRows;
 
 	this(TaskListHost host)
@@ -140,7 +140,7 @@ final class TaskList
 		return scopes;
 	}
 
-	void startBootstrap(WebSocketAdapter ws, int focusTid, ClientHub hub)
+	void startBootstrap(Client ws, int focusTid, ClientHub hub)
 	{
 		auto bootstrap = new TaskListBootstrap(ws, focusTid, hub, &captureTaskListPlacements,
 			&buildCurrentTaskListRows, { bootstraps.remove(ws); });
@@ -148,7 +148,7 @@ final class TaskList
 		bootstrap.step();
 	}
 
-	void cancelBootstrap(WebSocketAdapter ws)
+	void cancelBootstrap(Client ws)
 	{
 		if (auto bootstrap = ws in bootstraps)
 		{
@@ -176,7 +176,7 @@ final class TaskList
 		return placements;
 	}
 
-	TaskListEntry[] buildCurrentTaskListRows(int[] tids, WebSocketAdapter connectingSocket)
+	TaskListEntry[] buildCurrentTaskListRows(int[] tids, Client connectingSocket)
 	{
 		version (unittest)
 			if (onBuildTaskListRows)
@@ -217,7 +217,7 @@ final class TaskList
 		return entries;
 	}
 
-	void openAttentionFeed(ClientHub hub, WebSocketAdapter ws)
+	void openAttentionFeed(ClientHub hub, Client ws)
 	{
 		.openAttentionFeed(hub, ws, host.forEachTask);
 	}
@@ -252,7 +252,7 @@ final class TaskList
 	}
 
 	void publishAvailabilityChange(ref TaskData task, TaskLaunchAvailability availability,
-		TaskLaunchAvailability before = TaskLaunchAvailability.init, WebSocketAdapter excluded = null)
+		TaskLaunchAvailability before = TaskLaunchAvailability.init, Client excluded = null)
 	{
 		if (task.status == TaskStatus.importable)
 		{
@@ -265,7 +265,7 @@ final class TaskList
 			sendTaskUpdate(task, availability, excluded);
 	}
 
-	void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null, size_t[int] childCounts = null)
+	void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, Client excluded = null, size_t[int] childCounts = null)
 	{
 		auto tid = td.tid;
 		if (collecting !is null)
@@ -359,7 +359,7 @@ version (unittest) private final class TaskListFixture
 
 	struct Frame
 	{
-		WebSocketAdapter excluded;
+		Client excluded;
 		JSONValue json;
 	}
 
@@ -395,13 +395,13 @@ version (unittest) private final class TaskListFixture
 			broadcast: (string payload) {
 				frames ~= Frame(null, parseJSON(payload));
 			},
-			broadcastExcept: (WebSocketAdapter excluded, Data payload) {
+			broadcastExcept: (Client excluded, Data payload) {
 				frames ~= Frame(excluded, parseJSON(cast(string) payload.toGC()));
 			},
 		));
 	}
 
-	JSONValue taskUpdate(size_t index, int tid, WebSocketAdapter excluded = null)
+	JSONValue taskUpdate(size_t index, int tid, Client excluded = null)
 	{
 		auto frame = frames[index];
 		assert(frame.excluded is excluded);
@@ -581,7 +581,7 @@ unittest
 {
 	import cydo.foundation.json : jsonParse;
 	import std.json : parseJSON;
-	import cydo.foundation.testing.websocket : TestWebSocket;
+	import cydo.foundation.client : TestClient;
 
 	auto fixture = new TaskListFixture;
 	fixture.tasks = [
@@ -595,8 +595,8 @@ unittest
 	fixture.availability[9] = TaskLaunchAvailability(
 		importDestinations: Nullable!(string[])(["independent"]));
 	auto list = fixture.list;
-	auto connectingSocket = new TestWebSocket;
-	scope (exit) connectingSocket.disconnectIfConnected();
+	auto connectingSocket = new TestClient;
+	scope (exit) connectingSocket.disconnect();
 
 	void assertRows(TaskListEntry[] rows, string[long] expectedWorkspaces)
 	{

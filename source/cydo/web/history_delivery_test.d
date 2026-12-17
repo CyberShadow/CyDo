@@ -13,7 +13,7 @@ import std.typecons : Nullable;
 import std.uuid : randomUUID;
 
 import ae.net.asockets : DisconnectType;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
@@ -87,6 +87,8 @@ unittest
 
 	size_t subscribeCalls;
 	HistoryEventPipelineHost host;
+	host.sendTo = &hub.sendTo;
+	host.clientConnected = &hub.isConnected;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => resolution;
 	host.normalizeKnownSystemMessageMeta = (string event, int t) => event;
@@ -101,7 +103,7 @@ unittest
 		ask_user_question: Nullable!AskUserQuestionPayload(question),
 		permission_prompt: Nullable!PermissionPromptPayload(permissionPromptPayload(permission)),
 		suggestion_trace_id: Nullable!string("trace-74"));
-	host.subscribe = (WebSocketAdapter socket, int t, Nullable!HistoryOperations sentOperations, ulong generation) {
+	host.subscribe = (Client socket, int t, Nullable!HistoryOperations sentOperations, ulong generation) {
 		assert(ws.sent[$ - 1] == endFrame);
 		assert(sentOperations.get == operations);
 		++subscribeCalls;
@@ -140,17 +142,17 @@ unittest
 		ws.sent = null;
 	}
 
-	pipeline.handleRequestHistory(ws, tid, 3);
+	pipeline.handleRequestHistory(ws.client, tid, 3);
 	assertBundle(6, true, frames[0 .. 2] ~ frames[6 .. $]);
 	assert(subscribeCalls == 1 && hub.hasSubscribers(tid));
 
 	permission.deadline = SysTime.init;
-	pipeline.handleRequestHistory(ws, tid, 6, 6);
+	pipeline.handleRequestHistory(ws.client, tid, 6, 6);
 	assertBundle(3, false, frames[0 .. 2] ~ frames[3 .. $]);
 	assert(subscribeCalls == 2 && hub.hasSubscribers(tid));
 
 	// An omitted budget replays the whole history with its stored indices.
-	pipeline.handleRequestHistory(ws, tid);
+	pipeline.handleRequestHistory(ws.client, tid);
 	assertBundle(0, false, frames);
 
 	// Load more was sent for the old nine-entry lineage. The replay now
@@ -163,7 +165,7 @@ unittest
 		auto stored = toJson(TaskEventEnvelope(tid, 100 + seq, JSONFragment(event)));
 		td.history.appendLive(Data(stored.representation), null);
 	}
-	pipeline.handleRequestHistory(ws, tid, 1, 6);
+	pipeline.handleRequestHistory(ws.client, tid, 1, 6);
 	assertBundle(3, false, frames[0 .. 2] ~ frames[3 .. $]);
 	assert(subscribeCalls == 4);
 }
@@ -188,8 +190,10 @@ unittest
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto hub = new ClientHub();
 	addTestClient(hub, ws);
-	hub.subscribe(ws, tid, Nullable!HistoryOperations.init, td.history.generation);
+	hub.subscribe(ws.client, tid, Nullable!HistoryOperations.init, td.history.generation);
 	HistoryEventPipelineHost host;
+	host.sendTo = &hub.sendTo;
+	host.clientConnected = &hub.isConnected;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.noSession();
 	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
@@ -204,7 +208,7 @@ unittest
 		return toJson(diagnostic);
 	};
 	host.sendToSubscribed = &hub.sendToSubscribed;
-	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations, ulong generation) {};
+	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
@@ -255,7 +259,7 @@ unittest
 	assert(ws.sent.length == 3, "the subscribed socket must receive the stored diagnostic");
 	auto live = ws.sent;
 	ws.sent = null;
-	pipeline.handleRequestHistory(ws, tid);
+	pipeline.handleRequestHistory(ws.client, tid);
 	assert(ws.sent.length == 6, "replay must send start, three events, task state, and end");
 	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).type == "task_history_start");
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
@@ -326,13 +330,15 @@ unittest
 		scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto hub = new ClientHub;
 		addTestClient(hub, ws);
+		pipeline.host_.sendTo = &hub.sendTo;
+		pipeline.host_.clientConnected = &hub.isConnected;
 		pipeline.host_.subscribe = &hub.subscribe;
 		auto recordBroadcast = pipeline.host_.sendToSubscribed;
 		pipeline.host_.sendToSubscribed = (int t, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 			recordBroadcast(t, data, generation, null);
 			hub.sendToSubscribed(t, data, generation, onEnqueued);
 		};
-		pipeline.handleRequestHistory(ws, tid);
+		pipeline.handleRequestHistory(ws.client, tid);
 
 		void resume()
 		{
@@ -430,8 +436,10 @@ unittest
 	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	auto hub = new ClientHub;
 	addTestClient(hub, ws);
+	fixture.pipeline.host_.sendTo = &hub.sendTo;
+	fixture.pipeline.host_.clientConnected = &hub.isConnected;
 	int subscriptions;
-	fixture.pipeline.host_.subscribe = (WebSocketAdapter socket, int tid, Nullable!HistoryOperations operations, ulong generation) {
+	fixture.pipeline.host_.subscribe = (Client socket, int tid, Nullable!HistoryOperations operations, ulong generation) {
 		hub.subscribe(socket, tid, operations, generation);
 		subscriptions++;
 	};
@@ -440,30 +448,30 @@ unittest
 	fixture.pipeline.host_.onHistorySubscribed = (int) {
 		if (subscriptions != 1)
 			return;
-		assert(hub.isSubscribed(ws, fixture.tid));
-		fixture.pipeline.handleRequestHistory(ws, fixture.tid);
-		fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+		assert(hub.isSubscribed(ws.client, fixture.tid));
+		fixture.pipeline.handleRequestHistory(ws.client, fixture.tid);
+		fixture.pipeline.handleRequestHistory(ws.client, fixture.tid, 40, 80);
 		fixture.task.history.reset(Watermark.driverServed());
 		hub.unsubscribeAll(fixture.tid);
 		hub.broadcast(toJson(TaskReloadMessage(tid: fixture.tid, reason: TaskReloadReason.exit)));
 	};
 	fixture.pipeline.host_.lastHistoryDelivery = &hub.lastHistoryDelivery;
 	fixture.pipeline.host_.recordHistoryDelivery = &hub.recordHistoryDelivery;
-	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
+	fixture.pipeline.handleRequestHistory(ws.client, fixture.tid);
 
 	auto oldEvents = new TranslatedEvent[140];
 	oldEvents[] = TranslatedEvent(`{"type":"item/started","item_type":"user_message"}`, "old");
 	fixture.reads[0].fulfill(DriverHistory(oldEvents, 1));
 	drainNextTicks();
-	assert(fixture.reads.length == 2 && subscriptions == 1 && !hub.isSubscribed(ws, fixture.tid));
+	assert(fixture.reads.length == 2 && subscriptions == 1 && !hub.isSubscribed(ws.client, fixture.tid));
 	// This request was still on the wire when the store was reset.
-	fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+	fixture.pipeline.handleRequestHistory(ws.client, fixture.tid, 40, 80);
 	auto newEvents = new TranslatedEvent[140];
 	newEvents[] = TranslatedEvent(`{"type":"item/started","item_type":"user_message"}`, "new");
 	fixture.reads[1].fulfill(DriverHistory(newEvents, 1));
 	drainNextTicks();
-	assert(subscriptions == 4 && hub.isSubscribed(ws, fixture.tid));
-	fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+	assert(subscriptions == 4 && hub.isSubscribed(ws.client, fixture.tid));
+	fixture.pipeline.handleRequestHistory(ws.client, fixture.tid, 40, 80);
 
 	@JSONPartial static struct FrameType { @JSONOptional string type; }
 	int[] starts;
@@ -492,6 +500,8 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	addTestClient(hub, ws);
 	auto pipeline = f.pipeline;
+	pipeline.host_.sendTo = &hub.sendTo;
+	pipeline.host_.clientConnected = &hub.isConnected;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
@@ -499,7 +509,7 @@ unittest
 	pipeline.host_.subscribe = &hub.subscribe;
 	pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
 
-	pipeline.handleRequestHistory(ws, f.tid);
+	pipeline.handleRequestHistory(ws.client, f.tid);
 	finishEnrichmentHistoryRead(f, []);
 	ws.sent = null;
 
@@ -529,7 +539,7 @@ unittest
 	auto mixedTypeLiveFrame = ws.sent[2];
 
 	ws.sent = null;
-	pipeline.handleRequestHistory(ws, f.tid);
+	pipeline.handleRequestHistory(ws.client, f.tid);
 	auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
 	assert(header.total == 2, "replay must keep different delta types in separate frames");
 	assertDelta(ws.sent[1], 0, "text_delta", "first second");
@@ -555,6 +565,8 @@ version (unittest) private final class ResourceHistoryTabs
 		scope (failure) survivor.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		addTestClient(hub, requester);
 		addTestClient(hub, survivor);
+		pipeline.host_.sendTo = &hub.sendTo;
+		pipeline.host_.clientConnected = &hub.isConnected;
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
@@ -562,7 +574,7 @@ version (unittest) private final class ResourceHistoryTabs
 		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.isSubscribed = &hub.isSubscribed;
 		pipeline.host_.subscribers = &hub.subscribers;
-		pipeline.host_.reloadResourceSubscriber = (WebSocketAdapter ws, int tid) {
+		pipeline.host_.reloadResourceSubscriber = (Client ws, int tid) {
 			hub.unsubscribe(ws, tid);
 			hub.sendTo(ws, Data(resourceHistoryReloadFrame(tid).representation));
 		};
@@ -606,6 +618,7 @@ unittest
 {
 	import ae.net.asockets : DisconnectType;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.web.client_hub : addTestClient;
 
 	foreach (rejectOld; [false, true])
 	foreach (settleStaleFirst; [false, true])
@@ -614,13 +627,13 @@ unittest
 		auto pipeline = f.pipeline;
 		auto tabs = new ResourceHistoryTabs(pipeline);
 		scope (exit) tabs.close();
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		f.reads[0].fulfill(DriverHistory.init);
 		drainNextTicks();
 		tabs.assertReply(f.tid, tabs.survivor.sent, []);
 		tabs.survivor.sent = null;
 		auto reload = resourceHistoryReloadFrame(f.tid);
-		pipeline.host_.resourceHistoryInvalidated = (int tid, WebSocketAdapter[] awaitingReply) {
+		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
 			tabs.hub.unsubscribeAll(tid);
 			tabs.hub.broadcast(reload, awaitingReply);
 		};
@@ -633,12 +646,13 @@ unittest
 		auto first = tabs.requester;
 		auto second = new TestWebSocket;
 		scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
-		pipeline.handleRequestHistory(first, f.tid);
+		addTestClient(tabs.hub, second);
+		pipeline.handleRequestHistory(first.client, f.tid);
 		auto access = f.resolution.requireAccess();
 		access.profile = NativeHistoryProfile(access.agent.driver, "/new-profile");
 		f.resolution = TaskHistoryResolution.access(access);
 		pipeline.resolveResource(f.tid);
-		pipeline.handleRequestHistory(second, f.tid);
+		pipeline.handleRequestHistory(second.client, f.tid);
 		assert(f.reads.length == 3);
 		void settleStale()
 		{
@@ -662,7 +676,7 @@ unittest
 		foreach (ws; [first, second])
 			tabs.assertReply(f.tid, ws.sent, [current]);
 		assert(tabs.survivor.sent == [reload]);
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [current]);
 		assert(f.task.history.length == 1 && f.task.history.rawAt(0) == "current");
 	}
@@ -707,11 +721,13 @@ unittest
 	addTestClient(hub, ws);
 
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &hub.sendTo,
+		clientConnected: &hub.isConnected,
 		subscribers: &hub.subscribers,
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, "session", path, target)),
-		resourceHistoryInvalidated: (int tid, WebSocketAdapter[]) => hub.unsubscribeAll(tid),
+		resourceHistoryInvalidated: (int tid, Client[]) => hub.unsubscribeAll(tid),
 		injectAgentNameIntoSessionInit: (string event, string) => event,
 		broadcastHistoryOperations: (int) {},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
@@ -740,16 +756,16 @@ unittest
 		ws.sent = null;
 	}
 
-	pipeline.handleRequestHistory(ws, tid, 3);
+	pipeline.handleRequestHistory(ws.client, tid, 3);
 	assertReplay(4, true, [init, latest, assistant, stop]);
 
-	pipeline.handleRequestHistory(ws, tid, 6, 4);
+	pipeline.handleRequestHistory(ws.client, tid, 6, 4);
 	assertReplay(1, false, events);
 
 	// The expansion reaches the queue with a valid cut. Resolving the resource
 	// while processing it discovers a replacement with the same length.
 	path = replacementPath;
-	pipeline.handleRequestHistory(ws, tid, 3, 4);
+	pipeline.handleRequestHistory(ws.client, tid, 3, 4);
 	assertReplay(4, true, [init, replacement, assistant, stop]);
 }
 
@@ -772,13 +788,13 @@ unittest
 
 	foreach (ws; [requester, other])
 	{
-		pipeline.handleRequestHistory(ws, f.tid);
-		assert(tabs.hub.isSubscribed(ws, f.tid));
+		pipeline.handleRequestHistory(ws.client, f.tid);
+		assert(tabs.hub.isSubscribed(ws.client, f.tid));
 		ws.sent = null;
 	}
 	assert(f.activity == 0);
 	auto reload = resourceHistoryReloadFrame(f.tid);
-	pipeline.host_.resourceHistoryInvalidated = (int tid, WebSocketAdapter[] awaitingReply) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
 		tabs.hub.unsubscribeAll(tid);
 		tabs.hub.broadcast(reload, awaitingReply);
 	};
@@ -795,14 +811,14 @@ unittest
 		assert(requester.sent == [reload] && other.sent == [reload]);
 		assert(f.activity == 3); // appendLive, accepted mirror batch, and exit of the open run each count at arrival.
 	};
-	pipeline.handleRequestHistory(requester, f.tid);
+	pipeline.handleRequestHistory(requester.client, f.tid);
 
 	auto expected = [pending, f.prefix, f.live];
 	f.assertEvents(expected);
 	assert(f.activity == 3); // Settling the load adds no further activity.
 	tabs.assertReply(f.tid, requester.sent[1 .. $], expected);
 	assert(other.sent == [reload]);
-	pipeline.handleRequestHistory(other, f.tid);
+	pipeline.handleRequestHistory(other.client, f.tid);
 	tabs.assertReply(f.tid, other.sent[1 .. $], expected);
 }
 
@@ -824,7 +840,7 @@ unittest
 		scope (exit) tabs.close();
 		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) => diagnostic;
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent, []);
 		tabs.survivor.sent = null;
 
@@ -852,12 +868,12 @@ unittest
 		}
 		pipeline.host_.resolveTaskHistory = (int) => resolution;
 		auto reload = resourceHistoryReloadFrame(f.tid);
-		pipeline.host_.resourceHistoryInvalidated = (int tid, WebSocketAdapter[] awaitingReply) {
+		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
 			tabs.hub.unsubscribeAll(tid);
 			tabs.hub.broadcast(reload, awaitingReply);
 		};
 		pipeline.resolveResource(f.tid, invalidate: true);
-		pipeline.handleRequestHistory(tabs.requester, f.tid);
+		pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 
 		assert(f.task.resourceMissing == (outcome == Outcome.missing));
 		f.assertEvents(expected);
@@ -867,7 +883,7 @@ unittest
 			outcome == Outcome.success || outcome == Outcome.readError);
 		if (outcome == Outcome.missing)
 			resolution.markResourceMissing();
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], expected,
 			outcome == Outcome.success || outcome == Outcome.readError);
 	}
@@ -882,13 +898,13 @@ unittest
 	scope (exit) tabs.close();
 	pipeline.host_.resourceFeedActivity = (int) {};
 
-	pipeline.handleRequestHistory(tabs.survivor, f.tid);
+	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 	f.reads[0].fulfill(DriverHistory.init);
 	drainNextTicks();
 	tabs.assertReply(f.tid, tabs.survivor.sent, []);
 	tabs.survivor.sent = null;
 	auto reload = resourceHistoryReloadFrame(f.tid);
-	pipeline.host_.resourceHistoryInvalidated = (int tid, WebSocketAdapter[] awaitingReply) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
 		tabs.hub.unsubscribeAll(tid);
 		tabs.hub.broadcast(reload, awaitingReply);
 	};
@@ -896,7 +912,7 @@ unittest
 
 	enum prefix = `{"type":"turn/stop","uuid":"driver-prefix"}`;
 	enum live = `{"type":"turn/stop","uuid":"pending-live"}`;
-	pipeline.handleRequestHistory(tabs.requester, f.tid);
+	pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 	assert(f.reads.length == 2);
 	pipeline.appendLive(f.tid, TranslatedEvent(live, live));
 	assert(tabs.requester.sent == [reload] && tabs.survivor.sent == [reload]);
@@ -906,7 +922,7 @@ unittest
 
 	assert(tabs.survivor.sent == [reload]);
 	tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [prefix, live]);
-	pipeline.handleRequestHistory(tabs.survivor, f.tid);
+	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix, live]);
 }
 
@@ -920,7 +936,7 @@ version (unittest) private string resourceHistoryReloadFrame(int tid)
 version (unittest) private void wireProvisionalResourceReload(DriverHistoryPipelineFixture f,
 	ResourceHistoryTabs tabs)
 {
-	f.pipeline.host_.resourceHistoryInvalidated = (int tid, WebSocketAdapter[] awaitingReply) {
+	f.pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
 		assert(tid == f.tid);
 		assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
 		tabs.hub.unsubscribeAll(tid);
@@ -934,20 +950,20 @@ version (unittest) private void openProvisionalResourceTabs(DriverHistoryPipelin
 	wireProvisionalResourceReload(f, tabs);
 	foreach (ws; [tabs.requester, tabs.survivor])
 	{
-		f.pipeline.handleRequestHistory(ws, f.tid);
+		f.pipeline.handleRequestHistory(ws.client, f.tid);
 		f.reads[$ - 1].fulfill(DriverHistory(recheckResource: true));
 		drainNextTicks();
 		tabs.assertReply(f.tid, ws.sent, []);
-		assert(tabs.hub.isSubscribed(ws, f.tid));
+		assert(tabs.hub.isSubscribed(ws.client, f.tid));
 		ws.sent = null;
 	}
 	assert(f.reads.length == 2 && f.task.history.needsResourceRecheck);
 	assert(tabs.requester.sent == [resourceHistoryReloadFrame(f.tid)]);
-	f.pipeline.handleRequestHistory(tabs.requester, f.tid);
+	f.pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 	drainNextTicks();
 	assert(f.reads.length == 2);
 	tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], []);
-	assert(tabs.hub.isSubscribed(tabs.requester, f.tid));
+	assert(tabs.hub.isSubscribed(tabs.requester.client, f.tid));
 	tabs.requester.sent = null;
 }
 
@@ -967,7 +983,7 @@ unittest
 			assert(detail.canFind("child history fault"));
 			return diagnostic;
 		};
-		pipeline.handleRequestHistory(tabs.requester, f.tid);
+		pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 		assert(f.reads.length == 3);
 		if (translationFails)
 		{
@@ -982,9 +998,9 @@ unittest
 
 		auto reload = resourceHistoryReloadFrame(f.tid);
 		assert(tabs.survivor.sent == [reload]);
-		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 		tabs.assertReply(f.tid, tabs.requester.sent, [diagnostic]);
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [diagnostic]);
 	}
 }
@@ -1009,8 +1025,8 @@ unittest
 
 	pipeline.resolveResource(f.tid);
 	assert(f.task.history.needsResourceRecheck);
-	pipeline.handleRequestHistory(tabs.requester, f.tid);
-	pipeline.handleRequestHistory(queued, f.tid);
+	pipeline.handleRequestHistory(tabs.requester.client, f.tid);
+	pipeline.handleRequestHistory(queued.client, f.tid);
 	assert(f.reads.length == 3);
 	pipeline.appendLive(f.tid, TranslatedEvent(live, live));
 	f.reads[2].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)], 2));
@@ -1018,7 +1034,7 @@ unittest
 
 	auto reload = resourceHistoryReloadFrame(f.tid);
 	assert(tabs.survivor.sent == [reload]);
-	assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+	assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 	tabs.assertReply(f.tid, tabs.requester.sent, [prefix, live]);
 	tabs.assertReply(f.tid, queued.sent, [prefix, live]);
 
@@ -1027,12 +1043,12 @@ unittest
 	assert(tabs.survivor.sent == [reload]);
 
 	auto requesterFrames = tabs.requester.sent.length;
-	pipeline.handleRequestHistory(tabs.survivor, f.tid);
+	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 	drainNextTicks();
 	assert(f.reads.length == 3 && !f.task.history.needsResourceRecheck);
 	assert(tabs.requester.sent.length == requesterFrames);
 	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix, live, later]);
-	assert(tabs.hub.isSubscribed(tabs.survivor, f.tid));
+	assert(tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 }
 
 @("Queued resource replies omit live rows from an earlier generation")
@@ -1055,8 +1071,8 @@ unittest
 			return event;
 		};
 
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
-		pipeline.handleRequestHistory(tabs.requester, f.tid, 0, reply == Reply.invalidBound ? 100 : 0);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
+		pipeline.handleRequestHistory(tabs.requester.client, f.tid, 0, reply == Reply.invalidBound ? 100 : 0);
 		assert(f.reads.length == 3);
 		const firstGeneration = f.task.history.generation;
 		pipeline.appendLive(f.tid, TranslatedEvent(live, live));
@@ -1073,13 +1089,13 @@ unittest
 		drainNextTicks();
 		auto reload = resourceHistoryReloadFrame(f.tid);
 		assert(tabs.survivor.sent == [reload]);
-		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 		if (reply == Reply.success)
 			tabs.assertReply(f.tid, tabs.requester.sent, [current]);
 		else
 		{
 			assert(tabs.requester.sent.length == 2 && tabs.requester.sent[1] == reload);
-			assert(!tabs.hub.isSubscribed(tabs.requester, f.tid));
+			assert(!tabs.hub.isSubscribed(tabs.requester.client, f.tid));
 			auto error = jsonParse!ErrorMessage(tabs.requester.sent[0]);
 			assert(error.type == "error" && error.operation == "request_history");
 			if (reply == Reply.normalizationFault)
@@ -1101,7 +1117,7 @@ unittest
 		auto tabs = new ResourceHistoryTabs(pipeline);
 		scope (exit) tabs.close();
 		openProvisionalResourceTabs(f, tabs);
-		pipeline.handleRequestHistory(tabs.requester, f.tid, 0, changeResolution ? 100 : 0);
+		pipeline.handleRequestHistory(tabs.requester.client, f.tid, 0, changeResolution ? 100 : 0);
 		assert(f.reads.length == 3);
 
 		if (changeResolution)
@@ -1123,17 +1139,17 @@ unittest
 		drainNextTicks();
 		auto reload = resourceHistoryReloadFrame(f.tid);
 		assert(tabs.survivor.sent == [reload]);
-		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 		if (changeResolution)
 		{
 			assert(tabs.requester.sent.length == 2 && tabs.requester.sent[1] == reload);
 			assert(jsonParse!ErrorMessage(tabs.requester.sent[0]).operation == "request_history");
-			assert(!tabs.hub.isSubscribed(tabs.requester, f.tid));
+			assert(!tabs.hub.isSubscribed(tabs.requester.client, f.tid));
 		}
 		else
 			tabs.assertReply(f.tid, tabs.requester.sent, [prefix]);
 
-		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		assert(f.reads.length == 4);
 		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix]);
 	}
@@ -1187,38 +1203,38 @@ unittest
 	auto requester = tabs.requester;
 	auto reload = resourceHistoryReloadFrame(f.tid);
 
-	pipeline.handleRequestHistory(first, f.tid);
+	pipeline.handleRequestHistory(first.client, f.tid);
 	drainNextTicks();
 	tabs.assertReply(f.tid, first.sent, []);
-	assert(requests == 1 && tabs.hub.isSubscribed(first, f.tid));
+	assert(requests == 1 && tabs.hub.isSubscribed(first.client, f.tid));
 	auto firstHeader = jsonParse!TaskHistoryStartMessage(first.sent[0]);
 	first.sent = null;
 
-	pipeline.handleRequestHistory(requester, f.tid);
+	pipeline.handleRequestHistory(requester.client, f.tid);
 	drainNextTicks();
 	assert(requests == 2 && f.task.history.needsResourceRecheck);
-	assert(first.sent == [reload] && !tabs.hub.isSubscribed(first, f.tid));
+	assert(first.sent == [reload] && !tabs.hub.isSubscribed(first.client, f.tid));
 	tabs.assertReply(f.tid, requester.sent, []);
 	auto replacement = jsonParse!TaskHistoryStartMessage(requester.sent[0]);
 	assert(firstHeader.generation < replacement.generation);
-	assert(tabs.hub.isSubscribed(requester, f.tid));
+	assert(tabs.hub.isSubscribed(requester.client, f.tid));
 
-	pipeline.handleRequestHistory(first, f.tid);
+	pipeline.handleRequestHistory(first.client, f.tid);
 	drainNextTicks();
 	assert(requests == 2 && f.task.history.needsResourceRecheck);
 	tabs.assertReply(f.tid, first.sent[1 .. $], []);
 	assert(first.sent[1 .. $] == requester.sent);
-	assert(tabs.hub.isSubscribed(first, f.tid));
+	assert(tabs.hub.isSubscribed(first.client, f.tid));
 	first.sent = requester.sent = null;
 
 	indexReady = true;
-	pipeline.handleRequestHistory(requester, f.tid);
+	pipeline.handleRequestHistory(requester.client, f.tid);
 	drainNextTicks();
 	assert(requests == 3 && !f.task.history.needsResourceRecheck);
-	assert(first.sent == [reload] && !tabs.hub.isSubscribed(first, f.tid));
+	assert(first.sent == [reload] && !tabs.hub.isSubscribed(first.client, f.tid));
 	assert(requester.sent[0] != reload);
 	assert(requester.sent.canFind!(frame => frame.canFind(`"anchor":"through:turn"`)));
-	pipeline.handleRequestHistory(first, f.tid);
+	pipeline.handleRequestHistory(first.client, f.tid);
 	drainNextTicks();
 	assert(requests == 3 && first.sent[1 .. $] == requester.sent);
 }
@@ -1239,7 +1255,7 @@ unittest
 		openProvisionalResourceTabs(f, tabs);
 		auto requester = tabs.requester;
 
-		pipeline.handleRequestHistory(requester, f.tid, 1, 100);
+		pipeline.handleRequestHistory(requester.client, f.tid, 1, 100);
 		assert(f.reads.length == 3 && requester.sent.length == 0);
 		auto replacement = recheckResource
 			? DriverHistory(recheckResource: true)
@@ -1254,10 +1270,10 @@ unittest
 		auto error = jsonParse!ErrorMessage(requester.sent[0]);
 		assert(error.type == "error" && error.operation == "request_history");
 		assert(error.message == "History start_before exceeds history length");
-		assert(!tabs.hub.isSubscribed(requester, f.tid));
+		assert(!tabs.hub.isSubscribed(requester.client, f.tid));
 
 		requester.sent = null;
-		pipeline.handleRequestHistory(requester, f.tid);
+		pipeline.handleRequestHistory(requester.client, f.tid);
 		drainNextTicks();
 		assert(f.reads.length == 3);
 		tabs.assertReply(f.tid, requester.sent, recheckResource ? [] : [prefix]);
@@ -1280,7 +1296,7 @@ unittest
 	auto tabs = new ResourceHistoryTabs(f.pipeline);
 	scope (exit) tabs.close();
 	openProvisionalResourceTabs(f, tabs);
-	f.pipeline.handleRequestHistory(tabs.requester, f.tid);
+	f.pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 	assert(f.reads.length == 3);
 	auto recheckGeneration = f.task.history.generation;
 
@@ -1298,7 +1314,7 @@ unittest
 	auto reload = resourceHistoryReloadFrame(f.tid);
 	assert(tabs.survivor.sent == [reload],
 		"survivor must receive only the lineage reset, got: " ~ to!string(tabs.survivor.sent));
-	assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+	assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 	tabs.assertReply(f.tid, tabs.requester.sent, [prefix]);
 }
 
@@ -1314,7 +1330,7 @@ unittest
 	auto ws = new TestWebSocket;
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	addTestClient(hub, ws);
-	hub.subscribe(ws, 1, Nullable!HistoryOperations.init, 42);
+	hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, 42);
 	auto payload = Data(`{"tid":1,"seq":0,"event":{"type":"session/init"}}`.representation);
 
 	assertThrown!AssertError(hub.sendToSubscribed(1, payload, Nullable!ulong(43)));

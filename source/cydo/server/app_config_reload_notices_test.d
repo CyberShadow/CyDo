@@ -20,7 +20,7 @@ import std.string : representation, strip;
 import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
-import ae.net.http.websocket : WebSocketAdapter;
+import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -716,7 +716,8 @@ unittest // A cold project publishes its load error and clears it after repair.
 	{
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		fixture.app.taskTypeSubscriptions.request(socket, WsMessage(project_path: fixture.project));
+		registerTestWebSocket(fixture.app, socket);
+		fixture.app.taskTypeSubscriptions.request(socket.client, WsMessage(project_path: fixture.project));
 	}
 
 	fixture.assertLoadNotice(fixture.projectNoticeId,
@@ -862,7 +863,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
-		app.taskCreation.createTask(socket, message);
+		app.taskCreation.createTask(socket.client, message);
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
 	assert(app.persistence.loadTasks().length == 0);
@@ -873,7 +874,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
 	message.correlation_id = "create-after-repair";
-	app.taskCreation.createTask(socket, message);
+	app.taskCreation.createTask(socket.client, message);
 	assert(socket.sent[0].canFind(`"type":"task_created"`)
 		&& socket.sent[0].canFind(`"correlation_id":"create-after-repair"`));
 	auto rows = app.persistence.loadTasks();
@@ -899,6 +900,8 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid] = TaskData(tid, "local", fixture.project);
 	app.tasks[tid].history.reset(Watermark.none());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
 		getTask: (int id) => id in app.tasks,
 		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
@@ -922,10 +925,10 @@ unittest // Sending the first message to a pending task requires a project snaps
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+	app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
-	app.handleWsMessage(socket, toJson(testSealDraft(app, tid, "Start work", nonce)));
+	app.handleWsMessage(socket.client, toJson(testSealDraft(app, tid, "Start work", nonce)));
 	drainNextTicks();
 	auto returns = testOutboxReturns(socket.sent);
 	assert(returns.length == 1);
@@ -1518,6 +1521,8 @@ unittest
 		// App.resolveTaskHistory and HistoryLineage.reportUnavailableHistory
 		// so the exit path exercises the real reporting logic.
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			sendTo: &app.clientHub.sendTo,
+			clientConnected: &app.clientHub.isConnected,
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -1594,7 +1599,7 @@ unittest
 		app.tasks[tid].history.reset(Watermark.unreadable());
 		app.tasks[tid].history.load((ulong) => LoadedHistory.init);
 		assert(app.tasks[tid].history.isLoaded);
-		app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+		app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 		auto historyResolution = app.historyPipeline.ensureHistoryLoadedForExit(tid);
 		assert(historyResolution.isNull, "already-loaded history must short-circuit");
