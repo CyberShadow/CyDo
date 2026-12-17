@@ -2389,7 +2389,7 @@ public:
 				auto td = requireTask(tid, "History launch requires an existing task");
 				auto launch = buildTaskSessionLaunch(tid, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
 					inlineGitMetadataSource(),
-					LaunchOwnership.operation, access.previewWorkspace);
+					LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
 				readLaunch = launch.processLaunch;
 				launched = true;
 				return DriverHistoryLaunch(tid, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
@@ -2989,7 +2989,7 @@ public:
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
 		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
 		HistoryOperationLaunchContext* destination = null,
-		lazy string prefixTempDir = tempDir())
+		lazy string prefixTempDir = tempDir(), bool usesModel = true)
 	{
 		auto td = requireTask(tid,
 			"Task must exist before preparing session launch");
@@ -2999,7 +2999,7 @@ public:
 
 		UnsandboxedCommandExecution verdict;
 		auto plan = planTaskSessionLaunch(td, selected, typeDef, gitMetadata, ownership,
-			previewWorkspace, destination, verdict);
+			previewWorkspace, destination, verdict, usesModel: usesModel);
 		auto context = materializeLaunchPaths(td, plan);
 		auto processLaunch = context.prepareProcessLaunch(prefixTempDir);
 		if (ownership == LaunchOwnership.task)
@@ -3024,7 +3024,7 @@ public:
 	private HistoryLaunchPlan planTaskSessionLaunch(const TaskData* td, TaskAgent selected,
 		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace,
 		HistoryOperationLaunchContext* destination, out UnsandboxedCommandExecution verdict,
-		bool historyChild = false)
+		bool historyChild = false, bool usesModel = true)
 	{
 		auto taskAgent = selected.require();
 		SessionConfig sessionConfig;
@@ -3058,9 +3058,12 @@ public:
 		auto projectSingletons = host_.taskTypeCatalog.singletonsForProject(td.projectPath);
 		auto singletons = singletonsOfferedTo(taskTypes, entryPoints, projectSingletons, td.taskType);
 		auto singletonsSummary = formatCompactSingletonToolSummary(singletons);
-		auto spec = launchModelSpec(td.workspace, selected.name.configured, taskAgent, typeDef, td.overrides);
-		sessionConfig.model = spec.model;
-		sessionConfig.effort = spec.effort;
+		if (usesModel)
+		{
+			auto spec = launchModelSpec(td.workspace, selected.name.configured, taskAgent, typeDef, td.overrides);
+			sessionConfig.model = spec.model;
+			sessionConfig.effort = spec.effort;
+		}
 		// History children get their audience when their task row is materialized.
 		if (!historyChild)
 		{
@@ -6250,6 +6253,57 @@ unittest
 	auto failure = collectException!AssertError(runner.spawnTaskSession(task.tid));
 	assert(failure !is null && failure.msg == "Task must support resume before spawning its session");
 	assert(task.wasKilledByUser);
+}
+
+@("Stopped Copilot history loads with unsupported model effort")
+unittest
+{
+	static final class PassiveHistoryTestAgent : CopilotAgent
+	{
+		override string executableName(string[string] env) { return "/bin/true"; }
+
+		override Promise!DriverHistory loadHistory(string sessionId,
+			const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+			const(bool[string]) delegate() liveTurnIds,
+			DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		{
+			assert(currentOwner() is null);
+			auto launch = obtainLaunch();
+			assert(launch.processLaunch.nativeHistoryProfile.sameHistory(profile));
+			assert(!launch.sessionConfig.model.length && !launch.sessionConfig.effort.length);
+			return resolve(DriverHistory([TranslatedEvent(
+				toJson(SessionInitEvent(session_id: sessionId)), null)]));
+		}
+	}
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-passive-history-effort",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: { worker: { model_class: large } }");
+			auto sandbox = unrestrictedLaunchTestSandbox();
+			auto profileRoot = buildPath(fixture.root, "copilot-profile");
+			sandbox.env["COPILOT_HOME"] = profileRoot;
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			auto task = &tasks[1];
+			task.status = TaskStatus.completed;
+			task.agentName = "copilot";
+			task.agentSessionId = "stopped-session";
+			task.taskType = "worker";
+			task.overrides.effort = "high";
+			auto agent = new PassiveHistoryTestAgent;
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				sandbox, "", fixture.linkedCheckout, driver: AgentDriver.copilot, lookupAgent: (int) => agent);
+			auto profile = NativeHistoryProfile(AgentDriver.copilot, profileRoot);
+			auto access = HistoryAccess.driverServed(agent, profile, task.agentSessionId);
+			TranslatedEvent[] rows;
+			runner.loadDriverHistory(task.tid, access).then((DriverHistory history) {
+				rows = history.events;
+			}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+			drainNextTicks();
+			assert(rows.length == 1 && translatedEventAs!SessionInitEvent(rows[0].translated).session_id
+				== task.agentSessionId);
+		});
 }
 
 version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
