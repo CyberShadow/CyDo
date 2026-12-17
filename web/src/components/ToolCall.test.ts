@@ -12,6 +12,7 @@ import { h } from "preact";
 import { HighlightGateContext } from "../highlight";
 import { ApplyPatchChanges } from "./FileChangeRow";
 import {
+  decodeCodexFileChange,
   getApplyPatchFileChanges,
   getNormalizedFilePaths,
 } from "../lib/fileChanges";
@@ -36,6 +37,7 @@ import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
 import { isAskBlock, readAskUserQuestion } from "../askUserQuestion";
+import { toolInput } from "../toolInput";
 import { getCydoTaskResultItems } from "../toolResultFields";
 import type { AskData, AskQuestionData } from "../generated/protocol";
 import type { AskUserQuestionAnswer } from "../protocol";
@@ -51,6 +53,7 @@ import {
   ownedRoots,
   stepAfterReady,
 } from "../test-support/preactAct";
+import { PermissionPromptForm } from "./PermissionPromptForm";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import {
   TaskWaitingView,
@@ -1565,7 +1568,7 @@ describe("tool input views", () => {
     );
     expect(view.subtitle).toBeNull();
     expect(fieldRows(root, "intent").map((row) => row.textContent)).toEqual([
-      "intent: " + intent,
+      "intent: " + JSON.stringify(intent),
     ]);
   });
 
@@ -2620,6 +2623,299 @@ it("throws when an accepted shell result has no output view", () => {
       }),
     ),
   ).toThrow("shell output steps do not define an unambiguous output plan");
+});
+
+describe("open tool input bodies", () => {
+  const roots = ownedRoots();
+
+  function expectVisibleBody(
+    body: Element | null,
+    key: string,
+    input: Record<string, unknown>,
+    context: string,
+  ) {
+    if (body === null || body.textContent.trim()) return;
+    // The unified file preview deliberately supports empty Codex adds and updates.
+    const { changes } = input;
+    const change =
+      key === "codex/fileChange" &&
+      Array.isArray(changes) &&
+      changes.length === 1
+        ? decodeCodexFileChange(changes[0])
+        : undefined;
+    expect(
+      change?.diff === "" &&
+        (change.change.op === "add" || change.change.op === "update") &&
+        body.querySelector(
+          ".filechange-change > .markdown-diff-wrap > .code-pre-wrap > pre.write-content, " +
+            '.filechange-change > .markdown-diff-wrap > .markdown-diff-wrap > button[title="Show source"]',
+        ) !== null,
+      context,
+    ).toBe(true);
+  }
+
+  it.each(Object.entries(toolInputFixtures))(
+    "%s shows content in input bands across streaming boundaries",
+    async (key, { name, driver, toolServer, sample }) => {
+      const root = roots.create();
+      const raw = JSON.stringify(sample);
+      const boundaries = [0];
+      for (const match of raw.matchAll(/"(?:[^"\\]|\\.)*"|[[{,:]/g)) {
+        const token = match[0];
+        if (!token.startsWith('"')) boundaries.push(match.index + token.length);
+      }
+      boundaries.push(raw.length);
+      const seen = new Set<string>();
+      for (const end of boundaries) {
+        const prefix = raw.slice(0, end);
+        const input = toolInput({
+          type: "tool_use",
+          itemId: "1",
+          creationOrder: 1,
+          completed: false,
+          name,
+          driver,
+          toolServer,
+          text: prefix,
+        });
+        const decoded = JSON.stringify(input);
+        if (seen.has(decoded)) continue;
+        seen.add(decoded);
+        const command = input.command ?? input.cmd ?? input.CommandLine;
+        if (typeof command === "string")
+          await analyzeEmbedded(toolProgram("bash"), command, "streaming");
+        if (name === "exec" && typeof input.input === "string")
+          await analyzeEmbedded(toolProgram("codex-code-mode"), input.input);
+        await act(() => {
+          roots.render(
+            withTaskLinks(
+              h(
+                HighlightGateContext.Provider,
+                { value: false },
+                h(ToolCall, {
+                  key: end,
+                  name,
+                  driver,
+                  toolServer,
+                  input,
+                  streaming: true,
+                }),
+              ),
+            ),
+            root,
+          );
+        });
+        const header = root.querySelector<HTMLElement>(".tool-header")!;
+        if (header.getAttribute("aria-expanded") !== "true") {
+          await act(() => {
+            header.click();
+          });
+        }
+        expect(header.getAttribute("aria-expanded")).toBe("true");
+        expectVisibleBody(
+          root.querySelector(".tool-call > .tool-input-formatted"),
+          key,
+          input,
+          prefix,
+        );
+      }
+    },
+  );
+
+  it.each(Object.entries(toolInputFixtures))(
+    "%s shows content in finalized permission input bands",
+    (key, { name, driver, toolServer, sample }) => {
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        withTaskLinks(
+          h(PermissionPromptForm, {
+            toolName: name,
+            driver,
+            tool_server: toolServer,
+            input: sample,
+            draft: { reasonOpen: false, reason: "" },
+            onDraftEdit: () => {},
+            onDraftSave: () => {},
+            onAllow: () => {},
+            onDeny: () => {},
+            onCancelTimeout: () => {},
+          }),
+        ),
+      );
+      expectVisibleBody(
+        root.querySelector(".permission-prompt-input"),
+        key,
+        sample,
+        key,
+      );
+    },
+  );
+
+  it("omits a streamed task placeholder row", () => {
+    const input = toolInput({
+      type: "tool_use",
+      itemId: "1",
+      creationOrder: 1,
+      completed: false,
+      name: "Task",
+      driver: "claude",
+      toolServer: "cydo",
+      text: '{"tasks":[{',
+    });
+    expect(input).toEqual({ tasks: [{}] });
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, {
+          name: "Task",
+          driver: "claude",
+          toolServer: "cydo",
+          streaming: true,
+          input,
+        }),
+      ),
+    );
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it.each([
+    { paths: ["/blank.txt"] },
+    { paths: ["/blank.txt", "/also-blank.txt"] },
+    { paths: ["/blank.txt", "/nonempty.txt"] },
+  ])("shows Codex deletes for $paths", ({ paths }) => {
+    const root = document.createElement("div");
+    const changes = paths.map((path) => ({
+      path,
+      kind: { type: "delete" },
+      diff: path === "/nonempty.txt" ? "deleted text" : "",
+    }));
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, {
+          name: "fileChange",
+          driver: "codex",
+          input: { changes },
+        }),
+      ),
+    );
+    const header = root.querySelector(".tool-header")!;
+    const body = root.querySelector(".tool-input-formatted");
+    if (paths.length === 1) {
+      expect(header.querySelector(".tool-subtitle-tag")?.textContent).toBe(
+        "Delete",
+      );
+      expect(
+        header.querySelector(".tool-subtitle-path")?.textContent.trim(),
+      ).toBe(paths[0]);
+      expect(body).toBeNull();
+      return;
+    }
+    expect(header.textContent).toContain("2 files");
+    const rows = root.querySelectorAll(".filechange-change");
+    expect(rows).toHaveLength(paths.length);
+    expect(
+      Array.from(
+        rows,
+        (row) =>
+          row.querySelector(".filechange-meta .tool-subtitle-tag")?.textContent,
+      ),
+    ).toEqual(["Delete", "Delete"]);
+    expect(
+      Array.from(rows, (row) =>
+        row
+          .querySelector(".filechange-meta .tool-subtitle-path")
+          ?.textContent.trim(),
+      ),
+    ).toEqual(paths);
+  });
+
+  it.each([
+    { name: "search_fetch", toolServer: "kagi", input: {} },
+    { name: "Task", toolServer: "cydo", input: { tasks: [] } },
+    { name: "CreateTask", toolServer: "cydo", input: { title: "Review" } },
+    { name: "CreateTask", toolServer: "cydo", input: {}, streaming: true },
+    { name: "TaskCreate", driver: "claude", input: {}, streaming: true },
+    { name: "TaskUpdate", driver: "claude", input: {}, streaming: true },
+    {
+      name: "AskUserQuestion",
+      driver: "claude",
+      input: { questions: [] },
+      streaming: true,
+    },
+    {
+      name: "AskUserQuestion",
+      toolServer: "cydo",
+      input: { questions: [] },
+      ask: { questions: [] },
+    },
+  ])("omits the input band for $name with $input", async (props) => {
+    const root = roots.create();
+    roots.render(withTaskLinks(h(ToolCall, props)), root);
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    if (header.getAttribute("aria-expanded") === "true") {
+      await act(() => {
+        header.click();
+      });
+    }
+    await act(() => {
+      header.click();
+    });
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it.each([
+    {
+      name: "manage_task",
+      driver: "agy",
+      input: { Input: "" },
+      field: "Input",
+    },
+    {
+      name: "Write",
+      driver: "claude",
+      input: { file_path: "/empty.txt", content: "" },
+      field: "content",
+    },
+    {
+      name: "write",
+      driver: "pi",
+      input: { path: "/empty.txt", content: "" },
+      field: "content",
+    },
+    {
+      name: "write_file",
+      driver: "agy",
+      input: { Path: "/empty.txt", Content: "" },
+      field: "Content",
+    },
+  ])(
+    "shows an explicit blank string in a generic row for $name",
+    ({ field, ...props }) => {
+      const root = document.createElement("div");
+      for (const value of ["", " \n"]) {
+        root.innerHTML = renderToString(
+          withTaskLinks(
+            h(ToolCall, {
+              ...props,
+              input: { ...props.input, [field]: value },
+            }),
+          ),
+        );
+        expect(
+          root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+        ).toBe("true");
+        const body = root.querySelector(".tool-input-formatted");
+        expect(body?.querySelector(".tool-input-field")?.textContent).toBe(
+          field + ": " + JSON.stringify(value),
+        );
+        expect(body?.querySelector("pre")).toBeNull();
+      }
+    },
+  );
 });
 
 describe("ToolCall semantic shell output", () => {

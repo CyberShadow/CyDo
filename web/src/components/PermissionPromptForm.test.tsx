@@ -80,6 +80,26 @@ it("preserves line breaks in the permission prompt reason", () => {
   expect(getComputedStyle(displayed).whiteSpace).toBe("pre-wrap");
 });
 
+it("omits the input band when the subtitle shows all arguments", () => {
+  const root = roots.create();
+  roots.render(
+    <PermissionPromptForm
+      {...draftProps}
+      toolName="Read"
+      driver="claude"
+      input={{ file_path: "/sample/read.txt" }}
+      onAllow={() => {}}
+      onDeny={() => {}}
+      onCancelTimeout={() => {}}
+    />,
+    root,
+  );
+  expect(
+    root.querySelector(".permission-prompt-tool-details")?.textContent.trim(),
+  ).toBe("/sample/read.txt");
+  expect(root.querySelector(".permission-prompt-input")).toBeNull();
+});
+
 it("renders an example:Read prompt generically and identifies the MCP server", () => {
   const root = roots.create();
   roots.render(

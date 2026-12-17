@@ -86,6 +86,7 @@ import {
 import { detectRenderableFormat } from "../lib/fileFormats";
 import {
   decodeCodexFileChange,
+  fileDiffSourceFromChange,
   getBashEditDiff,
   getBashEditDiffFileChanges,
   getNormalizedFilePaths,
@@ -759,42 +760,40 @@ const decodeTaskSpec = object((fields) => ({
 
 function TaskSpecsInput({
   tasks,
-  spawnedTids,
 }: {
-  tasks: NonNullable<ReturnType<typeof decodeTaskSpec>>[];
-  spawnedTids?: ReadonlyMap<number, number>;
+  tasks: (NonNullable<ReturnType<typeof decodeTaskSpec>> & {
+    index: number;
+    childTid: number | undefined;
+  })[];
 }) {
   const { taskTypes } = useTaskRoutes();
   return (
     <Fragment>
-      {tasks.map(({ taskType, description, prompt, rest }, i) => {
-        const childTid = spawnedTids?.get(i);
-        return (
-          <div key={i} class="cydo-task-spec">
-            {childTid != null ? (
-              <TaskLink
-                layout="row"
-                tid={childTid}
-                title={description}
+      {tasks.map(({ taskType, description, prompt, rest, index, childTid }) => (
+        <div key={index} class="cydo-task-spec">
+          {childTid != null ? (
+            <TaskLink
+              layout="row"
+              tid={childTid}
+              title={description}
+              taskType={taskType}
+              testId="cydo-task-spec-open"
+            />
+          ) : (
+            <div class="task-link task-link-row task-link-pending">
+              <TaskIdentity
                 taskType={taskType}
-                testId="cydo-task-spec-open"
+                taskTypes={taskTypes}
+                title={description ?? ""}
+                chevron={false}
               />
-            ) : (
-              <div class="task-link task-link-row task-link-pending">
-                <TaskIdentity
-                  taskType={taskType}
-                  taskTypes={taskTypes}
-                  title={description ?? ""}
-                  chevron={false}
-                />
-              </div>
-            )}
-            {taskType && subtitleTag(taskType)}
-            {prompt && <Markdown text={prompt} />}
-            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
-          </div>
-        );
-      })}
+            </div>
+          )}
+          {taskType && subtitleTag(taskType)}
+          {prompt && <Markdown text={prompt} />}
+          {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+        </div>
+      ))}
     </Fragment>
   );
 }
@@ -1179,16 +1178,15 @@ function formatGenericInput(
   return (
     <div class="tool-input-formatted">
       {entries.map(([k, v]) => {
-        const str =
-          typeof v === "string" && v !== "" ? v : JSON.stringify(v, null, 2);
+        const visibleText = text(v);
+        const str = visibleText ?? JSON.stringify(v, null, 2);
         const isMultiline = str.includes("\n");
-        const isPath =
-          k === "cwd" && typeof v === "string" && v !== "" && !isMultiline;
+        const isPath = k === "cwd" && visibleText !== undefined && !isMultiline;
         return (
           <div key={k} class="tool-input-field">
             <span class="field-label">{k}:</span>
             {isPath ? (
-              <PathDisplay path={v} />
+              <PathDisplay path={visibleText} />
             ) : isMultiline ? (
               <pre class="field-value-block">{str}</pre>
             ) : (
@@ -1279,7 +1277,7 @@ type ToolInputView = (
   input: Record<string, unknown>,
 ) => {
   subtitle?: ComponentChildren;
-  body?: ComponentChildren;
+  body?: h.JSX.Element | h.JSX.Element[];
   filePaths?: string[];
 } | null;
 
@@ -1332,7 +1330,7 @@ const markdownView =
       subtitleKey === undefined ? undefined : fields.take(subtitleKey, text);
     return {
       subtitle: caption && subtitleText(caption),
-      body: value && <Markdown text={value} />,
+      body: value ? <Markdown text={value} /> : undefined,
     };
   };
 
@@ -1350,9 +1348,14 @@ const fileChangeView: ToolInputView = (fields) => {
   });
   if (changes === undefined) return null;
   const { parsed, unparsed } = changes;
-  const first = parsed[0]!.change;
+  const { change: first, rest, kindRest } = parsed[0]!;
   const single = parsed.length === 1 && unparsed.length === 0;
   const paths = getNormalizedFilePaths(parsed.map(({ change }) => change));
+  const hasBody =
+    !single ||
+    fileDiffSourceFromChange(first, false) !== null ||
+    Object.keys(rest).length > 0 ||
+    Object.keys(kindRest).length > 0;
   return {
     filePaths: paths,
     subtitle: single ? (
@@ -1363,7 +1366,7 @@ const fileChangeView: ToolInputView = (fields) => {
     ) : paths.length > 1 ? (
       subtitleText(`${paths.length} files`)
     ) : undefined,
-    body: (
+    body: hasBody ? (
       <Fragment>
         {unparsed.length > 0 && formatGenericInput({ changes: unparsed })}
         <div class="filechange-list">
@@ -1385,7 +1388,7 @@ const fileChangeView: ToolInputView = (fields) => {
           ))}
         </div>
       </Fragment>
-    ),
+    ) : undefined,
   };
 };
 
@@ -1427,9 +1430,12 @@ const waitView: ToolInputView = (fields) => {
 /** Show the recognized fields of a Codex child thread item under readable
  * labels. */
 function codexChildBody(rows: Array<[string, string | string[] | undefined]>) {
-  return formatGenericInput(
-    Object.fromEntries(rows.filter(([, value]) => value !== undefined)),
+  const fields = Object.fromEntries(
+    rows.filter(([, value]) => value !== undefined),
   );
+  return Object.keys(fields).length > 0
+    ? formatGenericInput(fields)
+    : undefined;
 }
 
 const codexSubAgentActivityView: ToolInputView = (fields) => {
@@ -1498,20 +1504,21 @@ const editView: ToolInputView = (fields, { result }) => {
 
 const writeView =
   (pathField: "file_path" | "path"): ToolInputView =>
-  (fields) => {
+  (fields, _ctx, input) => {
     const filePath = fields.take(pathField, text);
-    const content = fields.take("content", string);
-    if (filePath === undefined || content === undefined) return null;
+    const content = fields.take("content", text);
+    if (filePath === undefined || typeof input.content !== "string")
+      return null;
     return {
       subtitle: <PathDisplay path={filePath} />,
-      body: (
+      body: content ? (
         <FileContentPreview
           filePath={filePath}
           agentReported
           content={content}
           defaultSource={false}
         />
-      ),
+      ) : undefined,
     };
   };
 
@@ -1592,13 +1599,14 @@ const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
       : `${questions.length} questions`;
   return {
     subtitle: caption && subtitleText(caption),
-    body: (
-      <AskUserQuestionInput
-        questions={questions}
-        answers={ask?.answers ?? []}
-        comment={ask?.comment ?? undefined}
-      />
-    ),
+    body:
+      questions.length > 0 || ask?.comment ? (
+        <AskUserQuestionInput
+          questions={questions}
+          answers={ask?.answers ?? []}
+          comment={ask?.comment ?? undefined}
+        />
+      ) : undefined,
   };
 };
 
@@ -1643,7 +1651,7 @@ const webFetchView: ToolInputView = (fields) => {
         {url}
       </a>
     ),
-    body: prompt && <Markdown text={prompt} />,
+    body: prompt ? <Markdown text={prompt} /> : undefined,
   };
 };
 
@@ -1780,7 +1788,7 @@ const sendMessageView: ToolInputView = (fields) => {
         {recipient && subtitleText(` → ${recipient}`)}
       </Fragment>
     ),
-    body: content && <Markdown text={content} />,
+    body: content ? <Markdown text={content} /> : undefined,
   };
 };
 
@@ -1789,7 +1797,7 @@ const skillView: ToolInputView = (fields) => {
   const args = fields.take("args", text);
   return {
     subtitle: skill && subtitleText(skill),
-    body: args && <pre class="write-content">{args}</pre>,
+    body: args ? <pre class="write-content">{args}</pre> : undefined,
   };
 };
 
@@ -1806,6 +1814,7 @@ const taskCreateView: ToolInputView = (fields, { result }) => {
     task !== null && typeof task === "object" && "id" in task
       ? (text(task.id) ?? number(task.id))
       : undefined;
+  const hasIdentity = id !== undefined || subject !== undefined;
   const identity = (
     <Fragment>
       {id !== undefined && subtitleTag(`#${id}`)}{" "}
@@ -1814,18 +1823,19 @@ const taskCreateView: ToolInputView = (fields, { result }) => {
   );
   return {
     subtitle: identity,
-    body: (
-      <Fragment>
-        <div class="tool-input-field">{identity}</div>
-        {activeForm && (
-          <div class="tool-input-field">
-            <span class="field-label">→</span>{" "}
-            <span class="field-value">{activeForm}</span>
-          </div>
-        )}
-        {description && <Markdown text={description} />}
-      </Fragment>
-    ),
+    body:
+      hasIdentity || activeForm || description ? (
+        <Fragment>
+          {hasIdentity && <div class="tool-input-field">{identity}</div>}
+          {activeForm && (
+            <div class="tool-input-field">
+              <span class="field-label">→</span>{" "}
+              <span class="field-value">{activeForm}</span>
+            </div>
+          )}
+          {description && <Markdown text={description} />}
+        </Fragment>
+      ) : undefined,
   };
 };
 
@@ -1839,6 +1849,8 @@ const taskUpdateView: ToolInputView = (fields) => {
   const subject = fields.take("subject", text);
   const description = fields.take("description", text);
   const activeForm = fields.take("activeForm", text);
+  const hasIdentity =
+    id !== undefined || status !== undefined || subject !== undefined;
   return {
     subtitle: (
       <Fragment>
@@ -1846,26 +1858,29 @@ const taskUpdateView: ToolInputView = (fields) => {
         {status && subtitleText(` → ${status}`)}
       </Fragment>
     ),
-    body: (
-      <Fragment>
-        <div class="tool-input-field">
-          {id !== undefined && subtitleTag(`#${id}`)}{" "}
-          {status === "deleted" ? (
-            <span class="field-value">(deleted)</span>
-          ) : (
-            status && renderTaskStatusGlyph(status)
+    body:
+      hasIdentity || activeForm || description ? (
+        <Fragment>
+          {hasIdentity && (
+            <div class="tool-input-field">
+              {id !== undefined && subtitleTag(`#${id}`)}{" "}
+              {status === "deleted" ? (
+                <span class="field-value">(deleted)</span>
+              ) : (
+                status && renderTaskStatusGlyph(status)
+              )}
+              {subject && <span class="field-value">{subject}</span>}
+            </div>
           )}
-          {subject && <span class="field-value">{subject}</span>}
-        </div>
-        {activeForm && (
-          <div class="tool-input-field">
-            <span class="field-label">→</span>{" "}
-            <span class="field-value">{activeForm}</span>
-          </div>
-        )}
-        {description && <Markdown text={description} />}
-      </Fragment>
-    ),
+          {activeForm && (
+            <div class="tool-input-field">
+              <span class="field-label">→</span>{" "}
+              <span class="field-value">{activeForm}</span>
+            </div>
+          )}
+          {description && <Markdown text={description} />}
+        </Fragment>
+      ) : undefined,
   };
 };
 
@@ -1911,9 +1926,19 @@ const taskSpecsView: ToolInputView = (fields, { spawnedTids }) => {
   if (tasks === undefined) return null;
   const caption =
     (tasks.length === 1 && tasks[0]!.description) || `${tasks.length} tasks`;
+  const rows = tasks.flatMap((task, index) => {
+    const childTid = spawnedTids?.get(index);
+    return childTid !== undefined ||
+      task.taskType ||
+      task.description ||
+      task.prompt ||
+      Object.keys(task.rest).length > 0
+      ? [{ ...task, index, childTid }]
+      : [];
+  });
   return {
     subtitle: subtitleText(caption),
-    body: <TaskSpecsInput tasks={tasks} spawnedTids={spawnedTids} />,
+    body: rows.length > 0 ? <TaskSpecsInput tasks={rows} /> : undefined,
   };
 };
 
@@ -1928,6 +1953,7 @@ const createTaskView: ToolInputView = (fields, { result }, input) => {
   const entryPoint = createdTask?.entry_point ?? text(input.entry_point);
   const status =
     createdTask?.status ?? (input.start === true ? "started" : "draft");
+  const bodyTitle = createdTask ? title : undefined;
   return {
     subtitle: (
       <Fragment>
@@ -1945,16 +1971,17 @@ const createTaskView: ToolInputView = (fields, { result }, input) => {
         )}
       </Fragment>
     ),
-    body: (
-      <Fragment>
-        {createdTask && title && (
-          <div class="tool-input-field">
-            <span class="field-value">{title}</span>
-          </div>
-        )}
-        {prompt && <Markdown text={prompt} />}
-      </Fragment>
-    ),
+    body:
+      bodyTitle || prompt ? (
+        <Fragment>
+          {bodyTitle && (
+            <div class="tool-input-field">
+              <span class="field-value">{bodyTitle}</span>
+            </div>
+          )}
+          {prompt && <Markdown text={prompt} />}
+        </Fragment>
+      ) : undefined,
   };
 };
 
@@ -2008,10 +2035,10 @@ const agyReadFileView: ToolInputView = (fields) => {
   };
 };
 
-const agyWriteFileView: ToolInputView = (fields) => {
+const agyWriteFileView: ToolInputView = (fields, _ctx, input) => {
   const path = fields.take("Path", text);
-  const content = fields.take("Content", string);
-  if (path === undefined || content === undefined) return null;
+  const content = fields.take("Content", text);
+  if (path === undefined || typeof input.Content !== "string") return null;
   const append = fields.take("Append", oneOf(true));
   const overwrite = fields.take("Overwrite", oneOf(true));
   return {
@@ -2022,13 +2049,13 @@ const agyWriteFileView: ToolInputView = (fields) => {
         {overwrite && subtitleTag("overwrite")}
       </Fragment>
     ),
-    body: (
+    body: content ? (
       <FileContentPreview
         filePath={path}
         content={content}
         defaultSource={false}
       />
-    ),
+    ) : undefined,
   };
 };
 
@@ -2148,7 +2175,7 @@ const agySendMessageView: ToolInputView = (fields) => {
   const message = fields.take("Message", text);
   return {
     subtitle: recipient && subtitleText(` → ${recipient}`),
-    body: message && <Markdown text={message} />,
+    body: message ? <Markdown text={message} /> : undefined,
   };
 };
 
@@ -2158,7 +2185,7 @@ const agyManageTaskView: ToolInputView = (fields) => {
     oneOf("list", "kill", "status", "send_input"),
   );
   const taskId = fields.take("TaskId", text);
-  const input = fields.take("Input", string);
+  const input = fields.take("Input", text);
   return {
     subtitle: (
       <Fragment>
@@ -2166,7 +2193,7 @@ const agyManageTaskView: ToolInputView = (fields) => {
         {taskId && subtitleText(taskId)}
       </Fragment>
     ),
-    body: input !== undefined && <pre class="write-content">{input}</pre>,
+    body: input ? <pre class="write-content">{input}</pre> : undefined,
   };
 };
 
@@ -2256,7 +2283,7 @@ const agyDefineSubagentView: ToolInputView = (fields) => {
         {subagents && subtitleTag("subagents")}
       </Fragment>
     ),
-    body: prompt && <Markdown text={prompt} />,
+    body: prompt ? <Markdown text={prompt} /> : undefined,
   };
 };
 
@@ -2386,17 +2413,21 @@ export function toolInputView(
   ctx: ToolInputContext,
 ): {
   subtitle: ComponentChildren | null;
-  body: h.JSX.Element;
+  body: h.JSX.Element | undefined;
   filePaths?: string[];
 } {
   const key = qualifiedToolKey(name, toolServer, driver);
   const fields = new InputFields(input);
   const decoded = toolViews[key]?.input?.(fields, ctx, input);
-  if (!decoded) return { subtitle: null, body: formatGenericInput(input) };
+  const rest = decoded ? fields.rest() : input;
+  const body = decoded?.body;
   return {
-    subtitle: decoded.subtitle ?? null,
-    filePaths: decoded.filePaths,
-    body: formatGenericInput(fields.rest(), decoded.body),
+    subtitle: decoded?.subtitle ?? null,
+    filePaths: decoded?.filePaths,
+    body:
+      body === undefined && Object.keys(rest).length === 0
+        ? undefined
+        : formatGenericInput(rest, body),
   };
 }
 

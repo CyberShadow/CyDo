@@ -30,6 +30,9 @@ const preview = (value: unknown): DerivedRendering | undefined =>
     ? { selector: "pre.write-content", text: value }
     : undefined;
 
+const nonEmptyPreview = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" ? preview(value) : undefined;
+
 const editSide =
   (selector: string, prefix: string) =>
   (value: unknown): DerivedRendering | undefined =>
@@ -241,7 +244,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "Write",
     driver: "claude",
     sample: { file_path: "/sample/write.txt", content: "sample write content" },
-    derived: { content: preview }, // U1: empty file content.
+    derived: { content: nonEmptyPreview },
   },
   "claude/TodoWrite": {
     name: "TodoWrite",
@@ -422,7 +425,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "write",
     driver: "pi",
     sample: { path: "/sample/write.txt", content: "sample file content" },
-    derived: { content: preview },
+    derived: { content: nonEmptyPreview },
   },
   "pi/edit": {
     name: "edit",
@@ -458,7 +461,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "write_file",
     driver: "agy",
     sample: { Path: "/sample/write.txt", Content: "sample content\n" },
-    derived: { Content: preview },
+    derived: { Content: nonEmptyPreview },
   },
   "agy/edit_file": {
     name: "edit_file",
@@ -534,7 +537,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       TaskId: "sample-conv/task-1",
       Input: "sample input\n",
     },
-    derived: { Input: preview },
+    derived: { Input: nonEmptyPreview },
   },
   "agy/manage_subagents": {
     name: "manage_subagents",

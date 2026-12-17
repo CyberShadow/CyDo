@@ -180,12 +180,12 @@ it("updates and clears the original block on duplicate starts", () => {
 it("renders committed extras in the old decoder's order", () => {
   const vector = vectors.find(({ name }) => name === "ordered-extras")!;
   const input = vector.events[0]!.input!;
-  const html = render(
-    toolInputView("AskUserQuestion", "cydo", "codex", input, {
-      streaming: false,
-      ask: { questions: vector.expected.questions },
-    }).body,
-  );
+  const { body } = toolInputView("AskUserQuestion", "cydo", "codex", input, {
+    streaming: false,
+    ask: { questions: vector.expected.questions },
+  });
+  expect(body).toBeDefined();
+  const html = render(body!);
   expect(
     [...html.matchAll(/class="field-label">([a-z]+):/g)].map(
       (match) => match[1],
