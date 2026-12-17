@@ -503,10 +503,17 @@ static:
 		void sandboxInit(
 			Option!(int, "File descriptor for reporting exec errors.", "FD") execStatusFd = -1,
 			Option!(bool, "Give the command a supervising parent below PID 1.") requireNonInitParent = false,
+			Option!(int[], "Keep this descriptor open across exec; mark all other descriptors ≥3 close-on-exec.", "FD") keepFd = null,
+			Option!(ulong, "Set the soft open file limit.", "N") openFileLimit = 0,
+			Option!(ulong, "Set the address space limit in bytes.", "N") addressSpaceLimit = 0,
+			Option!(ulong, "Set the CPU time limit in seconds.", "N") cpuTimeLimit = 0,
+			Option!(ulong, "Set the file size limit in bytes.", "N") fileSizeLimit = 0,
 			immutable(string)[] command = null)
 		{
-			import cydo.runtime.launch.sandbox_init : runSandboxInit;
-			runSandboxInit(execStatusFd, command, requireNonInitParent);
+			import cydo.runtime.launch.sandbox_init : SandboxInitOptions, runSandboxInit;
+
+			runSandboxInit(SandboxInitOptions(execStatusFd, requireNonInitParent, keepFd,
+				openFileLimit, addressSpaceLimit, cpuTimeLimit, fileSizeLimit), command);
 		}
 
 		@("Hold a memory scope populated until stdin closes (internal).")

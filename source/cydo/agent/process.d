@@ -231,10 +231,7 @@ enum ProcessPurpose
 /// Selects the framing mode for stdout of an AgentProcess.
 enum FramingMode { ndjson, contentLength, raw }
 
-struct ProcessResourceLimits
-{
-	ulong addressSpace, cpuSeconds, fileSize;
-}
+public import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits;
 
 /// Run one line handler, containing any fault and reporting it through
 /// `report` (which may be null). Lives outside AgentProcess so the
@@ -648,7 +645,7 @@ class AgentProcess
 				import core.sys.posix.fcntl : F_SETFD, fcntl;
 				import std.conv : to;
 				import std.exception : errnoEnforce;
-				import cydo.runtime.launch.sandbox_renderer : sandboxInitArgs;
+				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
 				memoryScopeSlice = launch.memoryScopeSlice;
 				advanceSetupPhase(phase, SetupPhase.execStatusPipe);
@@ -679,7 +676,7 @@ class AgentProcess
 						&& fcntl(writer, F_SETFD, 0) == 0
 						&& (infoWriter < 0 || fcntl(infoWriter, F_SETFD, 0) == 0);
 				};
-				auto args = wrapper ~ sandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent) ~ launch.command;
+				auto args = wrapper ~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent)) ~ launch.command;
 				label = setupLabel(args, logName);
 				initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits,
 					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0]);

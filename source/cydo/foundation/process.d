@@ -3,13 +3,25 @@ module cydo.foundation.process;
 import std.process : Config, Pid, ProcessPipes, Redirect, execute, pipeProcess, spawnProcess;
 import std.stdio : File, stderr, stdin, stdout;
 
-version (Posix)
+version (linux)
 {
 	import core.sys.posix.sys.resource : RLIMIT_NOFILE, getrlimit, rlimit, setrlimit;
 
-	// Written once at server startup, before any child can be spawned.
+	// Captured before server startup can raise the soft limit.
 	private __gshared rlimit inheritedOpenFileLimit;
 	private __gshared bool openFileLimitRaised;
+
+	shared static this()
+	{
+		import std.exception : errnoEnforce;
+
+		errnoEnforce(getrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0, "Read open file limit");
+	}
+
+	ulong inheritedOpenFileSoftLimit()
+	{
+		return inheritedOpenFileLimit.rlim_cur;
+	}
 
 	private bool restoreOpenFileLimit() nothrow @nogc @trusted
 	{
@@ -19,13 +31,12 @@ version (Posix)
 
 void raiseOpenFileLimit()
 {
-	version (Posix)
+	version (linux)
 	{
 		import std.exception : errnoEnforce;
 		import std.logger : infof;
 
 		assert(!openFileLimitRaised);
-		errnoEnforce(getrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0, "Read open file limit");
 		auto limit = inheritedOpenFileLimit;
 		limit.rlim_cur = limit.rlim_max;
 		errnoEnforce(setrlimit(RLIMIT_NOFILE, &limit) == 0, "Raise open file limit");
@@ -191,6 +202,7 @@ unittest
 	auto inheritedLimit = originalLimit;
 	inheritedLimit.rlim_cur = min(1024, originalLimit.rlim_max - 1);
 	errnoEnforce(setrlimit(RLIMIT_NOFILE, &inheritedLimit) == 0, "Lower test process open file limit");
+	inheritedOpenFileLimit = inheritedLimit;
 	openFileLimitRaised = false;
 	raiseOpenFileLimit();
 

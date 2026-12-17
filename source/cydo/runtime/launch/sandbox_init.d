@@ -11,25 +11,73 @@ import core.sys.linux.sys.prctl : PR_SET_PDEATHSIG, prctl;
 import core.sys.posix.fcntl : FD_CLOEXEC, F_SETFD, fcntl;
 import core.sys.posix.signal;
 import core.sys.posix.string : strnlen;
+import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE,
+	getrlimit, rlimit, setrlimit;
 import core.sys.posix.sys.wait : WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG,
 	WTERMSIG, waitpid;
 import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, getppid, write;
 import std.exception : enforce;
 import std.string : toStringz;
 
-void runSandboxInit(int execStatusFd, immutable(string)[] command, bool requireNonInitParent)
+struct SandboxInitOptions
 {
+	int execStatusFd = -1;
+	bool requireNonInitParent;
+	int[] keepFds;
+	ulong openFileLimit, addressSpaceLimit, cpuTimeLimit, fileSizeLimit;
+}
+
+private extern (C) long syscall(long, ...) nothrow @nogc;
+
+private void applyLimit(int resource, ulong value, const(char)* diagnostic)
+{
+	if (value == 0)
+		return;
+	auto limit = rlimit(value, value);
+	if (setrlimit(resource, &limit) != 0)
+		fail(diagnostic, 1);
+}
+
+void runSandboxInit(SandboxInitOptions options, immutable(string)[] command)
+{
+	auto execStatusFd = options.execStatusFd;
+	enforce(options.keepFds.length == 0 || execStatusFd == -1,
+		"Usage: --keep-fd and --exec-status-fd cannot be combined");
+	enforce(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
+	applyLimit(RLIMIT_AS, options.addressSpaceLimit, "sandbox-init: address-space-limit");
+	applyLimit(RLIMIT_CPU, options.cpuTimeLimit, "sandbox-init: cpu-time-limit");
+	applyLimit(RLIMIT_FSIZE, options.fileSizeLimit, "sandbox-init: file-size-limit");
+	if (options.openFileLimit != 0)
+	{
+		rlimit limit;
+		if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
+			fail("sandbox-init: get open-file-limit", 1);
+		limit.rlim_cur = options.openFileLimit;
+		if (setrlimit(RLIMIT_NOFILE, &limit) != 0)
+			fail("sandbox-init: set open-file-limit", 1);
+	}
+
+	if (options.keepFds.length != 0)
+	{
+		enum SYS_close_range = 436;
+		enum CLOSE_RANGE_CLOEXEC = 4;
+		if (syscall(SYS_close_range, 3u, uint.max, CLOSE_RANGE_CLOEXEC) != 0)
+			fail("sandbox-init: close_range", 1);
+		foreach (fd; options.keepFds)
+			if (fcntl(fd, F_SETFD, 0) < 0)
+				fail("sandbox-init: keep-fd", 1);
+	}
+
 	enforce(execStatusFd >= -1, "Invalid exec status fd");
 	if (execStatusFd >= 0 && fcntl(execStatusFd, F_SETFD, FD_CLOEXEC) < 0)
 		fail("sandbox-init: exec-status-fd", 1);
-	enforce(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
 	auto argv = new const(char)*[command.length + 1];
 	foreach (i, arg; command)
 		argv[i] = arg.toStringz;
 
 	if (getpid() != 1)
 		execCommand(argv, execStatusFd);
-	supervise(argv, execStatusFd, requireNonInitParent);
+	supervise(argv, execStatusFd, options.requireNonInitParent);
 }
 
 private void supervise(const(char)*[] argv, int execStatusFd, bool insertParent)
@@ -195,4 +243,13 @@ private void fail(const(char)* message, int status)
 {
 	perror(message);
 	_exit(status);
+}
+
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	assertThrown(runSandboxInit(SandboxInitOptions(3, false, [4]), ["true"]),
+		"Conflicting descriptor options must be rejected before exec");
 }

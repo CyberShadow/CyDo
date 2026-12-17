@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import resource
 import select
 import signal
 import stat
@@ -263,6 +264,88 @@ class SandboxInitTests(unittest.TestCase):
             _, stderr = process.communicate(timeout=HANG_TIMEOUT)
             self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
             self.assertIn(command.encode(), stderr)
+
+
+class SandboxInitOptionTests(unittest.TestCase):
+    def read_limits(self, *options):
+        # getrlimit reports both values in bytes, seconds, or descriptor counts.
+        command = (
+            "import json, resource; "
+            "print(json.dumps([resource.getrlimit(limit) for limit in "
+            "(resource.RLIMIT_AS, resource.RLIMIT_CPU, resource.RLIMIT_FSIZE, "
+            "resource.RLIMIT_NOFILE)]))"
+        )
+        with launch(CYDO, "sandbox-init", *options, "--", sys.executable, "-c", command) as process:
+            stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
+            self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+            return [tuple(limit) for limit in json.loads(stdout)]
+
+    def test_limit_options_apply_to_command(self):
+        address_space = 256 * 1024 * 1024
+        cpu_time = 30
+        file_size = 1024 * 1024
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        open_files = 63 if soft == 64 else 64
+        self.assertEqual(
+            self.read_limits(
+                "--address-space-limit", str(address_space),
+                "--cpu-time-limit", str(cpu_time),
+                "--file-size-limit", str(file_size),
+                "--open-file-limit", str(open_files),
+            ),
+            [(address_space, address_space), (cpu_time, cpu_time),
+             (file_size, file_size), (open_files, hard)],
+        )
+
+    def test_without_limit_options_command_inherits_parent_limits(self):
+        self.assertEqual(
+            self.read_limits(),
+            [resource.getrlimit(limit) for limit in (
+                resource.RLIMIT_AS, resource.RLIMIT_CPU, resource.RLIMIT_FSIZE,
+                resource.RLIMIT_NOFILE,
+            )],
+        )
+
+    def test_keep_fd_preserves_only_requested_extra_descriptor(self):
+        with ExitStack() as stack:
+            extra_fds = tuple(stack.enter_context(open("/dev/null", "rb")).fileno() for _ in range(3))
+            kept = extra_fds[1]
+            command = (
+                "import os, sys; "
+                "print(*(fd for fd in map(int, sys.argv[1:]) "
+                "if os.path.exists(f'/proc/self/fd/{fd}')))"
+            )
+            with launch(
+                CYDO, "sandbox-init", "--keep-fd", str(kept), "--",
+                sys.executable, "-c", command, *(str(fd) for fd in (0, 1, 2, *extra_fds)),
+                pass_fds=extra_fds,
+            ) as process:
+                stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
+                self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+                self.assertEqual(stdout.decode().split(), ["0", "1", "2", str(kept)])
+
+    def test_keep_fd_conflicts_with_exec_status_fd(self):
+        with open("/dev/null", "wb") as keep, open("/dev/null", "wb") as status, launch(
+            CYDO, "sandbox-init", "--keep-fd", str(keep.fileno()),
+            "--exec-status-fd", str(status.fileno()), "--",
+            sys.executable, "-c", "print('agent ran')", pass_fds=(keep.fileno(), status.fileno()),
+        ) as process:
+            stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
+            self.assertGreater(process.returncode, 0, stderr.decode(errors="replace"))
+            self.assertIn(b"--keep-fd", stderr)
+            self.assertIn(b"--exec-status-fd", stderr)
+            self.assertEqual(stdout, b"")
+
+    def test_closed_keep_fd_rejects_launch(self):
+        # Popen closes extra descriptors when pass_fds is empty.
+        with launch(
+            CYDO, "sandbox-init", "--keep-fd", "99", "--",
+            sys.executable, "-c", "print('agent ran')",
+        ) as process:
+            stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
+            self.assertEqual(process.returncode, 1, stderr.decode(errors="replace"))
+            self.assertIn(b"sandbox-init: keep-fd", stderr)
+            self.assertEqual(stdout, b"")
 
 
 class ExecStatusTests(unittest.TestCase):

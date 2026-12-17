@@ -95,7 +95,7 @@ string[] executableMountPaths(string executablePath)
 /// Append the inner command after the returned prefix.
 string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
 {
-	return buildWrapperPrefix(sandbox, workDir) ~ sandboxInitArgs(Nullable!int.init);
+	return buildWrapperPrefix(sandbox, workDir) ~ sandboxInitArgs(SandboxInitArgs.init);
 }
 
 /// Build the memory scope and sandbox wrappers for a per-process launch.
@@ -105,17 +105,38 @@ string[] buildWrapperPrefix(ref ResolvedSandbox sandbox, string workDir)
 	return scopePrefix ~ buildSandboxPrefix(sandbox, workDir, resolveNixCurrentSystem());
 }
 
-string[] sandboxInitArgs(Nullable!int execStatusFd, bool requireNonInitParent = false)
+struct ProcessResourceLimits
+{
+	ulong addressSpace, cpuSeconds, fileSize;
+}
+
+struct SandboxInitArgs
+{
+	Nullable!int execStatusFd;
+	bool requireNonInitParent;
+	int[] keepFds;
+	ProcessResourceLimits resourceLimits;
+}
+
+string[] sandboxInitArgs(SandboxInitArgs options)
 {
 	version (linux)
 	{
 		import std.conv : to;
 
 		string[] args = [cydoBinaryPath, "sandbox-init"];
-		if (!execStatusFd.isNull)
-			args ~= ["--exec-status-fd", execStatusFd.get.to!string];
-		if (requireNonInitParent)
+		if (!options.execStatusFd.isNull)
+			args ~= ["--exec-status-fd", options.execStatusFd.get.to!string];
+		if (options.requireNonInitParent)
 			args ~= "--require-non-init-parent";
+		foreach (fd; options.keepFds)
+			args ~= ["--keep-fd", fd.to!string];
+		if (options.resourceLimits.addressSpace)
+			args ~= ["--address-space-limit", options.resourceLimits.addressSpace.to!string];
+		if (options.resourceLimits.cpuSeconds)
+			args ~= ["--cpu-time-limit", options.resourceLimits.cpuSeconds.to!string];
+		if (options.resourceLimits.fileSize)
+			args ~= ["--file-size-limit", options.resourceLimits.fileSize.to!string];
 		return args ~ "--";
 	}
 	else
@@ -374,7 +395,7 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	auto scopePrefix = buildScopePrefix(launch.sandbox);
 	auto sandboxWrapper = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem(),
 		prefixTempDir.length ? prefixTempDir : tempDir());
-	auto initArgs = sandboxInitArgs(Nullable!int.init);
+	auto initArgs = sandboxInitArgs(SandboxInitArgs.init);
 	launch.wrapperPrefix = scopePrefix ~ sandboxWrapper;
 	if (launch.sandbox.useBwrap)
 		launch.bwrapIndex = scopePrefix.length;
