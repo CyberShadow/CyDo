@@ -174,7 +174,7 @@ class App
 	package(cydo.server) TaskTypeSubscriptions taskTypeSubscriptions;
 	package(cydo.server) HistoryOperationsPublisher historyOperationsPublisher;
 	private RouteSubmissions routeSubmissions;
-	package(cydo.server) TaskData[int] tasks;
+	package(cydo.server) TaskTable tasks;
 	package(cydo.server) Persistence persistence;
 	package(cydo.server) TaskLifecycle taskLifecycle;
 	package(cydo.server) RuntimeState runtimeState;
@@ -1267,23 +1267,23 @@ class App
 		foreach (row; persistence.loadTasks())
 		{
 			auto td = loadedTask(row, imageMetadata.get(row.tid, null));
-			persistence.normalizeUnacceptedDraft(row.tid, td.firstSubmissionAccepted, td.status, td.agentSessionId);
-			td.outbox = outboxItems.get(row.tid, null);
+			auto status = td.status;
+			auto sessionId = td.agentSessionId;
+			persistence.normalizeUnacceptedDraft(row.tid, td.firstSubmissionAccepted, status, sessionId);
+			td.status = status;
+			td.agentSessionId = sessionId;
+			td.mutateOutbox((ref queued, ref sending) { queued = outboxItems.get(row.tid, null); });
 			if (!td.resource.isVirtual)
 				configureHistoryDriver(td);
 			auto rowTid = row.tid;
 			tasks[rowTid] = move(td);
-			tasks[rowTid].processQueue = new TaskProcessQueue(
+			tasks[rowTid].installProcessQueue(new TaskProcessQueue(
 				makeProcessQueueSF(rowTid),
 				ProcessState.Dead,
-			);
+			));
 
-			// Snapshot the JSONL byte size as the deferred-load watermark so that
-			// live events arriving during resume are buffered rather than blocked
-			// on a synchronous JSONL parse. Watermark.none() only for tasks with
-			// no saved conversation; tasks with an agentSessionId stay deferred
-			// so that ensureHistoryLoaded can run the full load path (including
-			// orphan error synthesis for unconfigured agent types).
+			// The JSONL byte size lets live events buffer during resume.
+			// Saved sessions defer parsing and orphan diagnostics to ensureHistoryLoaded.
 			{
 				auto td2 = &tasks[rowTid];
 				Watermark wm;
@@ -2778,7 +2778,7 @@ class App
 			Watermark watermark;
 		}
 
-		TaskData[int] stagedTasks;
+		TaskTable stagedTasks;
 		ImportableScanRecord[int] stagedRecords;
 		KeptImportable[] kept;
 		int[] created;
@@ -2818,10 +2818,10 @@ class App
 			td.lastActive = spec.lastActive;
 			configureHistoryDriver(td);
 			td.history.reset(historyWatermark(access));
-			td.processQueue = new TaskProcessQueue(
+			td.installProcessQueue(new TaskProcessQueue(
 				makeProcessQueueSF(tid),
 				ProcessState.Dead,
-			);
+			));
 			stagedTasks[tid] = move(td);
 			stagedRecords[tid] = spec.scanRecord;
 			created ~= tid;
@@ -2939,10 +2939,10 @@ class App
 		if (draft.length)
 			td.updateComposer(draft, draftSite);
 		tasks[tid] = move(td);
-		tasks[tid].processQueue = new TaskProcessQueue(
+		tasks[tid].installProcessQueue(new TaskProcessQueue(
 			makeProcessQueueSF(tid),
 			ProcessState.Dead,
-		);
+		));
 	}
 
 	package(cydo.server) TaskData* lookupTask(int tid)
@@ -3540,7 +3540,7 @@ class App
 		}
 		version (linux)
 			if (result.pauseUnavailableReasonChanged)
-				foreach (tid; tasks.byKey)
+				foreach (tid, ref task; tasks)
 					if (taskSessionRunner.sessionForTask(tid) !is null)
 						schedulePauseAvailability(tid);
 		if (result.authLifetimeChanged)
@@ -3725,7 +3725,7 @@ class App
 		{
 			const tid = task.tid;
 			task.history.onHistoryReset = () => taskWaitingPublisher(tid, true);
-			task.turns.onIdleWaitChanged = () => taskWaitingPublisher(tid, false);
+			task.observeIdleWaitChanges(() => taskWaitingPublisher(tid, false));
 		}
 	}
 

@@ -196,7 +196,7 @@ final class ConditionWaits
 			spec.intervalSeconds, spec.timeoutSeconds, started);
 		host.applyTransition(tid, [TaskStatus.active, TaskStatus.alive], TaskStatus.sleeping,
 			TaskNotificationChange.preserve);
-		task.conditionWait = ConditionWaitState(spec, started);
+		task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(spec, started));
 		schedule(tid);
 		host.pump(tid);
 	}
@@ -214,11 +214,11 @@ final class ConditionWaits
 				host.applyTransition(row.tid, [TaskStatus.active, TaskStatus.alive],
 					TaskStatus.sleeping, TaskNotificationChange.preserve);
 			}
-			task.conditionWait = ConditionWaitState(
+			task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(
 				ConditionWaitSpec(row.description, row.command, row.intervalSeconds, row.timeoutSeconds),
 				row.startedAt, row.lastCheckAt, Nullable!long.init, false, row.checkCount,
 				row.consecutiveErrors, row.lastCheckJson.length == 0 ? Nullable!ConditionCheck.init
-					: Nullable!ConditionCheck(jsonParse!ConditionCheck(row.lastCheckJson)));
+					: Nullable!ConditionCheck(jsonParse!ConditionCheck(row.lastCheckJson))));
 		}
 		foreach (tid; host.snapshotTaskIds())
 		{
@@ -234,15 +234,16 @@ final class ConditionWaits
 		if (task.status != TaskStatus.sleeping || task.paused || tid in probes
 			|| waking(tid) || host.shuttingDown())
 			return;
-		auto state = &task.conditionWait.get();
+		ConditionWaitState state = task.conditionWait.get();
 		auto current = now();
 		auto interval = state.spec.intervalSeconds * 1000;
 		auto next = max(current, state.lastCheckAt.isNull ? state.startedAt + interval
 			: state.lastCheckAt.get + interval);
 		if (startupJitter)
 			next += this.startupJitter(min(interval, 60_000));
-		next = min(next, deadline(*state));
+		next = min(next, deadline(state));
 		state.nextCheckAt = next;
+		task.conditionWait = Nullable!ConditionWaitState(state);
 		assert(tid !in timers);
 		timers[tid] = setTimeout({
 			timers.remove(tid);
@@ -279,8 +280,10 @@ final class ConditionWaits
 		auto task = host.getTask(tid);
 		if (!task.conditionWait.isNull)
 		{
-			task.conditionWait.get.nextCheckAt.nullify();
-			task.conditionWait.get.checking = false;
+			ConditionWaitState state = task.conditionWait.get();
+			state.nextCheckAt.nullify();
+			state.checking = false;
+			task.conditionWait = Nullable!ConditionWaitState(state);
 		}
 	}
 
@@ -293,7 +296,7 @@ final class ConditionWaits
 	{
 		wakes_.remove(tid);
 		suspend(tid);
-		host.getTask(tid).conditionWait.nullify();
+		host.getTask(tid).conditionWait = Nullable!ConditionWaitState.init;
 	}
 
 	void shutdown()
@@ -320,8 +323,9 @@ final class ConditionWaits
 
 	private void runCheck(int tid)
 	{
-		auto state = &host.getTask(tid).conditionWait.get();
-		auto remaining = deadline(*state) - now();
+		auto task = host.getTask(tid);
+		ConditionWaitState state = task.conditionWait.get();
+		auto remaining = deadline(state) - now();
 		if (remaining <= 0)
 		{
 			finishWait(tid, "timeout");
@@ -329,11 +333,12 @@ final class ConditionWaits
 		}
 		state.nextCheckAt.nullify();
 		state.checking = true;
+		task.conditionWait = Nullable!ConditionWaitState(state);
 		auto timeout = host.currentConfig().wait_until.checkTimeout();
 		ConditionProbe probe;
 		try
 			probe = startProbe(tid, state.spec.command, timeout,
-				(ProbeResult result) => recordCheck(tid, result.check), deadline(*state));
+				(ProbeResult result) => recordCheck(tid, result.check), deadline(state));
 		catch (Exception e)
 		{
 			recordCheck(tid, ConditionCheck(outcome: ConditionCheckOutcome.error,
@@ -351,10 +356,11 @@ final class ConditionWaits
 	private void recordCheck(int tid, ConditionCheck check)
 	{
 		auto task = host.getTask(tid);
-		auto state = &task.conditionWait.get();
+		ConditionWaitState state = task.conditionWait.get();
 		state.checking = false;
-		if (check.outcome != ConditionCheckOutcome.met && now() >= deadline(*state))
+		if (check.outcome != ConditionCheckOutcome.met && now() >= deadline(state))
 		{
+			task.conditionWait = Nullable!ConditionWaitState(state);
 			finishWait(tid, "timeout");
 			return;
 		}
@@ -363,6 +369,7 @@ final class ConditionWaits
 		++state.checkCount;
 		state.consecutiveErrors = check.outcome == ConditionCheckOutcome.error
 			? state.consecutiveErrors + 1 : 0;
+		task.conditionWait = Nullable!ConditionWaitState(state);
 		host.persistence.recordConditionCheck(tid, check.finished_at, state.checkCount,
 			state.consecutiveErrors, toJson(check));
 		if (check.outcome == ConditionCheckOutcome.met)
@@ -588,7 +595,7 @@ unittest
 	assertThrown!Exception(f.waits.restore());
 	f.task.status = TaskStatus.sleeping;
 	f.persistence.setStatus(f.tid, "completed");
-	f.task.conditionWait.nullify();
+	f.task.conditionWait = Nullable!ConditionWaitState.init;
 	assertThrown!Exception(f.waits.restore());
 }
 
@@ -799,7 +806,7 @@ unittest
 	assert(f.persistence.loadConditionWaits()[0] == before);
 	assert(f.waits.timers.length == 0);
 
-	f.task.conditionWait.nullify();
+	f.task.conditionWait = Nullable!ConditionWaitState.init;
 	auto restored = new ConditionWaits(f.waits.host, (long) => 0);
 	restored.restore();
 	assert(!restored.waking(f.tid) && f.task.status == TaskStatus.sleeping);

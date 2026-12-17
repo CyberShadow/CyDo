@@ -15,7 +15,7 @@ import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolation
 import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt, TypeInfoEntry;
 import cydo.protocol.references : ReferenceIndex;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.domain.tasks.model : TaskData, parseRawTaskEnvelope, stdTimeToUnixMillis;
+import cydo.domain.tasks.model : TaskData, TaskTable, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
@@ -109,7 +109,7 @@ Persistence.TaskRow[] collectTaskTree(ref Persistence persistence, int[] rootTid
 /// Serialize task metadata and event history as the export JSON blob.
 /// Format: {"tasks": [...], "events": {"<tid>": [TaskEventSeqEnvelope, ...]}, "typeInfo": [...]}
 string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
-	TaskData[int]* allTasks, RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
+	TaskTable* allTasks, RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
 {
 	import std.format : format;
 
@@ -320,7 +320,7 @@ unittest // Export locates history in the profile inherited by a task's environm
 	write(buildPath(projects, sessionId ~ ".jsonl"),
 		`{"type":"user","uuid":"message","message":{"role":"user","content":"from inherited profile"}}` ~ "\n");
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "", root);
 	auto row = Persistence.TaskRow(tid: 1, agentName: "claude", agentSessionId: sessionId,
 		overrides: `{"isolate_environment":false}`);

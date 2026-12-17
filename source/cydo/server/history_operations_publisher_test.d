@@ -8,7 +8,7 @@ import cydo.foundation.json : jsonParse;
 
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.agent.drivers.codex : CodexAgent;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.testing : drainNextTicks;
 import cydo.foundation.testing.websocket : TestWebSocket;
 import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskStatus;
@@ -23,7 +23,7 @@ private final class Fixture
 	ClientHub hub;
 	TestWebSocket ws;
 	HistoryOperationsPublisher publisher;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	size_t resolutions;
 	bool shuttingDown;
 

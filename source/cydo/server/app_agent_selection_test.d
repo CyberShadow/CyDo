@@ -282,7 +282,11 @@ unittest
 	fixture.task.status = TaskStatus.pending;
 	fixture.task.agentSessionId = null;
 	fixture.task.firstSubmissionAccepted = false;
-	fixture.task.overrides.effort = "high";
+	{
+		TaskOverrides updatedOverrides = fixture.task.overrides;
+		updatedOverrides.effort = "high";
+		fixture.task.overrides = updatedOverrides;
+	}
 	fixture.app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
 	fixture.app.runtimeState.testConfig.agents["test"].driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
 	fixture.app.runtimeState.testAgentsByName["test"] = new TestCopilotPromptAgent;
@@ -431,10 +435,10 @@ unittest
 		taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
 	));
 	size_t launches;
-	task.processQueue = new TaskProcessQueue((ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 		launches++;
 		return resolve(state);
-	}, ProcessState.Dead);
+	}, ProcessState.Dead));
 
 	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -470,7 +474,7 @@ unittest
 
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	auto peer = new FakePi(SessionConfig.init, buildPath(scratch.path, "fresh.jsonl"));
 	runner.installControllableSession(tid, peer.session, agent,
 		NativeHistoryProfile(AgentDriver.pi, scratch.path), null);
@@ -499,7 +503,7 @@ unittest
 			TaskSessionRunnerHost(publishTaskSnapshot: &app.taskList.broadcastTaskUpdate));
 		app.taskSessionRunner = runner;
 		auto stopped = new Promise!ProcessState;
-		task.processQueue = new TaskProcessQueue((ProcessState) => stopped, ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue((ProcessState) => stopped, ProcessState.Alive));
 
 		app.taskList.broadcastTaskUpdate(tid);
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.input_state == "ready");
@@ -651,7 +655,7 @@ unittest
 	{
 		write(overridePath, malformed);
 		task.status = TaskStatus.active;
-		auto claim = task.turns.claim(TurnPurpose.mainWork);
+		auto claim = task.claimTurn(TurnPurpose.mainWork);
 		auto before = messages.length;
 		bool settled;
 		app.sendMemoryKillResume(tid, session, claim, MemoryKillNotice(MemoryKill(MemoryKiller.oomd), "", 1))
@@ -681,7 +685,7 @@ unittest
 
 	foreach (index, source; [MessageSource.harness, MessageSource.user, MessageSource.user])
 	{
-		auto claim = task.turns.claim(TurnPurpose.mainWork);
+		auto claim = task.claimTurn(TurnPurpose.mainWork);
 		app.sendTaskMessage(tid, fixture.session, claim, [ContentBlock("text", "follow-up")],
 			null, null, null, source: source).then((SubmissionOutcome outcome) {
 			app.taskSessionRunner.settleClaim(tid, claim, outcome);
@@ -693,7 +697,7 @@ unittest
 			fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
 		drainNextTicks();
 		assert(task.memoryKillResumes == (index == 2 ? 0 : 3));
-		task.turns.closeTurnForTest();
+		task.closeTurnForTest();
 	}
 }
 
@@ -899,13 +903,21 @@ YAML");
 	assert(task.taskType == "empty_intersection" && task.entryPoint == "empty_intersection");
 	assert(app.persistence.loadTasks()[0].taskType == "empty_intersection");
 
-	task.overrides.effort = "high";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.effort = "high";
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
 	request = WsMessage(type: "set_entry_point", tid: task.tid, entry_point: "no_effort",
 		correlation_id: "redefault-and-drop-effort");
 	app.runtimeState.testConfig.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	task.overrides.prompt_template = "Stored prompt";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template = "Stored prompt";
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	auto refused = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
@@ -914,7 +926,11 @@ YAML");
 	assert(task.agentName == "test" && task.entryPoint == "empty_intersection");
 	assert(task.overrides.prompt_template.get == "Stored prompt");
 
-	task.overrides.prompt_template.nullify();
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template.nullify();
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -1002,14 +1018,22 @@ YAML");
 	checkSelection(select("empty_default"), null, null, "resolved to ''", "agent");
 	checkSelection(select(""), null, null, "Unknown entry point", "entry_point");
 
-	task.overrides.isolate_environment = false;
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.isolate_environment = false;
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select("empty_intersection", "test"), "test", "high", publishes: false);
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
 	checkSelection(select("empty_intersection", "test"), null, null, "cannot use agent", "agent");
 
 	checkSelection(select("no_effort"), null, null, "sandbox.allow_privileged_task_overrides", "isolate_environment");
-	task.overrides.isolate_environment.nullify();
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.isolate_environment.nullify();
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select("empty_intersection", null, reset.selection_overrides), "test", null);
 	checkSelection(select("no_effort"), "copilot", null, noticePart: "Agent switched to copilot");
@@ -1083,7 +1107,11 @@ YAML");
 	auto limitedType = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_intersection"));
 	limitedType.allowed_agents = SetInfo!(string[])(["test", "limited"], true);
 	app.taskTypeCatalog.installTaskTypeForTest(project, limitedType);
-	task.overrides.system_prompt_template = "Stored system prompt";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.system_prompt_template = "Stored system prompt";
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select(null, "limited"), null, null, "sandbox.allow_privileged_task_overrides", "system_prompt_template");
 	task.status = TaskStatus.completed;
@@ -1219,7 +1247,11 @@ EOS");
 	task.workspace = "local";
 	task.taskType = "worker";
 	task.entryPoint = "start";
-	task.overrides.effort = "high";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.effort = "high";
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setAgentName(fixture.tid, task.agentName);
 	app.persistence.setTaskType(fixture.tid, task.taskType);
 	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
@@ -1258,7 +1290,7 @@ EOS");
 	task.entryPoint = "other";
 	app.persistence.setTaskType(fixture.tid, task.taskType);
 	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
-	auto replacement = task.overrides;
+	TaskOverrides replacement = task.overrides;
 	replacement.read_only = true;
 	expectModelRejection(WsMessage(type: "set_task_overrides", overrides: replacement));
 	assert(task.overrides.read_only.isNull);
@@ -1437,7 +1469,11 @@ EOS");
 
 	fixture.task.agentSessionId = null;
 	fixture.task.status = TaskStatus.pending;
-	fixture.task.overrides.model_class = "invalid-for-target";
+	{
+		TaskOverrides updatedOverrides = fixture.task.overrides;
+		updatedOverrides.model_class = "invalid-for-target";
+		fixture.task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
 	fixture.base.socket.sent = null;
 	auto agentChange = fixture.changeAgent("pool");
@@ -1591,7 +1627,11 @@ unittest
 	fixture.task.agentName = "pool";
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 	fixture.task.agentSessionId = null;
-	fixture.task.launch.nativeHistoryProfile.root = fixture.profileRoot;
+	{
+		auto updatedLaunch = fixture.task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = fixture.profileRoot;
+		fixture.task.installLaunch(updatedLaunch);
+	}
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 }
 
@@ -1698,7 +1738,11 @@ unittest
 	task.agentName = "test";
 	task.status = TaskStatus.active;
 	task.firstSubmissionAccepted = false;
-	task.launch.nativeHistoryProfile.root = scratch.path;
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = scratch.path;
+		task.installLaunch(updatedLaunch);
+	}
 
 	auto first = testSealDraft(app, fixture.tid, "hold the first receipt",
 		"00000000-0000-4000-8000-000000000079");
@@ -1820,7 +1864,7 @@ unittest
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto path = app.resolveTaskHistory(tid).requireAccess().path;
-		auto history = &app.tasks[tid].history;
+		auto history = &app.tasks[tid].history();
 		auto tracker = &app.jsonlTracker;
 		app.historyPipeline.ensureHistoryLoaded(tid);
 		string[] notifications;
@@ -1913,7 +1957,7 @@ unittest
 		auto task = &app.tasks[tid];
 		task.history.reset(Watermark.none());
 		auto before = ClaudeCodeAgent.historyRowClassifications;
-		app.sendPreparedTaskMessage(tid, fixture.session, task.turns.claim(TurnPurpose.mainWork),
+		app.sendPreparedTaskMessage(tid, fixture.session, task.claimTurn(TurnPurpose.mainWork),
 			[ContentBlock("text", "Internal follow-up")]).ignoreResult();
 		drainNextTicks();
 
@@ -2209,8 +2253,16 @@ unittest
 	ownerTask.agentName = "test";
 	ownerTask.workspace = "";
 	ownerTask.agentSessionId = "owner";
-	ownerTask.overrides.model_class = "large";
-	ownerTask.overrides.effort = "high";
+	{
+		TaskOverrides updatedOverrides = ownerTask.overrides;
+		updatedOverrides.model_class = "large";
+		ownerTask.overrides = updatedOverrides;
+	}
+	{
+		TaskOverrides updatedOverrides = ownerTask.overrides;
+		updatedOverrides.effort = "high";
+		ownerTask.overrides = updatedOverrides;
+	}
 	const ownerOverrides = toJson(ownerTask.overrides);
 	app.persistence.setOverrides(owner, ownerOverrides);
 	app.runtimeState.testAgentsByName["test"] = f.agent;
@@ -2725,7 +2777,7 @@ unittest
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
 	auto runner = app.taskSessionRunner;
-	runner.sessions_.remove(tid);
+	runner.unmapTestSession(tid);
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig("local", scratch.path)];
 	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
 	app.runtimeState.testConfig.sandbox = SandboxConfig(
@@ -2933,7 +2985,11 @@ unittest
 		if (change == Alias.worktreeConflict)
 		{
 			task.worktreeTid = tid;
-			task.overrides.read_only = false;
+			{
+				TaskOverrides updatedOverrides = task.overrides;
+				updatedOverrides.read_only = false;
+				task.overrides = updatedOverrides;
+			}
 		}
 		if (change == Alias.workspaceIneligible)
 			app.runtimeState.testConfig.workspaces[0].root = scratch.sub("new-root");
@@ -3078,7 +3134,7 @@ unittest
 			getTask: &app.lookupTask,
 			historyOwner: &runner.historyOwner,
 			ensureHistoryLoaded: (int id) {
-				auto history = &app.tasks[id].history;
+				auto history = &app.tasks[id].history();
 				history.reset(watermarkFromPath(access.path));
 				history.load((ulong) => LoadedHistory.init);
 			},

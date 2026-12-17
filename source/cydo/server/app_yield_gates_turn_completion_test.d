@@ -358,7 +358,7 @@ unittest
 		auto error = new Exception("injected submission failure");
 		SubmissionOutcome[] outcomes;
 		Exception[] failures;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, fixture.session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "prompt")])
+		fixture.app.sendPreparedTaskMessage(fixture.tid, fixture.session, fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "prompt")])
 			.then((SubmissionOutcome outcome) { outcomes ~= outcome; },
 				(Exception e) { failures ~= e; }).ignoreResult();
 		assert(td.nativeSubmissionCount == 1);
@@ -448,11 +448,11 @@ unittest
 				auto parent = app.persistence.createTask();
 				app.tasks[parent] = TaskData(parent, "local", root);
 				app.tasks[parent].status = TaskStatus.active;
-				app.tasks[parent].turns.observeTurn();
+				app.tasks[parent].observeTurn();
 				td.parentTid = parent;
 				td.relationType = "subtask";
 				td.resultText = "main report";
-				td.turns.yield();
+				td.yieldTurn();
 				app.persistence.setYieldedOutcome(child, td.resultText);
 				app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
@@ -888,7 +888,7 @@ unittest
 		write(roleFile, role);
 		if (unexpected)
 			app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-				workspaces: () => app.config.workspaces,
+				workspaces: () => app.runtimeState.testConfig.workspaces,
 				taskDirTemplate: delegate PromptTemplate() { throw new Exception(reason); },
 				entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			));
@@ -917,11 +917,11 @@ unittest
 		{
 			td.status = TaskStatus.completed;
 			app.persistence.setStatus(tid, "completed");
-			td.processQueue = new TaskProcessQueue((ProcessState state) {
+			td.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 				if (state == ProcessState.Dead)
 					stops++;
 				return resolve(state);
-			}, ProcessState.Alive);
+			}, ProcessState.Alive));
 			assert(td.turns.quiescent && app.taskAlive(tid));
 		}
 
@@ -1280,7 +1280,7 @@ unittest
 			"native-subagent", "Child", "completed", 0, 0,
 			kind == TaskResourceKind.claude_subagent ? "tool-child" : null);
 		auto task = loadedResource(tid, owner, "child");
-		task.resource.kind = kind;
+		task.resource = typeof(task.resource)(kind, task.resource.id);
 		app.tasks[tid] = move(task);
 	}
 	app.taskResources.indexLoaded();
@@ -1529,7 +1529,7 @@ unittest
 	lifecycle.addTask(tid, TaskStatus.active, "", false);
 	app.taskSessionRunner = lifecycle.runner;
 	auto queue = lifecycle.tasks[tid].processQueue;
-	app.tasks[tid].processQueue = queue;
+	app.tasks[tid].installProcessQueue(queue);
 
 	Tuple!(int, string)[] errors;
 	int[] plans;
@@ -1635,7 +1635,7 @@ unittest
 	auto processQueue = new TaskProcessQueue(
 		delegate Promise!ProcessState(ProcessState) { assert(0, "Resource archive changed the owner's process goal"); },
 		ProcessState.Alive);
-	app.tasks[owner].processQueue = processQueue;
+	app.tasks[owner].installProcessQueue(processQueue);
 	app.archiveManager.handleSetArchived(null, owner, true);
 	drainNextTicks();
 	assert(errors == [tuple(owner, format!"Cannot archive: task %d is still running"(owner))]);
@@ -2186,7 +2186,7 @@ unittest
 	));
 	auto tid = app.persistence.createTask();
 	auto task = loadedResource(tid, owner, "before-undo");
-	task.resource.kind = TaskResourceKind.claude_subagent;
+	task.resource = typeof(task.resource)(TaskResourceKind.claude_subagent, task.resource.id);
 	task.agentName = "claude";
 	app.taskResources.testIndex[owner] = [task.resource: tid];
 	app.tasks[tid] = move(task);
@@ -2832,7 +2832,7 @@ unittest
 			app.historyPipeline.resolveResource(tid, invalidate: true);
 			app.taskResources.routeMirrorRows(owner, discovery.resource, [prefix]);
 			request(2);
-			auto history = &app.tasks[tid].history;
+			auto history = &app.tasks[tid].history();
 			@JSONPartial static struct DiagnosticProbe { string type; string subject; }
 			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) (*history)[1].toGC()));
 			assert(diagnostic.type == "cydo/task_diagnostic");
@@ -2857,7 +2857,7 @@ unittest
 			assert(app.tasks[tid].history.length == 2);
 			foreach (target, index; [owner: ownerHistory, tid: cast(size_t) 1])
 			{
-				auto history = &app.tasks[target].history;
+				auto history = &app.tasks[target].history();
 				@JSONPartial static struct DiagnosticProbe { string type; string subject; string body; }
 				auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) (*history)[index].toGC()));
 				assert(diagnostic.type == "cydo/task_diagnostic");
@@ -3202,7 +3202,11 @@ unittest
 	app.runtimeState.testConfig.sandbox.env["HOME"] = root;
 	app.runtimeState.testConfig.agents[owner.agentName] = app.runtimeState.testConfig.agents["claude"];
 	app.runtimeState.testConfig.agents[owner.agentName].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
-	owner.overrides.effort = "high";
+	{
+		TaskOverrides updatedOverrides = owner.overrides;
+		updatedOverrides.effort = "high";
+		owner.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(owner.tid, toJson(owner.overrides));
 	auto access = app.resolveTaskHistory(owner.tid).requireAccess();
 	owner.history.reset(watermarkFromPath(access.path));
@@ -3630,7 +3634,7 @@ unittest
 		TaskHistoryResolution.access(HistoryAccess.driverServed(agent, profile, "owner-thread"));
 	auto resource = TaskResource(TaskResourceKind.codex_thread, "orphan");
 	auto discovery = ResourceDiscovery(resource, "missing-parent", "Orphan");
-	auto history = &app.tasks[owner].history;
+	auto history = &app.tasks[owner].history();
 	auto initialLength = history.length;
 	assert(app.taskResources.discover(owner, [discovery], ResourceDiscoveryOrigin.live).length == 0);
 	assert(agent.scans == 0);
@@ -3879,8 +3883,8 @@ unittest
 		configureControllableSessionHost(host, agent);
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		app.tasks[root].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(root), ProcessState.Alive);
-		app.tasks[child].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(child));
+		app.tasks[root].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(root), ProcessState.Alive));
+		app.tasks[child].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(child)));
 		runner.installControllableSession(root, session, agent, NativeHistoryProfile(agent.driver, scratch.path), "");
 		app.tasks[root].paused = session.held = frozen;
 
@@ -3965,7 +3969,7 @@ unittest
 		host.openToolCalls = &app.openToolCalls;
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		member.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		member.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 		auto session = new DispatchSession;
 		session.refuseKill = subtree;
 		runner.installControllableSession(tid, session, agent, NativeHistoryProfile(agent.driver, ""), "");

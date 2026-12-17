@@ -1,5 +1,6 @@
 module cydo.workflow.workspace.worktree_allocator;
 
+
 version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv, TestDir;
@@ -16,7 +17,7 @@ import cydo.foundation.process : executeDetached;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 
 import cydo.domain.task_types.definition : TaskTypeDef, WorktreeMode, computeReachesRequiredWorktree;
-import cydo.domain.tasks.model : TaskData, worktreePathForTaskDir;
+import cydo.domain.tasks.model : TaskData, TaskTable, worktreePathForTaskDir;
 import cydo.workflow.workspace.worktree : addWorktree;
 import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
@@ -240,7 +241,7 @@ private:
 
 version(unittest)
 {
-	private int findRootTid(TaskData[int] tasks, int tid)
+	private int findRootTid(ref TaskTable tasks, int tid)
 	{
 		int current = tid;
 		while (true)
@@ -267,7 +268,7 @@ version(unittest)
 		return repoDir;
 	}
 
-	private TaskData* getTaskFromMap(TaskData[int]* tasks, int tid)
+	private TaskData* getTaskFromMap(TaskTable* tasks, int tid)
 	{
 		auto td = tid in *tasks;
 		return td is null ? null : &(*tasks)[tid];
@@ -281,7 +282,7 @@ version (unittest) private void testRequiredRootWorktree(scope ref const(ScopedE
 	import std.string : strip;
 	import std.path : buildPath;
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	int[int] persisted;
 
 	auto repoDirScratch = TestDir("wa");
@@ -392,7 +393,7 @@ version (unittest) private final class WorktreeAllocatorFixture
 
 	string repo;
 	TreeTurns turns;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	int[] persistedOwners;
 	WorktreeAllocator allocator;
 

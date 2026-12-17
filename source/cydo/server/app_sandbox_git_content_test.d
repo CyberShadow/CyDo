@@ -199,9 +199,17 @@ unittest // Live-file lookup reads through the task's existing launch.
 	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", tmp);
 	auto task = &app.tasks[tid];
-	task.launch.nativeHistoryProfile.root = buildPath(tmp, "live-profile");
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = buildPath(tmp, "live-profile");
+		task.installLaunch(updatedLaunch);
+	}
 	// The runner supplies the test executable as $2. Forward the CLI arguments.
-	task.launch.sandboxPrefix = ["/bin/sh", "-c", `exec "$1" "$3" "$4" "$5"`, "cydo", cli];
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `exec "$1" "$3" "$4" "$5"`, "cydo", cli];
+		task.installLaunch(updatedLaunch);
+	}
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
 			assert(id == tid);
@@ -258,7 +266,11 @@ unittest // Live-file lookup reads through the task's existing launch.
 
 	void injectSandboxOutput(string output)
 	{
-		task.launch.sandboxPrefix = ["/bin/sh", "-c", `printf '%s' "$1"`, "cydo", output];
+		{
+			auto updatedLaunch = task.copyLaunch();
+			updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `printf '%s' "$1"`, "cydo", output];
+			task.installLaunch(updatedLaunch);
+		}
 	}
 	injectSandboxOutput("file\ncontrol");
 	auto controlResult = lookup(markdown);
@@ -335,7 +347,11 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
-	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+		task.installLaunch(updatedLaunch);
+	}
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
 			assert(id == tid);
@@ -357,9 +373,11 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	void useGitPath(string path)
 	{
 		// Skip the runner's executable and invoke the freshly built test binary.
-		task.launch.sandboxPrefix = ["/bin/sh", "-c",
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
 			`export PATH="$2" GIT_DIR="$3" GIT_CONFIG_PARAMETERS="$4" HOME="$5"; cli="$1"; shift 6; exec "$cli" "$@"`,
 			"cydo", cli, path, buildPath(other.repo, ".git"), "'core.fsmonitor'='" ~ helper ~ "'", fixture.root];
+		task.installLaunch(updatedLaunch);
 	}
 
 	SandboxReadResult lookup(bool file)

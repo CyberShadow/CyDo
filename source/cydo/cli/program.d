@@ -841,7 +841,7 @@ static:
 		// Export task data as JSON
 		auto config = loadRuntimeConfig(configDir);
 		auto allRows = persistence.loadTasks();
-		TaskData[int] allTasks;
+		TaskTable allTasks;
 		foreach (ref row; allRows)
 		{
 			auto task = TaskData(row.tid, row.workspace, row.projectPath);

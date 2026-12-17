@@ -58,7 +58,7 @@ unittest
 	{
 		auto task = TaskData(tid, "test-workspace", scratch.path);
 		task.createdAt = 100 + cast(long) i;
-		tasks[i] = move(task);
+		move(task, tasks[i]);
 	}
 	tasks[$ - 1].lastActive = 500;
 
@@ -110,7 +110,7 @@ unittest
 	{
 		auto task = TaskData(cast(int) (i + 1), "test-workspace", "/repo");
 		task.resource = res;
-		tasks[i] = move(task);
+		move(task, tasks[i]);
 	}
 
 	bool persisted;

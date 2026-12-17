@@ -93,8 +93,8 @@ unittest
 	{
 		auto f = new TurnCompletionFixture;
 		f.task.resultText = testCase.result;
-		f.task.turns.observeTurn();
-		f.task.turns.turnResult(TurnResult(testCase.failed ? "agent failure" : ""), testCase.interrupted);
+		f.task.observeTurn();
+		f.task.recordTurnResult(TurnResult(testCase.failed ? "agent failure" : ""), testCase.interrupted);
 		f.complete();
 
 		assert(f.task.notificationBody == testCase.expected, f.task.notificationBody);

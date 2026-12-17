@@ -1,5 +1,6 @@
 module cydo.workflow.tools.tool_dispatch_test;
 
+import cydo.domain.tasks.model : TaskTable;
 version (unittest):
 
 import cydo.foundation.json : JSONFragment;
@@ -42,7 +43,7 @@ private final class InterruptTestRunner : TaskSessionRunner
 
 private final class DispatchFixture
 {
-	TaskData[int] tasks;
+	TaskTable tasks;
 	LiveToolCalls calls;
 	WorkflowToolsBackend backend;
 	InterruptTestRunner runner;

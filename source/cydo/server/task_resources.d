@@ -473,7 +473,7 @@ final class TaskResources
 				task.relationType = row.relation;
 				task.title = discovery.title;
 				task.titleGenDone = true;
-				task.processQueue = new TaskProcessQueue(host.taskSessionRunner().makeProcessQueueSF(tid), ProcessState.Dead);
+				task.installProcessQueue(new TaskProcessQueue(host.taskSessionRunner().makeProcessQueueSF(tid), ProcessState.Dead));
 				host.configureHistoryDriver(task);
 				host.putTask(tid, move(task));
 				(*resources)[resource] = tid;

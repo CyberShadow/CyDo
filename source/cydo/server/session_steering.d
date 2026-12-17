@@ -1,5 +1,6 @@
 module cydo.server.session_steering;
 
+import cydo.domain.tasks.model : TaskTable;
 import std.meta : AliasSeq;
 import std.typecons : Nullable;
 import cydo.workflow.tasks.mutations : TaskMutationService;
@@ -210,7 +211,7 @@ final class SessionSteering
 				TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
 				TaskStatus.alive, TaskNotificationChange.clearAttention);
 		if (reopensChild)
-			host.getTask(tid).turns.reopenForUser();
+			host.getTask(tid).reopenTurnForUser();
 		try
 			host.generateSuggestions(tid);
 		catch (Exception e)
@@ -412,7 +413,7 @@ final class SessionSteering
 		acceptance.then(() {
 			// The output barrier keeps exit and unmapping behind acceptance.
 			assert(host.taskSessionRunner().sessionForTask(tid) is session, "Compact acceptance lost its mapped session");
-			host.getTask(tid).turns.accept(claim);
+			host.getTask(tid).acceptTurn(claim);
 			if (!host.taskSessionRunner().sessionEnding(tid))
 				host.activateRunningTurn(tid);
 			host.taskList.broadcastTaskUpdate(tid);
@@ -610,7 +611,8 @@ version (unittest)
 @("un-send ignores unknown tasks and refuses tasks without a writable Claude session")
 unittest
 {
-	TaskData[int] tasks = [1: TaskData(1, "main", "/workspace/project")];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "main", "/workspace/project");
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
 	bool taskFound;
 	auto steering = new SessionSteering(SessionSteeringHost(
@@ -650,7 +652,8 @@ unittest
 	auto scratch = TestDir("cydo-steering-approve-retry");
 	write(buildPath(scratch.sub("prompts"), "approve_and_retry.md"), "Retry {{noun}} {{quoted}}.");
 	auto root = scratch.path;
-	TaskData[int] tasks = [1: TaskData(1, "main", root)];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "main", root);
 	size_t promptLookups;
 	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: (string projectPath) {
 		assert(projectPath == root);
@@ -699,14 +702,13 @@ unittest
 	import cydo.domain.tasks.model : withTestProcessQueue;
 	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
 
-	TaskData[int] tasks = [
-		1: TaskData(1, "main", "/workspace/project"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "main", "/workspace/project");
 	tasks[1].compactionReminder.compacted();
 	tasks[1].compactionReminder.submitted("reminder");
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
 	withTestProcessQueue(&tasks[1]);
-	runner.sessions_[1] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, null);
+	runner.mapTestSession(1, new YieldGateTestSession);
 	assert(runner.taskAlive(1) && !runner.sessionEnding(1));
 	alias SendPrepared = typeof(SessionSteeringHost.init.sendPreparedTaskMessage);
 	bool taskFound;
@@ -742,7 +744,7 @@ unittest
 @("manual compaction refuses an unknown task")
 unittest
 {
-	TaskData[int] tasks;
+	TaskTable tasks;
 	auto steering = new SessionSteering(SessionSteeringHost(
 		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 		getTask: tid => tid in tasks,

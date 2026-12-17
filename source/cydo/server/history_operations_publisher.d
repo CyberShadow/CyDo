@@ -182,7 +182,7 @@ final class HistoryOperationsPublisher
 	/// it has served none.
 	ubyte servedHistoryMode(int tid)
 	{
-		auto history = &task(tid).history;
+		auto history = &task(tid).history();
 		return history.isLoaded && history.isDriverServed ? history.historyMode : 0;
 	}
 

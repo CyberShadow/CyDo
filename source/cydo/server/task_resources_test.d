@@ -7,11 +7,11 @@ import std.algorithm.mutation : move;
 import std.exception : collectException;
 
 import cydo.agent.contract : TaskResource;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.protocol : TaskResourceKind, TaskStatus;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 
-private TaskResources makeResources(TaskData[int]* tasks,
+private TaskResources makeResources(TaskTable* tasks,
 	void delegate(ref TaskData) configureHistoryDriver)
 {
 	return new TaskResources(TaskResourcesHost(
@@ -38,12 +38,11 @@ private TaskData loadedSubagent(int tid, int parent, string id)
 @("indexLoaded indexes nested virtual tasks under their whole-session owner")
 unittest
 {
-	TaskData[int] tasks = [
-		1: TaskData(1, "local", "/repo"),
-		2: loadedSubagent(2, 1, "child"),
-		3: loadedSubagent(3, 2, "grandchild"),
-		4: TaskData(4, "local", "/repo"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	tasks[2] = loadedSubagent(2, 1, "child");
+	tasks[3] = loadedSubagent(3, 2, "grandchild");
+	tasks[4] = TaskData(4, "local", "/repo");
 	tasks[1].agentName = "a";
 	int[] configured;
 	auto resources = makeResources(&tasks, (ref TaskData task) { configured ~= task.tid; });
@@ -62,12 +61,11 @@ unittest
 @("indexLoaded rejects a duplicate resource across branches")
 unittest
 {
-	TaskData[int] tasks = [
-		1: TaskData(1, "local", "/repo"),
-		2: loadedSubagent(2, 1, "parent"),
-		3: loadedSubagent(3, 1, "repeated"),
-		4: loadedSubagent(4, 2, "repeated"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	tasks[2] = loadedSubagent(2, 1, "parent");
+	tasks[3] = loadedSubagent(3, 1, "repeated");
+	tasks[4] = loadedSubagent(4, 2, "repeated");
 	auto resources = makeResources(&tasks, (ref TaskData) {});
 
 	auto error = collectException(resources.indexLoaded());
@@ -77,10 +75,9 @@ unittest
 @("indexLoaded rejects a virtual task that owns a session")
 unittest
 {
-	TaskData[int] tasks = [
-		1: TaskData(1, "local", "/repo"),
-		2: loadedSubagent(2, 1, "child"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	tasks[2] = loadedSubagent(2, 1, "child");
 	tasks[2].agentSessionId = "native-session";
 	auto resources = makeResources(&tasks, (ref TaskData) {});
 
@@ -121,12 +118,11 @@ unittest
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
 
-	TaskData[int] tasks = [
-		1: TaskData(1, "local", "/repo"),
-		2: loadedSubagent(2, 1, "child"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	tasks[2] = loadedSubagent(2, 1, "child");
 	tasks[1].agentSessionId = "owner-session";
-	tasks[2].resource.kind = TaskResourceKind.agy_subagent;
+	tasks[2].resource = TaskResource(TaskResourceKind.agy_subagent, tasks[2].resource.id);
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: tid => tid in tasks));
 	string[] diagnostics;

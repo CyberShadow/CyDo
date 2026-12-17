@@ -1,5 +1,7 @@
 module cydo.server.app_config_reload_notices_test;
 
+import cydo.domain.tasks.model : TaskTable;
+
 version (unittest):
 
 import cydo.foundation.testing.websocket : TestWebSocket;
@@ -255,7 +257,8 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.tasks.clear();
+	foreach (tid; app.tasks.keys)
+		app.tasks.remove(tid);
 	app.tasks[1] = TaskData(1, "a", a);
 	app.tasks[2] = TaskData(2, "b", b);
 	app.tasks[1].status = TaskStatus.completed;
@@ -910,12 +913,12 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].entryPoint = "start";
 	app.tasks[tid].draft = "Start work";
 	app.runtimeState.testAgentsByName["claude"] = new ClaudeCodeAgent;
-	app.tasks[tid].processQueue = new TaskProcessQueue(
+	app.tasks[tid].installProcessQueue(new TaskProcessQueue(
 		delegate Promise!ProcessState(ProcessState state) {
 			assert(false, "A refused draft must not start the task");
 		},
 		ProcessState.Dead,
-	);
+	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {
 			snapshot.tid = lookupTid;
@@ -1139,13 +1142,25 @@ unittest
 		scope (exit)
 		{
 			td.taskType = "parent";
-			td.overrides.system_prompt_template.nullify();
+			{
+				TaskOverrides updatedOverrides = td.overrides;
+				updatedOverrides.system_prompt_template.nullify();
+				td.overrides = updatedOverrides;
+			}
 		}
 
 		assert(app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template) is null);
-		td.overrides.system_prompt_template = "{{default}}";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.system_prompt_template = "{{default}}";
+			td.overrides = updatedOverrides;
+		}
 		assertThrown!ConfigFileException(app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template));
-		td.overrides.system_prompt_template = "REPLACEMENT ROLE";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.system_prompt_template = "REPLACEMENT ROLE";
+			td.overrides = updatedOverrides;
+		}
 		auto role = app.taskPrompts.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template);
 		assert(app.sessionSteering.buildPostCompactionReminder(td.taskType, role).canFind("REPLACEMENT ROLE"));
 
@@ -1182,8 +1197,12 @@ unittest
 		task.taskType = "parent";
 		task.agentName = "claude";
 		task.status = TaskStatus.active;
-		task.overrides.system_prompt_template = "{{ default }} (source amendment)";
-		auto original = task.overrides;
+		{
+			TaskOverrides updatedOverrides = task.overrides;
+			updatedOverrides.system_prompt_template = "{{ default }} (source amendment)";
+			task.overrides = updatedOverrides;
+		}
+		TaskOverrides original = task.overrides;
 		store.setTaskType(tid, task.taskType);
 		store.setOverrides(tid, toJson(original));
 		app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
@@ -1413,7 +1432,7 @@ unittest
 		buildPath(tmp, "defs", "task-types.yaml"),
 		&isKnownPromptParityAgent);
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[7] = TaskData(7, "local", projectPath);
 	tasks[7].taskType = "parent";
 	tasks[7].agentName = "claude";

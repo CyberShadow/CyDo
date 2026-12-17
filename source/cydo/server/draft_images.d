@@ -132,7 +132,7 @@ final class DraftImageService
 			return DraftImageUploadResult(HttpStatusCode.Conflict, "Image id already exists");
 
 		sequence_ = persistence.addDraftImage(task.tid, image.id, image.name, image.media_type, bytes);
-		task.draftImages ~= image;
+		task.draftImages = task.draftImages ~ image;
 		broadcastImages(task);
 		return DraftImageUploadResult(HttpStatusCode.OK, null, image, sequence_);
 	}
@@ -140,7 +140,7 @@ final class DraftImageService
 	private void broadcastImages(ref TaskData task)
 	{
 		broadcast(toJson(DraftImagesUpdatedMessage(tid: task.tid,
-			draft_images: DraftImageList(task.draftImages, sequence_))));
+			draft_images: DraftImageList(task.draftImages.dup, sequence_))));
 	}
 }
 
@@ -185,6 +185,7 @@ version (unittest) private final class DraftImageTestFixture
 
 	Persistence persistence;
 	TaskData task;
+	bool hasTask = true;
 	DraftImageService service;
 	GatedFakeConverter converter;
 	string[] broadcasts;
@@ -194,10 +195,10 @@ version (unittest) private final class DraftImageTestFixture
 	this()
 	{
 		persistence = Persistence(":memory:", Durability.fast);
-		task.tid = persistence.createTask();
+		task = TaskData(persistence.createTask(), "", "");
 		converter = new GatedFakeConverter;
 		service = new DraftImageService(&persistence,
-			(int tid) => tid == task.tid ? &task : null,
+			(int tid) => hasTask && tid == task.tid ? &task : null,
 			(ref TaskData) => canWriteDraft,
 			(string payload) { broadcasts ~= payload; });
 	}
@@ -266,7 +267,7 @@ unittest
 	drainNextTicks();
 	assert(fixture.converter.gates.length == 1 && fixture.results.length == 0);
 	fixture.persistence.deleteTask(tid);
-	fixture.task.tid = -1;
+	fixture.hasTask = false;
 	fixture.converter.gates[0].fulfill(testJpegBytes);
 	drainNextTicks();
 

@@ -8,7 +8,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.sys.data : Data;
 import configy.attributes : SetInfo;
 import core.lifetime : move;
-import cydo.agent.contract : Agent, DriverHistory, HistoryAccess, ResourceLiveState, TaskResource;
+import cydo.agent.contract : Agent, DriverHistory, HistoryAccess, ResourceLiveState, SessionConfig, TaskResource;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : TaskAgentState;
 import cydo.agent.session : AgentSubmissionReceipt, EndMode, EndingCause, MessageSource,
@@ -175,7 +175,7 @@ private final class VirtualRouteHistoryFixture
 	Promise!DriverHistory[] reads;
 	size_t before;
 
-	this(string root, OwnerKind ownerKind = OwnerKind.interactive)
+	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null)
 	{
 		base = new GatedSubmissionFixture(":memory:", root,
 			(int id, HistoryAccess access) {
@@ -203,7 +203,7 @@ private final class VirtualRouteHistoryFixture
 		child.parentTid = owner;
 		child.status = TaskStatus.completed;
 		child.resource = resource;
-		child.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state));
+		child.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state)));
 		app.tasks[tid] = move(child);
 		task = app.lookupTask(tid);
 
@@ -260,8 +260,10 @@ private final class VirtualRouteHistoryFixture
 			return;
 		}
 		ownerSession = new RouteTestOwner;
+		SessionConfig sessionConfig;
+		sessionConfig.permissions.policy = ownerPermissionPolicy;
 		app.taskSessionRunner.installResourceTestOwner(owner, ownerSession, agent,
-			NativeHistoryProfile(agent.driver, codex ? null : root));
+			NativeHistoryProfile(agent.driver, codex ? null : root), sessionConfig);
 		route = new FakeRouteSession(ownerSession);
 		app.taskSessionRunner.registerResourceSession(owner, tid, route);
 		if (!codex)
@@ -795,7 +797,7 @@ unittest
 				f.route.detach();
 				break;
 			case Transition.firstOwnerEnd:
-				app.tasks[f.base.tid].turns.observeTurn();
+				app.tasks[f.base.tid].observeTurn();
 				runner.requestTaskEnd(f.base.tid);
 				assert(app.tasks[f.base.tid].turns.endRequested && !f.ownerSession.inputClosed);
 				break;
@@ -848,7 +850,7 @@ unittest
 	assert(f.childSnapshots.length == 1 && f.childSnapshots[0].send
 		&& f.childSnapshots[0].draft && f.childSnapshots[0].respond);
 
-	app.tasks[f.base.tid].turns.observeTurn();
+	app.tasks[f.base.tid].observeTurn();
 	runner.requestTaskEnd(f.base.tid);
 	assert(f.childSnapshots.length >= 2 && !f.route.inputClosed);
 	f.ownerSession.loseInput();
@@ -949,7 +951,7 @@ unittest
 	assert(runner.admitTask(*f.task).decide(TaskAction.fork).admitted);
 
 	auto owner = app.lookupTask(f.base.tid);
-	owner.turns.observeTurn();
+	owner.observeTurn();
 	runner.requestTaskEnd(owner.tid);
 
 	assert(owner.turns.endRequested && !f.ownerSession.inputClosed && !f.route.inputClosed);
@@ -961,10 +963,9 @@ unittest
 unittest
 {
 	auto scratch = TestDir("vr");
-	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	auto f = new VirtualRouteHistoryFixture(scratch.path, ownerPermissionPolicy: "ask");
 	scope (exit) f.close();
 	auto app = f.base.app;
-	app.taskSessionRunner.sessions_[f.base.tid].sessionConfig.permissions.policy = "ask";
 	assert(f.route.rulePermission("t1").decision == ToolCallDecision.ask);
 
 	string decision;
@@ -986,13 +987,12 @@ unittest
 unittest
 {
 	auto scratch = TestDir("vr");
-	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	auto f = new VirtualRouteHistoryFixture(scratch.path, ownerPermissionPolicy: "deny");
 	scope (exit) f.close();
 	auto app = f.base.app;
 	f.task.agentName = "test";
 	app.runtimeState.testConfig.agents["test"].permissions.policy = SetInfo!string("allow");
 	assert(app.permissionSettings(f.task).policy == "allow");
-	app.taskSessionRunner.sessions_[f.base.tid].sessionConfig.permissions.policy = "deny";
 
 	assert(f.route.rulePermission("t1").decision == ToolCallDecision.deny);
 }
@@ -1001,10 +1001,9 @@ unittest
 unittest
 {
 	auto scratch = TestDir("vr");
-	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	auto f = new VirtualRouteHistoryFixture(scratch.path, ownerPermissionPolicy: "ask");
 	scope (exit) f.close();
 	auto app = f.base.app;
-	app.taskSessionRunner.sessions_[f.base.tid].sessionConfig.permissions.policy = "ask";
 	string decision;
 	f.route.raisePermission("t1").then((string value) { decision = value; }).ignoreResult();
 	assert(f.task.hasPendingQuestion);
@@ -1169,7 +1168,7 @@ unittest
 				assert(owner.ending);
 				break;
 			case Transition.ownerEndRequested:
-				owner.turns.observeTurn();
+				owner.observeTurn();
 				runner.requestTaskEnd(owner.tid);
 				assert(owner.turns.endRequested && !f.ownerSession.inputClosed);
 				break;
@@ -1455,7 +1454,7 @@ unittest
 
 	f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	auto app = f.base.app;
-	app.tasks[f.base.tid].turns.observeTurn();
+	app.tasks[f.base.tid].observeTurn();
 	app.taskSessionRunner.requestTaskEnd(f.base.tid);
 	f.route.emitEcho(f.prompt, f.nonce);
 	f.route.emitAssistant();
@@ -1769,7 +1768,7 @@ unittest
 				app.tasks[tid].status = to;
 			},
 		));
-		app.tasks[owner].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(owner), ProcessState.Alive);
+		app.tasks[owner].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(owner), ProcessState.Alive));
 		if (state == OwnerState.resuming)
 		{
 			app.tasks[owner].agentSessionId = depthRoot;

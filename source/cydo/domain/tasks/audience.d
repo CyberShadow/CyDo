@@ -1,5 +1,7 @@
 module cydo.domain.tasks.audience;
 
+import cydo.agent.contract : TaskResource;
+import cydo.domain.tasks.model : TaskTable;
 import std.exception : enforce;
 import std.format : format;
 
@@ -51,7 +53,7 @@ unittest
 	import cydo.protocol : TaskResourceKind;
 
 	auto config = loadTaskTypes(packagedTaskTypesPath());
-	TaskData[int] tasks;
+	TaskTable tasks;
 	void add(int tid, string type, int parentTid = 0, string relation = "", string entry = "")
 	{
 		tasks[tid] = TaskData(tid, "local", "");
@@ -87,10 +89,10 @@ unittest
 	add(14, "conversation", 7, "fork");
 	add(15, "write_mode", 17, "fork");
 	add(16, "conversation", 1);
-	tasks[16].resource.kind = TaskResourceKind.claude_subagent;
+	tasks[16].resource = TaskResource(TaskResourceKind.claude_subagent);
 	add(17, "implement");
 	add(19, TaskData.init.taskType, 1, "undo-backup");
-	tasks[19].resource.kind = TaskResourceKind.claude_pre_undo;
+	tasks[19].resource = TaskResource(TaskResourceKind.claude_pre_undo);
 	add(20, "conversation", 19, "fork");
 	add(21, "implement", 1, "subtask");
 	add(22, "write_mode", 1, "fork");

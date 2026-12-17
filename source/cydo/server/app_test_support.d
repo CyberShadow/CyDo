@@ -458,7 +458,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
 		foreach (tid, ref task; app.tasks)
 			if (task.processQueue is null)
-				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid));
+				task.installProcessQueue(new TaskProcessQueue(makeProcessQueueSF(tid)));
 	}
 
 	override SessionBinding* sessionBinding(int tid)
@@ -569,7 +569,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
 		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.require().driver, sharedTmpPath_);
-		host_.getTask(tid).launch = launch.processLaunch;
+		host_.getTask(tid).installLaunch(launch.processLaunch);
 		return launch;
 	}
 }
@@ -699,10 +699,10 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		scope (failure) socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
 		app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
-		app.tasks[tid].processQueue = new TaskProcessQueue(
+		app.tasks[tid].installProcessQueue(new TaskProcessQueue(
 			(ProcessState state) { return resolve(state); },
 			ProcessState.Alive,
-		);
+		));
 			app.jsonlTracker.getTask = (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -1011,7 +1011,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 				assert(tid == parent && blocks.length == 1);
 				deliveries ~= blocks[0].text;
 				if (commit !is null) commit(&app.tasks[tid]);
-				app.tasks[tid].turns.accept(claim);
+				app.tasks[tid].acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 			wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(null)),
@@ -1874,7 +1874,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.tasks[peer] = TaskData(peer, "test", projectPath);
 				app.tasks[peer].status = TaskStatus.active;
 				app.tasks[peer].firstSubmissionAccepted = true;
-				app.tasks[peer].turns.observeTurn();
+				app.tasks[peer].observeTurn();
 				app.liveToolCalls.openTask(createdTid);
 				McpResult[] replies;
 				app.workflowTools.dispatchTool("Ask", createdTid.to!string, "first-tool-of-native-turn",
@@ -2452,11 +2452,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			case "held End already ending":
 				int deadTransitions;
 				auto transition = runner.makeProcessQueueSF(createdTid);
-				task.processQueue = new TaskProcessQueue((ProcessState state) {
+				task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 					assert(state == ProcessState.Dead);
 					++deadTransitions;
 					return transition(state);
-				}, ProcessState.Alive);
+				}, ProcessState.Alive));
 				old.beginEnding(EndingCause.lost);
 				auto pendingDeadCount() { return __traits(getMember, task.processQueue, "pendingDead_").length; }
 				assert(pendingDeadCount() == 1);
@@ -2516,7 +2516,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			bool yielded = gatePurpose || scenario == "purpose: browser after yield";
 			if (yielded)
 			{
-				task.turns.yield();
+				task.yieldTurn();
 				app.persistence.setYieldedOutcome(createdTid, task.resultText);
 			}
 
@@ -2635,7 +2635,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 			bool receiptBarrier = scenario == "answer reminder after receipt barrier";
 			if (receiptBarrier || !answerReminder)
-				task.turns.closeTurnForTest();
+				task.closeTurnForTest();
 			if (scenario == "browser refusal pumps Ask")
 			{
 				browserMessage();
@@ -2753,7 +2753,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 			auto app = fixture.app;
 			auto backend = app.workflowTools;
-			task.turns.closeTurnForTest();
+			task.closeTurnForTest();
 			app.taskLifecycle.onTaskTerminal = (int tid) => backend.onTaskTerminal(tid);
 			app.transitionTask(createdTid, task.status, TaskStatus.completed,
 				TaskNotificationChange.preserve);
@@ -2794,7 +2794,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			auto app = fixture.app;
 			auto backend = app.workflowTools;
-			task.turns.closeTurnForTest();
+			task.closeTurnForTest();
 			auto childTid = app.persistence.createTask();
 			app.tasks[childTid] = TaskData(childTid, "test", projectPath);
 			app.tasks[childTid].status = TaskStatus.completed;
@@ -2829,7 +2829,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario == "refused completed child follow-up")
 		{
 			auto app = fixture.app;
-			task.turns.closeTurnForTest();
+			task.closeTurnForTest();
 			task.relationType = "subtask";
 			task.resultText = "main report";
 			app.transitionTask(createdTid, task.status, TaskStatus.completed,
@@ -2901,7 +2901,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (questionAutoEnd)
 		{
 			task.relationType = "subtask";
-			task.turns.closeTurnForTest();
+			task.closeTurnForTest();
 			auto askerTid = fixture.app.persistence.createTask();
 			fixture.app.tasks[askerTid] = TaskData(askerTid, "test", projectPath);
 			fixture.app.tasks[askerTid].status = TaskStatus.active;
@@ -3207,7 +3207,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto parentTid = fixture.app.persistence.createTask();
 			fixture.app.tasks[parentTid] = TaskData(parentTid, "test", projectPath);
 			fixture.app.tasks[parentTid].status = TaskStatus.active;
-			fixture.app.tasks[parentTid].turns.observeTurn();
+			fixture.app.tasks[parentTid].observeTurn();
 			task.parentTid = parentTid;
 			fixture.app.persistence.setParentTid(createdTid, parentTid);
 			McpResult parentResult;
@@ -3261,7 +3261,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.workflowTools.rebuildWaits();
 			if (mailboxRetry)
 			{
-				task.turns.closeTurnForTest();
+				task.closeTurnForTest();
 				assert(fixture.app.workflowTools.pump(createdTid));
 				drainNextTicks();
 				assert(task.turns.busy && !task.turns.turnOpen && old.sendCalls == 2);
@@ -4564,7 +4564,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			assert(tid == parent && blocks.length == 1);
 			results ~= blocks[0].text;
 			if (commit !is null) commit(&app.tasks[tid]);
-			app.tasks[tid].turns.accept(claim);
+			app.tasks[tid].acceptTurn(claim);
 			return resolve(SubmissionOutcome());
 		},
 	));
@@ -4572,7 +4572,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	app.workflowTools.rebuildWaits();
 	auto task = child in app.tasks;
 	task.resultText = "main report";
-	task.turns.yield();
+	task.yieldTurn();
 	app.persistence.setYieldedOutcome(child, task.resultText);
 	app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
 
@@ -4630,8 +4630,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 				publishedReasons ~= app.taskSessionRunner.pauseUnavailable(task, null);
 		};
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, host);
-		task.processQueue = new TaskProcessQueue(
-			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive));
 
 		assert(app.workflowTools.hasLiveBatchOwner(child));
 		assert(app.taskSessionRunner.pauseUnavailable(task, null) is null);
@@ -4666,8 +4666,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		app.taskSessionRunner.spawnTaskSession(child);
-		task.processQueue = new TaskProcessQueue(
-			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive));
 	}
 	else if (endDuringLaunch)
 	{
@@ -4676,7 +4676,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		auto transition = app.taskSessionRunner.makeProcessQueueSF(child);
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			auto result = transition(state);
 			if (state == ProcessState.Alive)
 				onNextTick(socketManager, () {
@@ -4693,7 +4693,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 					}
 				});
 			return result;
-		}, ProcessState.Dead);
+		}, ProcessState.Dead));
 	}
 	else if (launchFails)
 	{
@@ -4713,14 +4713,14 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			}
 		}
 		app.taskSessionRunner = new RejectedLaunchRunner(host, launchReason);
-		task.processQueue = new TaskProcessQueue(
-			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Dead));
 	}
 	else
 	{
 		app.taskSessionRunner = makeTestTaskSessionRunner(host);
-		task.processQueue = new TaskProcessQueue(
-			(ProcessState state) => reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception(""))), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(
+			(ProcessState state) => reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception(""))), ProcessState.Dead));
 	}
 	if (overlappingTurn)
 	{
@@ -5362,7 +5362,11 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	auto task = fixture.tid in app.tasks;
 	task.status = TaskStatus.active;
 	assert(task.agentSessionId.length == 0);
-	task.launch.nativeHistoryProfile.root = task.projectPath;
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = task.projectPath;
+		task.installLaunch(updatedLaunch);
+	}
 	enum nonce = "00000000-0000-4000-8000-000000000077";
 	auto request = testSealDraft(app, fixture.tid, "blocked", nonce);
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -5382,7 +5386,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	next.status = TaskStatus.active;
 	next.firstSubmissionAccepted = true;
 	next.history.reset(Watermark.none());
-	next.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	next.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 	auto message = testSealDraft(app, nextTid, "follow-up", "00000000-0000-4000-8000-000000000078");
 	app.clientHub.subscribe(fixture.socket.client, nextTid, Nullable!HistoryOperations.init, app.tasks[nextTid].history.deliveryGeneration);
 	app.handleWsMessage(fixture.socket.client, toJson(message));
@@ -5527,10 +5531,10 @@ unittest
 		));
 		app.taskSessionRunner = runner;
 		size_t launches;
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			++launches;
 			return resolve(state);
-		}, ProcessState.Dead);
+		}, ProcessState.Dead));
 
 		switch (reason)
 		{
@@ -5621,14 +5625,14 @@ unittest
 		auto session = fixture.session;
 		session.starting = true;
 		size_t launches;
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead)
 				return resolve(state);
 			++launches;
 			runner.installControllableSession(tid, session, agent,
 				NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
 			return resolve(state);
-		}, ProcessState.Dead);
+		}, ProcessState.Dead));
 
 		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "queued-resume");
@@ -5703,7 +5707,7 @@ unittest
 		ClaudeCodeSession session;
 		size_t launches;
 		auto transition = runner.makeProcessQueueSF(tid);
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead)
 				return transition(state);
 			++launches;
@@ -5742,7 +5746,7 @@ SH", "resume-claude-initialize", release, mode, drain]);
 				session.onReaped = { write(drain, ""); };
 			}
 			return resolve(state);
-		}, ProcessState.Dead);
+		}, ProcessState.Dead));
 
 		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
 		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "joined-resume");
@@ -5833,7 +5837,7 @@ unittest
 
 		auto runner = new CancelledResumeRunner(app.taskSessionRunner.host_);
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 
 		auto request = WsMessage(type: "resume", tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
 		auto before = fixture.socket.sent.length;
@@ -5875,7 +5879,7 @@ unittest
 		runner.host_.snapshotTaskIds = () => [tid];
 		auto agent = app.runtimeState.registeredAgent("claude");
 		size_t launches;
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Alive && !task.processQueue.deadPending)
 			{
 				++launches;
@@ -5883,7 +5887,7 @@ unittest
 					NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
 			}
 			return resolve(state);
-		});
+		}));
 		if (treeFenced)
 		{
 			assert(runner.killTaskTree(tid, (int) => true).length == 0);
@@ -5921,7 +5925,7 @@ unittest
 		auto agent = app.runtimeState.registeredAgent("claude");
 		size_t launches;
 		GatedSubmissionSession replacement;
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Alive && !task.processQueue.deadPending)
 			{
 				++launches;
@@ -5931,7 +5935,7 @@ unittest
 					NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
 			}
 			return resolve(state);
-		});
+		}));
 		if (treeFenced)
 			assert(runner.killTaskTree(tid, (int) => true).length == 0);
 
@@ -5973,7 +5977,7 @@ unittest
 		auto realTransition = runner.makeProcessQueueSF(tid);
 		size_t launches;
 		GatedSubmissionSession replacement;
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead || task.processQueue.deadPending
 				|| (task.treeKilled && !task.currentUserWakePending))
 				return realTransition(state);
@@ -5981,7 +5985,7 @@ unittest
 			replacement = new GatedSubmissionSession;
 			runner.installControllableSession(tid, replacement, agent, profile, task.agentSessionId);
 			return resolve(state);
-		}, ProcessState.Alive);
+		}, ProcessState.Alive));
 
 		auto old = fixture.session;
 		runner.installControllableSession(tid, old, agent, profile, task.agentSessionId);

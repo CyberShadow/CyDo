@@ -1,5 +1,6 @@
 module cydo.server.task_prompts;
 
+import cydo.domain.tasks.model : TaskTable;
 import std.exception : enforce;
 import std.file : FileException;
 import std.string : representation, strip;
@@ -541,7 +542,7 @@ unittest // An unknown task gets one reply with a diagnostic for each preview.
 	import cydo.domain.tasks.model : TaskData;
 
 	enum tid = 42;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	auto prompts = new TaskPrompts(TaskPromptsHost(
 		getTask: id => id in tasks,
 		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),

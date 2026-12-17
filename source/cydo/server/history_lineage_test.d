@@ -1,5 +1,6 @@
 module cydo.server.history_lineage_test;
 
+import cydo.domain.tasks.model : TaskTable;
 version (unittest):
 
 import core.time : MonoTime;
@@ -40,7 +41,7 @@ private final class Fixture
 	TaskSessionRunner runner;
 	HistoryEventPipeline pipeline;
 	JsonlTracker tracker;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	TaskHistoryResolution resolution;
 	bool shuttingDown;
 	TaskReloadReason[] reloads;
@@ -162,7 +163,7 @@ unittest
 		if (guard == "owner")
 		{
 			auto access = file.requireAccess();
-			f.runner.sessions_[f.tid] = TaskSessionRunner.SessionBinding(
+			f.runner.mapTestSession(f.tid,
 				new YieldGateTestSession, access.agent, access.profile);
 			assert(f.runner.historyOwner(f.tid) == HistoryOwner.unbound);
 		}

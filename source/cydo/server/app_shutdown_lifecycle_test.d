@@ -278,7 +278,7 @@ unittest
 	auto first = testSealDraft(app, tid, "idle send", "00000000-0000-4000-8000-000000000020");
 	app.handleWsMessage(ws.client, toJson(first));
 	drainNextTicks();
-	app.tasks[tid].turns.observeTurn();
+	app.tasks[tid].observeTurn();
 	auto second = testSealDraft(app, tid, "active send", "00000000-0000-4000-8000-000000000021");
 	app.handleWsMessage(ws.client, toJson(second));
 	drainNextTicks();
@@ -292,7 +292,7 @@ unittest
 
 	string[] funnelRefusals;
 	foreach (text; ["internal", "queued before undo"])
-		app.sendPreparedTaskMessage(tid, target, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", text)])
+		app.sendPreparedTaskMessage(tid, target, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", text)])
 			.then((SubmissionOutcome outcome) {
 				assert(outcome.rejection !is null);
 				funnelRefusals ~= outcome.rejection.msg;
@@ -459,7 +459,7 @@ private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 		};
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
 		if (scenario != CopilotShutdownCase.completedTurn)
@@ -1155,7 +1155,7 @@ unittest
 		bool archived = false)
 	{
 		app.tasks[tid] = TaskData(tid, workspace, projectPath);
-		app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		app.tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		app.tasks[tid].parentTid = parentTid;
 		app.tasks[tid].archived = archived;
 	}
@@ -1383,7 +1383,7 @@ unittest
 	};
 
 	bool accepted;
-	app.sendPreparedKnownSystemMessage(tid, session, task.turns.claim(TurnPurpose.mainWork),
+	app.sendPreparedKnownSystemMessage(tid, session, task.claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", text)], "{}", null).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
@@ -1449,7 +1449,7 @@ unittest
 		void addTask(int tid, int parent = 0, bool archived = false)
 		{
 			app.tasks[tid] = TaskData(tid, "local", scratch.path);
-			app.tasks[tid].processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(tid));
+			app.tasks[tid].installProcessQueue(new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(tid)));
 			app.tasks[tid].parentTid = parent;
 			app.tasks[tid].archived = archived;
 			app.tasks[tid].title = format!"Task %d"(tid);

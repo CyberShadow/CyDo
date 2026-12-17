@@ -24,7 +24,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent, NativeTitleAgent;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.domain.task_types.definition : substituteVars;
 import cydo.foundation.text.title : normalizeNativeTitle, truncateTitle;
 import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, parseSuggestionOutput,
@@ -169,7 +169,7 @@ public:
 			td.nativeTitlePending = true;
 			return;
 		}
-		auto titleHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
+		auto titleHandle = agent.completeOneShot(prompt, "small", td.copyLaunch(), td.workspace);
 		td.titleGenHandle = titleHandle;
 		titleHandle.then((string title) {
 			auto task = host_.getTask(tid);
@@ -439,7 +439,7 @@ public:
 			writeTrace("error.txt", e.msg);
 			return;
 		}
-		auto suggestHandle = agent.completeOneShot(prompt, suggestionModelClass, td.launch, td.workspace);
+		auto suggestHandle = agent.completeOneShot(prompt, suggestionModelClass, td.copyLaunch(), td.workspace);
 		td.suggestGenHandle = suggestHandle;
 		void settle()
 		{
@@ -1139,7 +1139,9 @@ unittest
 
 	auto fixture = TestDir("dt");
 	string traceId;
-	TaskData[int] tasks = [1: TaskData(1, "local", "/tmp"), 2: TaskData(2, "local", "/tmp")];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/tmp");
+	tasks[2] = TaskData(2, "local", "/tmp");
 	foreach (ref task; tasks)
 	{
 		task.history.reset(Watermark.none());

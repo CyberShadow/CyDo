@@ -51,7 +51,7 @@ private final class Fixture
 	void addImage(DraftImage image)
 	{
 		store.addDraftImage(task.tid, image.id, image.name, image.media_type, [1]);
-		task.draftImages ~= image;
+		task.draftImages = task.draftImages ~ image;
 	}
 
 	WsMessage request(string id, string text, string composer = "", string[] images = null)
@@ -251,7 +251,9 @@ unittest
 	assert(!fixture.reader.loadOutbox().get(tid, null).length);
 	assert(fixture.reader.loadDraftImage(tid, photo.id).isNull);
 
-	fixture.task = TaskData(fixture.store.createTask(), "", "");
+	import core.lifetime : move;
+	auto replacement = TaskData(fixture.store.createTask(), "", "");
+	move(replacement, fixture.task);
 	assert(fixture.outbox.seal(fixture.task, fixture.request(firstId, "reused")) is null);
 }
 
@@ -425,7 +427,7 @@ unittest
 		session.task = task;
 		session.supportsSteering = steering;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
-		task.turns.observeTurn();
+		task.observeTurn();
 
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 			type: "seal_draft", tid: task.tid, item_id: firstId, text: "mid-turn",
@@ -435,7 +437,7 @@ unittest
 		if (!steering)
 		{
 			assert(task.outbox.length == 1 && task.sending.isNull);
-			task.turns.closeTurnForTest();
+			task.closeTurnForTest();
 			app.outbox.lifecycleChanged(task.tid);
 			drainNextTicks();
 		}
@@ -521,13 +523,13 @@ unittest
 	runner.host_.transitionTaskFrom = &app.taskLifecycle.transitionTask;
 	app.taskSessionRunner = runner;
 	auto transition = runner.makeProcessQueueSF(tid);
-	task.processQueue = new TaskProcessQueue((ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 		++launches;
 		return allowLaunch.then({
 			launching = true;
 			return transition(state);
 		});
-	});
+	}));
 	task.processQueue.observePendingChanges(() => app.schedulePauseAvailability(tid));
 
 	auto resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
@@ -569,7 +571,7 @@ private import cydo.server.app_test_support : GatedSubmissionSession;
 private GatedSubmissionFixture firstSubmissionFixture(string root, GatedSubmissionSession session)
 {
 	import configy.attributes : SetInfo;
-	import cydo.protocol : TaskStatus;
+	import cydo.protocol : TaskOverrides, TaskStatus;
 	import cydo.server.app_test_support : GatedSubmissionRunner;
 
 	auto fixture = new GatedSubmissionFixture(":memory:", root);
@@ -582,7 +584,9 @@ private GatedSubmissionFixture firstSubmissionFixture(string root, GatedSubmissi
 	task.firstSubmissionAccepted = false;
 	task.description = "";
 	task.status = TaskStatus.pending;
-	task.overrides.prompt_template = "Initial instructions for {{ task_description }}";
+	TaskOverrides overrides = task.overrides;
+	overrides.prompt_template = "Initial instructions for {{ task_description }}";
+	task.overrides = overrides;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 
 	return fixture;
@@ -690,8 +694,11 @@ unittest
 			assert(!legacy.firstSubmissionAccepted);
 			task.status = TaskStatus.completed;
 			task.agentSessionId = legacy.agentSessionId;
-			app.persistence.normalizeUnacceptedDraft(tid, legacy.firstSubmissionAccepted,
-				task.status, task.agentSessionId);
+			auto status = task.status;
+			auto sessionId = task.agentSessionId;
+			app.persistence.normalizeUnacceptedDraft(tid, legacy.firstSubmissionAccepted, status, sessionId);
+			task.status = status;
+			task.agentSessionId = sessionId;
 			assert(app.persistence.loadTasks()[0].agentSessionId.length == 0);
 		}
 		runner.installControllableSession(tid, fixture.session, agent,
@@ -867,19 +874,19 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 	auto transition = runner.makeProcessQueueSF(tid);
 	auto replacement = new GatedSubmissionSession;
 	if (synchronousFailure)
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			launching = true;
 			return transition(state);
-		});
+		}));
 	else
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead)
 				return transition(state);
 			auto session = launches++ == 0 ? fixture.session : replacement;
 			runner.installControllableSession(tid, session, agent,
 				NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
 			return resolve(ProcessState.Alive);
-		});
+		}));
 	fixture.session.starting = true;
 
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
@@ -896,14 +903,14 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
 		import cydo.protocol : ContentBlock;
 		task.entryPoint = "service";
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead)
 				return transition(state);
 			++launches;
 			runner.installControllableSession(tid, replacement, agent,
 				NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
 			return resolve(ProcessState.Alive);
-		});
+		}));
 		auto creation = new TaskCreation(TaskCreationHost(
 			taskPrompts: app.taskPrompts,
 			getTask: id => id in app.tasks,
@@ -1018,7 +1025,7 @@ private void checkLifecycleBoundary(LifecycleBoundary boundary)
 	auto replacement = new GatedSubmissionSession;
 	auto transition = runner.makeProcessQueueSF(tid);
 	int launches;
-	task.processQueue = new TaskProcessQueue((ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 		if (state == ProcessState.Dead)
 			return transition(state);
 		if (task.processQueue.deadPending)
@@ -1027,12 +1034,12 @@ private void checkLifecycleBoundary(LifecycleBoundary boundary)
 		runner.installControllableSession(tid, session, agent,
 			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
 		return resolve(ProcessState.Alive);
-	});
+	}));
 	if (boundary == LifecycleBoundary.closedAtGrant)
 	{
 		runner.installControllableSession(tid, fixture.session, agent,
 			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
-		task.processQueue = new TaskProcessQueue(transition, ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(transition, ProcessState.Alive));
 	}
 	else
 		fixture.session.starting = boundary != LifecycleBoundary.endBeforeMapping;
@@ -1222,13 +1229,13 @@ unittest
 	auto runner = outboxTestRunner(fixture, agent);
 	app.taskSessionRunner = runner;
 	auto transition = runner.makeProcessQueueSF(tid);
-	task.processQueue = new TaskProcessQueue((ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 		if (state == ProcessState.Dead)
 			return transition(state);
 		runner.installControllableSession(tid, fixture.session, agent,
 			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
 		return resolve(ProcessState.Alive);
-	});
+	}));
 	fixture.session.starting = true;
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
@@ -1303,7 +1310,7 @@ unittest
 	runner.host_.pauseUnavailableReason = () => cast(string) null;
 	runner.host_.persistTaskPaused = &app.persistence.setTaskPaused;
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installControllableSession(tid, session, agent, NativeHistoryProfile(agent.driver, scratch.path), null);
 
 	assert(runner.pauseTask(tid) is null && task.paused && session.frozen);
@@ -1353,13 +1360,13 @@ unittest
 	auto runner = outboxTestRunner(fixture, agent);
 	app.taskSessionRunner = runner;
 	auto transition = runner.makeProcessQueueSF(tid);
-	task.processQueue = new TaskProcessQueue((ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 		if (state == ProcessState.Dead)
 			return transition(state);
 		runner.installControllableSession(tid, fixture.session, agent,
 			NativeHistoryProfile(AgentDriver.codex, scratch.path), null);
 		return resolve(ProcessState.Alive);
-	});
+	}));
 	fixture.session.starting = true;
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
 		type: "seal_draft", tid: tid, item_id: firstId, text: "user's unreleased draft",
@@ -1417,16 +1424,9 @@ unittest
 		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
 		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		f.configureInitialSubmission(scratch.path);
-		auto sleeper = new SleepingExitFixture(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path, sharedTasks: &f.app.tasks);
 		assert(f.tid == sleeper.task.tid);
 		auto td = &f.app.tasks[f.tid];
-		td.status = TaskStatus.sleeping;
-		td.agentName = "claude";
-		td.taskType = sleeper.task.taskType;
-		td.agentSessionId = sleeper.task.agentSessionId;
-		td.processQueue = sleeper.task.processQueue;
-		td.conditionWait = sleeper.task.conditionWait;
-		sleeper.session.tasks = f.app.tasks;
 		sleeper.runner.host_.sessionRemoving = &f.app.outbox.sessionRemoving;
 		sleeper.runner.host_.taskLaunchFailed = &f.app.outbox.launchFailed;
 		sleeper.runner.host_.broadcastHistoryOperations = (int id) { f.app.outbox.schedule(id); };

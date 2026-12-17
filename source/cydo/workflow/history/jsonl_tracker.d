@@ -884,7 +884,7 @@ struct JsonlTracker
 		import std.algorithm : count, min;
 
 		auto previous = tid in claudeFeeds;
-		auto history = &getTask(tid).history;
+		auto history = &getTask(tid).history();
 		auto sameHistory = previous !is null && previous.historyGeneration == history.generation
 			&& requireLiveContext(tid).sessionId == target.context.sessionId;
 		attachLiveContext(tid, target.context);

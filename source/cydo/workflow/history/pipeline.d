@@ -1932,7 +1932,7 @@ class HistoryEventPipeline
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
-		task.history.resourceTail = update.tail;
+		task.mutateResourceTail((ref ResourceRunTail tail) { tail = update.tail; });
 		if (update.invalidate && (task.history.isLoaded || tid in resourceLoads_))
 			resolveResource(tid, invalidate: true);
 	}
@@ -1964,7 +1964,7 @@ class HistoryEventPipeline
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
-		if (task.history.resourceTail.deliver())
+		if (task.mutateResourceTail((ref ResourceRunTail tail) => tail.deliver()))
 			settleResourceRun(task);
 	}
 
@@ -1972,7 +1972,7 @@ class HistoryEventPipeline
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
-		if (task.history.resourceTail.release())
+		if (task.mutateResourceTail((ref ResourceRunTail tail) => tail.release()))
 			settleResourceRun(task);
 	}
 

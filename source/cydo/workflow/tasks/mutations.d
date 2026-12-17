@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.mutations;
 
+import cydo.domain.tasks.model : TaskTable;
+
 version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 
 version (unittest) import cydo.foundation.client : TestClient;
@@ -411,10 +413,10 @@ public:
 		host_.putTask(result.tid, move(newTd));
 		auto child = host_.getTask(result.tid);
 		assert(child !is null, "Fork child task must exist after insertion");
-		child.processQueue = new TaskProcessQueue(
+		child.installProcessQueue(new TaskProcessQueue(
 			host_.makeProcessQueueSF(result.tid),
 			ProcessState.Dead,
-		);
+		));
 		child.history.reset(watermarkFromPath(result.destinationPath));
 
 		host_.broadcastTaskCreated(TaskCreatedMessage("task_created", result.tid,
@@ -1244,8 +1246,8 @@ private:
 						"Fork child task must exist until fork completion");
 					currentChild.agentSessionId = sessionId;
 					host_.setAgentSessionId(childTid, sessionId);
-					currentChild.processQueue = new TaskProcessQueue(
-						host_.makeProcessQueueSF(childTid), ProcessState.Dead);
+					currentChild.installProcessQueue(new TaskProcessQueue(
+						host_.makeProcessQueueSF(childTid), ProcessState.Dead));
 					// The child's history is driver-served, like its parent's.
 					host_.emitTaskReload(childTid, TaskReloadReason.history_lineage, null);
 					currentChild.history.reset(Watermark.driverServed());
@@ -2314,10 +2316,10 @@ private:
 			auto backupTd = host_.getTask(backup.tid);
 			assert(backupTd !is null,
 				"Undo backup task must exist after insertion");
-			backupTd.processQueue = new TaskProcessQueue(
+			backupTd.installProcessQueue(new TaskProcessQueue(
 				host_.makeProcessQueueSF(backup.tid),
 				ProcessState.Dead,
-			);
+			));
 			backupTd.history.reset(watermarkFromPath(backup.destinationPath));
 			host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
 				backup.tid, td.workspace, td.projectPath, tid, "undo-backup"));
@@ -2439,10 +2441,10 @@ unittest
 		{
 			auto task = TaskData(tid, "local", "/tmp");
 			task.status = initialStatus;
-			task.processQueue = new TaskProcessQueue(
+			task.installProcessQueue(new TaskProcessQueue(
 				(ProcessState goal) => startRefused
 					? reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception("launch refused"))) : resolve(goal),
-				ProcessState.Dead);
+				ProcessState.Dead));
 			int transitions, suggestions;
 			TaskMutationServiceHost host;
 			host.getTask = (int id) => &task;
@@ -2915,15 +2917,14 @@ unittest
 		task.agentSessionId = "adopted-session";
 		task.title = "Adopted conversation";
 		task.status = live ? TaskStatus.active : TaskStatus.completed;
-		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal),
-			live ? ProcessState.Alive : ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) => resolve(goal),
+			live ? ProcessState.Alive : ProcessState.Dead));
 		assert(task.description is null);
 
 		TaskData backup;
 		TaskMutationServiceHost host;
 		host.getTask = (int id) => id == tid ? &task : (id == backup.tid ? &backup : null);
-
-		host.putTask = (int id, TaskData data) { backup = move(data); };
+		host.putTask = (int id, TaskData data) { move(data, backup); };
 		host.persistence = () => &persistence;
 		host.prepareHistoryForkDestination = (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination;
 		host.setTitle = (int id, string title) { persistence.setTitle(id, title); };
@@ -3461,14 +3462,15 @@ unittest
 		operation.attachOwner(owner);
 		openFails = outcome == Outcome.openFailure;
 		expectResume = busy && verified && !killed;
-		task.wasKilledByUser = task.sessionKilled = false;
+		task.sessionKilled = false;
+		task.wasKilledByUser = false;
 		rejectStop = outcome == Outcome.stopFailure;
 		replies = null;
 		effects = null;
 
 		stopped = new Promise!ProcessState;
 		stopFailure = new Promise!void;
-		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 			if (goal == ProcessState.Alive)
 			{
 				assert(expectResume, "failed undo requested a resume");
@@ -3479,7 +3481,7 @@ unittest
 			if (alive)
 				session.end(EndMode.finishTurn);
 			return resolve(ProcessState.Dead);
-		}, alive ? ProcessState.Alive : ProcessState.Dead);
+		}, alive ? ProcessState.Alive : ProcessState.Dead));
 
 		auto socket = MutationReplySocket(&replyInOrder);
 		auto transaction = live ? service.new CodexRevert(socket, tid, "anchor", session)
@@ -3515,7 +3517,8 @@ unittest
 				effects ~= "exit";
 				if (killed)
 				{
-					task.wasKilledByUser = task.sessionKilled = true;
+					task.sessionKilled = true;
+					task.wasKilledByUser = true;
 					task.status = TaskStatus.failed;
 				}
 				else
@@ -3622,7 +3625,8 @@ unittest
 			: killed || (stopExited && !verified) ? TaskStatus.failed : TaskStatus.active));
 		if (busy)
 			assert(!task.processQueue.alivePending);
-		task.wasKilledByUser = task.sessionKilled = false;
+		task.sessionKilled = false;
+		task.wasKilledByUser = false;
 		if (live)
 			assert(session.closed == !verified);
 		else if (outcome != Outcome.openFailure && outcome != Outcome.stopFailure
@@ -3648,12 +3652,12 @@ unittest
 		effects = null;
 
 		auto stopGate = new Promise!ProcessState;
-		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 			if (goal == ProcessState.Dead)
 				return stopGate;
 			assert(busy);
 			return resolve(ProcessState.Alive);
-		}, busy ? ProcessState.Alive : ProcessState.Dead);
+		}, busy ? ProcessState.Alive : ProcessState.Dead));
 
 		auto backupSession = busy ? session : makeSession();
 		privateSession = makeSession();
@@ -3685,7 +3689,7 @@ unittest
 		auto reloadHost = host;
 		reloadHost.getTask = (int value) => value == tid ? &task
 			: value == child.tid ? &child : null;
-		reloadHost.putTask = (int value, TaskData data) { child = move(data); };
+		reloadHost.putTask = (int value, TaskData data) { move(data, child); };
 		reloadHost.persistence = () => &persistence;
 		reloadHost.deleteTask = (int id) { persistence.deleteTask(id); };
 		reloadHost.setTitle = &persistence.setTitle;
@@ -3887,7 +3891,7 @@ unittest
 		hasLiveBatchOwner: (int) => false,
 	));
 	runner.testLaunchProfile = access.profile;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 	runner.resumeTask(tid).ignoreResult();
 	drainNextTicks();
 	assert(revertAgent.sessions.length == 1);
@@ -3967,7 +3971,7 @@ unittest
 	forkDatabase.db.stmt!"UPDATE tasks SET tid = ? WHERE tid = ?".exec(tid, persistedSourceTid);
 	task.description = "source conversation";
 	task.title = "Source";
-	TaskData[int] forkChildren;
+	TaskTable forkChildren;
 	host.getTask = (int id) => id == tid ? &task : id in forkChildren;
 	host.putTask = (int id, TaskData child) { forkChildren[id] = move(child); };
 	host.persistence = () => &forkDatabase;
@@ -4276,7 +4280,11 @@ unittest
 				&& task.error == "Process exited unexpectedly" && !task.exitRequested);
 		if (withWake)
 		{
-			task.launch.nativeHistoryProfile = runner.testLaunchProfile;
+			{
+				auto updatedLaunch = task.copyLaunch();
+				updatedLaunch.nativeHistoryProfile = runner.testLaunchProfile;
+				task.installLaunch(updatedLaunch);
+			}
 			__traits(getMember, forkOwner, "nativeSessionStartedHandler_")(access.sessionId);
 		}
 		assert(replies.length == 0 && revertAgent.forkCalls == forks);
@@ -4540,8 +4548,8 @@ unittest
 	TaskData task = TaskData(1, "local", "/tmp");
 	task.status = TaskStatus.active;
 	auto stop = new Promise!ProcessState;
-	task.processQueue = new TaskProcessQueue(
-		(ProcessState goal) => stop, ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(
+		(ProcessState goal) => stop, ProcessState.Alive));
 
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(1, replyThenExit);
@@ -4652,11 +4660,11 @@ unittest
 	auto session = new YieldGateTestSession;
 	auto dead = new Promise!ProcessState;
 	ProcessState[] goals;
-	task.processQueue = new TaskProcessQueue((ProcessState goal) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 		goals ~= goal;
 		assert(goal == ProcessState.Dead);
 		return dead;
-	}, ProcessState.Alive);
+	}, ProcessState.Alive));
 
 	TaskData backup;
 	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
@@ -4666,7 +4674,7 @@ unittest
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		getTask: &getTask,
-		putTask: (int, TaskData data) { backup = move(data); },
+		putTask: (int, TaskData data) { move(data, backup); },
 		persistence: () => &persistence,
 
 		historyOwner: (int) => HistoryOwner.unbound,
@@ -4895,10 +4903,10 @@ unittest
 	auto access = HistoryAccess(agent, profile, "session", path);
 	auto task = TaskData(tid, "local", tempDir());
 	task.agentName = "claude";
-	task.processQueue = new TaskProcessQueue((ProcessState goal) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 		write(path, current ~ suffix);
 		return resolve(goal);
-	}, ProcessState.Alive);
+	}, ProcessState.Alive));
 	TaskMutationServiceHost host;
 	host.getTask = (int) => &task;
 	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
@@ -4966,10 +4974,10 @@ unittest
 		auto access = HistoryAccess(agent, profile, "session", path);
 		auto task = TaskData(tid, "local", scratch.path);
 		task.agentName = "claude";
-		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 			write(path, changed);
 			return resolve(goal);
-		}, ProcessState.Alive);
+		}, ProcessState.Alive));
 		TaskMutationServiceHost host;
 		host.getTask = (int) => &task;
 		host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
@@ -5026,10 +5034,10 @@ unittest
 
 	auto persistence = Persistence(":memory:", Durability.fast);
 	auto tid = persistence.createTask("", dir);
-	TaskData[int] tasks;
+	TaskTable tasks;
 	auto source = TaskData(tid, "local", dir);
 	source.agentName = "claude";
-	source.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	source.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 	tasks[tid] = move(source);
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "session", path);
@@ -5095,14 +5103,14 @@ unittest
 
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", dir);
-		TaskData[int] tasks;
+		TaskTable tasks;
 		auto source = TaskData(tid, "local", dir);
 		source.agentName = "claude";
-		source.processQueue = new TaskProcessQueue((ProcessState state) {
+		source.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			assert(state == ProcessState.Dead);
 			append(path, later);
 			return resolve(state);
-		}, ProcessState.Alive);
+		}, ProcessState.Alive));
 		tasks[tid] = move(source);
 		auto agent = new ClaudeCodeAgent;
 		auto profile = NativeHistoryProfile(agent.driver, dir);
@@ -5182,7 +5190,7 @@ unittest
 		auto task = TaskData(tid, "local", dir);
 		task.agentName = "claude";
 		task.agentSessionId = "source";
-		task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 		TaskData backup;
 		auto agent = new ClaudeCodeAgent;
 		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "source", path);
@@ -5208,7 +5216,7 @@ unittest
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: getTask,
-			putTask: (int id, TaskData data) { backup = move(data); },
+			putTask: (int id, TaskData data) { move(data, backup); },
 			persistence: () => &persistence,
 			resolveTaskHistory: resolveHistory,
 
@@ -5351,10 +5359,10 @@ unittest
 
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", scratch.path);
-		TaskData[int] tasks;
+		TaskTable tasks;
 		auto source = TaskData(tid, "local", scratch.path);
 		source.agentName = "claude";
-		source.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Dead);
+		source.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Dead));
 		tasks[tid] = move(source);
 		auto agent = new ClaudeCodeAgent;
 		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "source-session", path);
@@ -5552,13 +5560,13 @@ unittest
 		task.agentSessionId = sessionId;
 		task.status = TaskStatus.active;
 		task.description = "Busy Claude task";
-		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Dead));
 		TaskData backup;
 		auto agent = new ClaudeCodeAgent;
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: (int id) => id == tid ? &task : id == backup.tid ? &backup : null,
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
-			putTask: (int id, TaskData child) { backup = move(child); },
+			putTask: (int id, TaskData child) { move(child, backup); },
 			persistence: () => &persistence,
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) =>
 				HistoryForkDestination("backup", buildPath(projects, "backup.jsonl")),
@@ -5735,10 +5743,10 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = profile;
 	auto dead = new Promise!ProcessState;
-	task.processQueue = new TaskProcessQueue((ProcessState goal) {
+	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 		assert(goal == ProcessState.Dead);
 		return dead;
-	}, waitForOwner ? ProcessState.Alive : ProcessState.Dead);
+	}, waitForOwner ? ProcessState.Alive : ProcessState.Dead));
 
 	TaskData backup;
 	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
@@ -5746,7 +5754,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: &getTask,
-		putTask: (int, TaskData data) { backup = move(data); },
+		putTask: (int, TaskData data) { move(data, backup); },
 		persistence: () => &persistence,
 		admitTaskAction: (int value, TaskAction action) {
 			HistoryOperationLaunchContext captured;
@@ -5916,7 +5924,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cold-codex-source", (GitMetadataLaunchFixture fixture) {
 		enum tid = 1;
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[tid] = TaskData(tid, "local", fixture.primaryRepo);
 		auto task = &tasks[tid];
 		task.agentName = "codex";
@@ -6102,7 +6110,7 @@ private void checkPrivateCopilotUndoExit(PrivateCopilotUndo outcome)
 		pauseAvailabilityChanged: (int) {},
 		broadcastHistoryOperations: (int) {},
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead));
 	string[] replies;
 	bool reloaded, woke, checkedEOF;
 	int stopStatusPublications;
@@ -6658,7 +6666,7 @@ private void checkPrivateCopilotHistoryOwner(TaskStatus status, bool kill)
 		publishTaskSnapshot: (int) {},
 		pauseAvailabilityChanged: (int) {},
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 
 	HistorySourceLaunch launch;
 	launch.history.agent = agent;
@@ -6825,7 +6833,7 @@ unittest
 	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
 	auto access = HistoryAccess.driverServed(backupFixture.agent, profile, "source-thread");
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "ws", "/project");
 	tasks[tid].agentName = "codex";
 	tasks[tid].agentSessionId = "source-thread";

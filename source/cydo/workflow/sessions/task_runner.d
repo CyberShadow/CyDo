@@ -1,6 +1,8 @@
 module cydo.workflow.sessions.task_runner;
 
+import cydo.domain.tasks.model : TaskTable, TurnLedger;
 import cydo.foundation.platform.process : EnvironmentEntry;
+
 version (unittest) import cydo.agent.resolver : resolveTaskAgentName, testTaskAgent;
 
 version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
@@ -55,7 +57,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
+import cydo.domain.tasks.model : ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
 import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -902,7 +904,7 @@ class TaskSessionRunner
 		bool promptSubmitted;
 		bool provisionalWake;
 	}
-	package(cydo) SessionBinding[int] sessions_;
+	private SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
 	package(cydo) SharedTmpRuns sharedTmpRuns_;
 	private final class RunHostBinding
@@ -1037,7 +1039,7 @@ class TaskSessionRunner
 		if (task.turns.yielded)
 			return;
 		host_.persistYieldedOutcome(task.tid, task.resultText);
-		task.turns.yield();
+		task.yieldTurn();
 	}
 
 	private bool inYieldGateWindow(const TaskData* task)
@@ -1366,7 +1368,7 @@ class TaskSessionRunner
 	{
 		const wasEnding = sessionEnding(task.tid);
 		// A requested Dead ends the writable session that owns the idle wait.
-		task.turns.setIdleWaitingOnCydo(false);
+		task.setIdleWaitingOnCydo(false);
 		auto pending = observeProcessQueue(task).requestDead(granted, supersedes, intent, task.sessionIncarnation);
 		if (!wasEnding)
 		{
@@ -1704,6 +1706,17 @@ class TaskSessionRunner
 		}
 	}
 
+	version (unittest) package(cydo) void mapTestSession(int tid, AgentSession session, Agent agent = null,
+		NativeHistoryProfile profile = NativeHistoryProfile.init, SessionConfig sessionConfig = SessionConfig.init)
+	{
+		mapSession(tid, SessionBinding(session, agent, profile, sessionConfig));
+	}
+
+	version (unittest) package(cydo) void unmapTestSession(int tid)
+	{
+		unmapSession(tid);
+	}
+
 	private void mapSession(int tid, SessionBinding binding)
 	{
 		if (auto previous = tid in sessions_)
@@ -1780,10 +1793,12 @@ class TaskSessionRunner
 	}
 
 	version (unittest)
-	void installResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile)
+	void installResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile,
+		SessionConfig sessionConfig = SessionConfig.init)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = profile;
+		launch.sessionConfig = sessionConfig;
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun));
@@ -2385,7 +2400,7 @@ class TaskSessionRunner
 			"Live history access does not match its live binding");
 		enforce(td.launch.nativeHistoryProfile == (*binding).profile,
 			"Live history launch does not match its binding profile");
-		return td.launch;
+		return td.copyLaunch();
 	}
 
 private:
@@ -2502,7 +2517,7 @@ public:
 		shutdownParkedCalls_ = calls;
 	}
 
-	static void refuseTaskWakesOnShutdown(ref TaskData[int] tasks)
+	static void refuseTaskWakesOnShutdown(ref TaskTable tasks)
 	{
 		foreach (ref task; tasks)
 			if (auto queue = task.processQueue)
@@ -2591,7 +2606,7 @@ public:
 			return;
 		}
 
-		task.turns.requestEnd();
+		task.requestTurnEnd();
 		queue.supersedeQueuedUserWakes();
 		if (auto dialogs = cast(ExtensionDialogSession) session)
 			dialogs.cancelDialogsForEnd();
@@ -3014,7 +3029,7 @@ public:
 			? buildTaskSessionLaunch(tid, host_.taskAgent(td), inheritedTaskTypeDef(td),
 				inlineGitMetadataSource(),
 				LaunchOwnership.operation, prefixTempDir: prefixTempDir).processLaunch
-			: td.launch;
+			: td.copyLaunch();
 		return OperationLaunch(launch, owned);
 	}
 
@@ -3078,7 +3093,7 @@ public:
 		auto processLaunch = context.prepareProcessLaunch(prefixTempDir);
 		if (ownership == LaunchOwnership.task)
 		{
-			td.launch = processLaunch;
+			td.installLaunch(processLaunch);
 			td.unsandboxedCommandExecution = verdict;
 		}
 		return TaskSessionLaunch(processLaunch, context.sessionConfig, plan.allowPrivilegedTaskOverrides);
@@ -3565,7 +3580,7 @@ public:
 		td.sessionKilled = false;
 		td.exitRequested = false;
 		td.hadTurnResult = false;
-		td.turns.resetOutcome();
+		td.resetTurnOutcome();
 		td.ending = false;
 		td.clearLastSessionStatus();
 		td.turnWorkingTs = 0;
@@ -3753,7 +3768,11 @@ public:
 			copilot.onLiveHistoryEvent = &noteLiveTurn;
 
 		if (taskAgent.lastMcpConfigPath.length > 0)
-			td.launch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
+		{
+			auto updatedLaunch = td.copyLaunch();
+			updatedLaunch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
+			td.installLaunch(updatedLaunch);
+		}
 
 		session.onOutput = (TranslatedEvent ev) {
 			auto stored = tid in sessions_;
@@ -3851,7 +3870,7 @@ public:
 			bool failedYield = inYieldGateWindow(current) && failed && awaited;
 			bool wasBusy = current.turns.busy;
 			endScans_.remove(tid);
-			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting),
+			current.recordTurnResult(TurnResult(failureReason, failedYield, batchWaiting),
 				interrupted);
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
@@ -3923,7 +3942,7 @@ public:
 			if (auto routes = tid in resourceSessions_)
 				foreach (child; (*routes).keys)
 					publishInputDependentRoute(tid, child);
-			current.turns.setIdleWaitingOnCydo(false);
+			current.setIdleWaitingOnCydo(false);
 			infof("Session ending: tid=%d: %s", tid, reason);
 			final switch (cause)
 			{
@@ -4066,7 +4085,7 @@ public:
 			endScans_.remove(tid);
 			if (current !is null)
 			{
-				if (current.turns.detach())
+				if (current.detachTurn())
 				{
 					host_.touchAndPersistLastActive(tid);
 					if (current.turns.quiescent)
@@ -4668,7 +4687,7 @@ public:
 		// their carrier. Capture restored work before waking the task.
 		bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
 			&& host_.hasOutstandingWork(tid);
-		task.turns.setIdleWaitingOnCydo(restoredWork && status == TaskStatus.waiting && task.turns.quiescent);
+		task.setIdleWaitingOnCydo(restoredWork && status == TaskStatus.waiting && task.turns.quiescent);
 		if (status == TaskStatus.active
 			|| (status == TaskStatus.waiting && !restoredWork))
 			resumeActiveTask(tid, !restoredWork, interruption);
@@ -4757,7 +4776,7 @@ public:
 	{
 		auto task = requireTask(tid, "Turn claim requires a live task");
 		bool wasIdle = task.turns.quiescent;
-		auto claim = task.turns.claim(purpose, endGate, () => pauseAvailabilityChanged(tid));
+		auto claim = task.claimTurn(purpose, endGate, () => pauseAvailabilityChanged(tid));
 		if (wasIdle)
 			host_.publishTaskSnapshot(tid);
 		return claim;
@@ -4771,7 +4790,7 @@ public:
 			return;
 		}
 		auto task = host_.getTask(tid);
-		if (task is null || !task.turns.release(claim))
+		if (task is null || !task.releaseTurn(claim))
 			return;
 		host_.publishTaskSnapshot(tid);
 		settleIdle(tid);
@@ -4814,7 +4833,7 @@ public:
 		void settleAlive()
 		{
 			if (!owed.isNull)
-				current.turns.takeResult();
+				current.takeTurnResult();
 			host_.onTaskTurnCompletedAlive(tid);
 		}
 		if (current.status == TaskStatus.failed || (owed.isNull && exitKeepsStatus(current.status)))
@@ -4840,7 +4859,7 @@ public:
 				host_.publishTaskSnapshot(tid);
 				return;
 			}
-			if (running.length > 0 && current.turns.remindBackgroundWork(running))
+			if (running.length > 0 && current.remindTurnBackgroundWork(running))
 			{
 				host_.sendBackgroundWorkReminder(tid, session, running);
 				host_.publishTaskSnapshot(tid);
@@ -4848,14 +4867,14 @@ public:
 			}
 			if (!current.turns.endRequested && host_.awaitsUserAnswer(tid))
 			{
-				current.turns.setIdleWaitingOnCydo(false);
+				current.setIdleWaitingOnCydo(false);
 				if (!owed.isNull || current.status != TaskStatus.alive)
 					settleAlive();
 				else
 					host_.publishTaskSnapshot(tid);
 				return;
 			}
-			current.turns.setIdleWaitingOnCydo(waitingOnCydo);
+			current.setIdleWaitingOnCydo(waitingOnCydo);
 			if (current.status == TaskStatus.waiting || (!waitingOnCydo && owed.isNull))
 				host_.publishTaskSnapshot(tid);
 			else
@@ -4865,7 +4884,7 @@ public:
 			return;
 		}
 
-		current.turns.setIdleWaitingOnCydo(false);
+		current.setIdleWaitingOnCydo(false);
 		bool consumerWaiting = result.batchWaiting
 			|| current.pendingContinuation !is null || hasOnYield;
 		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned
@@ -4942,7 +4961,7 @@ private:
 	private void assistantTurnWorkObserved(int tid, TaskData* current)
 	{
 		noteAgentActivity(tid);
-		bool processingChanged = current.turns.observeTurn();
+		bool processingChanged = current.observeTurn();
 		if (processingChanged)
 		{
 			host_.touchAndPersistLastActive(tid);
@@ -5179,13 +5198,15 @@ private:
 	{
 		import cydo.runtime.launch.sandbox : cleanup;
 
-		cleanup(td.launch.sandbox);
+		auto launch = td.copyLaunch();
+		cleanup(launch.sandbox);
+		td.installLaunch(launch);
 	}
 
 	private void releaseTaskLaunch(TaskData* td)
 	{
 		cleanupTaskLaunch(td);
-		td.launch = ProcessLaunch.init;
+		td.clearLaunch();
 		td.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
 	}
 
@@ -5388,19 +5409,19 @@ unittest
 			sendSystemRestartNudge: (int id, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(id == tid);
 				nudges ~= retryToolCall;
-				task.turns.accept(claim);
+				task.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 		));
 
 		ProcessState observedGoal = ProcessState.Dead;
-		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 			observedGoal = goal;
 			assert(goal == ProcessState.Alive);
-			runner.sessions_[tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession,
+			runner.mapTestSession(tid, new YieldGateTestSession,
 				new ClaudeCodeAgent);
 			return resolve(goal);
-		});
+		}));
 		runner.resumeInFlightTasks(noResumeTasks);
 		drainNextTicks();
 		assert(task.status == after);
@@ -5456,10 +5477,10 @@ unittest
 unittest
 {
 	enum parentTid = 1;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[parentTid] = TaskData(parentTid, "local", "/tmp/cydo-late-tool-announcement");
 	tasks[parentTid].status = TaskStatus.active;
-	tasks[parentTid].turns.observeTurn();
+	tasks[parentTid].observeTurn();
 
 	string[] log;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -5516,7 +5537,7 @@ unittest
 	assert(log == []);
 
 	// An AskUserQuestion call stops the task's processing the same way.
-	tasks[parentTid].turns.closeTurnForTest();
+	tasks[parentTid].closeTurnForTest();
 	output(`{"type":"item/started","item_id":"call_2","item_type":"tool_use",`
 		~ `"name":"AskUserQuestion","tool_server":"cydo","tool_source":"mcp"}`);
 	assert(!tasks[parentTid].turns.busy);
@@ -5563,7 +5584,7 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}\n");
 			auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].agentName = "claude";
 			tasks[1].taskType = "worker";
@@ -5599,7 +5620,7 @@ version (unittest) private void assertLinkedWorktreeGitMetadataMode(scope ref co
 			assert(!reachesWorktree["writable"]);
 			assert(!reachesWorktree["readonly"]);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = taskTypeName;
 			tasks[1].agentName = "claude";
@@ -5893,7 +5914,7 @@ version (unittest) package(cydo) SandboxConfig unrestrictedLaunchTestSandbox()
 }
 
 version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
-	TaskData[int]* tasks, TaskTypeCatalog catalog, GitMetadataLaunchFixture fixture,
+	TaskTable* tasks, TaskTypeCatalog catalog, GitMetadataLaunchFixture fixture,
 	SandboxConfig workspaceSandbox, string worktreePath, string taskCwd,
 	string mcpSocketPath = "", string taskDirPath = "",
 	bool isolateFilesystem = false, string configuredTmpDir = "",
@@ -5973,7 +5994,7 @@ unittest
 				auto workspaceSandbox = unrestrictedLaunchTestSandbox();
 				workspaceSandbox.isolate_filesystem =
 					SetInfo!bool(isolated);
-				TaskData[int] tasks;
+				TaskTable tasks;
 				foreach (tid; [1, 2])
 				{
 					tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
@@ -6029,7 +6050,7 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			foreach (tid; [1, 2])
 			{
 				tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
@@ -6074,7 +6095,7 @@ unittest
 				"task_types:\n"
 				~ "  operation:\n"
 				~ "    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "operation";
 			tasks[1].agentName = "claude";
@@ -6104,7 +6125,7 @@ task_types:
   operation:
     model_class: "{{ missing_model() if agent == 'pool' else ('small' if agent == 'claude' else 'large') }}"
 EOS");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.taskType = "operation";
@@ -6147,7 +6168,7 @@ version (unittest) private void withSandboxedCommandTestRunner(scope ref const(S
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  operation:\n    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "operation";
 			tasks[1].agentName = "claude";
@@ -6180,9 +6201,21 @@ unittest
 
 	withSandboxedCommandTestRunner(gitEnv, "live",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture fixture) {
-			td.launch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
-			td.launch.cmdPrefix = ["false", "--"];
-			td.launch.sandboxPrefix = ["env", "MARK=live"];
+			{
+				auto updatedLaunch = td.copyLaunch();
+				updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
+				td.installLaunch(updatedLaunch);
+			}
+			{
+				auto updatedLaunch = td.copyLaunch();
+				updatedLaunch.cmdPrefix = ["false", "--"];
+				td.installLaunch(updatedLaunch);
+			}
+			{
+				auto updatedLaunch = td.copyLaunch();
+				updatedLaunch.sandboxPrefix = ["env", "MARK=live"];
+				td.installLaunch(updatedLaunch);
+			}
 			assert(td.overrides == TaskOverrides.init);
 			runner.host_.currentConfig().workspaces = [];
 			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
@@ -6325,14 +6358,14 @@ unittest
 			auto sandbox = unrestrictedLaunchTestSandbox();
 			auto profileRoot = buildPath(fixture.root, "copilot-profile");
 			sandbox.env["COPILOT_HOME"] = profileRoot;
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.status = TaskStatus.completed;
 			task.agentName = "copilot";
 			task.agentSessionId = "stopped-session";
 			task.taskType = "worker";
-			task.overrides.effort = "high";
+			task.overrides = TaskOverrides(effort: Nullable!string("high"));
 			auto agent = new PassiveHistoryTestAgent;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				sandbox, "", fixture.linkedCheckout, driver: AgentDriver.copilot, lookupAgent: (int) => agent);
@@ -6378,7 +6411,7 @@ unittest
 			auto workspaceProfile = buildPath(fixture.root, "workspace-codex-profile");
 			auto workspaceSandbox = unrestrictedLaunchTestSandbox();
 			workspaceSandbox.env["CODEX_HOME"] = workspaceProfile;
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.status = TaskStatus.importable;
@@ -6446,7 +6479,7 @@ unittest
 	];
 	config.agents["claude"] = configuredAgent;
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "", "");
 	tasks[1].taskType = "conversation";
 	tasks[1].agentName = "claude";
@@ -6483,7 +6516,7 @@ unittest
 version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref const(ScopedEnv) gitEnv,
 	string fixtureName, string agentName, string executableEnvName, Agent agent,
 	bool stop = false,
-	void delegate(TaskSessionRunner, TaskData[int]*, string[]*) checkSession = null,
+	void delegate(TaskSessionRunner, TaskTable*, string[]*) checkSession = null,
 	void delegate(int tid) failPermissionPrompt = null, bool shuttingDown = false,
 	string childScript = "while IFS= read -r line; do :; done\n")
 {
@@ -6520,7 +6553,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			config.workspaces = [WorkspaceConfig(name: "local", root: fixture.workspaceRoot,
 				sandbox: unrestrictedLaunchTestSandbox())];
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "runner";
 			tasks[1].agentName = agentName;
@@ -6594,7 +6627,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				shuttingDown: () => shutdownInProgress,
 				taskTypeCatalog: catalog,
 			));
-			tasks[1].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			tasks[1].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
 			assert(lifecycle == ["open"]);
@@ -7138,7 +7171,7 @@ unittest
 	auto agent = new SynchronousCloseTestAgent;
 	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-processing-exit", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
-			(*tasks)[1].turns.observeTurn();
+			(*tasks)[1].observeTurn();
 			runner.endTask(1);
 			drainNextTicks();
 			assert(*lifecycle == ["open", "last-active", "fail", "close", "close"]);
@@ -7158,7 +7191,7 @@ unittest
 			auto task = &(*tasks)[1];
 			task.status = TaskStatus.active;
 			task.relationType = "subtask";
-			task.turns.observeTurn();
+			task.observeTurn();
 			enum turnStart = 42;
 			enum turnEnd = 43;
 			auto persistence = Persistence(":memory:", Durability.fast);
@@ -7193,7 +7226,7 @@ unittest
 			: "cydo-task-runner-idle-shutdown", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
 				if (processing)
-					(*tasks)[1].turns.observeTurn();
+					(*tasks)[1].observeTurn();
 				runner.endTask(1);
 				runner.shutdownSessions();
 				drainNextTicks();
@@ -7225,7 +7258,7 @@ unittest
 }
 
 version (unittest) private TaskSessionRunner yieldGateTestRunner(
-	TaskData[int]* tasks, GitMetadataLaunchFixture fixture)
+	TaskTable* tasks, GitMetadataLaunchFixture fixture)
 {
 	auto catalog = gitMetadataTaskCatalog(fixture,
 		"task_types:\n"
@@ -7247,7 +7280,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-report-output-gate",
 		(GitMetadataLaunchFixture fixture) {
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			tasks[1].taskType = "reporter";
 			auto runner = yieldGateTestRunner(&tasks, fixture);
@@ -7273,7 +7306,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-commit-output-gate",
 		(GitMetadataLaunchFixture fixture) {
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			tasks[2] = TaskData(2, "local", fixture.primaryRepo);
 			tasks[2].parentTid = 1;
@@ -7310,7 +7343,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-worktree-output-gate",
 		(GitMetadataLaunchFixture fixture) {
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			tasks[1].taskType = "worker";
 			tasks[1].worktreeTid = 1;
@@ -7331,7 +7364,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-grandparent-fork-base",
 		(GitMetadataLaunchFixture fixture) {
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			tasks[1].worktreeTid = 1;
 			tasks[2] = TaskData(2, "local", fixture.primaryRepo);
@@ -7367,7 +7400,7 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-worktree-branch-exemptions",
 		(GitMetadataLaunchFixture fixture) {
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			tasks[1].taskType = "writer";
 			tasks[1].worktreeTid = 1;
@@ -7399,7 +7432,7 @@ unittest
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			auto session = agent.session;
 			session.exitOnClose = false;
-			(*tasks)[1].turns.observeTurn();
+			(*tasks)[1].observeTurn();
 			runner.requestTaskEnd(1);
 			runner.requestTaskEnd(1);
 			drainNextTicks();
@@ -7426,7 +7459,7 @@ unittest
 			: "cydo-task-runner-resume-idle", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
 				auto task = &(*tasks)[1];
-				task.turns.observeTurn();
+				task.observeTurn();
 				task.compactionReminder.compacted();
 				if (!replacementWorks)
 					task.compactionReminder.submitted("reminder");
@@ -7548,7 +7581,7 @@ unittest
 
 			auto mcpSocket = buildPath(fixture.root, "mcp.sock");
 			write(mcpSocket, "");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "writable";
 			tasks[1].agentName = "claude";
@@ -7596,7 +7629,7 @@ unittest
 			auto managedGitDir = checkedTestGit(["-C", managedCheckout, "rev-parse",
 				"--path-format=absolute", "--git-dir"]);
 
-			TaskData[int] readonlyTasks;
+			TaskTable readonlyTasks;
 			readonlyTasks[2] = TaskData(2, "local", fixture.linkedCheckout);
 			readonlyTasks[2].taskType = "readonly";
 			readonlyTasks[2].agentName = "claude";
@@ -7637,7 +7670,7 @@ unittest
 				~ "    model_class: large\n");
 			SandboxPaths prepare(string checkout, SandboxConfig workspaceSandbox)
 			{
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", checkout);
 				tasks[1].taskType = "writable";
 				tasks[1].agentName = "claude";
@@ -7731,7 +7764,7 @@ unittest
 
 			foreach (mode; [PathMode.ro, PathMode.tmpfs])
 			{
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 				tasks[1].taskType = "writable";
 				tasks[1].agentName = "claude";
@@ -7757,7 +7790,7 @@ unittest
 			write(mcpSocket, "");
 			foreach (ancestorMode; [PathMode.rw, PathMode.tmpfs])
 			{
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 				tasks[1].taskType = "writable";
 				tasks[1].agentName = "claude";
@@ -7914,7 +7947,7 @@ unittest
 			auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout)
 				.byName("writable");
 			assert(typeDef !is null);
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "writable";
 			tasks[1].agentName = "claude";
@@ -7960,7 +7993,7 @@ unittest
 			auto reachesWorktree = catalog.reachesWorktreeFor(fixture.linkedCheckout);
 			assert(reachesWorktree !is null && !reachesWorktree["managed"]);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "managed";
 			tasks[1].agentName = "claude";
@@ -8013,7 +8046,7 @@ version (unittest) private void assertReadOnlyManagedWorktreeAccess(scope ref co
 		auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("readonly");
 		assert(typeDef !is null);
 
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
 		tasks[tid].taskType = "readonly";
 		tasks[tid].agentName = "claude";
@@ -8080,7 +8113,7 @@ unittest
 				~ "    model_class: large\n");
 			auto types = catalog.getTaskTypesForProject(fixture.primaryRepo);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
 			auto task = &tasks[1];
 			task.taskType = "parent";
@@ -8140,7 +8173,7 @@ unittest
 			auto typeDef = types.byName("a");
 			assert(typeDef !is null);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "a";
 			tasks[1].agentName = "claude";
@@ -8176,7 +8209,7 @@ unittest // Shipped steward type exposes CreateWorktree and grants writable comm
 			auto typeDef = types.byName("steward");
 			assert(typeDef !is null && typeDef.read_only);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "steward";
 			tasks[1].agentName = "claude";
@@ -8217,7 +8250,7 @@ unittest
 			auto reachesWorktree = catalog.reachesWorktreeFor(fixture.linkedCheckout);
 			assert(reachesWorktree !is null && reachesWorktree["parent"]);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "parent";
 			tasks[1].agentName = "claude";
@@ -8265,7 +8298,7 @@ unittest
 			auto typeDef = taskTypes.byName("managed");
 			assert(typeDef !is null);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "managed";
 			tasks[1].agentName = "claude";
@@ -8314,7 +8347,7 @@ unittest
 			auto reachesWorktree = catalog.reachesWorktreeFor(projectPath);
 			assert(reachesWorktree !is null && reachesWorktree["parent"]);
 
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", projectPath);
 			tasks[1].taskType = "parent";
 			tasks[1].agentName = "claude";
@@ -8349,8 +8382,8 @@ unittest
 		publishTaskSnapshot: (int) { snapshots++; },
 		broadcastHistoryOperations: (int) { historyUpdates++; },
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
-	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, claude);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
+	runner.mapTestSession(task.tid, new YieldGateTestSession, claude);
 	assert(runner.taskAgent(task.tid) is claude);
 	assertThrown!Exception(runner.launchAgent(task.tid));
 	assert(taskCapabilities(task, runner.taskAgent(task.tid)).background_tool_call);
@@ -8393,7 +8426,9 @@ unittest
 @("A virtual task uses the attached route's image acceptance")
 unittest
 {
-	TaskData[int] tasks = [1: TaskData(1, "local", "/tmp"), 2: TaskData(2, "local", "/tmp")];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/tmp");
+	tasks[2] = TaskData(2, "local", "/tmp");
 	auto child = &tasks[2];
 	child.parentTid = 1;
 	child.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
@@ -8646,7 +8681,7 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.taskType = "runner";
@@ -8678,7 +8713,7 @@ unittest
 				onTaskTurnCompletedAlive = (int tid) { ++completions; };
 			}
 
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
 			runner.endTask(1);
@@ -8734,7 +8769,7 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.taskType = "runner";
@@ -8751,11 +8786,11 @@ unittest
 			runner.host_.sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
 			runner.host_.checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs);
 			runner.host_.checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
 
-			task.turns.observeTurn();
+			task.observeTurn();
 			if (deadPending)
 			{
 				runner.requestDead(1, null, EndMode.terminate).ignoreResult();
@@ -8785,7 +8820,7 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.taskType = "runner";
@@ -8806,12 +8841,12 @@ unittest
 					assert(false, "A failed task must not be reminded before End");
 				};
 			}
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
 
 			agent.session.runningBackgroundWork = [BackgroundWork.init];
-			task.turns.observeTurn();
+			task.observeTurn();
 			task.compactionReminder.compacted();
 			task.compactionReminder.submitted("reminder");
 			task.compactionReminder.echoed("reminder");
@@ -8819,7 +8854,7 @@ unittest
 			assert(completions == 1 && task.turns.failed && !task.processQueue.deadPending);
 			assert(!task.compactionReminder.owed);
 
-			task.turns.accept(runner.claimTurn(1, TurnPurpose.aside));
+			task.acceptTurn(runner.claimTurn(1, TurnPurpose.aside));
 			runner.requestTaskEnd(1);
 			assert(task.turns.endRequested && !task.processQueue.deadPending);
 			task.compactionReminder.compacted();
@@ -8848,7 +8883,7 @@ unittest
 				"task_types:\n  runner:\n    model_class: large\n");
 			foreach (mainFailed; [false, true])
 			{
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 				auto task = &tasks[1];
 				task.taskType = "runner";
@@ -8866,15 +8901,15 @@ unittest
 					onTaskTurnCompletedAlive = (int tid) {};
 					persistResultText = (int tid, string text) {};
 				}
-				task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+				task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
 
 				auto report = mainFailed ? "main failure" : "main report";
-				task.turns.observeTurn();
+				task.observeTurn();
 				agent.session.result(mainFailed, report);
 				assert(task.turns.quiescent && task.turns.failed == mainFailed);
-				task.turns.accept(runner.claimTurn(1, TurnPurpose.aside));
+				task.acceptTurn(runner.claimTurn(1, TurnPurpose.aside));
 				runner.requestTaskEnd(1);
 				runner.requestTaskEnd(1);
 				assert(task.processQueue.deadPending && runner.sessionEnding(1));
@@ -8965,7 +9000,7 @@ version (unittest) void finishFollowUpSession(scope ref const(ScopedEnv) gitEnv,
 			child.projectPath = fixture.linkedCheckout;
 			scope(exit) child.projectPath = originalProjectPath;
 			auto runner = new FollowUpExitRunner(fixture.root, host);
-			child.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(child.tid));
+			child.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(child.tid)));
 			runner.resumeTask(child.tid).ignoreResult();
 			drainNextTicks();
 			auto awaitingAnswer = host.hasPendingChildQuestion(child.tid);
@@ -9042,6 +9077,9 @@ unittest
 
 version (unittest) package(cydo) final class DeferredExitTestSession : YieldGateTestAgent.FreezerSession
 {
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.protocol : ContentBlock;
+
 	bool running = true;
 	bool killable;
 	int scopeKills, processKills;
@@ -9154,7 +9192,7 @@ unittest
 	auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: workspace);
 	auto catalog = gitMetadataTaskCatalog(fixture,
 		"task_types:\n  runner:\n    model_class: large\n");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "local", "");
 	auto task = &tasks[1];
 	task.taskType = "runner";
@@ -9202,8 +9240,8 @@ unittest
 			TaskNotificationChange notification) { task.status = status; };
 		recordChildTerminal = (int tid) => true;
 	}
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
-		ProcessState.Dead);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1),
+		ProcessState.Dead));
 	runner.resumeTask(1).ignoreResult();
 	drainNextTicks();
 	assert(agent.sessions.length == 1);
@@ -9239,7 +9277,7 @@ unittest
 	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: workspace);
 	auto catalog = gitMetadataTaskCatalog(fixture,
 		"task_types:\n  runner:\n    model_class: large\n");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", "");
 	auto task = &tasks[tid];
 	task.taskType = "runner";
@@ -9271,7 +9309,7 @@ unittest
 		resetHistoryWatermarkAfterExit = (int) {};
 		recordChildTerminal = (int) => true;
 	}
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 
 	assert(runner.historyOwner(tid) == HistoryOwner.none);
 	runner.resumeTask(tid).except((Exception e) { assert(false, e.msg); }).ignoreResult();
@@ -9329,7 +9367,7 @@ unittest
 			(GitMetadataLaunchFixture fixture) {
 				auto catalog = gitMetadataTaskCatalog(fixture,
 					"task_types:\n  runner:\n    model_class: large\n");
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", "");
 				auto task = &tasks[1];
 				task.taskType = "runner";
@@ -9377,8 +9415,8 @@ unittest
 					};
 				}
 
-				task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
-					ProcessState.Dead);
+				task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1),
+					ProcessState.Dead));
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
 				assert(agent.sessions.length == 1);
@@ -9436,7 +9474,7 @@ unittest
 	auto scratch = TestDir("pi-task-kill");
 	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
 	auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  runner:\n    model_class: large\n");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", "");
 	auto task = &tasks[tid];
 	task.taskType = "runner";
@@ -9455,7 +9493,7 @@ unittest
 	runner.host_.hasPendingChildQuestion = (int) => false;
 	runner.host_.hasLiveBatchOwner = (int) => false;
 	runner.host_.recordChildTerminal = (int) => true;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	bool killRequested, killDisabledWhileMapped;
 	int[] exitCodes;
@@ -9512,7 +9550,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  runner:\n    model_class: large\n");
 		auto agent = new UnattachedExitTestCodexAgent;
-		TaskData[int] tasks;
+		TaskTable tasks;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot, driver: AgentDriver.codex);
 		int failedStatusWrites;
@@ -9584,7 +9622,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		task.taskType = "runner";
 		task.agentName = "codex";
 		task.status = TaskStatus.alive;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		runner.resumeTask(tid).ignoreResult();
 		scope (exit) runner.cleanupTaskLaunch(task);
 		drainNextTicks();
@@ -9662,7 +9700,7 @@ unittest
 				~ "  chat: {description: Chat, prompt_template: prompts/blank.md}\n");
 			auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
 			auto agent = new LinkedWorktreeSandboxTestAgent();
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].agentName = "claude";
 			tasks[1].taskType = "worker";
@@ -9718,8 +9756,16 @@ unittest
 			assert(trusted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.yes);
 
-			tasks[1].overrides.isolate_filesystem = false;
-			tasks[1].overrides.isolate_processes = false;
+			{
+				TaskOverrides updatedOverrides = tasks[1].overrides;
+				updatedOverrides.isolate_filesystem = false;
+				tasks[1].overrides = updatedOverrides;
+			}
+			{
+				TaskOverrides updatedOverrides = tasks[1].overrides;
+				updatedOverrides.isolate_processes = false;
+				tasks[1].overrides = updatedOverrides;
+			}
 			auto unrestricted = trustedRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
 			assert(!unrestricted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
@@ -9746,10 +9792,10 @@ unittest
 			throw failure;
 		},
 	));
-	task.processQueue = new TaskProcessQueue(delegate Promise!ProcessState(ProcessState state) {
+	task.installProcessQueue(new TaskProcessQueue(delegate Promise!ProcessState(ProcessState state) {
 		assert(state == ProcessState.Alive);
 		return reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception("resume rejected")));
-	});
+	}));
 	runner.resumeActiveTask(1, true);
 	assert(collectException(drainNextTicks()) is failure);
 }
@@ -9767,7 +9813,7 @@ unittest
 			(GitMetadataLaunchFixture fixture) {
 				auto catalog = gitMetadataTaskCatalog(fixture,
 					"task_types:\n  runner:\n    model_class: large\n");
-				TaskData[int] tasks;
+				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", "");
 				auto task = &tasks[1];
 				task.taskType = "runner";
@@ -9826,9 +9872,9 @@ unittest
 				if (site == Site.publishAfterDead || failsDuringFinalization)
 				{
 					auto stopping = new Promise!ProcessState;
-					task.processQueue = new TaskProcessQueue(
+					task.installProcessQueue(new TaskProcessQueue(
 						(ProcessState goal) => goal == ProcessState.Dead
-							? stopping : transition(goal), ProcessState.Alive);
+							? stopping : transition(goal), ProcessState.Alive));
 					task.processQueue.requestDead().ignoreResult();
 					drainNextTicks();
 					runner.resumeTask(1).ignoreResult();
@@ -9838,7 +9884,7 @@ unittest
 				}
 				else
 				{
-					task.processQueue = new TaskProcessQueue(transition, ProcessState.Dead);
+					task.installProcessQueue(new TaskProcessQueue(transition, ProcessState.Dead));
 					runner.resumeTask(1).ignoreResult();
 				}
 				assert(collectException(drainNextTicks()) is failure);
@@ -9878,7 +9924,7 @@ unittest
 	auto sessionPath = buildPath(root, "live-session");
 	auto path = buildPath(sessionPath, "child.jsonl");
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "local", root);
 	tasks[1].agentSessionId = "persisted-session";
 	tasks[2] = TaskData(2, "local", root);
@@ -9896,7 +9942,7 @@ unittest
 	auto agent = new BoundResourcePathTestAgent;
 	auto session = new YieldGateTestSession;
 	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
-	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, agent,
+	runner.mapTestSession(1, session, agent,
 		NativeHistoryProfile(AgentDriver.claude, buildPath(root, "other-profile")));
 	runner.liveHistoryBindings_[1] = LiveHistoryBinding(session, agent, profile,
 		"live-session", true);
@@ -9974,7 +10020,7 @@ unittest
 		enum master = "Blank launch master";
 		write(buildPath(fixture.root, "defs", "system_prompts", "master.md"), master);
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("blank");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		tasks[1].agentName = "claude";
 		tasks[1].taskType = "blank";
@@ -10005,7 +10051,7 @@ unittest
 		auto catalog = new TaskTypeCatalog(buildPath(fixture.root, "config"), dirName(packagedPath),
 			packagedPath, (string name) => [name]);
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("conversation");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		foreach (tid; [1, 2])
 		{
 			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
@@ -10035,7 +10081,7 @@ unittest // Only launches that render developer prompts check the stored role te
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: large}\n");
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		auto td = &tasks[1];
 		td.agentName = "claude";
@@ -10045,7 +10091,11 @@ unittest // Only launches that render developer prompts check the stored role te
 			"", fixture.linkedCheckout, lookupAgent: (int) => agent);
 		auto config = runner.host_.currentConfig();
 
-		td.overrides.system_prompt_template = "Role override";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.system_prompt_template = "Role override";
+			td.overrides = updatedOverrides;
+		}
 		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		runner.host_.shuttingDown = () => false;
 		import std.exception : collectException;
@@ -10062,7 +10112,7 @@ unittest // Only launches that render developer prompts check the stored role te
 		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
 		assert(launch.sessionConfig.appendSystemPrompt.canFind("Role override"));
 		launchSandbox.cleanup(launch.processLaunch.sandbox);
-		td.launch = ProcessLaunch.init;
+		td.clearLaunch();
 
 		td.firstSubmissionAccepted = true;
 		td.agentSessionId = "previous-session";
@@ -10084,7 +10134,7 @@ unittest
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: large}\n");
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		tasks[1].agentName = "claude";
 		tasks[1].taskType = "worker";
@@ -10096,10 +10146,14 @@ unittest
 		auto baseline = runner.prepareTaskSessionLaunch(1, agent, type);
 		assert(baseline.processLaunch.sandbox.isolate_environment);
 		launchSandbox.cleanup(baseline.processLaunch.sandbox);
-		tasks[1].launch = ProcessLaunch.init;
+		tasks[1].clearLaunch();
 
 		tasks[1].agentSessionId = "previous-session";
-		tasks[1].overrides.isolate_environment = false;
+		{
+			TaskOverrides updatedOverrides = tasks[1].overrides;
+			updatedOverrides.isolate_environment = false;
+			tasks[1].overrides = updatedOverrides;
+		}
 		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, type));
 		assert(failure && failure.msg == "Environment isolation requires "
 			~ "sandbox.allow_privileged_task_overrides for agent 'claude' / workspace 'local'. "
@@ -10134,7 +10188,7 @@ unittest
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  reader: {read_only: true}\n  writer: {}\n");
 		auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		tasks[1].agentName = "claude";
 		tasks[1].taskType = "reader";
@@ -10143,7 +10197,11 @@ unittest
 		auto agent = new LinkedWorktreeSandboxTestAgent();
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, checkout, checkout,
 			lookupAgent: (int) => cast(Agent) agent);
-		tasks[1].overrides.read_only = false;
+		{
+			TaskOverrides updatedOverrides = tasks[1].overrides;
+			updatedOverrides.read_only = false;
+			tasks[1].overrides = updatedOverrides;
+		}
 		tasks[1].worktreeTid = 2;
 		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, types.byName("reader")));
 		assert(failure && failure.msg.canFind("shared worktree"));
@@ -10164,7 +10222,11 @@ unittest
 		assert(absent.processLaunch.sandbox.paths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.rw);
 
 		tasks[1].taskType = "writer";
-		tasks[1].overrides.read_only = true;
+		{
+			TaskOverrides updatedOverrides = tasks[1].overrides;
+			updatedOverrides.read_only = true;
+			tasks[1].overrides = updatedOverrides;
+		}
 		tasks[1].worktreeTid = 2;
 		auto tightened = runner.prepareTaskSessionLaunch(1, agent, types.byName("writer"));
 		assert(tightened.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.ro);
@@ -10183,7 +10245,7 @@ unittest
 	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-model", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: '{{ workspace }}'}\n");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		auto td = &tasks[1];
 		td.agentName = "claude";
@@ -10198,13 +10260,25 @@ unittest
 			fixture.linkedCheckout, lookupAgent: (int) => agent);
 		assert(runner.resolveTaskModel(td).model == "inherited-model");
 
-		td.overrides.model_class = "custom";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.model_class = "custom";
+			td.overrides = updatedOverrides;
+		}
 		assert(runner.resolveTaskModel(td) == ModelSpec(ModelSpecFields("selected-model", "high")));
-		td.overrides.effort = "low";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.effort = "low";
+			td.overrides = updatedOverrides;
+		}
 		assert(runner.resolveTaskModel(td) == ModelSpec(ModelSpecFields("selected-model", "low")));
 
 		td.taskType = "removed-type";
-		td.overrides.allow_native_subagents = true;
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.allow_native_subagents = true;
+			td.overrides = updatedOverrides;
+		}
 		auto config = runner.host_.currentConfig();
 		size_t configLookups;
 		runner.host_.currentConfig = () {
@@ -10234,7 +10308,7 @@ unittest // Before the driver reports a model, usage follows the resolved model 
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-resolved-usage-model", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		tasks[1].agentName = "claude";
 		tasks[1].taskType = "worker";
@@ -10255,7 +10329,7 @@ unittest // Launch and draft usage agree when no model is passed.
 		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n"
 			~ "  worker: {model_class: large}\n"
 			~ "  default-model: {model_class: \"{% if agent == 'nobody' %}large{% endif %}\"}\n");
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 		auto td = &tasks[1];
 		td.agentName = "claude";
@@ -10281,7 +10355,11 @@ unittest // Launch and draft usage agree when no model is passed.
 			assert(runner.usageModelForTask(1) is null);
 		}
 
-		td.overrides.model_class = "small";
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.model_class = "small";
+			td.overrides = updatedOverrides;
+		}
 		assert(TaskSessionRunner.launchModelSpec("local", "claude", agent, null,
 			td.overrides).model == "haiku");
 	});
@@ -10302,7 +10380,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	auto scratch = TestDir("cydo-live-usage-model");
 	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
 	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", scratch.path);
 	tasks[tid].agentName = "claude";
 	tasks[tid].taskType = "worker";
@@ -10311,7 +10389,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", scratch.path);
 	configureControllableSessionHost(runner.host_, agent);
-	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.host_.usageAgentForSession = (int) => "claude";
 	string[] publishedModels;
 	runner.host_.publishTaskSnapshot = (int id) {
@@ -10355,7 +10433,7 @@ unittest
 				}
 			},
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive));
 		runner.mapSession(1, TaskSessionRunner.SessionBinding(session));
 		runner.sessions_[1].startup = new Promise!void;
 		replyToLoad();
@@ -10380,7 +10458,7 @@ unittest
 		getTask: tid => &task,
 		publishTaskSnapshot: (int tid) { publications ~= session.publishedInputState; },
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive));
 	runner.mapSession(1, TaskSessionRunner.SessionBinding(session));
 	auto startup = new Promise!void;
 	runner.sessions_[1].startup = startup;
@@ -10419,7 +10497,7 @@ unittest
 	auto scratch = TestDir("cydo-published-state-runner");
 	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
 	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", scratch.path);
 	tasks[tid].agentName = "claude";
 	tasks[tid].taskType = "worker";
@@ -10428,7 +10506,7 @@ unittest
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", scratch.path);
 	configureControllableSessionHost(runner.host_, agent);
-	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	int[] published;
 	runner.host_.publishTaskSnapshot = (int id) { published ~= id; };
@@ -10472,7 +10550,7 @@ unittest // Native title callbacks forward only for the task's current session w
 	auto scratch = TestDir("cydo-native-title-runner");
 	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
 	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", scratch.path);
 	tasks[tid].agentName = "claude";
 	tasks[tid].taskType = "worker";
@@ -10481,7 +10559,7 @@ unittest // Native title callbacks forward only for the task's current session w
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", scratch.path);
 	configureControllableSessionHost(runner.host_, agent);
-	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	bool shuttingDown;
 	runner.host_.shuttingDown = () => shuttingDown;
@@ -10545,7 +10623,9 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	import cydo.runtime.config.limits : MemorySize;
 	import cydo.runtime.launch.types : AgentScope;
 
-	TaskData[int] tasks;
+	private TaskTable ownedTasks;
+	private TaskTable* taskTable;
+	@property ref TaskTable tasks() { return *taskTable; }
 	TaskSessionRunner runner;
 	DeferredExitTestAgent agent;
 	bool shuttingDown;
@@ -10557,8 +10637,9 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	int[] exitCodes;
 
 	this(string root, TaskStatus status, string nativeId = "existing-session", bool startSession = true,
-		bool onYield = false)
+		bool onYield = false, TaskTable* sharedTasks = null)
 	{
+		taskTable = sharedTasks is null ? &ownedTasks : sharedTasks;
 		auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: root);
 		auto types = "task_types:\n  runner:\n    model_class: large\n";
 		if (onYield)
@@ -10566,7 +10647,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 				~ "  next: {model_class: large}\n";
 		auto catalog = gitMetadataTaskCatalog(fixture, types);
 		agent = new DeferredExitTestAgent;
-		runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		runner = gitMetadataTestRunner(taskTable, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", root);
 		with (runner.host_)
 		{
@@ -10630,23 +10711,31 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) {
 				assert(target is runner.sessionForTask(tid));
 				nudges ~= notice;
-				tasks[tid].turns.accept(claim);
+				tasks[tid].acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			};
 		}
-		addTask(1, status, nativeId, startSession);
+		if (sharedTasks is null)
+			addTask(1, status, nativeId, startSession);
+		else
+			initializeTask(1, status, nativeId, startSession);
 	}
 
 	void addTask(int tid, TaskStatus status, string nativeId = "existing-session", bool startSession = true)
 	{
 		tasks[tid] = TaskData(tid, "local", "");
+		tasks[tid].firstSubmissionAccepted = status != TaskStatus.pending;
+		initializeTask(tid, status, nativeId, startSession);
+	}
+
+	private void initializeTask(int tid, TaskStatus status, string nativeId, bool startSession)
+	{
 		auto task = &tasks[tid];
 		task.taskType = "runner";
 		task.agentName = "claude";
 		task.agentSessionId = nativeId;
 		task.status = status;
-		task.firstSubmissionAccepted = status != TaskStatus.pending;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 		if (startSession)
 		{
 			runner.resumeTask(tid).ignoreResult();
@@ -10664,9 +10753,11 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		assert(session !is null);
 		if (attributed)
 		{
-			AgentScope agentScope;
-			agentScope.memory.max = MemorySize.fromString("1G");
-			task.launch.sandbox.agentScope = agentScope;
+			AgentScope memoryScope;
+			memoryScope.memory.max = MemorySize.fromString("1G");
+			auto launch = task.copyLaunch();
+			launch.sandbox.agentScope = memoryScope;
+			task.installLaunch(launch);
 			session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 		}
 		session.exit(-9);
@@ -10826,7 +10917,7 @@ unittest
 	runner.host_.onTaskTurnCompletedAlive = (int tid) {};
 	runner.host_.startJsonlWatch = (int tid) {};
 	runner.host_.broadcastHistoryOperations = (int tid) {};
-	task.turns.accept(runner.claimTurn(1, TurnPurpose.userWork));
+	task.acceptTurn(runner.claimTurn(1, TurnPurpose.userWork));
 	auto result = TranslatedEvent(`{"type":"turn/result","result":"Recovered"}`, null);
 	auto original = fixture.agent.sessions[0];
 	original.emit(result);
@@ -11071,7 +11162,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			},
 			recordChildTerminal: id => true,
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 		if (scenario.canFind("recovery"))
 			runner.resumeInFlightTasks();
 		else
@@ -11187,7 +11278,7 @@ unittest
 	withGitMetadataLaunchFixture(gitEnv, "cydo-failed-construction-pool-reload",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}\n");
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			auto task = &tasks[1];
 			task.taskType = "worker";
@@ -11531,15 +11622,15 @@ unittest
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryTool) {
 				assert(tid == 1 && target is session && retryTool);
 				nudges++;
-				task.turns.accept(claim);
+				task.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 		));
-		task.processQueue = new TaskProcessQueue((ProcessState state) {
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			assert(state == ProcessState.Alive && !task.paused && persisted == [false]);
-			runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+			runner.mapTestSession(1, session, new ClaudeCodeAgent);
 			return resolve(state);
-		});
+		}));
 
 		runner.resumeInFlightTasks();
 		drainNextTicks();
@@ -11576,8 +11667,8 @@ unittest
 		persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
 	));
 	auto session = new FreezerRefusal;
-	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
-	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
+	runner.mapTestSession(1, session, new ClaudeCodeAgent);
 
 	assert(runner.pauseTask(1) == hostReason);
 	hostReason = null;
@@ -11639,9 +11730,9 @@ unittest
 		closeToolCalls: (int tid) {},
 		publishTaskSnapshot: &observePublication,
 	));
-	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 	auto session = new PausedKillSession;
-	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+	runner.mapTestSession(1, session, new ClaudeCodeAgent);
 
 	assertKillOffer(runner, 1, TaskSessionRunner.KillAction.killProcess, false, true);
 	assert(runner.killTask(1, false) is null);
@@ -11664,7 +11755,7 @@ unittest
 	task.paused = true;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int) => &task, shuttingDown: () => false));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 	task.processQueue.requestAlive(() => resolve()).ignoreResult();
 	assertThrown!AssertError(drainNextTicks());
 	HistoryAccess source;
@@ -11698,7 +11789,7 @@ unittest
 			pauseAvailabilityChanged: &publish,
 			broadcastHistoryOperations: (int) {},
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 
 		auto releaseLease = runner.beginHistoryOperation(tid);
 		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
@@ -11912,7 +12003,7 @@ version (unittest) private final class LaunchProbeFixture
 				return pendingProbe;
 			};
 		runner = lifecycle.runner = new TaskSessionRunner(host);
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 	}
 
 	void wake(bool userReopen = false)
@@ -12014,12 +12105,10 @@ version (unittest) private void configureLaunchProbePool(LaunchProbeFixture fixt
 	runner.host_.taskAgent = (const TaskData* task) => TaskAgent(
 		resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound),
 		lifecycle.agent);
+	lifecycle.tasks[2].projectPath = git.primaryRepo;
+	lifecycle.tasks[2].worktreeTid = 1;
 	foreach (ref task; lifecycle.tasks)
-	{
 		task.agentName = "rotation";
-		task.projectPath = git.primaryRepo;
-		task.worktreeTid = 1;
-	}
 }
 
 @("Pool assignment follows wake order when the second launch probe finishes first")
@@ -12529,7 +12618,9 @@ unittest
 	import cydo.runtime.launch.types : AgentScope;
 	AgentScope scopeConfig;
 	scopeConfig.memory.max = MemorySize.fromString("1G");
-	task.launch.sandbox.agentScope = scopeConfig;
+	auto launch = task.copyLaunch();
+	launch.sandbox.agentScope = scopeConfig;
+	task.installLaunch(launch);
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 
 	session.exit(-9);
@@ -12637,7 +12728,7 @@ unittest
 		restarted.runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
 			assert(target is restarted.runner.sessionForTask(tid));
 			++nudges;
-			restarted.task.turns.accept(claim);
+			restarted.task.acceptTurn(claim);
 			return resolve(SubmissionOutcome());
 		};
 		restarted.runner.resumeInFlightTasks();
@@ -12659,7 +12750,9 @@ unittest
 	runner.host_.snapshotTaskIds = () => [1];
 	AgentScope scopeConfig;
 	scopeConfig.memory.max = MemorySize.fromString("1G");
-	task.launch.sandbox.agentScope = scopeConfig;
+	auto launch = task.copyLaunch();
+	launch.sandbox.agentScope = scopeConfig;
+	task.installLaunch(launch);
 	auto session = fixture.agent.sessions[0];
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 
@@ -12833,7 +12926,7 @@ unittest
 			},
 			recordChildTerminal: (int id) => false,
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		auto releaseLease = runner.beginHistoryOperation(tid);
 		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 		void delegate(int) confirmedExit;
@@ -12901,7 +12994,7 @@ unittest
 	auto test = new TestCopilotEchoOrder(false);
 	auto fixture = GitMetadataLaunchFixture(root: dir.path, workspaceRoot: dir.path);
 	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {runner: {model_class: large}}");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, "local", dir.path);
 	auto task = &tasks[tid];
 	task.agentSessionId = "echo-order";
@@ -12925,7 +13018,7 @@ unittest
 		assert(from.canFind(task.status));
 		task.status = to;
 	};
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installControllableSession(tid, test.session, agent, profile, task.agentSessionId);
 	assert(runner.resolveTaskHistory(tid).requireAccess().isDriverServed);
 
@@ -12969,11 +13062,12 @@ version (unittest) package(cydo) final class SleepingExitFixture
 
 	alias session this;
 
-	this(string root, string command = "exit 1", long timeout = 120, long age = 1_000, bool onYield = false)
+	this(string root, string command = "exit 1", long timeout = 120, long age = 1_000, bool onYield = false,
+		TaskTable* sharedTasks = null)
 	{
 		this.command = command;
 		this.timeout = timeout;
-		session = new MemoryExitFixture(root, TaskStatus.sleeping, "saved-session", false, onYield);
+		session = new MemoryExitFixture(root, TaskStatus.sleeping, "saved-session", false, onYield, sharedTasks);
 		database = Persistence(":memory:", Durability.fast);
 		assert(database.createTask() == 1);
 		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
@@ -13045,7 +13139,8 @@ unittest
 	auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
 	auto task = f.task;
 	task.relationType = "subtask";
-	task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+	task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil,
+		null, null, null, ConditionWaitSpec("marker", "exit 1", 60));
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
@@ -13060,9 +13155,6 @@ unittest
 	));
 	f.runner.host_.conditionWaits = () => waits;
 	f.runner.host_.spawnContinuation = (int) { assert(false, "WaitUntil spawned a continuation"); };
-	task.pendingContinuation.wait.description = "marker";
-	task.pendingContinuation.wait.command = "exit 1";
-	task.pendingContinuation.wait.intervalSeconds = 60;
 
 	f.runner.host_.persistYieldedOutcome = (int, string) {
 		assert(false, "WaitUntil opened a yield window");
@@ -13676,7 +13768,7 @@ unittest
 		assert(shippedGuidance.length > 0);
 		auto catalog = new TaskTypeCatalog(buildPath(fixture.root, "config"), defs, packaged, name => [name]);
 
-		TaskData[int] tasks;
+		TaskTable tasks;
 		void addTask(int tid, string type, int parent = 0, string relation = null, string entryPoint = null)
 		{
 			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
@@ -13695,7 +13787,7 @@ unittest
 		addTask(6, "conversation", 1, "subtask");
 		tasks[6].agentName = "claude";
 		addTask(7, "conversation", 1, "native-subagent");
-		tasks[7].resource.kind = TaskResourceKind.codex_thread;
+		tasks[7].resource = TaskResource(TaskResourceKind.codex_thread);
 		addTask(8, "conversation", 7, "fork");
 
 		auto codex = new UnattachedExitTestCodexAgent;
@@ -13748,4 +13840,11 @@ unittest
 		catalog.reloadProjects();
 		assert(guidanceFor(2) is null, "blank project override");
 	});
+}
+
+unittest
+{
+	TaskData task = TaskData(1, "local", "/project");
+	static assert(!__traits(compiles, task.title_ = ""));
+	static assert(!__traits(compiles, task.turns.observeTurn()));
 }

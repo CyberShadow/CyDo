@@ -17,7 +17,7 @@ import std.string : splitLines, strip;
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome;
-import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
+import cydo.domain.tasks.model : TaskData, TaskTable, TurnClaim, TurnLedger, TurnPurpose;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.foundation.text.template_functions : PromptConfigException;
@@ -381,7 +381,7 @@ unittest
 	checkedTestGit(["-C", repo, "commit", "-am", "second", "-q"]);
 	auto secondCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[2] = TaskData(2, "local", repo);
 	tasks[2].taskType = "implementation";
 	tasks[2].worktreeTid = 2;
@@ -479,7 +479,7 @@ unittest
 
 	auto output = buildPath(repo, "output.md");
 	write(output, "legacy output");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[2] = TaskData(2, "local", repo);
 	tasks[2].taskType = "implementation";
 	tasks[2].worktreeTid = 2;
@@ -649,11 +649,11 @@ unittest
 			return resolve(SubmissionOutcome());
 		},
 	));
-	auto claim = task.turns.claim(TurnPurpose.mainWork);
+	auto claim = task.claimTurn(TurnPurpose.mainWork);
 	bool settled;
 	delivery.sendSystemRestartNudge(1, old, claim, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
-		settled = task.turns.release(claim);
+		settled = task.releaseTurn(claim);
 	}).ignoreResult();
 	old.end(EndMode.finishTurn);
 	mapped = replacement;

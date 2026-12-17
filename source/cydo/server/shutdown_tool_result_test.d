@@ -115,7 +115,7 @@ private void checkShutdownRepair(ExitCase scenario)
 		events ~= "remove";
 	};
 
-	fixture.task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	fixture.task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installResourceTestOwner(tid, session, agent, profile);
 	session.nativeSessionStarted(nativeId);
 	fixture.shuttingDown = scenario != ExitCase.ordinary;

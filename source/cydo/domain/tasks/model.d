@@ -192,7 +192,7 @@ TaskData loadedTask(const ref Persistence.TaskRow row, DraftImage[] draftImages)
 	td.lastActive = row.lastActive;
 	td.naggedYieldGates = row.naggedYieldGates;
 	if (row.yielded)
-		td.turns.yield();
+		td.yieldTurn();
 	td.needsAttention = row.needsAttention;
 	td.titleGenDone = td.resource.isVirtual || row.title.length > 0;
 	return td;
@@ -455,6 +455,8 @@ private shared ulong nextHistoryGeneration;
 
 struct HistoryStore
 {
+	@disable void opAssign(HistoryStore);
+
 	import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
 	// Store generation guards async loads and lineage work. Reload can
 	// invalidate delivery without replacing the underlying store.
@@ -634,7 +636,7 @@ public:
     }
 
     @property ResourceHistoryReplay resourceReplay() { return resourceReplay_; }
-    package(cydo) @property ref ResourceRunTail resourceTail() { return resourceTail_; }
+    package(cydo) @property ref const(ResourceRunTail) resourceTail() const return { return resourceTail_; }
     @property ResourceRunState resourceRunState() const pure { return resourceTail_.state; }
 
     // Mirror diagnostics belong to the resource, independently of replay generations.
@@ -1469,6 +1471,26 @@ final class TaskProcessQueue
 	private Vec!Wake wakes_;
 	private void delegate() onPendingChanged_;
 
+	private TaskData* catalogTask_;
+
+	private void mutatePending(scope void delegate() mutation)
+	{
+		auto task = catalogTask_;
+		if (task is null)
+		{
+			mutation();
+			return;
+		}
+
+		const wasDeadPending = deadPending, wasAlivePending = alivePending;
+		const hadUserWake = task.currentUserWakePending;
+		mutation();
+		if (wasDeadPending != deadPending || wasAlivePending != alivePending
+			|| hadUserWake != task.currentUserWakePending)
+			task.catalogChanged();
+	}
+
+
 	void observePendingChanges(void delegate() callback)
 	{
 		assert(callback !is null);
@@ -1525,7 +1547,7 @@ final class TaskProcessQueue
 			const wasAlivePending = alivePending;
 			const hadUserWake = userWakePending(reopenGeneration);
 			wake.granted = granted;
-			wakes_ ~= wake;
+			mutatePending({ wakes_ ~= wake; });
 			enqueueWake(wake);
 			if (onPendingChanged_ && (!wasAlivePending || (!reopenGeneration.isNull && !hadUserWake)))
 				onPendingChanged_();
@@ -1547,7 +1569,8 @@ final class TaskProcessQueue
 			requestDead().ignoreResult();
 			return;
 		}
-		auto pending = move(wakes_);
+		Vec!Wake pending;
+		mutatePending({ pending = move(wakes_); });
 		foreach (wake; pending[])
 			++wake.ticket;
 		if (onPendingChanged_)
@@ -1561,9 +1584,11 @@ final class TaskProcessQueue
 	{
 		if (!userWakePending)
 			return false;
-		foreach (wake; wakes_[])
-			if (!wake.reopenGeneration.isNull)
-				wake.superseded = true;
+		mutatePending({
+			foreach (wake; wakes_[])
+				if (!wake.reopenGeneration.isNull)
+					wake.superseded = true;
+		});
 		if (onPendingChanged_)
 			onPendingChanged_();
 		return true;
@@ -1574,7 +1599,8 @@ final class TaskProcessQueue
 		assert(!closed_);
 		closed_ = true;
 		const wasAlivePending = alivePending;
-		auto pending = move(wakes_);
+		Vec!Wake pending;
+		mutatePending({ pending = move(wakes_); });
 		if (wasAlivePending && onPendingChanged_)
 			onPendingChanged_();
 		foreach (wake; pending[])
@@ -1590,7 +1616,7 @@ final class TaskProcessQueue
 		void removeHead()
 		{
 			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
-			wakes_.popFront();
+			mutatePending({ wakes_.popFront(); });
 			if (onPendingChanged_ && !wake.superseded
 				&& (!alivePending || (!wake.reopenGeneration.isNull && !userWakePending(wake.reopenGeneration))))
 				onPendingChanged_();
@@ -1633,18 +1659,20 @@ final class TaskProcessQueue
 		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
 		const wasAlivePending = alivePending;
 		const hadUserWake = userWakePending;
-		auto pending = move(wakes_);
-		foreach (wake; pending[])
-			if (wake.sessionBound || !reopen)
-			{
-				++wake.ticket;
-				wake.reject(new SessionSubmissionCancelled("session transport lost"));
-			}
-			else
-			{
-				wakes_ ~= wake;
-				enqueueWake(wake);
-			}
+		mutatePending({
+			auto pending = move(wakes_);
+			foreach (wake; pending[])
+				if (wake.sessionBound || !reopen)
+				{
+					++wake.ticket;
+					wake.reject(new SessionSubmissionCancelled("session transport lost"));
+				}
+				else
+				{
+					wakes_ ~= wake;
+					enqueueWake(wake);
+				}
+		});
 		if (onPendingChanged_ && (wasAlivePending != alivePending || hadUserWake != userWakePending))
 			onPendingChanged_();
 	}
@@ -1661,8 +1689,10 @@ final class TaskProcessQueue
 			request.intent.userEnd |= intent.userEnd;
 			if (supersedes && alivePending)
 			{
-				foreach (wake; wakes_[])
-					wake.superseded = true;
+				mutatePending({
+					foreach (wake; wakes_[])
+						wake.superseded = true;
+				});
 				if (onPendingChanged_)
 					onPendingChanged_();
 			}
@@ -1692,15 +1722,17 @@ final class TaskProcessQueue
 		request.intent = intent;
 		request.incarnation = incarnation;
 		const wasAlivePending = alivePending;
-		pendingDead_[request] = true;
-		if (supersedes && wasAlivePending)
-			foreach (wake; wakes_[])
-				wake.superseded = true;
+		mutatePending({
+			pendingDead_[request] = true;
+			if (supersedes && wasAlivePending)
+				foreach (wake; wakes_[])
+					wake.superseded = true;
+		});
 		if ((pendingDead_.length == 1 || wasAlivePending != alivePending) && onPendingChanged_)
 			onPendingChanged_();
 		void dequeue()
 		{
-			pendingDead_.remove(request);
+			mutatePending({ pendingDead_.remove(request); });
 			if (!deadPending && onPendingChanged_)
 				onPendingChanged_();
 		}
@@ -1726,7 +1758,7 @@ final class TaskProcessQueue
 version (unittest) package(cydo) TaskData* withTestProcessQueue(TaskData* task)
 {
 	if (task !is null && task.processQueue is null)
-		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) => resolve(goal)));
 	return task;
 }
 
@@ -2546,7 +2578,7 @@ version (unittest) SubmissionOutcome receiveForTest(TaskData* task, TurnClaim cl
 		return SubmissionOutcome(new SessionSubmissionCancelled("session ended before acceptance"));
 	if (commit !is null)
 		commit(task);
-	task.turns.accept(claim);
+	task.acceptTurn(claim);
 	return outcome;
 }
 
@@ -2778,16 +2810,175 @@ unittest
 	assertThrown!AssertError(reminder.submitted("e"));
 }
 
-struct TaskData
+interface CatalogObserver
 {
-	this(int tid, string workspace, string projectPath)
+	void taskChanged(int tid);
+}
+
+struct TaskTable
+{
+	@disable this(this);
+	@disable void opAssign(TaskTable);
+
+	private struct Slot
 	{
-		enforce(tid > 0, "Task id must be positive");
-		this.tid = tid;
-		this.workspace = workspace;
-		this.projectPath = projectPath;
+		TaskData task;
+
+		@disable this(this);
+		void opAssign(Slot replacement)
+		{
+			import core.lifetime : move;
+			move(replacement.task, task);
+		}
 	}
 
+	private Slot[int] entries;
+	private CatalogObserver observer;
+
+	void bindObserver(CatalogObserver value)
+	{
+		assert(observer is null && value !is null);
+		observer = value;
+		foreach (ref entry; entries)
+			entry.task.bindCatalogObserver(value);
+	}
+
+	void opIndexAssign(TaskData entry, int tid)
+	{
+		import core.lifetime : move;
+
+		assert(tid == entry.tid && entry.observer_ is null);
+		if (auto previous = tid in entries)
+		{
+			assert(!entry.catalogPending || previous.task.catalogPending,
+				"A pending task cannot replace a visible task");
+			previous.task.bindCatalogObserver(null);
+		}
+		entries[tid] = Slot(move(entry));
+		auto stored = &entries[tid].task;
+		stored.bindCatalogObserver(observer);
+		if (observer !is null && !stored.catalogPending)
+			observer.taskChanged(tid);
+	}
+
+	bool remove(int tid)
+	{
+		auto entry = tid in entries;
+		if (entry is null)
+			return false;
+		entry.task.bindCatalogObserver(null);
+		entries.remove(tid);
+		if (observer !is null)
+			observer.taskChanged(tid);
+		return true;
+	}
+
+	ref TaskData opIndex(int tid) return { return entries[tid].task; }
+
+	TaskData* opBinaryRight(string op : "in")(int tid)
+	{
+		auto slot = tid in entries;
+		return slot is null ? null : &slot.task;
+	}
+	@property size_t length() const { return entries.length; }
+	@property int[] keys() const { return entries.keys; }
+
+	int opApply(scope int delegate(ref TaskData) visit)
+	{
+		foreach (ref entry; entries)
+			if (auto result = visit(entry.task))
+				return result;
+		return 0;
+	}
+
+	int opApply(scope int delegate(int, ref TaskData) visit)
+	{
+		foreach (tid, ref entry; entries)
+			if (auto result = visit(tid, entry.task))
+				return result;
+		return 0;
+	}
+}
+
+struct TaskData
+{
+	@disable this(this);
+	@disable void opAssign(TaskData);
+
+	private CatalogObserver observer_;
+	private bool catalogPending_;
+
+	@property bool catalogPending() const { return catalogPending_; }
+	@property void catalogPending(bool value)
+	{
+		assert(catalogPending_ && !value);
+		catalogPending_ = false;
+		catalogChanged();
+	}
+
+	private void catalogChanged()
+	{
+		if (observer_ !is null)
+			observer_.taskChanged(tid_);
+	}
+
+	private auto mutateTurns(string method, Args...)(Args args)
+	{
+		const busy = turns_.busy;
+		const endRequested = turns_.endRequested;
+		const submissionPending = turns_.submissionPending;
+		scope (exit)
+			if (busy != turns_.busy || endRequested != turns_.endRequested
+				|| submissionPending != turns_.submissionPending)
+				catalogChanged();
+		return __traits(getMember, turns_, method)(args);
+	}
+
+	auto claimTurn(TurnPurpose purpose, bool endGate = false, void delegate() submissionStateChanged = null)
+	{
+		return mutateTurns!"claim"(purpose, endGate, submissionStateChanged);
+	}
+	void setIdleWaitingOnCydo(bool waiting) { turns_.setIdleWaitingOnCydo(waiting); }
+	void observeIdleWaitChanges(void delegate() callback) { turns_.onIdleWaitChanged = callback; }
+	auto acceptTurn(TurnClaim claim) { return mutateTurns!"accept"(claim); }
+	auto releaseTurn(TurnClaim claim) { return mutateTurns!"release"(claim); }
+	auto observeTurn() { return mutateTurns!"observeTurn"(); }
+	auto recordTurnResult(TurnResult result, bool interrupted = false) { return mutateTurns!"turnResult"(result, interrupted); }
+	auto yieldTurn() { return mutateTurns!"yield"(); }
+	auto takeTurnResult() { return mutateTurns!"takeResult"(); }
+	auto resetTurnOutcome() { return mutateTurns!"resetOutcome"(); }
+	auto detachTurn() { return mutateTurns!"detach"(); }
+	auto remindTurnBackgroundWork(const(BackgroundWork)[] running) { return mutateTurns!"remindBackgroundWork"(running); }
+	auto requestTurnEnd() { return mutateTurns!"requestEnd"(); }
+	auto endTurnUserOwnership() { return mutateTurns!"endUserOwnership"(); }
+	auto reopenTurnForUser() { return mutateTurns!"reopenForUser"(); }
+	auto startTurnAssignment() { return mutateTurns!"startAssignment"(); }
+	version (unittest) auto closeTurnForTest() { return mutateTurns!"closeTurnForTest"(); }
+
+	void installLaunch(ProcessLaunch launch)
+	{
+		launch_ = launch;
+		catalogChanged();
+	}
+
+	ProcessLaunch copyLaunch() { return launch_; }
+	void clearLaunch() { installLaunch(ProcessLaunch.init); }
+
+
+	this(int tid, string workspace, string projectPath, bool catalogPending = false)
+	{
+		enforce(tid > 0, "Task id must be positive");
+		this.tid_ = tid;
+		this.catalogPending_ = catalogPending;
+		this.workspace_ = workspace;
+		this.projectPath_ = projectPath;
+	}
+
+	private int tid_;
+	@property int tid() const { return tid_; }
+	private string agentSessionId_;
+	@property string agentSessionId() const { return agentSessionId_; }
+	@property void agentSessionId(string value) { agentSessionId_ = value; catalogChanged(); }
 	bool isRunning(bool sessionAlive) const pure
 	{
 		if (runStateFromOwnerHost(resource.kind))
@@ -2795,9 +2986,9 @@ struct TaskData
 		return resource.isVirtual ? resourceRunState == ResourceRunState.running : sessionAlive;
 	}
 
-	NativeRunView resourceNativeRun;
-	int tid;
-	string agentSessionId;
+	private NativeRunView resourceNativeRun_;
+	@property const(NativeRunView) resourceNativeRun() const pure { return resourceNativeRun_; }
+	@property void resourceNativeRun(NativeRunView value) { resourceNativeRun_ = value; catalogChanged(); }
 
 	@property bool agentBound() const
 	{
@@ -2806,8 +2997,39 @@ struct TaskData
 
 	string description;
 	// The browser must leave the initial prompt alone once accepted or assigned by a workflow.
-	bool firstSubmissionAccepted;
-	bool paused;
+	private bool firstSubmissionAccepted_;
+	@property bool firstSubmissionAccepted() const { return firstSubmissionAccepted_; }
+	@property void firstSubmissionAccepted(bool value) { firstSubmissionAccepted_ = value; catalogChanged(); }
+	private string entryPoint_;
+	@property string entryPoint() const { return entryPoint_; }
+	@property void entryPoint(string value) { entryPoint_ = value; catalogChanged(); }
+	private string taskType_ = "blank";
+	@property string taskType() const { return taskType_; }
+	@property void taskType(string value) { taskType_ = value; catalogChanged(); }
+	private string agentName_ = "claude";
+	@property string agentName() const { return agentName_; }
+	@property void agentName(string value) { agentName_ = value; catalogChanged(); }
+	private int parentTid_;
+	@property int parentTid() const { return parentTid_; }
+	@property void parentTid(int value) { parentTid_ = value; catalogChanged(); }
+	private string relationType_;
+	@property string relationType() const { return relationType_; }
+	@property void relationType(string value) { relationType_ = value; catalogChanged(); }
+	private int creatorTid_;
+	@property int creatorTid() const { return creatorTid_; }
+	@property void creatorTid(int value) { creatorTid_ = value; catalogChanged(); }
+	private string workspace_;
+	@property string workspace() const { return workspace_; }
+	@property void workspace(string value) { assert(!ownsWorktree); workspace_ = value; catalogChanged(); }
+	private string projectPath_;
+	@property string projectPath() const { return projectPath_; }
+	@property void projectPath(string value) { assert(!ownsWorktree); projectPath_ = value; catalogChanged(); }
+	private int worktreeTid_;  // 0 = no worktree; own tid = owns worktree; other tid = shares worktree
+	@property int worktreeTid() const { return worktreeTid_; }
+	@property void worktreeTid(int value) { worktreeTid_ = value; catalogChanged(); }
+	private bool paused_;
+	@property bool paused() const pure { return paused_; }
+	@property void paused(bool value) { paused_ = value; catalogChanged(); }
 	// Driver-served fork/undo requests admitted and not yet answered; Pause is refused while non-zero.
 	private uint historyOperations_;
 	@property uint historyOperations() const { return historyOperations_; }
@@ -2816,24 +3038,34 @@ struct TaskData
 	{
 		assert(!paused);
 		if (++historyOperations_ == 1)
+		{
+			catalogChanged();
 			changed(tid);
+		}
 	}
 
 	void releaseHistoryOperation(void delegate(int) changed)
 	{
 		assert(historyOperations_ > 0);
 		if (--historyOperations_ == 0)
+		{
+			catalogChanged();
 			changed(tid);
+		}
 	}
-	string entryPoint;
-	string taskType = "blank";
-	string agentName = "claude";
-	int parentTid;
-	TaskResource resource;
-	string resourceToolUseId;
+	private TaskResource resource_;
+	@property const(TaskResource) resource() const pure { return resource_; }
+	@property void resource(TaskResource value) { resource_ = value; catalogChanged(); }
+	private string resourceToolUseId_;
+	@property string resourceToolUseId() const pure { return resourceToolUseId_; }
+	@property void resourceToolUseId(string value) { resourceToolUseId_ = value; catalogChanged(); }
 	@property ResourceRunState resourceRunState() const pure { return history.resourceRunState; }
-	Nullable!bool resourceDirectInput;
-	bool resourceMissing;
+	private Nullable!bool resourceDirectInput_;
+	@property const(Nullable!bool) resourceDirectInput() const pure { return resourceDirectInput_; }
+	@property void resourceDirectInput(Nullable!bool value) { resourceDirectInput_ = value; catalogChanged(); }
+	private bool resourceMissing_;
+	@property bool resourceMissing() const pure { return resourceMissing_; }
+	@property void resourceMissing(bool value) { resourceMissing_ = value; catalogChanged(); }
 	Nullable!ulong resourceHistoryByteLimit;
 	bool resourceMarkerAbsent;
 
@@ -2842,18 +3074,25 @@ struct TaskData
 		return resource.kind == TaskResourceKind.claude_pre_undo
 			&& resourceHistoryByteLimit.isNull && !resourceMarkerAbsent;
 	}
-	string relationType;
-	int creatorTid;
-	string workspace;
-	string projectPath;
-	int worktreeTid;  // 0 = no worktree; own tid = owns worktree; other tid = shares worktree
 	string taskStartHead;
-	TaskOverrides overrides;
-	string title;
-	TaskStatus status = TaskStatus.pending;
-	bool archived;
-	long createdAt;    // StdTime; 0 = not set
-	long lastActive;   // StdTime; 0 = not set
+	private TaskOverrides overrides_;
+	@property ref const(TaskOverrides) overrides() const { return overrides_; }
+	@property void overrides(TaskOverrides value) { overrides_ = value; catalogChanged(); }
+	private string title_;
+	@property string title() const { return title_; }
+	@property void title(string value) { title_ = value; catalogChanged(); }
+	private TaskStatus status_ = TaskStatus.pending;
+	@property TaskStatus status() const pure { return status_; }
+	@property void status(TaskStatus value) { status_ = value; catalogChanged(); }
+	private bool archived_;
+	@property bool archived() const { return archived_; }
+	@property void archived(bool value) { archived_ = value; catalogChanged(); }
+	private long createdAt_;    // StdTime; 0 = not set
+	@property long createdAt() const { return createdAt_; }
+	@property void createdAt(long value) { createdAt_ = value; catalogChanged(); }
+	private long lastActive_;   // StdTime; 0 = not set
+	@property long lastActive() const { return lastActive_; }
+	@property void lastActive(long value) { lastActive_ = value; catalogChanged(); }
 	NaggedYieldGates naggedYieldGates;
 
 	/// Git repository root for the selected project.
@@ -2880,11 +3119,25 @@ struct TaskData
 		return worktreeTid > 0;
 	}
 
-	string draft = "";
-	long draftRev;
-	DraftImage[] draftImages;
-	OutboxItem[] outbox;
-	Nullable!OutboxItem sending;
+	private string draft_ = "";
+	@property string draft() const { return draft_; }
+	@property void draft(string value) { draft_ = value; catalogChanged(); }
+	private DraftImage[] draftImages_;
+	@property const(DraftImage)[] draftImages() const { return draftImages_; }
+	@property void draftImages(const(DraftImage)[] value) { draftImages_ = value.dup; catalogChanged(); }
+	private long draftRev_;
+	@property long draftRev() const { return draftRev_; }
+	@property void draftRev(long value) { draftRev_ = value; catalogChanged(); }
+	private OutboxItem[] outbox_;
+	private Nullable!OutboxItem sending_;
+	@property const(OutboxItem)[] outbox() const { return outbox_; }
+	@property ref const(Nullable!OutboxItem) sending() const return { return sending_; }
+
+	void mutateOutbox(scope void delegate(ref OutboxItem[], ref Nullable!OutboxItem) mutate)
+	{
+		mutate(outbox_, sending_);
+		catalogChanged();
+	}
 	bool sendingReceiptAccepted;
 	OutboxLifecycle outboxLifecycle;
 	private bool sessionStartClaimed;
@@ -2908,9 +3161,10 @@ struct TaskData
 	void updateComposer(string text, string site, string detail = null)
 	{
 		auto old = draft;
-		draft = text;
-		++draftRev;
+		draft_ = text;
+		++draftRev_;
 		logDraftWrite(tid, status, site, old, text, detail);
+		catalogChanged();
 	}
 
 	OutboxEntry[] outboxEntries()
@@ -2922,9 +3176,9 @@ struct TaskData
 		if (!sending.isNull)
 		{
 			auto item = sending.get;
-			entries ~= OutboxEntry(item.id, item.text, item.images, OutboxItemState.sending);
+			entries ~= OutboxEntry(item.id, item.text, item.images.dup, OutboxItemState.sending);
 		}
-		return entries ~ outbox.map!(item => OutboxEntry(item.id, item.text, item.images,
+		return entries ~ outbox.map!(item => OutboxEntry(item.id, item.text, item.images.dup,
 			OutboxItemState.queued)).array;
 	}
 
@@ -2936,21 +3190,81 @@ struct TaskData
 	private NativeSendTrace[] nativeSendTrace;
 	private size_t nativeSendTraceCount;
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
-	ProcessLaunch launch;
+	private ProcessLaunch launch_;
+	@property ref const(ProcessLaunch) launch() const { return launch_; }
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
-	HistoryStore history;     // unified: JSONL file events + live stdout events
-	TaskProcessQueue processQueue;
-	bool archiving;  // true while an archive/unarchive request is queued or running
-	bool archivingTo;  // goal of the accepted request, valid only while archiving
+	private HistoryStore history_;
+	@property ref HistoryStore history() pure return { return history_; }
+	@property ref const(HistoryStore) history() const pure return { return history_; }
+
+	void installHistory(HistoryStore replacement)
+	{
+		import core.lifetime : move;
+
+		move(replacement, history_);
+		catalogChanged();
+	}
+
+	auto mutateResourceTail(Result)(scope Result delegate(ref ResourceRunTail) mutate)
+	{
+		const previous = resourceRunState;
+		scope (exit)
+			if (previous != resourceRunState)
+				catalogChanged();
+		return mutate(history_.resourceTail_);
+	}
+	private TaskProcessQueue processQueue_;
+	@property TaskProcessQueue processQueue() { return processQueue_; }
+	@property const(TaskProcessQueue) processQueue() const { return processQueue_; }
+
+	void installProcessQueue(TaskProcessQueue queue)
+	{
+		assert(queue is null || queue.catalogTask_ is null || queue.catalogTask_ is &this);
+		if (observer_ !is null && processQueue_ !is null)
+			processQueue_.catalogTask_ = null;
+		processQueue_ = queue;
+		if (observer_ !is null && processQueue_ !is null)
+			processQueue_.catalogTask_ = &this;
+		catalogChanged();
+	}
+
+	private void bindCatalogObserver(CatalogObserver observer)
+	{
+		// Associative-array values have stable addresses while their entries are present.
+		if (processQueue_ !is null)
+		{
+			if (observer !is null)
+			{
+				assert(processQueue_.catalogTask_ is null || processQueue_.catalogTask_ is &this);
+				processQueue_.catalogTask_ = &this;
+			}
+			else if (processQueue_.catalogTask_ is &this)
+				processQueue_.catalogTask_ = null;
+		}
+		observer_ = observer;
+	}
+
+	private bool archiving_;  // true while an archive/unarchive request is queued or running
+	@property bool archiving() const { return archiving_; }
+	@property void archiving(bool value) { archiving_ = value; catalogChanged(); }
+	private bool archivingTo_;  // goal of the accepted request, valid only while archiving
+	@property bool archivingTo() const { return archivingTo_; }
+	@property void archivingTo(bool value) { archivingTo_ = value; catalogChanged(); }
 	Promise!ProcessState killPromise;  // non-null during active Dead transition
-	TurnLedger turns;
+	private TurnLedger turns_;
+	@property ref const(TurnLedger) turns() const { return turns_; }
 	@property bool processing() const { return turns.busy && !hasPendingQuestion; }
 	bool hadTurnResult = false;    // true after first turn/result in this session lifetime
 	int memoryKillResumes;
 	/// An explicit Kill targets this session directly or through its shared owner.
-	bool sessionKilled;
-	bool treeKilled;
-	ulong treeKillGeneration;
+	private bool sessionKilled_;
+	@property bool sessionKilled() const { return sessionKilled_; }
+	@property void sessionKilled(bool value) { sessionKilled_ = value; catalogChanged(); }
+	private bool treeKilled_;
+	@property bool treeKilled() const { return treeKilled_; }
+	@property void treeKilled(bool value) { treeKilled_ = value; catalogChanged(); }
+	private ulong treeKillGeneration_;
+	@property ulong treeKillGeneration() const { return treeKillGeneration_; }
 
 	@property bool currentUserWakePending() const
 	{
@@ -2959,8 +3273,9 @@ struct TaskData
 
 	void fenceTree()
 	{
-		treeKilled = true;
-		++treeKillGeneration;
+		treeKilled_ = true;
+		++treeKillGeneration_;
+		catalogChanged();
 	}
 
 	bool wasKilledByUser = false;  // set when user explicitly kills via stop button
@@ -2971,11 +3286,17 @@ struct TaskData
 	private NativeUndoState nativeUndoState_ = NativeUndoState.idle;
 	ulong sessionIncarnation;
 	bool exitRequested;
-	bool ending;
+	private bool ending_;
+	@property bool ending() const { return ending_; }
+	@property void ending(bool value) { ending_ = value; catalogChanged(); }
 	@property bool sessionEndPending() { return ending || processQueue.deadPending; }
 	package(cydo) ulong mailboxTerminalGeneration;
-	bool needsAttention = false;
-	bool hasPendingQuestion = false;
+	private bool needsAttention_ = false;
+	@property bool needsAttention() const { return needsAttention_; }
+	@property void needsAttention(bool value) { needsAttention_ = value; catalogChanged(); }
+	private bool hasPendingQuestion_ = false;
+	@property bool hasPendingQuestion() const { return hasPendingQuestion_; }
+	@property void hasPendingQuestion(bool value) { hasPendingQuestion_ = value; catalogChanged(); }
 
 	/// Acknowledging attention can clear the indicator while the prompt remains.
 	/// Return whether the cleared indicator should be persisted.
@@ -2993,16 +3314,32 @@ struct TaskData
 	string livePermissionMode;
 	long lastSessionStatusTs; // StdTime, 0 when unset
 	long turnWorkingTs; // StdTime, 0 when unset
-	string notificationBody;
+	private string notificationBody_;
+	@property string notificationBody() const { return notificationBody_; }
+	@property void notificationBody(string value) { notificationBody_ = value; catalogChanged(); }
 	string resultText;    // result from the "result" event (canonical sub-task output)
 	string resultNote;        // note from the creatable_tasks edge, returned with result
-	PendingContinuation* pendingContinuation; // null when not set, consumed by onExit
-	Nullable!ConditionWaitState conditionWait;
+	private const(PendingContinuation)* pendingContinuation_;
+	@property const(PendingContinuation)* pendingContinuation() const { return pendingContinuation_; }
+	@property void pendingContinuation(const(PendingContinuation)* value)
+	{
+		PendingContinuation* owned;
+		if (value !is null)
+		{
+			owned = new PendingContinuation;
+			*owned = *value;
+		}
+		pendingContinuation_ = owned;
+		catalogChanged();
+	}
+	private Nullable!ConditionWaitState conditionWait_;
+	@property const(Nullable!ConditionWaitState) conditionWait() const { return conditionWait_; }
+	@property void conditionWait(Nullable!ConditionWaitState value) { conditionWait_ = value; catalogChanged(); }
 	ulong acceptedSubmissionCount;
 
 	void acceptSubmission(TurnClaim claim)
 	{
-		turns.accept(claim);
+		acceptTurn(claim);
 		++acceptedSubmissionCount;
 	}
 
@@ -3257,6 +3594,7 @@ struct TaskData
 		if (undoStopInProgress_ == value)
 			return;
 		undoStopInProgress_ = value;
+		catalogChanged();
 		changed(tid);
 	}
 
@@ -3269,6 +3607,7 @@ struct TaskData
 	{
 		assert(nativeUndoState_ == from);
 		nativeUndoState_ = to;
+		catalogChanged();
 		changed(tid);
 	}
 
@@ -3321,7 +3660,9 @@ struct TaskData
 
 	/// Accepted prompts for file-backed replay recovery.
 	Vec!PendingSubmission pendingSubmissions;
-	string error;  // last stderr text on non-zero exit; cleared on restart
+	private string error_;  // last stderr text on non-zero exit; cleared on restart
+	@property string error() const { return error_; }
+	@property void error(string value) { error_ = value; catalogChanged(); }
 }
 
 unittest
@@ -4181,7 +4522,11 @@ unittest
 	task.agentSessionId = "native-session";
 	assert(task.agentBound);
 	task.agentSessionId = null;
-	task.launch.nativeHistoryProfile.root = "/running-profile";
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = "/running-profile";
+		task.installLaunch(updatedLaunch);
+	}
 	assert(task.agentBound);
 }
 
@@ -4570,4 +4915,317 @@ unittest
     assert(firstGeneration != second.generation);
     first.reset(Watermark.none());
     assert(first.generation != firstGeneration && first.generation != second.generation);
+}
+
+
+@("Catalog setters mark their bound task and ledger edges")
+unittest
+{
+	import core.lifetime : move;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	static class Observer : CatalogObserver
+	{
+		int[] changes;
+		override void taskChanged(int tid) { changes ~= tid; }
+	}
+	auto observer = new Observer;
+	TaskTable table;
+	auto detached = TaskData(1, "local", "/project");
+	detached.title = "detached";
+	assert(observer.changes.length == 0);
+	table[1] = move(detached);
+	table.bindObserver(observer);
+	auto task = 1 in table;
+	static assert(!__traits(compiles, task.turns.requestEnd()));
+	static assert(!__traits(compiles, ((ref long value) => &value)(task.draftRev)));
+	static assert(!__traits(compiles, task.outbox = null));
+	static assert(!__traits(compiles, task.outbox[0].images[0].name = "changed"));
+	static assert(!__traits(compiles, task.sending.nullify()));
+	static assert(__traits(compiles, ((ref const(TurnLedger) ledger) => &ledger)(task.turns)));
+	static assert(!__traits(compiles, ((ref TurnLedger ledger) => &ledger)(task.turns)));
+	static assert(!__traits(compiles, *task = TaskData(1, "local", "/project")));
+	static assert(!__traits(compiles, *(&table[1]) = TaskData(1, "local", "/project")));
+	static foreach (name; ["status", "parentTid", "relationType", "workspace",
+		"projectPath", "worktreeTid", "title", "taskType", "archived", "archiving",
+		"archivingTo", "agentSessionId", "hasPendingQuestion", "ending",
+		"needsAttention", "lastActive", "draft", "draftRev", "notificationBody",
+		"firstSubmissionAccepted", "entryPoint", "agentName", "creatorTid",
+		"createdAt", "error"])
+	{
+		observer.changes = null;
+		__traits(getMember, *task, name) = __traits(getMember, *task, name);
+		assert(observer.changes == [1], name);
+	}
+	observer.changes = null;
+	auto images = [DraftImage("id", "original.png", "image/png")];
+	task.draftImages = images;
+	images[0].name = "modified.png";
+	assert(task.draftImages[0].name == "original.png");
+	task.overrides = TaskOverrides.init;
+	task.installLaunch(ProcessLaunch.init);
+	task.clearLaunch();
+	assert(observer.changes == [1, 1, 1, 1]);
+	observer.changes = null;
+	task.mutateOutbox((ref queued, ref sending) {
+		queued ~= OutboxItem("message", "queued", null, 1);
+	});
+	task.mutateOutbox((ref queued, ref sending) {
+		sending = Nullable!OutboxItem(queued[0]);
+		queued = null;
+	});
+	assert(task.outbox.length == 0 && task.sending.get.id == "message");
+	assert(observer.changes == [1, 1]);
+	observer.changes = null;
+	task.updateComposer("composer", "test");
+	assert(task.draft == "composer" && task.draftRev == 1 && observer.changes == [1]);
+	observer.changes = null;
+	task.observeTurn();
+	task.observeTurn();
+	assert(observer.changes == [1]);
+	task.requestTurnEnd();
+	assert(observer.changes == [1, 1]);
+	task.worktreeTid = 1;
+	assertThrown!AssertError(task.workspace = "other");
+	assertThrown!AssertError(task.projectPath = "/other");
+	assertThrown!AssertError(task.catalogPending = true);
+
+	observer.changes = null;
+	table[2] = TaskData(2, "local", "/project", true);
+	assert(observer.changes.length == 0);
+	table[2].catalogPending = false;
+	table[3] = TaskData(3, "local", "/project");
+	assert(table.remove(2));
+	assert(observer.changes == [2, 3, 2]);
+
+	table[1] = TaskData(1, "local", "/replacement");
+	(1 in table).title = "Still observed";
+	assert(observer.changes == [2, 3, 2, 1, 1]);
+	assertThrown!AssertError(table[1] = TaskData(1, "local", "/replacement", true));
+	assert(table[1].title == "Still observed");
+	assert(observer.changes == [2, 3, 2, 1, 1]);
+}
+
+version (unittest) private final class CatalogRecorder : CatalogObserver
+{
+	int[] marks;
+	override void taskChanged(int tid) { marks ~= tid; }
+}
+
+@("Condition wait and kill setters mark the bound task")
+unittest
+{
+	auto observer = new CatalogRecorder;
+	TaskTable table;
+	table[4] = TaskData(4, "local", "/project");
+	table.bindObserver(observer);
+	auto task = 4 in table;
+
+	ConditionWaitState wait;
+	wait.spec.command = "test -f ready";
+	task.conditionWait = Nullable!ConditionWaitState(wait);
+	assert(task.conditionWait.get.spec.command == "test -f ready");
+	assert(observer.marks == [4]);
+	task.sessionKilled = true;
+	assert(task.sessionKilled && observer.marks == [4, 4]);
+	task.treeKilled = true;
+	assert(task.treeKilled && observer.marks == [4, 4, 4]);
+}
+
+@("Resource history marks run state changes and ignores replay and tail bookkeeping")
+unittest
+{
+	auto observer = new CatalogRecorder;
+	TaskTable table;
+	table[5] = TaskData(5, "local", "/project");
+	auto task = 5 in table;
+	task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+	table.bindObserver(observer);
+
+	task.mutateResourceTail((ref ResourceRunTail tail) {
+		tail.observe("run", ResourceRunState.running);
+	});
+	assert(task.isRunning(false) && observer.marks == [5]);
+	observer.marks = null;
+	task.history.reset(Watermark.none());
+	task.mutateResourceTail((ref ResourceRunTail tail) {
+		tail.observe("run", ResourceRunState.running);
+	});
+	assert(!task.mutateResourceTail((ref ResourceRunTail tail) => tail.deliver()));
+	assert(task.isRunning(false) && observer.marks.length == 0);
+
+	task.mutateResourceTail((ref ResourceRunTail tail) {
+		tail.observe("run", ResourceRunState.finished);
+	});
+	assert(!task.isRunning(false) && observer.marks == [5]);
+	assert(task.mutateResourceTail((ref ResourceRunTail tail) => tail.deliver()));
+	assert(observer.marks == [5]);
+
+	task.mutateResourceTail((ref ResourceRunTail tail) {
+		tail.observe("next", ResourceRunState.running);
+	});
+	assert(task.mutateResourceTail((ref ResourceRunTail tail) => tail.release()));
+	assert(!task.isRunning(false) && observer.marks == [5, 5, 5]);
+
+	task.mutateResourceTail((ref ResourceRunTail tail) {
+		tail.observe("third", ResourceRunState.running);
+	});
+	task.installHistory(HistoryStore.init);
+	assert(!task.isRunning(false) && observer.marks == [5, 5, 5, 5, 5]);
+}
+
+@("Task process queues mark Pause and current-generation Kill wake edges")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (withPause; [false, true])
+	{
+		auto observer = new CatalogRecorder;
+		TaskTable table;
+		table[1] = TaskData(1, "local", "/project");
+		auto task = 1 in table;
+		auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+		task.installProcessQueue(queue);
+		table.bindObserver(observer);
+
+		int pauseChanges;
+		if (withPause)
+			queue.observePendingChanges(() { ++pauseChanges; });
+
+		task.fenceTree();
+		assert(task.treeKilled && task.treeKillGeneration == 1 && observer.marks == [1]);
+		observer.marks = null;
+		void delegate() release;
+		queue.holdLockForTest(ProcessState.Alive).then((void delegate() unlock) {
+			release = unlock;
+		}).ignoreResult();
+		socketManager.loop();
+		assert(release !is null);
+
+		auto stale = Nullable!ulong(0);
+		auto current = Nullable!ulong(task.treeKillGeneration);
+		int grants;
+		queue.requestAlive(() { ++grants; return resolve(); }, null, false, stale).ignoreResult();
+		assert(queue.userWakePending(stale) && !task.currentUserWakePending);
+		assert(observer.marks == [1]);
+
+		queue.requestAlive(() {
+			assert(queue.userWakePending(stale) && !task.currentUserWakePending);
+			assert(observer.marks == [1, 1, 1]);
+			++grants;
+			return resolve();
+		}, null, false, current).ignoreResult();
+		assert(task.currentUserWakePending && observer.marks == [1, 1]);
+		queue.requestAlive(() { ++grants; return resolve(); }, null, false, stale).ignoreResult();
+		assert(queue.userWakePending(stale) && task.currentUserWakePending);
+		assert(observer.marks == [1, 1]);
+		socketManager.loop();
+		assert(grants == 0 && observer.marks == [1, 1]);
+
+		release();
+		socketManager.loop();
+		assert(grants == 3 && !task.currentUserWakePending);
+		assert(observer.marks == [1, 1, 1, 1]);
+		assert(pauseChanges == (withPause ? 4 : 0));
+	}
+}
+
+@("Task process queues mark Dead edges and wake supersession during a queued Dead")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto observer = new CatalogRecorder;
+	TaskTable table;
+	table[2] = TaskData(2, "local", "/project");
+	table[3] = TaskData(3, "local", "/project");
+	table.bindObserver(observer);
+	auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+	table[2].installProcessQueue(queue);
+	assertThrown!AssertError(table[3].installProcessQueue(queue));
+	assert(observer.marks == [2]);
+	observer.marks = null;
+
+	void delegate() release;
+	queue.holdLockForTest(ProcessState.Alive).then((void delegate() unlock) {
+		release = unlock;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(release !is null);
+
+	queue.requestDead(() {
+		assert(queue.deadPending && observer.marks == [2, 2, 2]);
+	}).ignoreResult();
+	queue.requestDead(() {
+		assert(!queue.deadPending && observer.marks == [2, 2, 2, 2]);
+	}).ignoreResult();
+	bool rejected;
+	queue.requestAlive(delegate Promise!void() {
+		assert(false, "Superseded wake was granted");
+	}, reopenGeneration: Nullable!ulong(0)).then({}, (Exception error) {
+		assert(cast(SessionSubmissionCancelled) error !is null);
+		rejected = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(queue.deadPending && queue.alivePending && table[2].currentUserWakePending);
+	assert(observer.marks == [2, 2]);
+
+	assert(queue.mergePendingDeadIntent(0, TaskProcessQueue.DeadIntent(EndMode.terminate), supersedes: true));
+	assert(queue.deadPending && !queue.alivePending && !table[2].currentUserWakePending && !rejected);
+	assert(observer.marks == [2, 2, 2]);
+
+	release();
+	socketManager.loop();
+	assert(rejected && !queue.deadPending && observer.marks == [2, 2, 2, 2]);
+}
+
+@("Deferred queue removals do not mark a removed or replaced task")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (replace; [false, true])
+	{
+		auto observer = new CatalogRecorder;
+		TaskTable table;
+		table[3] = TaskData(3, "local", "/project");
+		table.bindObserver(observer);
+		auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+		table[3].installProcessQueue(queue);
+
+		void delegate() release;
+		queue.holdLockForTest(ProcessState.Alive).then((void delegate() unlock) {
+			release = unlock;
+		}).ignoreResult();
+		socketManager.loop();
+		assert(release !is null);
+
+		bool wakeGranted, deadGranted;
+		queue.requestAlive(() {
+			wakeGranted = true;
+			return resolve();
+		}, null, false, Nullable!ulong(table[3].treeKillGeneration)).ignoreResult();
+		queue.requestDead(() { deadGranted = true; }, false).ignoreResult();
+		socketManager.loop();
+		assert(!wakeGranted && !deadGranted);
+		assert(table[3].currentUserWakePending && queue.deadPending);
+
+		observer.marks = null;
+		if (replace)
+			table[3] = TaskData(3, "local", "/replacement");
+		else
+			assert(table.remove(3));
+		assert(observer.marks == [3]);
+
+		release();
+		socketManager.loop();
+		assert(wakeGranted && deadGranted);
+		assert(!queue.userWakePending && !queue.deadPending);
+		assert(observer.marks == [3]);
+	}
 }

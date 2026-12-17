@@ -1,5 +1,6 @@
 module cydo.server.task_list;
 
+import cydo.domain.tasks.model : TaskTable;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
@@ -360,7 +361,7 @@ version (unittest) private final class TaskListFixture
 		JSONValue json;
 	}
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	TaskLaunchAvailability[int] availability;
 	TaskCapabilities[int] capabilities;
 	string[int] imageRefusals;
@@ -413,16 +414,14 @@ version (unittest) private final class TaskListFixture
 unittest
 {
 	auto fixture = new TaskListFixture;
-	fixture.tasks = [
-		1: TaskData(1, "main", "/repo"),
-		2: TaskData(2, "main", "/repo"),
-		3: TaskData(3, "main", "/repo"),
-		4: TaskData(4, "other", "/repo"),
-		5: TaskData(5, "main", "/other-project"),
-		6: TaskData(6, "main", ""),
-		7: TaskData(7, "main", ""),
-		8: TaskData(8, "main", "/repo"),
-	];
+	fixture.tasks[1] = TaskData(1, "main", "/repo");
+	fixture.tasks[2] = TaskData(2, "main", "/repo");
+	fixture.tasks[3] = TaskData(3, "main", "/repo");
+	fixture.tasks[4] = TaskData(4, "other", "/repo");
+	fixture.tasks[5] = TaskData(5, "main", "/other-project");
+	fixture.tasks[6] = TaskData(6, "main", "");
+	fixture.tasks[7] = TaskData(7, "main", "");
+	fixture.tasks[8] = TaskData(8, "main", "/repo");
 	fixture.tasks[2].parentTid = 1;
 	fixture.tasks[3].parentTid = 2;
 	fixture.tasks[4].parentTid = 1;
@@ -472,12 +471,10 @@ unittest
 unittest
 {
 	auto fixture = new TaskListFixture;
-	fixture.tasks = [
-		1: TaskData(1, "main", "/repo"),
-		2: TaskData(2, "main", "/repo"),
-		3: TaskData(3, "main", "/repo"),
-		4: TaskData(4, "main", "/repo"),
-	];
+	fixture.tasks[1] = TaskData(1, "main", "/repo");
+	fixture.tasks[2] = TaskData(2, "main", "/repo");
+	fixture.tasks[3] = TaskData(3, "main", "/repo");
+	fixture.tasks[4] = TaskData(4, "main", "/repo");
 	auto list = fixture.list;
 
 	auto snapshots = list.collectTaskUpdates({
@@ -509,10 +506,8 @@ version (unittest) private void assertImportWorkspace(JSONValue task, string wor
 unittest
 {
 	auto fixture = new TaskListFixture;
-	fixture.tasks = [
-		1: TaskData(1, "main", "/repo"),
-		2: TaskData(2, "independent", "/independent-repo"),
-	];
+	fixture.tasks[1] = TaskData(1, "main", "/repo");
+	fixture.tasks[2] = TaskData(2, "independent", "/independent-repo");
 	auto task = &fixture.tasks[1];
 	task.status = TaskStatus.importable;
 	fixture.tasks[2].status = TaskStatus.importable;
@@ -581,10 +576,8 @@ unittest
 	import cydo.foundation.client : TestClient;
 
 	auto fixture = new TaskListFixture;
-	fixture.tasks = [
-		7: TaskData(7, "main", "/repo"),
-		9: TaskData(9, "independent", "/independent-repo"),
-	];
+	fixture.tasks[7] = TaskData(7, "main", "/repo");
+	fixture.tasks[9] = TaskData(9, "independent", "/independent-repo");
 	fixture.tasks[7].status = TaskStatus.importable;
 	fixture.tasks[9].status = TaskStatus.importable;
 	fixture.availability[7] = TaskLaunchAvailability(

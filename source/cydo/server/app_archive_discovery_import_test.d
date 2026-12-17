@@ -300,8 +300,8 @@ unittest
 		scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto td = fixture.td;
 		assert(!td.history.isLoaded && !td.resultText.length);
-		td.turns.turnResult(outcome[0], outcome[1]);
-		td.turns.takeResult();
+		td.recordTurnResult(outcome[0], outcome[1]);
+		td.takeTurnResult();
 
 		fixture.base.app.workflowTools.onTaskTurnCompletedAlive(fixture.base.tid);
 		drainNextTicks();
@@ -673,7 +673,7 @@ unittest
 			host.shuttingDown = () => shuttingDown;
 			auto runner = makeTestTaskSessionRunner(host);
 			app.taskSessionRunner = runner;
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive));
 			runner.installControllableSession(task.tid, fixture.base.session, agent, profile, "");
 			fixture.base.session.emitNativeSessionStarted(fixture.sessionId);
 			assert(task.agentSessionId.length == 0);
@@ -755,7 +755,7 @@ unittest
 		host.appendTaskDiagnostic = (int tid, string subject, string body) {};
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive));
 		auto session = fixture.base.session;
 		runner.installControllableSession(task.tid, session, agent,
 			NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot), "");
@@ -869,7 +869,7 @@ unittest
 
 	fixture.reconcile(2, [spec]);
 
-	auto history = &app.tasks[tid].history;
+	auto history = &app.tasks[tid].history();
 	assert(history.generation == generation + 1);
 	assert(history.watermark == historyWatermark(app.resolveTaskHistory(tid).requireAccess()));
 	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
@@ -893,7 +893,7 @@ unittest
 
 	fixture.reconcile(2, [spec]);
 
-	auto history = &fixture.app.tasks[tid].history;
+	auto history = &fixture.app.tasks[tid].history();
 	assert(!history.isLoaded && !history.isLoading && history.watermark.isDeferred);
 	fixture.assertTaskFrames([TaskFrame("task_reload", tid)]);
 

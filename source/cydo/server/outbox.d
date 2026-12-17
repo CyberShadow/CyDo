@@ -77,7 +77,7 @@ final class Outbox
 		if (!request.text.strip.length && !request.image_ids.length)
 			return "validation";
 
-		auto images = composerImages.filter!(image => request.image_ids.canFind(image.id)).array;
+		auto images = composerImages.filter!(image => request.image_ids.canFind(image.id)).array.dup;
 		auto remaining = composerImages.filter!(image => !request.image_ids.canFind(image.id)).array;
 		long seq;
 		host.persistence.transaction({
@@ -86,7 +86,9 @@ final class Outbox
 				host.persistence.sealDraftImage(task.tid, image.id, seq);
 			host.persistence.writeDraft(task.tid, request.composer);
 		});
-		task.outbox ~= OutboxItem(request.item_id, request.text, images, seq);
+		task.mutateOutbox((ref queued, ref sending) {
+			queued ~= OutboxItem(request.item_id, request.text, images, seq);
+		});
 		task.draftImages = remaining;
 		task.updateComposer(request.composer, "seal");
 		publish(task, DraftOperation.seal, request.correlation_id);
@@ -101,7 +103,9 @@ final class Outbox
 				continue;
 			auto prefix = normalizeNewlines(item.text);
 			returnItems(task, [item], prefix, "recall");
-			task.outbox = task.outbox[0 .. index] ~ task.outbox[index + 1 .. $];
+			task.mutateOutbox((ref queued, ref sending) {
+				queued = queued[0 .. index] ~ queued[index + 1 .. $];
+			});
 			publish(task, DraftOperation.recall, request.correlation_id, prefix);
 			return null;
 		}
@@ -122,9 +126,11 @@ final class Outbox
 		auto prefix = items.map!(item => normalizeNewlines(item.text).strip)
 			.filter!(text => text.length).join("\n\n");
 		returnItems(task, items, prefix, startup ? "startup-return" : "return");
-		if (returnSending)
-			task.sending.nullify();
-		task.outbox = null;
+		task.mutateOutbox((ref queued, ref sending) {
+			if (returnSending)
+				sending.nullify();
+			queued = null;
+		});
 		if (!startup)
 			publish(task, DraftOperation.returned, null, prefix, reason);
 		host.diagnostic(task.tid, "Message returned to the composer", reason, !startup);
@@ -208,7 +214,7 @@ final class Outbox
 	{
 		assert(task.sendingReceiptAccepted);
 		task.sendingReceiptAccepted = false;
-		task.sending.nullify();
+		task.mutateOutbox((ref queued, ref sending) { sending.nullify(); });
 		publish(task, DraftOperation.sent, null);
 		schedule(task.tid);
 	}
@@ -352,8 +358,10 @@ final class Outbox
 	{
 		const tid = task.tid;
 		auto item = task.outbox[0];
-		task.outbox = task.outbox[1 .. $];
-		task.sending = nullable(item);
+		task.mutateOutbox((ref queued, ref sending) {
+			sending = nullable(queued[0]);
+			queued = queued[1 .. $];
+		});
 		task.drainedOutboxIds[item.id] = true;
 		publish(task, DraftOperation.drain, null);
 		return submitOutboxItem(tid, target, item).then((SubmissionOutcome outcome) {
@@ -405,7 +413,7 @@ final class Outbox
 		}, userReopen: true, allowSleeping: true);
 	}
 
-	private Promise!SubmissionOutcome submitOutboxItem(int tid, AgentSession owner, OutboxItem item)
+	private Promise!SubmissionOutcome submitOutboxItem(int tid, AgentSession owner, const OutboxItem item)
 	{
 		auto task = host.lookup(tid);
 		ContentBlock[] blocks;
@@ -541,7 +549,7 @@ final class Outbox
 		}
 	}
 
-	private void returnItems(ref TaskData task, OutboxItem[] items, string prefix, string site)
+	private void returnItems(ref TaskData task, const(OutboxItem)[] items, string prefix, string site)
 	{
 		auto text = prepend(prefix, task.draft);
 		host.persistence.transaction({
@@ -559,7 +567,7 @@ final class Outbox
 		auto message = DraftUpdatedMessage(tid: task.tid, rev: task.draftRev,
 			op: JSONFragment(toJson(cast(string) op)),
 			text: task.draft, reason: reason, outbox: nullable(task.outboxEntries()),
-			draft_images: nullable(DraftImageList(task.draftImages, host.persistence.draftImageSequence())),
+			draft_images: nullable(DraftImageList(task.draftImages.dup, host.persistence.draftImageSequence())),
 			correlation_id: correlation);
 		if (op == DraftOperation.recall || op == DraftOperation.returned)
 			message.prefix = prefix.strip.length ? prefix : "";

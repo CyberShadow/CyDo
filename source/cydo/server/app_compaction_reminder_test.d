@@ -16,7 +16,7 @@ import cydo.domain.task_types.definition : parsePromptTemplateText;
 import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TurnPurpose, TurnResult;
 import cydo.foundation.json : toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks, drainNextTicksAndDueTimers, testGitEnvironment;
-import cydo.protocol : ContentBlock, SessionCompactedEvent, TaskStatus, TranslatedEvent;
+import cydo.protocol : ContentBlock, SessionCompactedEvent, TaskOverrides, TaskStatus, TranslatedEvent;
 import cydo.runtime.config : WorkspaceConfig;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionRunner, GatedSubmissionSession;
@@ -84,7 +84,7 @@ private final class ReminderFixture
 	void install(AgentSession target, Agent agent)
 	{
 		task.exitRequested = false;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 		runner.installControllableSession(tid, target, agent,
 			NativeHistoryProfile(agent.driver, task.projectPath), task.agentSessionId);
 	}
@@ -122,7 +122,7 @@ private final class ReminderFixture
 	void turnResult(bool interrupted = false)
 	{
 		task.compactionReminder.turnEnded();
-		task.turns.turnResult(TurnResult.init, interrupted);
+		task.recordTurnResult(TurnResult.init, interrupted);
 	}
 
 	@property size_t diagnostics()
@@ -478,7 +478,9 @@ unittest
 	scope (exit) f.close();
 
 	f.task.taskType = "vanished-type";
-	f.task.overrides.system_prompt_template = "{{ default }}";
+	TaskOverrides overrides = f.task.overrides;
+	overrides.system_prompt_template = "{{ default }}";
+	f.task.overrides = overrides;
 	f.app.historyPipeline.broadcastTask(f.tid, TranslatedEvent(toJson(SessionCompactedEvent.init), null));
 	assert(f.submissionMessages[$ - 1].canFind(`"type":"session/compacted"`));
 	drainNextTicks();

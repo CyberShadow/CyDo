@@ -239,7 +239,7 @@ unittest
 		auto before = app.persistence.loadTasks()[0];
 		auto type = task.taskType;
 		auto agentName = task.agentName;
-		auto overrides = task.overrides;
+		TaskOverrides overrides = task.overrides;
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(write));
 		assert(fixture.socket.sent.length == 1);
@@ -331,7 +331,11 @@ unittest
 	}
 
 	auto saved = task.overrides;
-	task.overrides.isolate_environment = false;
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.isolate_environment = false;
+		task.overrides = updatedOverrides;
+	}
 	app.persistence.setOverrides(tid, toJson(task.overrides));
 	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 	auto refusal = privilegedTaskOverrideError(task.overrides, task.agentName, task.workspace, false,
@@ -405,7 +409,7 @@ unittest
 	app.persistence.setStatus(tid, cast(string) parent.status);
 	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
 	app.taskSessionRunner = runner;
-	parent.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+	parent.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 	size_t launches;
 	runner.onLaunch = (int launchedTid) {
 		assert(launchedTid == tid && parent.taskType == "blank");
@@ -438,7 +442,7 @@ unittest
 			assert(id == tid && target is fixture.session);
 			return target.sendMessage(blocks, nonce).then((AgentSubmissionReceipt) {
 				commit(parent);
-				parent.turns.accept(claim);
+				parent.acceptTurn(claim);
 				return SubmissionOutcome();
 			});
 		},
@@ -490,13 +494,25 @@ unittest // A deferred first submission uses the override after its type and ent
 	ContentBlock[] rendered;
 	string metadata;
 	auto blocks = [ContentBlock("text", "first request")];
-	task.overrides.prompt_template = "{{ default }}";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template = "{{ default }}";
+		task.overrides = updatedOverrides;
+	}
 	assertThrown!ConfigFileException(app.taskPrompts.renderSessionStartMessage(task, blocks,
 		"first request", null, rendered, metadata));
-	task.overrides.prompt_template.nullify();
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template.nullify();
+		task.overrides = updatedOverrides;
+	}
 	app.taskPrompts.renderSessionStartMessage(task, blocks, "first request", null, rendered, metadata);
 	assert(rendered is blocks && metadata is null);
-	task.overrides.prompt_template = "{{ default }}";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template = "{{ default }}";
+		task.overrides = updatedOverrides;
+	}
 	app.handleWsMessage(fixture.socket.client,
 		toJson(testSealDraft(app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
 	drainNextTicks();
@@ -505,7 +521,11 @@ unittest // A deferred first submission uses the override after its type and ent
 	auto returns = testOutboxReturns(fixture.socket.sent);
 	assert(returns.length == 1 && returns[0].reason.canFind("nothing further down the prompt search path"));
 
-	task.overrides.prompt_template = "Override instruction for {{ task_description }}";
+	{
+		TaskOverrides updatedOverrides = task.overrides;
+		updatedOverrides.prompt_template = "Override instruction for {{ task_description }}";
+		task.overrides = updatedOverrides;
+	}
 
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000213")));
 	drainNextTicks();
@@ -574,7 +594,11 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
-	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+		task.installLaunch(updatedLaunch);
+	}
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
 			assert(id == tid);
@@ -595,8 +619,10 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	void useGitPath(string path)
 	{
 		// Replace the runner's executable with the freshly built test binary.
-		task.launch.sandboxPrefix = ["/bin/sh", "-c",
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
 			`export PATH="$2"; cli="$1"; shift 3; exec "$cli" "$@"`, "cydo", cli, path];
+		task.installLaunch(updatedLaunch);
 	}
 
 	SandboxReadResult lookup()
@@ -663,9 +689,9 @@ unittest
 		publishSnapshot: (int tid) {},
 	);
 	auto launch = new Promise!ProcessState;
-	task.processQueue = new TaskProcessQueue(
+	task.installProcessQueue(new TaskProcessQueue(
 		(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
-		ProcessState.Dead);
+		ProcessState.Dead));
 	fixture.app.workflowTools.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing"));
 	drainNextTicksAndDueTimers();
 	assert(task.processQueue.alivePending);
@@ -695,8 +721,8 @@ unittest
 			persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
 			publishSnapshot: (int tid) {},
 		);
-		task.processQueue = new TaskProcessQueue(
-			(ProcessState goal) => resolve(goal), ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(
+			(ProcessState goal) => resolve(goal), ProcessState.Dead));
 		auto request = WsMessage(type: "resume", tid: fixture.tid, correlation_id: "resume");
 		auto status = task.status;
 		if (manualRecovery)
@@ -760,7 +786,7 @@ unittest
 		configureControllableSessionHost(host, agent);
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 		runner.installControllableSession(tid, copilot.session, agent, profile, "");
 		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
 		assert(task.agentSessionId.length == 0 && persistedIds.length == 0);
@@ -847,7 +873,7 @@ unittest
 		FakePi launch(string journal, string model = null)
 		{
 			auto peer = new FakePi(SessionConfig(model: model), journal, task.agentSessionId.length > 0);
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 			runner.installControllableSession(tid, peer.session, agent, profile, task.agentSessionId);
 			return peer;
 		}
@@ -977,7 +1003,7 @@ unittest
 			auto entries = original.lineSplitter.array[1 .. $].join(",");
 			void launchPeer(FakePi peer)
 			{
-				app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+				app.tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 				runner.installControllableSession(tid, peer.session, agent, profile, "session");
 				peer.finishStartup(`{"entries":[` ~ entries ~ `],"leafId":"98af3cae"}`);
 			}
@@ -1165,7 +1191,11 @@ unittest
 
 		auto concurrent = request;
 		concurrent.correlation_id = "concurrent-model";
-		concurrent.overrides.model_class = "claude-sonnet-4-6";
+		{
+			TaskOverrides updatedOverrides = concurrent.overrides;
+			updatedOverrides.model_class = "claude-sonnet-4-6";
+			concurrent.overrides = updatedOverrides;
+		}
 		app.handleWsMessage(fixture.socket.client, toJson(concurrent));
 		assert(session.requests.length == 1);
 		assert(fixture.socket.sent.length == 1);
@@ -1175,7 +1205,7 @@ unittest
 		fixture.socket.sent = null;
 
 		foreach (prompt; ["first", "second"])
-			app.sendPreparedTaskMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), [ContentBlock("text", prompt)],
+			app.sendPreparedTaskMessage(tid, session, task.claimTurn(TurnPurpose.mainWork), [ContentBlock("text", prompt)],
 				nonce: prompt).ignoreResult();
 		assert(session.sendCalls == 2 && session.correlations == ["first", "second"]);
 

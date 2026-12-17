@@ -1,11 +1,13 @@
 module cydo.domain.tasks.lifecycle;
 
+import cydo.domain.tasks.model : TurnLedger;
+
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import cydo.domain.task_types.definition : TaskTypeDef, TaskOverrideCarry, TaskTemplateDefaults,
 	carryOverridesToType, resolvePromptSource, resolveSystemPromptSource, taskTemplateAmendments;
 import cydo.protocol : TaskOverrides, TaskStatus;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 
 struct TaskTypeChange
 {
@@ -172,7 +174,7 @@ struct TaskLifecycle
 			onSleepEnded(tid);
 		if (to == TaskStatus.completed || to == TaskStatus.failed)
 		{
-			td.turns.endUserOwnership();
+			td.endTurnUserOwnership();
 			if (onTaskTerminal !is null)
 				onTaskTerminal(tid);
 		}
@@ -243,7 +245,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "local", "/tmp/project");
 	tasks[1].notificationBody = "notice";
 	tasks[1].needsAttention = true;
@@ -306,13 +308,13 @@ unittest
 		getTask: (int tid) => &task,
 		persistStatus: (int tid, string status, string result) {},
 	);
-	task.turns.reopenForUser();
+	task.reopenTurnForUser();
 	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.alive, TaskNotificationChange.preserve);
 	assert(task.turns.userOwned);
 	lifecycle.applyTransition(1, [TaskStatus.alive], TaskStatus.completed, TaskNotificationChange.preserve);
 	assert(!task.turns.userOwned);
 	lifecycle.applyTransition(1, [TaskStatus.completed], TaskStatus.active, TaskNotificationChange.preserve);
-	task.turns.reopenForUser();
+	task.reopenTurnForUser();
 	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.failed, TaskNotificationChange.preserve);
 	assert(!task.turns.userOwned);
 }

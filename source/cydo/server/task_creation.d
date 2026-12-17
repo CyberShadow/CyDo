@@ -14,7 +14,7 @@ import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
 import cydo.domain.tasks.audience : singletonOf;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.protocol : ContentBlock, ErrorMessage, TaskCreatedMessage, TaskWriteResultMessage,
 	TaskOverrides, TaskStatus, WsMessage;
@@ -329,7 +329,7 @@ string unresolvedProjectRefusal(const ref CydoConfig config, string projectPath)
 
 unittest // Select the newest available singleton in the caller's project and workspace.
 {
-	TaskData[int] tasks;
+	TaskTable tasks;
 	foreach (tid; 1 .. 12)
 	{
 		tasks[tid] = TaskData(tid, "main", "/workspace/project");
@@ -369,11 +369,10 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 
 	auto state = new RuntimeState(null, RuntimeStateHost.init);
 	state.testConfig.workspaces = [WorkspaceConfig(name: "main", root: "/workspace")];
-	TaskData[int] tasks = [
-		1: TaskData(1, "main", "/workspace/project"),
-		2: TaskData(2, "main", "/workspace/project"),
-		3: TaskData(3, "main", "/outside/project"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "main", "/workspace/project");
+	tasks[2] = TaskData(2, "main", "/workspace/project");
+	tasks[3] = TaskData(3, "main", "/outside/project");
 	tasks[2].entryPoint = "service";
 	tasks[2].firstSubmissionAccepted = true;
 	auto creation = new TaskCreation(TaskCreationHost(
@@ -465,10 +464,9 @@ unittest
 	import cydo.foundation.testing : drainNextTicks, repositoryTestPath;
 	import cydo.server.task_prompts : TaskPromptsHost;
 
-	TaskData[int] tasks = [
-		1: TaskData(1, "main", "/workspace/project"),
-		2: TaskData(2, "main", "/workspace/project"),
-	];
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "main", "/workspace/project");
+	tasks[2] = TaskData(2, "main", "/workspace/project");
 	tasks[2].entryPoint = "service";
 	Promise!SubmissionOutcome[] attempts;
 	auto creation = new TaskCreation(TaskCreationHost(

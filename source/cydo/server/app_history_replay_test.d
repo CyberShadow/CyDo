@@ -446,7 +446,7 @@ unittest
 	foreach (index, nonce; ["queue-one-nonce", "queue-two-nonce",
 		"queue-three-nonce"])
 	{
-		fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+		fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 			[ContentBlock("text", "accepted queue message " ~ nonce)], null, null,
 			nonce).ignoreResult();
 		fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
@@ -503,12 +503,12 @@ unittest
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.runtimeState.registeredAgent("claude");
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "first local prompt")], null, null,
 		"first-local-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "[SYSTEM: internal reminder]")]).ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "second local prompt")], null, null,
 		"second-local-nonce").ignoreResult();
 	assert(fixture.session.sendCalls == 3);
@@ -551,10 +551,10 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "first app-server prompt")], null, null,
 		"first-app-server-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "second app-server prompt")], null, null,
 		"second-app-server-nonce").ignoreResult();
 	drainNextTicks();
@@ -616,7 +616,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "receipt prompt")], null, null,
 		"replay-receipt-nonce").ignoreResult();
 	drainNextTicks();
@@ -1245,7 +1245,7 @@ unittest
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.runtimeState.registeredAgent("claude");
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "old echoed prompt")], null, null,
 		"old-echo-nonce").ignoreResult();
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -1254,7 +1254,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	bool oldReceiptRejected;
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "old receipt prompt")], null, null,
 		"old-receipt-nonce").then((SubmissionOutcome outcome) {
 		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
@@ -1759,7 +1759,7 @@ unittest
 		if (virtualTask)
 		{
 			test.task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
-			test.task.history = typeof(test.task.history).init;
+			test.task.installHistory(typeof(test.task.history).init);
 			test.resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
 			test.task.history.resetResource(test.resolution);
 			LoadedHistory loaded, feeds;

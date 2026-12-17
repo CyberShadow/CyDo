@@ -1085,9 +1085,17 @@ unittest
 		auto previous = td.overrides;
 		scope (exit) td.overrides = previous;
 		if (field == "prompt_template")
-			td.overrides.prompt_template = "{% if %}";
+			{
+				TaskOverrides updatedOverrides = td.overrides;
+				updatedOverrides.prompt_template = "{% if %}";
+				td.overrides = updatedOverrides;
+			}
 		else
-			td.overrides.system_prompt_template = "{% if %}";
+			{
+				TaskOverrides updatedOverrides = td.overrides;
+				updatedOverrides.system_prompt_template = "{% if %}";
+				td.overrides = updatedOverrides;
+			}
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
@@ -1144,9 +1152,17 @@ unittest
 			td.overrides = previous;
 			*gate = previousGate;
 		}
-		td.overrides.prompt_template.nullify();
+		{
+			TaskOverrides updatedOverrides = td.overrides;
+			updatedOverrides.prompt_template.nullify();
+			td.overrides = updatedOverrides;
+		}
 		if (expected == TaskPromptOutcome.diagnostic)
-			td.overrides.system_prompt_template = "{% if %}";
+			{
+				TaskOverrides updatedOverrides = td.overrides;
+				updatedOverrides.system_prompt_template = "{% if %}";
+				td.overrides = updatedOverrides;
+			}
 		else
 			*gate = SetInfo!bool(false);
 

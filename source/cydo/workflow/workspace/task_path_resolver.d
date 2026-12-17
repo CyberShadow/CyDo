@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.task_path_resolver;
 
+import cydo.domain.tasks.model : TaskTable;
+
 import std.algorithm : endsWith, startsWith;
 import std.exception : enforce;
 import std.format : format;
@@ -231,8 +233,11 @@ unittest
 	foreach (ref failure; failures)
 	{
 		taskDirTemplate = parsePromptTemplateText(failure.template_);
-		task.workspace = failure.workspace;
-		task.projectPath = failure.projectPath;
+		import core.lifetime : move;
+		auto replacement = TaskData(task.tid, failure.workspace, failure.projectPath);
+		replacement.entryPoint = task.entryPoint;
+		replacement.worktreeTid = task.worktreeTid;
+		move(replacement, task);
 		foreach (resolve; strictResolvers)
 		{
 			auto error = collectException!PromptConfigException(resolve());
@@ -278,7 +283,7 @@ unittest
 	mkdirRecurse(project);
 	initTestRepo(gitEnv, repo);
 
-	TaskData[int] tasks;
+	TaskTable tasks;
 	UserEntryPointDef[] entryPoints = [
 		UserEntryPointDef(name: "default", worktree: WorktreeMode.inherit),
 		UserEntryPointDef(name: "isolated", worktree: WorktreeMode.require),
@@ -335,7 +340,7 @@ unittest
 		task.parentTid = row.parentTid;
 		task.relationType = row.relation;
 		task.entryPoint = row.entryPoint;
-		task.resource.kind = row.kind;
+		task.resource = typeof(task.resource)(row.kind, task.resource.id);
 
 		const placementWorktreeTid = row.kind == TaskResourceKind.whole_session
 			? row.worktreeTid : tasks[row.parentTid].worktreeTid;

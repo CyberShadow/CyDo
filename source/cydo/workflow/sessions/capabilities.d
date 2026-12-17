@@ -1,6 +1,7 @@
 module cydo.workflow.sessions.capabilities;
 
-import cydo.agent.contract : Agent, ResourceLiveState;
+import cydo.agent.contract : Agent, ResourceLiveState, TaskResource;
+import cydo.agent.session : NativeRunView;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : TaskCapabilities, TaskStatus;
 
@@ -58,10 +59,10 @@ unittest
 	auto codex = new CodexAgent;
 	TaskData task;
 	task.status = TaskStatus.completed;
-	task.resource.kind = TaskResourceKind.codex_thread;
+	task.resource = typeof(task.resource)(TaskResourceKind.codex_thread, task.resource.id);
 	foreach (running; [false, true])
 	{
-		task.resourceNativeRun.running = running;
+		task.resourceNativeRun = typeof(task.resourceNativeRun)(running);
 		foreach (directInput; [typeof(task.resourceDirectInput).init,
 			typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
 		{
@@ -91,7 +92,7 @@ unittest
 	auto agy = new AgyAgent;
 	TaskData task;
 	task.status = TaskStatus.completed;
-	task.resource.kind = TaskResourceKind.agy_subagent;
+	task.resource = TaskResource(TaskResourceKind.agy_subagent);
 	foreach (running; [false, true])
 	foreach (ownerAlive; [false, true])
 	foreach (routeAttached; [false, true])
@@ -99,7 +100,7 @@ unittest
 	foreach (directInput; [typeof(task.resourceDirectInput).init,
 		typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
 	{
-		task.resourceNativeRun.running = running;
+		task.resourceNativeRun = NativeRunView(running: running);
 		task.resourceDirectInput = directInput;
 		const expected = TaskCapabilities(manage: true,
 			interrupt: running, respond: ownerAlive && routeAttached);

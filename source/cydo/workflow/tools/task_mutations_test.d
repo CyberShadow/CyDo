@@ -1,5 +1,7 @@
 module cydo.workflow.tools.task_mutations_test;
 
+import cydo.domain.tasks.model : TurnLedger;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -200,7 +202,7 @@ unittest
 				task.history.reset(watermarkFromPath(path));
 			},
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		DeferredSession original;
 		if (!cold)
 		{
@@ -219,7 +221,7 @@ unittest
 			taskCreationRefusal: (const TaskData*) => cast(string) null,
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: &getTask,
-			putTask: (int, TaskData data) { backup = move(data); },
+			putTask: (int, TaskData data) { move(data, backup); },
 			sessionForTask: &runner.sessionForTask,
 			writableSession: &runner.writableSession,
 			historyOwner: &runner.historyOwner,
@@ -278,7 +280,7 @@ unittest
 				assert(readText(path) == retained);
 				deliveries ~= target;
 				if (commit !is null) commit(&task);
-				task.turns.accept(claim);
+				task.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 			persistDeleteQuestion: (int qid) { acknowledgedQuestions ~= qid; },

@@ -25,7 +25,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, Singl
 	taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, TaskOverrideCarry, TaskOverrideDrop;
 import cydo.domain.tasks.lifecycle : TaskTypeChange;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
 	TaskStatus, TaskTypeChangeChoice, WsMessage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort;
@@ -1021,14 +1021,15 @@ unittest // A first message freezes its template. A stopped task can change its 
 	td.firstSubmissionAccepted = true;
 	td.status = TaskStatus.completed;
 	auto inherited = TaskTypeDef(name: "worker");
-	td.overrides.prompt_template = "First message";
-	td.overrides.system_prompt_template = "Role";
+	td.overrides = TaskOverrides(
+		prompt_template: Nullable!string("First message"),
+		system_prompt_template: Nullable!string("Role"));
 
 	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, TaskOverrides.init,
 		false, AgentDriver.claude, null);
 	assert(error == "The first message template cannot change after the first message", error);
 
-	auto replacement = td.overrides;
+	TaskOverrides replacement = td.overrides;
 	replacement.system_prompt_template.nullify();
 	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null) is null);
@@ -1057,9 +1058,10 @@ unittest // A launched, stopped task can change or reset isolation settings.
 
 	static foreach (field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
 	{{
-		td.overrides = TaskOverrides.init;
-		__traits(getMember, td.overrides, field) = true;
-		auto replacement = td.overrides;
+		TaskOverrides original;
+		__traits(getMember, original, field) = true;
+		td.overrides = original;
+		TaskOverrides replacement = td.overrides;
 		__traits(getMember, replacement, field) = false;
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
@@ -1080,7 +1082,7 @@ unittest // A disabled gate permits clearing a stored sandbox-loosening override
 	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
 	auto td = TaskData(1, "", "");
 	td.agentName = "claude";
-	td.overrides.read_only = false;
+	td.overrides = TaskOverrides(read_only: Nullable!bool(false));
 	auto inherited = TaskTypeDef(name: "worker", read_only: true);
 	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, TaskOverrides.init,
 		false, AgentDriver.claude, null) is null);
@@ -1195,7 +1197,7 @@ unittest // Title writes validate, skip unchanged titles, and publish changes in
 	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, null, null);
 	auto task = tid in tasks;
 	task.title = "Original";
@@ -1276,7 +1278,7 @@ unittest // Draft model overrides persist in order without a live session.
 	assert(agent !is null);
 
 	enum tid = 1;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, null, scratch.path);
 	auto task = tid in tasks;
 	task.taskType = "blank";
@@ -1369,7 +1371,7 @@ unittest // Draft selection rejects started tasks and explicitly empty agent nam
 	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, null, null);
 	auto task = tid in tasks;
 	task.firstSubmissionAccepted = true;
@@ -1415,7 +1417,7 @@ unittest // Running tasks and unsubmitted drafts refuse type changes without per
 	import cydo.foundation.client : TestClient;
 
 	enum tid = 1;
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[tid] = TaskData(tid, null, null);
 	auto task = tid in tasks;
 	task.taskType = "original";

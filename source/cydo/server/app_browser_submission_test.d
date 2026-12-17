@@ -263,13 +263,13 @@ unittest
 		}
 
 		enum rejectedNonce = "00000000-0000-4000-8000-000000000033";
-		auto rejectedClaim = task.turns.claim(TurnPurpose.mainWork);
+		auto rejectedClaim = task.claimTurn(TurnPurpose.mainWork);
 		bool rejected;
 		app.sendPreparedTaskMessage(tid, session, rejectedClaim,
 			[ContentBlock("text", "rejected prompt")], nonce: rejectedNonce,
 			source: MessageSource.user, browserOriginated: true).then((SubmissionOutcome outcome) {
 				assert(outcome.rejection !is null && outcome.rejection.msg.canFind("submission rejected"));
-				task.turns.release(rejectedClaim);
+				task.releaseTurn(rejectedClaim);
 				rejected = true;
 			}).ignoreResult();
 		auto rejectedStart = connection.takeRequest("turn/start");
@@ -293,7 +293,7 @@ unittest
 			enum body = "Remember the background work";
 			auto prompt = wrapKnownSystemMessage(app.config.system_keyword, kind, body);
 			bool committed;
-			app.sendKnownSystemMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), kind, body)
+			app.sendKnownSystemMessage(tid, session, task.claimTurn(TurnPurpose.mainWork), kind, body)
 				.then((SubmissionOutcome outcome) {
 					assert(outcome.rejection is null);
 					committed = true;
@@ -420,7 +420,7 @@ unittest
 			parent.parentTid = app.createTask("local", parent.projectPath, "test");
 			parent.relationType = "subtask";
 		}
-		auto aside = scenario[1] ? parent.turns.claim(TurnPurpose.aside) : null;
+		auto aside = scenario[1] ? parent.claimTurn(TurnPurpose.aside) : null;
 
 		int earlierChild;
 		if (origin == TaskStatus.alive && aside is null)
@@ -473,7 +473,7 @@ unittest
 			},
 			sendTaskMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 				const(ContentBlock)[] echo, string meta, string nonce, void delegate(TaskData*) commit) {
-				app.tasks[id].turns.accept(claim);
+				app.tasks[id].acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
@@ -501,7 +501,7 @@ unittest
 		assert(app.workflowTools.hasLiveBatchOwner(child));
 		assert(parent.status == TaskStatus.waiting);
 		if (aside !is null)
-			parent.turns.accept(aside);
+			parent.acceptTurn(aside);
 		assert(parent.turns.turnPurpose == (aside is null ? TurnPurpose.mainWork : TurnPurpose.aside));
 
 		if (!earlierChild)
@@ -972,7 +972,7 @@ unittest
 	host.shuttingDown = () => app.shuttingDown;
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection);
@@ -1053,7 +1053,7 @@ unittest
 	};
 
 	bool committed;
-	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "last turn")],
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "last turn")],
 		null, null, nonce, false, null, MessageSource.user, true)
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -1081,7 +1081,7 @@ unittest
 	app.tasks[tid].lastActive = previousActivity;
 
 	bool committed;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted work")],
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "accepted work")],
 		nonce: "last-active-nonce")
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -1113,7 +1113,7 @@ unittest
 	session.onExit = (int status) {
 		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
 	};
-	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")]).then((SubmissionOutcome outcome) {
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "pending")]).then((SubmissionOutcome outcome) {
 		assert(fixture.app.sessionForTask(fixture.tid) is null);
 		cancelled = outcome.cancelled;
 	}).ignoreResult();
@@ -1140,7 +1140,7 @@ unittest
 	void send(AgentSession target)
 	{
 		failure = null;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "message")]).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
+		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "message")]).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
 	}
 	send(source);
 	drainNextTicks();
@@ -1689,12 +1689,16 @@ unittest // A privileged refusal during restart settles the restored batch.
 		child.status = restoredStatus;
 		child.agentSessionId = "restored-child-session";
 		child.firstSubmissionAccepted = true;
-		child.overrides.system_prompt_template = "Saved role";
+		{
+			TaskOverrides updatedOverrides = child.overrides;
+			updatedOverrides.system_prompt_template = "Saved role";
+			child.overrides = updatedOverrides;
+		}
 		app.persistence.setStatus(f.deleted, cast(string) restoredStatus);
 		app.persistence.setAgentSessionId(f.deleted, child.agentSessionId);
 		app.persistence.setOverrides(f.deleted, toJson(child.overrides));
 		app.tasks[f.parent].status = TaskStatus.waiting;
-		app.tasks[f.parent].processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
+		app.tasks[f.parent].installProcessQueue(new TaskProcessQueue((ProcessState goal) => resolve(goal)));
 		app.runtimeState.testConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local")];
 		auto defs = repositoryTestPath("defs");
@@ -1732,7 +1736,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			},
 			recordChildTerminal: &app.workflowTools.recordChildTerminal,
 		));
-		child.processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(f.deleted));
+		child.installProcessQueue(new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(f.deleted)));
 		app.resumeInFlightTasks();
 		drainNextTicks();
 
@@ -1769,11 +1773,11 @@ unittest
 		fixture.app.runtimeState.registeredAgent(task.agentName);
 	task.status = TaskStatus.active;
 	task.history.reset(Watermark.none());
-	task.processQueue = new TaskProcessQueue(
-		(ProcessState state) { return resolve(state); }, ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(
+		(ProcessState state) { return resolve(state); }, ProcessState.Alive));
 	fixture.app.clientHub.subscribe(fixture.socket.client, aliasTid, Nullable!HistoryOperations.init, fixture.app.tasks[aliasTid].history.deliveryGeneration);
 
-	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), fixture.app.tasks[aliasTid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "alias prompt")])
+	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), fixture.app.tasks[aliasTid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "alias prompt")])
 		.ignoreResult();
 	assert(fixture.session.gates.length == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -1843,8 +1847,8 @@ unittest
 	app.tasks[tid].agentName = "test";
 	app.tasks[tid].taskType = "test";
 	app.tasks[tid].status = TaskStatus.active;
-	app.tasks[tid].processQueue = new TaskProcessQueue(
-		(ProcessState state) => resolve(state), ProcessState.Alive);
+	app.tasks[tid].installProcessQueue(new TaskProcessQueue(
+		(ProcessState state) => resolve(state), ProcessState.Alive));
 	app.tasks[tid].history.reset(Watermark.none());
 	AgentConfig testConfig;
 	testConfig.driver = typeof(testConfig.driver)(AgentDriver.codex, true);
@@ -1894,7 +1898,7 @@ unittest
 	}
 
 	bool fulfilled;
-	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "gated submission")], null,
+	app.sendTaskMessage(tid, session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "gated submission")], null,
 		null, "submission-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		fulfilled = true;
@@ -1920,7 +1924,7 @@ unittest
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
 
 	bool secondFulfilled;
-	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "following submission")], null,
+	app.sendTaskMessage(tid, session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "following submission")], null,
 		null, "following-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		secondFulfilled = true;
@@ -1958,7 +1962,7 @@ unittest
 
 		enum nonce = "00000000-0000-4000-8000-000000000088";
 		bool accepted;
-		app.sendTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "early echo")], null,
+		app.sendTaskMessage(tid, fixture.session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "early echo")], null,
 			null, nonce, false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
 			accepted = true;
@@ -2050,7 +2054,7 @@ unittest
 	auto lineage = td.history.lineage;
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")]).then((SubmissionOutcome outcome) {
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")]).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
 	}).ignoreResult();
@@ -2091,7 +2095,7 @@ unittest
 		fixture.app.runtimeState.registeredAgent("claude");
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].claimTurn(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
 	}).ignoreResult();
@@ -2124,7 +2128,7 @@ unittest
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.runtimeState.registeredAgent("claude");
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].claimTurn(TurnPurpose.mainWork),
 		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -2183,7 +2187,8 @@ unittest
 			},
 		));
 		app.taskSessionRunner = runner;
-		auto queue = task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		auto queue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(queue);
 
 		submitBrowserTestMessage(fixture, freshBrowserNonce);
 		drainNextTicks();
@@ -2280,7 +2285,7 @@ unittest
 	td.firstSubmissionAccepted = false;
 	td.title = "";
 	td.draft = "saved retry draft";
-	++td.draftRev;
+	td.draftRev = td.draftRev + 1;
 	fixture.app.persistence.writeDraft(fixture.tid, td.draft);
 	td.suggestionTraceId = "pending-trace";
 	auto suggestionHandle = new Promise!string;
@@ -2355,7 +2360,7 @@ unittest
 
 	td.status = TaskStatus.alive;
 	fixture.app.persistence.setStatus(fixture.tid, cast(string) td.status);
-	td.turns.closeTurnForTest();
+	td.closeTurnForTest();
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, fixture.tid, "new turn", "00000000-0000-4000-8000-000000000004")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 3 && td.status == TaskStatus.alive);
@@ -2606,8 +2611,8 @@ unittest
 		if (!row.stopSupported)
 			runner.binding.agent = new NoStopAgent;
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid),
-			row.mapped ? ProcessState.Alive : ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid),
+			row.mapped ? ProcessState.Alive : ProcessState.Dead));
 		app.persistence.setLifecycleStatus(tid, row.status, "");
 		if (row.ending)
 			runner.endTask(tid);
@@ -2680,7 +2685,7 @@ unittest
 		closeToolCalls: (int) {},
 	));
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	app.taskList.broadcastTaskUpdate(tid);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 	assert(snapshot.tid == tid && snapshot.paused && snapshot.canKill);
@@ -2725,7 +2730,7 @@ unittest
 	host.shuttingDown = () => app.shuttingDown;
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	void delegate(int) confirmedExit;
 	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -2792,7 +2797,7 @@ unittest
 	host.stopJsonlWatch = (int) { guard.cancel(); };
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installControllableSession(tid, session, agent,
 		NativeHistoryProfile(agent.driver, project.path), "");
 	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
@@ -2888,7 +2893,7 @@ exit 0
 	};
 	runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installControllableSession(tid, session, agent, profile, "");
 	socketManager.loop();
 	guard.assertNotFired();
@@ -2918,7 +2923,7 @@ unittest
 		broadcastHistoryOperations: (int) {},
 	));
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 
 	void delegate(int) confirmedExit;
 	auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -2980,7 +2985,7 @@ unittest
 			recordChildTerminal: (int id) => false,
 		));
 		app.taskSessionRunner = runner;
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		runner.onLaunch = (int id) { assert(false, "A killed task must never launch"); };
 		assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
 
@@ -3042,7 +3047,7 @@ unittest
 	host.shuttingDown = () => app.shuttingDown;
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.installControllableSession(tid, session, agent,
 		NativeHistoryProfile(agent.driver, project.path), "");
 	assert(runner.sessionForTask(tid) is session && !session.canKill && !session.inputClosed);
@@ -3091,7 +3096,7 @@ unittest
 		recordChildTerminal: (int id) => false,
 	));
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 	Exception rejection;
 	runner.resumeTask(tid).except((Exception e) { rejection = e; }).ignoreResult();
 	assert(task.processQueue.alivePending && runner.sessionForTask(tid) is null);
@@ -3154,13 +3159,13 @@ unittest
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 		foreach (tid; [root, child])
-			app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+			app.tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 
 		GatedSubmissionSession childSession;
 		if (terminalRoot)
 		{
 			childSession = new GatedSubmissionSession;
-			app.tasks[child].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(child), ProcessState.Alive);
+			app.tasks[child].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(child), ProcessState.Alive));
 			runner.installControllableSession(child, childSession, new NoStopAgent,
 				NativeHistoryProfile(agent.driver, project.path), "");
 			assert(!app.currentTaskCapabilities(app.tasks[child]).stop);
@@ -3248,7 +3253,7 @@ unittest
 	};
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	auto peer = new FakePi(SessionConfig.init, buildPath(scratch.path, "new.jsonl"));
 	runner.installControllableSession(tid, peer.session, agent, NativeHistoryProfile(AgentDriver.pi, scratch.path), "");
@@ -3258,7 +3263,7 @@ unittest
 	auto echo = lines.countUntil!(line => line.startsWith(`{"type":"message_start"`)
 		&& classify(line).record.message.role == "user");
 	assert(echo > 1);
-	auto claim = task.turns.claim(TurnPurpose.userWork);
+	auto claim = task.claimTurn(TurnPurpose.userWork);
 	SubmissionOutcome[] outcomes;
 	app.sendTaskMessage(tid, peer.session, claim, [ContentBlock("text", prompt.message)],
 		nonce: "pi-rewrite-opener", source: MessageSource.user, browserOriginated: true)
@@ -3423,7 +3428,7 @@ unittest
 	import std.json : parseJSON;
 	auto state = parseJSON(toJson(app.taskState(tid)));
 	assert(state["session_status"].isNull && state["session_status_ts"].isNull);
-	assert(task.turns.observeTurn());
+	assert(task.observeTurn());
 	state = parseJSON(toJson(app.taskState(tid)));
 	assert(state["session_status"]["type"].str == "session/status");
 	assert(state["session_status"]["status"].str == "compacting");
@@ -3591,7 +3596,8 @@ unittest
 		app.persistence.sealDraftImage(tid, "photo", seq);
 	}
 
-	app.tasks = null;
+	foreach (tid; app.tasks.keys)
+		app.tasks.remove(tid);
 	auto runner = new GatedSubmissionRunner(app, fixture.session, true, TaskSessionRunnerHost(
 		snapshotTaskIds: () => tids,
 		isSingletonTask: (const TaskData*) => false,
@@ -3667,9 +3673,9 @@ unittest
 	assert(f.session.contents[0][0].text == "incoming");
 	assert(f.session.contents[1][0].text.canFind("[SYSTEM: Wait ended]"));
 	assert(f.session.contents[1][0].text.canFind("The incoming message ended the wait."));
-	auto next = new PendingContinuation(PendingContinuation.Kind.waitUntil,
+	td.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil,
 		null, null, null, ConditionWaitSpec("new marker", "exit 1", 60));
-	td.pendingContinuation = next;
+	auto next = td.pendingContinuation;
 	f.session.accept(1, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	assert(td.pendingContinuation is next);
@@ -3705,16 +3711,9 @@ unittest
 		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
 		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		f.configureInitialSubmission(scratch.path);
-		auto sleeper = new SleepingExitFixture(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path, sharedTasks: &f.app.tasks);
 		assert(f.tid == sleeper.task.tid);
 		auto td = &f.app.tasks[f.tid];
-		td.status = TaskStatus.sleeping;
-		td.agentName = "claude";
-		td.taskType = sleeper.task.taskType;
-		td.agentSessionId = sleeper.task.agentSessionId;
-		td.processQueue = sleeper.task.processQueue;
-		td.conditionWait = sleeper.task.conditionWait;
-		sleeper.session.tasks = f.app.tasks;
 		f.app.persistence = sleeper.database;
 		f.app.taskLifecycle.onSleepEnded = &sleeper.waits.onSleepEnded;
 		f.app.taskSessionRunner = sleeper.runner;
@@ -3831,16 +3830,9 @@ unittest
 		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
 		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		f.configureInitialSubmission(scratch.path);
-		auto sleeper = new SleepingExitFixture(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path, sharedTasks: &f.app.tasks);
 		assert(f.tid == sleeper.task.tid);
 		auto td = &f.app.tasks[f.tid];
-		td.status = TaskStatus.sleeping;
-		td.agentName = "claude";
-		td.taskType = sleeper.task.taskType;
-		td.agentSessionId = sleeper.task.agentSessionId;
-		td.processQueue = sleeper.task.processQueue;
-		td.conditionWait = sleeper.task.conditionWait;
-		sleeper.session.tasks = f.app.tasks;
 		td.relationType = "subtask";
 		sleeper.forwardNotice = &f.app.sessionSteering.queueWaitEndedNotice;
 		sleeper.runner.host_.startJsonlWatch = (int) {};
@@ -3926,4 +3918,43 @@ unittest
 		drainNextTicks();
 		assert(td.status == TaskStatus.completed && sleeper.terminalResults == ["done"]);
 	}
+}
+
+@("Arming and clearing a condition wait marks changes to the Kill capability")
+unittest
+{
+	import cydo.domain.tasks.model : CatalogObserver, ConditionWaitSpec, TaskTable;
+
+	static final class Observer : CatalogObserver
+	{
+		int[] marks;
+		override void taskChanged(int tid) { marks ~= tid; }
+	}
+
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	auto task = withTestProcessQueue(1 in tasks);
+	task.status = TaskStatus.active;
+
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
+	auto draining = new GatedSubmissionSession;
+	draining.closed_ = true;
+	draining.reapedForTest = true;
+	runner.mapTestSession(1, draining);
+	scope (exit) runner.unmapTestSession(1);
+
+	auto observer = new Observer;
+	tasks.bindObserver(observer);
+	auto continuation = new PendingContinuation(PendingContinuation.Kind.handoff);
+	task.pendingContinuation = continuation;
+	assert(!runner.taskCanKill(1) && observer.marks == [1]);
+	observer.marks = null;
+	continuation.kind = PendingContinuation.Kind.waitUntil;
+	continuation.waitCancelNotice = "cancelled";
+	assert(!task.hasPendingWait && !runner.taskCanKill(1) && observer.marks.length == 0);
+
+	task.pendingContinuation = continuation;
+	assert(runner.taskCanKill(1) && observer.marks == [1]);
+	assert(task.dropPendingWait() == "cancelled");
+	assert(!runner.taskCanKill(1) && observer.marks == [1, 1]);
 }

@@ -1,5 +1,7 @@
 module cydo.web.tools_snapshot_test;
 
+import cydo.domain.tasks.model : TurnLedger;
+
 version (unittest):
 
 import core.time : Duration;
@@ -27,9 +29,9 @@ unittest
 	bool processing() { return buildTaskEntry(test.task, 0, true, false, test.task.projectPath, null, null, false, 0, TaskCapabilities.init, null).isProcessing; }
 
 	assert(!processing());
-	auto claim = test.task.turns.claim(TurnPurpose.mainWork);
+	auto claim = test.task.claimTurn(TurnPurpose.mainWork);
 	assert(processing());
-	test.task.turns.accept(claim);
+	test.task.acceptTurn(claim);
 	test.request("first");
 	drainNextTicks();
 	assert(test.shown == ["first"] && !processing());
@@ -37,7 +39,7 @@ unittest
 	test.respond("first");
 	drainNextTicks();
 	assert("first" in test.decisions && processing());
-	test.task.turns.closeTurnForTest();
+	test.task.closeTurnForTest();
 	assert(!processing());
 }
 
@@ -82,16 +84,16 @@ unittest
 				if (kind != "wake" && target is original)
 					return sendGate;
 				if (commit !is null) commit(task);
-				task.turns.accept(claim);
+				task.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			};
 		auto launch = new Promise!ProcessState;
 		if (kind == "wake")
 		{
 			auto runner = new RestartRoutingTestRunner(TaskSessionRunnerHost(getTask: (int tid) => task));
-			task.processQueue = new TaskProcessQueue(
+			task.installProcessQueue(new TaskProcessQueue(
 				(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
-				ProcessState.Dead);
+				ProcessState.Dead));
 			backend.host_.wakeSession = (int tid, TaskWakeWrite write) => runner.wakeSession(tid, write);
 		}
 
@@ -119,7 +121,7 @@ unittest
 			}
 			else if (kind == "same session")
 			{
-				task.turns.observeTurn();
+				task.observeTurn();
 			}
 			if (kind == "failure")
 				sendGate.fulfill(SubmissionOutcome(new Exception("send failed")));

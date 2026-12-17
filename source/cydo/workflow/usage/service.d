@@ -65,6 +65,8 @@ class PlanUsageService
 		nowUnix_ = nowUnix;
 	}
 
+	void delegate(int) catalogChanged;
+
 	void sessionStarted(int tid, PlanUsageSource source, string agentName, AgentDriver driver)
 	{
 		auto previous = agentForSession(tid);
@@ -73,6 +75,8 @@ class PlanUsageService
 
 		auto reason = source.planUsageUnsupportedReason;
 		sessions_[tid] = Registration(source, agentName, now_(), reason is null);
+		if (catalogChanged)
+			catalogChanged(tid);
 		if (agentName !in schedules_)
 			schedules_[agentName] = new RefreshSchedule(agentName, driver);
 		auto schedule = schedules_[agentName];
@@ -96,6 +100,8 @@ class PlanUsageService
 			return;
 		auto agentName = registration.agentName;
 		sessions_.remove(tid);
+		if (catalogChanged)
+			catalogChanged(tid);
 
 		auto schedule = schedules_[agentName];
 		foreach (ref session; sessions_)
@@ -439,7 +445,10 @@ unittest
 {
 	auto fixture = new UsageTestFixture;
 	auto source = new TestUsageSource;
+	int[] marks;
+	fixture.service.catalogChanged = (int tid) { marks ~= tid; };
 	fixture.service.sessionStarted(1, source, "claude", AgentDriver.claude);
+	assert(marks == [1]);
 	assert(source.requests == 0);
 	assert(fixture.arms == 0);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
@@ -457,6 +466,7 @@ unittest
 	assert(fixture.timer is null);
 	assert(fixture.cancels == 1);
 	fixture.service.sessionEnded(1);
+	assert(marks == [1, 1]);
 	auto snapshot = fixture.service.snapshotMessages();
 	source.settle("seven_day");
 	assert(fixture.broadcasts.length == 1);

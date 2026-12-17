@@ -2,6 +2,8 @@ module cydo.workflow.tools.session_integration_test;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
 
+import cydo.domain.tasks.model : TaskTable, TurnLedger;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -284,7 +286,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast);
 			assert(persistence.createTask("local", fixture.linkedCheckout) == 1);
-			TaskData[int] tasks;
+			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
 			tasks[1].taskType = "runner";
 			tasks[1].agentName = "claude";
@@ -542,7 +544,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				taskTypeCatalog: catalog,
 			));
 
-			tasks[1].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			tasks[1].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			if (heldEventAtIdle || unansweredFollowUp || endProbe == HeldEndProbe.consumer
 				|| followUp != FollowUpProbe.none || observeParentWrites)
 			{
@@ -588,9 +590,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(results.length == 1 && results[0].tid == 1 && results[0].status == "error");
 						parentWrites ~= results[0].summary;
 						commit(&tasks[2]);
-						tasks[2].turns.accept(claim);
+						tasks[2].acceptTurn(claim);
 						// Keep the recipient ready to receive any subsequent write.
-						tasks[2].turns.closeTurnForTest();
+						tasks[2].closeTurnForTest();
 						return resolve(SubmissionOutcome());
 					},
 				));
@@ -619,7 +621,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					tasks[1].status = TaskStatus.active;
 					tasks[1].firstSubmissionAccepted = true;
 					persistence.setLifecycleStatus(1, TaskStatus.active, originalReport);
-					tasks[1].turns.accept(claim);
+					tasks[1].acceptTurn(claim);
 					return resolve();
 				}).then(() => runner.settleClaim(1, claim, SubmissionOutcome())).ignoreResult();
 				drainNextTicks();
@@ -720,7 +722,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						tasks[tid].status = TaskStatus.active;
 						presented ~= blocks[0].text;
 						if (commit !is null) commit(&tasks[tid]);
-						tasks[tid].turns.accept(claim);
+						tasks[tid].acceptTurn(claim);
 						return resolve(SubmissionOutcome());
 					},
 					sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
@@ -751,7 +753,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (followUp == FollowUpProbe.parentDuringUser || followUp == FollowUpProbe.parentAfterEnd)
 				{
 					enum answer = "I verified the generated report.";
-					tasks[2].turns.observeTurn();
+					tasks[2].observeTurn();
 					auto questions = persistence.loadQuestions();
 					assert(questions.length == 1);
 					backend.handleAnswer("1", new RecordingEnricher, questions[0].qid, answer)
@@ -781,7 +783,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					import std.format : format;
 
 					// This fixture only drives the answerer's session.
-					tasks[2].turns.observeTurn();
+					tasks[2].observeTurn();
 					if (continuation)
 						tasks[1].pendingContinuation = new PendingContinuation(
 							PendingContinuation.Kind.switchMode, "next");
@@ -814,7 +816,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					auto questions = persistence.loadQuestions();
 					assert(questions.length == 1 && questions[0].reminded);
 					// The asker receives the failure through its outstanding Ask.
-					tasks[2].turns.observeTurn();
+					tasks[2].observeTurn();
 					reminderAcceptance.fulfill(SubmissionOutcome());
 					drainNextTicks();
 					agent.session.result(false, "I finished verifying the report.");
@@ -922,7 +924,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				}
 				void acceptGate()
 				{
-					task.turns.accept(gateClaim);
+					task.acceptTurn(gateClaim);
 					runner.settleClaim(1, gateClaim, SubmissionOutcome());
 				}
 				void gateResult(string report)
@@ -936,7 +938,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					// Model the accepted-user mutation performed by App.sendTaskMessage.
 					task.naggedYieldGates = typeof(task.naggedYieldGates).init;
 					persistence.setYieldGatesNagged(1, task.naggedYieldGates);
-					task.turns.accept(claim);
+					task.acceptTurn(claim);
 					runner.settleClaim(1, claim, SubmissionOutcome());
 				}
 
@@ -961,7 +963,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				}
 
 				if (consumerWaiting)
-					task.turns.observeTurn();
+					task.observeTurn();
 				else
 					session.result(failedTurn);
 				if (endProbe == HeldEndProbe.undoBlocks || endProbe == HeldEndProbe.undoUnverified)
@@ -1232,14 +1234,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(nonce == "answer:" ~ qid.to!string);
 						preparedAnswers ~= blocks[0].text;
 						if (commit !is null) commit(&tasks[tid]);
-						tasks[tid].turns.accept(claim);
+						tasks[tid].acceptTurn(claim);
 						return resolve(SubmissionOutcome());
 					},
 					onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 				));
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
-				tasks[1].turns.observeTurn();
+				tasks[1].observeTurn();
 				backend.rebuildWaits();
 				assert(backend.hasLiveBatchOwner(1) && backend.hasBatchChild(1));
 				assert(backend.hasOutstandingWork(1));
@@ -1303,7 +1305,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					MemoryKillNotice notice) {
 					assert(tid == 1 && target !is session);
 					recoveryNudges++;
-					task.turns.accept(claim);
+					task.acceptTurn(claim);
 					return resolve(SubmissionOutcome());
 				};
 
@@ -1318,7 +1320,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (memory)
 				{
 					task.agentSessionId = "resumable-first-turn";
-					task.launch.sandbox.agentScope = AgentScope.init;
+					{
+						auto updatedLaunch = task.copyLaunch();
+						updatedLaunch.sandbox.agentScope = AgentScope.init;
+						task.installLaunch(updatedLaunch);
+					}
 					session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 					session.exit(-9);
 					drainNextTicks();
@@ -1603,7 +1609,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(tasks[1].turns.yielded && tasks[1].status == TaskStatus.active);
 				assert(parentWrites.length == 0 && deliveries == 0);
 				auto claim = runner.claimTurn(1, TurnPurpose.gate);
-				tasks[1].turns.accept(claim);
+				tasks[1].acceptTurn(claim);
 				if (pauseFailedRetry)
 					assert(runner.pauseTask(1) is null && tasks[1].paused && freezer.frozen);
 
@@ -1628,7 +1634,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						import cydo.runtime.launch.types : AgentScope, MemoryKill, MemoryKiller;
 
 						tasks[1].agentSessionId = "resumable-disk-retry";
-						tasks[1].launch.sandbox.agentScope = AgentScope.init;
+						{
+							auto updatedLaunch = tasks[1].copyLaunch();
+							updatedLaunch.sandbox.agentScope = AgentScope.init;
+							tasks[1].installLaunch(updatedLaunch);
+						}
 						session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 						session.exit(-9);
 						drainNextTicks();
@@ -2247,7 +2257,7 @@ private void assertHeldClosedInputBatch(HeldClosedInput path)
 			assert(target !is original);
 			++deliveries;
 			commit(fixture.task);
-			fixture.task.turns.accept(claim);
+			fixture.task.acceptTurn(claim);
 			return resolve(SubmissionOutcome());
 		},
 	));
@@ -2412,7 +2422,7 @@ unittest
 			return delivery.sendSystemRestartNudge(tid, target, claim, retry);
 		},
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead));
 
 	Exception rejected;
 	void expectRejection(Promise!void wake)
@@ -2440,8 +2450,10 @@ unittest
 	operation.closeStdin();
 
 	auto session = new YieldGateTestSession;
-	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
+	static assert(!__traits(compiles, runner.sessions_[1] = session));
+	static assert(!__traits(compiles, runner.pendingDiskExits_.clear()));
+	runner.mapTestSession(1, session, new ClaudeCodeAgent);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive));
 	AgentSession bound;
 	runner.wakeSession(1, (AgentSession target) {
 		bound = target;
@@ -2537,7 +2549,7 @@ unittest
 					return resolve(SubmissionOutcome(new Exception(label ~ " refused")));
 				delivered = true;
 				commit(fixture.task);
-				fixture.task.turns.accept(claim);
+				fixture.task.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 		));
@@ -2559,7 +2571,7 @@ unittest
 			auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
 			runner.wakeSession(1, (AgentSession target) {
 				assert(target is original);
-				fixture.task.turns.accept(userClaim);
+				fixture.task.acceptTurn(userClaim);
 				return resolve();
 			}).ignoreResult();
 			drainNextTicks();
@@ -2761,12 +2773,12 @@ unittest
 			pump: (int tid) => backend.pump(tid),
 		));
 		int starts;
-		parent.processQueue = new TaskProcessQueue((ProcessState state) {
+		parent.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			assert(state == ProcessState.Alive && !parent.paused);
 			starts++;
-			runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+			runner.mapTestSession(1, session, new ClaudeCodeAgent);
 			return resolve(state);
-		});
+		}));
 		int diagnostics;
 		int deliveries;
 		int removals;
@@ -2798,7 +2810,7 @@ unittest
 				assert(blocks.length == 1 && nonce == "batch:1" && blocks[0].text.canFind(report));
 				deliveries++;
 				commit(&parent);
-				parent.turns.accept(claim);
+				parent.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 		));
@@ -3062,7 +3074,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 			endingPublished = true;
 		}
 	};
-	task.turns.onIdleWaitChanged = () => backend.publishTaskWaiting(1);
+	task.observeIdleWaitChanges(() => backend.publishTaskWaiting(1));
 	task.history.onHistoryReset = () => backend.publishTaskWaiting(1, true);
 	backend.rebuildWaits();
 	runner.resettleIdle(1);
@@ -3245,7 +3257,7 @@ unittest
 				return true;
 			},
 		));
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 		Exception rejected;
 		runner.wakeSession(task.tid, delegate Promise!void(AgentSession session) {
 			assert(false, "The killed wake must never write");
@@ -3278,7 +3290,7 @@ unittest
 		recordChildTerminal: (int tid) => false,
 		publishTaskSnapshot: (int tid) {},
 	));
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 
 	assert(runner.taskCanKill(task.tid));
 	assert(runner.killTask(task.tid, true) is null);
@@ -3302,7 +3314,7 @@ unittest
 		assert(!runner.taskCanKill(task.tid), status.to!string);
 	}
 	task.status = TaskStatus.pending;
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 	runner.resumeTask(task.tid).ignoreResult();
 	assert(task.processQueue.alivePending && !runner.taskCanKill(task.tid));
 	assert(runner.killPlan(task.tid, true).action == TaskSessionRunner.KillAction.none);

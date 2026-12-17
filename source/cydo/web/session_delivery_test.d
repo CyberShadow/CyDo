@@ -4,6 +4,8 @@ version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessi
 
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
 
+import cydo.domain.tasks.model : TaskTable, TurnLedger;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -115,7 +117,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		enum rejectedPrompt = "Successor prompt rejected";
 		auto dbPath = buildPath(fixture.root, "recorded-yield.db");
 		auto persistence = Persistence(dbPath, Durability.fast);
-		TaskData[int] tasks;
+		TaskTable tasks;
 		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk
 			|| probe.askBeforeYield || probe.askAfterYield || probe.nestedBatch
 			|| probe.modeSwitch == RecordedSwitch.successorReport ? 4 : 3))
@@ -200,7 +202,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 						return successorSubmission;
 					return resolve().then(() {
 						if (commit !is null) commit(&tasks[tid]);
-						tasks[tid].turns.accept(claim);
+						tasks[tid].acceptTurn(claim);
 						return SubmissionOutcome();
 					});
 				},
@@ -234,7 +236,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 						if (probe.refusedCleanupDelivery && child.status == TaskStatus.failed)
 							return resolve(SubmissionOutcome(new Exception("cleanup delivery refused")));
 						if (commit !is null) commit(child);
-						child.turns.accept(claim);
+						child.acceptTurn(claim);
 						if (child.status == TaskStatus.failed)
 							transition(tid, [TaskStatus.failed], TaskStatus.active, TaskNotificationChange.preserve);
 						return resolve(SubmissionOutcome());
@@ -263,11 +265,11 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 
 		void queueNestedResult()
 		{
-			child.turns.observeTurn();
+			child.observeTurn();
 			tasks[3].resultText = nestedReport;
 			assert(backend.finalizeCompletedSubTask(3));
 			if (ending == RecordedYieldEnd.failedTurn)
-				child.turns.closeTurnForTest();
+				child.closeTurnForTest();
 			assert(childSubmissions.length == 0);
 		}
 
@@ -317,7 +319,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				if (!answerOwed && !backend.hasPendingChildQuestion(tid))
 					return false;
 				reminders++;
-				child.turns.accept(runner.claimTurn(tid, TurnPurpose.aside));
+				child.acceptTurn(runner.claimTurn(tid, TurnPurpose.aside));
 				return true;
 			},
 			transitionTaskFrom: &transition,
@@ -349,7 +351,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(tid == 2 && target is agent.session && !retryToolCall);
-				child.turns.accept(claim);
+				child.acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 			finalizeCompletedSubTask: (int tid) => backend.finalizeCompletedSubTask(tid),
@@ -392,8 +394,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		runner = new FollowUpExitRunner(fixture.root, host);
 		void spawn()
 		{
-			child.processQueue = new TaskProcessQueue(
-				runner.makeProcessQueueSF(2), ProcessState.Alive);
+			child.installProcessQueue(new TaskProcessQueue(
+				runner.makeProcessQueueSF(2), ProcessState.Alive));
 			runner.spawnTaskSession(2);
 		}
 		void resumeWithNudge()
@@ -419,7 +421,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			child.resultText = row.resultText;
 			child.naggedYieldGates = row.naggedYieldGates;
 			if (row.yielded)
-				child.turns.yield();
+				child.yieldTurn();
 			backend = makeBackend();
 			backend.rebuildWaits();
 			runner = new FollowUpExitRunner(fixture.root, host);
@@ -493,7 +495,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		spawn();
 		if (probe.restartBeforeYield)
 		{
-			child.turns.observeTurn();
+			child.observeTurn();
 			shuttingDown = true;
 			agent.session.exit(0);
 			drainNextTicks();
@@ -506,7 +508,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		}
 		else if (probe.askBeforeYield)
 		{
-			child.turns.observeTurn();
+			child.observeTurn();
 			queueAskDuringTurn();
 			agent.session.result(false, mainReport);
 			assertQuestionPresented();
@@ -639,9 +641,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				// Present the Ask before the gate submission in these probes.
 				if (probe.presentedAsk)
-					assert(child.turns.release(gateClaim));
+					assert(child.releaseTurn(gateClaim));
 				else
-					child.turns.accept(gateClaim);
+					child.acceptTurn(gateClaim);
 				gateClaim = null;
 			}
 			bool switching = probe.modeSwitch != RecordedSwitch.none;
@@ -687,7 +689,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			if (probe.queuedAsk || probe.presentedAsk)
 			{
 				if (probe.queuedAsk)
-					child.turns.observeTurn();
+					child.observeTurn();
 				backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 				drainNextTicks();
@@ -695,7 +697,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				assert(answers.length == 0);
 				assert(backend.hasPendingChildQuestion(2) == probe.presentedAsk);
 				if (probe.presentedAsk)
-					child.turns.accept(runner.claimTurn(2, TurnPurpose.gate));
+					child.acceptTurn(runner.claimTurn(2, TurnPurpose.gate));
 			}
 			if (probe.nestedBatch)
 				queueNestedResult();
@@ -1253,7 +1255,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: workspace);
 	auto catalog = gitMetadataTaskCatalog(fixture,
 		"task_types:\n  runner:\n    model_class: large\n");
-	TaskData[int] tasks;
+	TaskTable tasks;
 	tasks[1] = TaskData(1, "local", "");
 	auto task = &tasks[1];
 	task.taskType = "runner";
@@ -1373,8 +1375,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		};
 	}
 
-	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
-		ProcessState.Dead);
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1),
+		ProcessState.Dead));
 	void runLaunchTick()
 	{
 		auto handlers = &__traits(getMember, socketManager, "nextTickHandlers");
@@ -1719,7 +1721,7 @@ unittest
 
 	void exercise(Agent agent, bool settledFailure = false)
 	{
-		TaskData[int] tasks;
+		TaskTable tasks;
 		tasks[1] = TaskData(1, "local", "");
 		auto task = &tasks[1];
 		task.history.reset(Watermark.none());
@@ -1786,8 +1788,8 @@ unittest
 				++reloads;
 			};
 		}
-		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
-			ProcessState.Dead);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1),
+			ProcessState.Dead));
 		runner.resumeTask(1).ignoreResult();
 		drainNextTicks();
 		auto session = runner.sessionForTask(1);

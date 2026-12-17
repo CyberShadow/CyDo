@@ -39,7 +39,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	Nullable!ConditionWaitView conditionWait;
 	if (!td.conditionWait.isNull)
 	{
-		const state = &td.conditionWait.get();
+		const state = td.conditionWait.get();
 		Nullable!long deadline;
 		if (!state.spec.timeoutSeconds.isNull)
 			deadline = state.startedAt + state.spec.timeoutSeconds.get * 1000;
@@ -54,7 +54,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
 		td.creatorTid, runningResource ? TaskStatus.active : td.status,
 		td.taskType, td.entryPoint, td.agentName, Nullable!string(driver), Nullable!string(runtimeAgent is null ? null : to!string(runtimeAgent.driver)), Nullable!string(usageAgent), usageModel,
-		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages, draftImagesSeq), td.error,
+		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages.dup, draftImagesSeq), td.error,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
 		importWorkspaces, importUnavailableReason, capabilities, td.resource.kind, Nullable!string(td.resource.id), td.resourceMissing, Nullable!string(td.resourceToolUseId), conditionWait);
 }
@@ -86,7 +86,9 @@ unittest
 	assert(draft.input_state == "stopped");
 	assert(parseJSON(toJson(draft))["agent_session_id"].str == "");
 
-	task.launch.nativeHistoryProfile.root = "/task-profile";
+	auto updatedLaunch = task.copyLaunch();
+	updatedLaunch.nativeHistoryProfile.root = "/task-profile";
+	task.installLaunch(updatedLaunch);
 	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null, sessionInput: Nullable!InputState(InputState.starting));
 	assert(launching.agent_bound && !launching.resumable);
 	assert(launching.input_state == "starting");
@@ -96,7 +98,8 @@ unittest
 	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
-	task.launch.nativeHistoryProfile.root = null;
+	updatedLaunch.nativeHistoryProfile.root = null;
+	task.installLaunch(updatedLaunch);
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
 	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null, sessionInput: Nullable!InputState(InputState.ready));
@@ -637,7 +640,7 @@ unittest
 	auto task = TaskData(1, "local", "/project");
 	task.status = TaskStatus.sleeping;
 	task.agentSessionId = "saved-session";
-	task.conditionWait = ConditionWaitState(ConditionWaitSpec("marker", "test -e marker", 60), 1000);
+	task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(ConditionWaitSpec("marker", "test -e marker", 60), 1000));
 	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false,
 		0, TaskCapabilities.init, null);
 	assert(!entry.resumable);
