@@ -21,7 +21,7 @@ import cydo.protocol : TaskResourceKind, DraftImageList, EntryPointEntry, TaskSe
 import cydo.runtime.config : CydoConfig, UiConfig;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
-import cydo.protocol.typescript : protocolFingerprint;
+import cydo.protocol.fingerprint : serverProtocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
@@ -325,7 +325,7 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 		authEnabled,
 		devMode,
 		readBuildId(webDistDir),
-		protocolFingerprint,
+		serverProtocolFingerprint(),
 		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
 			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort),
 			ServerHistoryUi(ui.history.initial_events),
@@ -375,7 +375,7 @@ unittest
 	auto dist = scratch.path ~ "/";
 	auto status = buildServerStatus(false, false, dist, UiConfig.init,
 		HeicConversionStatus(false, "not configured")).jsonParse!StatusProbe;
-	assert(status.protocol_fingerprint == protocolFingerprint);
+	assert(status.protocol_fingerprint == serverProtocolFingerprint());
 	assert(status.ui.usage == UsageProbe("pace", false));
 	assert(status.ui.history.initial_events == 1000);
 	assert(status.ui.performance.rendered_tasks.target == 4);
