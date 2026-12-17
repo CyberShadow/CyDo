@@ -1,6 +1,8 @@
 module cydo.server.session_steering;
 
 import std.array : join;
+import std.meta : AliasSeq;
+import std.typecons : Nullable;
 import std.logger : errorf, warningf;
 import std.string : representation;
 
@@ -23,16 +25,61 @@ import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
 import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage,
 	KillScope, RetryCommandInput, TaskStatus, TranslatedEvent,
-	UserMessageConsumedEvent, WsMessage;
+	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
 import cydo.server.task_prompts : TaskPrompts, preparePrompt;
 import cydo.protocol.user_event : messageText;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
-import cydo.workflow.sessions.task_runner : TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskSessionRunner;
+import cydo.workflow.tasks.mutations : TaskMutationService;
 
 package(cydo):
+
+alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
+	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
+	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
+	TaskAction.background_tool_call, TaskAction.approve_retry);
+
+private bool rejectsPausedCommand(string command, Nullable!TaskAction action)
+{
+	import std.algorithm : canFind;
+	if (command == WsRequestType.set_archived || command == WsRequestType.set_task_overrides || command == WsRequestType.compact_task)
+		return true;
+	return !action.isNull && [PausedActions].canFind(action.get);
+}
+
+bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskAction action,
+	void delegate(WebSocketAdapter, WsMessage, string) finishTaskWrite)
+{
+	if (!rejectsPausedCommand(json.type, action))
+		return false;
+	enum reason = "Task is paused";
+	switch (json.type)
+	{
+		case WsRequestType.seal_draft:
+			finishTaskWrite(ws, json, "paused");
+			return true;
+		case WsRequestType.undo_task:
+			TaskMutationService.rejectUndoTask(ws, json, reason);
+			return true;
+		case WsRequestType.resume:
+			if (!json.correlation_id.length)
+				goto default;
+			goto case;
+		case WsRequestType.set_task_overrides:
+			finishTaskWrite(ws, json, reason);
+			return true;
+		case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+			if (json.correlation_id.length)
+				goto case WsRequestType.set_task_overrides;
+			goto default;
+		default:
+			ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+			return true;
+	}
+}
 
 struct SessionSteeringHost
 {

@@ -11,7 +11,6 @@ import std.array : join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
-import std.meta : AliasSeq;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
 import std.stdio : File, stderr;
 import std.string : representation, strip;
@@ -1501,50 +1500,6 @@ class App
 		return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused;
 	}
 
-	private alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
-		TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
-		TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
-		TaskAction.background_tool_call, TaskAction.approve_retry);
-
-	private static bool rejectsPausedCommand(string command)
-	{
-		import std.algorithm : canFind;
-		if (command == WsRequestType.set_archived || command == WsRequestType.set_task_overrides || command == WsRequestType.compact_task)
-			return true;
-		auto action = commandAction(command);
-		return !action.isNull && [PausedActions].canFind(action.get);
-	}
-
-	private bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json)
-	{
-		if (!rejectsPausedCommand(json.type))
-			return false;
-		enum reason = "Task is paused";
-		switch (json.type)
-		{
-			case WsRequestType.seal_draft:
-				finishTaskWrite(ws, json, "paused");
-				return true;
-			case WsRequestType.undo_task:
-				TaskMutationService.rejectUndoTask(ws, json, reason);
-				return true;
-			case WsRequestType.resume:
-				if (!json.correlation_id.length)
-					goto default;
-				goto case;
-			case WsRequestType.set_task_overrides:
-				finishTaskWrite(ws, json, reason);
-				return true;
-			case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
-				if (json.correlation_id.length)
-					goto case WsRequestType.set_task_overrides;
-				goto default;
-			default:
-				ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
-				return true;
-		}
-	}
-
 	package(cydo.server) void handleWsMessage(WebSocketAdapter ws, string text)
 	{
 		WsMessage json;
@@ -1610,7 +1565,8 @@ class App
 			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
 			outbox.stopRequested(json.tid);
 		if (task !is null && json.type != WsRequestType.message && effectivelyPaused(*task)
-			&& rejectPausedTaskRequest(ws, json))
+			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
+				(socket, request, reason) => finishTaskWrite(socket, request, reason)))
 			return;
 		if (task !is null && json.type == WsRequestType.seal_draft && (task.archived || task.archiving))
 			return finishTaskWrite(ws, json, "archived");
