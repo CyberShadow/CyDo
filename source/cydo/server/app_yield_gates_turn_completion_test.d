@@ -1540,6 +1540,75 @@ unittest
 	second.status("child", "idle");
 }
 
+@("A queued session start blocks archiving the task and its ancestor")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
+	import std.typecons : Tuple, tuple;
+
+	auto scratch = TestDir("archive-pending-start");
+	auto app = makeResourceTestApp(scratch.path);
+	auto parent = app.createTask("local", "", "claude");
+	auto tid = app.createTask("local", "", "claude");
+	app.tasks[tid].parentTid = parent;
+	app.persistence.setParentTid(tid, parent);
+
+	auto lifecycle = new MemoryExitFixture(scratch.path, TaskStatus.completed, "", false);
+	lifecycle.addTask(tid, TaskStatus.active, "", false);
+	app.taskSessionRunner = lifecycle.runner;
+	auto queue = lifecycle.tasks[tid].processQueue;
+	app.tasks[tid].processQueue = queue;
+
+	Tuple!(int, string)[] errors;
+	int[] plans;
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		tryTaskDir: (int id, string workspace, string projectPath) => "",
+		updateTaskState: &app.updateArchiveTaskState,
+		persistArchived: &app.persistence.setArchived,
+		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
+		sendAsyncError: (WebSocketAdapter, int id, string message) { errors ~= tuple(id, message); },
+		markArchiveQueued: &app.markArchiveQueued,
+		pendingBatchParent: (int) => 0,
+	), new TreeTurns, (ArchiveExecutionPlan plan) {
+		plans ~= plan.transitionTid;
+		return resolve(plan.goal);
+	});
+
+	void delegate() release;
+	queue.holdLockForTest(ProcessState.Dead)
+		.then((void delegate() unlock) { release = unlock; }).ignoreResult();
+	drainNextTicks();
+	assert(release !is null);
+	lifecycle.runner.resumeTask(tid).ignoreResult();
+	assert(queue.alivePending && lifecycle.runner.sessionForTask(tid) is null);
+
+	ArchiveTaskSnapshot child;
+	assert(app.tryGetArchiveTask(tid, child) && child.running);
+	foreach (target; [tid, parent])
+	{
+		app.archiveManager.handleSetArchived(null, target, true);
+		drainNextTicks();
+		assert(errors[$ - 1] == tuple(target, format!"Cannot archive: task %d is still running"(tid)));
+		assert(!app.tasks[target].archived && !app.tasks[target].archiving);
+	}
+	assert(errors.length == 2 && plans.length == 0);
+
+	release();
+	drainNextTicks();
+	assert(lifecycle.agent.sessions.length == 1 && !queue.alivePending);
+	lifecycle.agent.sessions[0].exit(0);
+	drainNextTicks();
+	assert(lifecycle.runner.sessionForTask(tid) is null && !queue.deadPending);
+
+	app.archiveManager.handleSetArchived(null, parent, true);
+	drainNextTicks();
+	assert(errors.length == 2 && plans == [parent]);
+	assert(app.tasks[parent].archived);
+}
+
 @("Archiving a virtual resource changes only its archive bit")
 unittest
 {

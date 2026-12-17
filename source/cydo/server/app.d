@@ -51,7 +51,7 @@ import cydo.server.outbox : Outbox, OutboxHost, restorePersistedTasks;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
-import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
+import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
@@ -3052,8 +3052,7 @@ class App
 		auto td = tid in tasks;
 		if (td is null)
 			return false;
-		task = ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived, td.archiving,
-			taskRunning(*td), td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
+		task = archiveTaskSnapshot(*td, taskRunning(*td));
 		return true;
 	}
 
@@ -3061,8 +3060,7 @@ class App
 	{
 		ArchiveTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
-			snapshot[tid] = ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived,
-				td.archiving, taskRunning(td), td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
+			snapshot[tid] = archiveTaskSnapshot(td, taskRunning(td));
 		return snapshot;
 	}
 
