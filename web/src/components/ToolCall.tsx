@@ -17,7 +17,7 @@ import {
 } from "../toolResultFields";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
-import { useState, useEffect, useRef } from "preact/hooks";
+import { useState, useEffect } from "preact/hooks";
 import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
 import type { CarrierWait } from "../generated/protocol";
 import type {
@@ -2716,7 +2716,6 @@ const defaultExpandedResults = new Set([
   "claude/TaskOutput",
   "claude/TaskGet",
   "claude/TaskList",
-  "CronList",
 ]);
 
 function hasReadOnlyCommandActions(result?: ToolResult): boolean {
@@ -3096,7 +3095,6 @@ export const ToolCall = memo(
     const [resultOpenOverride, setResultOpenOverride] = useState<
       boolean | null
     >(null);
-    const userToggledInput = useRef(false);
     const inputView = toolInputView(name, toolServer, driver, input, {
       ask,
       result,
@@ -3394,7 +3392,6 @@ export const ToolCall = memo(
           aria-expanded={inputOpen}
           onClick={(e) => {
             if ((e.target as Element).closest("a")) return;
-            userToggledInput.current = true;
             setInputOpen(!inputOpen);
           }}
         >
