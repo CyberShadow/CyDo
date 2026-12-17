@@ -1,9 +1,9 @@
-module cydo.server.idle_history_release;
+module cydo.server.history_lineage;
 
 import core.time : MonoTime, minutes;
 import ae.sys.timing : mainTimer, Timer, TimerTask;
 
-final class IdleHistoryRelease
+final class HistoryLineage
 {
 	private enum gracePeriod = 5.minutes;
 	private TimerTask[int] pending;

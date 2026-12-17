@@ -1470,7 +1470,7 @@ version (unittest)
 
 			fixture = new GatedSubmissionFixture(":memory:", root);
 			app = fixture.app;
-			app.idleHistoryRelease.testTimer = timer = new Timer;
+			app.historyLineage.testTimer = timer = new Timer;
 			tid = fixture.tid;
 			task = tid in app.tasks;
 			socket = fixture.socket;
@@ -1505,10 +1505,10 @@ version (unittest)
 				taskState: (int tid) => TaskStateMessage(tid: tid),
 
 				loadDriverHistory: (int, HistoryAccess) => read,
-				onHistoryQueueDrained: &app.idleHistoryRelease.schedule,
+				onHistoryQueueDrained: &app.historyLineage.schedule,
 			));
-			app.clientHub.onSubscriptionsEnded = &app.idleHistoryRelease.schedule;
-			app.clientHub.onSubscriptionStarted = &app.idleHistoryRelease.cancel;
+			app.clientHub.onSubscriptionsEnded = &app.historyLineage.schedule;
+			app.clientHub.onSubscriptionStarted = &app.historyLineage.cancel;
 		}
 
 		void request(TestWebSocket requester, Nullable!ResumePoint resume = Nullable!ResumePoint.init)
@@ -1523,7 +1523,7 @@ version (unittest)
 
 		TimerTask scheduledRelease()
 		{
-			auto release = app.idleHistoryRelease.pendingTimer(tid);
+			auto release = app.historyLineage.pendingTimer(tid);
 			assert(release !is null && release.isWaiting());
 			return release;
 		}
@@ -1531,7 +1531,7 @@ version (unittest)
 		void expireRelease()
 		{
 			assert(timer.prod(scheduledRelease().when));
-			assert(app.idleHistoryRelease.pendingTimer(tid) is null);
+			assert(app.historyLineage.pendingTimer(tid) is null);
 		}
 
 		void loadFile()
@@ -1574,7 +1574,7 @@ unittest
 			point.generation, point.length, point.length));
 	assert(jsonParse!TaskHistoryEndMessage(fresh.sent[$ - 1]).type == "task_history_end");
 	assert(test.app.clientHub.isSubscribed(fresh, test.tid));
-	assert(!release.isWaiting() && test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(!release.isWaiting() && test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(!test.timer.prod(deadline));
 }
 
@@ -1657,7 +1657,7 @@ unittest
 	assert(test.app.clientHub.isSubscribed(remaining, test.tid));
 
 	test.disconnect(test.socket);
-	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(test.task.history.isLoaded);
 
 	test.disconnect(remaining);
@@ -1697,7 +1697,7 @@ unittest
 	assert(test.task.history.isLoading);
 
 	test.disconnect(test.socket);
-	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(test.task.history.isLoading && test.task.history.generation == generation);
 
 	test.read.fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop"}`, null)], 0));
@@ -1735,12 +1735,12 @@ unittest
 	test.app.publishTaskDeletion(test.tid);
 	assert(test.tid !in test.app.tasks && !release.isWaiting());
 	assert(jsonParse!ErrorMessage(requester.sent[$ - 1]).operation == ErrorOperation.request_history);
-	const rearmed = test.app.idleHistoryRelease.pendingTimer(test.tid) !is null;
+	const rearmed = test.app.historyLineage.pendingTimer(test.tid) !is null;
 
 	test.read.fulfill(DriverHistory.init);
 	drainNextTicks();
 	assert(!rearmed, "Deleting a task rearmed its timer while failing a queued history request");
-	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(!test.timer.prod(deadline));
 }
 
@@ -1751,13 +1751,13 @@ unittest
 	auto test = new IdleHistoryTest(scratch.path);
 	scope (exit) test.disconnect(test.socket);
 	test.loadFile();
-	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 
 	// Native Codex fork failure calls this deletion callback directly.
 	test.app.deleteWorkflowTask(test.tid);
 	assert(test.tid !in test.app.tasks);
 	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
-	assert(test.app.idleHistoryRelease.pendingTimer(test.tid) is null);
+	assert(test.app.historyLineage.pendingTimer(test.tid) is null);
 	assert(!test.timer.prod(MonoTime.currTime + 5.minutes));
 }
 

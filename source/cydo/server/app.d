@@ -41,7 +41,7 @@ import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorksp
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
-import cydo.server.idle_history_release : IdleHistoryRelease;
+import cydo.server.history_lineage : HistoryLineage;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.client_prompts : ClientPrompts;
@@ -169,7 +169,7 @@ class App
 	package(cydo.server) RuntimeDirBase runtimeBase;
 	package(cydo.server) string sharedTmpBase;
 	package(cydo.server) ClientHub clientHub;
-	package(cydo.server) IdleHistoryRelease idleHistoryRelease;
+	package(cydo.server) HistoryLineage historyLineage;
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
 	package(cydo.server) TaskPrompts taskPrompts;
@@ -222,7 +222,7 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
-		idleHistoryRelease = new IdleHistoryRelease(&clientHub.hasSubscribers, &releaseIdleHistory);
+		historyLineage = new HistoryLineage(&clientHub.hasSubscribers, &releaseIdleHistory);
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
@@ -806,7 +806,7 @@ class App
 			},
 			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
-			onHistoryQueueDrained: &idleHistoryRelease.schedule,
+			onHistoryQueueDrained: &historyLineage.schedule,
 			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
 			sendToSubscribed: (int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 				clientHub.sendToSubscribed(tid, data, generation, onEnqueued);
@@ -995,8 +995,8 @@ class App
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
-		clientHub.onSubscriptionsEnded = &idleHistoryRelease.schedule;
-		clientHub.onSubscriptionStarted = &idleHistoryRelease.cancel;
+		clientHub.onSubscriptionsEnded = &historyLineage.schedule;
+		clientHub.onSubscriptionStarted = &historyLineage.cancel;
 		taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
@@ -1138,7 +1138,7 @@ class App
 	{
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
-		idleHistoryRelease.close();
+		historyLineage.close();
 		taskList.cancelBootstraps();
 		discoveryService.close();
 		derivedTextJobs.close();
@@ -2741,7 +2741,7 @@ class App
 				queue.markTaskDeleted();
 			clientHub.forgetTask(tid);
 			jsonlTracker.forgetClaudePromptVerdict(tid);
-			idleHistoryRelease.cancel(tid);
+			historyLineage.cancel(tid);
 			tasks.remove(tid);
 			if (sessionId.length > 0)
 				publishImportOwnershipChange(sessionId);
@@ -3307,7 +3307,7 @@ class App
 				taskSessionRunner.discardPendingExit(tid);
 				clientHub.forgetTask(tid);
 				jsonlTracker.forgetClaudePromptVerdict(tid);
-				idleHistoryRelease.cancel(tid);
+				historyLineage.cancel(tid);
 				tasks.remove(tid);
 			}
 			foreach (tid, ref td; stagedTasks)
