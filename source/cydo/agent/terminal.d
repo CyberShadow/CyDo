@@ -759,3 +759,49 @@ unittest
 	socketManager.loop();
 	assert(callbacks == 2);
 }
+
+version (linux)
+@("A terminal process group can be signaled immediately after launch")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : assertSpawnPath, HangGuard;
+
+	TerminalProcess terminal;
+	assertSpawnPath({
+		terminal = new TerminalProcess(["/bin/sh", "-c", "exec sleep infinity"],
+			null, "", 1024, ownProcessGroup: true);
+	});
+	auto guard = HangGuard("signal terminal process group immediately", &terminal.forceKill);
+	scope (exit) guard.cancel();
+	terminal.onExit = &guard.cancel;
+	errnoEnforce(signalProcess(-terminal.processGroup, SIGTERM) == 0,
+		"Signal the terminal process group");
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(terminal.exitSignal() == "SIGTERM");
+}
+
+version (linux)
+@("An unsandboxed terminal command restores the inherited open file limit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : to;
+	import cydo.foundation.process : withRaisedTestOpenFileLimit;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
+
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		auto args = sandboxInitArgs(SandboxInitArgs.init) ~ ["/bin/sh", "-c", "ulimit -n"];
+		auto terminal = new TerminalProcess(args, null, "", 1024, ownProcessGroup: true);
+		auto guard = HangGuard("terminal open file limit", &terminal.forceKill);
+		scope (exit) guard.cancel();
+		terminal.onExit = &guard.cancel;
+		socketManager.loop();
+		guard.assertNotFired();
+
+		assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
+		assert(terminal.output() == inherited.to!string ~ "\n", terminal.output());
+	});
+}

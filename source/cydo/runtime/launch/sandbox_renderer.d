@@ -123,6 +123,7 @@ string[] sandboxInitArgs(SandboxInitArgs options)
 	version (linux)
 	{
 		import std.conv : to;
+		import cydo.foundation.process : inheritedOpenFileSoftLimit;
 
 		string[] args = [cydoBinaryPath, "sandbox-init"];
 		if (!options.execStatusFd.isNull)
@@ -137,7 +138,7 @@ string[] sandboxInitArgs(SandboxInitArgs options)
 			args ~= ["--cpu-time-limit", options.resourceLimits.cpuSeconds.to!string];
 		if (options.resourceLimits.fileSize)
 			args ~= ["--file-size-limit", options.resourceLimits.fileSize.to!string];
-		return args ~ "--";
+		return args ~ ["--open-file-limit", inheritedOpenFileSoftLimit().to!string, "--"];
 	}
 	else
 		return null;
@@ -1338,9 +1339,14 @@ unittest
 	auto isolatedRuntime = TestDir("rt");
 	isolated.runtimeBase = RuntimeDirBase(isolatedRuntime.path, "cydo");
 	isolated.bwrapCandidates = [fakeBwrap];
+	import std.conv : to;
+	import cydo.foundation.process : inheritedOpenFileSoftLimit;
+
+	auto initStanza = ["--", cydoBinaryPath, "sandbox-init", "--open-file-limit",
+		inheritedOpenFileSoftLimit().to!string, "--"];
 	auto isolatedArgs = buildCommandPrefix(isolated, "");
 	assert(isolatedArgs.canFind(["--unshare-pid", "--as-pid-1"]));
-	assert(isolatedArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
+	assert(isolatedArgs[$ - initStanza.length .. $] == initStanza);
 	assert(isolatedArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
 	assert(isolated.paths.exact(cydoBinaryDir()).get.requirement.get.access == PathAccess.ro);
 
@@ -1352,7 +1358,7 @@ unittest
 	fsOnly.bwrapCandidates = isolated.bwrapCandidates;
 	auto fsArgs = buildCommandPrefix(fsOnly, "");
 	assert(!fsArgs.canFind("--unshare-pid"));
-	assert(fsArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
+	assert(fsArgs[$ - initStanza.length .. $] == initStanza);
 	assert(fsArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
 
 	foreach (sandbox; [required, withoutNix, nixOs, configured, isolated, fsOnly])
@@ -1481,11 +1487,15 @@ version (linux) unittest // Env and direct launches execute the rendered sandbox
 	auto gitEnv = rendererTestGitEnv();
 	ResolvedSandbox sandbox;
 	auto direct = buildCommandPrefix(sandbox, "");
-	assert(direct == [cydoBinaryPath, "sandbox-init", "--"]);
+	import std.conv : to;
+	import cydo.foundation.process : inheritedOpenFileSoftLimit;
+
+	assert(direct == [cydoBinaryPath, "sandbox-init", "--open-file-limit",
+		inheritedOpenFileSoftLimit().to!string, "--"]);
 
 	sandbox.env["CYDO_TEST_MARK"] = "value";
 	auto env = buildCommandPrefix(sandbox, "");
-	assert(env == ["env", "CYDO_TEST_MARK=value", cydoBinaryPath, "sandbox-init", "--"]);
+	assert(env == ["env", "CYDO_TEST_MARK=value"] ~ direct);
 
 	foreach (prefix; [direct, env])
 		assert(execute(prefix ~ ["/bin/sh", "-c", "exit 7"]).status == 7);
@@ -1543,7 +1553,11 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	scope (exit) cleanup(launch.sandbox);
 	assert(launch.sandboxPrefix == envPrefix);
 	assert(launch.cmdPrefix == scopePart ~ launch.sandboxPrefix);
-	assert(launch.cmdPrefix == launch.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init", "--"]);
+	import std.conv : to;
+	import cydo.foundation.process : inheritedOpenFileSoftLimit;
+
+	assert(launch.cmdPrefix == launch.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init",
+		"--open-file-limit", inheritedOpenFileSoftLimit().to!string, "--"]);
 
 	foreach (unit, propertyValue; ["_cydo.service": "_cydo.service", "-cydo.service": "-cydo.service",
 		`cydo@a\x2db.service`: `cydo@a\\x2db.service`])
@@ -2420,4 +2434,18 @@ unittest // A read-only target grant makes optional linked home support usable.
 	// The HOME bind exposes the host symlink, so no separate link is needed.
 	assert(!visibleTarget.symlinks.any!(link => link.location == skills));
 	assert(readLink(skills) == target);
+}
+
+version (linux)
+@("Sandbox init arguments restore the inherited open file limit")
+unittest
+{
+	import std.conv : to;
+	import cydo.foundation.process : withRaisedTestOpenFileLimit;
+
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		ResolvedSandbox sandbox;
+		assert(buildCommandPrefix(sandbox, "") ==
+			[cydoBinaryPath, "sandbox-init", "--open-file-limit", inherited.to!string, "--"]);
+	});
 }

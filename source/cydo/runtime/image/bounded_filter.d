@@ -393,7 +393,13 @@ version (Posix) version (unittest)
 	{
 		auto limits = testLimits;
 		limits.resources = ProcessResourceLimits(0, 30, 1024 * 1024);
-		auto output = runBoundedFilter(["sh", "-c", "ulimit -t; ulimit -f"], null, limits).awaitSync();
+		import cydo.foundation.testing : assertSpawnPath;
+
+		Promise!FilterOutput result;
+		assertSpawnPath({
+			result = runBoundedFilter(["sh", "-c", "ulimit -t; ulimit -f"], null, limits);
+		});
+		auto output = result.awaitSync();
 		assert(cast(string) output.bytes == "30\n2048\n", cast(string) output.bytes);
 	}
 

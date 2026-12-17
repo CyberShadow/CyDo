@@ -626,3 +626,32 @@ unittest
 	assert(missing.fired && unblocked && mainTimer.pendingTasks().array == pendingTimers);
 	assertThrown!AssertError(missing.assertComplete());
 }
+
+version (linux)
+{
+	import core.atomic : atomicLoad, atomicOp;
+	import core.sys.posix.pthread : pthread_atfork;
+	import std.process : Config;
+
+	enum phobosPosixSpawn = __traits(hasMember, Config.Flags, "newSession");
+
+	private shared uint forkPrepares;
+
+	private extern (C) void countFork() nothrow @nogc
+	{
+		atomicOp!"+="(forkPrepares, 1u);
+	}
+
+	shared static this()
+	{
+		assert(pthread_atfork(&countFork, null, null) == 0);
+	}
+
+	void assertSpawnPath(scope void delegate() launch)
+	{
+		auto before = atomicLoad(forkPrepares);
+		launch();
+		assert(atomicLoad(forkPrepares) - before == (phobosPosixSpawn ? 0u : 1u),
+			phobosPosixSpawn ? "Expected posix_spawn without a fork" : "Expected one fork");
+	}
+}

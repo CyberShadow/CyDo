@@ -1427,8 +1427,8 @@ unittest
 	// setup. Return an empty discover result so the service completes normally.
 	write(wrapper, "#!/bin/sh\n" ~ q"SH
 [ "$1" = -C ] && [ "$2" = / ] &&
-	[ "$4" = "$7" ] && [ "$5" = sandbox-init ] && [ "$6" = -- ] &&
-	[ "$8" = discover ] || exit 1
+	[ "$4" = "$9" ] && [ "$5" = sandbox-init ] && [ "$6" = --open-file-limit ] &&
+	[ "$8" = -- ] && [ "${10}" = discover ] || exit 1
 IFS=' ' read -r pid comm state ppid pgid sid rest < /proc/self/stat || exit 1
 printf '%s %s\n' "$pid" "$sid" > "${3#*=}" || exit 1
 printf '[]\n'

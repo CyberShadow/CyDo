@@ -631,7 +631,12 @@ unittest
 			expected ~= key ~ "=" ~ value;
 		assert(launch.wrapperPrefix == expected);
 		version (linux)
-			expected ~= [cydoBinaryPath, "sandbox-init", "--"];
+			{
+			import cydo.foundation.process : inheritedOpenFileSoftLimit;
+
+			expected ~= [cydoBinaryPath, "sandbox-init", "--open-file-limit",
+				inheritedOpenFileSoftLimit().to!string, "--"];
+		}
 		assert(launch.cmdPrefix == expected);
 	}
 

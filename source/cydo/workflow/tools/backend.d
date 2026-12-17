@@ -963,15 +963,12 @@ public:
 		if (td is null)
 			return resolve(McpResult("Task not found", true));
 
-		string[] args;
-		if (td.launch.cmdPrefix !is null)
-			args = td.launch.cmdPrefix ~ ["/bin/sh", "-c", command];
-		else
-			args = ["/bin/sh", "-c", command];
-
 		string workDir;
-		if (td.launch.cmdPrefix is null && td.launch.workDir.length > 0)
+		version (linux)
+			enforce(td.launch.cmdPrefix !is null, "Task is missing its Bash launch prefix");
+		else if (td.launch.cmdPrefix is null)
 			workDir = td.launch.workDir;
+		auto args = td.launch.cmdPrefix ~ ["/bin/sh", "-c", command];
 
 		TerminalProcess terminal;
 		try
@@ -1110,8 +1107,13 @@ public:
 		void run()
 		{
 			try
-				terminal = new TerminalProcess([shell, "-c", command], null, cwd,
+			{
+				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
+
+				auto args = sandboxInitArgs(SandboxInitArgs.init) ~ [shell, "-c", command];
+				terminal = new TerminalProcess(args, null, cwd,
 					1024 * 1024, ownProcessGroup: true);
+			}
 			catch (Exception e)
 			{
 				finish(McpResult("UnsandboxedCommand: " ~ e.msg, true));
@@ -9972,16 +9974,21 @@ unittest
 unittest
 {
 	import std.algorithm.searching : startsWith;
-	import std.file : exists, tempDir;
+	import std.file : exists;
 	import std.path : buildPath;
-	import std.process : thisProcessID;
-	import std.conv : to;
+	import cydo.runtime.launch.sandbox_renderer : buildCommandPrefix;
+	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	auto batchScratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto workDir = buildPath(batchScratch.path, "missing");
 	assert(!exists(workDir));
 	f.tasks[1].launch.workDir = workDir;
+
+	ResolvedSandbox sandbox;
+	f.tasks[1].launch.cmdPrefix = buildCommandPrefix(sandbox, workDir);
+	// Make the rendered env launcher fail at spawn, before it handles the working directory.
+	auto env = ScopedEnv(["PATH": batchScratch.sub("empty-path")]);
 
 	McpResult[] results;
 	dispatchBatchFixtureTool(f.makeBackend(), "Bash", `{"command":"exit 0"}`, new ToolCallCancellation)

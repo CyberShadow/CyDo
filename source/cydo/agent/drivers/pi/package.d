@@ -475,8 +475,9 @@ shift 2
 test "$2" = sandbox-init
 test "$3" = --exec-status-fd
 status_fd="$4"
-test "$5" = --
-shift 5
+test "$5" = --open-file-limit
+test "$7" = --
+shift 7
 if test "${2-}" = "--version"; then printf '%s\n' '1.8.0'; exit; fi
 if test "$6" = "--no-session"; then output="$output.probe"; fi
 printf '%s\n' "$@" > "$output"

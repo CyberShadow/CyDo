@@ -9,7 +9,6 @@ version (linux)
 
 	// Captured before server startup can raise the soft limit.
 	private __gshared rlimit inheritedOpenFileLimit;
-	private __gshared bool openFileLimitRaised;
 
 	shared static this()
 	{
@@ -23,10 +22,6 @@ version (linux)
 		return inheritedOpenFileLimit.rlim_cur;
 	}
 
-	private bool restoreOpenFileLimit() nothrow @nogc @trusted
-	{
-		return !openFileLimitRaised || setrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0;
-	}
 }
 
 void raiseOpenFileLimit()
@@ -36,11 +31,9 @@ void raiseOpenFileLimit()
 		import std.exception : errnoEnforce;
 		import std.logger : infof;
 
-		assert(!openFileLimitRaised);
 		auto limit = inheritedOpenFileLimit;
 		limit.rlim_cur = limit.rlim_max;
 		errnoEnforce(setrlimit(RLIMIT_NOFILE, &limit) == 0, "Raise open file limit");
-		openFileLimitRaised = true;
 		infof("Open file limit (RLIMIT_NOFILE) soft %s -> %s, hard %s",
 			inheritedOpenFileLimit.rlim_cur, limit.rlim_cur, limit.rlim_max);
 	}
@@ -79,19 +72,14 @@ string resolveSpawnExecutable(string executable)
 
 private Config detachedConfig(Config config) @safe
 {
-	version (Posix)
+	assert(config.preExecFunction is null && config.preExecDelegate is null,
+		"detached spawns take no pre-exec hooks: they would force fork");
+	static if (__traits(hasMember, Config.Flags, "newSession"))
+		config.flags |= Config.Flags.newSession;
+	else version (Posix)
 	{
-		auto preExecFunction = config.preExecFunction;
-		auto preExecDelegate = config.preExecDelegate;
-		config.preExecFunction = null;
-		config.preExecDelegate = delegate() nothrow @nogc @trusted {
-			import core.sys.posix.unistd : setsid;
-
-			return setsid() != -1
-				&& restoreOpenFileLimit()
-				&& (preExecFunction is null || preExecFunction())
-				&& (preExecDelegate is null || preExecDelegate());
-		};
+		import core.sys.posix.unistd : setsid;
+		config.preExecDelegate = () nothrow @nogc @trusted => setsid() != -1;
 	}
 	return config;
 }
@@ -205,39 +193,74 @@ SH"]);
 	assert(childSession == childPid && childSession != parentSession, result.output);
 }
 
-version (linux)
-@("executeDetached restores the open file soft limit inherited before startup")
-unittest
+version (linux) version (unittest)
+void withRaisedTestOpenFileLimit(scope void delegate(ulong inherited, ulong raised) test)
 {
 	import std.algorithm.comparison : min;
-	import std.conv : to;
 	import std.exception : errnoEnforce;
-	import std.string : strip;
 
 	rlimit originalLimit;
 	errnoEnforce(getrlimit(RLIMIT_NOFILE, &originalLimit) == 0, "Read test process open file limit");
 	auto originalInheritedLimit = inheritedOpenFileLimit;
-	auto originalRaised = openFileLimitRaised;
 	scope (exit)
 	{
 		inheritedOpenFileLimit = originalInheritedLimit;
-		openFileLimitRaised = originalRaised;
 		errnoEnforce(setrlimit(RLIMIT_NOFILE, &originalLimit) == 0, "Restore test process open file limit");
 	}
 
 	assert(originalLimit.rlim_max > 1);
-	auto inheritedLimit = originalLimit;
-	inheritedLimit.rlim_cur = min(1024, originalLimit.rlim_max - 1);
-	errnoEnforce(setrlimit(RLIMIT_NOFILE, &inheritedLimit) == 0, "Lower test process open file limit");
-	inheritedOpenFileLimit = inheritedLimit;
-	openFileLimitRaised = false;
+	inheritedOpenFileLimit = originalLimit;
+	inheritedOpenFileLimit.rlim_cur = min(1024, originalLimit.rlim_max - 1);
+	errnoEnforce(setrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0, "Lower test process open file limit");
 	raiseOpenFileLimit();
+	test(inheritedOpenFileSoftLimit(), originalLimit.rlim_max);
+}
 
-	rlimit raisedLimit;
-	errnoEnforce(getrlimit(RLIMIT_NOFILE, &raisedLimit) == 0, "Read raised open file limit");
-	assert(raisedLimit.rlim_cur == originalLimit.rlim_max);
+version (linux)
+@("executeDetached passes the raised open file limit to helper tools")
+unittest
+{
+	import std.conv : to;
+	import std.string : strip;
 
-	auto result = executeDetached(["/bin/sh", "-c", "ulimit -n"]);
-	assert(result.status == 0, result.output);
-	assert(result.output.strip.to!(typeof(inheritedLimit.rlim_cur)) == inheritedLimit.rlim_cur, result.output);
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		assert(inherited < raised);
+		auto result = executeDetached(["/bin/sh", "-c", "ulimit -n"]);
+		assert(result.status == 0, result.output);
+		assert(result.output.strip.to!ulong == raised, result.output);
+	});
+}
+
+@("Detached spawns reject pre-exec hooks")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	assertThrown!AssertError(detachedConfig(Config(preExecDelegate: () nothrow @nogc => true)));
+}
+
+version (linux)
+@("Detached command helpers use the Phobos spawn path")
+unittest
+{
+	import std.process : wait;
+	import cydo.foundation.testing : assertSpawnPath;
+
+	assertSpawnPath({ assert(executeDetached(["true"]).status == 0); });
+
+	ProcessPipes pipes;
+	assertSpawnPath({
+		pipes = pipeDetached(["true"], Redirect.stdin | Redirect.stdout | Redirect.stderrToStdout);
+	});
+	pipes.stdin.close();
+	pipes.stdout.close();
+	assert(wait(pipes.pid) == 0);
+
+	Pid child;
+	assertSpawnPath({
+		child = spawnDetached(["/bin/sh", "-c", "exit 0"], env: ["PATH": "/bin"],
+			config: Config.newEnv, workDir: "/");
+	});
+	assert(wait(child) == 0);
 }

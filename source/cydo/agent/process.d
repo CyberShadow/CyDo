@@ -2042,11 +2042,16 @@ exec {info_fd}>&- {status_fd}>&-
 wait "$child"
 SH";
 
+	import cydo.foundation.testing : assertSpawnPath;
+
 	foreach (mode; ["exec-in-place", "fork"])
 	{
-		auto child = new AgentProcess(SandboxInitLaunch(
-			["bash", "-c", wrapper, "fake-bwrap", mode], ["sh", "-c", "while :; do :; done"],
-			Nullable!size_t(4)), logName: mode);
+		AgentProcess child;
+		assertSpawnPath({
+			child = new AgentProcess(SandboxInitLaunch(
+				["bash", "-c", wrapper, "fake-bwrap", mode], ["sh", "-c", "while :; do :; done"],
+				Nullable!size_t(4)), logName: mode);
+		});
 		auto fixture = new FixtureProcessCleanup(child, descendants: mode == "fork");
 		auto guard = HangGuard(mode ~ " launch-chain exec and exit after deferred SIGTERM", &fixture.kill);
 		scope (exit) guard.cancel();
@@ -2113,7 +2118,10 @@ version (linux)
 		import std.exception : assertThrown;
 
 		auto connectionCount = socketManager.size();
-		auto child = new AgentProcess(SandboxInitLaunch([], command));
+		import cydo.foundation.testing : assertSpawnPath;
+
+		AgentProcess child;
+		assertSpawnPath({ child = new AgentProcess(SandboxInitLaunch([], command)); });
 		assertThrown!Exception(child.execFailure);
 
 		int[] statuses;
@@ -2208,9 +2216,14 @@ version (linux)
 
 		// Pause both stages so their descriptor tables can be inspected before either exits.
 		auto connectionCount = socketManager.size();
-		auto child = new AgentProcess(SandboxInitLaunch(
-			["/bin/sh", "-c", `echo wrapper; read -r release; exec "$@"`, "wrapper"],
-			["/bin/sh", "-c", `echo "$$"; read -r release`]));
+		import cydo.foundation.testing : assertSpawnPath;
+
+		AgentProcess child;
+		assertSpawnPath({
+			child = new AgentProcess(SandboxInitLaunch(
+				["/bin/sh", "-c", `echo wrapper; read -r release; exec "$@"`, "wrapper"],
+				["/bin/sh", "-c", `echo "$$"; read -r release`]));
+		});
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("sandbox-init descriptor report and child exit", &fixture.kill);
 		scope (exit) guard.cancel();
@@ -3827,4 +3840,28 @@ SH", "test", written]);
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(output == ["live", "held"]);
+}
+
+version (linux)
+@("Agent launch restores the inherited open file limit")
+unittest
+{
+	import std.conv : to;
+	import cydo.foundation.process : withRaisedTestOpenFileLimit;
+
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		auto child = new AgentProcess(SandboxInitLaunch([], ["/bin/sh", "-c", "ulimit -n"]));
+		auto fixture = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("agent open file limit", &fixture.kill);
+		scope (exit) guard.cancel();
+		string[] output;
+		int[] statuses;
+		child.onStdoutLine = (string line) { output ~= line; };
+		child.onExit = (int status) { guard.cancel(); statuses ~= status; };
+		socketManager.loop();
+		guard.assertNotFired();
+
+		assert(statuses == [0]);
+		assert(output == [inherited.to!string], to!string(output));
+	});
 }
