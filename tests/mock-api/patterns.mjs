@@ -140,7 +140,28 @@ function parseContextChecks(text) {
   );
 }
 
+// CyDo wraps prompts in SYSTEM tags with an optional subject suffix.
+// Copilot can prepend a datetime, and templated bodies may end with extra newlines.
+const taskFraming =
+  /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/;
+
 export function matchPattern(userText, messageBlocks, usageFixture = matchUsageHeadersFixture(userText)) {
+  const framing = taskFraming.exec(userText);
+  // Only leading framing supplies the outer spawn intent. Other fixtures
+  // may quote framed history.
+  const spawnText =
+    framing?.index === 0 ? stripTaskFraming(framing[1]) : userText;
+  const spawnThenWait = spawnText
+    .trim()
+    .match(/^spawn child then wait(?:\s+([\s\S]+))?$/);
+  if (spawnThenWait)
+    return {
+      type: "spawn_child_then_wait",
+      message: spawnThenWait[1] ?? "SPIKE_CHILD",
+    };
+  const spawn = spawnText.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
+  if (spawn) return { type: "spawn_child", message: spawn[1] ?? "SPIKE_CHILD" };
+
   if (userText === "load send tool")
     return {
       type: "tool_call",
@@ -317,26 +338,9 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
     if (m) return { type: "text", text: `woke: ${m[1].trim()}` };
   }
 
-  // [SYSTEM: Task prompt / Session start / Mode switch / Handoff] wraps
-  // executable content. Extract the body and re-match so task-level patterns
-  // (call task, reply with, stall, etc.) remain visible to the mock.
-  // Newer CyDo builds encode label detail in the subject:
-  //   [SYSTEM: Task prompt: <task_type>]
-  //   [SYSTEM: Session start: <entry_point_or_task_type>]
-  //   [SYSTEM: Mode switch: <task_type>]
-  //   [SYSTEM: Handoff: <task_type>]
-  // Keep matching both legacy and subject-encoded forms.
-  // No ^ or $ anchors: Copilot prepends <current_datetime> before the tag.
-  // \n{2,} before [/SYSTEM]: the body may end with a trailing newline from
-  // the prompt template, producing three newlines before the closing tag.
-  {
-    const m = userText.match(
-      /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/,
-    );
-    if (m) {
-      if (process.env.MOCK_STALL_SYSTEM) return { type: "stall" };
-      return matchPattern(stripTaskFraming(m[1]), messageBlocks);
-    }
+  if (framing) {
+    if (process.env.MOCK_STALL_SYSTEM) return { type: "stall" };
+    return matchPattern(stripTaskFraming(framing[1]), messageBlocks);
   }
 
   // [SYSTEM: Sub-task "..." (tid=N) is waiting for your answer (qid=M)]
@@ -363,13 +367,6 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   }
 
   let match;
-
-  match = userText.trim().match(/^spawn child then wait(?:\s+([\s\S]+))?$/);
-  if (match)
-    return { type: "spawn_child_then_wait", message: match[1] ?? "SPIKE_CHILD" };
-
-  match = userText.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
-  if (match) return { type: "spawn_child", message: match[1] ?? "SPIKE_CHILD" };
 
   if (userText.trim() === "SPIKE_APPROVE") return { type: "child_approval" };
 

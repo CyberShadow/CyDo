@@ -2624,8 +2624,90 @@ function geminiSend(res, stream, model, parts, totalTokens) {
 }
 
 function unwrapGeminiUserRequest(text) {
-  const m = text.match(/<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/);
+  const m = text.match(/^<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/);
   return m ? m[1] : text;
+}
+
+const geminiMailboxPreamble =
+  /^(?:The following is a <SYSTEM_MESSAGE>[^\r\n]*\r?\n\r?\n)?<SYSTEM_MESSAGE>(?:\r?\n|$)/;
+const geminiConversationId = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+
+// Classifies one Antigravity mailbox envelope by its outer frame and sender.
+// The payload is opaque: it is never searched for wrapper tags or markers.
+function parseGeminiMailbox(text) {
+  const preamble = text.match(geminiMailboxPreamble);
+  if (!preamble) return null;
+  const body = text
+    .slice(preamble[0].length)
+    .match(
+      /^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=([\s\S]*?)\r?\n<\/SYSTEM_MESSAGE>$/,
+    );
+  if (!body) throw new Error(`Malformed Antigravity mailbox message: ${text}`);
+  const [, sender, content] = body;
+  if (sender === "system")
+    return {
+      kind: "system_notice",
+      idle: /^Subagent \S+ has gone idle\./.test(content),
+    };
+  if (new RegExp(`^${geminiConversationId}$`, "i").test(sender))
+    return { kind: "delegated_prompt", text: content, blocks: [content] };
+  // Native background tasks append /task-N to the owning conversation ID.
+  if (new RegExp(`^${geminiConversationId}/task-\\d+$`, "i").test(sender))
+    return { kind: "background_notice" };
+  throw new Error(`Unknown Antigravity mailbox sender: ${sender}`);
+}
+
+// One typed event per Gemini content entry.
+function geminiEvent({ role, parts }) {
+  if (role !== "user" && role !== "model")
+    throw new Error(`Unknown Gemini content role: ${role}`);
+  const response = parts.findLast(
+    (part) => part.functionResponse != null,
+  )?.functionResponse;
+  if (response) return { kind: "response", name: response.name };
+  if (role === "model") {
+    if (parts.some((part) => part.functionCall != null))
+      return { kind: "call" };
+    const answered = parts.some(
+      (part) => typeof part.text === "string" && part.text && !part.thought,
+    );
+    return { kind: answered ? "answer" : "thought" };
+  }
+  const blocks = geminiTextBlocks(parts);
+  const text = blocks.join("\n");
+  if (!text) throw new Error("Gemini user entry without text");
+  const mailbox = parseGeminiMailbox(text);
+  if (mailbox) return mailbox;
+  const images = parts
+    .filter((p) => p.inlineData?.data && p.inlineData?.mimeType)
+    .map((p) => p.inlineData);
+  return {
+    kind: "user_prompt",
+    text: unwrapGeminiUserRequest(text),
+    blocks,
+    images,
+  };
+}
+
+// The pending turn is everything after the last answered model entry. Its
+// prompt is the latest genuine prompt there; a response counts only when it
+// follows that prompt; an idle notice matters only when neither exists.
+function geminiPendingTurn(events) {
+  const pending = events.slice(
+    events.findLastIndex((event) => event.kind === "answer") + 1,
+  );
+  const promptIndex = pending.findLastIndex(
+    (event) =>
+      event.kind === "user_prompt" || event.kind === "delegated_prompt",
+  );
+  const owned = pending.slice(promptIndex + 1);
+  return {
+    prompt: pending[promptIndex],
+    response: owned.findLast((event) => event.kind === "response"),
+    idleNotice: owned.some(
+      (event) => event.kind === "system_notice" && event.idle,
+    ),
+  };
 }
 
 function extractGeminiSystemText(parsed) {
@@ -2705,51 +2787,6 @@ function mapGeminiToolCall(name, args, workspaceDir, declaredTools) {
   return { name, args };
 }
 
-function extractGeminiTurnInfo(contents) {
-  const lastEntry = contents[contents.length - 1];
-  const isToolOutput = lastEntry.parts.some((p) => p.functionResponse != null);
-
-  const extractEntryText = (entry) => geminiTextBlocks(entry.parts).join("\n");
-  const isInternalSystemMessage = (text) =>
-    text != null &&
-    text.includes("<SYSTEM_MESSAGE>") &&
-    !text.includes("<USER_REQUEST>");
-
-  // If the last turn is a standalone <SYSTEM_MESSAGE> (e.g., background task
-  // completion) after a model response, do not re-execute an earlier user turn.
-  if (
-    !isToolOutput &&
-    lastEntry.role === "user" &&
-    isInternalSystemMessage(extractEntryText(lastEntry)) &&
-    (contents.length < 2 || contents[contents.length - 2].role !== "user")
-  ) {
-    return { userText: null, isToolOutput: false, images: [] };
-  }
-
-  let lastUser = null;
-  for (let i = contents.length - 1; i >= 0; i--) {
-    const entry = contents[i];
-    if (entry.role !== "user") continue;
-    if (entry.parts.some((p) => p.functionResponse != null)) continue;
-    if (isInternalSystemMessage(extractEntryText(entry))) continue;
-    lastUser = entry;
-    break;
-  }
-  if (!lastUser) {
-    return { userText: null, isToolOutput, images: [] };
-  }
-
-  const images = lastUser.parts
-    .filter((p) => p.inlineData?.data && p.inlineData?.mimeType)
-    .map((p) => p.inlineData);
-
-  const messageBlocks = geminiTextBlocks(lastUser.parts);
-  const rawText = messageBlocks.join("\n");
-  const userText = rawText ? unwrapGeminiUserRequest(rawText) : null;
-
-  return { userText, messageBlocks, isToolOutput, images };
-}
-
 function handleGeminiGenerateContent(req, res) {
   const stream = true;
   let body = "";
@@ -2776,7 +2813,10 @@ function handleGeminiGenerateContent(req, res) {
     const systemText = extractGeminiSystemText(parsed);
     const workspaceDir = extractGeminiWorkspaceDir(systemText);
     const contents = parsed.contents;
-    const { userText, messageBlocks, isToolOutput, images } = extractGeminiTurnInfo(contents);
+    const events = contents.map(geminiEvent);
+    const { prompt, response, idleNotice } = geminiPendingTurn(events);
+    const userText = prompt?.text ?? null;
+    const isToolOutput = response != null;
     log(
       `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
     );
@@ -2838,7 +2878,11 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
 
-    if (isToolOutput) {
+    if (response) {
+      if (response.name === "invoke_subagent") {
+        send([{ text: "spawn child done" }]);
+        return;
+      }
       if (userText?.includes(stallOnFollowupMarker)) {
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
@@ -2851,8 +2895,34 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
 
-    if (userText === null) {
-      send([{ text: "Done." }]);
+    if (!prompt) {
+      send([{ text: idleNotice ? "subagent idle" : "Done." }]);
+      return;
+    }
+
+    const { blocks: messageBlocks, images = [] } = prompt;
+    const sharedIntent = matchPattern(userText, messageBlocks);
+    if (sharedIntent.type === "spawn_child") {
+      if (!declaredTools.has("invoke_subagent")) {
+        throw new Error(
+          "spawn child requested, but invoke_subagent was not declared",
+        );
+      }
+      const delegated = events[0].kind === "delegated_prompt";
+      send([
+        {
+          functionCall: {
+            id: nextCallId(),
+            name: "invoke_subagent",
+            args: {
+              Prompt: sharedIntent.message,
+              Role: delegated ? "agy grandchild" : "agy child",
+              TypeName: delegated ? "research" : "self",
+              Workspace: "inherit",
+            },
+          },
+        },
+      ]);
       return;
     }
 
@@ -2884,7 +2954,7 @@ function handleGeminiGenerateContent(req, res) {
           name: "write_file",
           input: { path: append[1], content: append[2], append: true },
         }
-      : matchPattern(userText, messageBlocks);
+      : sharedIntent;
     if (images.length && intent.type === "text") {
       const details = images.map(({ data, mimeType }) => {
         const prefix = Buffer.from(data, "base64")
@@ -3089,6 +3159,10 @@ const cloudCodeResponses = {
     flags: [
       // Task 64577’s Cloud Code MCP probe confirmed this flag enables MCP declarations under OAuth.
       { name: "enable-customization-kind-mcp", boolValue: true },
+      {
+        name: "invoke-subagent-config",
+        stringValue: '{"enabled":true,"always_inherit_model":false}',
+      },
       {
         name: "enable-resume-conversations-from-restart",
         // Spike 64547 found that OAuth ACP reads the gate before this refresh.
