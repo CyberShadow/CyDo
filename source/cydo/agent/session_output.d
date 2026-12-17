@@ -14,7 +14,9 @@ import cydo.protocol : TranslatedEvent;
 /// An event reaching the head without a sink is discarded. Held events use the
 /// sink installed when they are released.
 /// Events use publish or publishEcho. Positional effects use afterHeld, and
-/// effects that read driver state use whenIdle. Delivery is non-reentrant.
+/// effects that read driver state use whenIdle. Native frame folding uses
+/// sequence. Plain afterHeld nesting appends behind the queued tail.
+/// Delivery is non-reentrant.
 package(cydo.agent) final class SessionOutput
 {
 	static final class Barrier
@@ -31,6 +33,8 @@ package(cydo.agent) final class SessionOutput
 
 	private void delegate(TranslatedEvent) sink_;
 	private Vec!Entry held;
+	private Vec!(void delegate()) steps_;
+	private bool stepArmed_;
 	private bool flushing_;
 	private void delegate() idleAction_;
 	void delegate() onHoldChanged;
@@ -89,6 +93,36 @@ package(cydo.agent) final class SessionOutput
 	}
 
 	@property bool idle() const { return !flushing_ && !hasHeldOutput; }
+
+	/// Run after earlier sequenced output reaches the sink and all holds commit.
+	void sequence(void delegate() step)
+	{
+		steps_ ~= step;
+		if (!stepArmed_)
+		{
+			stepArmed_ = true;
+			held ~= Entry(TranslatedEvent.init, null, &runStep);
+		}
+		flush();
+	}
+
+	private void runStep()
+	{
+		foreach (entry; held[])
+		{
+			if (entry.barrier && !entry.barrier.committed)
+			{
+				held ~= Entry(TranslatedEvent.init, null, &runStep);
+				return;
+			}
+		}
+		auto step = steps_[0];
+		steps_.popFront();
+		step();
+		stepArmed_ = steps_.length != 0;
+		if (stepArmed_)
+			held ~= Entry(TranslatedEvent.init, null, &runStep);
+	}
 
 	/// Run once everything published has been delivered and the App has
 	/// returned from its handlers. Multiple requests for the same action coalesce.
@@ -422,4 +456,79 @@ version (unittest) void releaseTestTurnResult(void delegate(TranslatedEvent) sin
 	output.publish(result);
 	accept();
 	output.commit(barrier);
+}
+
+@("Sequenced steps deliver each step's rows before the next step")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto barrier = new SessionOutput.Barrier;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+	output.hold(barrier);
+	output.sequence({
+		order ~= "A";
+		output.publish(TranslatedEvent("row A", null));
+	});
+	output.sequence({
+		assert(order == ["A", "row A"]);
+		order ~= "B";
+		output.publish(TranslatedEvent("row B", null));
+	});
+	assert(!order.length);
+	output.commit(barrier);
+	drainNextTicks();
+	assert(order == ["A", "row A", "B", "row B"]);
+}
+
+@("A sequenced step waits behind a barrier added after it")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto echo = new SessionOutput.Barrier;
+	auto pause = new SessionOutput.Barrier;
+	bool ran;
+	output.hold(echo);
+	output.sequence({ ran = true; });
+	output.hold(pause);
+	output.commit(echo);
+	drainNextTicks();
+	assert(!ran && output.hasHeldOutput);
+	output.commit(pause);
+	drainNextTicks();
+	assert(ran && !output.hasHeldOutput);
+}
+
+@("An unheld sequenced step delivers output synchronously")
+unittest
+{
+	auto output = new SessionOutput;
+	string observed;
+	output.sink = (event) { observed = event.translated; };
+	output.sequence({ output.publish(TranslatedEvent("row", null)); });
+	assert(observed == "row");
+}
+
+@("Idle follows the last row of reentrant sequenced steps")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto barrier = new SessionOutput.Barrier;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+	output.hold(barrier);
+	output.sequence({
+		output.sequence({ output.publish(TranslatedEvent("row B", null)); });
+		output.publish(TranslatedEvent("row A", null));
+	});
+	output.whenIdle({ order ~= "idle"; });
+	output.commit(barrier);
+	drainNextTicks();
+	assert(order == ["row A", "row B", "idle"]);
 }
