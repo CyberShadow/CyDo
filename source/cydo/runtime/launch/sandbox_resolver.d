@@ -141,28 +141,83 @@ private void requireCydoBinary(ref SandboxPaths paths)
 			"CyDo binary directory"));
 }
 
-/// Grant both Git metadata directories with joined exact access and guard
-/// the config, hooks and pointers that can affect host Git execution.
-/// checkoutPath must be the top level of a checkout.
+/// The values or failures of the read-only Git commands for a checkout.
+struct GitMetadata
+{
+	private string checkoutPath;
+	private MetadataProbe!string gitDir, commonDir;
+	private MetadataProbe!bool worktreeConfig;
+}
+
+private struct MetadataProbe(T)
+{
+	T value;
+	Exception failure;
+
+	T require()
+	{
+		if (failure !is null)
+			throw failure;
+		return value;
+	}
+}
+
+/// Run the host Git commands without changing checkout files or CyDo state.
+GitMetadata probeGitMetadata(string checkoutPath)
+{
+	import std.exception : collectException;
+
+	GitMetadata metadata;
+	metadata.checkoutPath = checkoutPath;
+	metadata.gitDir.failure = collectException(resolveGitMetadataPath(checkoutPath, "--git-dir"),
+		metadata.gitDir.value);
+	if (metadata.gitDir.failure !is null)
+		return metadata;
+	metadata.commonDir.failure = collectException(resolveGitMetadataPath(checkoutPath, "--git-common-dir"),
+		metadata.commonDir.value);
+	if (metadata.commonDir.failure !is null)
+		return metadata;
+	metadata.worktreeConfig.failure = collectException(worktreeConfigEnabled(checkoutPath),
+		metadata.worktreeConfig.value);
+	return metadata;
+}
+
+private string resolveGitMetadataPath(string checkoutPath, string flag)
+{
+	auto result = executeDetached(["git", "-C", checkoutPath, "rev-parse",
+		"--path-format=absolute", flag]);
+	auto metadataPath = result.output.strip;
+	enforce(result.status == 0 && metadataPath.length > 0 && isAbsolute(metadataPath),
+		"Failed to resolve Git metadata " ~ flag ~ " for " ~ checkoutPath
+		~ ": " ~ result.output);
+	return metadataPath;
+}
+
+/// Grant both metadata directories and protect files that affect host Git execution.
+void grantGitMetadata(ref SandboxPaths paths, GitMetadata metadata, PathAccess access,
+	SandboxPathOrigin baseOrigin)
+{
+	applyGitMetadata(paths, metadata.checkoutPath, access, baseOrigin,
+		metadata.gitDir.require(), metadata.commonDir.require(), metadata.worktreeConfig.require());
+}
+
 void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess access,
 	SandboxPathOrigin baseOrigin)
 {
-	string[2] metadataPaths;
-	foreach (i, flag; ["--git-dir", "--git-common-dir"])
-	{
-		auto result = executeDetached(["git", "-C", checkoutPath, "rev-parse",
-			"--path-format=absolute", flag]);
-		auto metadataPath = result.output.strip;
-		enforce(result.status == 0 && metadataPath.length > 0 && isAbsolute(metadataPath),
-			"Failed to resolve Git metadata " ~ flag ~ " for " ~ checkoutPath
-			~ ": " ~ result.output);
-		auto origin = baseOrigin;
-		origin.detail = origin.detail.length > 0 ? origin.detail ~ " " ~ flag : flag;
-		paths.require(metadataPath, access, origin);
-		metadataPaths[i] = metadataPath;
-	}
-	auto gitDir = metadataPaths[0];
-	auto commonDir = metadataPaths[1];
+	applyGitMetadata(paths, checkoutPath, access, baseOrigin,
+		resolveGitMetadataPath(checkoutPath, "--git-dir"),
+		resolveGitMetadataPath(checkoutPath, "--git-common-dir"),
+		worktreeConfigEnabled(checkoutPath));
+}
+
+private void applyGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess access,
+	SandboxPathOrigin baseOrigin, lazy string resolveGitDir, lazy string resolveCommonDir,
+	lazy bool hasWorktreeConfig)
+{
+	auto gitDir = resolveGitDir;
+	paths.require(gitDir, access, metadataOrigin(baseOrigin, "--git-dir"));
+	auto commonDir = resolveCommonDir;
+	paths.require(commonDir, access, metadataOrigin(baseOrigin, "--git-common-dir"));
 
 	auto config = buildPath(commonDir, "config");
 	enforce(exists(config), "Missing Git config: " ~ config);
@@ -180,7 +235,7 @@ void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess ac
 		getAttributes(commondir);
 		guards ~= Guard(commondir, "commondir");
 	}
-	if (worktreeConfigEnabled(checkoutPath))
+	if (hasWorktreeConfig)
 	{
 		foreach (dir; gitDir == commonDir ? [commonDir] : [commonDir, gitDir])
 		{
@@ -193,6 +248,12 @@ void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess ac
 	foreach (guard; guards)
 		paths.guardExactReadOnly(guard.path, SandboxPathOrigin(
 			SandboxPathOriginKind.exactReadOnly, baseOrigin.scope_, "Git " ~ guard.detail));
+}
+
+private SandboxPathOrigin metadataOrigin(SandboxPathOrigin origin, string flag)
+{
+	origin.detail = origin.detail.length > 0 ? origin.detail ~ " " ~ flag : flag;
+	return origin;
 }
 
 private bool worktreeConfigEnabled(string checkoutPath)

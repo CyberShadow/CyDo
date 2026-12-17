@@ -5266,6 +5266,143 @@ version (unittest) package(cydo) void withGitMetadataLaunchFixture(scope ref con
 	test(fixture);
 }
 
+@("Separate Git metadata probes preserve checkout grants and rendered mounts")
+unittest
+{
+	import std.file : exists;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-git-probe-apply",
+		(GitMetadataLaunchFixture fixture) {
+			checkedTestGit(["-C", fixture.primaryRepo, "config", "--local",
+				"extensions.worktreeConfig", "true"]);
+			auto commonConfig = buildPath(fixture.commonGitDir, "config.worktree");
+			auto linkedConfig = buildPath(fixture.linkedGitDir, "config.worktree");
+			assert(!exists(commonConfig) && !exists(linkedConfig));
+
+			foreach (checkout; [fixture.primaryRepo, fixture.linkedCheckout])
+			{
+				auto gitDir = checkout == fixture.primaryRepo
+					? fixture.commonGitDir : fixture.linkedGitDir;
+				auto metadata = launchSandbox.probeGitMetadata(checkout);
+				auto config = buildPath(gitDir, "config.worktree");
+				assert(!exists(config));
+				auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+					checkout, "checkout");
+				foreach (access, mode; [PathAccess.ro: PathMode.ro, PathAccess.rw: PathMode.rw,
+					PathAccess.alwaysRw: PathMode.always_rw])
+				{
+					SandboxPaths separate, inlineProbe;
+					launchSandbox.grantGitMetadata(separate, metadata, access, origin);
+					assert(exists(config) && exists(commonConfig));
+					launchSandbox.grantGitMetadata(inlineProbe, checkout, access, origin);
+					assert(separate.snapshot() == inlineProbe.snapshot());
+					assert(separate.exact(gitDir).get.effectiveMode == mode);
+					assert(separate.exact(fixture.commonGitDir).get.effectiveMode == mode);
+					assert(separate.exact(config).get.effectiveMode == PathMode.ro);
+					assert(separate.exact(commonConfig).get.effectiveMode == PathMode.ro);
+					assert(launchSandbox.planMounts(separate, null, null).mounts
+						== launchSandbox.planMounts(inlineProbe, null, null).mounts);
+				}
+			}
+		});
+}
+
+@("Git metadata grants check sandbox access before preparing guard files")
+unittest
+{
+	import core.stdc.errno : EEXIST;
+	import std.exception : collectException;
+	import std.file : FileException, SpanMode, dirEntries, read, rmdirRecurse, write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "git-metadata-grant-order", (GitMetadataLaunchFixture fixture) {
+		checkedTestGit(["-C", fixture.primaryRepo, "config", "--local",
+			"extensions.worktreeConfig", "true"]);
+		auto hooks = buildPath(fixture.commonGitDir, "hooks");
+		if (exists(hooks))
+			rmdirRecurse(hooks);
+		auto config = buildPath(fixture.commonGitDir, "config.worktree");
+
+		ubyte[][string] checkoutSnapshot()
+		{
+			ubyte[][string] entries;
+			foreach (entry; dirEntries(fixture.workspaceRoot, SpanMode.depth))
+			{
+				if (entry.isDir)
+					entries[entry.name ~ "/"] = null;
+				else
+					entries[entry.name] = cast(ubyte[]) read(entry.name);
+			}
+			return entries;
+		}
+
+		auto beforeProbe = checkoutSnapshot();
+		auto metadata = launchSandbox.probeGitMetadata(fixture.primaryRepo);
+		launchSandbox.probeGitMetadata(fixture.linkedCheckout);
+		assert(checkoutSnapshot() == beforeProbe);
+
+		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, "checkout", "metadata");
+		SandboxConfig configured;
+		configured.paths[fixture.commonGitDir] = PathMode.ro;
+		AgentSandboxConfig agent;
+		agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+		agent.workspaceName = "local";
+		auto sandbox = launchSandbox.resolveSandbox(SandboxConfig.init, SandboxConfig.init,
+			configured, agent, "");
+		auto conflict = "sandbox write requirement rw for normalized path '" ~ fixture.commonGitDir
+			~ "' from launchRequirement(scope=checkout, detail=metadata --git-dir)"
+			~ " conflicts with configured ro declaration from workspaceConfig(scope=local, detail=sandbox.paths ("
+			~ fixture.commonGitDir ~ "))";
+		void grant(ref SandboxPaths paths, bool prefetched)
+		{
+			if (prefetched)
+				launchSandbox.grantGitMetadata(paths, metadata, PathAccess.rw, origin);
+			else
+				launchSandbox.grantGitMetadata(paths, fixture.primaryRepo, PathAccess.rw, origin);
+		}
+
+		foreach (prefetched; [false, true])
+		{
+			auto refused = sandbox.paths;
+			auto failure = collectException(grant(refused, prefetched));
+			assert(failure !is null && failure.msg == conflict);
+			assert(!exists(hooks) && !exists(config));
+		}
+
+		write(hooks, "not a directory");
+		foreach (prefetched; [false, true])
+		{
+			auto refused = sandbox.paths;
+			auto conflictFailure = collectException(grant(refused, prefetched));
+			assert(conflictFailure !is null && conflictFailure.msg == conflict);
+
+			SandboxPaths allowed;
+			auto failure = collectException!FileException(grant(allowed, prefetched));
+			assert(failure !is null && failure.errno == EEXIST && failure.msg == hooks ~ ": File exists");
+			assert(allowed.exact(fixture.commonGitDir).get.effectiveMode == PathMode.rw);
+			assert(!exists(config));
+		}
+	});
+}
+
+@("A Git metadata probe for a non-checkout retains the rev-parse diagnostic")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("git-probe-failure");
+	auto metadata = launchSandbox.probeGitMetadata(scratch.path);
+	SandboxPaths paths;
+	auto failure = collectException(launchSandbox.grantGitMetadata(paths, metadata,
+		PathAccess.ro, SandboxPathOrigin.init));
+	assert(failure !is null);
+	assert(failure.msg.startsWith("Failed to resolve Git metadata --git-dir for "
+		~ scratch.path ~ ": "), failure.msg);
+}
+
 version (unittest) package(cydo) TaskTypeCatalog gitMetadataTaskCatalog(
 	GitMetadataLaunchFixture fixture, string yaml)
 {
