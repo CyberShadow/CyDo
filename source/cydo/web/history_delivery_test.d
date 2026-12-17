@@ -793,13 +793,13 @@ unittest
 		pipeline.appendResourceRows(f.tid, [f.live]);
 		f.exit();
 		assert(requester.sent == [reload] && other.sent == [reload]);
-		assert(f.activity == 1); // appendLive accounts for the pending event immediately.
+		assert(f.activity == 3); // appendLive, accepted mirror batch, and exit of the open run each count at arrival.
 	};
 	pipeline.handleRequestHistory(requester, f.tid);
 
 	auto expected = [pending, f.prefix, f.live];
 	f.assertEvents(expected);
-	assert(f.activity == 2); // appendLive + one activity for the settled load's live buffered rows.
+	assert(f.activity == 3); // Settling the load adds no further activity.
 	tabs.assertReply(f.tid, requester.sent[1 .. $], expected);
 	assert(other.sent == [reload]);
 	pipeline.handleRequestHistory(other, f.tid);

@@ -4006,3 +4006,217 @@ unittest
 		assert(singletonAttempts == 1);
 	}
 }
+
+@("Unopened Claude subagent records live activity on mirror rows and run settle across revival")
+unittest
+{
+	import cydo.agent.drivers.claude : killAndAwaitExit;
+	import cydo.domain.tasks.model : stdTimeToUnixMillis;
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.algorithm : any, find;
+	import std.array : array;
+	import std.datetime : Clock;
+	import std.file : append;
+
+	auto scratch = TestDir("unopened-subagent-activity");
+	auto root = scratch.path;
+	enum sessionId = "bf744ec4-a162-47c2-9674-9af17b75f05e";
+	enum childId = "aed2b82bd39699839";
+	auto session = new ClaudeCodeSession("true", sessionId);
+	scope (exit) killAndAwaitExit(session);
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
+		taskTypeCatalog: app.taskTypeCatalog,
+		closeToolCalls: (int) {},
+		shuttingDown: () => false,
+		resourceOwnerBindingChanged: &app.taskResources.refreshOwnerHistory,
+		releaseResourceRuns: &app.taskResources.releaseRuns,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		broadcastHistoryOperations: (int) {},
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: &app.clientHub.subscribers,
+		isSubscribed: &app.clientHub.isSubscribed,
+		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
+		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
+		reloadResourceSubscriber: &app.clientHub.reloadResourceSubscriber,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		reportUnavailableHistory: &app.reportUnavailableHistory,
+		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+		subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
+			app.clientHub.subscribe(ws, tid, ops, generation),
+		historyOperations: (int, Agent) => HistoryOperations.init,
+		taskState: (int tid) => TaskStateMessage(tid: tid),
+		onHistorySubscribed: (int) {},
+		broadcastHistoryOperations: (int) {},
+		resourceFeedActivity: &app.recordResourceFeedActivity,
+	));
+	auto childPath = buildPath(root, sessionId ~ "-" ~ childId ~ ".jsonl");
+	write(buildPath(root, sessionId ~ "-.jsonl"), "");
+	write(childPath, "");
+	enum long sentinel = 1;
+	int child = 0;
+	bool firstBatchHooked;
+	size_t sentBeforeFirstBatch;
+	long beforeFirstBatch;
+	bool discover(ref ResourceDiscovery discovery) { return app.taskResources.discoverLive(owner, discovery); }
+	void routeRows(TaskResource resource, string[] rows)
+	{
+		if (!firstBatchHooked)
+		{
+			// Reset after discovery/allocation and before routing so the first-batch
+			// assertion exercises appendResourceRows rather than discovery stamping.
+			firstBatchHooked = true;
+			child = app.taskResources.testIndex[owner][TaskResource(TaskResourceKind.claude_subagent, childId)];
+			app.tasks[child].lastActive = sentinel;
+			app.persistence.setLastActive(child, sentinel);
+			sentBeforeFirstBatch = fixture.socket.sent.length;
+			beforeFirstBatch = Clock.currStdTime;
+		}
+		foreach (row; rows)
+			append(childPath, row ~ "\n");
+		app.taskResources.routeMirrorRows(owner, resource, rows);
+	}
+	session.onResourceDiscovered = &discover;
+	session.onResourceRows = &routeRows;
+
+	enum capture = import("claude-virtual/revived-live-routing.jsonl");
+	auto frames = capture.jsonlRows.array;
+	assert(frames.length == 18);
+
+	// Frames 0..1: initial task_started buffers until the first agent_metadata mirror frame
+	// allocates the child subagent and records activity for that mirror batch.
+	session.translateTestLine(frames[0]);
+	assert(owner !in app.taskResources.testIndex);
+	session.translateTestLine(frames[1]);
+	assert(firstBatchHooked && child != 0);
+	assert(!app.tasks[child].history.isLoaded && app.tasks[child].history.resourceReplay is null);
+
+	void resetSentinel()
+	{
+		app.tasks[child].lastActive = sentinel;
+		app.persistence.setLastActive(child, sentinel);
+	}
+	long persistedLastActive()
+	{
+		return app.persistence.loadTasks().find!(row => row.tid == child)[0].lastActive;
+	}
+	void assertUnopened()
+	{
+		assert(!app.tasks[child].history.isLoaded && app.tasks[child].history.resourceReplay is null);
+	}
+	void assertBroadcast(size_t sentBefore, long expected)
+	{
+		const expectedMs = stdTimeToUnixMillis(expected);
+		assert(fixture.socket.sent[sentBefore .. $].any!((frame) {
+			if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+				return false;
+			auto updated = jsonParse!TaskUpdatedMessage(frame);
+			return updated.task.tid == child && updated.task.last_active == expectedMs;
+		}));
+	}
+	const initActual = app.tasks[child].lastActive;
+	assert(initActual >= beforeFirstBatch);
+	assert(persistedLastActive() == initActual);
+	assertBroadcast(sentBeforeFirstBatch, initActual);
+
+	void assertBumped(scope void delegate() action)
+	{
+		resetSentinel();
+		const sentBefore = fixture.socket.sent.length;
+		const before = Clock.currStdTime;
+		action();
+		const actual = app.tasks[child].lastActive;
+		assert(actual >= before);
+		assert(persistedLastActive() == actual);
+		assertBroadcast(sentBefore, actual);
+		assertUnopened();
+	}
+	void assertUnchanged(scope void delegate() action, bool expectUnopened = true)
+	{
+		resetSentinel();
+		action();
+		assert(app.tasks[child].lastActive == sentinel);
+		assert(persistedLastActive() == sentinel);
+		if (expectUnopened)
+			assertUnopened();
+	}
+
+	// Remaining run 1 rows (user/attachments, assistant).
+	foreach (i; [2, 3])
+		assertBumped(() { session.translateTestLine(frames[i]); });
+	// Run 1 task_notification (completed) does not stamp on its own; trailing rows still bump.
+	assertUnchanged(() { session.translateTestLine(frames[4]); });
+	foreach (i; [5, 6, 7])
+		assertBumped(() { session.translateTestLine(frames[i]); });
+	// Run 1 settle on owner result bumps once; a second result is a no-op.
+	assertBumped(() {
+		session.translateTestLine(frames[8]);
+		app.taskResources.deliverRuns(owner);
+	});
+	assertUnchanged(() {
+		session.translateTestLine(frames[9]);
+		app.taskResources.deliverRuns(owner);
+	});
+
+	// Revival task_started (run 2) leaves the sentinel untouched.
+	assertUnchanged(() { session.translateTestLine(frames[10]); });
+	// Next agent_metadata mirror frame bumps.
+	assertBumped(() { session.translateTestLine(frames[11]); });
+	// Run 2 task_notification (completed) does not stamp; trailing rows after it still bump.
+	assertUnchanged(() { session.translateTestLine(frames[12]); });
+	foreach (i; [13, 14, 15])
+		assertBumped(() { session.translateTestLine(frames[i]); });
+	// Run 2 settle bumps once; second result does not.
+	assertBumped(() {
+		session.translateTestLine(frames[16]);
+		app.taskResources.deliverRuns(owner);
+	});
+	assertUnchanged(() {
+		session.translateTestLine(frames[17]);
+		app.taskResources.deliverRuns(owner);
+	});
+
+	// After settle, a re-sent mirror frame leaves the sentinel unchanged and records a dropped-rows diagnostic.
+	assertUnchanged(() { session.translateTestLine(frames[15]); });
+
+	// Cold open after settle leaves the sentinel unchanged and surfaces the retained dropped-rows diagnostic.
+	assertUnchanged(() {
+		app.historyPipeline.handleRequestHistory(fixture.socket, child);
+	}, expectUnopened: false);
+	assert(app.tasks[child].history.isLoaded);
+	size_t countDroppedDiagnostic(int tid)
+	{
+		@JSONPartial static struct DiagnosticProbe { string type, subject; }
+		size_t count;
+		foreach (ref frame; app.tasks[tid].history)
+		{
+			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) frame.toGC()));
+			if (diagnostic.type == "cydo/task_diagnostic" && diagnostic.subject == "Claude subagent mirror rows dropped")
+				count++;
+		}
+		return count;
+	}
+	assert(countDroppedDiagnostic(child) == 1);
+}

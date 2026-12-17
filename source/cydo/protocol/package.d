@@ -2171,6 +2171,7 @@ struct TaskListEntry
 	DraftImageList draft_images;
 	string error;
 	long created_at;
+	@WireSemantics("For resource-backed tasks, advances and broadcasts task_updated on: an accepted live mirror batch (sent before that batch's events), a live run settling, or—for Codex child routes—each live event (sent after the event and before its boundary patch). Applies whether or not the task's history is open; cold history loads, replays and diagnostics never advance it.")
 	long last_active;
 	TaskOverrides overrides;
 	@JSONOptional Nullable!(string[]) import_workspaces;

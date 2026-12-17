@@ -650,7 +650,6 @@ class HistoryEventPipeline
 	{
 		LoadedHistory history;
 		TranslatedEvent[] feeds;
-		bool liveFeeds;
 		LoadedHistory feedHistory;
 		bool diagnostic;
 		bool missing;
@@ -671,16 +670,13 @@ class HistoryEventPipeline
 			build(outcome);
 			if (load.replay !is null)
 			{
-				bool bufferedRowAccepted;
 				foreach (rows; load.bufferedFeeds)
-					if (translateResourceRows(load.replay, rows, (TranslatedEvent event) {
+					translateResourceRows(load.replay, rows, (TranslatedEvent event) {
 						outcome.feeds ~= event;
 						return true;
-					}))
-						bufferedRowAccepted = true;
+					});
 				if (!task.history.resourceTail.holds)
 					outcome.feeds ~= load.replay.replay.flushHistoryReplay();
-				outcome.liveFeeds = bufferedRowAccepted && outcome.feeds.length != 0;
 			}
 			foreach (event; outcome.feeds)
 			{
@@ -773,9 +769,6 @@ class HistoryEventPipeline
 			host_.publishTaskSnapshot(tid);
 		}
 		publishInstalledGeneration(tid, task, task.history.takeResourceReload());
-		// Buffered rows arrived live during the load; the replay flush closes a settled transcript and is not activity.
-		if (outcome.liveFeeds)
-			host_.resourceFeedActivity(tid);
 		return true;
 	}
 
@@ -1915,6 +1908,8 @@ class HistoryEventPipeline
 			return true;
 		if (!task.history.resourceTail.holds)
 			return false;
+		// Rows accepted while a live run holds are the subagent's own live writes; cold loads and diagnostics never reach here.
+		host_.resourceFeedActivity(tid);
 		if (auto load = tid in resourceLoads_)
 		{
 			(*load).bufferedFeeds ~= rows;
@@ -1927,25 +1922,20 @@ class HistoryEventPipeline
 		translateResourceRows(feed, rows, (TranslatedEvent event) {
 			if (task.history.generation != generation)
 				return false;
-			appendLive(tid, event);
+			appendResourceFeedEvent(tid, event);
 			return task.history.generation == generation;
 		});
 		return true;
 	}
 
-	private static bool translateResourceRows(ResourceHistoryReplay feed, string[] rows,
+	private static void translateResourceRows(ResourceHistoryReplay feed, string[] rows,
 		scope bool delegate(TranslatedEvent) appendEvent)
 	{
-		bool accepted;
 		foreach (row; rows)
 			if (feed.recordRow(row))
-			{
-				accepted = true;
 				foreach (event; feed.replay.translateHistoryLine(row, ++feed.lineNum))
 					if (!appendEvent(event))
-						return accepted;
-			}
-		return accepted;
+						return;
 	}
 
 	struct ResourceRunUpdate
@@ -2009,7 +1999,7 @@ class HistoryEventPipeline
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
 		if (task.history.resourceTail.deliver())
-			drainResourceReplay(task);
+			settleResourceRun(task);
 	}
 
 	void releaseResourceRun(int tid)
@@ -2017,11 +2007,12 @@ class HistoryEventPipeline
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
 		if (task.history.resourceTail.release())
-			drainResourceReplay(task);
+			settleResourceRun(task);
 	}
 
-	private void drainResourceReplay(TaskData* task)
+	private void settleResourceRun(TaskData* task)
 	{
+		host_.resourceFeedActivity(task.tid);
 		if (task.tid in resourceLoads_)
 			return;
 		auto feed = task.history.resourceReplay;
@@ -2032,7 +2023,7 @@ class HistoryEventPipeline
 		{
 			if (task.history.generation != generation)
 				return;
-			appendLive(task.tid, event);
+			appendResourceFeedEvent(task.tid, event);
 		}
 	}
 
@@ -2054,6 +2045,11 @@ class HistoryEventPipeline
 	}
 
 	void appendLive(int tid, TranslatedEvent event)
+	{
+		appendResourceFeedEvent(tid, event, recordActivity: true);
+	}
+
+	private void appendResourceFeedEvent(int tid, TranslatedEvent event, bool recordActivity = false)
 	{
 		auto probe = translatedEventAs!LiveEventProbe(event.translated);
 		const canonicalEcho = probe.type == "item/started" && probe.item_type == "user_message"
@@ -2084,7 +2080,8 @@ class HistoryEventPipeline
 		auto envelope = Data(toJson(TaskEventEnvelope(tid, ts, payload)).representation);
 		auto seq = task.history.appendLive(envelope, event.raw);
 		publishResourceEvent(task, seq, event);
-		host_.resourceFeedActivity(tid);
+		if (recordActivity)
+			host_.resourceFeedActivity(tid);
 		if (event.turnBoundary.anchor.length > 0)
 			attachTurnBoundary(tid, task, event.turnBoundary);
 	}
@@ -6308,17 +6305,23 @@ unittest
 			assert(f.agent.flushCount == 0);
 		}),
 		Scenario("3: delivery before first open", (F f) {
-			f.observe(); f.observe("r1", finished); f.result(); f.load();
+			f.observe(); f.observe("r1", finished); f.result();
+			const before = f.activity;
+			assert(before == 1);
+			f.load();
 			f.assertEvents([a1, tail]);
-			assert(f.activity == 0);
+			assert(f.activity == before);
 		}, a1),
 		Scenario("4: invalidation before delivery and re-request", (F f) {
 			f.observe(); f.load(); f.assertEvents([a1]);
 			f.pipeline.resolveResource(f.tid, invalidate: true);
 			assert(f.invalidations == 1 && !f.task.history.isLoaded);
-			f.observe("r1", finished); f.result(); f.load();
+			f.observe("r1", finished); f.result();
+			const before = f.activity;
+			assert(before == 1);
+			f.load();
 			f.assertEvents([a1, tail]);
-			assert(f.activity == 0);
+			assert(f.activity == before);
 		}, a1),
 		Scenario("5: restart with unrelated owner turns", (F f) {
 			f.load(); f.assertEvents([a1, tail]);
@@ -6352,17 +6355,26 @@ unittest
 		}),
 		Scenario("11: exit drains an open run", (F f) {
 			f.observe(); f.load(); f.exit(); f.assertEvents([a1, tail]);
+			const before = f.activity;
+			assert(before == 1);
 			f.pipeline.resolveResource(f.tid, invalidate: true);
 			f.load(); f.assertEvents([a1, tail]);
-			assert(f.activity == 1);
+			assert(f.activity == before);
 		}, a1),
 		Scenario("12: delivery while loading", (F f) {
+			int afterCallback = -1;
 			f.observe();
 			f.agent.onTranslate = (string, int line) {
 				if (line != 1) return;
-				f.rows([fragment]); f.observe("r1", finished); f.result();
+				f.rows([fragment]); f.observe("r1", finished);
+				const beforeResult = f.activity;
+				assert(beforeResult == 1);
+				f.result();
+				assert(!f.task.history.isLoaded && f.activity == beforeResult + 1);
+				afterCallback = f.activity;
 			};
 			f.load(); f.assertEvents([a1, fragment, tail]);
+			assert(afterCallback == 2 && f.activity == afterCallback);
 		}, a1),
 		Scenario("12: terminal evidence during load holds until result", (F f) {
 			f.observe();
@@ -6375,14 +6387,17 @@ unittest
 		}, a1),
 		Scenario("13: exit during prefix and buffered deduplication", (F f) {
 			f.observe(); f.rows([F.dropped]);
+			assert(f.activity == 1);
 			f.agent.onTranslate = (string, int line) {
 				if (line != 1) return;
 				f.rows([F.prefix, F.live, F.live, F.tail]);
+				const beforeExit = f.activity;
+				assert(beforeExit == 2);
 				f.exit();
-				assert(!f.task.history.isLoaded && f.activity == 0);
+				assert(!f.task.history.isLoaded && f.activity == beforeExit + 1);
 			};
 			f.load(); f.assertEvents([F.prefix, F.live, F.tail]);
-			assert(f.activity == 1);
+			assert(f.activity == 3);
 		}, F.prefix),
 		Scenario("14: settled replay read new-run rows before stdout", (F f) {
 			f.load(); f.assertEvents([a1, tail]);
@@ -6424,6 +6439,73 @@ unittest
 			assert(f.activity == 0);
 			f.observe(); f.load(); f.rows([fragment]);
 			assert(f.activity == 1);
+		}, a1),
+		Scenario("18: unopened live rows are activity", (F f) {
+			f.observe(); f.rows([a1]);
+			assert(f.activity == 1 && !f.task.history.isLoaded && f.task.history.resourceReplay is null);
+			f.rows([a2]);
+			assert(f.activity == 2);
+			const before = f.activity;
+			f.load();
+			assert(f.activity == before);
+		}, a1),
+		Scenario("19: unopened completion is activity once", (F f) {
+			f.observe(); f.observe("r1", finished);
+			assert(f.activity == 0);
+			f.result();
+			assert(f.activity == 1);
+			f.result();
+			assert(f.activity == 1);
+			const before = f.activity;
+			f.load();
+			f.assertEvents([a1, tail]);
+			assert(f.activity == before);
+		}, a1),
+		Scenario("20: unopened exit of an open run is activity once", (F f) {
+			f.observe(); f.exit();
+			assert(f.activity == 1);
+			f.exit();
+			assert(f.activity == 1);
+		}),
+		Scenario("21: replayed rows after the run settles are not activity", (F f) {
+			f.observe(); f.rows([a1]); f.observe("r1", finished); f.result();
+			assert(f.activity == 2);
+			assert(!f.pipeline.appendResourceRows(f.tid, [a1]));
+			assert(f.activity == 2);
+		}),
+		Scenario("22: feed path counts per batch, not per event", (F f) {
+			f.observe(); f.load();
+			const before = f.activity;
+			f.rows([root, a1, a2]);
+			assert(f.activity == before + 1);
+		}),
+		Scenario("23: repeat-only batch while tail holds counts as activity without duplicating", (F f) {
+			f.observe(); f.load(); f.assertEvents([a1]);
+			const before = f.activity;
+			f.rows([a1]);
+			assert(f.activity == before + 1);
+			f.assertEvents([a1]);
+		}, a1),
+		Scenario("24: appendLive records activity after publishing the event and before attaching its boundary", (F f) {
+			import std.algorithm : canFind;
+			f.load();
+			f.pipeline.appendLive(f.tid, TranslatedEvent(`{"type":"turn/stop","uuid":"root-reply"}`, null));
+			string[] order;
+			f.pipeline.host_.broadcastHistoryOperations = (int) {};
+			f.pipeline.host_.sendToSubscribed = (int, Data data, Nullable!ulong, scope void delegate() onEnqueued) {
+				auto frame = cast(string) data.toGC();
+				order ~= frame.canFind("cydo/boundary_patch") ? "boundary_patch" : "event";
+				if (onEnqueued !is null)
+					onEnqueued();
+			};
+			f.pipeline.host_.resourceFeedActivity = (int id) {
+				assert(id == f.tid);
+				order ~= "activity";
+			};
+			auto result = TranslatedEvent(`{"type":"turn/result","subtype":"success"}`, null);
+			result.turnBoundary = HistoryBoundary("through:run-end", HistoryBoundaryKind.agent_turn);
+			f.pipeline.appendLive(f.tid, result);
+			assert(order == ["event", "activity", "boundary_patch"]);
 		}, a1),
 	];
 
