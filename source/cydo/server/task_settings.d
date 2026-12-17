@@ -20,10 +20,11 @@ import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, agentMemb
 	TaskAgentCheck, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
 import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
-	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
+	isInteractive, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
 	resolveSystemPromptSource, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations,
 	taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, TaskOverrideCarry, TaskOverrideDrop;
 import cydo.domain.tasks.lifecycle : TaskTypeChange;
+import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
 	TaskStatus, TaskTypeChangeChoice, WsMessage;
@@ -131,23 +132,21 @@ final class TaskSettings
 					if (renderFirstPrompt)
 					{
 						string[string] extraVars;
-						if (td.parentTid == 0 && td.entryPoint.length > 0)
+						if (auto singleton = singletonOf(*td, host.singletonsForProject(td.projectPath)))
 						{
-							if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
-							{
-								extraVars["singleton"] = singleton.name;
-								extraVars["steward_domain"] = singleton.steward_domain.strip;
-							}
+							extraVars["singleton"] = singleton.name;
+							extraVars["steward_domain"] = singleton.steward_domain.strip;
 						}
 						renderPromptSource(description, source, output, extraVars);
 					}
 				}
 				else
 				{
-					auto singletons = singletonsOfferedTo(types, entryPoints,
-						host.singletonsForProject(td.projectPath), td.taskType);
+					auto projectSingletons = host.singletonsForProject(td.projectPath);
+					auto singletons = singletonsOfferedTo(types, entryPoints, projectSingletons, td.taskType);
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
-						isUserFacingTask(types, entryPoints, td.taskType, td.parentTid),
+						taskAudience(td, id => host.getTask(id), types, entryPoints, projectSingletons)
+							== TaskAudience.userFacing,
 						config.suggestions, output,
 						singletons: singletons, sourceOverride: replacement.system_prompt_template);
 				}

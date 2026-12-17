@@ -447,6 +447,41 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	assert(fixture.titlePromptReads == 1);
 }
 
+@("The app defers post-undo reply suggestions for a conversation fork but not a subtask")
+unittest
+{
+	auto scratch = TestDir("suggestion-audience");
+	auto app = new App(buildPath(scratch.path, "config"));
+	auto defs = repositoryTestPath("defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs,
+		buildPath(defs, "task-types.yaml"), (string name) => [name]);
+	app.runtimeState.testConfig.dev_mode = true;
+	app.runtimeState.testConfig.suggestions = true;
+
+	foreach (tid; [1, 2, 3])
+	{
+		app.tasks[tid] = TaskData(tid, "local", scratch.path);
+		app.tasks[tid].taskType = "conversation";
+	}
+	app.tasks[2].parentTid = 1;
+	app.tasks[2].relationType = "fork";
+	app.tasks[3].parentTid = 1;
+	app.tasks[3].relationType = "subtask";
+
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int tid) => tid in app.tasks,
+		resolveTaskHistory: delegate TaskHistoryResolution(int tid) {
+			assert(0, "Deferred suggestions must not load task history");
+		},
+	));
+	app.initializeDerivedTextJobs();
+	// With no history subscriber yet, only an eligible task owes suggestions.
+	app.derivedTextJobs.requestPostUndoSuggestions(2);
+	app.derivedTextJobs.requestPostUndoSuggestions(3);
+	assert(!app.tasks[3].postUndoSuggestionOwed);
+	assert(app.tasks[2].postUndoSuggestionOwed);
+}
+
 @("Suggestion outcome requests validate the trace and record sent text")
 unittest
 {

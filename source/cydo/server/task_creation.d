@@ -13,6 +13,7 @@ import cydo.agent.resolver : isPoolName, isSelectableAgentName, resolveTaskAgent
 import cydo.agent.session : MessageSource, SubmissionOutcome;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
+import cydo.domain.tasks.audience : singletonOf;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ErrorMessage, TaskCreatedMessage,
@@ -328,8 +329,7 @@ final class TaskCreation
 
 	bool isSingletonTask(const TaskData* td)
 	{
-		return td.parentTid <= 0 && td.entryPoint.length > 0
-			&& host.singletonsForProject(td.projectPath).byName(td.entryPoint) !is null;
+		return singletonOf(*td, host.singletonsForProject(td.projectPath)) !is null;
 	}
 }
 

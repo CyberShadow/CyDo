@@ -13,8 +13,9 @@ import cydo.agent.contract : Agent;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, TaskAgent, TaskAgentUnavailable;
 import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.task_types.definition : SingletonDef, TaskTemplateSource, TaskTypeDef, UserEntryPointDef,
-	byName, isUserFacingTask, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
+	byName, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
 	readProjectMemory, renderPromptSource, resolvePromptSource, singletonsOfferedTo, substituteVars;
+import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, sessionStartSubject, wrapKnownSystemMessage;
@@ -152,13 +153,10 @@ final class TaskPrompts
 		if (templateText !is null && source.text !is null)
 			*templateText = source.text;
 		string[string] extraVars;
-		if (td.parentTid == 0 && td.entryPoint.length > 0)
+		if (auto singleton = singletonOf(*td, host.singletonsForProject(td.projectPath)))
 		{
-			if (auto singleton = host.singletonsForProject(td.projectPath).byName(td.entryPoint))
-			{
-				extraVars["singleton"] = singleton.name;
-				extraVars["steward_domain"] = singleton.steward_domain.strip;
-			}
+			extraVars["singleton"] = singleton.name;
+			extraVars["steward_domain"] = singleton.steward_domain.strip;
 		}
 		return renderPromptSource(textContent, source, host.outputPath(td), extraVars);
 	}
@@ -229,11 +227,12 @@ final class TaskPrompts
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 		auto taskTypes = host.taskTypesForProject(td.projectPath);
 		auto entryPoints = host.entryPointsForProject(td.projectPath);
-		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
-			host.singletonsForProject(td.projectPath), def.name);
+		auto projectSingletons = host.singletonsForProject(td.projectPath);
+		auto singletons = singletonsOfferedTo(taskTypes, entryPoints, projectSingletons, def.name);
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
 			host.promptSearchPath(td.projectPath),
-			isUserFacingTask(taskTypes, entryPoints, def.name, td.parentTid),
+			taskAudience(td, id => host.getTask(id), taskTypes, entryPoints, projectSingletons)
+			== TaskAudience.userFacing,
 			config.suggestions, host.outputPath(td),
 			singletons: singletons, sourceOverride: sourceOverride,
 			sourceUsed: sourceUsed);

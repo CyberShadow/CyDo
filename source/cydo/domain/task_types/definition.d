@@ -407,15 +407,14 @@ unittest // Public entry points and their keep-context destinations can talk to 
 {
 	auto config = loadTaskTypes(packagedTaskTypesPath());
 	foreach (name; ["write_mode", "isolated", "conversation", "plan_mode", "bug_mode"])
-		assert(isUserFacingTask(config.types, config.entryPoints, name, 0), name);
+		assert(isUserFacingType(config.types, config.entryPoints, name), name);
 }
 
-unittest // Singletons, handoff destinations and children are excluded.
+unittest // Singletons and handoff destinations are excluded.
 {
 	auto config = loadTaskTypes(packagedTaskTypesPath());
 	foreach (name; ["integrator", "plan"])
-		assert(!isUserFacingTask(config.types, config.entryPoints, name, 0), name);
-	assert(!isUserFacingTask(config.types, config.entryPoints, "conversation", 42));
+		assert(!isUserFacingType(config.types, config.entryPoints, name), name);
 }
 
 unittest // A system entry point does not make its keep-context destinations user-facing.
@@ -427,8 +426,8 @@ unittest // A system entry point does not make its keep-context destinations use
 		TaskTypeDef(name: "destination"),
 	];
 	auto entries = [UserEntryPointDef(name: "internal", system: true)];
-	assert(!isUserFacingTask(types, entries, "internal", 0));
-	assert(!isUserFacingTask(types, entries, "destination", 0));
+	assert(!isUserFacingType(types, entries, "internal"));
+	assert(!isUserFacingType(types, entries, "destination"));
 }
 
 unittest // Entry point worktree requirements and keep-context reachability determine destinations.
@@ -460,12 +459,11 @@ unittest // Entry point worktree requirements and keep-context reachability dete
 		"internal", true) == "Task type 'internal' is not interactive");
 }
 
-/// A top-level task in the public interactive cluster speaks to the user.
-bool isUserFacingTask(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	string typeName, int parentTid)
+/// Returns true if the type is in the public interactive cluster.
+bool isUserFacingType(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+	string typeName)
 {
-	return parentTid == 0
-		&& (typeName in taskTypeChangeInteractiveSet(types, entryPoints)) !is null;
+	return (typeName in taskTypeChangeInteractiveSet(types, entryPoints)) !is null;
 }
 
 /// Returns true if the given type name is in the interactive cluster.

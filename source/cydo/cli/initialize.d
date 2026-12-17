@@ -555,7 +555,7 @@ unittest
 version (unittest)
 {
 	import cydo.domain.task_types.definition : TaskTypeConfig, buildTaskGuidancePromptVars,
-		isUserFacingTask, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
+		isUserFacingType, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
 		renderPrompt, renderSystemPromptMaster, resolveAgent, resolveModelClass, substituteVars;
 	private string renderStrictExample(string source, string[string] variables)
 	{
@@ -623,7 +623,7 @@ version (unittest)
 		foreach (ref role; catalog.types)
 		{
 			auto name = role.name;
-			bool userFacing = isUserFacingTask(catalog.types, catalog.entryPoints, name, 0);
+			bool userFacing = isUserFacingType(catalog.types, catalog.entryPoints, name);
 			auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
 				userFacing, suggestions, dirs, outputFile);
 			vars["task_type"] = name;

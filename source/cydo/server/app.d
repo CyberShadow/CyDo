@@ -5,6 +5,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
 
+import std.path : buildPath;
 import std.algorithm : sort, uniq;
 import std.array : join;
 import std.exception : collectException, enforce;
@@ -103,7 +104,7 @@ import cydo.protocol : TaskStateMessage;
 import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
-import cydo.protocol : ProjectInfo, TaskReloadReason, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
@@ -125,17 +126,15 @@ import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
-	formatCompactSingletonToolSummary,
-	PromptTemplate, parsePromptTemplateText,
-	isInteractive, isUserFacingTask,
-	resolveAgent, resolveModelClass;
+	formatCompactSingletonToolSummary, PromptTemplate, parsePromptTemplateText,
+	isInteractive, resolveAgent, resolveModelClass;
 import cydo.foundation.system.framing : validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	wrapKnownSystemMessage,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 import cydo.agent.queue_operation : isQueueOperationType;
-import cydo.protocol : RawHistorySource;
+import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
@@ -472,7 +471,6 @@ class App
 		planUsageService.configChanged(config);
 		{
 			import ae.utils.path : findProgramDirectory;
-			import std.path : buildPath;
 			auto baseDir = findProgramDirectory("defs/task-types.yaml");
 			if (baseDir is null)
 				throw new ConfigFileException(ConfigErrorKind.unreadable, "defs/task-types.yaml",
@@ -666,9 +664,7 @@ class App
 			persistRelationType: (int tid, string relationType) {
 				persistence.setRelationType(tid, relationType);
 			},
-			persistTitle: (int tid, string title) {
-				persistence.setTitle(tid, title);
-			},
+			persistTitle: (int tid, string title) => persistence.setTitle(tid, title),
 			transitionTask: &transitionTask,
 			transitionTaskFrom: &transitionTask,
 			persistNeedsAttention: (int tid, bool needsAttention) {
@@ -848,40 +844,7 @@ class App
 				taskSessionRunner.loadDriverHistory(tid, access),
 			shuttingDown: () => shuttingDown,
 		));
-		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
-			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-			suggestionsEnabled: () => config.suggestions,
-			nativeTitlesEnabled: (int tid) =>
-				config.agents[taskAgent(tid).name.require()].effectiveNativeTitles(config.native_titles),
-			isUserFacingTask: (int tid) {
-				auto td = tid in tasks;
-				return isUserFacingTask(taskTypeCatalog.getTaskTypesForProject(td.projectPath),
-					taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType, td.parentTid);
-			},
-			snapshotTaskIds: &snapshotTaskIdsForResume,
-			taskAgent: &agentForTask,
-			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
-			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
-			loadPromptTemplate: (int tid, string relativePath) {
-				auto td = tid in tasks;
-				assert(td !is null,
-					format!"Prompt read requested for missing task %d"(tid));
-				return taskPrompts.loadTemplateText(relativePath, td.projectPath);
-			},
-			persistTitle: (int tid, string title) {
-				persistence.setTitle(tid, title);
-			},
-			broadcastTitleUpdate: &broadcastTitleUpdate,
-			broadcastSuggestionTrace: &broadcastSuggestionTrace,
-			reportUnavailableAgent: &reportUnavailableTaskAgent,
-			emitTitleGenerationFailure: &emitTitleGenerationFailure,
-			devMode: () => config.dev_mode,
-			suggestionDebugRoot: () {
-				import ae.sys.paths : getDataDir;
-				import std.path : buildPath;
-				return buildPath(getDataDir("cydo"), "suggestion-debug");
-			},
-		));
+		initializeDerivedTextJobs();
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
@@ -2684,6 +2647,41 @@ class App
 		archiveManager.handleSetArchived(ws, json.tid, archived);
 	}
 
+	package(cydo.server) void initializeDerivedTextJobs()
+	{
+		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
+			suggestionsEnabled: () => config.suggestions,
+			nativeTitlesEnabled: (int tid) =>
+				config.agents[taskAgent(tid).name.require()].effectiveNativeTitles(config.native_titles),
+			isUserFacingTask: (int tid) {
+				auto td = tid in tasks;
+				return taskAudience(td, id => id in tasks, taskTypeCatalog.getTaskTypesForProject(td.projectPath),
+					taskTypeCatalog.getEntryPointsForProject(td.projectPath),
+					taskTypeCatalog.singletonsForProject(td.projectPath)) == TaskAudience.userFacing;
+			},
+			snapshotTaskIds: &snapshotTaskIdsForResume,
+			taskAgent: &agentForTask,
+			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
+			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
+			loadPromptTemplate: (int tid, string relativePath) {
+				auto td = tid in tasks;
+				assert(td !is null, format!"Prompt read requested for missing task %d"(tid));
+				return taskPrompts.loadTemplateText(relativePath, td.projectPath);
+			},
+			persistTitle: (int tid, string title) => persistence.setTitle(tid, title),
+			broadcastTitleUpdate: &broadcastTitleUpdate,
+			broadcastSuggestionTrace: &broadcastSuggestionTrace,
+			reportUnavailableAgent: &reportUnavailableTaskAgent,
+			emitTitleGenerationFailure: &emitTitleGenerationFailure,
+			devMode: () => config.dev_mode,
+			suggestionDebugRoot: () {
+				import ae.sys.paths : getDataDir;
+				return buildPath(getDataDir("cydo"), "suggestion-debug");
+			},
+		));
+	}
+
 	package(cydo.server) void initializeDraftImageService()
 	{
 		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
@@ -3819,7 +3817,6 @@ class App
 	{
 		import std.conv : to;
 		import std.file : mkdirRecurse, exists;
-		import std.path : buildPath;
 
 		int rootTid = findRootTid(tid);
 		auto path = buildPath(sharedTmpBaseDir(sharedTmpBase), "tmp-" ~ rootTid.to!string);

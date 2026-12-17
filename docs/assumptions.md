@@ -60,6 +60,14 @@ Cases listed under "Must be handled" are real and in scope.
   the user's responsibility. CyDo does not record or restore earlier
   locations.
 
+## Task audience
+
+- A task's audience (user-facing, singleton, agentic) is derived from its
+  row and the current task types, entry points and singletons. Changing
+  those while tasks have sessions can reclassify a task when it next
+  starts. Codex keeps the base instructions a thread started with unless
+  CyDo sends new ones.
+
 ## Agent configuration
 
 - **Agent alias drivers stay put once tasks have history.** Changing an

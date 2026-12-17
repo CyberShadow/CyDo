@@ -66,10 +66,11 @@ import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildD
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
+import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, isUserFacingTask, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
@@ -2874,8 +2875,8 @@ public:
 				"Native subagents require a task type that cannot create tasks");
 			sessionConfig.allowNativeSubagents = true;
 		}
-		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
-			host_.taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
+		auto projectSingletons = host_.taskTypeCatalog.singletonsForProject(td.projectPath);
+		auto singletons = singletonsOfferedTo(taskTypes, entryPoints, projectSingletons, td.taskType);
 		auto singletonsSummary = formatCompactSingletonToolSummary(singletons);
 		auto spec = launchModelSpec(td.workspace, selected.name.configured, taskAgent, typeDef, td.overrides);
 		sessionConfig.model = spec.model;
@@ -2883,7 +2884,8 @@ public:
 		if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
 			sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
 				td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
-				isUserFacingTask(taskTypes, entryPoints, td.taskType, td.parentTid),
+				taskAudience(td, id => host_.getTask(id), taskTypes, entryPoints, projectSingletons)
+					== TaskAudience.userFacing,
 				host_.currentConfig().suggestions, host_.outputPath(td), singletons: singletons,
 				sourceOverride: td.overrides.system_prompt_template);
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
@@ -9209,6 +9211,39 @@ unittest
 		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
 		scope (exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
 		assert(launch.sessionConfig.appendSystemPrompt == master);
+	});
+}
+
+@("A conversation fork receives reply suggestion instructions on launch")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.path : dirName;
+	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-fork-suggestion-prompt", (GitMetadataLaunchFixture fixture) {
+		auto packagedPath = packagedTaskTypesPath();
+		auto catalog = new TaskTypeCatalog(buildPath(fixture.root, "config"), dirName(packagedPath),
+			packagedPath, (string name) => [name]);
+		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("conversation");
+		TaskData[int] tasks;
+		foreach (tid; [1, 2])
+		{
+			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
+			tasks[tid].agentName = "claude";
+			tasks[tid].taskType = "conversation";
+		}
+		tasks[2].parentTid = 1;
+		tasks[2].relationType = "fork";
+		auto agent = new LinkedWorktreeSandboxTestAgent;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
+			"", fixture.linkedCheckout, lookupAgent: (int) => agent);
+		runner.host_.currentConfig().suggestions = true;
+
+		auto launch = runner.prepareTaskSessionLaunch(2, agent, type);
+		scope (exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
+		assert(launch.sessionConfig.appendSystemPrompt.canFind("## Suggesting Replies"));
 	});
 }
 
