@@ -25,8 +25,12 @@ import { lookupTaskSession } from "../lib/history";
 import { endTask, killTask } from "../lib/session-lifecycle";
 
 function waitForRunningCommand(client: HarnessClient, tid: number) {
+  // The intermediate turn/stop of a backgrounded command's async-output pass
+  // marks the block completed, so the absence of a result shows it is still running.
   return client.waitFor(`task ${tid} starts its command`, () =>
-    client.toolBlocks(tid, "agy/run_command").find((block) => !block.completed),
+    client
+      .toolBlocks(tid, "agy/run_command")
+      .find((block) => block.result === undefined),
   );
 }
 
