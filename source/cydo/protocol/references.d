@@ -1,6 +1,6 @@
 module cydo.protocol.references;
 
-import cydo.foundation.json : JSONFragment, JsonKind, JsonView, jsonView, toJson;
+import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValue, JsonView, storable, toJson;
 version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
@@ -115,23 +115,17 @@ private struct EnvelopeView
     const(char)[] browser_nonce, native_uuid, correlation_id;
 }
 
-private const(char)[] readStringSlice(JsonView value)
+private const(char)[] readStringSlice(ref JsonReaderValue value)
 {
     if (value.type == JsonKind.null_)
-    {
-        cast(void) value.raw;
         return null;
-    }
     return value.get!(const(char)[]);
 }
 
-private Nullable!(const(char)[]) readNullableStringSlice(JsonView value)
+private Nullable!(const(char)[]) readNullableStringSlice(ref JsonReaderValue value)
 {
     if (value.type == JsonKind.null_)
-    {
-        cast(void) value.raw;
         return Nullable!(const(char)[]).init;
-    }
     return nullable(value.get!(const(char)[]));
 }
 
@@ -146,7 +140,7 @@ private JSONFragment readFragment(JsonView value)
     return value.type == JsonKind.missing ? JSONFragment.init : JSONFragment(value.raw.idup);
 }
 
-private void readOwner(JsonView obj, ref OwnerView owner)
+private void readOwner(ref JsonReaderValue obj, ref OwnerView owner)
 {
     foreach (key, value; obj)
     {
@@ -160,7 +154,7 @@ private void readOwner(JsonView obj, ref OwnerView owner)
     }
 }
 
-private void readNotice(JsonView obj, ref NoticeView notice)
+private void readNotice(ref JsonReaderValue obj, ref NoticeView notice)
 {
     foreach (key, value; obj)
     {
@@ -173,7 +167,7 @@ private void readNotice(JsonView obj, ref NoticeView notice)
     }
 }
 
-private void readProbe(JsonView obj, ref ProbeView probe)
+private void readProbe(ref JsonReaderValue obj, ref ProbeView probe)
 {
     foreach (key, value; obj)
     {
@@ -199,11 +193,11 @@ private void readProbe(JsonView obj, ref ProbeView probe)
         case "tool_server": probe.tool_server = readStringSlice(value); break;
         case "delta_type": probe.delta_type = readStringSlice(value); break;
         case "input":
-            probe.input = value;
+            probe.input = storable(value);
             probe.hasInput = value.type != JsonKind.null_;
             break;
-        case "content": probe.content = value; break;
-        case "tool_result": probe.tool_result = value; break;
+        case "content": probe.content = storable(value); break;
+        case "tool_result": probe.tool_result = storable(value); break;
         case "text": probe.hasText = value.type != JsonKind.null_; break;
         case "is_error": probe.is_error = value.get!bool; break;
         case "owner": readOwner(value, probe.owner); break;
@@ -224,7 +218,8 @@ private void readProbe(JsonView obj, ref ProbeView probe)
 private EnvelopeView readEnvelope(scope const(char)[] raw)
 {
     EnvelopeView envelope;
-    foreach (key, value; jsonView(raw))
+    auto reader = JsonReader(raw);
+    foreach (key, value; reader.root)
     {
         switch (key.get!(const(char)[]))
         {

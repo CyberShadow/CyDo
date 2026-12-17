@@ -15,20 +15,29 @@ private struct OwnedJsonTypes
 {
 	import ae.utils.json : JSONExtrasOf, JSONFragmentOf;
 	import ae.utils.serialization.json : AeJsonParser = JsonParser;
-	import ae.utils.serialization.json_slice : AeJsonSlice = JsonSlice;
+	import ae.utils.serialization.json_slice : AeJsonSlice = JsonSlice, AeJsonSliceReader = JsonSliceReader;
 
 	alias Fragment = JSONFragmentOf!(const char);
 	alias Extras = JSONExtrasOf!(const char);
 	alias Parser = AeJsonParser!(const char);
 	alias View = AeJsonSlice!(const char);
+	alias Reader = AeJsonSliceReader!(const char);
 }
 
 alias JSONFragment = OwnedJsonTypes.Fragment;
 alias JSONExtras = OwnedJsonTypes.Extras;
 alias JsonParser = OwnedJsonTypes.Parser;
 
+/// Single-pass reader over const input. Walked objects require a matching
+/// closer. Iteration scans keys for termination, and key getters validate
+/// escapes when decoding escaped keys. Unescaped key getters leave control
+/// characters unchecked.
+alias JsonReader = OwnedJsonTypes.Reader;
+alias JsonReaderValue = JsonReader.Value;
+
 /// Lazy, const-only view of a JSON value.
-/// Obtain a root view through `jsonView`. Construction checks only the value
+/// Obtain a root view through `jsonView` or retain a reader value with
+/// `storable`. Construction checks only the value
 /// start; navigation and getters validate traversed tokens lazily while
 /// leaving skipped strings, skipped container inner grammar, UTF validity,
 /// and trailing data unchecked (see `ae.utils.serialization.json_slice`).
@@ -73,6 +82,13 @@ struct JsonView
 JsonView jsonView(const(char)[] input)
 {
 	return JsonView(OwnedJsonTypes.View(input));
+}
+
+/// Keep a view for later while the input remains alive and unchanged.
+/// The reader value stays unconsumed.
+JsonView storable(ref JsonReaderValue value)
+{
+	return JsonView(value.slice);
 }
 
 template jsonParse(T)
