@@ -2642,7 +2642,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 	private SubagentRuns[string] subagentRuns_;
 	/// Probe outcomes by CLI version, shared by all sessions of this process.
-	private static bool[string] rewindSupportByVersion_;
+	package(cydo) static bool[string] rewindSupportByVersion_;
 
 	// Stateful translation: track active content blocks per index.
 	private string[] activeItemIds_;   // index → item_id for current turn
@@ -3968,16 +3968,22 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			outputHandler(ev);
 	}
 
+	version (unittest)
+		package(cydo) bool requireValidLiveProbe;
+
 	// Dropping a malformed live record is recoverable for ordinary streaming.
 	// An armed rewind must surface the fault to stdout's settlement guard.
 	private void reportLiveParseFailure(string context, Exception error)
 	{
+		version (unittest)
+			if (requireValidLiveProbe)
+				throw new Exception(context ~ ": " ~ error.msg, error);
 		if (rewind_.promise !is null)
 			throw error;
 		tracef("%s: %s", context, error.msg);
 	}
 
-	@JSONPartial private static struct LiveProbe
+	@JSONPartial package(cydo) static struct LiveProbe
 	{
 		string type, subtype;
 		JSONFragment event, operation, content, abandoned_blocks, origin;
@@ -4130,7 +4136,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 
 		if (probe.type == "system" && probe.subtype == "background_tasks_changed")
+		{
 			liveBackgroundTasks_ = parseLiveBackgroundTasks(rawLine);
+			return;
+		}
 
 		if (probe.type == "result")
 		{
@@ -4798,7 +4807,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 	// Full struct with JSONExtras to capture unknown top-level fields.
 	// All known Claude Code fields are listed so they are not captured as extras.
-	private static struct ClaudeAssistant
+	package(cydo) static struct ClaudeAssistant
 	{
 		@JSONOptional string parent_tool_use_id;
 		@JSONOptional bool isSidechain;
@@ -5008,7 +5017,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 
 	@JSONPartial private static struct ClaudeUserMsg { JSONFragment content; }
-	@JSONPartial private static struct ClaudeUser
+	@JSONPartial package(cydo) static struct ClaudeUser
 	{
 		ClaudeUserMsg message;
 		@JSONOptional bool isReplay;
@@ -7790,7 +7799,7 @@ unittest
 
 /// Route a raw Claude JSONL history line to the appropriate translator.
 /// Returns zero or more agnostic event pairs.
-private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine)
+package(cydo) TranslatedEvent[] translateClaudeHistoryEvent(string rawLine)
 {
 	auto row = ClaudeCodeAgent.parseHistoryRow(rawLine);
 	return translateClaudeHistoryEvent(rawLine, row, 0);
@@ -8712,9 +8721,142 @@ private string translateClaudeEventInner(string rawLine, string agentName)
 	return translateClaudeEventInner(rawLine, agentName, probe.type, probe.subtype);
 }
 
+// Entire live kinds dropped without dedicated handling on any path.
+package(cydo) enum claudeDroppedLiveTypes = [
+	"active_goal",
+	"auth_status",
+	"autocompact_state",
+	"conversation_reset",
+	"keep_alive",
+	"prompt_suggestion",
+	"tool_progress",
+	"tool_use_summary",
+];
+
+// System subtypes dropped without dedicated live or history handling.
+package(cydo) enum claudeDroppedSystemSubtypes = [
+	"agents_killed",
+	"api_error",
+	"away_summary",
+	"bridge_state",
+	"bridge_status",
+	"cloud_session_delta",
+	"cloud_session_status",
+	"code_change_published",
+	"commands_changed",
+	"control_request_progress",
+	"dev_intent",
+	"elicitation_complete",
+	"feedback_draft_queued",
+	"file_attachments_missing",
+	"file_snapshot",
+	"files_persisted",
+	"hook_progress",
+	"hook_started",
+	"inherited_asks_settled",
+	"instruction_size_warning",
+	"late_allow_not_run",
+	"memory_recall",
+	"memory_saved",
+	"mirror_error",
+	"notification",
+	"peer_message_hold",
+	"per_turn_effort_changed",
+	"permission_check_status",
+	"permission_retry",
+	"plugin_install",
+	"post_turn_summary",
+	"rewind_stand_in",
+	"scheduled_task_fire",
+	"session_metadata",
+	"session_state_changed",
+	"session_title_changed",
+	"session_writes_lost",
+	"shell_cwd",
+	"task_list_statuses",
+	"task_progress",
+	"task_summary",
+	"thinking",
+	"thinking_tokens",
+	"tool_host_result",
+	"turn_duration",
+	"turn_handoff_available",
+	"turn_preempted",
+	"ui_focus",
+	"ui_invalidate",
+	"ui_log",
+	"ui_notify",
+	"ui_notify_cancel",
+	"ui_panes",
+	"ui_placed",
+	"ui_scroll",
+	"ui_status",
+	"ui_toast",
+	"upgrade_relay_marker",
+	"vcs_state_changed",
+	"voice_call_talk",
+	"worker_shutting_down",
+	"alive_before_init",
+	"checkpoint_done",
+	"init_milestone",
+	"placed",
+	"start_folder",
+	"turn_began_before_init",
+	"turn_starting",
+];
+
+// Journal kinds dropped by projection with no dedicated consumer; generic retention still applies.
+package(cydo) enum claudeDroppedHistoryTypes = [
+	"agent-color",
+	"agent-name",
+	"agent-setting",
+	"api-request",
+	"api-request-blob",
+	"api-request-resumed",
+	"api-request-route",
+	"api-request-shape",
+	"artifact-autoreact-ledger",
+	"artifact-comment-monitor",
+	"atis-latch",
+	"attribution-snapshot",
+	"bridge-session",
+	"content-replacement",
+	"continued-in",
+	"data-flow-incomplete",
+	"data-flow-records",
+	"derived-from",
+	"dev-mods",
+	"ended-by-model",
+	"file-history-delta",
+	"file-history-snapshot",
+	"fork-context-ref",
+	"frame-link",
+	"history-suppression",
+	"host-row",
+	"hybrid-organization",
+	"isolation-latch",
+	"memory-mode",
+	"mode",
+	"observer-ref",
+	"permission-mode",
+	"pr-link",
+	"progress",
+	"relocated",
+	"repl-mode",
+	"resume-head-vouch",
+	"session-owner",
+	"tag",
+	"tools-used",
+	"worktree-state",
+];
+
 private string translateClaudeEventInner(string rawLine, string agentName, string type, string subtype)
 {
+	import std.algorithm.searching : canFind;
 	import cydo.agent.queue_operation : isQueueOperationType;
+
+	if (claudeDroppedLiveTypes.canFind(type) || claudeDroppedHistoryTypes.canFind(type))
+		return null;
 	if (isQueueOperationType(type))
 		return null; // Queue reconstruction owns these events.
 
@@ -8738,63 +8880,12 @@ private string translateClaudeEventInner(string rawLine, string agentName, strin
 			return translateStderr(rawLine);
 		case "exit":
 			return translateExit(rawLine);
-		case "active_goal":
-		case "auth_status":
-		case "autocompact_state":
-		case "conversation_reset":
-		case "keep_alive":
-		case "prompt_suggestion":
-		case "tool_progress":
-		case "tool_use_summary":
+		// These have dedicated consumers outside this display projection.
 		case "transcript_mirror":
-			return null;
-		// Ignored session-file rows.
 		case "agent_metadata":
-		case "agent-color":
-		case "agent-name":
-		case "agent-setting":
-		case "ai-title":
-		case "api-request":
-		case "api-request-blob":
-		case "api-request-resumed":
-		// Routing bookkeeping can carry a credential source. Discard the whole row.
-		case "api-request-route":
-		case "api-request-shape":
-		case "artifact-autoreact-ledger":
-		case "artifact-comment-monitor":
-		case "atis-latch":
-		case "attribution-snapshot":
-		case "bridge-session":
-		case "content-replacement":
-		case "continued-in":
-		case "custom-title":
-		case "data-flow-incomplete":
-		case "data-flow-records":
-		case "derived-from":
-		case "dev-mods":
-		case "ended-by-model":
-		case "file-history-delta":
-		case "file-history-snapshot":
-		case "fork-context-ref":
-		case "frame-link":
-		case "history-suppression":
-		case "host-row":
-		case "hybrid-organization":
-		case "isolation-latch":
 		case "last-prompt":
-		case "memory-mode":
-		case "mode":
-		case "observer-ref":
-		case "permission-mode":
-		case "pr-link":
-		case "progress":
-		case "relocated":
-		case "repl-mode":
-		case "resume-head-vouch":
-		case "session-owner":
-		case "tag":
-		case "tools-used":
-		case "worktree-state":
+		case "ai-title":
+		case "custom-title":
 			return null;
 		default:
 			import cydo.protocol : makeUnrecognizedEvent;
@@ -8838,6 +8929,10 @@ private string translateStopHookSummary(string rawLine)
 /// Translate system events by mapping subtype to the agnostic type string.
 private string translateSystemEvent(string rawLine, string subtype, string agentName)
 {
+	import std.algorithm.searching : canFind;
+
+	if (claudeDroppedSystemSubtypes.canFind(subtype))
+		return null;
 	switch (subtype)
 	{
 		case "init":
@@ -8878,83 +8973,7 @@ private string translateSystemEvent(string rawLine, string subtype, string agent
 			return translateLocalCommand(rawLine);
 		case "hook_response":
 			return translateHookResponse(rawLine);
-		// Ignored stdout and session-file subtypes.
-		case "agents_killed":
-		case "api_error":
-		case "away_summary":
-		case "bridge_state":
-		case "bridge_status":
-		case "cloud_session_delta":
-		case "cloud_session_status":
-		case "code_change_published":
-		case "commands_changed":
-		case "control_request_progress":
-		case "dev_intent":
-		case "elicitation_complete":
-		case "feedback_draft_queued":
-		case "file_attachments_missing":
-		case "file_snapshot":
-		case "files_persisted":
-		case "hook_progress":
-		case "hook_started":
-		case "inherited_asks_settled":
-		case "instruction_size_warning":
-		case "late_allow_not_run":
-		case "memory_recall":
-		case "memory_saved":
-		case "mirror_error":
-		case "notification":
-		case "peer_message_hold":
-		case "per_turn_effort_changed":
-		case "permission_check_status":
-		case "permission_retry":
-		case "plugin_install":
-		case "post_turn_summary":
-		case "rewind_stand_in":
-		case "scheduled_task_fire":
-		case "session_metadata":
-		case "session_state_changed":
-		case "session_title_changed":
-		case "session_writes_lost":
-		case "shell_cwd":
-		case "task_list_statuses":
-		case "task_progress":
-		case "task_summary":
-		case "thinking":
-		case "thinking_tokens":
-		case "tool_host_result":
-		case "turn_duration":
-		case "turn_handoff_available":
-		// TODO: Opt into rapidFollowupPreempt at initialize. Claude can stop a
-		// turn before it shows output and run the follow-up next. Use
-		// preempted_by_uuid / preempted_message_uuids to show the superseded turn.
-		case "turn_preempted":
-		case "ui_focus":
-		case "ui_invalidate":
-		case "ui_log":
-		case "ui_notify":
-		case "ui_notify_cancel":
-		case "ui_panes":
-		case "ui_placed":
-		case "ui_scroll":
-		case "ui_status":
-		case "ui_toast":
-		case "upgrade_relay_marker":
-		case "vcs_state_changed":
-		case "voice_call_talk":
-		case "worker_shutting_down":
-			return null;
-		// Remote-runner activity, remote checkpoints and transient UI rows
-		// stay outside CyDo's local stream and history. Classify their literals
-		// so the binary coverage check can probe every system constructor.
-		case "alive_before_init":
-		case "checkpoint_done":
-		case "init_milestone":
-		case "placed":
-		case "start_folder":
-		case "turn_began_before_init":
-		case "turn_starting":
-			return null;
+
 		default:
 			import cydo.protocol : makeUnrecognizedEvent;
 			return makeUnrecognizedEvent("unknown system subtype: " ~ subtype);
@@ -10122,7 +10141,7 @@ private string claudeMcpStartupFailure(InitProbe init)
 	return null;
 }
 
-private struct ClaudeInit
+package(cydo) struct ClaudeInit
 {
 	string session_id;
 	string model;
@@ -10427,7 +10446,7 @@ private struct ClaudeDeferredToolUse
 	JSONExtras _extras;
 }
 
-private struct ClaudeResult
+package(cydo) struct ClaudeResult
 {
 	string subtype;
 	bool is_error;
@@ -11200,7 +11219,7 @@ private string translateExit(string rawLine)
 	{ tracef("translateExit: parse error: %s", e.msg); return makeUnrecognizedEvent("exit parse error: " ~ e.msg); }
 }
 
-private struct RawStatus
+package(cydo) struct RawStatus
 {
 	@JSONOptional string status;
 	@JSONOptional string permissionMode;
@@ -11687,7 +11706,7 @@ private JSONExtras collectAllExtras(S)(ref const S s)
 	return result;
 }
 
-private struct ClaudeTaskStarted
+package(cydo) struct ClaudeTaskStarted
 {
 	string task_id;
 	@JSONOptional string run_id;
@@ -11797,7 +11816,7 @@ unittest
 		`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`) == []);
 }
 
-private struct ClaudeTaskUpdated
+package(cydo) struct ClaudeTaskUpdated
 {
 	static struct Patch
 	{
@@ -11855,7 +11874,7 @@ unittest
 		== `{"type":"task/updated","task_id":"bk78f0ami","run_id":"0mx0fwvjv-91590736","is_backgrounded":true}`);
 }
 
-private struct ClaudeTaskNotification
+package(cydo) struct ClaudeTaskNotification
 {
 	string task_id;
 	@JSONOptional string run_id;
@@ -12012,473 +12031,6 @@ unittest
 	auto nativeSubagents = disallowedTools(true, true);
 	assert(!nativeSubagents.canFind("Task") && !nativeSubagents.canFind("SendMessage"));
 	assert(nativeSubagents.canFind("TaskCreate") && nativeSubagents.canFind("ExitWorktree"));
-}
-
-@("Every top-level Claude stdout field parsed by a full translator is classified")
-unittest
-{
-	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
-	import std.algorithm.searching : countUntil, startsWith;
-	import std.algorithm.sorting : sort;
-	import std.mmfile : MmFile;
-	import std.regex : matchAll, regex;
-	import std.string : join, split;
-
-	if (!externalTestsEnabled("Claude event-coverage canary"))
-		return;
-	auto binary = requiredPin("CYDO_TEST_CLAUDE_BIN");
-	scope mapped = new MmFile(binary);
-	auto image = cast(const(ubyte)[]) mapped[];
-
-	size_t locate(string anchor)
-	{
-		auto offset = image.countUntil(cast(const(ubyte)[]) anchor);
-		assert(offset >= 0, "missing Claude binary anchor: " ~ anchor);
-		return cast(size_t) offset;
-	}
-
-	// The image can contain invalid UTF-8. Match JS punctuation and ASCII
-	// identifiers in a small window around each byte-level anchor.
-	string ascii(size_t start, size_t end)
-	{
-		auto window = new char[end - start];
-		foreach (i, byte_; image[start .. end])
-			window[i] = byte_ < 128 ? cast(char) byte_ : ' ';
-		return cast(string) window;
-	}
-
-	enum stdoutDescription = `]).describe("Everything the CLI writes to its output stream (stdout in stream-json mode): exactly one StdoutMessage per line`;
-	auto stdoutAnchor = locate(stdoutDescription);
-	auto heartbeat = locate(`("tool_progress")`);
-	enum schemaRadius = 300_000;
-	auto schemas = ascii(heartbeat - schemaRadius, stdoutAnchor + schemaRadius);
-	locate(`"--session-mirror"`);
-	enum mirrorSchemaAnchor = `type:E("transcript_mirror"),filePath:`;
-	enum mirrorSchema = mirrorSchemaAnchor ~ `n(),entries:A(ie())}`;
-	auto mirrorAnchor = locate(mirrorSchemaAnchor);
-	assert(ascii(mirrorAnchor, mirrorAnchor + mirrorSchema.length) == mirrorSchema,
-		"unexpected Claude transcript mirror schema");
-	enum ident = `[A-Za-z_$][\w$]*`;
-	enum eventName = `[\w-]+`;
-	auto eventNameShape = regex(`^` ~ eventName ~ `$`);
-	bool validEventName(string name)
-	{
-		auto match = name.matchAll(eventNameShape).front;
-		return !match.empty && match[0].length == name.length;
-	}
-	auto definition = regex(`(?:^|[^\w$])(` ~ ident ~ `)=` ~ ident ~ `\(\(\)=>`);
-	string[][string] definitions;
-	foreach (capture; schemas.matchAll(definition))
-		definitions[capture[1]] ~= capture.post;
-
-	auto objectSchema = regex(`^(?:(` ~ ident ~ `)\(\)\.extend|` ~ ident ~ `)\(\{`);
-	auto unionSchema = regex(`^` ~ ident ~ `\(\[((?:` ~ ident ~ `\(\),)*`
-		~ ident ~ `\(\))\]\)`);
-	auto memberCall = regex(`(` ~ ident ~ `)\(\)`);
-	auto literal = regex(`^` ~ ident ~ `\("(` ~ eventName ~ `)"\)$`);
-	auto stringEnum = regex(`^` ~ ident ~ `\(\[((?:"` ~ eventName ~ `",)*"`
-		~ eventName ~ `")\]\)$`);
-	auto quotedName = regex(`"(` ~ eventName ~ `)"`);
-	auto property = regex(`^(?:"(` ~ ident ~ `)"|(` ~ ident ~ `)):(.+)$`);
-	enum quoted = `(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60)`;
-	auto token = regex(quoted ~ `|[()\[\]{},]|[^"'\x60()\[\]{},]+`);
-	auto schemaEnd = regex(`^(?:\.describe\(` ~ quoted ~ `\))?\)`);
-
-	string stdoutRoot;
-	foreach (name, bodies; definitions)
-		foreach (body; bodies)
-		{
-			auto members = body.matchAll(unionSchema).front;
-			if (!members.empty && members.post.startsWith(stdoutDescription[2 .. $]))
-			{
-				assert(stdoutRoot is null, "ambiguous Claude StdoutMessage schema");
-				stdoutRoot = name;
-			}
-		}
-	assert(stdoutRoot !is null, "unrecognized Claude StdoutMessage union");
-
-	bool[string] stdoutTypes, stdoutSystem;
-	bool[string][string] stdoutMessageFields;
-	string[string] readObject(string member, string body, size_t depth)
-	{
-		assert(depth < 10, "cyclic Claude stdout object schema: " ~ member);
-		auto object = body.matchAll(objectSchema).front;
-		assert(!object.empty, "unrecognized Claude stdout object schema: " ~ member);
-		// Walk all top-level fields, including extension overrides. The
-		// schema values use calls, arrays, object literals and quoted strings.
-		auto fields = object.post;
-		string[string] properties;
-		void readField(string field)
-		{
-			auto parsed = field.matchAll(property).front;
-			assert(!parsed.empty, "unrecognized Claude stdout schema field in " ~ member ~ ": " ~ field);
-			auto key = parsed[1].length ? parsed[1] : parsed[2];
-			assert(key !in properties, "duplicate Claude stdout schema field: " ~ member ~ "." ~ key);
-			properties[key] = parsed[3];
-		}
-		char[] closers = ['}'];
-		size_t start, cursor;
-		foreach (match; fields.matchAll(token))
-		{
-			auto value = match[0];
-			assert(value.ptr == fields.ptr + cursor,
-				"unrecognized Claude stdout schema token: " ~ member);
-			if (value.length == 1)
-				switch (value[0])
-				{
-					case '(': closers ~= ')'; break;
-					case '[': closers ~= ']'; break;
-					case '{': closers ~= '}'; break;
-					case ')', ']', '}':
-						assert(closers[$ - 1] == value[0],
-							"unbalanced Claude stdout schema field: " ~ member);
-						closers.length--;
-						break;
-					case ',':
-						if (closers.length == 1)
-						{
-							readField(fields[start .. cursor]);
-							start = cursor + 1;
-						}
-						break;
-					default: break;
-				}
-			if (!closers.length)
-				break;
-			cursor += value.length;
-		}
-		assert(!closers.length && fields[cursor + 1 .. $].startsWith(")")
-			&& !fields[cursor + 2 .. $].matchAll(schemaEnd).empty,
-			"unrecognized Claude stdout object schema suffix: " ~ member);
-		if (cursor || start)
-			readField(fields[start .. cursor]);
-
-		auto base = object[1];
-		if (!base.length)
-			return properties;
-
-		auto bodies = definitions.get(base, null);
-		assert(bodies.length == 1, "missing or ambiguous Claude stdout base schema: " ~ base);
-		auto inherited = readObject(base, bodies[0], depth + 1);
-		foreach (key, value; properties)
-			inherited[key] = value;
-		return inherited;
-	}
-
-	void resolve(string member, size_t depth = 0)
-	{
-		assert(depth < 10, "cyclic Claude stdout schema: " ~ member);
-		auto bodies = definitions.get(member, null);
-		assert(bodies.length == 1, "missing or ambiguous Claude stdout schema: " ~ member);
-		auto body = bodies[0];
-
-		auto members = body.matchAll(unionSchema).front;
-		if (!members.empty)
-		{
-			assert(!members.post.matchAll(schemaEnd).empty,
-				"unrecognized Claude stdout union suffix: " ~ member);
-			foreach (call; members[1].matchAll(memberCall))
-				resolve(call[1], depth + 1);
-			return;
-		}
-		auto object = readObject(member, body, 0);
-		auto type = object.get("type", null).matchAll(literal).front;
-		assert(!type.empty, "Claude stdout schema has no literal type: " ~ member);
-		stdoutTypes[type[1]] = true;
-		void collectFields(string kind)
-		{
-			foreach (key; object.keys)
-				stdoutMessageFields[kind][key] = true;
-		}
-		void collectSystemFields(string subtype)
-		{
-			stdoutSystem[subtype] = true;
-			collectFields("system." ~ subtype);
-		}
-		if (type[1] == "system")
-		{
-			auto subtypeSchema = object.get("subtype", null);
-			auto subtype = subtypeSchema.matchAll(literal).front;
-			if (!subtype.empty)
-				collectSystemFields(subtype[1]);
-			else
-			{
-				auto alternatives = subtypeSchema.matchAll(stringEnum).front;
-				assert(!alternatives.empty, "Claude stdout system schema has no literal subtype: " ~ member);
-				foreach (name; alternatives[1].matchAll(quotedName))
-					collectSystemFields(name[1]);
-			}
-		}
-		else
-			collectFields(type[1]);
-	}
-	resolve(stdoutRoot);
-	assert(stdoutTypes.length >= 19 && stdoutSystem.length >= 54,
-		"too few distinct entries in the Claude StdoutMessage union");
-
-	string[] missingFields;
-	void checkFields(Probes...)(string type, size_t minimum)
-	{
-		import cydo.foundation.json : getSerializedName;
-
-		auto fields = stdoutMessageFields.get(type, null);
-		assert(fields.length >= minimum, "too few fields in Claude stdout " ~ type ~ " schemas");
-		static foreach (Probe; Probes)
-			static foreach (field; Probe.tupleof)
-				static if (!is(typeof(field) == JSONExtras))
-					fields.remove(getSerializedName!(Probe, __traits(identifier, field)));
-		foreach (key; fields.keys)
-			missingFields ~= type ~ "." ~ key;
-	}
-	checkFields!(ClaudeCodeSession.ClaudeAssistant)("assistant", 38);
-	checkFields!(ClaudeCodeSession.LiveProbe, ClaudeCodeSession.ClaudeUser)("user", 47);
-	checkFields!ClaudeResult("result", 110);
-	checkFields!ClaudeInit("system.init", 42);
-	checkFields!RawStatus("system.status", 9);
-	checkFields!ClaudeTaskStarted("system.task_started", 16);
-	checkFields!ClaudeTaskUpdated("system.task_updated", 6);
-	checkFields!ClaudeTaskNotification("system.task_notification", 16);
-	assert(missingFields.length == 0,
-		"unclassified Claude stdout message fields in " ~ binary ~ ":\n"
-		~ missingFields.sort().release.join("\n"));
-
-	// Constructors outside the stdout schema can have intervening JS fields
-	// or be written as serialized JSON.
-	bool[string] literalSystem, adjacentSystem, interveningSystem, serializedSystem;
-	auto subtypeKey = regex(`^\s*(subtype|"subtype"|'subtype')(?=\s|:|$)`);
-	auto subtypeLiteral = regex(`^\s*:\s*"(` ~ eventName ~ `)"\s*$`);
-	auto dynamicSubtype = regex(`^\s*:\s*` ~ ident ~ `\s*$`);
-	foreach (prefix; [`{type:"system",`, `{"type":"system",`])
-	{
-		bool serialized = prefix[1] == '"';
-		for (size_t cursor; cursor < image.length;)
-		{
-			auto offset = image[cursor .. $].countUntil(cast(const(ubyte)[]) prefix);
-			if (offset < 0)
-				break;
-			cursor += cast(size_t) offset + prefix.length;
-
-			enum windowLength = 4096;
-			auto end = cursor + windowLength < image.length ? cursor + windowLength : image.length;
-			auto fields = ascii(cursor, end);
-			size_t start, position;
-			char[] closers = ['}'];
-			bool finished, sawSubtype;
-			foreach (part; fields.matchAll(token))
-			{
-				auto value = part[0];
-				assert(value.ptr == fields.ptr + position,
-					"unrecognized Claude system constructor token: " ~ fields[0 .. position]);
-				if (closers.length == 1 && (value == "," || value == "}"))
-				{
-					auto field = fields[start .. position];
-					auto key = field.matchAll(subtypeKey).front;
-					if (!key.empty)
-					{
-						assert(!sawSubtype, "duplicate Claude system subtype: " ~ fields[0 .. position]);
-						sawSubtype = true;
-						assert(!serialized || key[1] == `"subtype"`,
-							"unquoted Claude serialized system subtype key: " ~ field);
-						auto name = key.post.matchAll(subtypeLiteral).front;
-						if (!name.empty)
-						{
-							literalSystem[name[1]] = true;
-							if (serialized)
-								serializedSystem[name[1]] = true;
-							else if (start == 0)
-								adjacentSystem[name[1]] = true;
-							else
-								interveningSystem[name[1]] = true;
-						}
-						else
-							assert(!serialized && !key.post.matchAll(dynamicSubtype).empty,
-								"unrecognized Claude system subtype: " ~ field);
-					}
-					if (value == "}")
-					{
-						finished = true;
-						break;
-					}
-					start = position + 1;
-				}
-				if (value.length == 1)
-					switch (value[0])
-					{
-						case '(': closers ~= ')'; break;
-						case '[': closers ~= ']'; break;
-						case '{': closers ~= '}'; break;
-						case ')', ']', '}':
-							assert(closers[$ - 1] == value[0],
-								"unbalanced Claude system constructor: " ~ fields[0 .. position + 1]);
-							closers.length--;
-							break;
-						default: break;
-					}
-				position += value.length;
-			}
-			assert(finished, "unterminated Claude system constructor in scan window: " ~ fields);
-			assert(sawSubtype, "missing Claude system subtype: " ~ fields[0 .. position + 1]);
-		}
-	}
-	assert(adjacentSystem.length >= 74, "too few adjacent JavaScript system subtype literals");
-	assert(interveningSystem.length >= 1, "missing JavaScript system subtype literals with intervening fields");
-	assert(serializedSystem.length >= 1, "missing serialized JSON system subtype literals");
-
-	bool[string] historyRows;
-	size_t readPolicyTable(size_t anchor, size_t minimumKeys)
-	{
-		auto start = anchor;
-		while (start > 0 && image[start] != '{')
-			--start;
-		assert(image[start] == '{', "missing Claude history row policy table opener");
-		auto end = image[anchor .. $].countUntil(cast(ubyte) '}');
-		assert(end >= 0, "unterminated Claude history row policy table");
-		auto field = regex(`^(?:"(` ~ eventName ~ `)"|(` ~ ident ~ `)):"` ~ eventName ~ `"$`);
-		bool[string] keys;
-		foreach (entry; ascii(start + 1, anchor + end).split(','))
-		{
-			auto pair = entry.matchAll(field).front;
-			assert(!pair.empty, "invalid field in Claude history row policy table: " ~ entry);
-			auto key = pair[1].length ? pair[1] : pair[2];
-			assert(validEventName(key),
-				"invalid key in Claude history row policy table: " ~ key);
-			assert(key !in keys, "duplicate key in Claude history row policy table: " ~ key);
-			keys[key] = true;
-		}
-		assert(keys.length >= minimumKeys, "too few distinct keys in a Claude history row policy table");
-		foreach (key; keys.keys)
-			historyRows[key] = true;
-		return start;
-	}
-	readPolicyTable(locate(`{user:"transcript",assistant:"transcript"`), 43);
-	readPolicyTable(locate(`"file-history-snapshot":"always"`), 43);
-
-	// Follow the spread in the replay list to the map built from the base table.
-	auto repeatPolicy = locate(`]].sort(([`) + 1;
-	auto replayStart = repeatPolicy - 1_024;
-	auto replay = ascii(replayStart, repeatPolicy);
-	auto appended = replay.matchAll(regex(`\(\[\.\.\.(` ~ ident ~ `),([^;]+)$`)).front;
-	assert(!appended.empty, "missing appended Claude history replay policies");
-	auto base = appended.pre.matchAll(regex(`\},(` ~ ident ~ `)=new Map\(Object\.entries\((`
-		~ ident ~ `)\)\);`)).front;
-	assert(!base.empty && base[1] == appended[1], "missing Claude history replay base map");
-	auto tableStart = readPolicyTable(replayStart + base.pre.length, 43);
-	auto assignment = base[2] ~ "=";
-	assert(ascii(tableStart - assignment.length, tableStart) == assignment,
-		"Claude history replay base map does not reference the preceding policy table");
-	auto pairs = jsonParse!(string[][])("[" ~ appended[2] ~ "]");
-	assert(pairs.length > 0, "missing repeated row in Claude history replay policy");
-	foreach (pair; pairs)
-	{
-		assert(pair.length == 2 && pair[1] == "repeat",
-			"unrecognized Claude history replay policy pair");
-		auto key = pair[0];
-		assert(validEventName(key), "invalid key in Claude history replay policy pair: " ~ key);
-		historyRows[key] = true;
-	}
-
-	@JSONPartial static struct EventProbe
-	{
-		string type;
-		@JSONOptional string reason;
-	}
-
-	auto session = new ClaudeCodeSession("true");
-	scope(exit) killAndAwaitExit(session);
-	ClaudeCodeSession.rewindSupportByVersion_["event-coverage-fixture"] = false;
-	scope(exit) ClaudeCodeSession.rewindSupportByVersion_.remove("event-coverage-fixture");
-	session.onToolPermissionRequest = (PermissionPrompt req, PermissionEscalation escalation) => new Promise!string;
-	session.onToolPermissionRequestWithdrawn = (string toolUseId) {};
-	string[] missing;
-	string eventLine(string type, string subtype)
-	{
-		// init and background_tasks_changed have live side effects that
-		// require these fields even when checking classification alone.
-		switch (type)
-		{
-			case "control_request":
-				return `{"type":"control_request","request_id":"fixture","request":{"subtype":"can_use_tool",`
-					~ `"tool_name":"Bash","tool_use_id":"toolu_fixture","input":{}}}`;
-			case "control_cancel_request":
-				return `{"type":"control_cancel_request","request_id":"fixture"}`;
-			case "control_response":
-				return `{"type":"control_response","response":{"subtype":"success","request_id":"fixture","response":{}}}`;
-			case "assistant":
-				return `{"type":"assistant","message":{"id":"msg_fixture","model":"claude-opus-5-5",`
-					~ `"content":[{"type":"text","text":"Fixture reply"}]}}`;
-			case "attachment":
-				return `{"type":"attachment","attachment":{"type":"fixture"}}`;
-			case "transcript_mirror":
-				return `{"type":"transcript_mirror","filePath":"/project/fixture.jsonl",`
-					~ `"entries":[{"type":"user","uuid":"fixture-row"}]}`;
-			case "system":
-				switch (subtype)
-				{
-					case "informational":
-						return `{"type":"system","subtype":"informational","level":"info","content":"Fixture notice",`
-							~ `"tag":"fixture","uuid":"00000000-0000-4000-8000-000000000001","session_id":"fixture"}`;
-					case "hook_response":
-						return `{"type":"system","subtype":"hook_response","hook_id":"fixture","hook_name":"SessionStart:startup",`
-							~ `"hook_event":"SessionStart","output":"","stdout":"","stderr":"","outcome":"success","exit_code":0,`
-							~ `"uuid":"00000000-0000-4000-8000-000000000001","session_id":"fixture"}`;
-					case "local_command":
-						return `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Fixture output</local-command-stdout>"}`;
-					case "local_command_output":
-						return `{"type":"system","subtype":"local_command_output","content":"Fixture output",`
-							~ `"uuid":"00000000-0000-4000-8000-000000000001","session_id":"fixture"}`;
-					default:
-						break;
-				}
-				break;
-			default:
-				break;
-		}
-		return `{"type":"` ~ type ~ `","subtype":"` ~ subtype
-			~ `","session_id":"fixture","claude_code_version":"event-coverage-fixture","tasks":[]}`;
-	}
-
-	void checkOutput(string origin, string label, TranslatedEvent output)
-	{
-		auto event = jsonParse!EventProbe(output.translated);
-		// Handled parsers may reject required fields absent from the probe.
-		if (event.type == "agent/unrecognized"
-			&& event.reason.startsWith("unknown event type: ", "unknown system subtype: "))
-			missing ~= origin ~ " " ~ label;
-	}
-
-	void checkStdout(string type, string subtype = "")
-	{
-		session.onOutput = (TranslatedEvent output) {
-			checkOutput("stdout", subtype.length ? type ~ "/" ~ subtype : type, output);
-		};
-		session.translateLiveLine(eventLine(type, subtype));
-	}
-
-	void checkHistory(string type, string subtype = "")
-	{
-		foreach (output; translateClaudeHistoryEvent(eventLine(type, subtype)))
-			checkOutput("history", subtype.length ? type ~ "/" ~ subtype : type, output);
-	}
-
-	session.onTranscriptRows = (const(string)[] rows) { assert(rows.length == 1); };
-	session.translateLiveLine(eventLine("system", "init"));
-	foreach (type; stdoutTypes.keys)
-		if (type != "system")
-			checkStdout(type);
-	foreach (subtype; stdoutSystem.keys)
-		if (subtype !in literalSystem)
-			checkStdout("system", subtype);
-	foreach (type; historyRows.keys)
-		if (type != "system")
-			checkHistory(type);
-	foreach (subtype; literalSystem.keys)
-	{
-		checkStdout("system", subtype);
-		checkHistory("system", subtype);
-	}
-
-	assert(missing.length == 0,
-		"unclassified Claude events in " ~ binary ~ ":\n" ~ missing.sort().release.join("\n"));
 }
 
 unittest

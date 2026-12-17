@@ -1,0 +1,560 @@
+{
+  "schema": 1,
+  "claudeCode": "2.1.330",
+  "agentSdk": "0.3.330",
+  "binarySha256": {
+    "linux-x64": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb",
+    "linux-arm64": "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444"
+  },
+  "stdin": {
+    "control_request": {
+      "request": {"class": "read", "sources": ["observed"], "note": "Control operation and parameters sent to the CLI"},
+      "request_id": {"class": "read", "sources": ["observed"], "note": "Host request correlation ID"},
+      "type": {"class": "read", "sources": ["observed"], "note": "Control request discriminator"}
+    },
+    "control_response": {
+      "response": {"class": "read", "sources": ["observed"], "note": "Host reply envelope for a CLI request"},
+      "type": {"class": "read", "sources": ["observed"], "note": "Control response discriminator"}
+    },
+    "user": {
+      "message": {"class": "read", "sources": ["observed"], "note": "User message content"},
+      "origin": {"class": "read", "sources": ["observed"], "note": "Origin of the message"},
+      "parent_tool_use_id": {"class": "read", "sources": ["observed"], "note": "Parent tool-use linkage"},
+      "session_id": {"class": "read", "sources": ["observed"], "note": "Native session identifier"},
+      "text_not_typed": {"class": "read", "sources": ["observed"], "note": "Whether the prompt was generated programmatically"},
+      "type": {"class": "read", "sources": ["observed"], "note": "User message discriminator"},
+      "uuid": {"class": "read", "sources": ["observed"], "note": "User message correlation UUID"}
+    }
+  },
+  "stdout": {
+    "active_goal": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo omits the native goal widget"},
+    "assistant": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeCodeSession.ClaudeAssistant translates assistant messages and content"},
+    "auth_status": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo surfaces actionable startup failures separately"},
+    "autocompact_state": {"class": "ignored", "sources": ["source-330"], "note": "CyDo displays completed compaction boundaries"},
+    "command_lifecycle": {
+      "class": "partial",
+      "sources": ["observed", "source-330"],
+      "note": "Tracks command start and completion",
+      "fields": {
+        "command_uuid": {"class": "read", "sources": ["observed", "source-330"], "note": "Command correlation UUID"},
+        "ran_ahead": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "scheduled_for": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "state": {"class": "read", "sources": ["observed", "source-330"], "note": "Queue lifecycle state"},
+        "type": {"class": "read", "sources": ["observed", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "wakeup_source": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "control_cancel_request": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Withdraws a pending permission request",
+      "fields": {
+        "request_id": {"class": "read", "sources": ["sdk", "source-330"], "note": "Outstanding permission request ID"},
+        "takes_late_allow": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "tool_use_id": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"}
+      }
+    },
+    "control_request": {
+      "class": "partial",
+      "sources": ["sdk", "observed", "source-330"],
+      "note": "Dispatches CLI-initiated control operations",
+      "fields": {
+        "request": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Control operation and request payload"},
+        "request_id": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Correlation ID for the host reply"},
+        "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"}
+      }
+    },
+    "control_response": {
+      "class": "partial",
+      "sources": ["sdk", "observed", "source-330"],
+      "note": "Settles a pending control operation",
+      "fields": {
+        "response": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Success or error envelope keyed by request ID"},
+        "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"}
+      }
+    },
+    "conversation_reset": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo owns conversation lifecycle"},
+    "keep_alive": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Transport heartbeat carries no session event"},
+    "prompt_suggestion": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo generates its own suggestions"},
+    "rate_limit_event": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Updates rate limit information",
+      "fields": {
+        "rate_limit_info": {"class": "read", "sources": ["sdk", "source-330"], "note": "Rate limit state and utilization"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "result/error_during_execution": {"class": "translated", "sources": ["sdk"], "note": "ClaudeResult translates the completed turn and records its result status"},
+    "result/error_max_budget_usd": {"class": "translated", "sources": ["sdk"], "note": "ClaudeResult translates the completed turn and records its result status"},
+    "result/error_max_structured_output_retries": {"class": "translated", "sources": ["sdk"], "note": "ClaudeResult translates the completed turn and records its result status"},
+    "result/error_max_turns": {"class": "translated", "sources": ["sdk"], "note": "ClaudeResult translates the completed turn and records its result status"},
+    "result/success": {"class": "translated", "sources": ["sdk", "observed"], "note": "ClaudeResult translates the completed turn and records its result status"},
+    "stream_event": {
+      "class": "partial",
+      "sources": ["sdk", "observed", "source-330"],
+      "note": "Translates inner model stream events",
+      "fields": {
+        "abandoned_blocks": {"class": "read", "sources": ["source-330"], "note": "Identifies blocks abandoned when a streamed message stops"},
+        "api_message_id": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "event": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Model stream event or content block delta"},
+        "owed_rows": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "parent_tool_use_id": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "resume_reason": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "text_runs_joined": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "thinking_display": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "ttft_ms": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"},
+        "user_message_uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "user_message_uuids": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/api_retry": {
+      "class": "partial",
+      "sources": ["sdk", "observed", "source-330"],
+      "note": "Displays a retry diagnostic",
+      "fields": {
+        "attempt": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Current retry attempt"},
+        "error": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Claude API error text"},
+        "error_status": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "HTTP status of the failed request"},
+        "max_retries": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Total attempts allowed"},
+        "no_response": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "retry_delay_ms": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/background_tasks_changed": {
+      "class": "partial",
+      "sources": ["sdk", "observed", "source-330"],
+      "note": "Updates the live list of background work",
+      "fields": {
+        "session_id": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame subtype discriminator"},
+        "tasks": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Current background task snapshots"},
+        "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/cloud_session_delta": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/code_change_published": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/commands_changed": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/compact_boundary": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Displays an automatic or manual compaction boundary",
+      "fields": {
+        "compact_metadata": {"class": "read", "sources": ["sdk", "source-330"], "note": "Compaction trigger and pre-compaction token count; compactMetadata.preTokens is the journal spelling"},
+        "historical": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "logical_parent_uuid": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Transcript row identifier"}
+      }
+    },
+    "system/control_request_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/dev_intent": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/elicitation_complete": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/feedback_draft_queued": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/file_attachments_missing": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/files_persisted": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/hook_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/hook_response": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Shows failed or cancelled hook outcomes",
+      "fields": {
+        "exit_code": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook process exit status"},
+        "hook_event": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook lifecycle event"},
+        "hook_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "hook_name": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook identifier for the notice"},
+        "outcome": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook completion status"},
+        "output": {"class": "read", "sources": ["sdk", "source-330"], "note": "Combined hook output"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "stderr": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook standard error"},
+        "stdout": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook standard output"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/hook_started": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/informational": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Renders a native notice",
+      "fields": {
+        "content": {"class": "read", "sources": ["sdk", "source-330"], "note": "Notice body"},
+        "hook_no_verdict": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "level": {"class": "read", "sources": ["sdk", "source-330"], "note": "Notice severity"},
+        "model_restriction": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "prevent_continuation": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "prompt_submit_outcome": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "saved_files": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "saved_from": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "tag": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "tool_use_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Notice identity"}
+      }
+    },
+    "system/inherited_asks_settled": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/init": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeInit translates session startup information"},
+    "system/instruction_size_warning": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/late_allow_not_run": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/local_command_output": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Renders local command output",
+      "fields": {
+        "content": {"class": "read", "sources": ["sdk", "source-330"], "note": "Command output as displayed by the CLI"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/memory_recall": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/mirror_error": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/model_fallback": {
+      "class": "partial",
+      "sources": ["observed"],
+      "note": "Reports the switch after model overload",
+      "fields": {
+        "content": {"class": "read", "sources": ["observed"], "note": "CLI-worded fallback notice"},
+        "fallback_model": {"class": "read", "sources": ["observed"], "note": "Destination model for session metadata"},
+        "original_model": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["observed"], "note": "Frame subtype discriminator"},
+        "trigger": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["observed"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/model_refusal_fallback": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Reports the refusal and retracts the withdrawn turn",
+      "fields": {
+        "api_refusal_category": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "api_refusal_cyber_verification": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "api_refusal_explanation": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "content": {"class": "read", "sources": ["sdk", "source-330"], "note": "CLI-worded fallback notice"},
+        "direction": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "fallback_model": {"class": "read", "sources": ["sdk", "source-330"], "note": "Destination model for session metadata"},
+        "original_model": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "refused_user_message_uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "request_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "retracted_message_uuids": {"class": "read", "sources": ["sdk", "source-330"], "note": "Assistant messages withdrawn by the CLI"},
+        "saw_cyber_refusal": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "scope": {"class": "read", "sources": ["sdk", "source-330"], "note": "Whether the model switch applies only locally"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "trigger": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/model_refusal_no_fallback": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Reports a refusal when there is no fallback",
+      "fields": {
+        "api_refusal_category": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "api_refusal_explanation": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "content": {"class": "read", "sources": ["sdk", "source-330"], "note": "CLI-worded refusal notice"},
+        "original_model": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "refused_user_message_uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "request_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/notification": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/peer_message_hold": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/per_turn_effort_changed": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/permission_check_status": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/permission_denied": {
+      "class": "partial",
+      "sources": ["sdk", "source-330"],
+      "note": "Reports native tool permission denials",
+      "fields": {
+        "agent_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "decision_reason": {"class": "read", "sources": ["sdk", "source-330"], "note": "Human-readable reason for denial"},
+        "decision_reason_code": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "decision_reason_type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Decision source used for the diagnostic"},
+        "message": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
+        "tool_name": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "tool_use_id": {"class": "read", "sources": ["sdk", "source-330"], "note": "Tool call whose permission was denied"},
+        "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+      }
+    },
+    "system/plugin_install": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/post_turn_summary": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/session_metadata": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/session_state_changed": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/session_title_changed": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/session_writes_lost": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/shell_cwd": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/status": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "RawStatus translates session status"},
+    "system/task_list_statuses": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/task_notification": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeTaskNotification translates native task completion"},
+    "system/task_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/task_started": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeTaskStarted translates native task creation"},
+    "system/task_summary": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/task_updated": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeTaskUpdated translates changes to native tasks"},
+    "system/thinking_tokens": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/turn_handoff_available": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/turn_preempted": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_focus": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_invalidate": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_log": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_notify": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_notify_cancel": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_panes": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_placed": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_scroll": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_status": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/ui_toast": {"class": "ignored", "sources": ["source-330"], "note": "TUI toast; CyDo has no TUI"},
+    "system/vcs_state_changed": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/worker_shutting_down": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "tool_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo displays tool lifecycle from tool calls and results"},
+    "tool_use_summary": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo displays native tool calls individually"},
+    "transcript_mirror": {
+      "class": "partial",
+      "sources": ["observed", "source-330"],
+      "note": "Delivers journal rows without rereading the file",
+      "fields": {
+        "entries": {"class": "read", "sources": ["observed", "source-330"], "note": "Journal rows appended by the CLI"},
+        "filePath": {"class": "read", "sources": ["observed", "source-330"], "note": "Identifies the main or subagent journal"},
+        "type": {"class": "read", "sources": ["observed", "source-330"], "note": "Frame discriminator"}
+      }
+    },
+    "user": {"class": "translated", "sources": ["sdk", "observed", "source-330"], "note": "ClaudeCodeSession.LiveProbe and ClaudeUser translate user messages and tool results"}
+  },
+  "controlEnvelope": {
+    "success": {
+      "pending_elicitation_requests": {"class": "ignored", "sources": ["sdk"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "pending_permission_requests": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "pending_user_dialog_requests": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "request_id": {"class": "read", "sources": ["sdk", "observed"], "note": "Original request correlation ID"},
+      "response": {"class": "read", "sources": ["sdk", "observed"], "note": "Successful operation payload"},
+      "subtype": {"class": "read", "sources": ["sdk", "observed"], "note": "Success or failure discriminator"}
+    },
+    "error": {
+      "error": {"class": "read", "sources": ["sdk"], "note": "Failure message from the CLI"},
+      "pending_elicitation_requests": {"class": "ignored", "sources": ["sdk"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "pending_permission_requests": {"class": "ignored", "sources": ["sdk"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "pending_user_dialog_requests": {"class": "ignored", "sources": ["sdk"], "note": "Pending CLI prompt list for clients joining an initialized SDK session"},
+      "request_id": {"class": "read", "sources": ["sdk"], "note": "Original request correlation ID"},
+      "subtype": {"class": "read", "sources": ["sdk"], "note": "Success or failure discriminator"}
+    }
+  },
+  "control": {
+    "apply_flag_settings": {"class": "sent", "sources": ["sdk"], "note": "Updates Claude flags using the current session settings", "direction": "host_to_cli", "response": {}},
+    "background_tasks": {"class": "sent", "sources": ["sdk"], "note": "Moves currently running work into the background", "direction": "host_to_cli", "response": {
+      "backgrounded": {"class": "read", "sources": ["observed"], "note": "Whether the requested foreground tool call moved to the background"}
+    }},
+    "can_use_tool": {
+      "class": "handled",
+      "sources": ["sdk", "observed"],
+      "note": "Applies CyDo permission policy to a tool request",
+      "direction": "cli_to_host",
+      "request": {
+        "agent_id": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "blocked_path": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "classifier_approvable": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "decision_reason": {"class": "read", "sources": ["sdk"], "note": "Native permission rationale"},
+        "decision_reason_type": {"class": "read", "sources": ["sdk"], "note": "Kind of the native permission decision"},
+        "default_to_no": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "description": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "display_name": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "input": {"class": "read", "sources": ["sdk"], "note": "Arguments passed to the requested tool"},
+        "matched_ask_rule": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "mcp_server": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "permission_suggestions": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "requires_user_interaction": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "subtype": {"class": "read", "sources": ["sdk"], "note": "Permission request discriminator"},
+        "suppress_always_allow_rule": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "title": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "tool_name": {"class": "read", "sources": ["sdk"], "note": "Requested tool name"},
+        "tool_use_id": {"class": "read", "sources": ["sdk"], "note": "Tool call ID"}
+      },
+      "echo": {
+        "behavior": {"class": "ignored", "sources": ["observed"], "note": "Echoed host permission decision; CyDo uses the reply ID as acknowledgement"},
+        "message": {"class": "ignored", "sources": ["observed"], "note": "Echoed reason for the host denial; CyDo uses the reply ID as acknowledgement"},
+        "updatedInput": {"class": "ignored", "sources": ["observed"], "note": "Echoed tool input approved by the host; CyDo uses the reply ID as acknowledgement"}
+      }
+    },
+    "cancel_async_message": {"class": "sent", "sources": ["sdk"], "note": "Cancels a queued async message", "direction": "host_to_cli", "response": {
+      "cancelled": {"class": "read", "sources": ["observed"], "note": "Whether the queued message was withdrawn"}
+    }},
+    "elicitation": {"class": "unused", "sources": ["sdk"], "direction": "cli_to_host"},
+    "file_suggestions": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_binary_version": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_context_usage": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_hooks_listing": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_session_cost": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_settings": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_task_output": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_usage": {
+      "class": "sent",
+      "sources": ["sdk", "observed"],
+      "note": "Reads the current rate limit report",
+      "direction": "host_to_cli",
+      "response": {
+        "behaviors": {"class": "ignored", "sources": ["sdk", "observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "rate_limits": {"class": "read", "sources": ["sdk", "observed"], "note": "Rate limit windows and model utilization"},
+        "rate_limits_available": {"class": "read", "sources": ["sdk", "observed"], "note": "Whether this account exposes a rate limit report"},
+        "session": {"class": "ignored", "sources": ["sdk", "observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "subscription_type": {"class": "ignored", "sources": ["sdk", "observed"], "note": "CyDo leaves this reply metadata with the CLI"}
+      }
+    },
+    "hook_callback": {
+      "class": "handled",
+      "sources": ["sdk", "observed"],
+      "note": "Runs the registered host PreToolUse hook",
+      "direction": "cli_to_host",
+      "request": {
+        "callback_id": {"class": "read", "sources": ["sdk", "observed"], "note": "Registered host callback ID"},
+        "input": {"class": "read", "sources": ["sdk", "observed"], "note": "PreToolUse hook event payload"},
+        "subtype": {"class": "read", "sources": ["sdk", "observed"], "note": "Hook callback discriminator"},
+        "tool_use_id": {"class": "ignored", "sources": ["sdk", "observed"], "note": "CyDo permission and hook handling do not consume this request metadata"}
+      },
+      "echo": {
+        "hookSpecificOutput": {"class": "ignored", "sources": ["observed"], "note": "Echoed host PreToolUse policy ruling; CyDo uses the reply ID as acknowledgement"}
+      }
+    },
+    "initialize": {
+      "class": "sent",
+      "sources": ["sdk", "observed"],
+      "note": "Registers the host tool hook and acknowledges control startup",
+      "direction": "host_to_cli",
+      "response": {
+        "account": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "agents": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "analytics_disabled": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "available_output_styles": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "capabilities": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "claude_code_version": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "commands": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "current_permission_mode": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "fast_mode_disabled_reason": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "fast_mode_state": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "feedback_mode": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "hook_on_failure_supported": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "hooks_applied": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "hooks_when_unanswered_kept": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "ide_rc_auto_enable_gate": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "mcp_servers_applied": {"class": "ignored", "sources": ["sdk"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "models": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "other_hook_ask_outranks_host": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "output_style": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "pid": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "plugins_applied": {"class": "ignored", "sources": ["sdk"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "remote_control_auto_connect_default": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "remote_control_auto_enable": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "remote_control_auto_on_by_default": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "remote_control_available": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "sdk_mcp_manifests_parked": {"class": "ignored", "sources": ["sdk"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "session_state": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "user_output_styles_dir": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"}
+      }
+    },
+    "interrupt": {
+      "class": "sent",
+      "sources": ["sdk"],
+      "note": "Requests cancellation of the current turn without waiting for a response body",
+      "direction": "host_to_cli",
+      "response": {
+        "cancelled": {"class": "ignored", "sources": ["sdk"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "still_queued": {"class": "ignored", "sources": ["sdk"], "note": "CyDo leaves this reply metadata with the CLI"}
+      }
+    },
+    "list_models": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "list_permission_rules": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_call": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_message": {"class": "unused", "sources": ["sdk"], "note": "The SDK declaration says this carries messages in both directions for SDK-hosted MCP servers", "direction": "both"},
+    "mcp_read_resource": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_reconnect": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_set_servers": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_status": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_toggle": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "read_file": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "register_repo_root": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "reload_output_styles": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "reload_plugins": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "reload_skills": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "rename_session": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "request_user_dialog": {"class": "unused", "sources": ["sdk"], "direction": "cli_to_host"},
+    "rewind_conversation": {
+      "class": "sent",
+      "sources": ["observed"],
+      "note": "Probes native rewind support or rewinds a live transcript",
+      "direction": "host_to_cli",
+      "response": {
+        "error": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "precedingAssistantUuid": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "prefillText": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "reason": {"class": "read", "sources": ["observed"], "note": "Why Claude refused the requested rewind"},
+        "rewound": {"class": "read", "sources": ["observed"], "note": "Whether the CLI accepted the rewind"},
+        "targetMessageUuid": {"class": "read", "sources": ["observed"], "note": "Acknowledged target checked against CyDo’s request"}
+      }
+    },
+    "rewind_files": {
+      "class": "sent",
+      "sources": ["sdk", "observed"],
+      "note": "Requests file rewind or a dry-run preview",
+      "direction": "host_to_cli",
+      "response": {
+        "canRewind": {"class": "read", "sources": ["sdk", "observed"], "note": "Whether the target supports file rewind"},
+        "deletions": {"class": "read", "sources": ["sdk", "observed"], "note": "Lines removed by the original edits"},
+        "error": {"class": "ignored", "sources": ["sdk"], "note": "The driver uses canRewind to decide whether to offer a preview"},
+        "filesChanged": {"class": "read", "sources": ["sdk", "observed"], "note": "Files the rewind would change"},
+        "insertions": {"class": "read", "sources": ["sdk", "observed"], "note": "Lines inserted by the original edits"},
+        "skippedLinks": {"class": "ignored", "sources": ["sdk"], "note": "Reports link-safety refusals for real rewinds, whose body is discarded"}
+      }
+    },
+    "seed_read_state": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "set_color": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "set_has_subscribers": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "set_max_thinking_tokens": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "set_model": {"class": "sent", "sources": ["sdk"], "note": "Switches the active Claude model", "direction": "host_to_cli", "response": {
+      "model": {"class": "read", "sources": ["observed"], "note": "Model reported by the CLI after switching"}
+    }},
+    "set_permission_mode": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "stop_task": {"class": "sent", "sources": ["sdk"], "note": "Asks Claude Code to stop a native task", "direction": "host_to_cli", "response": {}},
+    "update_settings": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"}
+  },
+  "journal": {
+    "agent_metadata": {"class": "translated", "sources": ["observed"], "note": "Identifies native subagents during transcript mirror discovery"},
+    "assistant": {"class": "translated", "sources": ["observed"], "note": "Renders persisted assistant content and tool calls"},
+    "atis-latch": {"class": "ignored", "sources": ["observed"], "note": "Internal CLI latch state"},
+    "attachment": {"class": "translated", "sources": ["observed"], "note": "Parses context attachments and renders hook diagnostics"},
+    "cost-state": {"class": "translated", "sources": ["observed"], "note": "Restores accumulated usage without persisted result frames"},
+    "file-history-snapshot": {"class": "ignored", "sources": ["observed"], "note": "Claude Code owns the native file rewind snapshots"},
+    "last-prompt": {"class": "translated", "sources": ["observed"], "note": "Carries the active transcript leaf and the live rewind marker"},
+    "mode": {"class": "ignored", "sources": ["observed"], "note": "Native mode bookkeeping; CyDo owns task modes"},
+    "queue-operation": {"class": "translated", "sources": ["observed"], "note": "Attributes journal rows to queued and mid-turn prompts"},
+    "system": {"class": "translated", "sources": ["observed"], "note": "Dispatches persisted notices such as compaction and model fallback"},
+    "tools-used": {"class": "ignored", "sources": ["observed"], "note": "Native inventory of used tools"},
+    "user": {"class": "translated", "sources": ["observed"], "note": "Renders submitted user content and tool results"}
+  }
+}

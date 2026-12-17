@@ -127,7 +127,7 @@
           # official installer deploys.
           claude-code =
             let
-              version = "2.1.330";
+              version = "2.1.330"; # Follow docs/claude-cli-upgrades.md; bump claude-agent-sdk to the matching 0.3.<patch> together.
               claudeSrc = {
                 x86_64-linux = {
                   platform = "linux-x64";
@@ -145,6 +145,7 @@
                 url = "https://registry.npmjs.org/@anthropic-ai/claude-code-${claudeSrc.platform}/-/claude-code-${claudeSrc.platform}-${version}.tgz";
                 inherit (claudeSrc) hash;
               };
+              passthru.upstreamPlatform = claudeSrc.platform;
               nativeBuildInputs = [ final.patchelf ];
               # The Bun-compiled binary carries its JS bundle as trailer data
               # past the ELF image; stripping or autoPatchelf's section
@@ -158,6 +159,12 @@
                 runHook postInstall
               '';
             };
+          claude-agent-sdk =
+            let version = "0.3.330";
+            in (final.fetchzip {
+              url = "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-${version}.tgz";
+              hash = "sha256-u9hqlYvC9cWlRllnTq2LqgyrD3mg4ZlJepwkIxCufEM=";
+            }) // { inherit version; };
           agy-cli =
             let
               # Re-run the OAuth restart-gate probe (spike 64547) before bumping.
@@ -632,6 +639,26 @@
         let
           pkgs = pkgsFor system;
           nodejs = pkgs.nodejs_22;
+
+          claudeSdkExtractor = lib.fileset.toSource {
+            root = ./scripts/claude-inspect;
+            fileset = lib.fileset.unions [
+              ./scripts/claude-inspect/sdk-inventory.cjs
+              ./scripts/claude-inspect/sdk-inventory.test.cjs
+            ];
+          };
+          claudeSdkInventory = pkgs.runCommand "claude-sdk-inventory" {
+            nativeBuildInputs = [ nodejs ];
+            CYDO_TEST_TYPESCRIPT = "${pkgs.typescript}/lib/node_modules/typescript";
+          } ''
+            node --test ${claudeSdkExtractor}/sdk-inventory.test.cjs
+            mkdir "$out"
+            node ${claudeSdkExtractor}/sdk-inventory.cjs \
+              --typescript "$CYDO_TEST_TYPESCRIPT" --sdk ${pkgs.claude-agent-sdk} \
+              --binary ${pkgs.claude-code.src}/claude \
+              --platform ${pkgs.claude-code.upstreamPlatform} \
+              --claude-code-version ${pkgs.claude-code.version} > "$out/inventory.json"
+          '';
 
           # Codex CLI — pre-built static binary from npm
           codexVersion = "0.171.0";
@@ -1236,6 +1263,7 @@
           };
         in
         {
+          claude-sdk-inventory = claudeSdkInventory;
           inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen reference-parity codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           pi-cli = pkgs.callPackage ./nix/pi.nix {};
           opencode-cli = pkgs.opencode-cli;
@@ -1333,6 +1361,7 @@
         let
           cellSupport = [
             ./tests/claude-capture-wrapper.sh
+            ./tests/data/claude-protocol-review.json
             ./tests/defs/task-types.yaml
             ./tests/extra-fields-inject.mjs
             ./tests/extra-fields-wrapper.sh
@@ -2022,8 +2051,13 @@
 
           nodeFiles = builtins.filter (file: kinds.${testFileKind file}.runner == "node") testFiles;
           harnessSrc = lib.fileset.toSource {
-            root = ./tests;
-            fileset = lib.fileset.unions ([ ./tests/lib ./tests/harness ]
+            root = ./.;
+            fileset = lib.fileset.unions ([
+              ./tests/lib
+              ./tests/harness
+              ./tests/data/claude-protocol-review.json
+              ./scripts/claude-inspect/inventory.mjs
+            ]
               ++ lib.optional (builtins.pathExists ./tests/backend) ./tests/backend);
           };
 
@@ -2035,7 +2069,7 @@
             postPatch = ''
               mkdir -p workspace/web
               ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
-              cp -r ${harnessSrc} workspace/tests
+              cp -r ${harnessSrc}/{tests,scripts} workspace/
               chmod -R u+w workspace/tests
             '';
           };
@@ -2346,6 +2380,18 @@
             touch "$out"
           '';
 
+          claude-inspect = pkgs.runCommand "cydo-claude-inspect-check" {
+            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            CYDO_TEST_TYPESCRIPT = "${pkgs.typescript}/lib/node_modules/typescript";
+            src = lib.fileset.toSource {
+              root = ./scripts/claude-inspect;
+              fileset = ./scripts/claude-inspect;
+            };
+          } ''
+            node --test "$src"/*.test.*
+            touch "$out"
+          '';
+
           unittests = let
             nixForUnitTests = pkgs.nixVersions.latest;
             nixFixtureClosure = pkgs.closureInfo { rootPaths = [ pkgs.hello ]; };
@@ -2356,6 +2402,7 @@
               fileset = lib.fileset.unions [
                 backendFiles
                 ./defs
+                ./tests/data/claude-protocol-review.json
                 ./tests/data/claude-repeated-user-uuid.ldjson
                 ./tests/data/claude-virtual
                 ./tests/data/codex-child
@@ -2382,6 +2429,7 @@
 
             CYDO_TEST_EXTERNAL = "1";
             CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
+            CYDO_TEST_CLAUDE_SDK_INVENTORY = "${self.packages.${system}.claude-sdk-inventory}/inventory.json";
             CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";
             CYDO_TEST_NIX_STORE_FIXTURE = "${pkgs.hello}";
 
@@ -2484,7 +2532,7 @@
             nativeBuildInputs = [ pkgs.git pkgs.nixVersions.latest ];
             buildPhase = ''
               node_modules/.bin/tsc --noEmit -p tsconfig.tests.json
-              node_modules/.bin/tsc --noEmit -p workspace/tests/lib/tsconfig.json
+              node_modules/.bin/tsc --allowJs --noEmit -p workspace/tests/lib/tsconfig.json
               node ${./docs/tools/e2e-browser-fidelity-self-test.cjs} \
                 ${./docs/tools/e2e-browser-fidelity.cjs} "$PWD/node_modules/typescript"
             '';

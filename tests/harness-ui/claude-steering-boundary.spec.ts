@@ -14,7 +14,7 @@ import {
   historyPathForTask,
   readHistoryFile,
 } from "./fixtures";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -35,36 +35,26 @@ function lines(path: string): string[] {
   }
 }
 
-function completeCaptureLines(name: string): string[] {
-  try {
-    const capture = readFileSync(join(captureDir, name), "utf8");
-    const lastNewline = capture.lastIndexOf("\n");
-    if (lastNewline < 0) return [];
-    return capture
-      .slice(0, lastNewline + 1)
+function captureRecords(stream: "stdin" | "stdout", finished = false): any[] {
+  return readdirSync(captureDir).sort().flatMap((pid) => {
+    const path = join(captureDir, pid, stream + ".ndjson");
+    if (!finished && !existsSync(path)) return [];
+    const bytes = readFileSync(path);
+    // Live assertions read a snapshot while tee may be writing the next line.
+    // The final read checks that tail after both writers have finished.
+    const end = bytes.lastIndexOf(10) + 1;
+    if (finished && end !== bytes.length)
+      throw new Error(`Unterminated capture record in ${path}`);
+    const lines = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(bytes.subarray(0, end))
       .split("\n")
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-function capturedInputLines(): any[] {
-  return completeCaptureLines("stdin.ndjson").map((line) => JSON.parse(line));
-}
-
-// Claude stdout is a mixed stream; retain only JSON object records while
-// ignoring native text and JSON arrays emitted alongside stream-json events.
-function capturedStdoutRecords(): any[] {
-  return completeCaptureLines("stdout.ndjson").flatMap((line) => {
-    try {
+      .slice(0, -1);
+    return lines.map((line, index) => {
       const record = JSON.parse(line);
-      return record && typeof record === "object" && !Array.isArray(record)
-        ? [record]
-        : [];
-    } catch {
-      return [];
-    }
+      if (!record || typeof record !== "object" || Array.isArray(record))
+        throw new Error(`Expected JSON object in ${path} at line ${index + 1}`);
+      return record;
+    });
   });
 }
 
@@ -96,7 +86,7 @@ function eventHasText(event: any, text: string) {
 test(
   "Claude queue boundaries withhold live actions and retain offline undo",
   { tag: "@claude-only" },
-  async ({ page, agentType }) => {
+  async ({ page, agentType, backend }) => {
     const marker = "PROVISIONAL_QUEUE_BOUNDARY";
     const prompt = `Please reply with "${marker}"`;
     const frames: any[] = [];
@@ -115,10 +105,10 @@ test(
     await expect
       .poll(
         () =>
-          capturedInputLines().filter((line) => line.type === "user").length,
+          captureRecords("stdin").filter((line) => line.type === "user").length,
       )
       .toBeGreaterThan(0);
-    const baselineInput = capturedInputLines().find(
+    const baselineInput = captureRecords("stdin").find(
       (line) => line.type === "user",
     );
     expect(baselineInput?.uuid).toBeTruthy();
@@ -127,7 +117,7 @@ test(
     await expect
       .poll(
         () =>
-          capturedStdoutRecords().filter(
+          captureRecords("stdout").filter(
             (line) =>
               line.type === "user" &&
               line.isReplay &&
@@ -172,7 +162,7 @@ test(
     await expect(assistantText(page, "steering-resumed")).toBeVisible({
       timeout: responseTimeout(agentType),
     });
-    const resumedInput = capturedInputLines().find(
+    const resumedInput = captureRecords("stdin").find(
       (line) =>
         line.type === "user" &&
         line.message?.content === 'Please reply with "steering-resumed"',
@@ -182,7 +172,7 @@ test(
     await expect
       .poll(
         () =>
-          capturedStdoutRecords().filter(
+          captureRecords("stdout").filter(
             (line) =>
               line.type === "user" &&
               line.isReplay &&
@@ -251,7 +241,7 @@ test(
         ),
       )
       .toBe(true);
-    const capturedInputs = capturedInputLines().filter(
+    const capturedInputs = captureRecords("stdin").filter(
       (line) => line.type === "user",
     );
     const queuedInput = capturedInputs.at(-1);
@@ -265,7 +255,7 @@ test(
     ).toBe(true);
     await expect
       .poll(() =>
-        capturedStdoutRecords().some(
+        captureRecords("stdout").some(
           (line) =>
             line.type === "user" &&
             line.isReplay &&
@@ -371,5 +361,16 @@ test(
     expect(lines(historyPath).some((line) => line.includes(marker))).toBe(
       false,
     );
+    await backend.stop();
+    const processes = readdirSync(captureDir);
+    await expect.poll(() =>
+      processes.every((pid) =>
+        ["stdin", "stdout"].every((stream) =>
+          existsSync(join(captureDir, pid, stream + ".done")),
+        ),
+      ),
+    ).toBe(true);
+    captureRecords("stdin", true);
+    captureRecords("stdout", true);
   },
 );

@@ -9,6 +9,14 @@ import { historyPathForTask, lookupTaskSession } from "../lib/history";
 harnessTest(
   "viewing a finished Claude subagent keeps its activity time",
   {
+    claudeProtocol: {
+      expect: [
+        "transcript_mirror",
+        "journal/agent_metadata",
+        "system/task_started",
+        "system/task_notification",
+      ],
+    },
     only: ["claude"],
     because: "Creates a virtual task through Claude's native subagent tool.",
   },

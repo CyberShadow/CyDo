@@ -374,7 +374,11 @@ async function expectFullReplay(
 
 harnessTest(
   "replays stale checkpoints after a backend restart",
-  {},
+  {
+    claudeProtocol: {
+      expect: ["transcript_mirror", "journal/user", "journal/assistant"],
+    },
+  },
   async ({ client, agentType, backend }) => {
     const tid = await seed(client, agentType);
     const old = client.tasks.get(tid)!.historyCheckpoint!;
@@ -781,7 +785,17 @@ harnessTest(
 // Claude provides two successive native peer rewinds.
 harnessTest(
   "restores headless history after two peer reloads and a request error",
-  { only: ["claude"], because: "Uses Claude peer conversation undo." },
+  {
+    only: ["claude"],
+    because: "Uses Claude peer conversation undo.",
+    claudeProtocol: {
+      expect: [
+        "transcript_mirror",
+        "stdin/control_request/rewind_conversation",
+        "control_response/rewind_conversation",
+      ],
+    },
+  },
   async ({ client, agentType }) => {
     const [kept, middle, last] = [
       "DOUBLE_RELOAD_KEEP",

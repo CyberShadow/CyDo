@@ -643,6 +643,14 @@ harnessTest(
 harnessTest(
   "task waiting for a background command is nudged after restart",
   {
+    claudeProtocol: {
+      expect: [
+        "control_request/hook_callback",
+        "system/task_started",
+        "system/task_notification",
+        "system/background_tasks_changed",
+      ],
+    },
     only: ["claude"],
     because: "Exercises Claude background_tasks_changed and its restart nudge",
   },

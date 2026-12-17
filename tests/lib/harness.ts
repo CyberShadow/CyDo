@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  checkProtocol,
+  observeProtocol,
+  readCaptures,
+} from "../../scripts/claude-inspect/inventory.mjs";
+import claudeReview from "../data/claude-protocol-review.json";
 import { configureTreeSitterAssets } from "../../web/src/lib/treeSitterRuntime";
 import { HarnessClient } from "../../web/src/headless/client";
 import { closeSnapshots } from "../../web/src/headless/snapshot";
@@ -16,6 +23,7 @@ type Options = {
   backendLogPath?: string;
   backendReadiness?: { path: "/_/ws"; connection: "close" };
   allowUnknownAgentData?: boolean;
+  claudeProtocol?: { expect: string[] };
 } & (
   | { only?: never; except?: never; because?: never }
   | { only: AgentRestriction; except?: never; because: string }
@@ -137,8 +145,19 @@ export async function runHarness(file: string) {
     );
     closeClient?.();
   }, timeoutMs);
+  const claudeProtocol =
+    agentType === "claude" ? options.claudeProtocol : undefined;
+  const captureDir =
+    claudeProtocol && mkdtempSync(join(tmpdir(), "cydo-claude-protocol-"));
   const client = await withBackend(
-    options.backendEnv ?? {},
+    {
+      ...options.backendEnv,
+      ...(captureDir && {
+        CYDO_CLAUDE_BIN: resolve("claude-capture-wrapper.sh"),
+        CYDO_REAL_CLAUDE_BIN: process.env.CYDO_CLAUDE_BIN ?? "claude",
+        CYDO_CAPTURE_DIR: captureDir,
+      }),
+    },
     async (backend) => {
       const connection = new HarnessClient();
       closeClient = () => {
@@ -165,6 +184,22 @@ export async function runHarness(file: string) {
   ).finally(() => {
     clearTimeout(timer);
   });
+  if (claudeProtocol && captureDir) {
+    const inventory = observeProtocol(await readCaptures(captureDir));
+    const problems = checkProtocol(
+      claudeReview,
+      inventory,
+      claudeProtocol.expect,
+    );
+    rmSync(captureDir, { recursive: true });
+    assert.equal(
+      problems.length,
+      0,
+      `Claude protocol review (docs/claude-cli-upgrades.md):\n${problems.join(
+        "\n",
+      )}`
+    );
+  }
   if (!options.allowUnknownAgentData) {
     const problems = client.unknownAgentData();
     assert.equal(

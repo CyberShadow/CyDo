@@ -725,6 +725,9 @@ async function waitForSuccessfulTurn(
 harnessTest(
   "usage model follows Claude's overload fallback for the turn, then the next turn's model",
   {
+    claudeProtocol: {
+      expect: ["system/api_retry", "system/model_fallback"],
+    },
     only: ["claude"],
     because: "Exercises Claude's configured turn-scoped overload fallback",
     cydoConfig: `${claudeConfig}    model_aliases: {large: opus, medium: opus, small: opus}

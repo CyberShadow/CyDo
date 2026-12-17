@@ -19,28 +19,40 @@ async function finishTurn(client: HarnessClient, tid: number) {
   );
 }
 
-harnessTest("basic message and response", {}, async ({ client, agentType }) => {
-  const tid = await client.createTask(agentType, 'Please reply with "OK"');
-  const view = taskView(client, tid);
-  // master basic-flow.spec.ts:49
-  await expect(view.locator(".message.user-message")).toBeVisible();
-  // strengthen: S2 master basic-flow.spec.ts:49 (submitted prompt)
-  await expect(
-    view.locator(`${view.pane} .message.user-message`, {
-      hasText: 'Please reply with "OK"',
-    }),
-  ).toBeVisible();
-  // master basic-flow.spec.ts:51
-  await expect(lastAssistantText(view, "OK")).toBeVisible();
-  // master basic-flow.spec.ts:54
-  await expect(view.locator(".task-bar:visible .task-bar-agent")).toHaveText(
-    agentType,
-  );
-  await finishTurn(client, tid);
-  assert.ok(
-    client.tasks.get(tid)?.messages.some((message) => message.type === "user"),
-  );
-});
+harnessTest(
+  "basic message and response",
+  {
+    claudeProtocol: {
+      expect: [
+        "result/success",
+        "control_response/initialize",
+        "control_response/rewind_conversation",
+      ],
+    },
+  },
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(agentType, 'Please reply with "OK"');
+    const view = taskView(client, tid);
+    // master basic-flow.spec.ts:49
+    await expect(view.locator(".message.user-message")).toBeVisible();
+    // strengthen: S2 master basic-flow.spec.ts:49 (submitted prompt)
+    await expect(
+      view.locator(`${view.pane} .message.user-message`, {
+        hasText: 'Please reply with "OK"',
+      }),
+    ).toBeVisible();
+    // master basic-flow.spec.ts:51
+    await expect(lastAssistantText(view, "OK")).toBeVisible();
+    // master basic-flow.spec.ts:54
+    await expect(view.locator(".task-bar:visible .task-bar-agent")).toHaveText(
+      agentType,
+    );
+    await finishTurn(client, tid);
+    assert.ok(
+      client.tasks.get(tid)?.messages.some((message) => message.type === "user"),
+    );
+  },
+);
 
 harnessTest("tool call flow", {}, async ({ client, agentType }) => {
   const tid = await client.createTask(

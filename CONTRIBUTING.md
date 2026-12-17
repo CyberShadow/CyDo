@@ -55,7 +55,7 @@ environment inputs set them through `ScopedEnv` or `sandbox.env`.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
-`typecheck`, `layering`, `lint`, `lint-css`, `format`,
+`typecheck`, `layering`, `claude-inspect`, `lint`, `lint-css`, `format`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
 `release-notes`, `release-smoke`, `release-build`, `service-unit`, `gai-recorder`,
 `vm-agent-scopes` and `vm-memory-limits`. Run the VM checks with
@@ -201,6 +201,7 @@ Playwright e2e specs live in `tests/harness-ui/`, `tests/ui/`, and
 ## Architecture
 
 To operate the running CyDo server from a task (sign in, list/drive tasks), see `docs/operating-cydo.md`.
+To update the Claude Code pin and review its protocol, see `docs/claude-cli-upgrades.md`.
 Design within the [operating assumptions](docs/assumptions.md). Cases they exclude are out of scope. Fail fast where cheap and add no recovery machinery for them.
 
 CyDo wraps Claude Code CLI (`claude --input-format stream-json --output-format stream-json`) and other agentic coding software (Codex, Copilot) in a web UI with WebSocket-based real-time streaming, multi-session management, and SQLite persistence.
