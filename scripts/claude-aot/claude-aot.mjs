@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { behaviourCommand } from "./behaviour.mjs";
 import { diffCommand } from "./diff.mjs";
 import { layoutsCommand } from "./lib/image.mjs";
 import { fetchCommand, infoCommand, stringsCommand } from "./lib/strings.mjs";
@@ -36,6 +37,22 @@ const commands = new Map([
         "all-strings": { type: "boolean" },
       },
       run: diffCommand,
+    },
+  ],
+  [
+    "behaviour",
+    {
+      usage:
+        "<old> <new> [--scenario S]… [--repeat N] [--no-netns] [--verbose|-v] [--out FILE]",
+      count: 2,
+      options: {
+        scenario: { type: "string", multiple: true },
+        repeat: { type: "string" },
+        "no-netns": { type: "boolean" },
+        verbose: { type: "boolean", short: "v" },
+        out: { type: "string" },
+      },
+      run: behaviourCommand,
     },
   ],
 ]);

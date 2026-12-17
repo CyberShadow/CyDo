@@ -137,3 +137,77 @@ Run the SDK inventory fixtures manually with
 
 Use `--no-sdk` when an SDK is unavailable or when comparing local binaries.
 Use `--out FILE` to save the Markdown report. By default it goes to stdout.
+
+## Behaviour diff
+
+Run `behaviour` after the static diff to compare two CLI builds against the
+repository's mock API. Version arguments use the verified CLI cache and do
+not require the SDK. Local path arguments are labelled `unverified local file`.
+
+```sh
+node scripts/claude-aot/claude-aot.mjs behaviour 2.1.348 2.1.351 --out behaviour.md
+node scripts/claude-aot/claude-aot.mjs behaviour 2.1.348 2.1.351 --scenario mcp -v
+```
+
+By default, the runner uses Bubblewrap to give the mock and CLI a shared
+loopback-only network namespace. It gives each process a PID namespace so
+ending a run also stops descendants that created a separate process group.
+Use `--no-netns` to opt out when Bubblewrap or namespaces are unavailable.
+That mode stops the mock and CLI process groups. A detached Bash process
+that Claude starts in its own session can outlive a deadline in that mode.
+The deadline still reports promptly if a descendant holds an output pipe.
+`--verbose` (or `-v`) logs the first CLI's network namespace and the caller's
+namespace to stderr. Each run gets a fresh mock, home, config directory,
+temporary directory and project, and the runner removes the scratch
+directories after recording their journal data. The runner supplies a
+fixture API key and a minimal environment.
+
+The default is four repeats per build. Each scenario alternates old and new
+builds so both are sampled throughout the run. Use `--repeat N` to change
+the number of repeats, and repeat `--scenario` to select from the five scenarios.
+
+- `plain` checks the reply marker.
+- `bash` checks the tool result marker and successful completion.
+- `detached` waits for the completed task notification and two successful results.
+- `mcp` checks the permission round trip, fixture marker and successful completion.
+- `controls` checks successful initialize and binary-version responses and an
+  error for an unsupported request. A controls-only probe receives those
+  responses and exits cleanly without creating a journal because it sends no
+  user prompt. The controls scenario therefore requires an empty journal
+  surface, and the four prompt scenarios require journal rows.
+
+The report compares the ordered stream and journal separately. Aligned rows
+show added or removed keys and projected values such as discriminators,
+array lengths and capability set members. The comparison matches unchanged
+rows first, then pairs changed rows with the most similar rows of the same
+kind between those matches.
+
+The projection walks only containers listed in `projection.mjs` under
+`walked`. Other containers contribute only their keys. Only declared UUID
+and session fields become links, with relative references to their defining
+rows. An **Unclassified containers** list shows paths that the schema has
+yet to classify. Add those paths to `walked` or `opaque`, then run
+`node --test scripts/claude-aot/behaviour.test.mjs` after capturing
+`behaviour` runs for 2.1.330, 2.1.348 and 2.1.351.
+
+A run failure, including a missing marker or a 30-second deadline, is listed
+under its scenario and suppresses that scenario's diff. Any run failure
+makes the command exit 1.
+
+When a signature's count or order differs across repeats, the report lists
+its count in each run and excludes it from both ordered comparisons. A
+signature present in every repeat of one version and absent in the other
+still appears in the headline, marked `order unstable`. In the 2.1.348
+Bash scenario, a final assistant row sometimes came
+before the last-prompt, atis-latch and api-request-route bookkeeping rows
+and sometimes after them. The unstable rows show that scheduling difference
+even when the headline is empty. There is still a small chance that repeats
+agree within each build but sample different scheduling variants across
+builds, producing a false headline change. Rerun the comparison or raise
+`--repeat` to see whether it recurs.
+
+Use `--out FILE` to save the projected Markdown report. By default it goes
+to stdout. The report gives the run directory relative to the cache as
+`<cache>/runs/<utc>-<old>-<new>/`. Raw captures there are private and include
+unprojected stream, journal and process data. Share the Markdown report
+when comparing builds.
