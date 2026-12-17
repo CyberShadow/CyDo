@@ -272,7 +272,8 @@ unittest
 @("Claude reports malformed attachment records as unrecognized")
 unittest
 {
-	import std.exception : assertThrown;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+	import std.exception : assertThrown, collectException;
 
 	enum base = `"type":"attachment","uuid":"bad","timestamp":"` ~ timestamp ~ `"`;
 	foreach (raw; [
@@ -281,7 +282,6 @@ unittest
 		"{" ~ base ~ `,"parentUuid":42,"attachment":{"type":"date"}}`,
 		"{" ~ base ~ `,"subtype":null,"attachment":{"type":"date"}}`,
 		"{" ~ base ~ `,"isSidechain":null,"attachment":{"type":"date"}}`,
-		"{" ~ base ~ `,"isMeta":[],"attachment":{"type":"date"}}`,
 		`{"type":"attachment","uuid":null,"timestamp":"` ~ timestamp ~ `","attachment":{"type":"date"}}`,
 		`{"type":"attachment","uuid":"bad","timestamp":null,"attachment":{"type":"date"}}`,
 		attachment("bad", "first", `{"type":"queued_command","source_uuid":null}`),
@@ -302,6 +302,17 @@ unittest
 		parsed = ClaudeCodeAgent.parseHistoryRow(raw);
 		assert(chain.translate(raw, parsed, 2) == batch, raw);
 	}
+	enum undecodable = "{" ~ base ~ `,"isMeta":[],"attachment":{"type":"date"}}`;
+	auto error = collectException!ClaudeHistoryError(replay([prompt("first", ""), undecodable]));
+	assert(error !is null && error.field == "isMeta" && error.physicalLine == 2);
+	ClaudeContextChains live;
+	auto first = prompt("first", "");
+	auto firstRow = ClaudeCodeAgent.parseHistoryRow(first);
+	live.observe(first, firstRow, 1);
+	auto undecodableRow = ClaudeCodeAgent.parseHistoryRow(undecodable);
+	auto diagnostic = chainEvents(live.translate(undecodable, undecodableRow, 2));
+	assert(diagnostic.length == 1 && bodies(diagnostic, "agent/unrecognized").length == 1);
+
 	foreach (raw; [
 		"{" ~ base ~ `,"attachment":[]}`,
 		"{" ~ base ~ `,"attachment":{"type":42}}`,
@@ -527,6 +538,10 @@ unittest
 @("Claude ownerless rows leave the startup and post-compaction setup epochs open")
 unittest
 {
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+	import std.exception : collectException;
+
+
 	enum brokenPrompt = `{"type":"user","uuid":"broken","pending":[],"message":{"content":"not displayed"}}`;
 	enum numericReply = `{"type":"assistant","uuid":"broken","message":{"id":42,"content":[{"type":"text","text":"still displayed"}]}}`;
 	enum boundary = `{"type":"system","subtype":"compact_boundary","uuid":"boundary"}`;
@@ -544,13 +559,15 @@ unittest
 			auto startup = attachment("startup", "", `{"type":"date"}`);
 			auto next = prompt("next", "");
 			auto rows = (compacted ? [boundary] : []) ~ [startup, hidden, next];
-			auto batches = replay(rows);
+			auto displayRows = rows;
 			if (hidden == numericReply)
 			{
-				auto index = rows.length - 2;
-				assert(batches[index].length == 0);
-				assert(!bodies(batches[index + 1], "turn/stop").length);
+				auto error = collectException!ClaudeHistoryError(replay(rows));
+				assert(error !is null && error.field == "message.id" && error.physicalLine == rows.length - 1);
+				displayRows = rows.dup;
+				displayRows[$ - 2] = `{"type":"progress"}`;
 			}
+			auto batches = replay(displayRows);
 			auto anchor = compacted ? "boundary" : "next";
 			auto records = bodies(batches[rows.length - 1], "agent/context");
 			assert(records.length == 1 && field(records[0], "setup_anchor") == anchor,
@@ -589,9 +606,13 @@ unittest
 @("Claude rejects malformed owner rows atomically on replay and live")
 unittest
 {
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+	import std.exception : collectException;
+
+	enum undecodable = `{"type":"assistant","uuid":"hidden","parentUuid":"first","message":{"id":{},"content":[{"type":"text","text":"hidden"}]}}`;
 	foreach (raw; [
 		`{"type":"assistant","uuid":"hidden","parentUuid":"first","message":{"id":"missing","content":[{"type":{}}]}}`,
-		`{"type":"assistant","uuid":"hidden","parentUuid":"first","message":{"id":{},"content":[{"type":"text","text":"hidden"}]}}`,
+		undecodable,
 		`{"type":"system","subtype":"compact_boundary","uuid":"hidden","parentUuid":"first","compact_metadata":{"pre_tokens":"bad"}}`,
 		`{"type":"user","uuid":"hidden","parentUuid":"first","message":{"content":[{"type":"tool_result","tool_use_id":null}]}}`,
 		`{"type":"user","uuid":"hidden","parentUuid":"first","message":{"content":[{"type":"tool_result","tool_use_id":42}]}}`,
@@ -600,7 +621,15 @@ unittest
 	{
 		auto child = attachment("child", "hidden", `{"type":"date"}`);
 		auto rows = [prompt("first", ""), raw, child, prompt("next", "")];
-		auto batches = replay(rows);
+		auto displayRows = rows;
+		if (raw == undecodable)
+		{
+			auto error = collectException!ClaudeHistoryError(replay(rows));
+			assert(error !is null && error.field == "message.id" && error.physicalLine == 2);
+			displayRows = rows.dup;
+			displayRows[1] = `{"type":"progress"}`;
+		}
+		auto batches = replay(displayRows);
 		assert(chainEvents(batches[1]).length == 0, raw);
 		assert(bodies(batches[2], "agent/context").length == 0, raw);
 		expectRecord(batches[3], child, "message", "next");
@@ -660,7 +689,7 @@ unittest
 {
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import std.datetime.stopwatch : StopWatch, AutoStart;
-	import std.exception : assertThrown, enforce;
+	import std.exception : assertThrown, collectException, enforce;
 	import std.digest.sha : SHA256;
 	import std.digest : toHexString, LetterCase;
 	import std.array : join;
@@ -712,27 +741,25 @@ unittest
 		["queue", `"type":"queue-operation","operation":"enqueue"`],
 	];
 
-	// SHA-256 of the matrix rows and their ordered display payloads, captured
-	// with strict JSON scalar kinds and scalar stdout rows updated to command
-	// output. Base replay skips detached
-	// sidechains and asserts on an assistant without an ID, so neither displays.
+	// SHA-256 of the display payloads on 94ec016a1 with the undecodable
+	// classification cases excluded. Context events are excluded below.
 	auto baseDisplays = [
-		"attachment": "7a27475529556b4d0c2deea23b740ab5b55a126651c9003b5946fef2e59b3c8c",
-		"rendered": "ea299293e18407f9a1d00597d03aedff409a7ea801b2bd6d1fc517d3d6915436",
-		"queued": "a9bfbf54fca921f288273711e4e4224605f27adc8f29cd20ba6835cc86e16be7",
-		"hook": "ef847d07438082ed9cf05c79bfc50a8d3e626b198f1cf88faf58c5f8640cce16",
-		"string-prompt": "8dd8581fae634d9431b6eace6eaf966e9477a5c7493e43f587013272a61531e7",
-		"array-prompt": "95d067f7a2f006163f6c4aa2aca1d538b8978cce1a0935cf51d0671cbce61b1e",
-		"tool-result": "03e245476a2689f904a68e04c4f70a8e7aa7ed792aebb63701faf02e08805063",
-		"meta": "5d377b6876a1b2c32b944d4d415c66397a5851e1bb4d45f83c2e90bf2c42289e",
-		"summary": "37000b699baddea45240231d6a003d60f185a872ebbc91ada5e97b9ffd82e367",
-		"stdout": "77dd2dc2e5676986c1d42fd2914b1f07bc9777f167df872b10a716195c10e75a",
-		"assistant": "97cf74201cc8a1bb0b358fd1d655dd78ab007c57356ab569083e068f0f7b150b",
-		"tool-use": "be85f46173b965e7af70d899fc05d84013a71a2ebc9a67b7fac77525f3843dcf",
-		"boundary": "6d2073cb2d1592bfff2ee37e987a836bb5efb721cbe6b62fe7f96d6492782175",
-		"informational": "cdf2633c45e392b859d3eb67f22bec52b9f6f4fdcd369f6944a034192d0e7eb4",
-		"local-command": "93431e3881ee5aabb6a69675206dd828dbf23047691b64ae2949ba978831ec0d",
-		"queue": "daeb2f92e1e1661f8f9b83af9980b8bd6b3b16a3b0da2e7b3cd5cdfe789f970e",
+		"attachment": "ed986130399acfb282993eb256dac52178340d27c7f5b1450967989b61b5a238",
+		"rendered": "d8b9fe88c66aed597cceb1661d12defa927ded8603b4199781d3adedd103d403",
+		"queued": "f1e0efd18ea5088ec77e400f5f3facc01613c6bf46194ede27178d5df13a07b2",
+		"hook": "d6def53dcf68637171f389de6caf5f8fa9c8cea626aafb02f6651e2184012e5c",
+		"string-prompt": "e37e73425b90607e256ee73c60dfc8937908dadfad56f3cfa2e8003dbdf9562e",
+		"array-prompt": "7ef7ba78870bcc9957af687d2c3b697ec089c7de1db65d78c7d5b68a297a6926",
+		"tool-result": "aae7acdc87334d446c94bb413989556edf4526476d7aab46dd67d7d91dafcded",
+		"meta": "85d3fec99ad3e082a101ad9bdd860353842624284c7b8d297474e71b8827ad63",
+		"summary": "c2d9e8f05decf541dfcbde7dc6ddfb67c2cec48df15cae55cafafbc27d027062",
+		"stdout": "b0b6fa5023f7135c32075391455d8b95b53bc73acedc48c2a5e57fdbd924a80c",
+		"assistant": "336c9431ae5ef6e83c39b5770d1533747a7b93cdb122bb55c2c633f9b36955a2",
+		"tool-use": "6c5f41c1b48ce11caccb009151550e5b1eaf26d0fe3e0c7c2aeefce66417ee3a",
+		"boundary": "4d90c957497eb3ac0f6893ea31a13577e5b6fa6fc020d8b8091571d0f73ea770",
+		"informational": "f1c3347ba6072d66b1f53fdee55084bf340f2ac1a55d17225d98804cef87a3e0",
+		"local-command": "76bb810b4dc2f208c4ed8edc38357f56086109addd267eb5a846afcf05dc3ca6",
+		"queue": "67b5ee024607b12083b0e01b8eb760af2fd96347d3666ab63f1363800056a646",
 	];
 
 	size_t cases, failures;
@@ -795,6 +822,13 @@ unittest
 
 		++cases;
 		rows[2] = row.toString();
+		auto subjectRow = ClaudeCodeAgent.parseHistoryRow(rows[2]);
+		if (subjectRow.classificationError.length)
+		{
+			auto error = collectException!ClaudeHistoryError(replay(rows));
+			assert(error !is null && error.field == subjectRow.classificationErrorField, rows[2]);
+			continue;
+		}
 		auto hash = &displays[subject[0]];
 		hash.put(cast(const(ubyte)[]) rows[2]);
 		scope (exit) hash.put(cast(const(ubyte)[]) "\n");
@@ -957,44 +991,30 @@ unittest
 	}
 }
 
-@("Claude boundary decode errors retain display but never register a context owner")
+@("Claude replay rejects boundary decode errors")
 unittest
 {
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+
 	foreach (subject; [prompt("subject", ""), reply])
 	{
 		auto row = parseJSON(subject);
-		row["uuid"] = "subject";
 		row["apiBlockIndex"] = parseJSON("{}");
-		auto raw = row.toString();
-		auto parsed = ClaudeCodeAgent.parseHistoryRow(raw);
-		assert(parsed.kind == ClaudeCodeAgent.HistoryRowKind.inside, raw);
-		auto child = attachment("child", "subject", `{"type":"date"}`);
-		auto rows = [raw, child, prompt("next", "")];
-		auto batches = replay(rows);
-		assert(bodies(batches[0], "item/started").length == 1, raw);
-		assert(chainEvents(batches[0]).length == 0, raw);
-		assert(chainEvents(batches[1]).length == 0, raw);
-		expectRecord(batches[2], child, "message", "next", "next");
-		ClaudeContextChains chain;
-		foreach (i, line; rows)
-		{
-			auto liveRow = ClaudeCodeAgent.parseHistoryRow(line);
-			auto live = chain.translate(line, liveRow, cast(int) i + 1);
-			assert(chainEvents(live) == chainEvents(batches[i]), line);
-		}
+		auto error = collectException!ClaudeHistoryError(replay([row.toString()]));
+		assert(error !is null && error.field == "apiBlockIndex" && error.physicalLine == 1);
 	}
 }
 
-@("Claude rejects numeric assistant and tool identities without losing following context")
+@("Claude replay rejects numeric assistant and tool identities")
 unittest
 {
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+
 	enum raw = `{"type":"assistant","uuid":"reply","message":{"id":42,"content":[{"type":"tool_use","id":73,"name":"Bash","input":{}}]}}`;
-	auto child = attachment("child", "reply", `{"type":"date"}`);
-	auto batches = replay([raw, child, prompt("next", "")]);
-	assert(batches[0].length == 0);
-	assert(!bodies(batches[2], "turn/stop").length);
-	assert(!chainEvents(batches[1]).length);
-	expectRecord(batches[2], child, "message", "next", "next");
+	auto error = collectException!ClaudeHistoryError(replay([raw]));
+	assert(error !is null && error.field == "message.id" && error.physicalLine == 1);
 }
 
 @("Claude preserves the assistant timestamp display diagnostic without grouping a reply")

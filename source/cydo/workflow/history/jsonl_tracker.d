@@ -3160,6 +3160,23 @@ unittest
 	]);
 }
 
+@("Claude live ingest rejects undecodable classification fields")
+unittest
+{
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent);
+	string[] diagnostics;
+	tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+	startTestClaudeFeed(tracker, 1);
+	tracker.ingestMirrorRows(1, [
+		`{"type":"assistant","uuid":"block","apiBlockIndex":0,"joinedApiReply":"t","message":{"id":"reply","content":[{"type":"text","text":"reply"}]}}`]);
+	assert(diagnostics == ["Claude history row has an undecodable classification field [field joinedApiReply]"]);
+}
+
 @("Claude tracker freezes the rejected task history generation")
 unittest
 {

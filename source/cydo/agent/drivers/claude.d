@@ -727,7 +727,7 @@ class ClaudeCodeAgent : Agent
 		bool isMeta;
 		Nullable!bool compactSummary;
 		Wire wire;
-		string classificationError;
+		string classificationError, classificationErrorField;
 
 		private static bool isStringOrAbsent(JSONFragment value)
 		{
@@ -1074,6 +1074,13 @@ class ClaudeCodeAgent : Agent
 				row.structuralErrorKind.length ? row.structuralErrorKind : row.structuralError);
 	}
 
+	package(cydo) static void requireHistoryClassification(const ref HistoryRow row, int line)
+	{
+		if (row.classificationError.length)
+			throw new ClaudeHistoryError("Claude history row has an undecodable classification field",
+				line, row.classificationErrorField);
+	}
+
 	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false,
 		bool subagentRoot = false)
 	{
@@ -1092,22 +1099,31 @@ class ClaudeCodeAgent : Agent
 		try row.compactSummary = ClaudeContextChains.strictBool(wire.isCompactSummary, "isCompactSummary");
 		catch (Exception) {} // Invalid summary metadata only excludes the row from context ownership.
 
+		string field;
 		try
 		{
+			field = "message";
 			row.message = readHistoryField!(HistoryRow.Message)(wire.message);
+			field = "parent_tool_use_id";
 			row.parent_tool_use_id = readHistoryField!string(wire.parent_tool_use_id);
 			if (fromStdout)
+			{
+				field = "isSidechain";
 				row.isSidechain = readHistoryField!bool(wire.isSidechain);
+			}
+			field = "isMeta";
 			row.isMeta = readHistoryField!bool(wire.isMeta);
 			if (fromStdout && row.type == "user")
 			{
+				field = "is_meta";
 				auto isMetaSnakeCase = readHistoryField!bool(wire.is_meta);
 				row.isMeta = row.isMeta || isMetaSnakeCase;
 			}
 		}
 		catch (Exception e)
 		{
-			row.displayDecodeError = e.msg;
+			row.classificationError = e.msg;
+			row.classificationErrorField = field;
 			return row;
 		}
 
@@ -1122,13 +1138,18 @@ class ClaudeCodeAgent : Agent
 
 		try
 		{
-			// The original boundary probe validates these fields on every row.
+			field = "operation";
 			auto operation = !fromStdout && isQueueOperationType(row.type)
 				? row.queue.operation : readHistoryField!string(wire.operation);
+			field = "message.id";
 			row.messageId = readHistoryField!string(row.message.id);
+			field = "apiBlockIndex";
 			row.apiBlockIndex = readHistoryField!int(wire.apiBlockIndex, -1);
+			field = "joinedApiReply";
 			row.joinedApiReply = readHistoryField!bool(wire.joinedApiReply);
+			field = "isApiErrorMessage";
 			auto isApiErrorMessage = readHistoryField!bool(wire.isApiErrorMessage);
+			field = "is_api_error_message";
 			auto isApiErrorMessageSnakeCase = readHistoryField!bool(wire.is_api_error_message);
 			row.boundaryDecoded = true;
 			if (isQueueOperationType(row.type))
@@ -1165,7 +1186,10 @@ class ClaudeCodeAgent : Agent
 			}
 		}
 		catch (Exception e)
+		{
 			row.classificationError = e.msg;
+			row.classificationErrorField = field;
+		}
 		return row;
 	}
 
@@ -1345,6 +1369,7 @@ class ClaudeCodeAgent : Agent
 	package(cydo) static bool observeHistoryMessageRow(ref HistoryMessageSequence messages,
 		string line, const ref HistoryRow row, int lineNum)
 	{
+		requireHistoryClassification(row, lineNum);
 		if (row.kind == HistoryRowKind.assistant)
 		{
 			auto projection = projectClaudeHistoryEvent(line, row, 0);
@@ -1385,6 +1410,7 @@ class ClaudeCodeAgent : Agent
 			if (kind == HistoryRowKind.detachedSidechain
 				|| (row.type == "attachment" && row.structuralError.length))
 				return context_.translate(line, row, lineNum);
+			requireHistoryClassification(row, lineNum);
 			bool continuation = kind == HistoryRowKind.assistant
 				&& messages.continues(row.messageId);
 			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
@@ -1636,6 +1662,7 @@ class ClaudeCodeAgent : Agent
 	package(cydo) static void visitPersistedHistoryRow(const ref HistoryRow row, int lineNum,
 		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary)
 	{
+		requireHistoryClassification(row, lineNum);
 		auto kind = row.kind;
 		auto boundary = historyBoundary(row, kind, lineNum);
 		if (!boundary.isNull)
@@ -8155,6 +8182,47 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 	return events;
 }
 
+@("Claude replay rejects undecodable classification fields")
+unittest
+{
+	import std.exception : collectException;
+
+	enum x = `{"type":"assistant","uuid":"X1","parentUuid":"root","message":{"id":"X","content":[{"type":"text","text":"first"}]}}`;
+	enum y = `{"type":"assistant","uuid":"Y1","parentUuid":"root","message":{"id":"Y","content":[{"type":"text","text":"sibling"}]}}`;
+	enum returning = `{"type":"assistant","uuid":"X2","parentUuid":"X1","message":{"id":"X","content":[{"type":"text","text":"return"}]}}`;
+	enum next = `{"type":"assistant","uuid":"X2","parentUuid":"A","message":{"id":"X","content":[{"type":"text","text":"return"}]}}`;
+
+	void check(string[] rows, string field, int line)
+	{
+		auto replay = new ClaudeCodeAgent.ClaudeHistoryReplay(false);
+		foreach (i, row; rows)
+		{
+			auto error = collectException!ClaudeHistoryError(replay.translateHistoryLine(row, cast(int) i + 1));
+			if (error !is null)
+			{
+				assert(error.physicalLine == line && error.field == field, error.msg);
+				return;
+			}
+		}
+		assert(false, field ~ ": expected classification error");
+	}
+
+	foreach (index; ["null", "{}", `"0"`, "true", "2147483648"])
+		check([x, y, returning[0 .. $ - 1] ~ `,"apiBlockIndex":` ~ index ~ "}"], "apiBlockIndex", 3);
+	check([x, y,
+		`{"type":"user","uuid":"A","parentUuid":"X1","apiBlockIndex":null,"message":{"content":"prompt"}}`,
+		next], "apiBlockIndex", 3);
+	check([x, y,
+		`{"type":"assistant","uuid":"A","parentUuid":"X1","joinedApiReply":{},"message":{"id":"F","content":[{"type":"text","text":"foreign"}]}}`,
+		next], "joinedApiReply", 3);
+	foreach (test; [
+		["isMeta", `{"type":"assistant","isMeta":"x","message":{"id":"F","content":[{"type":"text","text":"foreign"}]}}`],
+		["parent_tool_use_id", `{"type":"assistant","parent_tool_use_id":5,"message":{"id":"F","content":[{"type":"text","text":"foreign"}]}}`],
+		["message", `{"type":"assistant","message":"s"}`],
+	])
+		check([x, test[1]], test[0], 2);
+}
+
 @("Claude replay produces diagnostics for wrong-typed branch fields")
 unittest
 {
@@ -8196,9 +8264,10 @@ unittest
 @("Claude replay ignores unsupported user structures")
 unittest
 {
+	import std.exception : collectException;
+
 	foreach (fields; [
 		`"message":{"content":[42]}`,
-		`"message":42`,
 		`"message":{"content":[{"type":"image","source":[]}]}`,
 		`"message":{"content":[{"type":"tool_result","tool_use_id":{}}]}`,
 		`"message":{"content":"prompt"},"pending":[]`,
@@ -8209,6 +8278,10 @@ unittest
 		auto events = replay.translateHistoryLine(row, 1);
 		assert(events.length == 0, row);
 	}
+	auto replay = (new ClaudeCodeAgent).createHistoryReplay();
+	auto error = collectException!ClaudeHistoryError(replay.translateHistoryLine(
+		`{"type":"user","uuid":"unsupported","message":42}`, 1));
+	assert(error !is null && error.field == "message" && error.physicalLine == 1);
 }
 
 @("Claude recognizes prompt boundaries when user rendering fails")
