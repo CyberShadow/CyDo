@@ -50,6 +50,33 @@ version (linux)
 	// Linux uapi/linux/fcntl.h defines this as F_LINUX_SPECIFIC_BASE + 6.
 	enum F_DUPFD_CLOEXEC = 1030;
 
+/// Resolve a launch target before changing the child's environment or working directory.
+version (Posix)
+string resolveSpawnExecutable(string executable)
+{
+	import core.sys.posix.unistd : X_OK, access;
+	import std.algorithm : canFind, splitter;
+	import std.conv : to;
+	import std.path : chainPath;
+	import std.process : ProcessException, environment;
+	import std.string : toStringz;
+
+	if (executable.canFind('/'))
+		return executable;
+
+	auto path = environment.get("PATH");
+	if (path.length)
+	{
+		foreach (dir; path.splitter(':'))
+		{
+			auto candidate = chainPath(dir, executable).to!string;
+			if (access(candidate.toStringz, X_OK) == 0)
+				return candidate.canFind('/') ? candidate : "./" ~ candidate;
+		}
+	}
+	throw new ProcessException("Executable file not found: " ~ executable);
+}
+
 private Config detachedConfig(Config config) @safe
 {
 	version (Posix)

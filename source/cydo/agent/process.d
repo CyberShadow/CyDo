@@ -642,9 +642,9 @@ class AgentProcess
 			version (linux)
 			{
 				import core.sys.linux.fcntl : O_CLOEXEC;
-				import core.sys.posix.fcntl : F_SETFD, fcntl;
 				import std.conv : to;
 				import std.exception : errnoEnforce;
+				import cydo.foundation.process : resolveSpawnExecutable;
 				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
 				memoryScopeSlice = launch.memoryScopeSlice;
@@ -666,20 +666,18 @@ class AgentProcess
 					errnoEnforce(pipe2(infoFds, O_CLOEXEC) == 0, "Create bwrap info pipe");
 					wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
 				}
-				auto infoWriter = infoFds[1];
+				auto childFds = [writer];
+				if (infoFds[1] >= 0)
+					childFds ~= infoFds[1];
 
-				enum SYS_close_range = 436;
-				enum CLOSE_RANGE_CLOEXEC = 4;
-				auto config = Config.inheritFDs;
-				config.preExecDelegate = delegate() nothrow @nogc @trusted {
-					return syscall(SYS_close_range, 3u, uint.max, CLOSE_RANGE_CLOEXEC) == 0
-						&& fcntl(writer, F_SETFD, 0) == 0
-						&& (infoWriter < 0 || fcntl(infoWriter, F_SETFD, 0) == 0);
-				};
-				auto args = wrapper ~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent)) ~ launch.command;
+				auto command = wrapper
+					~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent))
+					~ launch.command;
+				command[0] = resolveSpawnExecutable(command[0]);
+				auto args = sandboxInitArgs(SandboxInitArgs(keepFds: childFds)) ~ command;
 				label = setupLabel(args, logName);
-				initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits,
-					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0]);
+				initialize(args, Config.inheritFDs, env, workDir, noStdin, mode, logName, resourceLimits,
+					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0], childFds);
 			}
 			else
 			{
@@ -721,7 +719,7 @@ class AgentProcess
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
 		bool noStdin, FramingMode mode, string logName, ProcessResourceLimits resourceLimits, bool rawStderr,
 		ProcessPurpose purpose, string label, ref SetupPhase phase, ref int execStatusFd, ref int bwrapInfoFd,
-		string executable = null)
+		string executable = null, int[] childFds = null)
 	{
 		if (purpose == ProcessPurpose.agent)
 		{
@@ -871,6 +869,16 @@ class AgentProcess
 			};
 		}
 		advanceSetupPhase(phase, SetupPhase.spawning);
+		version (linux)
+		{
+			import core.sys.posix.fcntl : F_SETFD, fcntl;
+			import std.exception : errnoEnforce;
+
+			// Only the event-loop thread uses inheritFDs, and these writers close
+			// when the constructor returns. Other launches close extra fds at exec.
+			foreach (fd; childFds)
+				errnoEnforce(fcntl(fd, F_SETFD, 0) == 0, "Inherit launch pipe writer");
+		}
 		auto spawned = spawnDetached(
 			args,
 			noStdin ? devNull : stdinPipe.readEnd,
@@ -2172,13 +2180,32 @@ version (linux)
 		checkSandboxInitExit(["/bin/sh", "-c", "exit 127"], 127, Nullable!ExecFailure.init);
 	}
 
+	@("Sandbox init finds the first wrapper on the server PATH")
+	unittest
+	{
+		import std.exception : collectException;
+		import std.process : ProcessException;
+
+		enum missing = "cydo-missing-launch-wrapper";
+		auto error = collectException!ProcessException(
+			new AgentProcess(SandboxInitLaunch([missing], ["/bin/true"])));
+		assert(error !is null && error.msg == "Executable file not found: " ~ missing);
+
+		auto child = new AgentProcess(SandboxInitLaunch(["sh", "-c", `exec "$@"`, "wrapper"],
+			["/bin/sh", "-c", "exit 0"]), ["PATH": "/nonexistent/cydo-child-path"]);
+		int[] statuses;
+		child.onExit = (int status) { statuses ~= status; };
+		socketManager.loop();
+		assert(statuses == [0], "The wrapper must be found on the server PATH");
+	}
+
 	unittest
 	{
 		import core.sys.posix.unistd : hostPipe = pipe;
-		import std.algorithm : sort;
+		import std.algorithm : canFind, sort;
 		import std.conv : to;
 		import std.exception : errnoEnforce;
-		import std.file : dirEntries, SpanMode;
+		import std.file : dirEntries, readLink, SpanMode;
 		import std.path : baseName;
 
 		int[2] unrelated;
@@ -2189,9 +2216,19 @@ version (linux)
 			close(unrelated[1]);
 		}
 
-		// Stay alive with the descriptors intact until the parent inspects them.
+		import std.socket : AddressFamily, Socket, SocketType;
+		auto unrelatedSocket = new Socket(AddressFamily.INET, SocketType.STREAM);
+		scope (exit) unrelatedSocket.close();
+
+		auto unrelatedTargets = [
+			readLink("/proc/self/fd/" ~ unrelated[0].to!string),
+			readLink("/proc/self/fd/" ~ (cast(int) unrelatedSocket.handle).to!string),
+		];
+
+		// Pause both stages so their descriptor tables can be inspected before either exits.
 		auto connectionCount = socketManager.size();
-		auto child = new AgentProcess(SandboxInitLaunch([],
+		auto child = new AgentProcess(SandboxInitLaunch(
+			["/bin/sh", "-c", `echo wrapper; read -r release; exec "$@"`, "wrapper"],
 			["/bin/sh", "-c", `echo "$$"; read -r release`]));
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("sandbox-init descriptor report and child exit", &fixture.kill);
@@ -2199,10 +2236,17 @@ version (linux)
 		auto pid = child.processId.processID.to!string;
 		string[] reportedPids;
 		string[] descriptors;
+		string[] wrapperTargets;
 		child.onStdoutLine = (string line) {
 			if (guard.fired())
 				return;
 			scope (exit) child.sendMessage("release");
+			if (line == "wrapper")
+			{
+				foreach (entry; dirEntries("/proc/" ~ pid ~ "/fd", SpanMode.shallow))
+					wrapperTargets ~= readLink(entry.name);
+				return;
+			}
 			reportedPids ~= line;
 			foreach (entry; dirEntries("/proc/" ~ pid ~ "/fd", SpanMode.shallow))
 				descriptors ~= entry.name.baseName;
@@ -2214,6 +2258,9 @@ version (linux)
 
 		assert(statuses == [0]);
 		assert(reportedPids == [pid], "sandbox-init must exec in place");
+		assert(wrapperTargets.length != 0, "The first wrapper did not report readiness");
+		foreach (target; unrelatedTargets)
+			assert(!wrapperTargets.canFind(target), "The first wrapper inherited " ~ target);
 		sort(descriptors);
 		assert(descriptors == ["0", "1", "2"], "The agent inherited extra file descriptors");
 		assert(socketManager.size() == connectionCount, "Agent launch leaked a connection");
