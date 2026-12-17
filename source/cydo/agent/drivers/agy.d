@@ -5,8 +5,8 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import core.time : Duration, msecs, seconds;
 
-import std.algorithm : startsWith;
-import std.array : join;
+import std.algorithm : map, startsWith;
+import std.array : array, join;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : attrIsDir, attrIsFile, exists, isDir, mkdirRecurse, rmdirRecurse;
@@ -21,13 +21,15 @@ import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, SerializedObject, toJson;
 import ae.utils.vec : Vec;
-import ae.utils.jsonrpc : JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.acp;
 import cydo.agent.drivers.agy_lifecycle;
+import cydo.agent.drivers.agy_subagents : agyChildConversationIds, edgeDiscovery, findAgySubagentParent,
+	readAgyOpeningPrompt, scanAgySubagentTree;
 import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
@@ -2308,12 +2310,15 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		if (!exists(brainDir) || !isDir(brainDir))
 			return null;
 
+		auto childIds = agyChildConversationIds(profile.root);
 		DiscoveredSession[] found;
 		foreach (DirEntry entry; dirEntries(brainDir, SpanMode.shallow))
 		{
 			if (!entry.isDir)
 				continue;
 			auto sid = baseName(entry.name);
+			if (sid in childIds)
+				continue;
 			auto fullLog = buildPath(entry.name, ".system_generated", "logs", "transcript_full.jsonl");
 			auto logPath = exists(fullLog) && isFile(fullLog) ? fullLog
 				: buildPath(entry.name, ".system_generated", "logs", "transcript.jsonl");
@@ -2439,8 +2444,23 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
+		auto isChild = target.kind == TaskResourceKind.agy_subagent;
+		assert(target.isSession || isChild, "Unsupported Antigravity history target");
+		auto profileRoot = profile.root;
 		return async({
+			ResourceDiscovery[] discoveries()
+			{
+				return scanAgySubagentTree(profileRoot, sessionId)
+					.map!(edge => edgeDiscovery(edge, sessionId)).array;
+			}
+			DriverHistory readLive(AgySession owner) @async
+			{
+				enforce(!isChild, "Antigravity subagent history is available after live routes land");
+				auto history = owner.liveHistory();
+				history.resources = discoveries();
+				return history;
+			}
+
 			AgySession liveOwner()
 			{
 				auto owner = currentOwner();
@@ -2450,7 +2470,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				return agyOwner;
 			}
 			if (auto owner = liveOwner())
-				return owner.liveHistory();
+				return readLive(owner);
 
 			auto historyLaunch = obtainLaunch();
 			AgyLease lease;
@@ -2462,7 +2482,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				{
 					if (lease.release !is null)
 						lease.release();
-					return owner.liveHistory();
+					return readLive(owner);
 				}
 				if (lease.release !is null)
 					break;
@@ -2470,9 +2490,17 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			auto release = lease.release;
 			auto launch = historyLaunch.processLaunch;
 			AcpProcess server;
-			scope (failure)
+			scope (exit)
 				if (server is null)
 					release();
+			TranslatedEvent[] opening;
+			if (isChild)
+			{
+				auto parent = findAgySubagentParent(profileRoot, sessionId, target.id);
+				if (parent is null || !exists(buildPath(profileRoot, "brain", target.id)))
+					return DriverHistory(missingResource: true);
+				opening = readAgyOpeningPrompt(profileRoot, target.id, parent);
+			}
 			auto sink = new AgyHistoryLoadHandler;
 			sink.releaseWorker = release;
 			version (unittest)
@@ -2490,13 +2518,21 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				throw agyStartupError(e);
 
 			AcpSessionLoadParams params;
-			params.sessionId = sessionId;
+			params.sessionId = isChild ? target.id : sessionId;
 			params.cwd = launch.workDir;
 			params.mcpServers = [];
-			sink.invoke!AcpSessionResult("session/load", toJson(params), { sink.loadSettled = true; });
+			try
+				sink.invoke!AcpSessionResult("session/load", toJson(params), { sink.loadSettled = true; });
+			catch (JsonRpcException e)
+			{
+				enum sessionNotFound = -32002;
+				if (isChild && e.error.code == sessionNotFound)
+					return DriverHistory(missingResource: true);
+				throw e;
+			}
 
 			sink.events ~= sink.translator.flushOpenItems();
-			return DriverHistory(sink.events, 0);
+			return DriverHistory(opening ~ sink.events, 0, isChild ? null : discoveries());
 		});
 	}
 }
@@ -4492,7 +4528,7 @@ version (unittest) private string agyPermissionRequest(int id, string name = "re
 
 version (unittest) private AcpPermissionResult agyPermissionReply(FakeAcpConnection peer, int id)
 {
-	import ae.utils.jsonrpc : JsonRpcResponse;
+	import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 	import cydo.foundation.json : SerializedObject;
 	foreach (line; peer.sent)
 	{
@@ -6090,4 +6126,221 @@ unittest
 
 	auto bypass = buildAgyAcpCmd("/bin/agy", "/tmp/gemini", "app-data", true);
 	assert(bypass == base ~ ["--dangerously-skip-permissions"]);
+}
+
+version (unittest) import cydo.agent.drivers.agy_subagents_test :
+	depthRoot, depthChild, depthGrandchild, restoreAgyDepthFixture;
+
+version (unittest) private Promise!DriverHistory readAgyDepthHistory(AgyLifecycleFixture f,
+	HistoryTarget target, DriverHistoryLockPolicy policy = DriverHistoryLockPolicy.wait,
+	AgentSession owner = null)
+{
+	return f.agent.loadHistory(depthRoot, f.launch.nativeHistoryProfile, () => owner, delegate const(bool[string])() { return null; },
+		() => DriverHistoryLaunch(1, policy, f.launch, SessionConfig.init), target);
+}
+
+@("Antigravity enumerates the owner without listing its child or grandchild as importable sessions")
+unittest
+{
+	auto dir = TestDir("agy-enumerate-subagents");
+	auto f = new AgyLifecycleFixture(dir.path);
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	assert(f.agent.enumerateAllSessions(f.launch.nativeHistoryProfile).map!(s => s.sessionId).array ==
+		[depthRoot]);
+}
+
+@("Antigravity stopped subagent history waits on the owner lock and reports the owner for busy exports")
+unittest
+{
+	import core.sys.posix.unistd : close;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto dir = TestDir("agy-child-history-lock");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	auto fd = f.takeLock();
+	assert(fd >= 0);
+	scope (failure) if (fd >= 0) close(fd);
+
+	enum target = HistoryTarget(TaskResourceKind.agy_subagent, depthGrandchild);
+	bool resolved;
+	readAgyDepthHistory(f, target).then((DriverHistory h) { resolved = true; },
+		(Exception e) { assert(false, e.msg); }).ignoreResult();
+	Exception busy;
+	readAgyDepthHistory(f, target, DriverHistoryLockPolicy.failIfBusy)
+		.then((DriverHistory) { assert(false, "Busy export unexpectedly succeeded"); },
+			(Exception e) { busy = e; }).ignoreResult();
+	drainNextTicks();
+	assert(busy !is null && busy.msg.startsWith("Antigravity task 1 has a live or loading worker"));
+	assert(f.spawns.length == 0 && !resolved);
+
+	close(fd);
+	fd = -1;
+	socketManager.loop();
+	assert(f.spawns == [typeid(AgyHistoryLoadHandler)] && !resolved);
+	f.reply("{}", f.historyConn);
+	assert(resolved);
+	f.assertLeaseFree();
+}
+
+@("Antigravity loads the stopped owner's subagent with no MCP servers and prepends its opening prompt")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	import std.algorithm : canFind;
+
+	foreach (stale; [false, true])
+	{
+		auto dir = TestDir("agy-child-history");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+		if (stale)
+			rmdirRecurse(buildPath(f.launch.nativeHistoryProfile.root, "brain", depthGrandchild));
+		DriverHistory history;
+		auto target = HistoryTarget(TaskResourceKind.agy_subagent, stale ? depthChild : depthGrandchild);
+		readAgyDepthHistory(f, target).then((DriverHistory h) { history = h; },
+			(Exception e) { assert(false, e.msg); }).ignoreResult();
+		socketManager.loop();
+
+		assert(f.spawns == [typeid(AgyHistoryLoadHandler)]);
+		assert(f.methods(f.historyConn) == ["session/load"]);
+		auto request = jsonParse!JsonRpcRequest(f.historyConn.sent[0]);
+		auto params = request.params.deserializeTo!AcpSessionLoadParams();
+		assert(params.sessionId == target.id && params.mcpServers.length == 0);
+		assert(toJson(request.params["mcpServers"]) == "[]");
+
+		auto replay = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` ~ target.id ~
+			`","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old child reply"}}}}`;
+		f.historyConn.feed(replay);
+		f.reply("{}", f.historyConn);
+		assert(!history.missingResource);
+		assert(history.events.length > 1 && translatedEventHead(history.events[0].translated).type == "item/started");
+		assert(translatedEventAs!ItemStartedEvent(history.events[0].translated).text == (stale ? "WIRE_CHILD A" : "WIRE_GRAND"));
+		assert(history.events[1 .. $].canFind!(e => e.translated.canFind("old child reply")));
+		f.assertLeaseFree();
+	}
+}
+
+@("Antigravity cold child history reports missing directories and unrelated conversations without spawning")
+unittest
+{
+	auto dir = TestDir("agy-missing-child-history");
+	auto f = new AgyLifecycleFixture(dir.path);
+	auto profile = f.launch.nativeHistoryProfile.root;
+	restoreAgyDepthFixture(profile);
+	rmdirRecurse(buildPath(profile, "brain", depthGrandchild));
+
+	enum outside = "d169a5d3-6022-4929-842e-1b26dd07c7ff";
+	auto outsideDirectory = buildPath(profile, "brain", outside, ".system_generated", "logs");
+	mkdirRecurse(outsideDirectory);
+	import std.file : write;
+	write(buildPath(outsideDirectory, "transcript_full.jsonl"),
+		import("agy-subagents/extra-mailbox/" ~ outside ~ "/.system_generated/logs/transcript_full.jsonl"));
+
+	foreach (id; [depthGrandchild, outside])
+	{
+		bool missing;
+		readAgyDepthHistory(f, HistoryTarget(TaskResourceKind.agy_subagent, id))
+			.then((DriverHistory h) { missing = h.missingResource; },
+				(Exception e) { assert(false, e.msg); }).ignoreResult();
+		socketManager.loop();
+		assert(missing && f.spawns.length == 0);
+		f.assertLeaseFree();
+	}
+}
+
+@("Antigravity maps only the worker's session-not-found code to missing subagent history")
+unittest
+{
+	foreach (code; [-32002, -32000])
+	{
+		auto dir = TestDir("agy-missing-child-load");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+		bool missing;
+		Exception failure;
+		enum target = HistoryTarget(TaskResourceKind.agy_subagent, depthGrandchild);
+		readAgyDepthHistory(f, target).then((DriverHistory h) { missing = h.missingResource; },
+			(Exception e) { failure = e; }).ignoreResult();
+		socketManager.loop();
+		assert(f.methods(f.historyConn) == ["session/load"]);
+		f.reply(format(`{"code":%s,"message":"Session not found"}`, code), f.historyConn, error: true);
+		if (code == -32002)
+			assert(missing && failure is null);
+		else
+		{
+			auto rpcFailure = cast(JsonRpcException) failure;
+			assert(!missing && rpcFailure !is null && rpcFailure.error.code == code);
+		}
+		f.assertLeaseFree();
+	}
+}
+
+@("Antigravity discovers the surviving child of a live or stopped owner")
+unittest
+{
+	import std.datetime : DateTime, SysTime, UTC;
+
+	foreach (live; [false, true])
+	{
+		auto dir = TestDir("agy-owner-subagents");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+		rmdirRecurse(buildPath(f.launch.nativeHistoryProfile.root, "brain", depthGrandchild));
+		if (live)
+		{
+			f.start();
+			socketManager.loop();
+			f.reply(toJson(AcpSessionResult(depthRoot)));
+		}
+
+		DriverHistory history;
+		readAgyDepthHistory(f, HistoryTarget.init, DriverHistoryLockPolicy.wait, f.session)
+			.then((DriverHistory h) { history = h; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		socketManager.loop();
+		if (live)
+		{
+			assert(f.spawns == [typeid(AgySession)]);
+			f.session.end(EndMode.finishTurn);
+			f.finish();
+		}
+		else
+		{
+			assert(f.methods(f.historyConn) == ["session/load"]);
+			f.reply("{}", f.historyConn);
+		}
+
+		assert(history.resources.map!(d => d.resource.id).array == [depthChild]);
+		assert(history.resources.map!(d => d.parentId).array == [cast(string) null]);
+		auto second = SysTime(DateTime(2026, 12, 17, 5, 45, 27), UTC()).stdTime;
+		assert(history.resources[0].createdAt == second + 4_651_523);
+		assert(history.resources[0].lastActive == history.resources[0].createdAt);
+	}
+}
+
+@("Antigravity rejects live subagent history until live routes land")
+unittest
+{
+	auto dir = TestDir("agy-live-child-history");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	f.start();
+	socketManager.loop();
+	f.reply(toJson(AcpSessionResult(depthRoot)));
+
+	Exception failure;
+	enum target = HistoryTarget(TaskResourceKind.agy_subagent, depthGrandchild);
+	readAgyDepthHistory(f, target, DriverHistoryLockPolicy.wait, f.session)
+		.then((DriverHistory) { assert(false, "Live subagent history unexpectedly succeeded"); },
+			(Exception e) { failure = e; }).ignoreResult();
+	socketManager.loop();
+	assert(failure !is null && failure.msg == "Antigravity subagent history is available after live routes land");
+	assert(f.spawns == [typeid(AgySession)]);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
 }

@@ -1495,9 +1495,9 @@ struct CydoItemEnrichedEvent
 	@JSONOptional Nullable!CarrierWait waiting;
 }
 
-/// Parse an ISO 8601 timestamp with whole seconds or three fractional digits,
+/// Parse an ISO 8601 timestamp with whole seconds or one to nine fractional digits,
 /// followed by Z or a numeric ±hh:mm offset. Offsets are applied to the instant.
-/// Throws on malformed input. Callers handle absent timestamps explicitly.
+/// Fractions are truncated to 100 ns. Throws on malformed input.
 AbsTime parseIso8601Timestamp(string s)
 {
 	import std.ascii : isDigit;
@@ -1517,25 +1517,35 @@ AbsTime parseIso8601Timestamp(string s)
 
 	enforce(s.length >= 20 && matches(s[0 .. 19], "DDDD-DD-DDTDD:DD:DD"),
 		"Invalid ISO 8601 timestamp: " ~ s);
-	bool fractional = s[19] == '.';
-	if (fractional)
-		enforce(s.length >= 24 && matches(s[19 .. 23], ".DDD"),
-			"Invalid ISO 8601 timestamp: " ~ s);
+	size_t zoneStart = 19;
+	long fraction;
+	if (s[zoneStart] == '.')
+	{
+		auto digitsStart = ++zoneStart;
+		while (zoneStart < s.length && isDigit(s[zoneStart]))
+		{
+			if (zoneStart - digitsStart < 7)
+				fraction = fraction * 10 + (s[zoneStart] - '0');
+			++zoneStart;
+		}
+		auto digits = zoneStart - digitsStart;
+		enforce(digits >= 1 && digits <= 9, "Invalid ISO 8601 timestamp: " ~ s);
+		for (; digits < 7; ++digits)
+			fraction *= 10;
+	}
 
-	auto zone = s[fractional ? 23 : 19 .. $];
+	auto zone = s[zoneStart .. $];
 	bool utc = zone == "Z";
 	if (!utc)
 		enforce(zone.length == 6 && (zone[0] == '+' || zone[0] == '-')
 			&& matches(zone[1 .. $], "DD:DD") && zone[4] <= '5',
 			"Invalid ISO 8601 timestamp: " ~ s);
 
-	if (fractional)
-		return utc
-			? AbsTime(parseTime!(`Y-m-d\TH:i:s.v\Z`)(s, UTC()))
-			: AbsTime(parseTime!(`Y-m-d\TH:i:s.vP`)(s, UTC()));
-	return utc
-		? AbsTime(parseTime!(`Y-m-d\TH:i:s\Z`)(s, UTC()))
-		: AbsTime(parseTime!(`Y-m-d\TH:i:sP`)(s, UTC()));
+	auto whole = zoneStart == 19 ? s : s[0 .. 19] ~ zone;
+	auto instant = utc
+		? parseTime!(`Y-m-d\TH:i:s\Z`)(whole, UTC())
+		: parseTime!(`Y-m-d\TH:i:sP`)(whole, UTC());
+	return AbsTime(instant.stdTime + fraction);
 }
 
 /// A translated event paired with its raw agent source.
@@ -3020,6 +3030,7 @@ unittest
 
 	foreach (pair; [
 		["2026-03-30T14:29:14.993Z", "2026-03-30T14:29:14.993Z"],
+		["2026-12-17T05:46:10.360537871Z", "2026-12-17T05:46:10.3605378Z"],
 		["2026-03-30T14:29:14Z", "2026-03-30T14:29:14Z"],
 		["2026-03-30T16:29:14.993+02:00", "2026-03-30T14:29:14.993Z"],
 		["2026-03-30T09:29:14-05:00", "2026-03-30T14:29:14Z"],
@@ -3037,7 +3048,7 @@ unittest
 	foreach (timestamp; [
 		"", "now",
 		"2026-03-30T14:29:14", "2026-03-30T14:29:14.993",
-		"2026-03-30T14:29:14.993123Z", "2026-03-30 14:29:14Z",
+		"2026-03-30T14:29:14.9931234567Z", "2026-03-30T14:29:14.Z", "2026-03-30 14:29:14Z",
 		"2026-03-30T14:29:14.993+0200", "2026-03-30T14:29:14GMT",
 		"2026-03-30T14:29:14.993Zx", "2026-13-30T14:29:14Z",
 		"2026-03-30T24:29:14Z", "2026-03-30T14:29:14+24:00",
