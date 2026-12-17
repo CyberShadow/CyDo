@@ -2289,12 +2289,13 @@ button.task-bar-title {
   text-decoration: none;
 }
 
-.markdown a:not(.task-link, .local-file-link-label, .expandable-row-label > a) {
+:is(.markdown, .resume-bar)
+  a:not(.task-link, .local-file-link-label, .expandable-row-label > a) {
   color: var(--info);
   text-decoration: none;
 }
 
-.markdown
+:is(.markdown, .resume-bar)
   a:not(.task-link, .local-file-link-label, .expandable-row-label > a):hover {
   text-decoration: underline;
 }
@@ -2860,9 +2861,14 @@ button.task-bar-title {
   display: flex;
   justify-content: center;
   align-items: center;
+  gap: 12px;
   padding: 12px 16px;
   background: var(--bg-secondary);
   border-top: 1px solid var(--border);
+}
+
+.resume-bar > .btn {
+  flex: none;
 }
 
 .app.has-sidebar .resume-bar,

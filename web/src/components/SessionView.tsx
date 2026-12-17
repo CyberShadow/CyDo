@@ -12,6 +12,7 @@ import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
 import type { ComponentProps, RefObject } from "preact";
+import { Fragment } from "preact";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { useOverlayOpen } from "../overlay";
 import { hasDraftTitle } from "../draftReconciler";
@@ -1473,12 +1474,13 @@ const ComposerArea = memo(function ComposerArea({
         ) : (
           !importAllowed && (
             <span>
-              Open this session from a configured workspace to import it.
-              {importWorkspaceLinks?.map(({ workspace, href }) => (
-                <span key={workspace}>
-                  {" "}
+              Open this session from a configured workspace to import it
+              {importWorkspaceLinks?.length ? ": " : "."}
+              {importWorkspaceLinks?.map(({ workspace, href }, index) => (
+                <Fragment key={workspace}>
+                  {index > 0 && ", "}
                   <a href={href}>{workspace}</a>
-                </span>
+                </Fragment>
               ))}
             </span>
           )
