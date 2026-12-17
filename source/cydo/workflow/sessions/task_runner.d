@@ -83,6 +83,16 @@ version (unittest) import cydo.agent.drivers.copilot : CopilotAgent;
 
 package(cydo):
 
+alias GitMetadataSource = void delegate(ref SandboxPaths paths, string checkoutPath,
+	PathAccess access, SandboxPathOrigin origin);
+
+private GitMetadataSource inlineGitMetadataSource()
+{
+	return (ref SandboxPaths paths, string checkoutPath, PathAccess access, SandboxPathOrigin origin) {
+		launchSandbox.grantGitMetadata(paths, checkoutPath, access, origin);
+	};
+}
+
 struct TaskMountPolicy
 {
 	bool readOnly;
@@ -1931,6 +1941,7 @@ class TaskSessionRunner
 		auto td = requireTask(tid, "Codex history source requires an existing task");
 		UnsandboxedCommandExecution verdict;
 		auto plan = planTaskSessionLaunch(td, TaskAgent(destination.agentName, sourceAgent), inheritedTaskTypeDef(td),
+			inlineGitMetadataSource(),
 			LaunchOwnership.operation, Nullable!string.init, &destination, verdict);
 		return NativeHistorySource(cold: plan);
 	}
@@ -2332,6 +2343,7 @@ public:
 				assert(!launched, "A history read obtains one launch");
 				auto td = requireTask(tid, "History launch requires an existing task");
 				auto launch = buildTaskSessionLaunch(tid, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
+					inlineGitMetadataSource(),
 					LaunchOwnership.operation, access.previewWorkspace);
 				readLaunch = launch.processLaunch;
 				launched = true;
@@ -2729,15 +2741,15 @@ public:
 	}
 
 	TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef)
+		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
 	{
-		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
+		return buildTaskSessionLaunch(tid, taskAgent, typeDef, gitMetadata,
 			LaunchOwnership.task);
 	}
 
 	version (unittest) TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
 	{
-		return prepareTaskSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def);
+		return prepareTaskSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def, inlineGitMetadataSource());
 	}
 
 	version (unittest) TaskSessionLaunch prepareOperationSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
@@ -2751,6 +2763,7 @@ public:
 		TaskTypeDef* typeDef)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
+			inlineGitMetadataSource(),
 			LaunchOwnership.operation);
 	}
 
@@ -2764,6 +2777,7 @@ public:
 			context.history.agent = cast(Agent) source.agent;
 		destination.launch = planTaskSessionLaunch(td,
 			TaskAgent(context.agentName, context.history.agent), inheritedTaskTypeDef(td),
+			inlineGitMetadataSource(),
 			LaunchOwnership.operation, Nullable!string.init, &context, verdict, child);
 	}
 
@@ -2787,6 +2801,7 @@ public:
 		bool owned = td.launch.nativeHistoryProfile.root.length == 0;
 		auto launch = owned
 			? buildTaskSessionLaunch(tid, host_.taskAgent(td), inheritedTaskTypeDef(td),
+				inlineGitMetadataSource(),
 				LaunchOwnership.operation, prefixTempDir: prefixTempDir).processLaunch
 			: td.launch;
 		return OperationLaunch(launch, owned);
@@ -2832,7 +2847,7 @@ public:
 	}
 
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
-		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
+		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
 		HistoryOperationLaunchContext* destination = null,
 		lazy string prefixTempDir = tempDir())
 	{
@@ -2843,7 +2858,7 @@ public:
 				"Operation launch requires TaskData.launch to have been cleared");
 
 		UnsandboxedCommandExecution verdict;
-		auto plan = planTaskSessionLaunch(td, selected, typeDef, ownership,
+		auto plan = planTaskSessionLaunch(td, selected, typeDef, gitMetadata, ownership,
 			previewWorkspace, destination, verdict);
 		auto context = materializeLaunchPaths(td, plan);
 		auto processLaunch = context.prepareProcessLaunch(prefixTempDir);
@@ -2856,7 +2871,7 @@ public:
 	}
 
 	private HistoryLaunchPlan planTaskSessionLaunch(const TaskData* td, TaskAgent selected,
-		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace,
+		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace,
 		HistoryOperationLaunchContext* destination, out UnsandboxedCommandExecution verdict,
 		bool historyChild = false)
 	{
@@ -2960,7 +2975,7 @@ public:
 				}
 			}
 			if (!maskedCheckout)
-				launchSandbox.grantGitMetadata(sandbox.paths, workDir,
+				gitMetadata(sandbox.paths, workDir,
 					pathAccessFor(workDirView.get.effectiveMode),
 					SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, workDir,
 						"checkout Git metadata"));
@@ -2986,7 +3001,7 @@ public:
 						"active worktree"));
 			auto wtView = sandbox.paths.exact(wtPath);
 			assert(!wtView.isNull);
-			launchSandbox.grantGitMetadata(sandbox.paths, wtPath,
+			gitMetadata(sandbox.paths, wtPath,
 				pathAccessFor(wtView.get.effectiveMode),
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, wtPath,
 					"active worktree Git metadata"));
@@ -2995,7 +3010,7 @@ public:
 		auto reachesWorktree = host_.taskTypeCatalog.reachesWorktreeFor(td.projectPath);
 		if (workDir.length > 0 && (td.isGitCheckout || td.hasWorktree)
 			&& td.taskType in reachesWorktree && reachesWorktree[td.taskType])
-			launchSandbox.grantGitMetadata(sandbox.paths, workDir, PathAccess.alwaysRw,
+			gitMetadata(sandbox.paths, workDir, PathAccess.alwaysRw,
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, workDir,
 					"worktree-reachable checkout Git metadata"));
 
@@ -3294,7 +3309,7 @@ public:
 		auto taskAgent = selected.require();
 		auto typeDef = inheritedTaskTypeDef(td);
 		scope (failure) releaseTaskLaunch(td);
-		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef);
+		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef, inlineGitMetadataSource());
 		td = requireTask(tid, "Task disappeared before session creation");
 		discardPendingExit(tid);
 		td.wasKilledByUser = false;
@@ -8331,7 +8346,7 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 	}
 
 	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef)
+		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;

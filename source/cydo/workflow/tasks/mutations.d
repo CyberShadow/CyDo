@@ -1,6 +1,6 @@
 module cydo.workflow.tasks.mutations;
 
-version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -4582,7 +4582,7 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 		mkdir(sharedTmpPath_);
 	}
 
-	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, TaskTypeDef*)
+	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, TaskTypeDef*, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;

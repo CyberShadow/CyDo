@@ -8,7 +8,7 @@ import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
 
-version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
@@ -924,7 +924,7 @@ unittest
 		}
 
 		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-			TaskTypeDef* typeDef)
+			TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
 		{
 			++launchAttempts;
 			throw new Exception(launchFailure);

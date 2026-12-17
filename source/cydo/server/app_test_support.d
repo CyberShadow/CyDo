@@ -4,7 +4,7 @@ version (unittest):
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
-version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
@@ -556,7 +556,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	}
 
 	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef)
+		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
 	{
 		if (checkWorkspace_ !is null)
 			checkWorkspace_(tid);
@@ -5048,7 +5048,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 				this.reason = reason;
 			}
 
-			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* typeDef)
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
 			{
 				throw new Exception(reason);
 			}
@@ -6153,7 +6153,7 @@ unittest
 		{
 			this(TaskSessionRunnerHost host) { super(host); }
 
-			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* def)
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* def, GitMetadataSource gitMetadata)
 			{
 				assert(0, "A cancelled Resume must not launch");
 			}
