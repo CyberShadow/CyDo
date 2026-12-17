@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { diffCommand } from "./diff.mjs";
 import { layoutsCommand } from "./lib/image.mjs";
 import { fetchCommand, infoCommand, stringsCommand } from "./lib/strings.mjs";
 
@@ -22,6 +23,21 @@ const commands = new Map([
       run: layoutsCommand,
     },
   ],
+  [
+    "diff",
+    {
+      usage:
+        "<old> <new> [--focus F,…] [--no-sdk] [--out FILE] [--all-strings]",
+      count: 2,
+      options: {
+        focus: { type: "string" },
+        "no-sdk": { type: "boolean" },
+        out: { type: "string" },
+        "all-strings": { type: "boolean" },
+      },
+      run: diffCommand,
+    },
+  ],
 ]);
 
 try {
@@ -42,7 +58,7 @@ try {
   });
   if (
     !positionals.length ||
-    (!command.multiple && positionals.length !== 1) ||
+    (!command.multiple && positionals.length !== (command.count ?? 1)) ||
     (command.required && !values[command.required])
   ) {
     throw new Error(`Usage: ${name} ${command.usage}`);

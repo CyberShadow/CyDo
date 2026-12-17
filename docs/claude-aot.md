@@ -73,3 +73,67 @@ The toolkit reads private Bun and WebKit structures. A format, stamp or
 packaging change may require updating it before inspecting a new build.
 Stored strings and layouts provide evidence about field names. Schema
 membership and optionality require separate evidence.
+
+## Static diff
+
+Install the web project's TypeScript dependency before comparing SDKs. Run
+`nix develop -ic env -C web npm ci` from the repository root. For a pin bump, run `fetch` and `info` to
+check both builds, then run `diff` to find changed fields and declarations.
+Use `strings --grep` to look up descriptions for specific fields.
+
+```sh
+node scripts/claude-aot/claude-aot.mjs diff 2.1.346 2.1.348 --out diff.md
+node scripts/claude-aot/claude-aot.mjs diff 2.1.348 2.1.351 --focus type,subtype
+```
+
+The header records binary provenance, image and reader versions, and the
+reader's uncovered-byte diagnostic. Bold rows flag changes to the Bun
+revision, AOT format or stamp. The default string lists show short
+identifier-like strings and prose with whitespace and at least 24 characters.
+Use `--all-strings` to include the rest.
+
+The layout field-name section lists names added or removed across the whole
+image. The layout section compares unique field-name sets. It pairs each
+changed new set with the most similar changed old set when at least half the
+combined names occur in both. The paired rows show the added and removed
+fields. Use `--focus F,…` to limit the layout section to sets containing any
+of the listed fields.
+
+The SDK section shows changes to stdout discriminants, control request
+subtypes, initialize response keys, and exported declarations. Export keys
+come from TypeScript's resolved types, using its standard library and opaque
+placeholders for imported types. Functions and variables are listed by name.
+Namespace exports use qualified paths, with non-identifier segments quoted
+as JSON strings. Classes list instance keys under their export path and
+static keys and constructors under `typeof <path>`.
+
+- Ordinary properties use their names. `property:` escapes a name that starts
+  with a reserved prefix.
+- `source:` preserves computed and private names.
+- `type:` describes opaque types and aliases whose keys cannot be resolved.
+- `index:` identifies the key type of an index signature.
+- `call:` records a call signature.
+- `new:` records a construct signature.
+
+Unique-symbol keys use qualified declaration names. External placeholders
+have separate opaque symbol keys, and call and construct signatures retain
+the source module of imported types.
+
+The inventory reports checker diagnostics as `sdk.d.ts:<line>`. It tolerates
+unknown indexed members of opaque external types and untyped properties
+whose names remain known. Wire discriminants still require string literals,
+and wire member names must be strings. Wrapper JavaScript is parsed for
+string literals and marked when they match layout fields, stdout
+discriminants or a kebab-case name that resembles a journal row type.
+
+Relative imports, type queries on external values, and external class
+heritage are rejected at the SDK line. Keys computed from opaque external
+types are not inventoried. Direct filtered mappings and conditional shapes
+are rejected when the dependency is visible. Computations hidden behind
+generic aliases can evade this check.
+
+Run the SDK inventory fixtures manually with
+`node --test scripts/claude-aot/lib/sdk.test.mjs` inside `nix develop`.
+
+Use `--no-sdk` when an SDK is unavailable or when comparing local binaries.
+Use `--out FILE` to save the Markdown report. By default it goes to stdout.
