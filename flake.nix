@@ -127,15 +127,15 @@
           # official installer deploys.
           claude-code =
             let
-              version = "2.1.330"; # Follow docs/claude-cli-upgrades.md; bump claude-agent-sdk to the matching 0.3.<patch> together.
+              version = "2.1.348"; # Follow docs/claude-cli-upgrades.md; bump claude-agent-sdk to the matching 0.3.<patch> together.
               claudeSrc = {
                 x86_64-linux = {
                   platform = "linux-x64";
-                  hash = "sha256-1YqoO6AhDXXzD/r+z9AIdGbJyJsGksW8A5Bi9PLybM4=";
+                  hash = "sha256-4IsyMCuKcHWJNqz4pr384eWccet4sJL6BaOhfzgdLh0=";
                 };
                 aarch64-linux = {
                   platform = "linux-arm64";
-                  hash = "sha256-OeDdcmREsi1qTaOEFoSgVUXoILR0ODWFa93NELxCxEs=";
+                  hash = "sha256-UFEYz7hTjomNTMdZqfsdF1/mIBAtMryXPWVP722HEQY=";
                 };
               }.${system} or (throw "Claude Code: unsupported system ${system}");
             in final.stdenv.mkDerivation {
@@ -160,10 +160,10 @@
               '';
             };
           claude-agent-sdk =
-            let version = "0.3.330";
+            let version = "0.3.348";
             in (final.fetchzip {
               url = "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-${version}.tgz";
-              hash = "sha256-u9hqlYvC9cWlRllnTq2LqgyrD3mg4ZlJepwkIxCufEM=";
+              hash = "sha256-9VNu0+5t1uvr3kv72qcjF6VbhAk9+dym4vOn+Esxdmw=";
             }) // { inherit version; };
           agy-cli =
             let

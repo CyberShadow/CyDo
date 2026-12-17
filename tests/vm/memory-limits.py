@@ -254,13 +254,19 @@ with subtest("process limit stops a fork flood without killing the agent"):
     assert client("send", tid, 'reply with "after-fork-flood"')["assistant_text"] == "after-fork-flood"
 
 with subtest("kernel OOM of Claude resumes the task"):
-    # Let Claude start Bash first so that the allocator inherits Bash's
-    # original oom_score_adj. Then raise only Claude's score before allocating.
+    # The kernel adds the score adjustment to RSS, swap and page-table use.
+    # Bias both Claude and the allocating pipeline so a smaller Claude RSS
+    # cannot make tail the first victim.
     marker = "/home/alice/ws/proj/.kernel-oom-started"
     gate = "/home/alice/ws/proj/.kernel-oom-go"
     assert client("kill-and-resume", tid, f"run command touch {marker}; "
                   f"while test ! -e {gate}; do sleep 0.1; done; head -c 2G /dev/zero | tail")["submitted"]
     retry(lambda _: path_exists(marker), timeout_seconds=HANG_TIMEOUT)
+    bash_pid, = [
+        member for member, process in scope_members(group, process_snapshot()).items()
+        if process["exe"] == "bash" and any(marker in arg for arg in process["argv"])
+    ]
+    machine.succeed(f"echo -500 > /proc/{bash_pid}/oom_score_adj", timeout=HANG_TIMEOUT)
     machine.succeed(alice(f"echo 1000 > /proc/{pid}/oom_score_adj; touch {gate}"), timeout=HANG_TIMEOUT)
     wait_agent_gone(scope, members)
     wait_for_recovery(tid, "The kernel OOM killer killed your process because "

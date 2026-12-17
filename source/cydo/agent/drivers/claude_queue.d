@@ -460,7 +460,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			continue;
 		}
 
-		// Pinned Claude 2.1.330 uses the same content extractor and logger for enqueues and editor pops.
+		// Claude 2.1.330 used the same content extractor and logger for enqueues and editor pops.
 		auto queueEvidence = Evidence(row.queueContent, row.omittedQueueContent);
 		switch (row.operation)
 		{

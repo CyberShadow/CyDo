@@ -12,6 +12,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "isImage",
     "noOutputExpected",
     "backgroundTaskId",
+    // This duplicates the output file in task lifecycle metadata. No describe string found.
+    "backgroundOutputPath",
     "backgroundedByUser",
     "assistantAutoBackgrounded",
     "persistedOutputPath",
@@ -130,6 +132,10 @@ const knownResultFields: Record<string, Set<string>> = {
     // SendMessage can resume it. Informational for CyDo.
     "toolsUsed",
     "canContinueAgent",
+    // Subagent advice notes. No describe string found.
+    "adviceNotes",
+    // The tools-used line duplicates text in the result. No describe string found.
+    "toolsUsedLine",
   ]),
   "claude/Agent": new Set([
     "status",
@@ -167,6 +173,10 @@ const knownResultFields: Record<string, Set<string>> = {
     // SendMessage can resume it. Informational for CyDo.
     "toolsUsed",
     "canContinueAgent",
+    // Subagent advice notes. No describe string found.
+    "adviceNotes",
+    // The tools-used line duplicates text in the result. No describe string found.
+    "toolsUsedLine",
   ]),
   "claude/TaskCreate": new Set(["task"]),
   "claude/TaskGet": new Set(["task"]),

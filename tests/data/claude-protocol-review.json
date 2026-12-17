@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "claudeCode": "2.1.330",
-  "agentSdk": "0.3.330",
+  "claudeCode": "2.1.348",
+  "agentSdk": "0.3.348",
   "binarySha256": {
-    "linux-x64": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb",
-    "linux-arm64": "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444"
+    "linux-x64": "4b9d91c439fe61367d06c797a894a59838b82b8b381425660361cf04cfcc5257",
+    "linux-arm64": "e39ac5dcb574a0bb2055c2e1b192f9ec81e4a2b9d42fd07e7fa119d04f06f8ee"
   },
   "stdin": {
     "control_request": {
@@ -43,7 +43,8 @@
         "state": {"class": "read", "sources": ["observed", "source-330"], "note": "Queue lifecycle state"},
         "type": {"class": "read", "sources": ["observed", "source-330"], "note": "Frame discriminator"},
         "uuid": {"class": "ignored", "sources": ["observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
-        "wakeup_source": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"}
+        "wakeup_source": {"class": "ignored", "sources": ["source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["observed"], "note": "UTC time when the CLI wrote a stream-json line without a timestamp. CyDo does not order frames by this clock."}
       }
     },
     "control_cancel_request": {
@@ -62,6 +63,7 @@
       "sources": ["sdk", "observed", "source-330"],
       "note": "Dispatches CLI-initiated control operations",
       "fields": {
+        "flush": {"class": "ignored", "sources": ["observed"], "note": "Observed as true on CLI hook callbacks. CyDo reads each complete line as it arrives. No describe string found."},
         "request": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Control operation and request payload"},
         "request_id": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Correlation ID for the host reply"},
         "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"}
@@ -87,7 +89,8 @@
         "rate_limit_info": {"class": "read", "sources": ["sdk", "source-330"], "note": "Rate limit state and utilization"},
         "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "result/error_during_execution": {"class": "translated", "sources": ["sdk"], "note": "ClaudeResult translates the completed turn and records its result status"},
@@ -130,7 +133,9 @@
         "session_id": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "subtype": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame subtype discriminator"},
         "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "usage_limit": {"class": "ignored", "sources": ["sdk", "layout"], "note": "Account usage limit reset time in Unix seconds and optional limit type. Present while the retry waits for the limit to reset. CyDo displays the retry diagnostic."},
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "UTC time when the CLI wrote a stream-json line without a timestamp. CyDo does not order frames by this clock."}
       }
     },
     "system/background_tasks_changed": {
@@ -142,7 +147,9 @@
         "subtype": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame subtype discriminator"},
         "tasks": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Current background task snapshots"},
         "type": {"class": "read", "sources": ["sdk", "observed", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "waiting_task_ids": {"class": "ignored", "sources": ["layout"], "note": "“Ids of the background subagents that are not in tasks and that this process will start again when a background command of their own has ended.” Deferred follow-up: show waiting subagents from this replacing list."},
+        "written_at": {"class": "ignored", "sources": ["observed"], "note": "UTC time when the CLI wrote a stream-json line without a timestamp. CyDo does not order frames by this clock."}
       }
     },
     "system/cloud_session_delta": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
@@ -159,7 +166,8 @@
         "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Transcript row identifier"}
+        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Transcript row identifier"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/control_request_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
@@ -185,7 +193,8 @@
         "stdout": {"class": "read", "sources": ["sdk", "source-330"], "note": "Hook standard output"},
         "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/hook_started": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
@@ -207,7 +216,8 @@
         "tag": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "tool_use_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Notice identity"}
+        "uuid": {"class": "read", "sources": ["sdk", "source-330"], "note": "Notice identity"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/inherited_asks_settled": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
@@ -240,7 +250,8 @@
         "subtype": {"class": "read", "sources": ["observed"], "note": "Frame subtype discriminator"},
         "trigger": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"},
         "type": {"class": "read", "sources": ["observed"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["observed"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["observed"], "note": "UTC time when the CLI wrote a stream-json line without a timestamp. CyDo does not order frames by this clock."}
       }
     },
     "system/model_refusal_fallback": {
@@ -264,7 +275,8 @@
         "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
         "trigger": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/model_refusal_no_fallback": {
@@ -281,7 +293,8 @@
         "session_id": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "subtype": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame subtype discriminator"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/notification": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
@@ -303,7 +316,8 @@
         "tool_name": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
         "tool_use_id": {"class": "read", "sources": ["sdk", "source-330"], "note": "Tool call whose permission was denied"},
         "type": {"class": "read", "sources": ["sdk", "source-330"], "note": "Frame discriminator"},
-        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"}
+        "uuid": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["layout"], "note": "“When the process wrote this message to stdout as a stream-json line”. CyDo does not order frames by this clock."}
       }
     },
     "system/plugin_install": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
@@ -335,7 +349,7 @@
     "system/ui_toast": {"class": "ignored", "sources": ["source-330"], "note": "TUI toast; CyDo has no TUI"},
     "system/vcs_state_changed": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
     "system/worker_shutting_down": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
-    "tool_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo displays tool lifecycle from tool calls and results"},
+    "tool_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo displays tool lifecycle from tool calls and results. The progress description mirrors the MCP permission-display subtitle"},
     "tool_use_summary": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "CyDo displays native tool calls individually"},
     "transcript_mirror": {
       "class": "partial",
@@ -379,9 +393,11 @@
       "direction": "cli_to_host",
       "request": {
         "agent_id": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "auto_mode_unchecked": {"class": "ignored", "sources": ["sdk"], "note": "Auto mode did not run its safety check. An allow applies to this call only and the CLI drops permission updates. CyDo does not opt in to these requests with askWhenAutoModeCannotCheck."},
         "blocked_path": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "classifier_approvable": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "decision_reason": {"class": "read", "sources": ["sdk"], "note": "Native permission rationale"},
+        "decision_reason_code": {"class": "ignored", "sources": ["layout"], "note": "“A closed-set code for a reason a host can act on, beside decision_reason_type”. Examples include classifier_transcript_too_long and org_ask_ceiling. CyDo handles the prompt using decision_reason_type and the existing rationale."},
         "decision_reason_type": {"class": "read", "sources": ["sdk"], "note": "Kind of the native permission decision"},
         "default_to_no": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "description": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
@@ -389,6 +405,7 @@
         "input": {"class": "read", "sources": ["sdk"], "note": "Arguments passed to the requested tool"},
         "matched_ask_rule": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "mcp_server": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
+        "non_blocking": {"class": "ignored", "sources": ["sdk"], "note": "“Set when Claude doesn’t wait for the answer, as for a call that auto mode blocked in a turn that has ended.” CyDo displays the prompt but does not act on this flag yet. Informational prompts are deferred to a follow-up."},
         "permission_suggestions": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "requires_user_interaction": {"class": "ignored", "sources": ["sdk"], "note": "CyDo permission and hook handling do not consume this request metadata"},
         "subtype": {"class": "read", "sources": ["sdk"], "note": "Permission request discriminator"},
@@ -408,12 +425,12 @@
     }},
     "elicitation": {"class": "unused", "sources": ["sdk"], "direction": "cli_to_host"},
     "file_suggestions": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
-    "get_binary_version": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_binary_version": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "Requests the responder’s CLI binary version. The standalone capture also returned launcherSignInGuards. CyDo does not send this operation."},
     "get_context_usage": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "get_hooks_listing": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "get_session_cost": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "get_settings": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
-    "get_task_output": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "get_task_output": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "The response task_id identifies the task named in the request and lets clients reject replies for a different task when request IDs collide. CyDo does not send this operation."},
     "get_usage": {
       "class": "sent",
       "sources": ["sdk", "observed"],
@@ -434,7 +451,9 @@
       "direction": "cli_to_host",
       "request": {
         "callback_id": {"class": "read", "sources": ["sdk", "observed"], "note": "Registered host callback ID"},
+        "deadline_ms": {"class": "ignored", "sources": ["layout"], "note": "“How long after issued_at, in milliseconds, the sender waits before proceeding without an answer.” Device clients use delivery age to decide staleness. CyDo handles the local callback."},
         "input": {"class": "read", "sources": ["sdk", "observed"], "note": "PreToolUse hook event payload"},
+        "issued_at": {"class": "ignored", "sources": ["layout"], "note": "“Epoch milliseconds on the sender’s clock when this request was issued”. Informational only."},
         "subtype": {"class": "read", "sources": ["sdk", "observed"], "note": "Hook callback discriminator"},
         "tool_use_id": {"class": "ignored", "sources": ["sdk", "observed"], "note": "CyDo permission and hook handling do not consume this request metadata"}
       },
@@ -445,7 +464,7 @@
     "initialize": {
       "class": "sent",
       "sources": ["sdk", "observed"],
-      "note": "Registers the host tool hook and acknowledges control startup",
+      "note": "Registers the host tool hook and acknowledges control startup. CyDo supplies CLI settings through launch arguments. CyDo leaves askWhenAutoModeCannotCheck unset, so the CLI refuses calls when the auto mode safety check is unavailable.",
       "direction": "host_to_cli",
       "response": {
         "account": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
@@ -462,6 +481,8 @@
         "hook_on_failure_supported": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "hooks_applied": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "hooks_when_unanswered_kept": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "host_worded_ask_rules": {"class": "ignored", "sources": ["observed"], "note": "Desktop permission card capability when an ask rule also matches. CyDo does not supply card wording."},
+        "host_worded_asks": {"class": "ignored", "sources": ["observed"], "note": "Desktop permission card capability for a host that supplies the wording. CyDo uses the CLI permission prompt contract."},
         "ide_rc_auto_enable_gate": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "mcp_servers_applied": {"class": "ignored", "sources": ["sdk"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "models": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
@@ -473,9 +494,13 @@
         "remote_control_auto_enable": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "remote_control_auto_on_by_default": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "remote_control_available": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "resumes_deferred_tool": {"class": "ignored", "sources": ["sdk"], "note": "A tool call deferred by PreToolUse starts a turn without a prompt and a result follows. CyDo keeps stdin open throughout the session."},
+        "sandbox_enabled": {"class": "ignored", "sources": ["observed"], "note": "Whether the CLI command sandbox is enabled. Initialization uses the acknowledgement."},
         "sdk_mcp_manifests_parked": {"class": "ignored", "sources": ["sdk"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
         "session_state": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
-        "user_output_styles_dir": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"}
+        "settings_applied": {"class": "ignored", "sources": ["sdk"], "note": "Confirms whether the settings named in initialize are the settings the process took at launch under --initialize-fields=settings. CyDo passes its settings through launch arguments."},
+        "user_output_styles_dir": {"class": "ignored", "sources": ["observed"], "note": "Initialization uses the acknowledgement; this metadata is left with the CLI"},
+        "work_in_flight": {"class": "ignored", "sources": ["observed"], "note": "Reports outstanding CLI work during initialize. CyDo derives activity from the session events."}
       }
     },
     "interrupt": {
@@ -490,12 +515,12 @@
     },
     "list_models": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "list_permission_rules": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
-    "mcp_call": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_call": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "soft_error_result requests the tool error as a structured result. CyDo does not send this operation."},
     "mcp_message": {"class": "unused", "sources": ["sdk"], "note": "The SDK declaration says this carries messages in both directions for SDK-hosted MCP servers", "direction": "both"},
     "mcp_read_resource": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "mcp_reconnect": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "mcp_set_servers": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
-    "mcp_status": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "mcp_status": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "The response mcpServers lists the current status of all MCP server connections. CyDo does not send this operation."},
     "mcp_toggle": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "read_file": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "register_repo_root": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
@@ -511,9 +536,12 @@
       "direction": "host_to_cli",
       "response": {
         "error": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
+        "firstRemovedUuids": {"class": "ignored", "sources": ["observed"], "note": "UUIDs at the start of the removed transcript suffix. CyDo applies the cut from the mirror marker."},
+        "lastKeptUuids": {"class": "ignored", "sources": ["observed"], "note": "UUIDs at the end of the retained transcript prefix. CyDo applies the cut from the mirror marker."},
         "precedingAssistantUuid": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
         "prefillText": {"class": "ignored", "sources": ["observed"], "note": "CyDo leaves this reply metadata with the CLI"},
         "reason": {"class": "read", "sources": ["observed"], "note": "Why Claude refused the requested rewind"},
+        "removedUserMessageUuids": {"class": "ignored", "sources": ["observed"], "note": "UUIDs of removed user messages. CyDo applies the cut from the mirror marker."},
         "rewound": {"class": "read", "sources": ["observed"], "note": "Whether the CLI accepted the rewind"},
         "targetMessageUuid": {"class": "read", "sources": ["observed"], "note": "Acknowledged target checked against CyDo’s request"}
       }
@@ -529,6 +557,7 @@
         "error": {"class": "ignored", "sources": ["sdk"], "note": "The driver uses canRewind to decide whether to offer a preview"},
         "filesChanged": {"class": "read", "sources": ["sdk", "observed"], "note": "Files the rewind would change"},
         "insertions": {"class": "read", "sources": ["sdk", "observed"], "note": "Lines inserted by the original edits"},
+        "skippedForFailedBackup": {"class": "ignored", "sources": ["sdk"], "note": "Count of files left untouched because a backup failed. The dry-run filesChanged list already excludes them. Reporting skipped files is deferred to a follow-up."},
         "skippedLinks": {"class": "ignored", "sources": ["sdk"], "note": "Reports link-safety refusals for real rewinds, whose body is discarded"}
       }
     },
@@ -539,16 +568,18 @@
     "set_model": {"class": "sent", "sources": ["sdk"], "note": "Switches the active Claude model", "direction": "host_to_cli", "response": {
       "model": {"class": "read", "sources": ["observed"], "note": "Model reported by the CLI after switching"}
     }},
-    "set_permission_mode": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
+    "set_permission_mode": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "The response mode reports the permission mode now in effect, which can differ from the requested mode. CyDo does not send this operation."},
     "stop_task": {"class": "sent", "sources": ["sdk"], "note": "Asks Claude Code to stop a native task", "direction": "host_to_cli", "response": {}},
     "update_settings": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"}
   },
   "journal": {
     "agent_metadata": {"class": "translated", "sources": ["observed"], "note": "Identifies native subagents during transcript mirror discovery"},
+    "api-request-route": {"class": "ignored", "sources": ["observed"], "note": "Internal model request routing bookkeeping, including a credential source label."},
     "assistant": {"class": "translated", "sources": ["observed"], "note": "Renders persisted assistant content and tool calls"},
     "atis-latch": {"class": "ignored", "sources": ["observed"], "note": "Internal CLI latch state"},
     "attachment": {"class": "translated", "sources": ["observed"], "note": "Parses context attachments and renders hook diagnostics"},
     "cost-state": {"class": "translated", "sources": ["observed"], "note": "Restores accumulated usage without persisted result frames"},
+    "curious-sprout": {"class": "ignored", "sources": ["layout"], "note": "The SDK wrapper saves and restores the CLI’s chat marker from this row."},
     "file-history-snapshot": {"class": "ignored", "sources": ["observed"], "note": "Claude Code owns the native file rewind snapshots"},
     "last-prompt": {"class": "translated", "sources": ["observed"], "note": "Carries the active transcript leaf and the live rewind marker"},
     "mode": {"class": "ignored", "sources": ["observed"], "note": "Native mode bookkeeping; CyDo owns task modes"},

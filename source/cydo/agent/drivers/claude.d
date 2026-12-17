@@ -45,8 +45,8 @@ import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryDir,
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.foundation.text.title : truncateTitle;
 
-// Match String.trim().toLowerCase() in the pinned Claude Code 2.1.330
-// --effort parser. The SDK control does not trim ordinary effort values.
+// Match String.trim().toLowerCase() in Claude Code's --effort parser, as
+// verified on 2.1.330. The SDK control does not trim ordinary effort values.
 package(cydo) string normalizeClaudeEffort(string effort)
 {
 	import std.uni : toLower;
@@ -1868,7 +1868,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	@property bool supportsLiveModelChange() { return true; }
 	@property bool supportsSteering() { return true; }
 
-	// Effort levels declared by the pinned Claude Code 2.1.330 parser.
+	// Effort levels verified against the Claude Code 2.1.330 parser.
 	@property const(string)[] effortLevels() { return ["low", "medium", "high", "xhigh", "max", "med", "ultracode"]; }
 
 	@property bool supportsDeveloperPrompt() { return true; }
@@ -4814,6 +4814,18 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		@JSONOptional bool is_api_error_message;
 		@JSONOptional JSONFragment uuid;
 		@JSONOptional string local_command_source;
+		// “In a cloud session, after a safety refusal that leaves the turn’s artifact saves for the host to undo”. CyDo runs the CLI locally.
+		@JSONOptional JSONFragment artifact_undo;
+		// “Display-only: this frame’s one content block named the session’s plan file when it was made.” Live frames carry it only to VS Code.
+		@JSONOptional JSONFragment names_plan_file;
+		// “[A] host (the self-hosted runner, claude-code-server) writes [it] in Claude Code’s place when the session process fails to start or exits abnormally.” CyDo runs the CLI locally.
+		@JSONOptional JSONFragment runner_exit;
+		// “Uuids of the messages in which a usage limit refused the turn before this one.”
+		// Deferred follow-up: retract the superseded refused turns as with retracted_message_uuids.
+		@JSONOptional JSONFragment supersedes_limit_refusals;
+		// “Row text for this message’s tool_use blocks, keyed by block id”.
+		// Deferred follow-up: use native running, done and failed labels where provided.
+		@JSONOptional JSONFragment tool_use_labels;
 		ClaudeMessage message;
 		/// Indexes into message.content of the thinking blocks the server
 		/// tagged as narration. Claude Code decodes the tag from the block
@@ -8209,6 +8221,16 @@ private mixin template ClaudeUserUnhandledFields()
 	@JSONOptional JSONFragment agent_id;
 	@JSONOptional JSONFragment subagent_type;
 	@JSONOptional JSONFragment task_description;
+	// “In a cloud session, after a safety refusal that leaves the turn’s artifact saves for the host to undo”. CyDo runs the CLI locally.
+	@JSONOptional JSONFragment artifact_undo;
+	// “If a usage limit or a lack of usage credits refuses its turn before any reply, later turns read a short note in place of the prompt’s last content block.” The CLI owns this prompt handling.
+	@JSONOptional JSONFragment drop_if_usage_limited;
+	// “On a user-role message that holds what a local command printed, the command that printed it”. CyDo already projects the output.
+	@JSONOptional JSONFragment local_command_run;
+	// “On the echo that starts the turn of a / command that the session’s own scheduler ran”. The CLI owns the scheduler.
+	@JSONOptional JSONFragment names_own_command;
+	// “True on a message with shouldQuery false: a claude-code-server worker sends the text in its untrusted-document fences to Claude as a tool result.” CyDo runs the CLI locally.
+	@JSONOptional JSONFragment as_tool_result;
 	// Files a remote client attaches to an inbound prompt. CyDo never sends these.
 	@JSONOptional JSONFragment file_attachments;
 	// Remote MCP App widget state. The CLI uses it only on headless cloud workers.
@@ -8255,6 +8277,12 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 	{
 		@JSONOptional string parent_tool_use_id;
 		@JSONOptional bool isSidechain;
+		// “[T]his frame’s one content block named the session’s plan file when it was made.” Display-only, persisted in the session.
+		@JSONOptional JSONFragment names_plan_file;
+		// “It is the runner_exit of the error result posted with it”. CyDo runs the CLI locally.
+		@JSONOptional JSONFragment runner_exit;
+		// “True when this assistant message was truncated by an interrupt/abort or a broken stream”.
+		@JSONOptional JSONFragment isAbortedMidStream;
 		@JSONOptional bool isApiErrorMessage;
 		@JSONOptional JSONFragment uuid;
 		ClaudeMessage message;
@@ -8822,6 +8850,7 @@ package(cydo) enum claudeDroppedHistoryTypes = [
 	"bridge-session",
 	"content-replacement",
 	"continued-in",
+	"curious-sprout",
 	"data-flow-incomplete",
 	"data-flow-records",
 	"derived-from",
@@ -10504,6 +10533,10 @@ package(cydo) struct ClaudeResult
 	@JSONOptional JSONFragment interrupted_by_shutdown;
 	// CyDo does not request automatic rewind restoration.
 	@JSONOptional JSONFragment restored_rewind;
+	// Replay marker on the result variant, inferred from its layout. The
+	// stored description for historical on assistant messages identifies
+	// it as Remote Control bridge metadata. CyDo does not use that bridge.
+	@JSONOptional JSONFragment historical;
 	// Only synthesized by the self-hosted runner, which CyDo does not use.
 	@JSONOptional JSONFragment runner_exit;
 	// Only emitted by the cloud client, which CyDo does not use.
@@ -10969,6 +11002,16 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 		@JSONOptional string overageDisabledReason;
 		@JSONOptional bool isUsingOverage;
 		@JSONOptional double surpassedThreshold;
+		// “Usage-limit grace signal.” The field can stay set at hard exhaustion. CyDo uses the limit status and reset time.
+		@JSONOptional JSONFragment rateLimitGraceActive;
+		// “True while usage is paused for the organization, absent otherwise.” CyDo uses the limit status.
+		@JSONOptional JSONFragment dailyCapPaused;
+		// “The API reports the member’s own spend limit as reached”. CyDo uses the limit status.
+		@JSONOptional JSONFragment memberSpendLimit;
+		// “The weekly window, present only on status allowed while the server says it is used fast early on.”
+		@JSONOptional JSONFragment fastWeeklyPace;
+		// “The usage of each limit that some models have to themselves”. CyDo projects its existing rate-limit windows.
+		@JSONOptional JSONFragment usageScopes;
 		@JSONOptional Nullable!ClaudePushWindows unifiedWindows;
 		JSONExtras _extras;
 	}
@@ -11626,12 +11669,28 @@ private string translateCompactBoundary(string rawLine)
 	{
 		@JSONOptional string trigger;
 		@JSONOptional int pre_tokens;
+		// “Deferred-tool names discovered before this compaction.” Claude Code uses them to restore its tool filter.
+		@JSONOptional JSONFragment pre_compact_discovered_tools;
+		// “The summary was generated in the background at the autocompact threshold and swapped in when prompt-too-long fired”.
+		@JSONOptional JSONFragment precomputed;
+		// “Ordered messagesToKeep UUIDs. Supersedes preserved_segment”. CyDo displays the compaction boundary.
+		@JSONOptional JSONFragment preserved_messages;
+		// “Relink info for messagesToKeep.” CyDo displays the compaction boundary.
+		@JSONOptional JSONFragment preserved_segment;
 	}
 
 	@JSONPartial static struct RowCompactMetadata
 	{
 		@JSONOptional string trigger;
 		@JSONOptional int preTokens;
+		// “Deferred-tool names discovered before this compaction.” Claude Code uses them to restore its tool filter.
+		@JSONOptional JSONFragment preCompactDiscoveredTools;
+		// “The summary was generated in the background at the autocompact threshold and swapped in when prompt-too-long fired”.
+		@JSONOptional JSONFragment precomputed;
+		// “Ordered messagesToKeep UUIDs. Supersedes preserved_segment”. CyDo displays the compaction boundary.
+		@JSONOptional JSONFragment preservedMessages;
+		// “Relink info for messagesToKeep.” CyDo displays the compaction boundary.
+		@JSONOptional JSONFragment preservedSegment;
 	}
 
 	@JSONPartial static struct RawCompact
@@ -11747,6 +11806,9 @@ package(cydo) struct ClaudeTaskStarted
 	@JSONOptional JSONFragment diagnostics;
 	// OS process ID of the background task's shell. No describe string found.
 	@JSONOptional long shell_pid;
+	// “True for a subagent that takes send_task_message from the person’s
+	// Claude app while it runs.” CyDo does not send native task messages.
+	@JSONOptional bool accepts_messages;
 	mixin ClaudeStdoutWriteClock;
 	JSONExtras _extras;
 }
@@ -11793,6 +11855,28 @@ private BackgroundWork[] parseLiveBackgroundTasks(string rawLine)
 		string task_id;
 		string description;
 		@JSONOptional bool ambient;
+		// “True for a subagent that takes send_task_message from the person’s Claude app while it runs.” CyDo does not send native task messages.
+		@JSONOptional JSONFragment accepts_messages;
+		// “True for a run of a resumed subagent (local_agent) that the tool call which resumed it waits for”. CyDo consumes the snapshot as a level signal.
+		@JSONOptional JSONFragment awaited;
+		// “True for a task whose work goes on outside this process”.
+		// Deferred follow-up: show it as running without making the local process stay up for it.
+		@JSONOptional JSONFragment off_host;
+		// “task_id of the subagent (local_agent) task whose agent launched this subagent, shell, monitor or workflow task.” CyDo uses task_id for the snapshot.
+		@JSONOptional JSONFragment parent_task_id;
+		// “Id of one run of the task”. CyDo uses task_id for the snapshot.
+		@JSONOptional JSONFragment run_id;
+		// “When this process began tracking the task, in epoch ms, for a client that never saw its task_started.”
+		// Deferred follow-up: use it when the initial task event was missed.
+		@JSONOptional JSONFragment start_time;
+		// “Agent type of a local_agent task”. CyDo displays the task description.
+		@JSONOptional JSONFragment subagent_type;
+		// Native task type. CyDo displays the task description.
+		@JSONOptional JSONFragment task_type;
+		// “The same id as on the task’s task_notification. Set only beside
+		// off_host, since such a task may have no task_started.” CyDo uses
+		// task_id for the snapshot.
+		@JSONOptional JSONFragment tool_use_id;
 	}
 	@JSONPartial static struct BackgroundTasksChanged
 	{
@@ -11826,6 +11910,9 @@ package(cydo) struct ClaudeTaskUpdated
 		// TODO: not used yet
 		@JSONOptional string description;
 		@JSONOptional JSONFragment end_time;
+		// “Auto mode’s warning on the finished work of a background subagent’s run (run_id).”
+		// Deferred follow-up: retain the warning by run_id and render its text.
+		@JSONOptional JSONFragment review_warning;
 		@JSONOptional JSONFragment total_paused_ms;
 		JSONExtras _extras;
 	}
@@ -11921,7 +12008,8 @@ package(cydo) struct ClaudeTaskNotification
 	@JSONOptional string entrypoint;
 	@JSONOptional JSONFragment diagnostics;
 	// Known CLI metadata that CyDo does not use.
-	// Only value is worker_restart; CyDo has no worker restarts.
+	// On resume, worker_restart closes an orphaned task as stopped.
+	// unfinished_at_resume closes a task with no recorded end as stopped or failed.
 	@JSONOptional JSONFragment reason;
 	// "How long a shell task's command ran, in ms: from its launch,
 	// including any time in the foreground before it moved to the background,
@@ -11945,7 +12033,8 @@ package(cydo) struct ClaudeTaskNotification
 	@JSONOptional JSONFragment no_report_note;
 	// The last summary line is Claude's note about pending background work.
 	@JSONOptional JSONFragment summary_ends_in_waiting_note;
-	// Task type when a resumed process closes an unfinished task.
+	// local_agent or local_workflow, only for unfinished_at_resume when
+	// this process sent no task_started for the task.
 	@JSONOptional JSONFragment task_type;
 	// The subagent finished a turn and is waiting for its own agents.
 	@JSONOptional JSONFragment waiting_on_agents;

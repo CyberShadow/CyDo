@@ -6,6 +6,7 @@ and the frames exercised in selected harness cells to
 
 1. **Identify the build.** Fetch the matching SDK and installer manifest. The
    CLI version is `2.1.<patch>` and the SDK version is `0.3.<patch>`.
+   Run the snippets from the repository root in the same Bash session.
 
    ```sh
    old_cli=2.1.330
@@ -46,19 +47,25 @@ and the frames exercised in selected harness cells to
    binary. The Nix install phase changes its ELF interpreter.
 
 2. **Update the pins.** In `flake.nix`, set the CLI and SDK versions together.
-   For each fetcher, clear its hash and copy the hash from the resulting Nix
-   mismatch. Use a native builder or prefetch the arm64 archive with
-   `nix store prefetch-file --unpack URL` to obtain its unpacked hash. Build
-   `nix build -L .#claude-sdk-inventory` with the updated CLI and SDK.
+   For each fetcher, use `final.lib.fakeHash` in the overlay and copy the
+   hash from the resulting Nix mismatch. You can also use
+   `nix store prefetch-file --unpack --json URL` for each npm archive,
+   including arm64 on an x64 host. Use the unpacked hash for `fetchzip`
+   and the binary checksum from step 1 for the review manifest. Build
+   the inventory package with `nix build -L .#claude-sdk-inventory`.
 
-3. **Diff SDK declarations.** Extract the old SDK tarball the same way.
-   Set `typescript` to the pinned TypeScript module directory, for example
-   `node_modules/typescript` under the nixpkgs TypeScript package's
-   `lib` directory. Run the extractor for each SDK directory and diff the
-   outputs. See the [extractor contract](../scripts/claude-inspect/README.md)
+3. **Diff SDK declarations.** Extract the old SDK tarball and use the same
+   TypeScript module as the inventory package. See the
+   [extractor contract](../scripts/claude-inspect/README.md)
    for the response naming convention and its limits.
 
    ```sh
+   old_sdk="$scratch/old-sdk"
+   old_sdk_version=0.3.${old_cli##*.}
+   mkdir "$old_sdk"
+   curl -fsSL "$registry/claude-agent-sdk/-/claude-agent-sdk-$old_sdk_version.tgz" -o "$scratch/old-sdk.tgz"
+   tar -xzf "$scratch/old-sdk.tgz" --strip-components=1 -C "$old_sdk"
+   typescript=$(nix eval --raw .#claude-sdk-inventory.CYDO_TEST_TYPESCRIPT)
    node scripts/claude-inspect/sdk-inventory.cjs --typescript "$typescript" --sdk "$old_sdk" > "$scratch/old-sdk.json"
    node scripts/claude-inspect/sdk-inventory.cjs --typescript "$typescript" --sdk "$scratch/sdk" > "$scratch/new-sdk.json"
    diff -u "$scratch/old-sdk.json" "$scratch/new-sdk.json"
@@ -90,6 +97,10 @@ and the frames exercised in selected harness cells to
    declaration. The D translator's serialized fields and comments own
    translated kinds. Classify other declarations in the manifest, preserving
    independent source evidence when removing stale `sdk` claims.
+   Record new keys on ignored kinds and unused operations in the parent
+   note when the key affects the rationale. For native tool result
+   payloads that the e2e diagnostics report, review the entries in
+   [toolResultFields.ts](../web/src/toolResultFields.ts).
 
    Look up meanings with
    `python3 scripts/claude-inspect/aot-image.py describe BINARY FIELD` or
@@ -126,12 +137,42 @@ and the frames exercised in selected harness cells to
    node scripts/claude-inspect/capture.mjs --diff "$scratch/old-capture.json" "$scratch/new-capture.json"
    ```
 
+   The standalone capture also sends diagnostic operations CyDo does not
+   send. Review their new keys under the unused operation's disposition.
+   The six harness cases with `claudeProtocol` check CyDo's actual requests
+   and responses.
+
+   - Basic message and response ([basic-flow.test.ts](../tests/harness/basic-flow.test.ts)).
+   - Usage model follows Claude's overload fallback for the turn, then the
+     next turn's model ([usage-rollover.test.ts](../tests/harness/usage-rollover.test.ts)).
+   - Task waiting for a background command is nudged after restart
+     ([resume.test.ts](../tests/harness/resume.test.ts)).
+   - Restores headless history after two peer reloads and a request error
+     ([history-resume.test.ts](../tests/harness/history-resume.test.ts)).
+   - Viewing a finished Claude subagent keeps its activity time
+     ([claude-subagent-recency.test.ts](../tests/harness/claude-subagent-recency.test.ts)).
+   - Replays stale checkpoints after a backend restart
+     ([history-resume.test.ts](../tests/harness/history-resume.test.ts)).
+
 6. **Review layout candidates.** Run
    `python3 scripts/claude-inspect/aot-image.py diff OLD NEW` for two
    supported AOT images. For the JS-to-AOT transition from 2.1.330 to 2.1.348,
    run `python3 scripts/claude-inspect/aot-image.py layouts NEW` and review the
-   full table. Classify relevant fields with the `layout` source. The kind
-   entry covers fields of ignored kinds.
+   full table using the x64 binary from step 1. Match the candidate
+   key sets against each translated kind’s D struct, its nested structs,
+   and the field maps for partially translated kinds. Use distinctive
+   keys to distinguish variants that share an envelope. Classify a
+   layout-only candidate when its meaning is established by a describe
+   string, corroborating stored strings, or SDK wrapper text. Put these
+   fields on the matching D struct or in the applicable manifest field map
+   with the `layout` source. Leave undescribed layout-only candidates
+   unclassified. The gates can report observed kinds and outer fields,
+   including extras from full translators and nested structs that collect
+   extras. Nested partial structs that discard undeclared keys are a
+   blind spot. See [Residual gap](#residual-gap). The kind entry covers
+   fields of ignored kinds. When a layout suggests a journal row,
+   corroborate its purpose with the SDK wrapper or other stored strings
+   before classifying it.
 
 7. **Investigate unresolved behaviour.** For a specific function, locate the
    relevant string reference and disassemble the corresponding range in a
@@ -180,5 +221,12 @@ The gate guarantees complete classification of three inputs: the SDK declaration
 - the static recall check that each type CyDo dispatches still exists in the binary;
 - the hidden mirror-flag anchor;
 - history-row discovery from the binary's policy tables.
+
+For stdout events, the capture inventory records outer keys. For mirrored
+journals, it records row types. A nested partial parser that collects no
+extras can drop an undeclared field even in an observed frame. For example,
+the capture can observe `compact_metadata` without reporting a new key such
+as `post_tokens` inside it. The same applies to the entries in
+`background_tasks_changed.tasks`.
 
 Journal coverage is now observation plus layout review only. A native decoder project that would close this gap is drafted separately.

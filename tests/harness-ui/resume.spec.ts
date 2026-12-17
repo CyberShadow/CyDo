@@ -662,6 +662,7 @@ gracefulRestartTest(
       id?: string;
       tool_use_id?: string;
       text?: string;
+      content?: unknown;
     };
     type HistoryRecord = {
       type: string;
@@ -707,7 +708,11 @@ gracefulRestartTest(
         (block) =>
           block.type === "tool_result" && block.tool_use_id === taskTool.id,
       );
-    expect(results).toHaveLength(0);
+    expect(results).toHaveLength(1);
+    expect(results[0].content).toContain(
+      "The session was interrupted while this call was waiting",
+    );
+    expect(results[0]).not.toHaveProperty("is_error");
 
     type ClaudeRequestProbe = {
       type: string;
