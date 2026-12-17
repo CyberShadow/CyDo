@@ -27,20 +27,31 @@ export function ResourceTaskNotice({
   return (
     <div class={missing ? "import-placeholder" : "resume-bar"}>
       {missing ? (
-        <span>
-          This {name} no longer exists in {harness}.
-        </span>
+        <>
+          <span>
+            This {name} no longer exists in {harness}.
+          </span>
+          {owner !== undefined && (
+            <TaskLink tid={owner} layout="chip" testId="resource-owner-link" />
+          )}
+        </>
       ) : (
-        <span>
+        <span class="resource-task-notice-text">
           {harness} {name}
-          {owner !== undefined ? " of " : ""}
+          {owner !== undefined && (
+            <>
+              {" of "}
+              <TaskLink
+                tid={owner}
+                layout="chip"
+                testId="resource-owner-link"
+              />
+            </>
+          )}
+          {!task.capabilities?.send && !task.capabilities?.draft && (
+            <>{owner !== undefined ? ", " : " · "}read-only</>
+          )}
         </span>
-      )}
-      {owner !== undefined && (
-        <TaskLink tid={owner} layout="chip" testId="resource-owner-link" />
-      )}
-      {!missing && !task.capabilities?.send && !task.capabilities?.draft && (
-        <span>{owner !== undefined ? ", " : " · "}read-only</span>
       )}
       {onInterrupt && (
         <button class="btn btn-stop" onClick={onInterrupt}>
