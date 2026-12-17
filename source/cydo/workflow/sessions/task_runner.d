@@ -6187,12 +6187,9 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
-	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
-	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
 	import posix = core.sys.posix.unistd;
 	import cydo.agent.process : FixtureProcessCleanup;
-	import cydo.foundation.testing : FixtureExitHandshake;
-	import std.exception : errnoEnforce;
+	import cydo.foundation.testing : FixtureExitHandshake, FixtureReleaseGate;
 	import std.file : write;
 	import std.string : toStringz;
 
@@ -6219,18 +6216,14 @@ unittest
 			bool unexpectedWake;
 			bool replacementDetached;
 			auto executable = task.launch.executablePath;
-			auto release = executable ~ ".release";
-			errnoEnforce(mkfifo(release.toStringz, S_IRUSR | S_IWUSR) == 0);
-			auto releaseFd = open(release.toStringz, O_RDWR | O_CLOEXEC);
-			errnoEnforce(releaseFd >= 0);
-			scope (exit) if (releaseFd >= 0) posix.close(releaseFd);
+			auto gate = new FixtureReleaseGate(executable ~ ".release");
+			scope (exit) gate.dispose();
 			auto hold = executable ~ ".hold";
 			write(hold, "");
 			auto holdName = hold.toStringz;
 			auto originalFixture = new FixtureProcessCleanup(__traits(getMember, original, "process"), descendants: true);
 			auto handshake = new FixtureExitHandshake("Claude reap-first ending, inherited stdout release and replacement exit", {
-				posix.close(releaseFd);
-				releaseFd = -1;
+				gate.dispose();
 				posix.unlink(holdName);
 				originalFixture.kill();
 			});
@@ -6265,7 +6258,7 @@ unittest
 				if (handshake.fired())
 					return;
 				assert(callbacks.length == 0);
-				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
+				gate.release();
 			};
 			original.onEnding = (EndingCause cause, string reason) {
 				if (handshake.fired())
@@ -6315,7 +6308,7 @@ IFS= read -r user || exit 2
 touch "$0.started"
 IFS= read -r ack < "$0.ack" || exit 3
 exec 3< "$0.release" 4> "$ack"
-(IFS= read -r release <&3 && test "$release" = x && printf x >&4) &
+(IFS= read -r release <&3 && test -z "$release" && printf x >&4) &
 exit 0
 SCRIPT");
 }
