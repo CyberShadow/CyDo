@@ -6,6 +6,14 @@ Cases listed under "Must be handled" are real and in scope.
 
 ## General
 
+- **External input never crashes the backend.** Agent output, session files,
+  configuration and client requests may be rejected, but only cleanly and in
+  isolation (e.g. a task's "Failed to load session history" diagnostic, or
+  refusing to start on invalid configuration). Only a broken internal
+  invariant, i.e. a CyDo bug, may crash the backend.
+- **Clients send only what CyDo's frontend sends.** Requests or frames an
+  authenticated frontend never produces are out of scope.
+- **Only CyDo writes its database.** A hand-edited database is out of scope.
 - **One user at a time.** At most one person is acting on a given task at a
   time. Concurrent conflicting actions from several tabs/clients on the same
   task (e.g. two tabs clicking Undo simultaneously) are out of scope.
@@ -24,8 +32,20 @@ Cases listed under "Must be handled" are real and in scope.
   (e.g. a rewind) is one CyDo asked for. An unsolicited one is an error.
 - **Exit is a barrier.** After the process exits and its stdout is drained, no
   more frames arrive; the session files are final.
-- **The pinned CLI version defines live behaviour.** Older transcripts need
-  only replay correctly.
+
+## Harness versions and historical data
+
+- **Live communication targets the pinned harness only.** The pin tracks the
+  latest release. The stdin/stdout protocol, control requests, mirror frames
+  and other live behaviour of other versions are unsupported.
+- **Anything a released harness wrote loads and resumes.** A transcript or
+  other persisted session file written by any real release loads in CyDo and
+  resumes with the pinned harness.
+- **Other features on old data are best effort.** Fork, undo, exact rendering
+  and similar support for old sessions are worth adding only when cheap.
+- **Data no harness version writes is out of scope.** For example, hand-built
+  rows with field types or combinations no release emits. Only the crash rule
+  under General applies to it.
 
 ## Task paths
 

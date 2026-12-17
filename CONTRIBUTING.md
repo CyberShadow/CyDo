@@ -113,6 +113,19 @@ Check the screenshots for missing glyphs.
   fails consistently, treat it as a real regression. For the full suite, retry with
   `nix --option keep-going true flake check`.
 
+**Review scope:**
+
+- Reviewers and verifiers never report a case whose fix would extend CyDo
+  beyond its [operating assumptions](docs/assumptions.md). This covers every
+  exclusion there, for example: transcript rows or field types no released
+  harness writes, live behaviour of a non-pinned harness version, requests the
+  frontend never sends, a hand-edited database, or concurrent conflicting
+  actions on one task. Note such a case as an accepted limit at most, never as
+  a defect. Implementers and overseers reject such findings instead of adding
+  code for them.
+- A backend crash on external input is still a defect. Its fix is a clean,
+  isolated rejection, not compatibility handling.
+
 **Formatting:**
 ```bash
 cd web && npm run fmt   # Run prettier on frontend sources
