@@ -338,6 +338,8 @@ class HistoryEventPipeline
 		{
 			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
 		}
+		if (!invalidate && task.history.hasResourceResolution)
+			resolution.retainMissingDriverResource(task.history.resourceResolution);
 		bool missing = resolution.kind == TaskHistoryResolutionKind.missingResource;
 		bool changed = missing != task.resourceMissing;
 		task.resourceMissing = missing;
@@ -572,6 +574,7 @@ class HistoryEventPipeline
 	private void finishDriverLoad(int tid, HistoryQueue queue, DriverLoad load,
 		DriverHistory value, Exception failure)
 	{
+		assert(!value.missingResource, "Whole-session history cannot report a missing resource");
 		if (queue.pending.length == 0)
 			return;
 		Exception publicationFailure;
@@ -734,6 +737,8 @@ class HistoryEventPipeline
 		if (task is null || task.history.generation != load.generation)
 			return;
 
+		assert(task.resource.isVirtual);
+
 		auto unavailable = UnavailableHistory(UnavailableHistoryKind.driverRead, task.agentName,
 			access.sessionId, null, access.agent.nativeHistoryRule, access.profile);
 		Exception publicationFailure;
@@ -741,6 +746,7 @@ class HistoryEventPipeline
 			settleResourceLoad(tid, load, (ref ResourceOutcome outcome) {
 				if (failure !is null)
 					throw failure;
+				outcome.missing = value.missingResource;
 				outcome.history = translatedDriverHistory(tid, task.agentName, value);
 			}, value.mode, &unavailable, value.recheckResource);
 		catch (Exception error)
@@ -3948,6 +3954,102 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 }
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
+
+@("A missing driver-served virtual resource publishes an empty history")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	int[] published;
+	f.pipeline.host_.publishTaskSnapshot = (int tid) {
+		assert(f.task.resourceMissing);
+		assert(f.task.history.isLoaded && f.task.history.length == 0);
+		published ~= tid;
+	};
+
+	bool loaded;
+	f.pipeline.whenHistoryLoaded(f.tid, () { loaded = true; });
+	assert(f.reads.length == 1 && !loaded);
+	f.reads[0].fulfill(DriverHistory(missingResource: true));
+	drainNextTicks();
+
+	assert(loaded);
+	assert(published == [f.tid]);
+}
+
+@("Two queued reads observe the same missing driver-served generation")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	bool[] publications;
+	bool[] invalidations;
+	bool[] continuations;
+	f.pipeline.host_.publishTaskSnapshot = (int) {
+		publications ~= f.task.resourceMissing;
+	};
+	f.pipeline.host_.resourceHistoryInvalidated = (int, WebSocketAdapter[]) {
+		invalidations ~= f.task.resourceMissing;
+	};
+
+	f.pipeline.whenHistoryLoaded(f.tid, () { continuations ~= f.task.resourceMissing; });
+	f.pipeline.whenHistoryLoaded(f.tid, () { continuations ~= f.task.resourceMissing; });
+	assert(f.reads.length == 1 && continuations.length == 0);
+	f.reads[0].fulfill(DriverHistory(missingResource: true));
+	drainNextTicks();
+
+	import std.conv : text;
+	assert(f.reads.length == 1 && continuations == [true, true] && publications == [true]
+		&& invalidations.length == 0 && f.task.resourceMissing && f.task.history.isLoaded,
+		text("reads=", f.reads.length, " continuations=", continuations, " publications=", publications,
+			" invalidations=", invalidations, " missing=", f.task.resourceMissing,
+			" loaded=", f.task.history.isLoaded));
+}
+
+@("A missing driver result is retried after owner lineage changes or explicit invalidation")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	bool[] publications;
+	f.pipeline.host_.publishTaskSnapshot = (int) { publications ~= f.task.resourceMissing; };
+	f.pipeline.host_.resourceHistoryInvalidated = (int, WebSocketAdapter[]) {};
+
+	int replies;
+	f.pipeline.whenHistoryLoaded(f.tid, () { replies++; });
+	f.reads[0].fulfill(DriverHistory(missingResource: true));
+	drainNextTicks();
+	assert(replies == 1 && f.task.resourceMissing && f.task.history.length == 0);
+
+	f.pipeline.whenHistoryLoaded(f.tid, () { replies++; });
+	assert(replies == 2 && f.reads.length == 1 && publications == [true]);
+
+	f.resolution.resourceOwnerHistoryLineage++;
+	f.pipeline.whenHistoryLoaded(f.tid, () { replies++; });
+	assert(f.reads.length == 2 && replies == 2 && !f.task.resourceMissing);
+	f.reads[1].fulfill(DriverHistory(missingResource: true));
+	drainNextTicks();
+	assert(replies == 3 && f.task.resourceMissing && f.task.history.length == 0);
+
+	f.pipeline.resourceHistoryStale(f.tid);
+	f.pipeline.whenHistoryLoaded(f.tid, () { replies++; });
+	assert(f.reads.length == 3 && replies == 3 && !f.task.resourceMissing);
+	f.reads[2].fulfill(DriverHistory([TranslatedEvent(
+		`{"type":"turn/stop","uuid":"restored"}`, "restored prefix")]));
+	drainNextTicks();
+	assert(replies == 4 && !f.task.resourceMissing && f.task.history.length == 1);
+	assert(f.task.history.rawAt(0) == "restored prefix");
+}
+
+@("A whole-session driver read cannot report a missing resource")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto f = new DriverHistoryPipelineFixture;
+	f.pipeline.whenHistoryLoaded(f.tid, () {});
+	assert(f.reads.length == 1);
+	f.reads[0].fulfill(DriverHistory(missingResource: true));
+	assertThrown!AssertError(drainNextTicks());
+}
 
 @("A submission arriving during drain stays behind earlier deferred submissions")
 unittest

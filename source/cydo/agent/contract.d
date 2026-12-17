@@ -434,6 +434,8 @@ struct DriverHistory
 	bool recheckResource;
 	/// Native replay turns, including those without a visible history boundary.
 	string[] nativeTurnIds;
+	/// Valid only for virtual targets.
+	bool missingResource;
 }
 
 interface NativeSessionMetadataAgent : Agent
@@ -591,18 +593,28 @@ struct TaskHistoryResolution
 	NativeHistoryProfile missingResourceProfile;
 	string missingResourceSessionId;
 
+	private bool matchesResourceOwner(const ref TaskHistoryResolution other) const
+	{
+		return resourceOwnerSession is other.resourceOwnerSession
+			&& resourceOwnerAgent is other.resourceOwnerAgent
+			&& resourceOwnerHistoryLineage == other.resourceOwnerHistoryLineage;
+	}
+
+	private bool matchesResourceAccess(const ref TaskHistoryResolution other) const
+	{
+		return access_.agent is other.access_.agent && access_.profile.sameHistory(other.access_.profile)
+			&& access_.sessionId == other.access_.sessionId && access_.target == other.access_.target
+			&& access_.path_ == other.access_.path_ && access_.byteLimit == other.access_.byteLimit;
+	}
+
 	bool matchesResourceHistory(const ref TaskHistoryResolution other) const
 	{
-		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
-			|| resourceOwnerAgent !is other.resourceOwnerAgent
-			|| resourceOwnerHistoryLineage != other.resourceOwnerHistoryLineage)
+		if (kind_ != other.kind_ || !matchesResourceOwner(other))
 			return false;
 		final switch (kind_)
 		{
 		case TaskHistoryResolutionKind.access:
-			return access_.agent is other.access_.agent && access_.profile.sameHistory(other.access_.profile)
-				&& access_.sessionId == other.access_.sessionId && access_.target == other.access_.target
-				&& access_.path_ == other.access_.path_ && access_.byteLimit == other.access_.byteLimit;
+			return matchesResourceAccess(other);
 		case TaskHistoryResolutionKind.unavailable:
 			return unavailable_ == other.unavailable_;
 		case TaskHistoryResolutionKind.noSession:
@@ -642,12 +654,25 @@ public:
 		return result;
 	}
 
+	/// A driver reports absence after access was resolved. Keep that result
+	/// until the access identity changes or the pipeline invalidates it.
+	void retainMissingDriverResource(const ref TaskHistoryResolution previous)
+	{
+		if (kind_ != TaskHistoryResolutionKind.access || !access_.isDriverServed
+			|| previous.kind_ != TaskHistoryResolutionKind.missingResource
+			|| !previous.access_.isDriverServed)
+			return;
+		if (matchesResourceOwner(previous) && matchesResourceAccess(previous))
+			markResourceMissing();
+	}
+
 	void markResourceMissing()
 	{
 		assert(kind_ == TaskHistoryResolutionKind.access && !access_.target.isSession);
 		missingResourceProfile = access_.profile;
 		missingResourceSessionId = access_.sessionId;
-		access_ = HistoryAccess.init;
+		if (!access_.isDriverServed)
+			access_ = HistoryAccess.init;
 		kind_ = TaskHistoryResolutionKind.missingResource;
 	}
 
