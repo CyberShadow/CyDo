@@ -1295,7 +1295,7 @@ class TaskSessionRunner
 	{
 		Promise!void awaitStartup(AgentSession session)
 		{
-			if (session.inputState != InputState.starting)
+			if (session.publishedInputState != InputState.starting)
 				return resolve();
 			auto binding = &sessions_[tid];
 			if (binding.startup is null)
@@ -1704,6 +1704,36 @@ class TaskSessionRunner
 		}
 	}
 
+	private void mapSession(int tid, SessionBinding binding)
+	{
+		if (auto previous = tid in sessions_)
+			previous.session.onPublishedStateChanged = null;
+		sessions_[tid] = binding;
+		auto session = binding.session;
+		session.onPublishedStateChanged = () {
+			auto binding = tid in sessions_;
+			if (binding is null || binding.session !is session)
+				return;
+			auto task = host_.getTask(tid);
+			if (task is null)
+				return;
+			host_.publishTaskSnapshot(tid);
+			if (!task.sessionEndPending && binding.startup !is null && session.publishedInputState != InputState.starting
+				&& !session.inputClosed)
+			{
+				auto startup = binding.startup;
+				binding.startup = null;
+				startup.fulfill();
+			}
+		};
+	}
+
+	private void unmapSession(int tid)
+	{
+		sessions_[tid].session.onPublishedStateChanged = null;
+		sessions_.remove(tid);
+	}
+
 	private void removeSession(int tid, bool resourcesReleased = false, string startupStderr = null)
 	{
 		scope(exit) completeSessionDrain();
@@ -1719,7 +1749,7 @@ class TaskSessionRunner
 		removeLiveHistoryBinding(tid);
 		if (task !is null && task.nativeIdOnStartOwner is binding.session)
 			task.nativeIdOnStartOwner = null;
-		sessions_.remove(tid);
+		unmapSession(tid);
 		if (binding.provisionalWake && task !is null && task.status == TaskStatus.sleeping)
 			host_.conditionWaits().abandonWake(tid);
 		liveUsageBindings_.remove(tid);
@@ -1744,7 +1774,7 @@ class TaskSessionRunner
 	void bindResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile)
 	{
 		withTestProcessQueue(host_.getTask(tid));
-		sessions_[tid] = SessionBinding(session, agent, profile);
+		mapSession(tid, SessionBinding(session, agent, profile));
 		bindRunHost(tid, session.resourceRunHost);
 		session.onExit = (int) { removeSession(tid); };
 	}
@@ -1848,6 +1878,8 @@ class TaskSessionRunner
 			foreach (route; (*routes).values)
 				route.end(EndMode.finishTurn);
 			auto remaining = (*routes).keys;
+			foreach (route; (*routes).values)
+				route.onPublishedStateChanged = null;
 			resourceSessions_.remove(owner);
 			if (!shuttingDown)
 				foreach (tid; remaining)
@@ -1936,6 +1968,10 @@ class TaskSessionRunner
 			return sessionForTask(owner) is owningSession && isCurrentRoute() && !host_.shuttingDown();
 		}
 
+		route.onPublishedStateChanged = () {
+			if (acceptsEvents())
+				host_.publishTaskSnapshot(tid);
+		};
 		string reportedTurn;
 		route.onOutput = (TranslatedEvent event) {
 			auto turn = reportedTurn;
@@ -1985,6 +2021,7 @@ class TaskSessionRunner
 		route.onExit = (int) {
 			if (isCurrentRoute())
 			{
+				route.onPublishedStateChanged = null;
 				resourceSessions_[owner].remove(tid);
 				if (!host_.shuttingDown())
 				{
@@ -3632,47 +3669,19 @@ public:
 		}
 		if (tid in sessions_)
 			releaseSessionResources(tid);
-		sessions_[tid] = SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig, provisionalWake: provisionalWake);
+		mapSession(tid, SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
+			launch.sessionConfig, provisionalWake: provisionalWake));
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
 		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
-		session.onInputStateChanged = () {
-			auto binding = tid in sessions_;
-			if (binding is null || binding.session !is session)
-				return;
-			auto task = host_.getTask(tid);
-			if (task is null || task.sessionEndPending)
-				return;
-			host_.publishTaskSnapshot(tid);
-			if (binding.startup !is null && session.inputState != InputState.starting
-				&& !session.inputClosed)
-			{
-				auto startup = binding.startup;
-				binding.startup = null;
-				startup.fulfill();
-			}
-		};
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		if (!td.treeKilled)
 			host_.openToolCalls(tid);
 
-		if (auto deferred = cast(DeferredProcessSession) session)
-			deferred.onWorkerSpawned = {
-				if (sessionForTask(tid) is session && !host_.shuttingDown())
-					host_.publishTaskSnapshot(tid);
-			};
-		session.onPauseAvailabilityChanged = {
-			auto task = host_.getTask(tid);
-			if (task !is null && pauseStatus(task.status) && sessionForTask(tid) is session
-				&& !host_.shuttingDown() && host_.pauseUnavailableReason !is null
-				&& host_.pauseUnavailableReason() is null)
-				host_.publishTaskSnapshot(tid);
-		};
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
 				"Native session lifecycle callback returned an empty session ID");
@@ -3903,12 +3912,6 @@ public:
 				subject: agentExitWhilePausedDiagnostic);
 			host_.broadcastTask(tid, TranslatedEvent(toJson(notice), null));
 		};
-		session.onReaped = {
-			auto task = host_.getTask(tid);
-			if (task !is null && sessionForTask(tid) is session)
-				host_.publishTaskSnapshot(tid);
-		};
-
 		session.onEnding = (EndingCause cause, string reason) {
 			auto stored = tid in sessions_;
 			if (stored is null || stored.session !is session)
@@ -6789,7 +6792,7 @@ unittest
 			auto decision = new Promise!string;
 			string[] withdrawn;
 			string[] stages;
-			int endingSnapshots;
+			bool publishedEnding, publishedReap, publishedExit;
 			int[] writes;
 			bool validEnding;
 			bool validSnapshots = true;
@@ -6856,12 +6859,17 @@ unittest
 			runner.host_.publishTaskSnapshot = (int tid) {
 				if (!guard.fired() && task.ending && runner.sessionForTask(1) is session)
 				{
-					validSnapshots &= task.processQueue.deadPending && session.alive && session.inputClosed;
-					++endingSnapshots;
-					if (!session.canKill)
-						return;
-					decision.fulfill("{}");
-					gate.release();
+					validSnapshots &= task.processQueue.deadPending && session.inputClosed;
+					if (!session.alive)
+						publishedExit = publishedReap;
+					else if (!session.canKill)
+						publishedReap = publishedEnding;
+					else if (!publishedEnding)
+					{
+						publishedEnding = true;
+						decision.fulfill("{}");
+						gate.release();
+					}
 				}
 			};
 			socketManager.loop();
@@ -6869,7 +6877,8 @@ unittest
 			assert(validEnding && validSnapshots && allWakesReplaced);
 			assert(prompted == ["toolu_pending"] && permissionItems == ["toolu_pending", "toolu_pending"]);
 			assert(writes == [1, 2]);
-			assert(endingSnapshots == 2 && !task.ending && !task.processQueue.deadPending);
+			assert(publishedEnding && publishedReap && publishedExit);
+			assert(!task.ending && !task.processQueue.deadPending);
 			assert(replacementDetached && runner.sessionForTask(1) is null,
 				"Replacement exit did not clear task 1's session mapping and ending state");
 			assert(withdrawn == ["toolu_pending"]);
@@ -6907,7 +6916,6 @@ unittest
 			auto original = cast(ClaudeCodeSession) runner.sessionForTask(1);
 			auto originalEnding = __traits(getMember, original, "ending_").handler;
 			auto originalExit = __traits(getMember, original, "exitHandler");
-			auto originalReaped = __traits(getMember, original, "process").onReaped;
 			void delegate() held;
 			void releaseHeldLock()
 			{
@@ -6962,7 +6970,6 @@ unittest
 			bool observation, pendingAfterRelease;
 			int[] statuses;
 			original.onReaped = {
-				originalReaped();
 				if (handshake.fired())
 					return;
 				assert(callbacks.length == 0);
@@ -8446,7 +8453,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool canKill() const { return true; }
 	@property string pauseUnavailable() const { return "Agent scope unavailable"; }
 	void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
-	@property void onPauseAvailabilityChanged(void delegate() callback) {}
+
 	void signalScopeKill() {}
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
@@ -8467,7 +8474,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool alive() { return true; }
 	@property bool inputClosed() { return stdinClosed; }
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
-	@property void onInputStateChanged(void delegate() callback) {}
+	@property InputState publishedInputState() { return inputState; }
+	@property void onPublishedStateChanged(void delegate() callback) {}
 	@property const(BackgroundWork)[] backgroundWork() { return runningBackgroundWork; }
 
 	void result(bool failed = false, string text = "done",
@@ -9032,7 +9040,7 @@ unittest
 	assert(access.sessionId == "driver-session");
 }
 
-version (unittest) package(cydo) final class DeferredExitTestSession : YieldGateTestAgent.FreezerSession, DeferredProcessSession
+version (unittest) package(cydo) final class DeferredExitTestSession : YieldGateTestAgent.FreezerSession
 {
 	bool running = true;
 	bool killable;
@@ -9055,7 +9063,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	string failureAtExit;
 	TranslatedEvent reportAtExit;
 	void delegate(string) nativeSessionStarted;
-	void delegate() workerSpawned, reaped;
+	void delegate() publishedStateChanged;
 
 	bool starting;
 	Promise!AgentSubmissionReceipt delegate(const(ContentBlock)[], string) submit;
@@ -9073,8 +9081,8 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	}
 	override void interrupt() { assert(false, "unexpected interrupt"); }
 
-	override @property void onReaped(void delegate() callback) { reaped = callback; }
-	@property void onWorkerSpawned(void delegate() callback) { workerSpawned = callback; }
+	override @property void onPublishedStateChanged(void delegate() callback) { publishedStateChanged = callback; }
+	void reaped() { publishedStateChanged(); }
 	override void beginEnding(EndingCause cause)
 	{
 		running = false;
@@ -9275,7 +9283,7 @@ unittest
 	assert(publishedKillCapabilities.length > 0 && publishedKillCapabilities[$ - 1]);
 	publishedKillCapabilities.length = 0;
 	session.killable = true;
-	session.workerSpawned();
+	session.publishedStateChanged();
 	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
 	assert(publishedKillCapabilities == [true]);
 
@@ -10326,6 +10334,122 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	assert(publishedModels == [null, "sonnet", "opus"]);
 }
 
+@("Antigravity Resume waits for the input observer after launch has settled")
+unittest
+{
+	import cydo.agent.drivers.agy : withAgyResumeForTest;
+
+	InputState[] publications;
+	bool[] pending;
+	bool settled;
+	withAgyResumeForTest((session, replyToLoad) {
+		auto task = TaskData(1, "local", "/workspace");
+		TaskSessionRunner runner;
+		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: tid => &task,
+			publishTaskSnapshot: (int tid) {
+				if (session.inputState == InputState.ready)
+				{
+					publications ~= session.publishedInputState;
+					pending ~= runner.sessions_[1].startup !is null;
+				}
+			},
+		));
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
+		runner.mapSession(1, TaskSessionRunner.SessionBinding(session));
+		runner.sessions_[1].startup = new Promise!void;
+		replyToLoad();
+		settled = runner.sessions_[1].startup is null;
+		runner.unmapSession(1);
+	});
+	assert(publications == [InputState.starting, InputState.ready] && pending == [true, true],
+		"Resume settled at the synchronous launch-settled notification before the input observer advanced");
+	assert(settled);
+}
+
+@("Codex Resume waits for published readiness after the route-ready callback")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
+
+	auto task = TaskData(1, "local", "/workspace");
+	InputState[] publications;
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(1, SessionConfig.init, confirmedExit);
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: tid => &task,
+		publishTaskSnapshot: (int tid) { publications ~= session.publishedInputState; },
+	));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
+	runner.mapSession(1, TaskSessionRunner.SessionBinding(session));
+	auto startup = new Promise!void;
+	runner.sessions_[1].startup = startup;
+	bool routeReady;
+	readyCodexSessionForTest(session, {
+		routeReady = true;
+		assert(session.inputState == InputState.ready && session.publishedInputState == InputState.starting);
+		assert(runner.sessions_[1].startup is startup,
+			"Resume settled before its readiness sample was published");
+	});
+	assert(routeReady && runner.sessions_[1].startup is null);
+	assert(publications.length && publications[$ - 1] == InputState.ready);
+	runner.unmapSession(1);
+}
+
+@("Replacing a task session transfers snapshot publication to the new session")
+unittest
+{
+	static class PublishedStateTestSession : YieldGateTestSession
+	{
+		void delegate() publish;
+		bool killable = true;
+
+		override @property bool canKill() const { return killable; }
+		override @property void onPublishedStateChanged(void delegate() callback) { publish = callback; }
+
+		void observeReap()
+		{
+			killable = false;
+			if (publish !is null)
+				publish();
+		}
+	}
+
+	enum tid = 1;
+	auto scratch = TestDir("cydo-published-state-runner");
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "local", scratch.path);
+	tasks[tid].agentName = "claude";
+	tasks[tid].taskType = "worker";
+	tasks[tid].status = TaskStatus.active;
+	auto agent = new ClaudeCodeAgent;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", scratch.path);
+	configureControllableSessionHost(runner.host_, agent);
+	tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	int[] published;
+	runner.host_.publishTaskSnapshot = (int id) { published ~= id; };
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	auto first = new PublishedStateTestSession;
+	runner.installControllableSession(tid, first, agent, profile, "");
+	assert(first.publish !is null);
+
+	auto second = new PublishedStateTestSession;
+	runner.installControllableSession(tid, second, agent, profile, "");
+	published = null;
+
+	first.observeReap();
+	assert(first.publish is null && published.length == 0);
+
+	// Reaping can change Kill eligibility while the task is already ending.
+	tasks[tid].ending = true;
+	second.observeReap();
+	assert(published == [tid]);
+}
+
 unittest // Native title callbacks forward only for the task's current session while running.
 {
 	import std.algorithm : canFind;
@@ -11310,9 +11434,43 @@ unittest
 	assert(completed.method == "turn/completed" && completed.params.turn.id == "next");
 }
 
+@("Current OpenCode resource routes publish changes to writable input")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+
+	auto owner = TaskData(1, "workspace", "/work");
+	auto child = TaskData(2, "workspace", "/work");
+	child.parentTid = owner.tid;
+	child.resource = TaskResource(TaskResourceKind.opencode_session, "child");
+	auto route = new DeferredExitTestSession;
+	bool[] writable;
+	TaskSessionRunner runner;
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == child.tid ? &child : &owner,
+		shuttingDown: () => false,
+		failPendingPermissionPromptOnExit: (int) {},
+		publishTaskSnapshot: (int tid) {
+			assert(tid == child.tid);
+			writable ~= !runner.writableResourceRoute(child).isNull;
+		},
+	));
+	runner.bindResourceTestOwner(owner.tid, new DeferredExitTestSession, new OpencodeAgent,
+		NativeHistoryProfile(AgentDriver.opencode, "/profile"));
+	runner.registerResourceSession(owner.tid, child.tid, route);
+	auto publish = route.publishedStateChanged;
+	route.running = false;
+	publish();
+	assert(writable == [true, false]);
+	route.exitCallback(0);
+	publish();
+	assert(route.publishedStateChanged is null && writable == [true, false, false]);
+}
+
 @("A retiring Codex owner cannot attach new resource routes")
 unittest
 {
+	import std.algorithm : all;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
 	import cydo.domain.tasks.model : TaskData;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -11337,8 +11495,10 @@ unittest
 		NativeHistoryProfile(AgentDriver.codex, "/profile"));
 	f.server.confirmedExit(1);
 	assert(runner.sessionForTask(owner.tid) is f.owner);
+	assert(snapshots.length > 0 && snapshots.all!(tid => tid == owner.tid));
+	const beforeAttach = snapshots.length;
 	assert(!runner.attachResourceRoute(owner.tid, child.tid));
-	assert(!f.server.hasThreadRouteForTest("child") && snapshots.length == 0);
+	assert(!f.server.hasThreadRouteForTest("child") && snapshots.length == beforeAttach);
 	assert(f.owner.attachResource(ResourceDiscovery(child.resource, title: child.title)) is null);
 	drainNextTicksAndDueTimers();
 	assert(runner.sessionForTask(owner.tid) is null && !f.server.hasThreadRouteForTest("owner"));

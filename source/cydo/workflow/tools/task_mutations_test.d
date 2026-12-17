@@ -93,7 +93,7 @@ unittest
 		@property bool canKill() const { return false; }
 		@property string pauseUnavailable() const { return "Agent scope unavailable"; }
 		void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
-		@property void onPauseAvailabilityChanged(void delegate() callback) {}
+
 		void signalScopeKill() {}
 		@property string killScope() const { return "test process"; }
 		@property void onNativeSessionStarted(void delegate(string)) {}
@@ -109,7 +109,8 @@ unittest
 		@property bool toolCallsSurviveStdinClose() { return false; }
 		@property bool inputClosed() { return closes != 0; }
 		@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
-		@property void onInputStateChanged(void delegate() callback) {}
+		@property InputState publishedInputState() { return inputState; }
+		@property void onPublishedStateChanged(void delegate() callback) {}
 		@property bool alive() { return true; }
 		@property const(BackgroundWork)[] backgroundWork() { return null; }
 	}

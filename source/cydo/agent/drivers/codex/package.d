@@ -3,6 +3,8 @@ module cydo.agent.drivers.codex;
 import cydo.foundation.platform.process : EnvironmentEntry;
 import core.lifetime : move;
 
+import cydo.foundation.observed : Observed;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
@@ -1916,11 +1918,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
 	private bool nativeSessionPersisted_;
 	private bool routeReady_;
-	private void delegate() pauseAvailabilityChanged;
-	@property void onPauseAvailabilityChanged(void delegate() callback)
-	{
-		pauseAvailabilityChanged = callback;
-	}
 	private Promise!void routeReadiness_;
 	private void delegate() routeReadyHandler_;
 	private Promise!void[] turnStartWaiters_;
@@ -1957,7 +1954,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	private string currentModel;
 	private string currentEffort;
 	private string workDir;
-	private bool alive_;
+	private Observed!bool alive_;
 	private bool turnInProgress;
 
 	// Track an item from item/started to item/completed across turns for this route.
@@ -2110,6 +2107,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		this.ownerKind_ = ownerKind;
 		this.tid = tid;
 		this.alive_ = true;
+		alive_.bind(&notifyPublishedStateChanged);
 		this.output_ = new SessionOutput;
 		output_.onQueueSettled = &notifyInputState;
 		this.agentName_ = config.agentName;
@@ -2162,8 +2160,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		enforce(threadId.length > 0,
 			"Codex route readiness requires a thread ID");
 		routeReady_ = true;
-		if (pauseAvailabilityChanged !is null)
-			server.whenLaunchSettled(pauseAvailabilityChanged);
+		if (publishedStateChanged_)
+			server.whenLaunchSettled(&notifyPublishedStateChanged);
 		if (auto ready = routeReadiness_)
 		{
 			routeReadiness_ = null;
@@ -2377,6 +2375,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 			(string turnId) => admitsTurnEvent(turnId, TurnScope.diagnostic),
 			&routeTurnInFlight,
 			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
+			&notifyPublishedStateChanged,
 			ownerKind_ == RouteOwnerKind.task ? &requestApproval : null,
 			ownerKind_ == RouteOwnerKind.task ? &ruleUnattachedApproval : null,
 			&approvalResolved,
@@ -3626,6 +3625,15 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	private @property bool acceptsWork() const { return alive_ && !closing_ && (server is null || !server.dead); }
 	private @property bool endingRequested() const { return ending_.begun && ending_.cause == EndingCause.requested; }
+	private void delegate() publishedStateChanged_;
+
+
+	private void notifyPublishedStateChanged()
+	{
+		if (publishedStateChanged_)
+			publishedStateChanged_();
+	}
+
 	@property bool alive() { return alive_; }
 	private InputStateObserver inputStateObserver_;
 	@property InputState inputState()
@@ -3643,8 +3651,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	/// Snapshots can be emitted from the output sink while the queue flushes.
 	@property InputState publishedInputState() { return inputStateObserver_.published; }
 
-	@property void onInputStateChanged(void delegate() callback)
+	@property void onPublishedStateChanged(void delegate() callback)
 	{
+		publishedStateChanged_ = callback;
 		inputStateObserver_.bind(inputState, callback);
 	}
 
@@ -3988,8 +3997,10 @@ version (unittest) package(cydo) Session makeUnattachedCodexSessionForTest(Sessi
 	return session;
 }
 
-version (unittest) package(cydo) void readyCodexSessionForTest(CodexSession session)
+version (unittest) package(cydo) void readyCodexSessionForTest(CodexSession session, void delegate() onRouteReady = null)
 {
+	if (onRouteReady)
+		session.onRouteReady = onRouteReady;
 	SessionThreadStartResult started;
 	started.thread.id = "test-thread";
 	started.model = "model";
@@ -5478,7 +5489,9 @@ unittest
 	auto session = makeCodexSessionForTest(makeTestAppServerProcess(connection), 1,
 		SessionConfig.init, "SYSTEM");
 	InputState[] changes;
-	session.onInputStateChanged = () { changes ~= session.inputState; };
+	InputStateObserver readiness;
+	readiness.bind(session.inputState, { changes ~= readiness.published; });
+	session.onPublishedStateChanged = { readiness.update(session.inputState); };
 
 	assert(session.inputState == InputState.starting);
 	readyCodexSessionForTest(session);
@@ -5509,7 +5522,9 @@ unittest
 	auto test = new TestCodexEchoOrder("turn/steer");
 	assert(test.session.inputState == InputState.ready);
 	InputState[] changes;
-	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	InputStateObserver readiness;
+	readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+	test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 	test.echo();
 	assert(test.session.inputState == InputState.busy);
 	test.connection.respond(test.request, test.success());
@@ -5524,7 +5539,9 @@ unittest
 	auto test = new TestCodexEchoOrder("turn/steer");
 	assert(test.session.inputState == InputState.ready);
 	InputState[] changes;
-	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	InputStateObserver readiness;
+	readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+	test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 	test.session.output_.afterHeld(() {
 		test.session.output_.afterHeld(() {});
 		test.session.observeTurn("turn");
@@ -9043,6 +9060,11 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", relea
 		owner = agent.getOrCreateServer("test", launch);
 		auto session = new CodexSession(owner, 1, SessionConfig.init, "SYSTEM");
 		owner.registerSessionByTid(1, session.asRouteTarget());
+		bool notifiedExit, notifiedNoKill;
+		session.onPublishedStateChanged = {
+			notifiedExit |= !session.alive;
+			notifiedNoKill |= !session.canKill;
+		};
 		EndingCause[] endings;
 		int[] exits;
 		bool endedBeforeExit;
@@ -9074,6 +9096,7 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", relea
 		};
 		session.onExit = (int status) {
 			endedBeforeExit = endings.length == 1 && !session.alive;
+			assert(notifiedExit && notifiedNoKill);
 			exits ~= status;
 			handshake.observedExit();
 		};
@@ -10095,7 +10118,7 @@ SH", "test-codex", release]));
 	agent.beginSession(server, session, 1, "persisted-thread", ProcessLaunch.init, SessionConfig.init);
 
 	server.startProcess(null);
-	auto child = __traits(getMember, server, "process");
+	auto child = __traits(getMember, server, "process").value;
 	auto fixture = new FixtureProcessCleanup(child, descendants: true);
 	auto guard = HangGuard("Codex attributed process exit during resume", &fixture.kill);
 	scope (exit) guard.cancel();
@@ -10156,7 +10179,7 @@ SH", "test-codex"]));
 	agent.beginSession(server, session, 1, null, ProcessLaunch.init, SessionConfig.init);
 
 	server.startProcess(null);
-	auto child = __traits(getMember, server, "process");
+	auto child = __traits(getMember, server, "process").value;
 	auto fixture = new FixtureProcessCleanup(child, descendants: true);
 	auto guard = HangGuard("Codex clean shutdown with memoryKill", &fixture.kill);
 	scope (exit) guard.cancel();
@@ -10256,7 +10279,7 @@ SH");
 		openOneShot();
 	auto task = cast(CodexSession) agent.createSession(1, null, launch, config);
 	auto owner = task.server;
-	auto child = __traits(getMember, owner, "process");
+	auto child = __traits(getMember, owner, "process").value;
 	auto fixture = new FixtureProcessCleanup(child, descendants: true);
 	auto guard = HangGuard("shared Codex memory exit", &fixture.kill);
 	scope (exit) guard.cancel();
@@ -10270,7 +10293,14 @@ SH");
 	bool heldReaped;
 	if (holdOnReap)
 	{
-		task.onInputStateChanged = { changes ~= task.inputState; };
+		auto lastInputState = task.inputState;
+		task.onPublishedStateChanged = {
+			const state = task.inputState;
+			if (state == lastInputState)
+				return;
+			lastInputState = state;
+			changes ~= state;
+		};
 		task.onHeldReaped = {
 			assert(task.frozen && task.alive && task.inputClosed && exits.length == 0);
 			assert(task.inputState == InputState.busy);
@@ -10356,7 +10386,9 @@ unittest
 		bool ending, exited;
 		session.onEnding = (EndingCause, string) { ending = true; };
 		session.onExit = (int) { exited = true; };
-		session.onInputStateChanged = () { changes ~= session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(session.inputState, { changes ~= readiness.published; });
+		session.onPublishedStateChanged = { readiness.update(session.inputState); };
 
 		assert(session.inputState == (started ? InputState.ready : InputState.starting));
 		connection.disconnect("transport EOF", DisconnectType.graceful);

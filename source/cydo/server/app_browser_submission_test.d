@@ -2800,10 +2800,7 @@ unittest
 	bool reapedBeforeEnding;
 	string lastUpdate;
 	string[] replies;
-	auto process = __traits(getMember, session, "process");
-	auto publishReap = process.onReaped;
 	session.onReaped = {
-		publishReap();
 		onNextTick(socketManager, {
 			reapedBeforeEnding = !task.ending && !exists(release) && session.inputClosed && !session.canKill;
 			lastUpdate = fixture.socket.sent[$ - 1];
@@ -2882,7 +2879,7 @@ exit 0
 			return;
 		if (session.canKill)
 			wasWritable = !session.inputClosed;
-		else if (wasWritable)
+		else if (wasWritable && !observedReap)
 		{
 			observedReap = !exists(release);
 			closedAtReap = session.inputClosed;

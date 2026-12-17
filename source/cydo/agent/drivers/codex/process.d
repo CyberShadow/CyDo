@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex.process;
 
+import cydo.foundation.observed : Observed;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
@@ -46,7 +48,7 @@ class AppServerProcess : NativeRunHost
 {
 	private InteractiveLaunch launch;
 	package immutable string poolKey;
-	private AgentProcess process;
+	private Observed!AgentProcess process;
 	private AgentRpcCodec codec;
 	private CodexServerRouter router;
 	private enum Retirement { transport, startupFailure, shutdown, terminate, kill }
@@ -55,7 +57,7 @@ class AppServerProcess : NativeRunHost
 	private void delegate() releaseStartupGate_;
 
 	enum State { starting, initializing, authenticating, ready, retiring, dead }
-	private State state_ = State.starting;
+	private Observed!State state_ = Observed!State(State.starting);
 
 	// Thread routing: threadId → session (populated after thread/start response)
 	private CodexSessionRouteTarget[string] sessions;
@@ -316,6 +318,15 @@ class AppServerProcess : NativeRunHost
 	{
 		this.launch = launch;
 		this.poolKey = poolKey;
+		state_.bind(&notifyPublishedStateChanged);
+		process.bind(&notifyPublishedStateChanged);
+	}
+
+	private void notifyPublishedStateChanged()
+	{
+		foreach (ref route; sessionsByTid)
+			if (route.onPublishedStateChanged)
+				route.onPublishedStateChanged();
 	}
 
 	version (unittest) this(SandboxInitLaunch launch)
@@ -374,6 +385,7 @@ class AppServerProcess : NativeRunHost
 			}
 
 		process = new AgentProcess(launch, logName: "codex");
+		process.onStateChanged = &notifyPublishedStateChanged;
 
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
 		installDispatcher();

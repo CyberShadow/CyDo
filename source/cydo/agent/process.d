@@ -1,5 +1,7 @@
 module cydo.agent.process;
 
+import cydo.foundation.observed : Observed;
+
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
 version (Posix) version (unittest) import core.sys.posix.signal : SIGKILL, SIGTERM;
@@ -328,7 +330,7 @@ LiveAgentProcess[] liveAgentProcesses()
 {
 	LiveAgentProcess[] live;
 	foreach (process; agentProcesses.processes)
-		live ~= LiveAgentProcess(process.registration, process.reaped, process.execStatusSettled,
+		live ~= LiveAgentProcess(process.registration, process.reaped.value, process.execStatusSettled,
 			process.stdoutEOF, process.stderrEOF, process.duplex is null || process.duplex.inputClosed);
 	return live;
 }
@@ -730,7 +732,7 @@ class AgentProcess
 	private ConnectionAdapter stdoutLines;
 	private ConnectionAdapter stderrLines;
 	private AgentDuplex duplex;
-	private bool reaped;
+	private Observed!bool reaped;
 	private AgentReadGate stdoutGate, stderrGate;
 	private enum Reads { live, held, drainingLoss, drainingReap }
 	private Reads reads;
@@ -744,9 +746,10 @@ class AgentProcess
 		private BwrapReportState bwrapReportState;
 		private int bwrapChild;
 	}
-	// ae can wait on the Pid before dispatching onChildReaped.
-	version (Posix) @property bool canKill() const { return pid.processID >= 0; }
-	else version (Windows) @property bool canKill() const { return nativeChild.job !is null; }
+	// ae can reap several Pids before dispatching their callbacks one at a time.
+	@property bool canKill() const { return !reaped; }
+	version (Posix) private @property bool childHandleLive() const { return pid.processID >= 0; }
+	else version (Windows) private @property bool childHandleLive() const { return nativeChild.job !is null; }
 	private int exitStatus;
 	private bool stdoutEOF;
 	private bool stderrEOF;
@@ -754,7 +757,7 @@ class AgentProcess
 	private bool codecAttached;
 	private bool retiring;
 	private enum Phase { running, ending, exited }
-	private Phase phase_;
+	private Observed!Phase phase_;
 	private TimerTask pipeDrainTimer;
 	version (linux) version (unittest) private void delegate() onLaunchSettledForTest;
 	private bool execStatusSettled = true;
@@ -779,6 +782,13 @@ class AgentProcess
 	void delegate() onInputClosed;
 	void delegate() onReaped;
 	void delegate() onHeldReaped;
+	void delegate() onStateChanged;
+
+	private void notifyStateChanged()
+	{
+		if (onStateChanged)
+			onStateChanged();
+	}
 
 	/// Called when a line handler throws. These handlers run from the socket
 	/// event loop, which has no way to attribute a fault to one agent: an
@@ -1111,6 +1121,7 @@ class AgentProcess
 		{
 			advanceSetupPhase(phase, SetupPhase.spawning);
 			nativeChild = spawnWindowsProcess(launch, io);
+			bindChildState();
 			waiter.start(nativeChild.process, &onChildReaped);
 			registerChild(label, nativeChild.pid, noStdin);
 		}
@@ -1120,8 +1131,16 @@ class AgentProcess
 	version (Posix) private void publish(ref AsyncWaitReservation reservation, Pid spawned, string label, bool noStdin) nothrow
 	{
 		pid = spawned;
+		bindChildState();
 		asyncWaitPrepared(reservation, spawned, &onChildReaped);
 		registerChild(label, spawned.processID, noStdin);
+	}
+
+	private void bindChildState() nothrow
+	{
+		reaped.bind(&notifyStateChanged);
+		phase_.bind(&notifyStateChanged);
+		assumeWontThrow(notifyStateChanged());
 	}
 
 	private void registerChild(string label, int osPid, bool noStdin) nothrow
@@ -1550,7 +1569,7 @@ class AgentProcess
 		version (linux)
 			if (scopeKilled && !reaped)
 				return true;
-		if (!canKill)
+		if (!childHandleLive)
 			return false;
 		version (Posix)
 		{
@@ -1569,7 +1588,7 @@ class AgentProcess
 	{
 		if (terminateRequested)
 			return;
-		if (!canKill)
+		if (!childHandleLive)
 		{
 			thawForEnd();
 			return;
@@ -1628,7 +1647,7 @@ class AgentProcess
 		import std.exception : ErrnoException;
 
 		assert(scopeHolder is null);
-		if (memoryScopeSlice.length == 0 || !canKill || !execFailure_.isNull)
+		if (memoryScopeSlice.length == 0 || pid.processID < 0 || !execFailure_.isNull)
 			return;
 		try
 			scopeHolder = ScopeHolder.attach(pid.processID, memoryScopeSlice, registration.label);
@@ -1647,7 +1666,7 @@ class AgentProcess
 	/// Called exactly once per requested terminate, when launchSettled first holds.
 	private void deliverTerminate()
 	{
-		if (!canKill)
+		if (!childHandleLive)
 			return;
 		thawForEnd();
 		if (execFailure_.isNull)
@@ -2585,6 +2604,13 @@ unittest
 	child = new AgentProcess(["sh", "-c", holdDrainWriter ~ "exit 7", "drain",
 		scratch.path, handshake.ackPath]);
 	fixture.capture(child, true);
+	int publications;
+	bool sawReapBeforePipeDrain, sawExit;
+	child.onStateChanged = {
+		++publications;
+		sawReapBeforePipeDrain |= !child.canKill && !child.exited;
+		sawExit |= child.exited;
+	};
 	bool aliveAtReport;
 	bool validEnding;
 	bool descendantAlive;
@@ -2615,6 +2641,7 @@ unittest
 		handshake.observedExit();
 	};
 	socketManager.loop();
+	assert(publications >= 3 && sawReapBeforePipeDrain && sawExit);
 
 	handshake.assertComplete();
 	assert(aliveAtReport && validEnding && endings == [ProcessEnding.reaped]);
@@ -3425,50 +3452,58 @@ unittest
 }
 
 version (linux)
-@("AgentProcess Kill releases a held reap with the original exit status")
+@("AgentProcess Kill and terminate release a held reap with the original exit status")
 unittest
 {
 	import std.file : mkdir, readText, write;
 
-	auto scratch = TestDir("agent-scope-kill-reaped");
-	enum path = "/run-test.scope";
-	auto dir = scratch.path ~ path;
-	mkdir(dir);
-	write(dir ~ "/cgroup.freeze", "0");
-	write(dir ~ "/cgroup.kill", "0");
-	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
-	write(dir ~ "/cgroup.procs", "");
+	foreach (terminate; [false, true])
+	{
+		auto scratch = TestDir("agent-scope-kill-reaped");
+		enum path = "/run-test.scope";
+		auto dir = scratch.path ~ path;
+		mkdir(dir);
+		write(dir ~ "/cgroup.freeze", "0");
+		write(dir ~ "/cgroup.kill", "0");
+		write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+		write(dir ~ "/cgroup.procs", "");
 
-	auto child = new AgentProcess(["sh", "-ec", "read command; echo held; exit 23"]);
-	auto cleanup = new FixtureProcessCleanup(child);
-	auto guard = HangGuard("Kill after held reap", {
-		cleanup.kill();
-		if (child.frozen)
-			child.setFrozen(false);
-	});
-	scope (exit) guard.cancel();
+		auto child = new AgentProcess(["sh", "-ec", "read command; echo held; exit 23"]);
+		auto cleanup = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("Stop after held reap", {
+			cleanup.kill();
+			if (child.frozen)
+				child.setFrozen(false);
+		});
+		scope (exit) guard.cancel();
 
-	string[] output;
-	int[] statuses;
-	child.onStdoutLine = (line) { output ~= line; };
-	child.onHeldReaped = {
-		assert(child.frozen && !child.canKill && output.length == 0);
-		child.signalScopeKill();
-		child.kill();
-	};
-	child.onExit = (status) {
-		assert(output == ["held"]);
-		statuses ~= status;
-		guard.cancel();
-	};
-	attachMemoryScopeFixture(child, scratch.path, path, {
-		child.setFrozen(true);
-		child.sendMessage("exit");
-	});
-	socketManager.loop();
-	guard.assertNotFired();
-	assert(statuses == [23] && !child.frozen);
-	assert(readText(dir ~ "/cgroup.kill") == "0");
+		string[] output;
+		int[] statuses;
+		child.onStdoutLine = (line) { output ~= line; };
+		child.onHeldReaped = {
+			assert(child.frozen && !child.canKill && output.length == 0);
+			if (terminate)
+				child.terminate();
+			else
+			{
+				child.signalScopeKill();
+				child.kill();
+			}
+		};
+		child.onExit = (status) {
+			assert(output == ["held"]);
+			statuses ~= status;
+			guard.cancel();
+		};
+		attachMemoryScopeFixture(child, scratch.path, path, {
+			child.setFrozen(true);
+			child.sendMessage("exit");
+		});
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(statuses == [23] && !child.frozen);
+		assert(readText(dir ~ "/cgroup.kill") == "0");
+	}
 }
 
 version (linux)

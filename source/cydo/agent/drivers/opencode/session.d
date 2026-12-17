@@ -746,7 +746,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	private string id_, createdId_, instructions_, failure_, version_;
 	private TranslatedEvent[] openingHistory_;
 	private ModelRef model_;
-	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_, pauseChanged_;
+	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_;
 	private void delegate(int) exited_;
 	private void delegate(string) started_, persisted_, stderr_;
 	private bool opening_ = true;
@@ -796,6 +796,9 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 				server_.start(launch, sessionConfig(tid, config, instructions_));
 				process.onReaped = { if (reaped_) reaped_(); };
 				process.onHeldReaped = { if (heldReaped_) heldReaped_(); };
+				process.onStateChanged = &announceState;
+				announceState();
+				process.whenLaunchSettled(&announceState);
 				if (workerSpawned_)
 					workerSpawned_();
 				versionFor(launch).then((actual) {
@@ -929,6 +932,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 			raw);
 		// Native model-switched records need session/init even in replay.
 		openingHistory_ = [init] ~ rows;
+		announceState();
 		foreach_reverse (ref row; rows)
 			if (translatedEventHead(row.translated).type == "turn/result")
 			{
@@ -952,9 +956,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 			return resolve();
 		opening_ = false;
 		readiness_.open();
-		state_.update(inputState);
-		if (pauseChanged_)
-			pauseChanged_();
+		announceState();
 		output_.whenIdle(&onOutputIdle);
 		return resolve();
 	}
@@ -1163,6 +1165,15 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback) { resourceDiscovered_ = callback; }
 	@property void onResourceRows(void delegate(TaskResource, string[]) callback) {}
 
+	/// Child rows also read the owner's liveness and input state.
+	private void announceState()
+	{
+		state_.announce(inputState);
+		foreach (ref child; children_)
+			if (child.route)
+				child.route.announceState();
+	}
+
 	private void closeChildInput(EndingCause cause, string reason)
 	{
 		foreach (ref child; children_)
@@ -1172,12 +1183,15 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 
 	@property InputState inputState()
 	{
+		if (inputClosed)
+			return InputState.busy;
 		if (opening_)
 			return InputState.starting;
-		return switching_ || inputClosed ? InputState.busy : InputState.ready;
+		return switching_ ? InputState.busy : InputState.ready;
 	}
 
-	@property void onInputStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
+	@property InputState publishedInputState() { return state_.published; }
+	@property void onPublishedStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
@@ -1247,13 +1261,13 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		}
 
 		switching_ = true;
+		announceState();
 		return resolve().then({
 			request.model = selection.length ? nativeModel(selection, model_.variant) : model_;
 			// A present empty effort selects the explicit model's default
 			// variant. Only an omitted effort keeps the current variant.
 			if (!change.effort.isNull)
 				request.model.variant = effort.length ? effort : "default";
-			state_.update(inputState);
 			return fold_.hasOutstandingAdmissions ? server_.waitForIdle(id_) : resolve();
 		}).then(&writeModel).then((response) {
 			// OpenCode 2.5.1 returns 204, so the accepted request is our model state.
@@ -1262,11 +1276,11 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 			output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(
 				model: model_.providerID ~ "/" ~ model_.id)), toJson(ModelChangeSource(request, response.status))));
 			switching_ = false;
-			state_.update(inputState);
+			announceState();
 			output_.whenIdle(&onOutputIdle);
 		}).except((Exception error) {
 			switching_ = false;
-			state_.update(inputState);
+			announceState();
 			output_.whenIdle(&onOutputIdle);
 			throw error;
 		});
@@ -1335,6 +1349,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		releasePauseOutput();
 		if (ending_.begin(EndingCause.requested))
 		{
+			announceState();
 			auto reason = new Exception("OpenCode session input is closed");
 			readiness_.close(reason);
 			rejectQueued(reason);
@@ -1356,7 +1371,6 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 			draining_ = true;
 			output_.whenIdle(&onOutputIdle);
 		}
-		state_.update(inputState);
 	}
 
 	private void cancelModelTerminalWait()
@@ -1395,6 +1409,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		{
 			if (opening_)
 				failure_ = reason;
+			announceState();
 			auto error = new Exception(reason);
 			readiness_.close(error);
 			rejectQueued(error);
@@ -1411,10 +1426,11 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	private void processExited(int status)
 	{
 		closing_ = true;
-		cancelModelTerminalWait();
 		draining_ = false;
 		auto reason = new Exception("OpenCode process exited");
 		const notifyEnding = ending_.begin(EndingCause.exited);
+		announceState();
+		cancelModelTerminalWait();
 		if (notifyEnding)
 		{
 			readiness_.close(reason);
@@ -1548,7 +1564,6 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	}
 
 	@property void onHeldReaped(void delegate() callback) { heldReaped_ = callback; }
-	@property void onPauseAvailabilityChanged(void delegate() callback) { pauseChanged_ = callback; }
 	@property void onReaped(void delegate() callback) { reaped_ = callback; }
 	@property string killScope() const { return "process"; }
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
@@ -1982,6 +1997,169 @@ unittest // D1
 	session.output_.commit(hold);
 	drainNextTicks();
 	assert(interesting == ["turn/working", "turn/result", "synthetic", "turn/working"], toJson(interesting));
+}
+
+version (linux)
+@("OpenCode owner and child hooks never hold stale published state across closure and exit")
+unittest
+{
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.foundation.testing : TestDir;
+	import cydo.protocol : TaskCapabilities;
+	import std.algorithm : splitter;
+
+	static struct OwnerRow
+	{
+		InputState input;
+		bool alive, canKill, inputClosed;
+		string pauseUnavailable;
+	}
+
+	static struct ChildRow
+	{
+		InputState input;
+		bool alive, inputClosed;
+		TaskCapabilities caps;
+	}
+
+	auto agent = new OpencodeAgent;
+	string[] staleAtExit;
+	foreach (switching; [false, true])
+	foreach (row; ["end", "fail", "exit", "end-fail", "fail-end"])
+	{
+		auto scratch = TestDir("opencode-published-exit");
+		auto session = testSession();
+		session.onResourceDiscovered = (ref ResourceDiscovery discovered) => true;
+		AgentSession[2] children;
+		foreach (i, id; ["a", "b", "unattached"])
+		{
+			auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, id), null, id);
+			session.discoverChild(identity, "root", "");
+			if (i < children.length)
+				children[i] = session.attachResource(identity);
+		}
+		auto lease = session.server_.lease;
+		auto guard = HangGuard("OpenCode published lease exit", { lease.kill(); });
+		scope (exit) guard.cancel();
+
+		OwnerRow ownerRow(InputState input)
+		{
+			return OwnerRow(input, session.alive, session.canKill, session.inputClosed, session.pauseUnavailable);
+		}
+
+		ChildRow childRow(AgentSession child, InputState input)
+		{
+			auto caps = agent.capabilities(TaskResourceKind.opencode_session, ResourceLiveState(
+				ownerAlive: session.alive, routeAttached: child.alive,
+				routeInputOpen: session.alive && !session.inputClosed && child.alive && !child.inputClosed));
+			return ChildRow(input, child.alive, child.inputClosed, caps);
+		}
+
+		OwnerRow[] ownerSeen;
+		ChildRow[][2] childSeen;
+		size_t[2] beforeExit;
+		EndingCause[] endings;
+		bool exited;
+		auto hold = new SessionOutput.Barrier;
+
+		void bindChild(size_t i, AgentSession child)
+		{
+			child.onPublishedStateChanged = { childSeen[i] ~= childRow(child, child.publishedInputState); };
+			childSeen[i] ~= childRow(child, child.publishedInputState);
+		}
+
+		bool fresh()
+		{
+			assert(session.publishedInputState == session.inputState);
+			bool current = ownerSeen[$ - 1] == ownerRow(session.inputState);
+			foreach (i, child; children)
+			{
+				assert(child.publishedInputState == child.inputState);
+				current &= childSeen[i][$ - 1] == childRow(child, child.inputState);
+			}
+			return current;
+		}
+
+		lease.onExit = (status) {
+			session.processExited(status);
+			assert(!endings.length);
+			auto owner = ownerSeen[$ - 1];
+			assert(!owner.alive && !owner.canKill && owner.input == InputState.busy);
+			bool current = fresh();
+			foreach (i, seen; childSeen)
+				current &= seen.length > beforeExit[i] && seen[$ - 1].alive && !seen[$ - 1].caps.respond;
+			if (!current)
+				staleAtExit ~= row ~ (switching ? "/switching" : "/ready");
+			session.output_.commit(hold);
+		};
+		lease.onReady = (string) {
+			assert(session.alive && session.canKill);
+			session.switching_ = switching;
+			session.onPublishedStateChanged = { ownerSeen ~= ownerRow(session.publishedInputState); };
+			ownerSeen ~= ownerRow(session.publishedInputState);
+			foreach (i, child; children)
+				bindChild(i, child);
+			assert(fresh());
+			assert(session.publishedInputState == (switching ? InputState.busy : InputState.ready));
+			if (row == "end" || row == "end-fail")
+			{
+				execution(session, "started");
+				assert(fresh());
+			}
+			session.output_.hold(hold);
+			foreach (step; row.splitter('-'))
+			{
+				switch (step)
+				{
+				case "end": session.end(EndMode.finishTurn); break;
+				case "fail": session.fail("test transport failure"); break;
+				case "exit": lease.close(); break;
+				default: assert(false);
+				}
+				assert(fresh());
+			}
+			if (row != "exit")
+			{
+				auto owner = ownerSeen[$ - 1];
+				assert(owner.inputClosed && owner.input == InputState.busy && owner.alive && owner.canKill);
+				foreach (seen; childSeen)
+				{
+					auto child = seen[$ - 1];
+					assert(child.inputClosed && child.input == InputState.busy && child.alive);
+					assert(child.caps.respond && !child.caps.send && !child.caps.draft);
+				}
+			}
+			foreach (i, seen; childSeen)
+				beforeExit[i] = seen.length;
+			if (row == "end")
+				lease.close();
+		};
+		session.onEnding = (cause, reason) {
+			endings ~= cause;
+			assert(session.publishedInputState == InputState.busy);
+		};
+		session.onExit = (status) {
+			assert(status == 0);
+			exited = true;
+			guard.cancel();
+		};
+		lease.start(["sh", "-ec", `printf '%s\n' '{"url":"http://127.0.0.1:1"}'; cat >/dev/null`], null, scratch.path);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(exited && fresh());
+		foreach (seen; childSeen)
+			assert(!seen[$ - 1].alive);
+		switch (row)
+		{
+		case "end": assert(endings == [EndingCause.requested]); break;
+		case "fail", "fail-end": assert(endings == [EndingCause.lost]); break;
+		case "exit": assert(endings == [EndingCause.exited]); break;
+		case "end-fail": assert(endings == [EndingCause.requested, EndingCause.lost]); break;
+		default: assert(false);
+		}
+	}
+	assert(!staleAtExit.length, "Stale child publication at C2: " ~ toJson(staleAtExit));
 }
 
 @("OpenCode delivers a held terminal before exit and ending callbacks")
@@ -2590,7 +2768,14 @@ unittest
 				assert(session.fold_.hasPendingInbox && !session.fold_.inExecution);
 			});
 		}
-		ready.then(() => session.setModel(change)).then({
+		InputState[] seen;
+		session.onPublishedStateChanged = { seen ~= session.publishedInputState; };
+		ready.then({
+			auto pending = session.setModel(change);
+			assert(seen.length && seen[$ - 1] == InputState.busy);
+			return pending;
+		}).then({
+			assert(seen[$ - 1] == InputState.ready);
 			switched = true;
 			session.end(EndMode.terminate);
 		}).ignoreResult();

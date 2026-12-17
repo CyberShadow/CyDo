@@ -7,7 +7,6 @@ import std.exception : enforce;
 import std.string : representation;
 import std.typecons : Nullable;
 import cydo.agent.session : AgentSession, InputState;
-import cydo.agent.drivers.codex : CodexSession;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
@@ -23,9 +22,7 @@ package(cydo):
 
 private Nullable!InputState snapshotInputState(AgentSession session)
 {
-	if (auto codex = cast(CodexSession) session)
-		return Nullable!InputState(codex.publishedInputState);
-	return session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState);
+	return session is null ? Nullable!InputState.init : Nullable!InputState(session.publishedInputState);
 }
 
 struct TaskListScope

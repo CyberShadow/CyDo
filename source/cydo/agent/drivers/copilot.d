@@ -1,5 +1,6 @@
 module cydo.agent.drivers.copilot;
 
+import cydo.foundation.observed : Observed;
 import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.runtime.launch.types : MemoryKill;
 
@@ -1414,7 +1415,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private string sessionId;
 	private string model;
 	private string workDir;
-	private bool alive_;
+	private Observed!bool alive_;
 	private string startupFailure_;
 	private bool replayMode; // true during session.resume replay
 	private bool closing_;
@@ -1424,11 +1425,6 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	private bool sessionReady_; // true after session.create/resume response
 	private bool pauseReady_;
-	private void delegate() pauseAvailabilityChanged;
-	@property void onPauseAvailabilityChanged(void delegate() callback)
-	{
-		pauseAvailabilityChanged = callback;
-	}
 	private string agentName_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
@@ -1464,6 +1460,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		this.model = model;
 		this.workDir = workDir;
 		this.alive_ = true;
+		alive_.bind(&notifyPublishedStateChanged);
 		this.output_ = new SessionOutput;
 		output_.onQueueSettled = &notifyInputState;
 		this.agentName_ = agentName;
@@ -1833,8 +1830,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private void enablePause()
 	{
 		pauseReady_ = true;
-		if (pauseAvailabilityChanged !is null)
-			server.whenLaunchSettled(pauseAvailabilityChanged);
+		if (publishedStateChanged_)
+			server.whenLaunchSettled(&notifyPublishedStateChanged);
 	}
 
 	private void notifyNativeSessionPersisted(bool resumed = false)
@@ -1938,8 +1935,11 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 			&& !ending_.begun && output_.idle ? InputState.ready : InputState.busy;
 	}
 
-	@property void onInputStateChanged(void delegate() callback)
+	@property InputState publishedInputState() { return inputState; }
+
+	@property void onPublishedStateChanged(void delegate() callback)
 	{
+		publishedStateChanged_ = callback;
 		inputStateObserver_.bind(callback);
 	}
 
@@ -1953,6 +1953,15 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	{
 		return !alive_ || closing_ || (server !is null && server.inputClosed);
 	}
+	private void delegate() publishedStateChanged_;
+
+
+	void notifyPublishedStateChanged()
+	{
+		if (publishedStateChanged_)
+			publishedStateChanged_();
+	}
+
 	@property bool alive() { return alive_; }
 
 	// ----- SdkSessionHandler interface -----
@@ -2333,6 +2342,8 @@ private void startOneShotSession(SdkProcess server, OneShotCopilotSession sessio
 
 private final class OneShotCopilotSession : SdkSessionHandler
 {
+	void notifyPublishedStateChanged() {}
+
 	void beginEnding(EndingCause cause, string reason) {}
 	void notifyReaped() {}
 	void notifyInputState() {}
@@ -2815,6 +2826,8 @@ unittest
 			"test-model", "/test/workdir");
 		session.onSessionStarted("test-model", "/test/workdir");
 		server.registerSession("lifecycle-" ~ label, session);
+		bool notifiedExit;
+		session.onPublishedStateChanged = { notifiedExit |= !session.alive; };
 
 		auto inFlight = new TestCopilotSubmissionOutcome(
 			session.sendMessage([ContentBlock("text", label ~ " in flight")],
@@ -2832,6 +2845,7 @@ unittest
 		assertRejectedOnce(inFlight);
 		assertRejectedOnce(queued);
 		assert(session.alive_ == remainsAlive);
+		assert(notifiedExit == !remainsAlive);
 		assert(session.ledger.awaitingEchoCount == (remainsAlive ? 1 : 0)
 			&& session.ledger.queuedCount == 0);
 
@@ -4123,7 +4137,9 @@ unittest
 		bool ending, exited;
 		session.onEnding = (EndingCause, string) { ending = true; };
 		session.onExit = (int) { exited = true; };
-		session.onInputStateChanged = () { changes ~= session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(session.inputState, { changes ~= readiness.published; });
+		session.onPublishedStateChanged = { readiness.update(session.inputState); };
 
 		assert(session.inputState == (started ? InputState.ready : InputState.starting));
 		connection.disconnect("transport EOF", DisconnectType.graceful);
@@ -4153,7 +4169,7 @@ unittest
 			resultPublished = true;
 	};
 	session.onToolCallsAbandoned = () {};
-	session.onInputStateChanged = () {
+	session.onPublishedStateChanged = () {
 		if (session.inputState == InputState.ready && changes.length)
 			assert(resultPublished, "Copilot published ready before its turn result");
 		changes ~= session.inputState;
@@ -4192,7 +4208,9 @@ unittest
 	auto test = new TestCopilotEchoOrder;
 	assert(test.session.inputState == InputState.busy);
 	InputState[] changes;
-	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	InputStateObserver readiness;
+	readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+	test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 	test.reject();
 	drainNextTicks();
 	assert(test.rejections == ["submission rejected"]);
@@ -4206,7 +4224,9 @@ unittest
 
 	auto test = new TestCopilotEchoOrder;
 	InputState[] changes;
-	test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+	InputStateObserver readiness;
+	readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+	test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 	test.echo();
 	test.idle();
 	assert(test.session.inputState == InputState.busy && changes.length == 0);
@@ -5872,7 +5892,7 @@ unittest
 SH", "copilot-peer"]), null, null, "copilot");
 	auto session = attachSession(server, 1, "persisted-session", "persisted-session",
 		"model", scratch.path, SessionConfig.init);
-	auto child = __traits(getMember, server, "process");
+	auto child = __traits(getMember, server, "process").value;
 	auto fixture = new FixtureProcessCleanup(child);
 	auto guard = HangGuard("Copilot held reap", &fixture.kill);
 	scope (exit) guard.cancel();
@@ -5880,7 +5900,14 @@ SH", "copilot-peer"]), null, null, "copilot");
 	InputState[] changes;
 	int[] exits;
 	bool heldReaped;
-	session.onInputStateChanged = { changes ~= session.inputState; };
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		changes ~= state;
+	};
 	session.onNativeSessionPersisted = (string) {
 		onNextTick(socketManager, {
 			attachMemoryScopeFixture(child, scratch.path, scopePath, {
@@ -5948,7 +5975,7 @@ unittest
 SH", "test-copilot", release, phase]), null, null, "copilot");
 		auto session = attachSession(server, 1, "persisted-session", "persisted-session",
 			"model", "/work", SessionConfig.init);
-		auto child = __traits(getMember, server, "process");
+		auto child = __traits(getMember, server, "process").value;
 		auto fixture = new FixtureProcessCleanup(child, descendants: true);
 		auto guard = HangGuard("Copilot attributed process exit during " ~ phase, &fixture.kill);
 		scope (exit) guard.cancel();
@@ -7756,7 +7783,9 @@ unittest
 
 		InputState[] readinessChanges;
 		assert(session.inputState == InputState.ready);
-		session.onInputStateChanged = () { readinessChanges ~= session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(session.inputState, { readinessChanges ~= readiness.published; });
+		session.onPublishedStateChanged = { readiness.update(session.inputState); };
 		auto lastExpectedReadiness = InputState.ready;
 
 		Effects observed;
@@ -8164,6 +8193,15 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 	// The mock SDK has no process, so its availability message cannot
 	// distinguish an open Copilot readiness gate from a closed one.
 	assert(!test.session.pauseReady_);
+	bool pauseReady;
+	size_t pauseEdges;
+	test.session.onPublishedStateChanged = {
+		if (test.session.pauseReady_ != pauseReady)
+		{
+			pauseReady = test.session.pauseReady_;
+			++pauseEdges;
+		}
+	};
 	string[] confirmations;
 	test.session.onNativeSessionPersisted = (string id) { confirmations ~= id; };
 	auto receipt = test.success();
@@ -8201,7 +8239,7 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 	drainNextTicksAndDueTimers();
 	const confirmed = !requestError && persistedId == "submitted" && !ephemeral;
 	assert(confirmations == (confirmed ? ["echo-order"] : null));
-	assert(test.session.pauseReady_ == confirmed);
+	assert(test.session.pauseReady_ == confirmed && pauseReady == confirmed && pauseEdges == confirmed);
 
 	test.idle();
 	drainNextTicksAndDueTimers();

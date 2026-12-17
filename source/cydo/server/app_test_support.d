@@ -365,7 +365,7 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	@property bool canKill() const { return !reapedForTest; }
 	@property string pauseUnavailable() const { return "Agent scope unavailable"; }
 	void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
-	@property void onPauseAvailabilityChanged(void delegate() callback) {}
+
 	void signalScopeKill() {}
 	@property string killScope() const { return "test process"; }
 	BackgroundWork[] runningWork;
@@ -391,10 +391,9 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	void delegate(string) stderrHandler;
 	@property void onStderr(void delegate(string line) dg) { stderrHandler = dg; }
 	private SessionEnding ending_;
-	void delegate() reapedHandler;
 	@property bool frozen() const { return false; }
 	@property void onHeldReaped(void delegate() callback) {}
-	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
+	@property void onReaped(void delegate() callback) {}
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	private void beginEnding(EndingCause cause)
 	{
@@ -408,12 +407,13 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	@property bool toolCallsSurviveStdinClose() { return surviveStdinClose; }
 	@property bool inputClosed() { return closed_ || !alive_; }
 	bool starting;
-	void delegate() inputStateChanged;
+	void delegate() publishedStateChanged;
 	@property InputState inputState()
 	{
 		return starting ? InputState.starting : inputClosed ? InputState.busy : InputState.ready;
 	}
-	@property void onInputStateChanged(void delegate() callback) { inputStateChanged = callback; }
+	@property InputState publishedInputState() { return inputState; }
+	@property void onPublishedStateChanged(void delegate() callback) { publishedStateChanged = callback; }
 	@property bool alive() { return alive_; }
 }
 
@@ -1594,7 +1594,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		auto afterEnding = fixture.socket.sent.length;
 		assert(runner.taskCanKill(createdTid));
 		exiting.reapedForTest = true;
-		exiting.reapedHandler();
+		exiting.publishedStateChanged();
 		assert(!runner.taskCanKill(createdTid)
 			&& fixture.socket.sent.length == afterEnding + 1);
 		if (scenario == "kill during failed startup drain")
@@ -3073,7 +3073,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				if (scenario.endsWith("reaped Kill"))
 				{
 					old.reapedForTest = true;
-					old.reapedHandler();
+					old.publishedStateChanged();
 				}
 				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(old.stops == (old.reapedForTest ? 0 : 1));
@@ -3129,7 +3129,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (scenario == "Kill cancels Resumes after reap")
 			{
 				old.reapedForTest = true;
-				old.reapedHandler();
+				old.publishedStateChanged();
 				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(!task.sessionKilled && old.stops == 0);
 			}
@@ -5647,7 +5647,7 @@ unittest
 		if (exitError is null)
 		{
 			session.starting = false;
-			session.inputStateChanged();
+			session.publishedStateChanged();
 		}
 		else
 		{
@@ -5739,11 +5739,7 @@ SH", "resume-claude-initialize", release, mode, drain]);
 			}
 			else if (mode == "late-refusal")
 			{
-				auto reaped = __traits(getMember, session, "process").onReaped;
-				session.onReaped = {
-					reaped();
-					write(drain, "");
-				};
+				session.onReaped = { write(drain, ""); };
 			}
 			return resolve(state);
 		}, ProcessState.Dead);
@@ -6016,7 +6012,7 @@ unittest
 			send(WsMessage(type: "close_stdin", tid: tid));
 
 		old.reapedForTest = true;
-		old.reapedHandler();
+		old.publishedStateChanged();
 		old.deliverServerExit(-9);
 		drainNextTicks();
 

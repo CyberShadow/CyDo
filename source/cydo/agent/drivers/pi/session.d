@@ -2,6 +2,8 @@ module cydo.agent.drivers.pi.session;
 
 import core.lifetime : move;
 
+import cydo.foundation.observed : Observed;
+
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
@@ -69,11 +71,6 @@ private struct PiConnection
 final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialogSession
 {
 	private PiConnection connection;
-	private void delegate() pauseAvailabilityChanged;
-	@property void onPauseAvailabilityChanged(void delegate() callback)
-	{
-		pauseAvailabilityChanged = callback;
-	}
 	private SessionOutput output;
 	private Promise!void ready;
 	private AgentProcess delegate() launchDefaultsProbe;
@@ -82,7 +79,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		AgentProcess process;
 		Exception failure;
 	}
-	private DefaultsProbe defaultsProbe;
+	private Observed!DefaultsProbe defaultsProbe;
 	private void delegate() finishOwnerExit, reapedHandler;
 	private SessionEnding ending;
 	private PiUserSetupFailure userSetupFailure;
@@ -192,6 +189,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private void bindProcess(AgentProcess process, void delegate() cleanup)
 	{
+		process.onStateChanged = &notifyPublishedStateChanged;
 		process.onStdoutLine = &receive;
 		process.onStderrLine = (line) {
 			if (phase == Phase.starting)
@@ -262,6 +260,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private this(PiConnection connection)
 	{
 		this.connection = connection;
+		defaultsProbe.bind(&notifyPublishedStateChanged);
 		connection.onReaped(&notifyReaped);
 		output = new SessionOutput;
 		output.onQueueSettled = &notifyInputState;
@@ -358,7 +357,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 						warn("Untested Pi version", "Pi " ~ actual ~ " differs from the tested version " ~ piTestedVersion);
 					reportEffortClamp(state, config.effort);
 					if (journalRegistered)
-						connection.whenLaunchSettled(pauseAvailabilityChanged);
+						connection.whenLaunchSettled(&notifyPublishedStateChanged);
 				});
 			});
 		ready.then(&closeWhenIdle, (Exception error) {
@@ -401,7 +400,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			parseReply!EntriesReply(record);
 			enforce(exists(unregisteredJournalPath), "Pi did not create its journal: " ~ unregisteredJournalPath);
 			registerFreshJournal();
-			connection.whenLaunchSettled(pauseAvailabilityChanged);
+			connection.whenLaunchSettled(&notifyPublishedStateChanged);
 		});
 	}
 
@@ -428,10 +427,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		catch (Exception error)
 			return reject!SessionState(new Exception("Could not launch Pi profile defaults probe: " ~ error.msg));
 
-		auto probe = defaultsProbe = new DefaultsProbe;
+		auto probe = new DefaultsProbe;
 		probe.process = child;
+		defaultsProbe = probe;
 		auto wire = new PiSession(connectionFor(child));
 		wire.bindProcess(child, {});
+		wire.onPublishedStateChanged = &notifyPublishedStateChanged;
 		wire.onReaped = &notifyReaped;
 		SessionState state;
 		wire.onOutput = (event) {
@@ -475,7 +476,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	{
 		if (defaultsProbe is null)
 			return;
-		auto probe = defaultsProbe;
+		auto probe = defaultsProbe.value;
 		probe.failure = new Exception("Pi session is closing");
 		probe.process.closeInput();
 	}
@@ -1819,6 +1820,15 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
 	@property string killScope() const { return "SIGKILL the Pi session processes"; }
+	private void delegate() publishedStateChanged_;
+
+
+	private void notifyPublishedStateChanged()
+	{
+		if (publishedStateChanged_)
+			publishedStateChanged_();
+	}
+
 	@property bool alive() { return !connection.exited() || defaultsProbe !is null; }
 	private InputStateObserver inputStateObserver_;
 	@property InputState inputState()
@@ -1832,8 +1842,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			? InputState.busy : InputState.ready;
 	}
 
-	@property void onInputStateChanged(void delegate() callback)
+	@property InputState publishedInputState() { return inputStateObserver_.published; }
+
+	@property void onPublishedStateChanged(void delegate() callback)
 	{
+		publishedStateChanged_ = callback;
 		inputStateObserver_.bind(inputState, callback);
 	}
 
@@ -2253,7 +2266,9 @@ version (unittest)
 	{
 		auto test = new FakePi;
 		InputState[] changes;
-		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 
 		assert(test.session.inputState == InputState.starting);
 		test.finishStartup();
@@ -2261,7 +2276,7 @@ version (unittest)
 		const before = test.writes.length;
 		test.session.sendMessage([ContentBlock("text", "ready prompt")]).ignoreResult();
 		assert(test.session.inputState == InputState.busy && changes == [InputState.ready, InputState.busy],
-			"Enqueue must publish busy before the write tick");
+			"Sending a ready prompt must publish busy before returning");
 		drainNextTicks();
 		assert(test.writes.length == before + 1);
 		assert(test.command.type == "prompt" && test.command.message == "ready prompt");
@@ -2283,7 +2298,9 @@ version (unittest)
 		auto test = new FakePi;
 		test.finishStartup();
 		InputState[] changes;
-		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 
 		auto barrier = new SessionOutput.Barrier;
 		test.session.output.hold(barrier);
@@ -2315,7 +2332,9 @@ version (unittest)
 			}
 		};
 		InputState[] changes;
-		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 		test.settle(false);
 		assert(settled && test.session.inputState == InputState.busy);
 		assert(test.commands.count!(cmd => cmd.type == "clear_queue") == 0);
@@ -4025,7 +4044,9 @@ version (unittest)
 		auto test = new FakePi;
 		test.finishStartup();
 		InputState[] changes;
-		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 		assert(test.session.kill());
 		assert(!test.closed && test.session.inputState == InputState.busy);
 		assert(changes == [InputState.busy]);
@@ -4054,7 +4075,9 @@ version (unittest)
 		bool ending, exited;
 		session.onEnding = (EndingCause, string) { ending = true; };
 		session.onExit = (int) { exited = true; guard.cancel(); };
-		session.onInputStateChanged = () { changes ~= session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(session.inputState, { changes ~= readiness.published; });
+		session.onPublishedStateChanged = { readiness.update(session.inputState); };
 		void releaseAfterInputCloses()
 		{
 			if (guard.fired())
@@ -4724,7 +4747,9 @@ PEER", "pi-peer", gate, state]);
 		test.verifyHistory();
 
 		InputState[] changes;
-		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
+		InputStateObserver readiness;
+		readiness.bind(test.session.inputState, { changes ~= readiness.published; });
+		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 		bool switched;
 		test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
 			.then(() { switched = true; }).ignoreResult();
@@ -5005,10 +5030,15 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 						release(ownerFd);
 				}).ignoreResult();
 		}
+		bool notifiedExit, notifiedNoKill;
 		if (taskKill)
 			install(session, &startSwitch);
 		else
 		{
+			session.onPublishedStateChanged = {
+				notifiedExit |= !session.alive;
+				notifiedNoKill |= !session.canKill;
+			};
 			session.onOutput = (event) {
 				if (translatedEventHead(event.translated).type == "session/init")
 					startSwitch();
@@ -5025,6 +5055,8 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		}
 
 		socketManager.loop();
+		if (!taskKill)
+			assert(notifiedExit && notifiedNoKill);
 		guard.assertNotFired();
 		assert(probeEOF && ownerExited && cleanups == 1);
 		assert(!session.alive && !session.canKill);
@@ -6215,7 +6247,14 @@ PEER", "pi-peer", state]);
 	InputState[] changes;
 	int[] exits;
 	bool heldReaped;
-	session.onInputStateChanged = { changes ~= session.inputState; };
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		changes ~= state;
+	};
 	session.onOutput = (event) {
 		if (translatedEventHead(event.translated).type != "session/init")
 			return;

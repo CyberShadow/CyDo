@@ -513,7 +513,8 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	@property bool alive() { return hub.route(id) is this && hub.owner.alive; }
 	@property bool inputClosed() { return !alive || hub.owner.inputClosed; }
 	@property InputState inputState() { return InputState.busy; }
-	@property void onInputStateChanged(void delegate()) {}
+	@property InputState publishedInputState() { return inputState; }
+	@property void onPublishedStateChanged(void delegate()) {}
 	Promise!void setModel(ModelChange) { assert(false); }
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[], string = null, bool = false,
 		string = null, MessageSource = MessageSource.harness) { assert(false); }
@@ -527,7 +528,6 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	void setFrozen(bool) { assert(false); }
 	@property bool frozen() const { return false; }
 	@property void onHeldReaped(void delegate()) {}
-	@property void onPauseAvailabilityChanged(void delegate()) {}
 	@property void onReaped(void delegate()) {}
 	@property string killScope() const { return null; }
 	@property void onNativeSessionStarted(void delegate(string)) {}

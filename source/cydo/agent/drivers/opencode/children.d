@@ -304,11 +304,11 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 	{
 		if (ending_.begin(cause))
 		{
+			announceState();
 			auto error = new Exception("OpenCode child input is closed");
 			readiness_.close(error);
 			rejectQueued(error);
 			ending_.notify(reason);
-			state_.update(inputState);
 		}
 	}
 
@@ -318,8 +318,11 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 		return loadOpencodeChildHistory(client, output_, id, windowStart_, () => reported_, liveIds);
 	}
 
+	package void announceState() { state_.announce(inputState); }
+
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
-	@property void onInputStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
+	@property InputState publishedInputState() { return state_.published; }
+	@property void onPublishedStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
 	Promise!void setModel(ModelChange change) { assert(0, "OpenCode children have no model control"); }
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
@@ -340,7 +343,6 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 	void setFrozen(bool frozen) { assert(0, "OpenCode children share the owner's process"); }
 	@property bool frozen() const { return false; }
 	@property void onHeldReaped(void delegate() callback) {}
-	@property void onPauseAvailabilityChanged(void delegate() callback) {}
 	@property void onReaped(void delegate() callback) {}
 	@property string killScope() const { return null; }
 
@@ -349,7 +351,10 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 		if (detached_)
 			return;
 		detached_ = true;
-		closeInput(EndingCause.requested);
+		if (!ending_.begun)
+			closeInput(EndingCause.requested);
+		else
+			announceState();
 		if (auto submission = posted_)
 		{
 			posted_ = null;

@@ -349,6 +349,28 @@ package(cydo.agent) struct InputStateObserver
 			republish();
 		}
 	}
+
+	/// Samples the state and notifies even if it is unchanged, for
+	/// publications whose other inputs changed.
+	void announce(InputState state)
+	{
+		last = state;
+		republish();
+	}
+}
+
+@("An unconditional input announcement samples before notifying")
+unittest
+{
+	InputStateObserver observer;
+	InputState[] seen;
+	observer.bind(InputState.ready, { seen ~= observer.published; });
+	observer.announce(InputState.ready);
+	assert(observer.published == InputState.ready && seen == [InputState.ready]);
+	observer.announce(InputState.busy);
+	assert(observer.published == InputState.busy && seen == [InputState.ready, InputState.busy]);
+	observer.update(InputState.busy);
+	assert(seen == [InputState.ready, InputState.busy]);
 }
 
 interface AgentSession
@@ -356,8 +378,9 @@ interface AgentSession
 	/// When ready, sendMessage writes to the transport within pending event-loop
 	/// ticks without waiting for any further agent input.
 	@property InputState inputState();
-	/// Reports changes of inputState or imageInputRefusal before returning to the event loop.
-	@property void onInputStateChanged(void delegate() callback);
+
+	/// The readiness value used when publishing a task row.
+	@property InputState publishedInputState();
 
 	/// Called only when the agent's supportsLiveModelChange is true.
 	/// A previous setModel must have settled before calling again.
@@ -424,7 +447,6 @@ interface AgentSession
 	@property bool frozen() const;
 	/// Informational only. Normal reap handling still waits for release.
 	@property void onHeldReaped(void delegate() callback);
-	@property void onPauseAvailabilityChanged(void delegate() callback);
 	@property void onReaped(void delegate() callback);
 	@property string killScope() const;
 
@@ -502,6 +524,7 @@ interface AgentSession
 
 	/// Whether the session is still alive (process running, pipes open).
 	@property bool alive();
+	@property void onPublishedStateChanged(void delegate() callback);
 
 	/// Whether in-flight tool calls are still awaited after end returns.
 	@property bool toolCallsSurviveStdinClose();

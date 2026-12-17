@@ -2651,11 +2651,6 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		return controlInitialized && (nativeStartupComplete || resumeSessionId_.length > 0);
 	}
 
-	private void delegate() pauseAvailabilityChanged;
-	@property void onPauseAvailabilityChanged(void delegate() callback)
-	{
-		pauseAvailabilityChanged = callback;
-	}
 	/// Whether this CLI version supports in-process `rewind_conversation`.
 	/// Unknown until the version is known and, for an unseen version, the
 	/// capability probe answered.
@@ -2874,6 +2869,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
 		process = new AgentProcess(interactiveLaunch(launch, args, memoryScopeSlice),
 			logName: "claude");
+		process.onStateChanged = &notifyPublishedStateChanged;
 
 		process.onInputClosed = &notifyInputState;
 		process.onEnding = (ProcessEnding cause, string reason) {
@@ -2961,7 +2957,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				controlInitialized = true;
 				notifyInputState();
 				if (!wasReady && pauseReady)
-					process.whenLaunchSettled(pauseAvailabilityChanged);
+					process.whenLaunchSettled(&notifyPublishedStateChanged);
 			});
 		initialized_.then(() {}, (Exception) {}).ignoreResult();
 	}
@@ -3341,8 +3337,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		return ending_.begun || inputClosed || modelSwitch_ !is null ? InputState.busy : InputState.ready;
 	}
 
-	@property void onInputStateChanged(void delegate() callback)
+	@property InputState publishedInputState() { return inputStateObserver_.published; }
+
+	@property void onPublishedStateChanged(void delegate() callback)
 	{
+		publishedStateChanged_ = callback;
 		inputStateObserver_.bind(inputState, callback);
 	}
 
@@ -3352,6 +3351,15 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 
 	@property bool inputClosed() { return process.inputClosed; }
+
+	private void delegate() publishedStateChanged_;
+
+
+	private void notifyPublishedStateChanged()
+	{
+		if (publishedStateChanged_)
+			publishedStateChanged_();
+	}
 
 	@property bool alive()
 	{
@@ -4140,7 +4148,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			const wasReady = pauseReady;
 			nativeStartupComplete = true;
 			if (!wasReady && pauseReady)
-				process.whenLaunchSettled(pauseAvailabilityChanged);
+				process.whenLaunchSettled(&notifyPublishedStateChanged);
 			return;
 		}
 
@@ -7629,8 +7637,10 @@ unittest
 	{
 		auto session = new ClaudeCodeSession("claude", null, ["sh", "-c", "exec cat >&2"]);
 		int[] statuses;
+		bool notifiedExit;
+		session.onPublishedStateChanged = { notifiedExit |= !session.alive; };
 		session.onExit = (int status) {
-			assert(!session.alive);
+			assert(!session.alive && notifiedExit);
 			statuses ~= status;
 		};
 		auto decision = new Promise!string;
@@ -9828,7 +9838,7 @@ unittest
 	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
 	scope (exit) killAndAwaitExit(session);
 	InputState[] changes;
-	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onPublishedStateChanged = { changes ~= session.inputState; };
 
 	assert(session.inputState == InputState.starting);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
@@ -9844,7 +9854,7 @@ unittest
 	InputState[] changes;
 	EndingCause[] endings;
 	string[] reasons;
-	session.onInputStateChanged = { changes ~= session.inputState; };
+	session.onPublishedStateChanged = { changes ~= session.inputState; };
 	session.onEnding = (EndingCause cause, string reason) {
 		endings ~= cause;
 		reasons ~= reason;
@@ -9947,9 +9957,14 @@ unittest
 	int[] exits;
 	bool reaped;
 	InputState[] inputChanges;
-	session.onInputStateChanged = () {
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		inputChanges ~= state;
 		assert(!reaped && !session.inputClosed);
-		inputChanges ~= session.inputState;
 	};
 	session.onReaped = { reaped = true; };
 	session.onEnding = (EndingCause cause, string reason) {
@@ -9986,9 +10001,14 @@ unittest
 	scope (exit) guard.cancel();
 	InputState[] changes;
 	bool exited;
-	session.onInputStateChanged = () {
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		changes ~= state;
 		assert(session.alive && !exited);
-		changes ~= session.inputState;
 	};
 	session.onExit = (int status) { exited = true; guard.cancel(); };
 	assert(session.inputState == InputState.starting);
@@ -10073,9 +10093,14 @@ unittest
 	EndingCause[] endings;
 	int[] exits;
 	InputState[] inputChanges;
-	session.onInputStateChanged = () {
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		inputChanges ~= state;
 		assert(session.alive && exits.length == 0);
-		inputChanges ~= session.inputState;
 	};
 	session.onNativeSessionStarted = (string nativeId) {
 		assert(nativeId == id);
@@ -14135,7 +14160,7 @@ unittest
 		}
 		assert(session.inputState == InputState.ready);
 		InputState[] inputChanges;
-		session.onInputStateChanged = () { inputChanges ~= session.inputState; };
+		session.onPublishedStateChanged = () { inputChanges ~= session.inputState; };
 		bool fulfilled;
 		string error;
 		session.setModel(case_.change)
@@ -14566,8 +14591,8 @@ unittest
 	bool availableBefore, availableFrozen, availableAfter;
 	bool readyPublished;
 	string atClose;
-	session.onPauseAvailabilityChanged = {
-		readyPublished = session.pauseUnavailable is null;
+	session.onPublishedStateChanged = {
+		readyPublished |= session.pauseUnavailable is null;
 	};
 	session.process.beforeInputClose = { atClose = readText(dir ~ "/cgroup.freeze"); };
 	session.onExit = (int status) { guard.cancel(); };
@@ -14606,7 +14631,7 @@ version (linux)
 @("Claude publishes busy on held reap before exit")
 unittest
 {
-	import ae.net.asockets : socketManager;
+	import ae.net.asockets : onNextTick, socketManager;
 	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
 	import cydo.foundation.testing : HangGuard;
 	import std.conv : octal;
@@ -14641,13 +14666,22 @@ SH");
 	InputState[] changes;
 	int[] exits;
 	bool heldReaped;
-	session.onInputStateChanged = { changes ~= session.inputState; };
-	session.onPauseAvailabilityChanged = {
-		attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
-			assert(session.pauseUnavailable is null);
-			assert(session.inputState == InputState.ready && changes == [InputState.ready]);
-			session.setFrozen(true);
-			write(executable ~ ".release", "");
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		changes ~= state;
+	};
+	session.onNativeSessionStarted = (string) {
+		onNextTick(socketManager, {
+			attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
+				assert(session.pauseUnavailable is null);
+				assert(session.inputState == InputState.ready && changes == [InputState.ready]);
+				session.setFrozen(true);
+				write(executable ~ ".release", "");
+			});
 		});
 	};
 	session.onHeldReaped = {
@@ -14692,9 +14726,9 @@ unittest
 	string startupReason, controlReadyReason, afterInitReason;
 	size_t publishCount, publishCountAfterControl, publishCountAfterInit;
 	bool readyPublished;
-	session.onPauseAvailabilityChanged = {
+	session.onPublishedStateChanged = {
 		publishCount++;
-		readyPublished = session.pauseUnavailable is null;
+		readyPublished |= session.pauseUnavailable is null;
 	};
 	session.onExit = (int status) { guard.cancel(); };
 	attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
@@ -14726,7 +14760,9 @@ unittest
 	assert(startupReason == "Task is starting", startupReason);
 	assert(controlReadyReason is null, controlReadyReason);
 	assert(afterInitReason is null, afterInitReason);
-	assert(readyPublished && publishCountAfterControl == 1 && publishCountAfterInit == 1);
+	// The control reply changes input and pause readiness. The native init
+	// that follows must not publish the same pause-ready edge again.
+	assert(readyPublished && publishCountAfterControl == 2 && publishCountAfterInit == 2);
 }
 
 @("Claude history message sequence owns observed message IDs")

@@ -1,5 +1,7 @@
 module cydo.agent.sdk;
 
+import cydo.foundation.observed : Observed;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : TestDir;
@@ -117,6 +119,7 @@ package(cydo.agent) interface SdkSessionHandler
 	void beginEnding(EndingCause cause, string reason);
 	void notifyReaped();
 	void notifyInputState();
+	void notifyPublishedStateChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -176,16 +179,28 @@ enum SdkHost { session, stateless }
 /// continuations, closes readiness and notifies the registered sessions.
 class SdkProcess
 {
-	private AgentProcess process;
+	private Observed!AgentProcess process;
 	private immutable SdkHost host_;
 	private AgentRpcCodec codec;
 	private JsonRpcDispatcher!ISdkServer serverDispatcher;
 
 	enum State { starting, initializing, ready, retiring, dead }
-	private State state_ = State.starting;
+	private Observed!State state_ = Observed!State(State.starting);
 
 	// Session routing: sessionId → handler
 	private SdkSessionHandler[string] sessions;
+
+	private void bindPublishedState()
+	{
+		state_.bind(&notifyPublishedStateChanged);
+		process.bind(&notifyPublishedStateChanged);
+	}
+
+	private void notifyPublishedStateChanged()
+	{
+		foreach (session; sessions)
+			session.notifyPublishedStateChanged();
+	}
 
 	private enum Retirement { transport, startupFailure, shutdown }
 	private Retirement retirement_;
@@ -214,9 +229,11 @@ class SdkProcess
 		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
 		SdkHost host = SdkHost.session)
 	{
+		bindPublishedState();
 		host_ = host;
 		process = new AgentProcess(launch, mode: FramingMode.contentLength,
 			logName: logName, purpose: purpose);
+		process.onStateChanged = &notifyPublishedStateChanged;
 
 		if (host_ == SdkHost.stateless)
 			process.onForcedShutdown = {
@@ -277,6 +294,7 @@ class SdkProcess
 		bool sendInitializationPing, bool exitOnRetire)
 	{
 		host_ = SdkHost.session;
+		bindPublishedState();
 		exitOnRetireForTest = exitOnRetire;
 		codec = new AgentRpcCodec(connection, &onTransportDisconnect);
 		auto router = new SdkServerRouter(this);
@@ -620,6 +638,8 @@ version (unittest) package(cydo.agent) SdkProcess makeTestSdkProcess(
 version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 {
 	void notifyInputState() {}
+	void notifyPublishedStateChanged() {}
+
 	string[] startupErrors;
 	string[] order;
 	int[] exits;
@@ -876,7 +896,7 @@ unittest
 	auto launch = SandboxInitLaunch(null, ["sh", "-ec",
 		`read request; while ! test -f "$1"; do sleep 0.02; done; exit 23`, "test", release]);
 	auto worker = new SdkProcess(launch, null, null, "test-sdk");
-	auto child = worker.process;
+	auto child = worker.process.value;
 	auto cleanup = new FixtureProcessCleanup(child, descendants: true);
 	auto guard = HangGuard("SDK Kill after held reap", {
 		cleanup.kill();

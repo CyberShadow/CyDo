@@ -41,6 +41,7 @@ package struct CodexSessionRouteTarget
 	bool delegate(string) admitsDiagnostic;
 	bool delegate() turnInFlight;
 	void delegate() onServerRetiring;
+	void delegate() onPublishedStateChanged;
 
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) requestApproval;
 	ApprovalDecision delegate(CodexApprovalRequest, JSONFragment) ruleUnattachedApproval;

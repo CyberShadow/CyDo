@@ -819,7 +819,7 @@ SCRIPT", "shutdown-sdk", disconnect, release]), null, root, "shutdown-sdk");
 		bool openAtShutdown;
 		bool openBeforeRelease;
 		TimerTask poll;
-		auto process = __traits(getMember, sdk, "process");
+		auto process = __traits(getMember, sdk, "process").value;
 		auto fixture = new FixtureProcessCleanup(process, descendants: true);
 		auto controlListener = __traits(getMember, app.controlServer, "server");
 		auto acceptor = __traits(getMember, controlListener, "acceptor");

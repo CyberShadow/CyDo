@@ -1018,7 +1018,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate(int) onExit_;
 	private void delegate() onReaped_;
 	private void delegate() onHeldReaped_;
-	private void delegate() onPauseAvailabilityChanged_;
+	private void delegate() onPublishedStateChanged_;
 	private void delegate() onToolCallsAbandoned_;
 	private void delegate() onToolCallsClosed_;
 	private Promise!string delegate(PermissionPrompt, PermissionEscalation) permissionRequestHandler_;
@@ -1056,11 +1056,17 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			}
 			lifecycle_.leaseGranted();
 			server_ = spawnWorker(this);
-			server_.onHeldReaped = onHeldReaped_;
+			server_.onHeldReaped = {
+				notifyPublishedStateChanged();
+				if (onHeldReaped_)
+					onHeldReaped_();
+			};
 			server_.onReaped = {
+				notifyPublishedStateChanged();
 				if (onReaped_)
 					onReaped_();
 			};
+			notifyPublishedStateChanged();
 			if (onWorkerSpawned_)
 				onWorkerSpawned_();
 			server_.ready().await;
@@ -1355,8 +1361,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				subagentsReady_.open();
 				if (subagents_ !is null)
 					subagents_.dispatch();
-				if (onPauseAvailabilityChanged_)
-					server_.whenLaunchSettled(onPauseAvailabilityChanged_);
+				if (onPublishedStateChanged_)
+					server_.whenLaunchSettled(&notifyPublishedStateChanged);
 				advance();
 			}
 			break;
@@ -1387,6 +1393,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			break;
 		case AgyStep.closeInput:
 			lifecycle_.processRetiring();
+			notifyPublishedStateChanged();
 			closeTurnTools();
 			server_.shutdown();
 			break;
@@ -1596,8 +1603,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		output_.commit(pauseOutput_);
 		pauseOutput_ = null;
 	}
+
+	private void notifyPublishedStateChanged()
+	{
+		if (onPublishedStateChanged_)
+			onPublishedStateChanged_();
+	}
+
 	@property void onHeldReaped(void delegate() callback) { onHeldReaped_ = callback; }
-	@property void onPauseAvailabilityChanged(void delegate() callback) { onPauseAvailabilityChanged_ = callback; }
 	@property void onReaped(void delegate() callback) { onReaped_ = callback; }
 	@property string killScope() const { return "process"; }
 
@@ -1858,8 +1871,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			? InputState.ready : InputState.busy;
 	}
 
-	@property void onInputStateChanged(void delegate() callback)
+	@property InputState publishedInputState() { return inputStateObserver_.published; }
+
+	@property void onPublishedStateChanged(void delegate() callback)
 	{
+		onPublishedStateChanged_ = callback;
 		inputStateObserver_.bind(inputState, callback);
 	}
 
@@ -2084,6 +2100,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void handleServerExit(int status, Exception startupError)
 	{
 		lifecycle_.exited();
+		notifyPublishedStateChanged();
 		if (subagentRuns_ !is null)
 			subagentRuns_.exit();
 		withdrawPendingPermissions();
@@ -2113,7 +2130,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void beginEnding(EndingCause cause, string reason)
 	{
 		if (lifecycle_.phase >= AgyPhase.handshake && lifecycle_.phase <= AgyPhase.closing)
+		{
 			lifecycle_.processRetiring();
+			notifyPublishedStateChanged();
+		}
 		withdrawPendingPermissions();
 		if (subagents_ !is null)
 			subagents_.beginEnding(cause, reason);
@@ -3773,8 +3793,16 @@ SH", "agy-peer"]), null, launch.workDir, "agy-peer", handler, options);
 
 	InputState[] changes;
 	int[] exits;
-	bool heldReaped;
-	session.onInputStateChanged = { changes ~= session.inputState; };
+	bool heldReaped, publishedHeldReap;
+	auto lastInputState = session.inputState;
+	session.onPublishedStateChanged = {
+		publishedHeldReap |= session.frozen && !session.canKill;
+		const state = session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		changes ~= state;
+	};
 	session.onNativeSessionPersisted = (string) {
 		onNextTick(socketManager, {
 			assert(session.inputState == InputState.ready);
@@ -3784,7 +3812,7 @@ SH", "agy-peer"]), null, launch.workDir, "agy-peer", handler, options);
 	};
 	session.onHeldReaped = {
 		assert(session.frozen && session.alive && exits.length == 0);
-		assert(session.inputState == InputState.busy);
+		assert(session.inputState == InputState.busy && publishedHeldReap);
 		assert(changes == [InputState.ready, InputState.busy], "Expected busy notification while reads are held");
 		heldReaped = true;
 		session.setFrozen(false);
@@ -3981,6 +4009,20 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 	}
 }
 
+version (unittest) package(cydo) void withAgyResumeForTest(
+	scope void delegate(AgentSession, void delegate()) run)
+{
+	auto dir = TestDir("agy-resume-ready");
+	auto fixture = new AgyLifecycleFixture(dir.path);
+	scope (exit) fixture.assertWritesComplete();
+	fixture.start("R");
+	socketManager.loop();
+	assert(fixture.methods == ["session/load"]);
+	run(fixture.session, () { fixture.reply(); });
+	fixture.session.end(EndMode.finishTurn);
+	fixture.finish();
+}
+
 @("Antigravity reports quota only for its effective HOME profile")
 unittest
 {
@@ -4017,7 +4059,7 @@ unittest
 	scope (exit) f.assertWritesComplete();
 	f.start(null, "overlay");
 	string[] availability;
-	f.session.onPauseAvailabilityChanged = {
+	f.session.onPublishedStateChanged = {
 		availability ~= f.session.pauseUnavailable;
 	};
 
@@ -4026,11 +4068,13 @@ unittest
 	f.reply(`{"sessionId":"X"}`);
 	assert(f.methods == ["session/new", "session/load"]);
 	assert(f.session.pauseUnavailable == "Task is starting");
-	assert(availability.length == 0);
+	assert(availability == ["Task is starting"]);
+	availability = null;
 
 	f.reply(`{"sessionId":"X"}`);
 	assert(f.session.pauseUnavailable == "Agent scope unavailable");
-	assert(availability == ["Agent scope unavailable"]);
+	// Opening the session changes both input readiness and pause availability.
+	assert(availability == ["Agent scope unavailable", "Agent scope unavailable"]);
 
 	f.session.end(EndMode.terminate);
 	f.finish();
@@ -4046,7 +4090,14 @@ unittest
 	assert(!f.agent.supportsSteering);
 
 	InputState[] transitions;
-	f.session.onInputStateChanged = { transitions ~= f.session.inputState; };
+	auto lastInputState = f.session.inputState;
+	f.session.onPublishedStateChanged = {
+		const state = f.session.inputState;
+		if (state == lastInputState)
+			return;
+		lastInputState = state;
+		transitions ~= state;
+	};
 	assert(f.session.inputState == InputState.starting);
 	socketManager.loop();
 	f.reply(`{"sessionId":"X"}`);
@@ -5164,6 +5215,11 @@ unittest
 	config.effort = "high";
 	f.session = f.agent.createSession(1, "R", f.launch, config);
 	assert(f.session.alive && !f.session.canKill);
+	bool publishedKillable, publishedExit;
+	f.session.onPublishedStateChanged = {
+		publishedKillable |= f.session.canKill;
+		publishedExit |= !f.session.alive;
+	};
 
 	string[] started;
 	f.session.onNativeSessionStarted = (string id) {
@@ -5179,6 +5235,7 @@ unittest
 	f.session.onExit = (int status) { f.exits ~= status; };
 	socketManager.loop();
 	assert(f.methods == ["session/load"] && started.length == 0);
+	assert(publishedKillable && !publishedExit);
 	f.reply(`{"sessionId":"R"}`);
 	assert(f.methods == ["session/load", "session/set_config_option"]);
 	assert(started.length == 0 && persisted.length == 0 && f.published("session/init").length == 0);
@@ -5194,6 +5251,7 @@ unittest
 	assert(f.published("turn/working").length == 0);
 	f.session.end(EndMode.finishTurn);
 	f.finish();
+	assert(publishedExit);
 }
 
 @("Antigravity stops a live model and effort change when ending")
