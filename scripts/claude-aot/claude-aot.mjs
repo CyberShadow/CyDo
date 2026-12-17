@@ -4,6 +4,8 @@ import { diffCommand } from "./diff.mjs";
 import { layoutsCommand } from "./lib/image.mjs";
 import { fetchCommand, infoCommand, stringsCommand } from "./lib/strings.mjs";
 
+import { selfcheckCommand, traceCommand } from "./trace.mjs";
+
 const commands = new Map([
   ["fetch", { usage: "<version>…", multiple: true, run: fetchCommand }],
   ["info", { usage: "<version|path>", run: infoCommand }],
@@ -55,6 +57,23 @@ const commands = new Map([
       run: behaviourCommand,
     },
   ],
+  [
+    "trace",
+    {
+      usage:
+        "<version|path> <field> [--function N] [--full] [--window N] [--allocator ADDR] [--string-loader ADDR]",
+      count: 2,
+      options: {
+        function: { type: "string" },
+        full: { type: "boolean" },
+        window: { type: "string" },
+        allocator: { type: "string", multiple: true },
+        "string-loader": { type: "string", multiple: true },
+      },
+      run: traceCommand,
+    },
+  ],
+  ["selfcheck", { usage: "<version|path>", run: selfcheckCommand }],
 ]);
 
 try {

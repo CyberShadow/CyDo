@@ -211,3 +211,69 @@ to stdout. The report gives the run directory relative to the cache as
 `<cache>/runs/<utc>-<old>-<new>/`. Raw captures there are private and include
 unprojected stream, journal and process data. Share the Markdown report
 when comparing builds.
+## Annotated disassembly
+
+Run `trace` to find native construction sites for a field. It takes a CLI
+version or a local image path and uses GNU `objdump` from the dev shell.
+
+```sh
+node scripts/claude-aot/claude-aot.mjs trace 2.1.346 sandbox_enabled
+node scripts/claude-aot/claude-aot.mjs trace 2.1.346 written_at --function 8721 --full
+node scripts/claude-aot/claude-aot.mjs selfcheck 2.1.348
+```
+
+The trace confirms instruction boundaries from the recorded function entry.
+It labels allocator calls with the allocation number, layout shape, fields
+and return register. It checks stores against the layout and the capacity
+of fixed-size allocators. An `ambiguous` slot lists all names that share its
+offset. A site validates only if at least one tracked store for the
+requested field has a unique name at its offset. Listings still show
+ambiguous matches and mark sites whose requested stores are all ambiguous
+as unvalidated. String annotations show loads and their destinations.
+Establishing whether a loaded value reaches a particular field requires
+separate evidence.
+`UNRESOLVED indirect` marks indirect calls and jumps. A direct call to a
+recognized selector stub is marked `indirect dispatch: UNRESOLVED`.
+
+By default the trace prints 24-line windows around the evidence. Use
+`--window N` to change the width, `--full` for the whole listing, or
+`--function N` to restrict the trace to one function.
+`--allocator ADDR` and `--string-loader ADDR` can assign a kind to an
+unknown stub or affirm its recognized kind. Specify each flag once with
+a distinct address. Repeated flags, two assertions on the same address,
+and conflicts with the recognized kind exit 2. Accepted assertions are
+labelled `(user-asserted)`. An allocator assertion also exits 2 if the command
+cannot derive the return register or capacity.
+`--string-loader ADDR` labels confirmed immediate calls as user-asserted
+loads and reports an unspecified destination when the body cannot reveal it.
+If automatic recognition finds no required family, an assertion supplies
+that family only when the image contains an instruction-confirmed
+immediate call to the asserted target.
+
+For `trace`, exit 0 means at least one function had a validated site.
+Exit 1 means no site validated, with rejection reasons for raw candidates.
+Exit 2 covers unsupported image contents, recogniser failures and
+rejected assertions.
+For recogniser failures, the trace lists the most common immediate-call
+targets and their body classifications. The dispatcher also exits 1 on invalid
+arguments, including malformed or out-of-range option values, and on
+operational errors such as local file reads, artifact resolution or
+objdump failures.
+
+For a pin bump, run `fetch`, `info`, `diff` and `behaviour` in order.
+Use `strings --grep` and `trace` for fields that need closer inspection.
+Run `selfcheck` after a Bun or WebKit change. It prints a whole-image
+byte-candidate histogram and allocator scores against rotated layouts.
+It requires each stub family to be present and at least one shape
+allocator to reach 90% agreement among observed stores and beat every
+rotation. `selfcheck` exits 0 when both conditions pass, and 2 when
+the image contents are unsupported or either condition fails. A measured
+run on 2.1.348 took 5 minutes 5 seconds and reached 1.3 GiB peak Node RSS.
+If code generation changes and the check fails, update the body
+recognisers in `lib/stubs.mjs`. Stub displacements can move even between
+builds that share an AOT format.
+
+If installer metadata or npm packaging changes, update the identity checks
+in `lib/artifacts.mjs`. Changes to the mock API prompts or listen line can
+require updates to the behaviour scenarios or runner. Extend the SDK
+inventory when a new declaration form triggers a diagnostic.
