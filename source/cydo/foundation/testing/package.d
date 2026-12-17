@@ -106,6 +106,51 @@ struct HangGuard
 	}
 }
 
+/// Keep a fixture's release FIFO open so the child can open it without
+/// blocking and consume release lines queued before it starts reading.
+final class FixtureReleaseGate
+{
+	private string path_;
+	private int fd = -1;
+
+	this(string path)
+	{
+		import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+		import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+		import std.exception : errnoEnforce;
+		import std.string : toStringz;
+
+		path_ = path;
+		auto name = path.toStringz;
+		errnoEnforce(mkfifo(name, S_IRUSR | S_IWUSR) == 0);
+		fd = open(name, O_RDWR | O_CLOEXEC);
+		errnoEnforce(fd >= 0);
+	}
+
+	@property string path() const { return path_; }
+
+	void release()
+	{
+		import core.sys.posix.unistd : write;
+		import std.exception : errnoEnforce;
+
+		assert(fd >= 0);
+		errnoEnforce(write(fd, "\n".ptr, 1) == 1);
+	}
+
+	/// Close the writer so a fixture with the FIFO open can observe EOF.
+	void dispose()
+	{
+		import core.sys.posix.unistd : close;
+
+		if (fd >= 0)
+		{
+			close(fd);
+			fd = -1;
+		}
+	}
+}
+
 /// Wait for both fixture exit and a byte on ackPath, in either order.
 final class FixtureExitHandshake
 {
@@ -625,6 +670,32 @@ unittest
 	mainTimer.prod(MonoTime.currTime() + timeout);
 	assert(missing.fired && unblocked && mainTimer.pendingTasks().array == pendingTimers);
 	assertThrown!AssertError(missing.assertComplete());
+}
+
+unittest
+{
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_NONBLOCK, O_RDONLY;
+	import core.sys.posix.unistd : close, read;
+	import std.exception : errnoEnforce;
+	import std.path : buildPath;
+	import std.string : toStringz;
+
+	auto scratch = TestDir("fixture-release");
+	auto gate = new FixtureReleaseGate(buildPath(scratch.path, "release"));
+	scope (exit) gate.dispose();
+	gate.release();
+	auto reader = open(gate.path.toStringz, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	errnoEnforce(reader >= 0);
+	scope (exit) close(reader);
+	gate.release();
+	char line;
+	foreach (i; 0 .. 2)
+	{
+		errnoEnforce(read(reader, &line, 1) == 1);
+		assert(line == '\n');
+	}
+	gate.dispose();
+	assert(read(reader, &line, 1) == 0);
 }
 
 version (linux)

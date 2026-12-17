@@ -6050,13 +6050,13 @@ SCRIPT";
 unittest
 {
 	auto gitEnv = testGitEnvironment();
-	import ae.net.asockets : socketManager;
+	import ae.net.asockets : onNextTick, socketManager;
 	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
 	import core.sys.posix.unistd : unlink;
 	import cydo.agent.process : FixtureProcessCleanup;
 	import std.string : toStringz;
 	import std.file : exists, write;
-	import cydo.foundation.testing : HangGuard;
+	import cydo.foundation.testing : FixtureReleaseGate, HangGuard;
 
 	import cydo.protocol : ItemPermissionStage;
 
@@ -6067,6 +6067,8 @@ unittest
 			auto task = &(*tasks)[1];
 			auto session = cast(ClaudeCodeSession) runner.sessionForTask(1);
 			auto executable = task.launch.executablePath;
+			auto gate = new FixtureReleaseGate(executable ~ ".release");
+			scope (exit) gate.dispose();
 			auto hold = executable ~ ".hold";
 			write(hold, "");
 			auto holdName = hold.toStringz;
@@ -6121,8 +6123,16 @@ unittest
 			runner.host_.decideToolPermission = (int tid, PermissionPrompt prompt,
 				PermissionEscalation escalation) {
 				prompted ~= prompt.toolUseId;
-				session.sendMessage([ContentBlock("text", "detect broken stdin")]).ignoreResult();
+				// Let the driver attach the decision continuation before closing stdin.
+				onNextTick(socketManager, { gate.release(); });
 				return decision;
+			};
+			auto stderrHandler = __traits(getMember, session, "stderrHandler");
+			session.onStderr = (string line) {
+				// An earlier queued write may already have exposed the loss.
+				if (line == "fixture stdin closed" && !session.inputClosed)
+					session.sendMessage([ContentBlock("text", "detect broken stdin")]).ignoreResult();
+				stderrHandler(line);
 			};
 			runner.host_.withdrawToolPermissionPrompt = (int tid, string id) { withdrawn ~= id; };
 			runner.host_.broadcastTask = (int tid, TranslatedEvent event) {
@@ -6143,7 +6153,7 @@ unittest
 					if (!session.canKill)
 						return;
 					decision.fulfill("{}");
-					write(executable ~ ".release", "");
+					gate.release();
 				}
 			};
 			socketManager.loop();
@@ -6159,12 +6169,15 @@ unittest
 				cast(string) ItemPermissionStage.withdrawn]);
 			assert(exists(executable ~ ".done") && !exists(executable ~ ".term"));
 		}, childScript: cancellableClaudeReplacement ~ q"SCRIPT
+exec 3<"$0.release"
 touch "$0.started"
 trap 'touch "$0.term"; exit 42' TERM
 printf '{"type":"system","subtype":"init","session_id":"fixture","cwd":"%s","claude_code_version":"0.0.0"}\n' "$PWD"
-exec 0<&-
 echo '{"type":"control_request","request_id":"pending","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_pending","input":{}}}'
-while ! test -f "$0.release"; do sleep 0.05; done
+IFS= read -r gate <&3 || exit 3
+exec 0<&-
+echo 'fixture stdin closed' >&2
+IFS= read -r gate <&3 || exit 4
 touch "$0.done"
 SCRIPT");
 }
