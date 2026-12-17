@@ -42,6 +42,7 @@ struct SandboxInitLaunch
 	Nullable!size_t bwrapIndex;
 	string memoryScopeSlice;
 	bool requireNonInitParent;
+	ProcessResourceLimits resourceLimits;
 }
 
 /// The command executable as requested, and the errno reported by sandbox-init.
@@ -608,7 +609,7 @@ class AgentProcess
 	/// Closing input preserves stdout and stderr. rawStderr bypasses line buffering.
 	this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
 		FramingMode mode = FramingMode.ndjson, string logName = null,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false,
+		bool rawStderr = false,
 		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		SetupPhase phase;
@@ -618,7 +619,7 @@ class AgentProcess
 		{
 			label = setupLabel(args, logName);
 			advanceSetupPhase(phase, SetupPhase.preparing);
-			initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits,
+			initialize(args, Config.none, env, workDir, noStdin, mode, logName,
 				rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
 		}
 		catch (Exception e)
@@ -630,7 +631,7 @@ class AgentProcess
 
 	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
 		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false,
+		bool rawStderr = false,
 		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		SetupPhase phase;
@@ -674,9 +675,10 @@ class AgentProcess
 					~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent))
 					~ launch.command;
 				command[0] = resolveSpawnExecutable(command[0]);
-				auto args = sandboxInitArgs(SandboxInitArgs(keepFds: childFds)) ~ command;
+				auto args = sandboxInitArgs(SandboxInitArgs(keepFds: childFds,
+					resourceLimits: launch.resourceLimits)) ~ command;
 				label = setupLabel(args, logName);
-				initialize(args, Config.inheritFDs, env, workDir, noStdin, mode, logName, resourceLimits,
+				initialize(args, Config.inheritFDs, env, workDir, noStdin, mode, logName,
 					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0], childFds);
 			}
 			else
@@ -685,7 +687,7 @@ class AgentProcess
 				auto args = launch.wrapper ~ launch.command;
 				int execStatusFd = -1, bwrapInfoFd = -1;
 				label = setupLabel(args, logName);
-				initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits,
+				initialize(args, Config.none, env, workDir, noStdin, mode, logName,
 					rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
 			}
 		}
@@ -717,7 +719,7 @@ class AgentProcess
 	}
 
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
-		bool noStdin, FramingMode mode, string logName, ProcessResourceLimits resourceLimits, bool rawStderr,
+		bool noStdin, FramingMode mode, string logName, bool rawStderr,
 		ProcessPurpose purpose, string label, ref SetupPhase phase, ref int execStatusFd, ref int bwrapInfoFd,
 		string executable = null, int[] childFds = null)
 	{
@@ -847,27 +849,6 @@ class AgentProcess
 
 		tracef("Spawning agent process: %s", args);
 		tracef("Environment: %s", env);
-		version (Posix)
-		{
-			auto preExec = config.preExecDelegate;
-			config.preExecDelegate = delegate() nothrow @nogc @trusted {
-				import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
-					rlimit, setrlimit;
-
-				bool apply(int resource, ulong value) nothrow @nogc
-				{
-					if (!value)
-						return true;
-					auto limit = rlimit(value, value);
-					return setrlimit(resource, &limit) == 0;
-				}
-
-				return (preExec is null || preExec())
-					&& apply(RLIMIT_AS, resourceLimits.addressSpace)
-					&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
-					&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
-			};
-		}
 		advanceSetupPhase(phase, SetupPhase.spawning);
 		version (linux)
 		{

@@ -54,7 +54,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	import std.algorithm : max, min;
 	import std.array : appender;
 	import std.logger : warningf;
-	import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose;
+	import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, SandboxInitLaunch;
 
 	auto result = new Promise!FilterOutput;
 	if (limits.deadline <= MonoTime.currTime)
@@ -65,9 +65,14 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 
 	AgentProcess process;
 	try
-		process = new AgentProcess(command, mode: FramingMode.raw,
-			resourceLimits: limits.resources, rawStderr: true,
+	{
+		import cydo.foundation.process : resolveSpawnExecutable;
+
+		auto resolvedCommand = [resolveSpawnExecutable(command[0])] ~ command[1 .. $];
+		process = new AgentProcess(SandboxInitLaunch([], resolvedCommand, resourceLimits: limits.resources),
+			mode: FramingMode.raw, rawStderr: true,
 			purpose: ProcessPurpose.statelessImageFilter);
+	}
 	catch (Exception e)
 	{
 		warningf("Could not start filter: %s", e.msg);
@@ -381,6 +386,15 @@ version (Posix) version (unittest)
 
 		limits = testLimits();
 		assert(cast(string) runBoundedFilter(command, null, limits).awaitSync().bytes == "200000000");
+	}
+
+	@("Bounded filter applies CPU time and file size limits")
+	unittest
+	{
+		auto limits = testLimits;
+		limits.resources = ProcessResourceLimits(0, 30, 1024 * 1024);
+		auto output = runBoundedFilter(["sh", "-c", "ulimit -t; ulimit -f"], null, limits).awaitSync();
+		assert(cast(string) output.bytes == "30\n2048\n", cast(string) output.bytes);
 	}
 
 	unittest

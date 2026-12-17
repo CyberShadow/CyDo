@@ -19,7 +19,7 @@ import ae.sys.dataset : DataVec;
 import ae.utils.array : asBytes;
 import ae.utils.promise : Promise;
 
-import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, ProcessResourceLimits;
+import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
 
 /// Explicit event-type subscription list for `GET /api/event?types=...`.
@@ -541,7 +541,6 @@ final class OpencodeServerLease
 	@property AgentProcess process() { return proc_; }
 
 	void start(string[] args, string[string] env, string workDir,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init,
 		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		enforce(lifecycle_ == Lifecycle.initial,
@@ -555,7 +554,7 @@ final class OpencodeServerLease
 
 		proc_ = new AgentProcess(args, mergedEnv, workDir,
 			noStdin: false, mode: FramingMode.ndjson, logName: "opencode-serve",
-			resourceLimits: resourceLimits, purpose: purpose);
+			purpose: purpose);
 		proc_.onStdoutLine = &handleStdout;
 		proc_.onStderrLine = (string line) {
 			if (lifecycle_ == Lifecycle.closed)
