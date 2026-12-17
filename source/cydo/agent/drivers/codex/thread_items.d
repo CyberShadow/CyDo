@@ -69,16 +69,19 @@ string threadItemEventType(string type)
 
 private struct CollabAgentInput
 {
-	string prompt;
+	@JSONOptional string prompt;
 	string[] receiverThreadIds;
-	string model;
-	string reasoningEffort;
+	@JSONOptional string model;
+	@JSONOptional string reasoningEffort;
 }
 
 private JSONFragment collabAgentInput(ThreadItem item)
 {
 	return JSONFragment(toJson(CollabAgentInput(
-		item.prompt, item.receiverThreadIds, item.model, item.reasoningEffort)));
+		item.prompt.length ? item.prompt : null,
+		item.receiverThreadIds,
+		item.model.length ? item.model : null,
+		item.reasoningEffort.length ? item.reasoningEffort : null)));
 }
 
 private struct SubAgentActivityInput
@@ -211,6 +214,23 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 
 unittest
 {
+	foreach (absentString; [`null`, `""`])
+	{
+		auto close = jsonParse!ThreadItem(`{
+			"type":"collabAgentToolCall","id":"close-child","tool":"closeAgent","status":"completed",
+			"prompt":` ~ absentString ~ `,"model":"","reasoningEffort":` ~ absentString ~ `,
+			"receiverThreadIds":["01a226c8-db15-79d1-8435-e3edb1a1e409"]
+		}`);
+		auto started = itemStartedEvent(close);
+		assert(started.item_type == "tool_use" && started.name == "closeAgent");
+		auto input = jsonParse!(JSONFragment[string])(started.input.json);
+		assert(input.keys == ["receiverThreadIds"], started.input.json);
+		assert(jsonParse!(string[])(input["receiverThreadIds"].json) == close.receiverThreadIds);
+	}
+}
+
+unittest
+{
 	auto spawn = jsonParse!ThreadItem(`{
 		"type":"collabAgentToolCall","id":"call_mock_00001","tool":"spawnAgent","status":"completed",
 		"senderThreadId":"01a226c8-d971-7153-a970-15754f74eb07",
@@ -224,6 +244,11 @@ unittest
 	assert(spawn.agentsStates[spawn.receiverThreadIds[0]].status == "pendingInit");
 	auto started = itemStartedEvent(spawn);
 	assert(started.item_type == "tool_use" && started.name == "spawnAgent");
+
+	auto input = jsonParse!(JSONFragment[string])(started.input.json);
+	assert(jsonParse!string(input["prompt"].json) == "SPIKE_CHILD");
+	assert(jsonParse!string(input["model"].json) == "codex-mini-latest");
+	assert(jsonParse!string(input["reasoningEffort"].json) == "medium");
 
 	auto activity = jsonParse!ThreadItem(`{
 		"type":"subAgentActivity","model":"codex-mini-latest","reasoningEffort":null,

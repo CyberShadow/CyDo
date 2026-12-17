@@ -9978,7 +9978,7 @@ unittest
 		v1 ~= line;
 	assert(v1.length == 2);
 	checkPair(v1[0], v1[1], "spawnAgent",
-		`{"prompt":"SPIKE_CHILD","receiverThreadIds":[],"model":"","reasoningEffort":"medium"}`,
+		`{"prompt":"SPIKE_CHILD","receiverThreadIds":[],"reasoningEffort":"medium"}`,
 		`{"prompt":"SPIKE_CHILD","receiverThreadIds":["01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd"],"model":"codex-mini-latest","reasoningEffort":"medium"}`,
 		`{"agentsStates":{"01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd":{"status":"pendingInit"}}}`);
 
