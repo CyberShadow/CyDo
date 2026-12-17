@@ -327,8 +327,8 @@ private:
 		if (parent.status == TaskStatus.failed)
 			return;
 		assert(parent.status == TaskStatus.waiting || parent.status == TaskStatus.active
-			|| parent.status == TaskStatus.alive,
-			"Recovered delivery failed outside waiting, active, or alive parent state");
+			|| parent.status == TaskStatus.alive || parent.status == TaskStatus.sleeping,
+			"Recovered delivery failed outside waiting, active, alive, or sleeping parent state");
 		if (parent.status == TaskStatus.active)
 			host_.transitionTask(parentTid, TaskStatus.active, TaskStatus.waiting,
 				TaskNotificationChange.preserve);

@@ -2,6 +2,7 @@ module cydo.mcp.tool_descriptions;
 
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
+import cydo.domain.task_types.definition : waitUntilAllowed;
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, UserEntryPointDef,
 	ContinuationDef, CreatableTaskDef, WorktreeMode,
 	formatCompactCreatableTaskTypeToolSummary, formatCompactCreatableEntryPointToolSummary,
@@ -23,6 +24,7 @@ struct RenderedCydoToolsOptions
 	bool includeAnswer = true;
 	bool includeUnsandboxedCommand;
 	bool includeCreateWorktree;
+	bool includeWaitUntil;
 }
 
 struct ToolDescriptionViolation
@@ -73,6 +75,8 @@ CydoSessionTools buildCydoSessionTools(
 		includeTools ~= "Request";
 	if (creatableEntryPoints.length > 0)
 		includeTools ~= "CreateTask";
+	if (options.includeWaitUntil)
+		includeTools ~= "WaitUntil";
 	if (options.includeCreateWorktree)
 		includeTools ~= "CreateWorktree";
 
@@ -141,7 +145,8 @@ ToolDescriptionViolation[] checkConfiguredToolDescriptions(
 			config.singletons, typeDef.name);
 		violations ~= checkRenderedCydoToolDescriptionViolations(config.types,
 			config.entryPoints, typeDef.name, formatCompactSingletonToolSummary(singletons),
-			maxChars, RenderedCydoToolsOptions(includeUnsandboxedCommand: true, includeCreateWorktree: true));
+			maxChars, RenderedCydoToolsOptions(includeUnsandboxedCommand: true, includeCreateWorktree: true,
+				includeWaitUntil: waitUntilAllowed(config.types, config.entryPoints, config.singletons, typeDef.name)));
 	}
 	return violations;
 }
@@ -527,4 +532,24 @@ unittest
 	foreach (ref tool; toolsList.tools)
 		assert(countCodePoints(tool.description) <= mcpToolDescriptionMaxChars,
 			tool.name ~ " description exceeded shared max");
+}
+
+@("WaitUntil is rendered only for allowed task types and fits the description limit")
+unittest
+{
+	import std.algorithm : canFind;
+
+	import std.algorithm : canFind;
+
+	auto types = [TaskTypeDef(name: "interactive"), TaskTypeDef(name: "child")];
+	auto entries = [UserEntryPointDef("interactive", "interactive")];
+	foreach (ref type; types)
+	{
+		auto options = RenderedCydoToolsOptions(
+			includeWaitUntil: waitUntilAllowed(types, entries, null, type.name));
+		auto tools = buildCydoSessionTools(types, entries, type.name, null, options);
+		assert(tools.includeTools.canFind("WaitUntil") == (type.name == "interactive"));
+		assert(checkRenderedCydoToolDescriptionViolations(types, entries, type.name, null,
+			mcpToolDescriptionMaxChars, options).length == 0);
+	}
 }

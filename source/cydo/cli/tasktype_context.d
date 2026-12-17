@@ -10,6 +10,7 @@ import std.string : lineSplitter, strip;
 
 import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, resolveConfiguredAgent, resolveTaskAgentPolicy, viewAgentName;
 import cydo.cli.open_matching : pathIsUnderRoot;
+import cydo.domain.task_types.definition : waitUntilAllowed;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, TaskTypeConfig, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, computeReachesWorktree,
 	formatCompactSingletonToolSummary, singletonsOfferedTo, isInteractive,
@@ -75,7 +76,8 @@ private string renderDumpContextToolsSection(
 		sandbox.isolate_filesystem, sandbox.isolate_processes);
 	auto options = RenderedCydoToolsOptions(
 		includeUnsandboxedCommand: verdict != UnsandboxedCommandExecution.no,
-		includeCreateWorktree: computeReachesRequiredWorktree(config.types).get(typeName, false));
+		includeCreateWorktree: computeReachesRequiredWorktree(config.types).get(typeName, false),
+		includeWaitUntil: waitUntilAllowed(config.types, config.entryPoints, config.singletons, typeName));
 	auto toolsList = buildRenderedCydoToolsList(config.types, config.entryPoints, typeName,
 		formatCompactSingletonToolSummary(singletons), options);
 	foreach (ref tool; toolsList.tools)

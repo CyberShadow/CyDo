@@ -86,6 +86,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
+import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -207,6 +208,7 @@ class App
 	package(cydo.server) WorktreeAllocator worktreeAllocator;
 	package(cydo.server) HistoryEventPipeline historyPipeline;
 	package(cydo.server) TaskSessionRunner taskSessionRunner;
+	private ConditionWaits conditionWaits;
 	package(cydo.server) DerivedTextJobs derivedTextJobs;
 	package(cydo.server) TaskMutationService taskMutationService;
 	package(cydo.server) SystemMessageNormalizer systemMessageNormalizer;
@@ -260,6 +262,25 @@ class App
 				if (images.length)
 					draftImages.remove(*task, images);
 			}, &reopensForUser));
+		conditionWaits = new ConditionWaits(ConditionWaitsHost(
+			getTask: tid => tid in tasks,
+			snapshotTaskIds: &snapshotTaskIdsForResume,
+			currentConfig: () => &config(),
+			persistence: &persistence,
+			applyTransition: (tid, from, to, notification) => taskLifecycle.applyTransition(tid, from, to, notification),
+			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
+			persistNeedsAttention: (tid, value) => persistence.setNeedsAttention(tid, value),
+			acquireOperationLaunch: tid => taskSessionRunner.acquireOperationLaunch(tid),
+			wakeFromConditionWait: (tid, body) => taskSessionRunner.wakeFromConditionWait(tid, body),
+			renderWakeMessage: (tid, vars) => taskPrompts.readPromptFile("prompts/wait_until_wake.md", tasks[tid].projectPath, vars),
+			appendTaskDiagnostic: (tid, subject, body) => historyPipeline.appendTaskDiagnostic(tid, subject, body),
+			queueWaitEndedNotice: (tid, target, notice) => sessionSteering.queueWaitEndedNotice(tid, target, notice),
+			conditionWakeFailed: (tid, body) { taskSessionRunner.settleRecoveryWakeFailure(tid);
+				historyPipeline.appendTaskDiagnostic(tid, "Wait ended, but the agent could not be resumed", body); },
+			parkMailbox: tid => workflowTools.parkMailbox(tid),
+			pump: tid => workflowTools.pump(tid),
+			shuttingDown: () => shuttingDown,
+		));
 		draftSync = new DraftSync(DraftSyncHost(
 			lookupTask: tid => tid in tasks,
 			persistDraft: (tid, draft) => persistence.writeDraft(tid, draft),
@@ -377,6 +398,9 @@ class App
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
 			buildKnownSystemMessageMeta: kind => systemMessageNormalizer.buildKnownSystemMessageMeta(kind),
 			sendTo: &clientHub.sendTo,
+			appendTaskDiagnostic: (tid, subject, body) => historyPipeline.appendTaskDiagnostic(tid, subject, body),
+			sendWaitCancellation: (tid, target, claim, body) =>
+				sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.waitEnded, body, cancelsPendingWait: false),
 			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body, source),
 			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manualCodexReminder,
@@ -617,6 +641,7 @@ class App
 			));
 		auto clientPrompts = new ClientPrompts(clientHub);
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			conditionWaits: () => conditionWaits,
 			taskSessionRunner: () => taskSessionRunner,
 			liveToolCalls: liveToolCalls,
 			taskAgent: tid => taskAgent(tid),
@@ -959,6 +984,8 @@ class App
 			publishUndoTurnChange: &historyOperationsPublisher.publishUndoTurnChange,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
+			conditionWaits: () => conditionWaits,
+			sendConditionWaitWake: (tid, target, claim, body) => sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.waitEnded, body),
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			isSingletonTask: &taskCreation.isSingletonTask,
 			hasOutstandingWork: &workflowTools.hasOutstandingWork,
@@ -1088,7 +1115,11 @@ class App
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 
-		restorePersistedTasks(&loadPersistedTasks, {
+		taskLifecycle.onSleepEnded = &conditionWaits.onSleepEnded;
+		restorePersistedTasks({
+			loadPersistedTasks();
+			conditionWaits.restore();
+		}, {
 			discoveryService.refresh(config);
 			// A resumed session needs the MCP socket path in its launch config.
 			transport.startMcpSocket(runtimeBase);
@@ -1115,6 +1146,7 @@ class App
 		taskList.cancelBootstraps();
 		discoveryService.close();
 		derivedTextJobs.close();
+		conditionWaits.shutdown();
 		TaskSessionRunner.refuseTaskWakesOnShutdown(tasks);
 		taskSessionRunner.shutdownSessions();
 		{
@@ -1419,7 +1451,7 @@ class App
 			return Nullable!TaskAction(TaskAction.interrupt);
 		case WsRequestType.close_stdin:
 			return Nullable!TaskAction(TaskAction.stop);
-		case WsRequestType.resume:
+		case WsRequestType.resume, WsRequestType.check_condition_wait:
 			return Nullable!TaskAction(TaskAction.resume);
 		case WsRequestType.fork_task:
 			return Nullable!TaskAction(TaskAction.fork);
@@ -1477,7 +1509,7 @@ class App
 		case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout:
 			subject = "Permission denied";
 			break;
-		case WsRequestType.resume:
+		case WsRequestType.resume, WsRequestType.check_condition_wait:
 			subject = "Failed to resume session";
 			break;
 		case WsRequestType.fork_task:
@@ -1565,6 +1597,7 @@ class App
 			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
 			outbox.stopRequested(json.tid);
 		if (task !is null && json.type != WsRequestType.message && effectivelyPaused(*task)
+			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
 			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
 				(socket, request, reason) => finishTaskWrite(socket, request, reason)))
 			return;
@@ -1629,6 +1662,12 @@ class App
 					: taskSessionRunner.unpauseTask(json.tid);
 				if (reason !is null)
 					ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+				break;
+			case WsRequestType.check_condition_wait:
+				auto refusal = task is null ? "Task does not exist"
+					: conditionWaits.checkNow(json.tid);
+				if (refusal !is null)
+					ws.send(Data(toJson(ErrorMessage("error", refusal, json.tid)).representation));
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
@@ -2103,7 +2142,6 @@ class App
 
 		return plan;
 	}
-
 	private void reportSendOrderingViolation(int tid, SendOrderingViolation e)
 	{
 		errorf("Send ordering violation: %s", e.msg);
@@ -2594,7 +2632,6 @@ class App
 	{
 		return archiveManager.isTransitioning(tid);
 	}
-
 	private void handleSetArchivedMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto content = json.content.json;
@@ -2691,6 +2728,8 @@ class App
 		enforce(!taskResources.tids(tid).length, "Task has virtual children");
 		clientHub.unsubscribeAll(tid);
 		workflowTools.onTaskTerminal(tid, true);
+		if (tid in tasks)
+			conditionWaits.forget(tid);
 		auto deleted = persistence.deleteTask(tid);
 		if (!deleted.isNull)
 			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
@@ -2778,8 +2817,9 @@ class App
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
 		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false,
-		bool manualClaudeCompact = false, bool outboxSubmission = false)
+		bool manualClaudeCompact = false, bool outboxSubmission = false, bool cancelsPendingWait = true)
 	{
+		import std.uuid : randomUUID;
 		import std.algorithm : min, filter;
 		import std.array : array;
 
@@ -2824,7 +2864,6 @@ class App
 			? content
 			: content.filter!(b => b.type != "image").array;
 		auto submissionGeneration = td.history.generation;
-		import std.uuid : randomUUID;
 		string nativeSubmissionUuid;
 		if (claude && browserOriginated)
 		{
@@ -2838,7 +2877,8 @@ class App
 		else if (claude)
 			nativeSubmissionUuid = randomUUID().toString();
 		if (nativeSubmissionUuid.length > 0)
-			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
+			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce,
+				taskSessionRunner.sleepWakeConfirmation(tid, target));
 		void releaseReservation()
 		{
 			auto current = tid in tasks;
@@ -2865,6 +2905,7 @@ class App
 			case AgentSubmissionReceipt.localEnqueued:
 				break;
 			case AgentSubmissionReceipt.appServerAccepted:
+				taskSessionRunner.confirmSleepWake(tid, target);
 				if (!copilot && nonce.length > 0)
 					accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 				break;
@@ -2883,7 +2924,9 @@ class App
 				acceptedSubmissionMutation(accepted);
 			if (copilot && nonce.length)
 				accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
-			accepted.turns.accept(claim);
+			accepted.acceptSubmission(claim);
+			if (cancelsPendingWait)
+				sessionSteering.cancelWaitOnAcceptance(tid, target, accepted);
 			if (!accepted.firstSubmissionAccepted)
 				outbox.recordFirstSubmission(accepted, accepted.description);
 			historyPipeline.appendUnconfirmedUserMessage(tid, content,
@@ -2975,7 +3018,6 @@ class App
 			throw e;
 		});
 	}
-
 	private SubmissionOutcome prepareTaskLaunchPrompt(int tid, scope void delegate() prepare)
 	{
 		auto outcome = preparePrompt(prepare);
@@ -2983,7 +3025,6 @@ class App
 			reportUnavailableTaskLaunch(tid, failure);
 		return outcome;
 	}
-
 	private void reportUnavailableTaskLaunch(int tid, TaskAgentUnavailable failure)
 	{
 		if (!taskAlive(tid))
@@ -3663,7 +3704,6 @@ class App
 		if (publishLive)
 			clientHub.sendToSubscribedExcept(tid, payload, [submitter], generation);
 	}
-
 	/// Publish context already translated by the feed.
 	package(cydo.server) void onClaudeTranscriptRow(int tid, string, TranslatedEvent[] events)
 	{
@@ -3672,7 +3712,6 @@ class App
 		foreach (event; events)
 			historyPipeline.appendAndBroadcastTaskEvent(tid, event);
 	}
-
 	package(cydo.server) void touchAndPersistLastActive(int tid)
 	{
 		if (tid !in tasks)
@@ -3703,18 +3742,18 @@ class App
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
-		string body, MessageSource source = MessageSource.harness)
+		string body, MessageSource source = MessageSource.harness, bool cancelsPendingWait = true)
 	{
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 		auto meta = systemMessageNormalizer.buildKnownSystemMessageMeta(kind);
 		return sendPreparedKnownSystemMessage(tid, target, claim, [ContentBlock("text", msg)],
-			meta, null, source);
+			meta, null, source, cancelsPendingWait: cancelsPendingWait);
 	}
 
 	package(cydo.server) bool activateRunningTurn(int tid, bool resumeWait)
 	{
 		auto status = tasks[tid].status;
-		if (status == TaskStatus.active || (status == TaskStatus.waiting && !resumeWait))
+		if (status == TaskStatus.active || status == TaskStatus.sleeping || (status == TaskStatus.waiting && !resumeWait))
 			return false;
 		taskLifecycle.applyTransition(tid, [TaskStatus.pending, TaskStatus.alive,
 			TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
@@ -3724,15 +3763,15 @@ class App
 
 	package(cydo.server) Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
 		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
-		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null)
+		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null, bool cancelsPendingWait = true)
 	{
 		if (source == MessageSource.harness && !tasks[tid].firstSubmissionAccepted)
 			return resolve(SubmissionOutcome(new SessionSubmissionCancelled("Task has not accepted its first message")));
-		return sendTaskMessage(tid, target, claim, blocks, null, cydoMeta, nonce, false, (TaskData* accepted) {
+		return sendPreparedTaskMessage(tid, target, claim, blocks, null, cydoMeta, nonce, false, (TaskData* accepted) {
 			activateRunningTurn(tid, true);
 			if (commit !is null)
 				commit(accepted);
-		}, source);
+		}, source, cancelsPendingWait: cancelsPendingWait);
 	}
 
 	private int[] snapshotTaskIdsForResume()

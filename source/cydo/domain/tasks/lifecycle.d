@@ -156,6 +156,8 @@ struct TaskLifecycle
 		bool attentionChanged = !td.hasPendingQuestion
 			&& notification == TaskNotificationChange.clearAttention && td.needsAttention;
 		const leftSleep = td.status == TaskStatus.sleeping && to != TaskStatus.sleeping;
+		if (to == TaskStatus.completed || to == TaskStatus.failed)
+			td.dropPendingWait();
 		td.status = to;
 		if (!td.hasPendingQuestion)
 		{

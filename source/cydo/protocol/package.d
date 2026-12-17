@@ -1464,7 +1464,7 @@ struct ConditionWaitView
 	long started_at;
 	@JSONOptional Nullable!long deadline_at;
 	@JSONOptional Nullable!long last_check_at;
-	@WireSemantics(`When the next scheduled check starts; null while paused or while a check runs.`)
+	@WireSemantics(`When the next scheduled check starts; null while paused, checking, or waking.`)
 	@JSONOptional Nullable!long next_check_at;
 	bool checking;
 	long check_count;
@@ -1617,9 +1617,11 @@ enum WsRequestType : string
 	message = "message",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session. Refusals and startup failures return an error.")
 	resume = "resume",
-	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
+	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
+	check_condition_wait = "check_condition_wait",
+	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Cancels scheduled and running WaitUntil checks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
 	pause = "pause",
-	@WireSemantics("Clears pause, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
+	@WireSemantics("Clears pause, reschedules sleeping WaitUntil checks, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
 	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
 	unpause = "unpause",
 	interrupt = "interrupt",
@@ -1711,7 +1713,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived and compact_task return error with message Task is paused. Message, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error.")
+@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Message, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
 @WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {
@@ -1988,7 +1990,7 @@ enum TaskStatus : string
 	active = "active",
 	alive = "alive",
 	waiting = "waiting",
-	@WireSemantics("No agent process. CyDo is polling the task's WaitUntil condition; a wake, End or Kill leaves this status.")
+	@WireSemantics("CyDo is polling the task's WaitUntil condition. A provisional wake reports alive: true while the status stays sleeping. Agent confirmation, an undeliverable condition wake, End or Kill leaves this status.")
 	sleeping = "sleeping",
 	completed = "completed",
 	failed = "failed",

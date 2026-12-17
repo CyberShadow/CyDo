@@ -22,6 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
+import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
@@ -71,7 +72,7 @@ import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass, waitUntilAllowed;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
@@ -645,6 +646,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) publishUndoTurnChange;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, bool retryToolCall) sendSystemRestartNudge;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) sendMemoryKillResume;
+	ConditionWaits delegate() conditionWaits;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendConditionWaitWake;
 	int[] delegate() snapshotTaskIds;
 	void delegate(int tid) abandonTreeWork;
 	bool delegate(const TaskData* td) isSingletonTask;
@@ -864,6 +867,7 @@ class TaskSessionRunner
 		Object resourceDiagnosticScope;
 		Promise!void startup;
 		bool promptSubmitted;
+		bool provisionalWake;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -1022,7 +1026,7 @@ class TaskSessionRunner
 		applySessionFailure(task, reason, fallback);
 		host_.transitionTaskFrom(tid,
 			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
-				TaskStatus.completed], TaskStatus.failed, TaskNotificationChange.preserve);
+				TaskStatus.completed, TaskStatus.sleeping], TaskStatus.failed, TaskNotificationChange.preserve);
 		host_.recordChildTerminal(tid);
 	}
 
@@ -1253,7 +1257,8 @@ class TaskSessionRunner
 			userReopen ? Nullable!ulong(generation) : Nullable!ulong.init);
 	}
 
-	Promise!void startTask(int tid, void delegate() onGrant = null, bool userReopen = false)
+	Promise!void startTask(int tid, void delegate() onGrant = null, bool userReopen = false,
+		bool allowSleeping = false)
 	{
 		Promise!void awaitStartup(AgentSession session)
 		{
@@ -1265,7 +1270,9 @@ class TaskSessionRunner
 			return binding.startup;
 		}
 
-		if (!requireTask(tid, "Start requires an existing task").treeKilled)
+		auto task = requireTask(tid, "Start requires an existing task");
+		enforce(allowSleeping || task.status != TaskStatus.sleeping, "Use Wake to end the wait");
+		if (!task.treeKilled)
 			if (auto session = writableSession(tid))
 				return awaitStartup(session);
 		return wakeSession(tid, (AgentSession session) {
@@ -1514,6 +1521,7 @@ class TaskSessionRunner
 				destinationFailure = e.msg;
 		}
 
+		base.stop |= task.hasPendingWait || task.status == TaskStatus.sleeping;
 		base.approve_retry = !task.resource.isVirtual && base.respond;
 		string launchFailure;
 		const needsLaunch = !task.resource.isVirtual && (base.send || base.resume)
@@ -1671,6 +1679,8 @@ class TaskSessionRunner
 		if (task !is null && task.nativeIdOnStartOwner is binding.session)
 			task.nativeIdOnStartOwner = null;
 		sessions_.remove(tid);
+		if (binding.provisionalWake && task !is null && task.status == TaskStatus.sleeping)
+			host_.conditionWaits().abandonWake(tid);
 		liveUsageBindings_.remove(tid);
 		if (!resourcesReleased)
 			releaseSessionResources(tid);
@@ -2048,7 +2058,7 @@ class TaskSessionRunner
 		}
 	}
 
-	enum KillAction { none, killProcess, terminateStartup, settleDiskExit, closeForkSource, failWithoutProcess, cancelQueuedWake }
+	enum KillAction { none, killProcess, terminateStartup, settleDrainingExit, settleDiskExit, closeForkSource, failWithoutProcess, cancelQueuedWake }
 
 	struct KillPlan
 	{
@@ -2082,18 +2092,22 @@ class TaskSessionRunner
 			}
 			if (held)
 				return KillPlan(KillAction.killProcess, task.paused);
-			if (task.sessionKilled || !stopSupported)
+			if (task.sessionKilled)
+				return KillPlan(cancelWake);
+			if (!stopSupported && !task.hasPendingWait && task.status != TaskStatus.sleeping)
 				return KillPlan(cancelWake);
 			if (session.canKill)
 				return KillPlan(KillAction.killProcess);
 			if (canWrite(tid, session))
 				return KillPlan(KillAction.terminateStartup);
+			if (task.hasPendingWait || task.status == TaskStatus.sleeping)
+				return KillPlan(KillAction.settleDrainingExit);
 			return KillPlan(cancelWake);
 		}
 
 		if (tid in pendingDiskExits_)
 			return KillPlan(KillAction.settleDiskExit, task.paused);
-		if (subtree && pauseStatus(task.status))
+		if (task.status == TaskStatus.sleeping || task.hasPendingWait || (subtree && pauseStatus(task.status)))
 			return KillPlan(KillAction.failWithoutProcess, task.paused);
 		if (auto operation = tid in forkSourceOperations_)
 			return KillPlan((*operation).acceptsClose ? KillAction.closeForkSource : cancelWake, task.paused);
@@ -2443,12 +2457,44 @@ public:
 			session.interrupt();
 	}
 
+	/// Fence queued writes and upgrade a provisional close without creating a second barrier.
+	private void requestSleepTermination(TaskData* task)
+	{
+		auto intent = TaskProcessQueue.DeadIntent(EndMode.terminate);
+		if (task.processQueue.mergePendingDeadIntent(task.sessionIncarnation, intent, supersedes: true))
+			task.exitRequested = true;
+		else
+			requestDead(task.tid, null, EndMode.terminate).ignoreResult();
+	}
+
 	/// Plain End waits for settlement. A repeated End starts closing.
 	void requestTaskEnd(int tid)
 	{
 		auto task = requireTask(tid, "End requires a live task");
 		if (host_.taskStopRequested !is null)
 			host_.taskStopRequested(tid);
+		if (task.status == TaskStatus.sleeping)
+		{
+			auto session = sessionForTask(tid);
+			if (session !is null || task.processQueue.alivePending)
+				requestSleepTermination(task);
+			if (session !is null)
+				endSessionToolCalls(tid, session);
+			if (task.paused)
+				setTaskPaused(task, false);
+			completeEndedConditionWait(task);
+			if (task.killPromise !is null)
+				session.end(EndMode.terminate);
+			return;
+		}
+		if (task.hasPendingWait)
+		{
+			requestDead(tid, userEnd: true).ignoreResult();
+			if (task.paused)
+				if (auto reason = unpauseTask(tid))
+					host_.appendTaskDiagnostic(tid, "Failed to unpause for End", reason);
+			return;
+		}
 		if (host_.shuttingDown() || task.turns.endRequested)
 		{
 			endTask(tid);
@@ -2477,6 +2523,17 @@ public:
 		host_.publishTaskSnapshot(tid);
 		if (task.turns.quiescent)
 			settleIdle(tid);
+	}
+
+	private void completeEndedConditionWait(TaskData* task)
+	{
+		const tid = task.tid;
+		task.dropPendingWait();
+		host_.persistResultText(tid, task.resultText);
+		host_.transitionTaskFrom(tid, [TaskStatus.active, TaskStatus.alive, TaskStatus.sleeping],
+			TaskStatus.completed, TaskNotificationChange.preserve);
+		host_.recordChildTerminal(tid);
+		host_.appendTaskDiagnostic(tid, "Wait ended", "Ended by the user");
 	}
 
 	void endTask(int tid)
@@ -2508,6 +2565,9 @@ public:
 		auto tid = task.tid;
 		if (task.resource.isVirtual)
 			return "Pause the owning task";
+		if (task.status == TaskStatus.sleeping)
+			return sessionForTask(tid) is null && (task.processQueue is null || !task.processQueue.alivePending)
+				? null : "Task is starting";
 		if (!pauseStatus(task.status))
 			return "Task is not in flight";
 		auto session = sessionForTask(tid);
@@ -2588,6 +2648,8 @@ public:
 		{
 			if (session !is null)
 				session.setFrozen(true);
+			else if (task.status == TaskStatus.sleeping)
+				host_.conditionWaits().suspend(tid);
 		}
 		catch (Exception e)
 		{
@@ -2618,7 +2680,9 @@ public:
 		publishMappedSessionHistoryOperations(tid, session);
 		if (session is null)
 		{
-			if (pauseStatus(task.status))
+			if (task.status == TaskStatus.sleeping)
+				host_.conditionWaits().schedule(tid);
+			else if (pauseStatus(task.status))
 				resumeInterruptedTask(tid, Interruption.init);
 			host_.pump(tid);
 		}
@@ -2703,17 +2767,28 @@ public:
 			setTaskPaused(task, false);
 		final switch (plan.action)
 		{
-		case KillAction.killProcess, KillAction.terminateStartup:
+		case KillAction.killProcess, KillAction.terminateStartup, KillAction.settleDrainingExit:
 			const killProcess = plan.action == KillAction.killProcess;
+			const armedWait = task.hasPendingWait || task.status == TaskStatus.sleeping;
 			task.wasKilledByUser = true;
 			task.sessionKilled = true;
-			requestDead(tid, null, killProcess ? EndMode.finishTurn : EndMode.terminate).ignoreResult();
+			const sleeping = task.status == TaskStatus.sleeping;
+			if (sleeping)
+			{
+				requestSleepTermination(task);
+				endSessionToolCalls(tid, session);
+				settleFailedOutcome(tid, "Killed by the user", "Task killed");
+			}
+			else
+				requestDead(tid, null, plan.action == KillAction.terminateStartup ? EndMode.terminate : EndMode.finishTurn).ignoreResult();
 			if (killProcess)
 			{
 				auto effective = session.kill();
-				assert(effective || held);
+				assert(effective || held || armedWait);
 			}
-			if (!subtree)
+			if (sleeping && task.killPromise !is null)
+				session.end(EndMode.terminate);
+			if (!subtree && !sleeping)
 				endSessionToolCalls(tid, session);
 			break;
 		case KillAction.settleDiskExit:
@@ -2726,6 +2801,7 @@ public:
 			forkSourceOperations_[tid].closeByUser();
 			break;
 		case KillAction.failWithoutProcess:
+			task.dropPendingWait();
 			if (auto operation = tid in forkSourceOperations_)
 				(*operation).closeStdin();
 			requestDead(tid).ignoreResult();
@@ -3063,6 +3139,8 @@ public:
 		renderedToolOptions.includeUnsandboxedCommand = verdict != UnsandboxedCommandExecution.no;
 		renderedToolOptions.includeCreateWorktree = !historyChild
 			&& createWorktreeUnavailableReason(td, taskTypes) is null;
+		renderedToolOptions.includeWaitUntil = !historyChild && waitUntilAllowed(taskTypes, entryPoints,
+			host_.taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
 		auto sessionTools = buildCydoSessionTools(taskTypes, entryPoints,
 			td.taskType, singletonsSummary, renderedToolOptions);
 		sessionConfig.toolPlaceholders = sessionTools.placeholders;
@@ -3437,7 +3515,7 @@ public:
 		recordConfirmedNativeSession(tid, requireTask(tid, "Native history task must exist"), sessionId);
 	}
 
-	private void installTaskSession(int tid, StartedTaskSession started)
+	private void installTaskSession(int tid, StartedTaskSession started, bool provisionalWake = false)
 	{
 		auto td = requireTask(tid, "Task must exist before installing session");
 		auto session = started.session;
@@ -3454,7 +3532,7 @@ public:
 		if (tid in sessions_)
 			releaseSessionResources(tid);
 		sessions_[tid] = SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig);
+			launch.sessionConfig, provisionalWake: provisionalWake);
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
@@ -3605,6 +3683,8 @@ public:
 				return;
 			}
 
+			if (stored.provisionalWake && current.status != TaskStatus.sleeping)
+				return;
 			if (!sessionEnding(tid) && assistantWork)
 				assistantTurnWorkObserved(tid, current);
 
@@ -3867,6 +3947,7 @@ public:
 			auto stored = tid in sessions_;
 			if (stored is null || stored.session !is session)
 				return;
+			const provisional = stored.provisionalWake;
 			scope (exit)
 				if (tid !in sessions_)
 					sharedTmpBaselines_.remove(tid);
@@ -3906,6 +3987,9 @@ public:
 
 			releaseSessionResources(tid);
 			bool shuttingDown = host_.shuttingDown();
+			const userEnd = current !is null
+				&& current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
+			const endedWait = userEnd && !current.sessionKilled && !current.treeKilled && current.hasPendingWait;
 			if (shuttingDown || current is null)
 			{
 				if (current !is null)
@@ -3917,7 +4001,9 @@ public:
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
-					if (current.sessionKilled || (current.treeKilled && !current.paused))
+					if (endedWait)
+						completeEndedConditionWait(current);
+					else if (!provisional && (current.sessionKilled || (current.treeKilled && !current.paused)))
 						finishTaskExit(tid, exitCode);
 					settleProcessExit(tid, current);
 				}
@@ -3932,14 +4018,36 @@ public:
 
 			bool failedStartup = (!execFailure.isNull || startupFailure.length > 0) && !explicitExit;
 
+			if (provisional)
+			{
+				if (failedStartup)
+				{
+					if (!execFailure.isNull)
+						publishLaunchFailure(tid, "Failed to resume session", buildExecFailureBody(tid, execFailure.get, taskAgent));
+					else
+						publishLaunchFailure(tid, "Agent startup failed", markdownLiteral(startupFailure));
+				}
+				reconcileExitHistory();
+				host_.stopJsonlWatch(tid);
+				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
+				releaseTaskLaunch(current);
+				host_.cancelExitBackgroundWork(tid);
+				host_.failSessionQuestionsOnExit(tid, false);
+				host_.resetHistoryWatermarkAfterExit(tid);
+				current.clearSubmissionCorrelationState();
+				settleProcessExit(tid, current);
+				return;
+			}
+
 			tracef("onExit: tid=%d exitCode=%d status=%s",
 				tid, exitCode, currentStatusForLog(tid));
 
+			if (!explicitExit)
+				current.dropPendingWait();
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
-			const successor = current.firstSubmissionAccepted && !current.treeKilled
+			const successor = current.firstSubmissionAccepted && !endedWait && !current.treeKilled
 				&& (current.pendingContinuation !is null || hasOnYield);
-			bool userEnd = current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
 			auto cleanExit = !killed && !failedStartup && current.status != TaskStatus.failed
 				&& (exitCode == 0 || (!userEnd && successor))
 				&& !current.undoStopInProgress;
@@ -3957,7 +4065,7 @@ public:
 				return;
 			}
 
-			if (exitCode != 0 && current.status != TaskStatus.completed
+			if (!endedWait && exitCode != 0 && current.status != TaskStatus.completed
 				&& current.status != TaskStatus.failed)
 				current.error = lastStderr;
 			reconcileExitHistory();
@@ -4058,6 +4166,14 @@ public:
 				return;
 			}
 
+			if (endedWait)
+			{
+				completeEndedConditionWait(current);
+				return;
+			}
+			if (!cleanExit || !successor)
+				current.dropPendingWait();
+
 			if (!intentionalExit && !exitKeepsStatus(current.status))
 			{
 				if (memoryRecovers)
@@ -4088,7 +4204,10 @@ public:
 
 			if (cleanExit && successor && current.pendingContinuation !is null)
 			{
-				host_.spawnContinuation(tid);
+				if (current.pendingContinuation.kind == PendingContinuation.Kind.waitUntil)
+					host_.conditionWaits().enter(tid);
+				else
+					host_.spawnContinuation(tid);
 				return;
 			}
 
@@ -4256,7 +4375,8 @@ public:
 
 	private Promise!ProcessState failStart(int tid, Exception failure)
 	{
-		resetFailedStartupHistory(tid);
+		if (requireTask(tid, "Task must exist when launch fails").status != TaskStatus.sleeping)
+			resetFailedStartupHistory(tid);
 		reportLaunchFailure(tid, failure);
 		return reject!ProcessState(failure);
 	}
@@ -4301,12 +4421,20 @@ public:
 			if (probeFailure !is null)
 				return reject!ProcessState(probeFailure);
 
+			const provisional = requireTask(tid, "Task must exist before spawning session").status == TaskStatus.sleeping;
 			StartedTaskSession started;
+			Nullable!string notice;
 			try
+			{
+				if (provisional)
+					notice = host_.conditionWaits().messageWakeNotice(tid);
 				started = startTaskSession(tid, &probes.grant);
+			}
 			catch (Exception e)
 				return failStart(tid, e);
-			installTaskSession(tid, started);
+			if (!notice.isNull)
+				host_.conditionWaits().beginWake(tid, WakeOrigin.message, notice.get);
+			installTaskSession(tid, started, provisional);
 			return resolve(ProcessState.Alive);
 		}
 
@@ -4383,6 +4511,14 @@ public:
 			auto td = host_.getTask(tid);
 			if (td is null || td.paused)
 				continue;
+			if (td.status == TaskStatus.sleeping)
+			{
+				if (noResumeTasks)
+					setTaskPaused(td, true);
+				else
+					host_.conditionWaits().schedule(tid, true);
+				continue;
+			}
 			// The completed transition settles mailbox questions, so preserve
 			// startup recovery for singletons with restored work.
 			if (td.status == TaskStatus.alive && host_.isSingletonTask(td)
@@ -4448,6 +4584,8 @@ public:
 
 	Promise!void resumeTask(int tid)
 	{
+		enforce(requireTask(tid, "Resume requires an existing task").status != TaskStatus.sleeping,
+			"Use Wake to end the wait");
 		return wakeSession(tid, (AgentSession target) => resolve());
 	}
 
@@ -4471,6 +4609,42 @@ public:
 			.then((SubmissionOutcome outcome) {
 				if (cast(TaskWakeFailed) outcome.rejection)
 					settleRecoveryWakeFailure(tid);
+				settleClaim(tid, claim, outcome);
+			}).except(&failFast).ignoreResult();
+	}
+
+	void delegate() sleepWakeConfirmation(int tid, AgentSession target)
+	{
+		auto binding = tid in sessions_;
+		if (binding is null || binding.session !is target || !binding.provisionalWake)
+			return null;
+		return () => confirmSleepWake(tid, target);
+	}
+
+	void confirmSleepWake(int tid, AgentSession target)
+	{
+		auto binding = tid in sessions_;
+		if (binding is null || binding.session !is target || !binding.provisionalWake
+			|| host_.getTask(tid).status != TaskStatus.sleeping)
+			return;
+		binding.provisionalWake = false;
+		host_.conditionWaits().commitWake(tid, target);
+	}
+
+	void noteAgentActivity(int tid)
+	{
+		if (auto target = sessionForTask(tid))
+			confirmSleepWake(tid, target);
+	}
+
+	void wakeFromConditionWait(int tid, string body)
+	{
+		auto claim = claimTurn(tid, TurnPurpose.mainWork);
+		submitThroughWake(&wakeInterruptedSession, tid,
+			target => host_.sendConditionWaitWake(tid, target, claim, body))
+			.then((SubmissionOutcome outcome) {
+				if (!claim.accepted && sessionForTask(tid) is null && host_.conditionWaits().waking(tid))
+					host_.conditionWaits().abandonWake(tid);
 				settleClaim(tid, claim, outcome);
 			}).except(&failFast).ignoreResult();
 	}
@@ -4536,6 +4710,11 @@ public:
 		auto session = sessionForTask(tid);
 		if (session is null)
 			return;
+		if (current.status == TaskStatus.sleeping)
+		{
+			requestDead(tid).ignoreResult();
+			return;
+		}
 		void closeSettledSession()
 		{
 			requestDead(tid, userEnd: current.turns.endRequested).ignoreResult();
@@ -4670,6 +4849,7 @@ private:
 	/// The agent of task `tid` is working on a turn.
 	private void assistantTurnWorkObserved(int tid, TaskData* current)
 	{
+		noteAgentActivity(tid);
 		bool processingChanged = current.turns.observeTurn();
 		if (processingChanged)
 		{
@@ -4692,7 +4872,7 @@ private:
 		onNextTick(socketManager, { throw e; });
 	}
 
-	void settleRecoveryWakeFailure(int tid)
+	package(cydo) void settleRecoveryWakeFailure(int tid)
 	{
 		auto current = requireTask(tid, "Recovered delivery attempt rejected after its task disappeared");
 		if (current.status == TaskStatus.active || current.status == TaskStatus.alive)
@@ -4928,6 +5108,11 @@ private:
 		TranslatedEvent report = TranslatedEvent.init)
 	{
 		auto td = requireTask(tid, "Task must exist when launch fails");
+		if (td.status == TaskStatus.sleeping)
+		{
+			publishLaunchFailure(tid, subject, body);
+			return;
+		}
 		td.error = failureNote(message, subject);
 		applySessionFailure(td, message, subject);
 		if (td.status == TaskStatus.failed || (!td.firstSubmissionAccepted && td.status == TaskStatus.pending))
@@ -5046,10 +5231,12 @@ unittest
 {
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.foundation.testing : drainNextTicks;
+	import std.datetime : Clock;
+	import cydo.domain.tasks.model : stdTimeToUnixMillis;
 
 	void assertRestart(TaskStatus before, bool singleton, bool restoredWork,
 		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges, bool paused = false,
-		bool noResumeTasks = false, bool expectPauseWrite = false, bool virtualTask = false)
+		bool noResumeTasks = false, bool expectPauseWrite = false, bool virtualTask = false, bool expectSchedule = false)
 	{
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("local", "/tmp/cydo-singleton-restart");
@@ -5060,6 +5247,19 @@ unittest
 		if (virtualTask)
 			task.resource = TaskResource(TaskResourceKind.codex_thread, "virtual-task");
 		int pauseWrites;
+		ConditionWaits waits;
+		if (before == TaskStatus.sleeping)
+		{
+			import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+			persistence.insertConditionWait(tid, "marker", "exit 1", 60, Nullable!long.init,
+				stdTimeToUnixMillis(Clock.currStdTime));
+			persistence.setLifecycleStatus(tid, before, null);
+			waits = new ConditionWaits(ConditionWaitsHost(
+				getTask: id => &task, snapshotTaskIds: () => [tid], persistence: &persistence,
+				publishTaskSnapshot: (int) {}, shuttingDown: () => false,
+			), (long) => 0);
+			waits.restore();
+		}
 		bool[] nudges;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) {
@@ -5067,6 +5267,7 @@ unittest
 				return &task;
 			},
 			snapshotTaskIds: () => [tid],
+			conditionWaits: () => waits,
 			persistTaskPaused: (int id, bool value) {
 				assert(id == tid && value);
 				persistence.setTaskPaused(id, value);
@@ -5106,7 +5307,19 @@ unittest
 		assert(persistence.loadTasks()[0].paused == task.paused);
 		assert(observedGoal == expectedGoal);
 		assert(nudges == expectedNudges);
+		if (waits !is null)
+		{
+			assert(!task.conditionWait.get.nextCheckAt.isNull == expectSchedule);
+			waits.shutdown();
+		}
 	}
+
+	assertRestart(TaskStatus.sleeping, false, false, TaskStatus.sleeping, ProcessState.Dead, [],
+		expectSchedule: true);
+	assertRestart(TaskStatus.sleeping, false, false, TaskStatus.sleeping, ProcessState.Dead, [],
+		noResumeTasks: true, expectPauseWrite: true);
+	assertRestart(TaskStatus.sleeping, false, false, TaskStatus.sleeping, ProcessState.Dead, [],
+		paused: true);
 
 	assertRestart(TaskStatus.alive, true, false, TaskStatus.completed, ProcessState.Dead, []);
 	assertRestart(TaskStatus.alive, true, true, TaskStatus.alive, ProcessState.Alive, []);
@@ -8638,6 +8851,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	void delegate() workerSpawned, reaped;
 
 	bool starting;
+	Promise!AgentSubmissionReceipt delegate(const(ContentBlock)[], string) submit;
 	override @property InputState inputState()
 	{
 		return starting ? InputState.starting : super.inputState;
@@ -8645,7 +8859,11 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 
 	override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId, bool isContextBootstrap, string nativeSubmissionUuid,
-		MessageSource source) { assert(false, "unexpected submission"); }
+		MessageSource source)
+	{
+		assert(submit !is null, "unexpected submission");
+		return submit(content, nativeSubmissionUuid);
+	}
 	override void interrupt() { assert(false, "unexpected interrupt"); }
 
 	override @property void onReaped(void delegate() callback) { reaped = callback; }
@@ -8676,16 +8894,21 @@ version (unittest) package(cydo) final class DeferredExitTestAgent : ClaudeCodeA
 	DeferredExitTestSession[] sessions;
 	string resumeId;
 	string createFailure;
+	int createCalls;
+	void delegate(DeferredExitTestSession) configureSession;
 
 	override string executableName(string[string] env) { return "/bin/true"; }
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config)
 	{
+		++createCalls;
 		resumeId = resumeSessionId;
 		if (createFailure.length > 0)
 			throw new Exception(createFailure);
 		auto session = new DeferredExitTestSession;
+		if (configureSession !is null)
+			configureSession(session);
 		sessions ~= session;
 		return session;
 	}
@@ -10004,10 +10227,15 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	string[] heldReapSubjects;
 	int[] exitCodes;
 
-	this(string root, TaskStatus status, string nativeId = "existing-session", bool startSession = true)
+	this(string root, TaskStatus status, string nativeId = "existing-session", bool startSession = true,
+		bool onYield = false)
 	{
 		auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: root);
-		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  runner:\n    model_class: large\n");
+		auto types = "task_types:\n  runner:\n    model_class: large\n";
+		if (onYield)
+			types ~= "    on_yield: {task_type: next, prompt_template: prompts/blank.md}\n"
+				~ "  next: {model_class: large}\n";
+		auto catalog = gitMetadataTaskCatalog(fixture, types);
 		agent = new DeferredExitTestAgent;
 		runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", root);
@@ -12350,4 +12578,720 @@ unittest
 	assert(dirEntries(sessionDir, SpanMode.shallow).map!(entry => baseName(entry.name))
 		.array.sort().release == ["events.1.jsonl", "events.jsonl"]);
 	assert(readText(head) == original && readText(archive) == archived);
+}
+
+version (unittest) package(cydo) final class SleepingExitFixture
+{
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.domain.tasks.model : stdTimeToUnixMillis;
+	import std.datetime : Clock;
+	import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
+	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+
+	MemoryExitFixture session;
+	ConditionWaits waits;
+	Persistence database;
+	TaskLifecycle lifecycle;
+	CydoConfig config;
+	long started;
+	string previousCheck;
+	string[] notices;
+	void delegate(int, AgentSession, string) forwardNotice;
+	int parked;
+	void delegate(int) parkMailbox;
+	bool renderFails;
+	string command;
+	long timeout;
+
+	alias session this;
+
+	this(string root, string command = "exit 1", long timeout = 120, long age = 1_000, bool onYield = false)
+	{
+		this.command = command;
+		this.timeout = timeout;
+		session = new MemoryExitFixture(root, TaskStatus.sleeping, "saved-session", false, onYield);
+		database = Persistence(":memory:", Durability.fast);
+		assert(database.createTask() == 1);
+		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
+		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started);
+		database.setLifecycleStatus(1, TaskStatus.sleeping, null);
+		previousCheck = toJson(ConditionCheck(outcome: ConditionCheckOutcome.unmet,
+			finished_at: started, exit_code: 1, output: "previous output"));
+		database.recordConditionCheck(1, started, 2, 0, previousCheck);
+		lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus,
+			publishSnapshot: (int) {});
+		waits = new ConditionWaits(ConditionWaitsHost(
+			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
+			persistence: &database, applyTransition: &lifecycle.applyTransition,
+			publishTaskSnapshot: (int) {}, acquireOperationLaunch: id => OperationLaunch.init,
+			wakeFromConditionWait: &runner.wakeFromConditionWait,
+			renderWakeMessage: (id, vars) {
+				if (renderFails)
+					throw new Exception("undefined wake variable");
+				return vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"];
+			},
+			appendTaskDiagnostic: runner.host_.appendTaskDiagnostic,
+			queueWaitEndedNotice: (id, target, notice) {
+				notices ~= notice;
+				if (forwardNotice !is null)
+					forwardNotice(id, target, notice);
+			},
+			conditionWakeFailed: (id, body) {
+				runner.settleRecoveryWakeFailure(id);
+				runner.host_.appendTaskDiagnostic(id, "Wait ended, but the agent could not be resumed", body);
+			},
+			parkMailbox: (int id) {
+				++parked;
+				if (parkMailbox !is null)
+					parkMailbox(id);
+			},
+			pump: id => false, shuttingDown: () => shuttingDown,
+		), (long) => 0);
+		lifecycle.onSleepEnded = &waits.onSleepEnded;
+		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
+		runner.host_.transitionTask = (id, from, to, change) => lifecycle.transitionTask(id, [from], to, change);
+		runner.host_.persistTaskPaused = &database.setTaskPaused;
+		runner.host_.conditionWaits = () => waits;
+		waits.restore();
+	}
+
+	void assertIntact(bool scheduled = true)
+	{
+		auto rows = database.loadConditionWaits();
+		assert(rows.length == 1 && rows[0].startedAt == started && rows[0].checkCount == 2);
+		assert(rows[0].lastCheckAt.get == started && rows[0].lastCheckJson == previousCheck);
+		assert(rows[0].timeoutSeconds.get == timeout && rows[0].command == command);
+		assert(task.status == TaskStatus.sleeping && !task.conditionWait.isNull);
+		assert(task.conditionWait.get.nextCheckAt.isNull != scheduled);
+	}
+
+	void message(SubmissionOutcome delegate(AgentSession, TurnClaim) submit)
+	{
+		auto claim = runner.claimTurn(1, TurnPurpose.mainWork);
+		submitThroughWake((id, write) => runner.wakeSession(id, write), 1, target => resolve(submit(target, claim)))
+			.then((SubmissionOutcome outcome) => runner.settleClaim(1, claim, outcome))
+			.except(&runner.failFast).ignoreResult();
+	}
+}
+
+@("An idle subtask with an accepted WaitUntil closes its process before entering sleep")
+unittest
+{
+	auto scratch = TestDir("waituntil-subtask-exit");
+	auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto task = f.task;
+	task.relationType = "subtask";
+	task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+
+	auto database = Persistence(":memory:", Durability.fast);
+	assert(database.createTask() == 1);
+	database.setLifecycleStatus(1, TaskStatus.active, null);
+	auto lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus);
+	auto waits = new ConditionWaits(ConditionWaitsHost(
+		getTask: id => task, persistence: &database, applyTransition: &lifecycle.applyTransition,
+		publishTaskSnapshot: (int) {}, pump: id => false, shuttingDown: () => false,
+	));
+	f.runner.host_.conditionWaits = () => waits;
+	f.runner.host_.spawnContinuation = (int) { assert(false, "WaitUntil spawned a continuation"); };
+	task.pendingContinuation.wait.description = "marker";
+	task.pendingContinuation.wait.command = "exit 1";
+	task.pendingContinuation.wait.intervalSeconds = 60;
+
+	f.runner.host_.persistYieldedOutcome = (int, string) {
+		assert(false, "WaitUntil opened a yield window");
+	};
+
+	f.runner.resettleIdle(1);
+	assert(task.processQueue.deadPending && task.status == TaskStatus.active);
+	assert(f.terminalResults.length == 0);
+	f.agent.sessions[0].exit(0);
+	drainNextTicks();
+	assert(task.status == TaskStatus.sleeping && f.terminalResults.length == 0);
+	assert(f.runner.sessionForTask(1) is null && database.loadConditionWaits().length == 1);
+	waits.suspend(1);
+	assert(f.agent.sessions.length == 1);
+}
+
+@("A sleeping task pauses its checks and End or Kill settles without starting an agent")
+unittest
+{
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+
+	foreach (kill; [false, true])
+	{
+		auto scratch = TestDir("waituntil-terminal");
+		auto f = new SleepingExitFixture(scratch.path);
+		f.task.resultText = "last result";
+		f.waits.schedule(1);
+		assert(f.runner.pauseUnavailable(f.task, null) is null);
+		assert(f.runner.pauseTask(1) is null && f.task.paused);
+		f.assertIntact(false);
+		assert(f.runner.unpauseTask(1) is null && !f.task.paused);
+		f.assertIntact();
+
+		if (kill)
+		{
+			assert(f.runner.killPlan(1, true).action == TaskSessionRunner.KillAction.failWithoutProcess);
+			assert(f.runner.killTask(1, true) is null);
+			assert(f.task.status == TaskStatus.failed);
+		}
+		else
+		{
+			f.runner.requestTaskEnd(1);
+			assert(f.task.status == TaskStatus.completed && f.terminalResults == ["last result"]);
+		}
+		drainNextTicks();
+		assert(f.agent.sessions.length == 0 && f.database.loadConditionWaits().length == 0);
+	}
+}
+
+@("End and Kill take precedence after WaitUntil queues its close")
+unittest
+{
+	foreach (kill; [false, true])
+	{
+		auto scratch = TestDir("waituntil-end-before-exit");
+		auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		f.task.relationType = "subtask";
+		f.task.resultText = "last result";
+		f.task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+		f.runner.host_.persistYieldedOutcome = (int, string) { assert(false, "Terminal action opened a yield window"); };
+		f.runner.resettleIdle(1);
+		assert(f.task.processQueue.deadPending);
+		auto session = f.agent.sessions[0];
+		if (kill)
+		{
+			session.killable = true;
+			assert(f.runner.killTask(1, true) is null && session.processKills == 1);
+		}
+		else
+			f.runner.requestTaskEnd(1);
+		session.exit(kill ? -9 : 0);
+		drainNextTicks();
+		assert(f.task.status == (kill ? TaskStatus.failed : TaskStatus.completed));
+		assert(f.task.pendingContinuation is null);
+		if (!kill)
+		{
+			assert(f.terminalResults == ["last result"]);
+			assert(f.diagnostics == ["Wait ended\nEnded by the user"]);
+		}
+	}
+}
+
+@("An unsignallable reaped session cannot enter an armed wait after Kill")
+unittest
+{
+	foreach (subtree; [false, true])
+	{
+		auto scratch = TestDir("waituntil-kill-reaped");
+		auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		f.task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+		f.runner.host_.snapshotTaskIds = () => [1];
+		f.runner.host_.abandonTreeWork = (int) {};
+		f.runner.resettleIdle(1);
+		assert(f.task.processQueue.deadPending);
+		auto session = f.agent.sessions[0];
+		session.running = false;
+		session.reaped();
+		assert(session.inputClosed && !session.canKill && f.runner.sessionForTask(1) is session);
+		assert(f.runner.taskCanKill(1));
+		if (subtree)
+			assert(f.runner.killTaskTree(1, (int) => true).length == 0);
+		else
+			assert(f.runner.killTask(1, true) is null);
+		session.exit(0);
+		drainNextTicks();
+		assert(session.processKills == 0 && session.scopeKills == 0);
+		assert(f.task.status == TaskStatus.failed && f.task.pendingContinuation is null);
+	}
+}
+
+@("End establishes its close intent after reap even before WaitUntil queued a close")
+unittest
+{
+	auto scratch = TestDir("waituntil-end-reaped");
+	auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	f.task.resultText = "last result";
+	f.task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+	auto session = f.agent.sessions[0];
+	session.running = false;
+	session.reaped();
+	assert(session.inputClosed && !f.task.processQueue.deadPending);
+	f.runner.requestTaskEnd(1);
+	session.exit(0);
+	drainNextTicks();
+	assert(f.task.status == TaskStatus.completed && f.task.pendingContinuation is null);
+	assert(f.terminalResults == ["last result"]);
+}
+
+@("A synchronous submission refusal keeps the original sleeping wait")
+unittest
+{
+	foreach (renderFails; [false, true])
+	{
+		auto scratch = TestDir("waituntil-launch-refusal");
+		auto f = new SleepingExitFixture(scratch.path);
+		f.waits.schedule(1);
+		f.renderFails = renderFails;
+		f.agent.createFailure = "Agent launcher is unavailable";
+		f.message(delegate SubmissionOutcome(AgentSession target, TurnClaim claim) {
+			assert(false, "Launch refusal wrote to the agent");
+		});
+		drainNextTicks();
+		f.assertIntact();
+		assert(f.agent.createCalls == (renderFails ? 0 : 1) && f.terminalResults.length == 0);
+		assert(f.diagnostics.length == 1
+			&& f.diagnostics[0].canFind(renderFails ? "undefined wake variable" : f.agent.createFailure));
+		f.waits.suspend(1);
+	}
+}
+
+@("A provisional native wake commits only at the matching echo")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+
+	foreach (condition; [false, true])
+		foreach (confirmed; [false, true])
+		{
+			auto scratch = TestDir("waituntil-native-wake");
+			auto f = new SleepingExitFixture(scratch.path, age: condition ? 121_000 : 1_000);
+			string[] cleanup;
+			f.task.history.reset(Watermark.atBytes(10));
+			f.runner.host_.finalReconcileJsonlIfPresent = (id, resolution) { cleanup ~= "reconcile"; };
+			f.runner.host_.stopJsonlWatch = (id) { cleanup ~= "stop watch"; };
+			f.runner.host_.cancelExitBackgroundWork = (id) {
+				assert(f.runner.sessionForTask(id) is null && !f.waits.waking(id));
+				cleanup ~= "cancel work";
+			};
+			f.runner.host_.failSessionQuestionsOnExit = (id, planned) {
+				assert(!planned);
+				cleanup ~= "fail questions";
+			};
+			f.runner.host_.resetHistoryWatermarkAfterExit = (id) {
+				assert(f.runner.sessionForTask(id) is null);
+				f.task.history.reload(Watermark.atBytes(20));
+				cleanup ~= "reset watermark";
+			};
+			SubmissionOutcome submit(AgentSession target, TurnClaim claim)
+			{
+				auto generation = f.task.history.generation;
+				f.task.reserveNativeSubmission("wake-uuid", false, generation, null,
+					f.runner.sleepWakeConfirmation(1, target));
+				f.task.acceptSubmission(claim);
+				f.task.publishNativeSubmissionReceipt("wake-uuid", generation);
+				return SubmissionOutcome();
+			}
+			if (condition)
+			{
+				f.runner.host_.sendConditionWaitWake = (tid, target, claim, text) => resolve(submit(target, claim));
+				assert(f.waits.checkNow(1) is null);
+			}
+			else
+				f.message(&submit);
+			drainNextTicks();
+			f.assertIntact(false);
+			assert(f.agent.sessions.length == 1 && f.diagnostics.length == 0);
+			f.task.observeNativeStdout("other-uuid", f.task.history.generation);
+			f.assertIntact(false);
+			if (confirmed)
+			{
+				f.task.observeNativeStdout("wake-uuid", f.task.history.generation);
+				assert(f.task.status == TaskStatus.active && f.database.loadConditionWaits().length == 0);
+				assert(f.notices == (condition ? [] : ["cancelled_by_message marker previous output"]));
+			}
+			auto target = f.agent.sessions[0];
+			target.failureAtExit = "Launcher could not execute";
+			target.exit(127);
+			drainNextTicks();
+			assert(f.runner.sessionForTask(1) is null);
+			if (!confirmed && !condition)
+				f.assertIntact();
+			if (!confirmed)
+			{
+				assert(cleanup == ["reconcile", "stop watch", "cancel work", "fail questions", "reset watermark"]);
+				assert(f.task.history.watermark.maxBytes == 20);
+				assert(!f.task.nativeSubmission("wake-uuid").found);
+			}
+			auto body = "Wait ended, but the agent could not be resumed\ntimeout marker previous output";
+			assert(f.diagnostics.canFind(body) == (condition && !confirmed));
+			f.waits.suspend(1);
+		}
+}
+
+@("Rejected first writes close their provisional session without completing a sleeping subtask")
+unittest
+{
+	foreach (condition; [false, true])
+	{
+		auto scratch = TestDir("waituntil-refused-write");
+		auto f = new SleepingExitFixture(scratch.path, age: condition ? 121_000 : 1_000);
+		f.task.relationType = "subtask";
+		auto rejection = SubmissionOutcome(new Exception("first write rejected"));
+		if (condition)
+		{
+			f.runner.host_.sendConditionWaitWake = (tid, target, claim, text) => resolve(rejection);
+			assert(f.waits.checkNow(1) is null);
+		}
+		else
+			f.message((target, claim) => rejection);
+		drainNextTicks();
+		assert(f.task.processQueue.deadPending);
+		f.agent.sessions[0].exit(0);
+		drainNextTicks();
+		assert(f.runner.sessionForTask(1) is null && f.terminalResults.length == 0);
+		if (condition)
+		{
+			assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
+			assert(f.diagnostics == ["Wait ended, but the agent could not be resumed\ntimeout marker previous output"]);
+		}
+		else
+			f.assertIntact();
+		f.waits.suspend(1);
+	}
+}
+
+@("An unavailable agent consumes only a condition-origin wake and reports its body")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (reason; ["timeout", "met"])
+	{
+		auto scratch = TestDir("waituntil-condition-refused");
+		auto f = new SleepingExitFixture(scratch.path, "printf ready", 120,
+			reason == "timeout" ? 121_000 : 1_000);
+		f.agent.createFailure = "Agent launcher is unavailable";
+		f.runner.host_.sendConditionWaitWake = delegate Promise!SubmissionOutcome(int tid, AgentSession target, TurnClaim claim, string text) {
+			assert(false, "Launch refusal wrote the wake message");
+		};
+		assert(f.waits.checkNow(1) is null);
+		socketManager.loop();
+		assert(f.agent.createCalls == 1 && f.runner.sessionForTask(1) is null);
+		assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
+		assert(f.diagnostics.length == 2);
+		assert(f.diagnostics[1] == "Wait ended, but the agent could not be resumed\n"
+			~ reason ~ " marker " ~ (reason == "met" ? "ready" : "previous output"));
+	}
+}
+
+@("A condition template render failure reports the error and raw fields without launching")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto scratch = TestDir("waituntil-wake-render-error");
+	auto f = new SleepingExitFixture(scratch.path, "printf ready");
+	f.renderFails = true;
+	assert(f.waits.checkNow(1) is null);
+	socketManager.loop();
+	assert(f.agent.createCalls == 0 && f.runner.sessionForTask(1) is null);
+	assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
+	assert(f.diagnostics.length == 1 && f.diagnostics[0].canFind("undefined wake variable")
+		&& f.diagnostics[0].canFind("Description: marker") && f.diagnostics[0].canFind("Reason: met")
+		&& f.diagnostics[0].canFind("Last output: ready") && f.diagnostics[0].canFind("Checks: 3"));
+}
+
+@("Pre-confirmation exit abandons a condition wake or preserves its row on shutdown")
+unittest
+{
+	foreach (shutdown; [false, true])
+	{
+		auto scratch = TestDir("waituntil-wake-before-confirmation");
+		auto f = new SleepingExitFixture(scratch.path, age: 121_000);
+		auto receipt = new Promise!SubmissionOutcome;
+		f.runner.host_.sendConditionWaitWake = (tid, target, claim, text) => receipt;
+		assert(f.waits.checkNow(1) is null);
+		drainNextTicks();
+		f.assertIntact(false);
+		auto target = f.agent.sessions[0];
+		target.failureAtExit = "App-server startup failed";
+		f.shuttingDown = shutdown;
+		target.exit(127);
+		receipt.fulfill(SubmissionOutcome(new SessionSubmissionCancelled("Session closed")));
+		drainNextTicks();
+		assert(f.runner.sessionForTask(1) is null && !f.waits.waking(1));
+		if (shutdown)
+		{
+			f.assertIntact(false);
+			assert(f.diagnostics.length == 0);
+		}
+		else
+		{
+			assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
+			assert(f.diagnostics == ["Agent startup failed\n" ~ markdownLiteral("App-server startup failed"),
+				"Wait ended, but the agent could not be resumed\ntimeout marker previous output"]);
+		}
+	}
+}
+
+@("Assistant activity or agent acknowledgement commits a provisional wake")
+unittest
+{
+	foreach (activity; [false, true])
+	{
+		auto scratch = TestDir("waituntil-confirmation");
+		auto f = new SleepingExitFixture(scratch.path);
+		f.message((target, claim) {
+			f.assertIntact(false);
+			if (activity)
+				f.runner.assistantTurnWorkObserved(1, f.task);
+			else
+				f.runner.confirmSleepWake(1, target);
+			assert(f.task.status == TaskStatus.active && f.database.loadConditionWaits().length == 0);
+			f.task.acceptSubmission(claim);
+			return SubmissionOutcome();
+		});
+		drainNextTicks();
+		assert(f.notices == ["cancelled_by_message marker previous output"]);
+		assert(f.diagnostics.length == 1 && f.diagnostics[0].canFind("Wait cancelled"));
+	}
+}
+
+@("End and Kill settle provisional wakes immediately and exit cannot yield")
+unittest
+{
+	foreach (condition; [false, true])
+		foreach (terminal; ["End", "Kill", "subtree Kill"])
+			foreach (code; [0, 3])
+			{
+				auto scratch = TestDir("waituntil-waking-terminal");
+				auto f = new SleepingExitFixture(scratch.path, age: condition ? 121_000 : 1_000, onYield: true);
+				f.task.relationType = "subtask";
+				f.task.resultText = "last result";
+				f.runner.host_.persistYieldedOutcome = (int, string) { assert(false, "Provisional exit yielded"); };
+				f.runner.host_.spawnOnYieldContinuation = (int) { assert(false, "Provisional exit continued"); };
+				f.runner.host_.snapshotTaskIds = () => [1];
+				f.runner.host_.abandonTreeWork = (int) {};
+				SubmissionOutcome accept(AgentSession target, TurnClaim claim)
+				{
+					f.task.acceptSubmission(claim);
+					return SubmissionOutcome();
+				}
+				if (condition)
+				{
+					f.runner.host_.sendConditionWaitWake = (tid, target, claim, text) => resolve(accept(target, claim));
+					assert(f.waits.checkNow(1) is null);
+				}
+				else
+					f.message(&accept);
+				drainNextTicks();
+				f.assertIntact(false);
+				auto target = f.agent.sessions[0];
+				target.killable = true;
+				if (terminal == "End")
+					f.runner.requestTaskEnd(1);
+				else if (terminal == "Kill")
+					assert(f.runner.killTask(1, false) is null);
+				else
+					assert(f.runner.killTaskTree(1, (int) => false).length == 0);
+				auto status = terminal == "End" ? TaskStatus.completed : TaskStatus.failed;
+				assert(f.task.status == status && f.database.loadConditionWaits().length == 0);
+				assert(f.terminalResults.length == 1);
+				f.runner.confirmSleepWake(1, target);
+				drainNextTicks();
+				assert(f.task.processQueue.deadPending && f.task.status == status);
+				target.exit(code);
+				drainNextTicks();
+				assert(f.task.status == status && f.terminalResults.length == 1);
+				assert(f.runner.sessionForTask(1) is null && !f.waits.waking(1));
+				if (terminal == "End")
+				{
+					assert(f.diagnostics == ["Wait ended\nEnded by the user"]);
+					assert(target.endModes == [EndMode.terminate]);
+				}
+				else
+					assert(target.processKills == 1);
+			}
+}
+
+@("A queued condition wake owns the only provisional attempt and blocks competing controls")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto scratch = TestDir("waituntil-queued-wake");
+	auto f = new SleepingExitFixture(scratch.path, age: 121_000);
+	assertThrown(f.runner.resumeTask(1));
+	assertThrown(f.runner.startTask(1));
+	AgentSession conditionTarget;
+	auto receipt = new Promise!SubmissionOutcome;
+	f.runner.host_.sendConditionWaitWake = (tid, target, claim, text) {
+		assert(text == "timeout marker previous output");
+		conditionTarget = target;
+		f.task.acceptSubmission(claim);
+		return receipt;
+	};
+	assert(f.waits.checkNow(1) is null && f.task.processQueue.alivePending);
+	assert(f.agent.createCalls == 0);
+	f.message((target, claim) {
+		assert(target is conditionTarget);
+		assert(f.runner.pauseUnavailable(f.task, null) == "Task is starting");
+		assert(f.waits.checkNow(1) == "The task is already waking");
+		f.waits.schedule(1);
+		f.assertIntact(false);
+		f.runner.confirmSleepWake(1, target);
+		f.task.acceptSubmission(claim);
+		return SubmissionOutcome();
+	});
+	drainNextTicks();
+	receipt.fulfill(SubmissionOutcome());
+	drainNextTicks();
+	assert(conditionTarget !is null && f.agent.createCalls == 1);
+	assert(f.task.status == TaskStatus.active && f.diagnostics.length == 0 && f.notices.length == 0);
+}
+
+@("End and Kill fence real queued wakes before launching")
+unittest
+{
+	foreach (condition; [false, true])
+		foreach (terminal; ["End", "Kill", "subtree Kill"])
+		{
+			auto scratch = TestDir("waituntil-terminal-fences-launch");
+			auto f = new SleepingExitFixture(scratch.path, age: condition ? 121_000 : 1_000);
+			f.waits.schedule(1);
+			f.runner.host_.snapshotTaskIds = () => [1];
+			f.runner.host_.abandonTreeWork = (int) {};
+			f.runner.host_.sendConditionWaitWake = delegate Promise!SubmissionOutcome(
+				int, AgentSession, TurnClaim, string) { assert(false, "Condition write survived settlement"); };
+			if (condition)
+				assert(f.waits.checkNow(1) is null);
+			else
+				f.message(delegate SubmissionOutcome(AgentSession, TurnClaim) {
+					assert(false, "Message write survived settlement");
+				});
+			assert(f.task.processQueue.alivePending && f.agent.createCalls == 0);
+			if (terminal == "End")
+				f.runner.requestTaskEnd(1);
+			else if (terminal == "Kill")
+				assert(f.runner.killTask(1, false) is null);
+			else
+				assert(f.runner.killTaskTree(1, (int) => false).length == 0);
+			drainNextTicks();
+			assert(f.task.status == (terminal == "End" ? TaskStatus.completed : TaskStatus.failed));
+			assert(f.agent.createCalls == 0 && f.runner.sessionForTask(1) is null);
+			assert(!f.task.processQueue.alivePending && !f.task.processQueue.deadPending);
+			assert(f.database.loadConditionWaits().length == 0 && !f.waits.waking(1));
+		}
+}
+
+@("Unexpected exit before the WaitUntil close consumes the pending continuation")
+unittest
+{
+	auto scratch = TestDir("waituntil-pre-close-exit");
+	auto f = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	f.task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+	assert(!f.task.exitRequested && !f.task.processQueue.deadPending);
+	f.agent.sessions[0].exit(3);
+	drainNextTicks();
+	assert(f.task.status == TaskStatus.failed && f.task.pendingContinuation is null);
+	assert(f.runner.sessionForTask(1) is null && f.terminalResults.length == 1);
+}
+
+@("End and Kill escalate a provisional close already draining after a rejected write")
+unittest
+{
+	foreach (kill; [false, true])
+		foreach (queuedWrite; [false, true])
+		{
+			auto scratch = TestDir("waituntil-escalate-close");
+			auto f = new SleepingExitFixture(scratch.path);
+			f.waits.schedule(1);
+			f.message((target, claim) => SubmissionOutcome(new Exception("first write rejected")));
+			drainNextTicks();
+			f.assertIntact(false);
+			auto target = f.agent.sessions[0];
+			assert(target.endModes == [EndMode.finishTurn]);
+			assert(f.task.processQueue.deadPending && f.task.killPromise !is null);
+			if (queuedWrite)
+				f.message(delegate SubmissionOutcome(AgentSession, TurnClaim) {
+					assert(false, "Queued write survived terminal settlement");
+				});
+			if (kill)
+				assert(f.runner.killTask(1, false) is null);
+			else
+				f.runner.requestTaskEnd(1);
+			assert(target.endModes == [EndMode.finishTurn, EndMode.terminate]);
+			assert(f.task.processQueue.pendingDeadCountForTest == 1);
+			assert(f.task.status == (kill ? TaskStatus.failed : TaskStatus.completed));
+			assert(f.database.loadConditionWaits().length == 0);
+
+			bool drained;
+			f.task.processQueue.repumpAfterDead({
+				assert(f.runner.sessionForTask(1) is null);
+				drained = true;
+			});
+			target.exit(0);
+			drainNextTicks();
+			assert(drained && f.agent.createCalls == 1 && f.runner.sessionForTask(1) is null);
+			assert(!f.task.processQueue.deadPending && !f.task.processQueue.alivePending);
+			assert(f.task.status == (kill ? TaskStatus.failed : TaskStatus.completed));
+		}
+}
+
+@("Sleeping wakes across a held Git probe handle End and post-probe launch failures")
+unittest
+{
+	import cydo.workflow.workspace.archive_manager : archiveTaskSnapshot;
+
+	auto gitEnv = testGitEnvironment();
+	foreach (scenario; ["end", "renderFails", "createFails"])
+	{
+		withGitMetadataLaunchFixture(gitEnv, "waituntil-held-probe-" ~ scenario, (GitMetadataLaunchFixture git) {
+			auto f = new SleepingExitFixture(git.root);
+			f.task.projectPath = git.primaryRepo;
+			f.task.worktreeTid = f.task.tid;
+			f.runner.host_.worktreePath = (const TaskData*) => git.linkedCheckout;
+			f.runner.host_.effectiveCwd = (const TaskData*) => git.linkedCheckout;
+			int historyResets;
+			f.runner.host_.resetHistoryWatermarkOnly = (int) { ++historyResets; };
+			LaunchGitProbes delegate() job;
+			auto pendingProbe = new Promise!LaunchGitProbes;
+			f.runner.host_.runLaunchProbe = (LaunchGitProbes delegate() probe) {
+				assert(job is null);
+				job = probe;
+				return pendingProbe;
+			};
+			f.waits.schedule(1);
+			assert(archiveTaskSnapshot(*f.task, false).running);
+			f.renderFails = scenario == "renderFails";
+			if (scenario == "createFails")
+				f.agent.createFailure = "Agent launcher is unavailable";
+
+			f.message(delegate SubmissionOutcome(AgentSession, TurnClaim) {
+				assert(false, "Held probe wrote to an agent");
+			});
+			drainNextTicks();
+			assert(job !is null && f.task.processQueue.alivePending && f.agent.createCalls == 0);
+			assert(f.waits.checkNow(1) == "The task is already waking");
+			assert(f.runner.pauseUnavailable(f.task, null) == "Task is starting");
+			assert(archiveTaskSnapshot(*f.task, false).running);
+
+			if (scenario == "end")
+				f.runner.requestTaskEnd(1);
+			pendingProbe.fulfill(job());
+			drainNextTicks();
+
+			assert(historyResets == 0);
+			assert(f.runner.sessionForTask(1) is null && !f.task.processQueue.alivePending);
+			if (scenario == "end")
+			{
+				assert(f.task.status == TaskStatus.completed && f.agent.createCalls == 0);
+				assert(f.database.loadConditionWaits().length == 0 && !f.waits.waking(1));
+			}
+			else
+			{
+				f.assertIntact();
+				assert(f.agent.createCalls == (scenario == "renderFails" ? 0 : 1));
+				assert(f.diagnostics.length == 1
+					&& f.diagnostics[0].canFind(scenario == "renderFails" ? "undefined wake variable" : f.agent.createFailure));
+				f.waits.suspend(1);
+			}
+		});
+	}
 }

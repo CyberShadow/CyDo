@@ -254,7 +254,8 @@ final class Outbox
 			auto session = observation.session;
 			if (!task.outbox.length)
 			{
-				if (task.outboxLifecycle.owned is session && !task.firstSubmissionAccepted
+				if (task.outboxLifecycle.owned is session
+					&& (!task.firstSubmissionAccepted || task.status == TaskStatus.sleeping)
 					&& !task.turns.submissionPending
 					&& !host.runner().sessionBinding(tid).promptSubmitted)
 					host.runner().requestDead(tid).ignoreResult();
@@ -288,7 +289,7 @@ final class Outbox
 			if (auto current = host.lookup(tid))
 			{
 				auto observed = observe(*current);
-				if (!current.firstSubmissionAccepted)
+				if (!current.firstSubmissionAccepted || current.status == TaskStatus.sleeping)
 					current.outboxLifecycle.owned = observed.session;
 				schedule(tid);
 			}
@@ -376,10 +377,11 @@ final class Outbox
 			return reject!void(failure);
 		}
 		return host.runner().startTask(tid, {
-			if (resume)
-				host.resumeGranted(tid);
+			if (auto current = host.lookup(tid))
+				if (resume && current.status != TaskStatus.sleeping)
+					host.resumeGranted(tid);
 			onGrant();
-		}, userReopen: true);
+		}, userReopen: true, allowSleeping: true);
 	}
 
 	private Promise!SubmissionOutcome submitOutboxItem(int tid, AgentSession owner, OutboxItem item)

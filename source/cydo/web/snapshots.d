@@ -17,7 +17,7 @@ import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
+import cydo.protocol : ConditionWaitView, TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
 import cydo.runtime.config : CydoConfig, UiConfig;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
@@ -36,8 +36,19 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
 	const inputState = sessionInput.isNull ? TaskInputState.stopped
 		: sessionEnding ? TaskInputState.busy : sessionInput.get.to!string.to!TaskInputState;
+	Nullable!ConditionWaitView conditionWait;
+	if (!td.conditionWait.isNull)
+	{
+		const state = &td.conditionWait.get();
+		Nullable!long deadline;
+		if (!state.spec.timeoutSeconds.isNull)
+			deadline = state.startedAt + state.spec.timeoutSeconds.get * 1000;
+		conditionWait = ConditionWaitView(state.spec.description, state.spec.command,
+			state.spec.intervalSeconds, state.startedAt, deadline, state.lastCheckAt,
+			state.nextCheckAt, state.checking, state.checkCount, state.consecutiveErrors, state.lastCheck);
+	}
 	return TaskListEntry(td.tid, td.agentSessionId.length ? td.agentSessionId : "", alive, inputState,
-		td.agentSessionId.length > 0 && !alive && td.status != "importable",
+		td.agentSessionId.length > 0 && !alive && td.status != "importable" && td.status != TaskStatus.sleeping,
 		browseOnly, td.agentBound, td.firstSubmissionAccepted,
 		td.processing || runningResource, td.ending, td.turns.endRequested, canKill, Nullable!string(killScope), td.paused, Nullable!string(pauseUnavailable), td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
@@ -45,7 +56,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.taskType, td.entryPoint, td.agentName, Nullable!string(driver), Nullable!string(runtimeAgent is null ? null : to!string(runtimeAgent.driver)), Nullable!string(usageAgent), usageModel,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages, draftImagesSeq), td.error,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
-		importWorkspaces, importUnavailableReason, capabilities, td.resource.kind, Nullable!string(td.resource.id), td.resourceMissing, Nullable!string(td.resourceToolUseId));
+		importWorkspaces, importUnavailableReason, capabilities, td.resource.kind, Nullable!string(td.resource.id), td.resourceMissing, Nullable!string(td.resourceToolUseId), conditionWait);
 }
 
 @("Task snapshots preserve pause state and the live pause refusal reason")
@@ -616,4 +627,20 @@ unittest
 	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1), TaskListPlacement(1)]));
 	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1, 1)]));
 	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1, 2), TaskListPlacement(2, 1)]));
+}
+
+@("A sleeping task exposes its condition wait and cannot be resumed")
+unittest
+{
+	import cydo.domain.tasks.model : ConditionWaitSpec, ConditionWaitState;
+
+	auto task = TaskData(1, "local", "/project");
+	task.status = TaskStatus.sleeping;
+	task.agentSessionId = "saved-session";
+	task.conditionWait = ConditionWaitState(ConditionWaitSpec("marker", "test -e marker", 60), 1000);
+	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false,
+		0, TaskCapabilities.init);
+	assert(!entry.resumable);
+	assert(entry.condition_wait.get.description == "marker");
+	assert(entry.condition_wait.get.interval_seconds == 60);
 }

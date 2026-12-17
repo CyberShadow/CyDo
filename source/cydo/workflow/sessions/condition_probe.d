@@ -1,11 +1,13 @@
 module cydo.workflow.sessions.condition_probe;
 
-import core.time : Duration;
+import core.time : Duration, MonoTime;
+import std.algorithm : min;
 import std.datetime : Clock;
 import std.encoding : sanitize;
+import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
-import ae.sys.timing : TimerTask, setTimeout;
+import ae.sys.timing : Timer, TimerTask, mainTimer, setTimeout;
 
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.tasks.model : stdTimeToUnixMillis;
@@ -53,7 +55,7 @@ final class ConditionProbe
 	private void delegate() release;
 	private size_t maxOutputBytes;
 	private bool released;
-	private bool timedOut;
+	private bool timeoutKillSent;
 	private bool cancelled;
 	private bool settled;
 
@@ -62,7 +64,8 @@ final class ConditionProbe
 	/// arms a wall-clock timer that SIGKILLs the group, and fulfils `done` exactly once.
 	/// `release` runs exactly once on exit, cancel, or launch failure.
 	this(string[] prefix, string command, Duration timeout, size_t maxOutputBytes,
-		void delegate(ProbeResult) done, void delegate() release = null)
+		void delegate(ProbeResult) done, void delegate() release = null,
+		Nullable!MonoTime deadline = Nullable!MonoTime.init)
 	{
 		assert(timeout > Duration.zero, "ConditionProbe timeout must be positive");
 		this.done = done;
@@ -70,31 +73,43 @@ final class ConditionProbe
 		this.maxOutputBytes = maxOutputBytes;
 
 		auto args = prefix ~ ["/bin/sh", "-c", command];
+		const started = MonoTime.currTime();
+		const timeoutAt = started + timeout;
+		const expires = deadline.isNull ? timeoutAt : min(timeoutAt, deadline.get);
+		if (expires <= started)
+		{
+			completeWithoutProcess(ConditionCheck(outcome: ConditionCheckOutcome.error,
+				finished_at: stdTimeToUnixMillis(Clock.currStdTime), exit_code: -1, timed_out: true));
+			return;
+		}
 		try
-			proc = new TerminalProcess(args, null, "", maxOutputBytes, ownProcessGroup: true);
+			proc = new TerminalProcess(args, null, "", maxOutputBytes,
+				ownProcessGroup: true, killGroupOnLeaderExit: true);
 		catch (Exception e)
 		{
-			runRelease();
-			auto result = ProbeResult(ConditionCheck(
-				outcome: classify(-1, null, false, true),
-				finished_at: stdTimeToUnixMillis(Clock.currStdTime),
-				exit_code: -1,
-				launch_error: e.msg,
-				output: "",
-			));
-			onNextTick(socketManager, {
-				if (cancelled || settled)
-					return;
-				settled = true;
-				if (this.done !is null)
-					this.done(result);
-			});
+			completeWithoutProcess(ConditionCheck(outcome: ConditionCheckOutcome.error,
+				finished_at: stdTimeToUnixMillis(Clock.currStdTime), exit_code: -1, launch_error: e.msg));
 			return;
 		}
 
 		proc.onExit = &onProcessExit;
-		timer = setTimeout(&onTimeout, timeout);
+		timer = new TimerTask((Timer, TimerTask) { onTimeout(); });
+		mainTimer.add(timer, expires);
 	}
+
+	private void completeWithoutProcess(ConditionCheck check)
+	{
+		runRelease();
+		onNextTick(socketManager, {
+			if (cancelled)
+				return;
+			settled = true;
+			if (done !is null)
+				done(ProbeResult(check));
+		});
+	}
+
+	version (unittest) @property bool reaped() const { return released; }
 
 	/// SIGKILL the process group; `done` is NOT called afterwards.
 	void cancel()
@@ -111,9 +126,8 @@ final class ConditionProbe
 	{
 		if (cancelled || settled)
 			return;
-		timedOut = true;
 		if (proc !is null)
-			proc.forceKill();
+			timeoutKillSent = proc.forceKill();
 	}
 
 	private void onProcessExit()
@@ -124,7 +138,8 @@ final class ConditionProbe
 			return;
 		settled = true;
 		auto sig = proc.exitSignal();
-		int code = (sig.length > 0 || timedOut) ? -1 : proc.exitCode();
+		const timedOut = timeoutKillSent && sig == "SIGKILL";
+		const code = sig.length > 0 ? -1 : proc.exitCode();
 		bool truncated;
 		auto output = capSanitizedOutput(proc.output(), maxOutputBytes, proc.truncated, truncated);
 		auto check = ConditionCheck(
@@ -546,4 +561,31 @@ unittest
 	assert(!got.check.timed_out);
 	assert(got.check.signal.length == 0);
 	assert(got.check.launch_error.length > 0);
+}
+
+@("A timeout callback before reap preserves an already exited probe's wait status")
+unittest
+{
+	auto scratch = TestDir("probe-exited-before-timeout");
+	auto ready = buildPath(scratch.path, "pid");
+	Nullable!ConditionCheck check;
+	auto probe = new ConditionProbe(null, "printf '%s' \"$$\" > '" ~ ready ~ "'; exit 0",
+		hangTimeout, 1024, (ProbeResult result) { check = result.check; });
+	scope (failure) probe.cancel();
+	const until = MonoTime.currTime() + hangTimeout;
+	int pid;
+	while (MonoTime.currTime() < until)
+	{
+		if (exists(ready))
+			pid = readText(ready).strip.to!int;
+		if (pid > 0 && fixtureProcessStopped(pid))
+			break;
+		Thread.sleep(10.msecs);
+	}
+	assert(pid > 0 && fixtureProcessStopped(pid));
+	assert(check.isNull && probe.proc.alive, "Reap must still be pending in the event loop");
+	probe.onTimeout();
+	socketManager.loop();
+	assert(check.get.outcome == ConditionCheckOutcome.met
+		&& check.get.exit_code == 0 && !check.get.timed_out);
 }

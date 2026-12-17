@@ -37,6 +37,7 @@ const expectedTools = [
   "mcp__cydo__SwitchMode",
   "mcp__cydo__Task",
   "mcp__cydo__UnsandboxedCommand",
+  "mcp__cydo__WaitUntil",
 ];
 
 // Claude-only: asserts the Claude CLI's tool list.

@@ -525,6 +525,11 @@ public:
 			return;
 		}
 
+		if (!json.dry_run && td.status == TaskStatus.sleeping)
+		{
+			ws.sendError(tid, "Wake or end the wait before undoing");
+			return;
+		}
 		if (td.agentSessionId.length == 0)
 		{
 			ws.sendError(tid, "Task has no agent session ID");
@@ -652,6 +657,11 @@ public:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return;
+		if (td.status == TaskStatus.sleeping)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
+			return;
+		}
 		if (td.agentSessionId.length == 0)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
@@ -749,6 +759,11 @@ public:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return;
+		if (td.status == TaskStatus.sleeping)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Wake or end the wait before editing", tid)).representation));
+			return;
+		}
 		if (td.agentSessionId.length == 0)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
@@ -6804,4 +6819,29 @@ unittest
 	backupFixture.server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
 	assert(!backupActive && continued && !failed && replies.length == 0);
+}
+
+@("A sleeping task refuses undo and both edit mutations")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	enum tid = 1;
+	auto task = TaskData(tid, "local", "/project");
+	task.status = TaskStatus.sleeping;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: id => id == tid ? &task : null,
+	));
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	MutationReply reply = (Data data) { socket.sent ~= cast(string) data.toGC(); };
+
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt"));
+	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(socket, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+
+	assert(socket.sent.length == 3);
+	assert(jsonParse!ErrorMessage(socket.sent[0]).message == "Wake or end the wait before undoing");
+	foreach (raw; socket.sent[1 .. $])
+		assert(jsonParse!ErrorMessage(raw).message == "Wake or end the wait before editing");
 }

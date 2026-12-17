@@ -1,8 +1,9 @@
 module cydo.server.session_steering;
 
-import std.array : join;
 import std.meta : AliasSeq;
 import std.typecons : Nullable;
+import cydo.workflow.tasks.mutations : TaskMutationService;
+import std.array : join;
 import std.logger : errorf, warningf;
 import std.string : representation;
 
@@ -16,7 +17,7 @@ import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolution
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.session : AgentSession, MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
@@ -33,7 +34,6 @@ import cydo.server.task_prompts : TaskPrompts, preparePrompt;
 import cydo.protocol.user_event : messageText;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskSessionRunner;
-import cydo.workflow.tasks.mutations : TaskMutationService;
 
 package(cydo):
 
@@ -92,6 +92,8 @@ struct SessionSteeringHost
 	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
 	string delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
 	void delegate(WebSocketAdapter ws, Data payload) sendTo;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendWaitCancellation;
+	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
@@ -116,6 +118,36 @@ struct SessionSteeringHost
 final class SessionSteering
 {
 	private SessionSteeringHost host;
+
+	void cancelWaitOnAcceptance(int tid, AgentSession target, TaskData* task)
+	{
+		auto notice = task.dropPendingWait();
+		if (notice is null)
+			return;
+		host.appendTaskDiagnostic(tid, "Wait cancelled", "A message reached the task before it went to sleep.");
+		queueWaitEndedNotice(tid, target, notice);
+	}
+
+	void queueWaitEndedNotice(int tid, AgentSession target, string notice)
+	{
+		auto runner = host.taskSessionRunner();
+		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
+		void settleNotice(SubmissionOutcome outcome)
+		{
+			if (outcome.rejection !is null)
+				host.appendTaskDiagnostic(tid, "Wait ended, but the notice could not be delivered", notice);
+			runner.settleClaim(tid, claim, outcome);
+		}
+		onNextTick(socketManager, {
+			if (!runner.canWrite(tid, target))
+			{
+				settleNotice(SubmissionOutcome(new SessionSubmissionCancelled("Session closed before the wait notice could be written")));
+				return;
+			}
+			host.sendWaitCancellation(tid, target, claim, notice)
+				.then(&settleNotice).except(host.failFast).ignoreResult();
+		});
+	}
 
 	this(SessionSteeringHost host)
 	{

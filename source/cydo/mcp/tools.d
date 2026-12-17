@@ -60,6 +60,20 @@ enum string handoffToolDescription =
 	~ "**This is a terminal action.** After calling mcp__cydo__Handoff, your session will end. "
 	~ "Do not call any other tools after Handoff.";
 
+enum string waitUntilToolDescription =
+	"Sleep until a condition you can check with a shell command becomes true. Use it for waits " ~
+	"of minutes to days. CyDo runs the command with sh -c in this task's sandbox, once right " ~
+	"away and then every interval seconds. Exit 0 means the condition is met, 1 means not yet, " ~
+	"and other exit codes, signals or timeouts mean the check failed.\n\n" ~
+	"If the first check exits 0, the call returns its output and you continue. If it fails, fix " ~
+	"the command and call again. If it exits 1, yield your turn immediately: do not call any " ~
+	"other tools or generate further output. Your session ends and CyDo keeps checking. Later " ~
+	"failed checks are shown to the user and retried.\n\n" ~
+	"When the condition is met or timeout passes, your session resumes with the last check's " ~
+	"output. An incoming message cancels the wait and CyDo sends a follow-up system notice. " ~
+	"Call WaitUntil again if you still need to wait. Checks are time-limited and output is " ~
+	"truncated, so print only what changed. Files you write persist between checks.";
+
 enum string unsandboxedCommandToolDescription =
 	"Run a shell command on the host with the user's shell, outside the task sandbox, "
 	~ "with CyDo's environment. Use it only for work the sandbox prevents. "
@@ -111,6 +125,14 @@ interface CydoTools
 		@Description("The shell command to execute")
 		string command
 	);
+
+	@Description(waitUntilToolDescription)
+	@McpName("WaitUntil")
+	McpResult waitUntil(
+		@Description("What you are waiting for, shown to the user") string description,
+		@Description("Shell command: exit 0 when met, 1 when not yet, other codes on error") string command,
+		@Description("Seconds between checks. Omit for the server default; values below the server minimum are raised") int interval = 0,
+		@Description("Give up and resume after this many seconds. Omit to wait indefinitely") int timeout = 0);
 
 	@Description(unsandboxedCommandToolDescription)
 	@McpName("UnsandboxedCommand")
@@ -265,6 +287,8 @@ interface ToolsBackend
 	McpResult handleHandoff(string callerTid, string continuation, string prompt);
 	Promise!McpResult handleAskUserQuestion(string callerTid, AskQuestion[] questions);
 	Promise!McpResult handleBash(string callerTid, string command);
+	Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
+		int interval, int timeout, ToolCallCancellation cancellation);
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation);
 	bool callerTreeKilled(string callerTid);
@@ -305,6 +329,12 @@ class CydoToolsImpl : CydoTools
 	{
 		import ae.utils.promise.await : await;
 		return app.handleBash(callerTid, command).await();
+	}
+
+	McpResult waitUntil(string description, string command, int interval, int timeout)
+	{
+		import ae.utils.promise.await : await;
+		return app.handleWaitUntil(callerTid, description, command, interval, timeout, cancellation).await();
 	}
 
 	McpResult unsandboxedCommand(string command, string description, string cwd, int timeout)
@@ -509,6 +539,12 @@ unittest
 		Promise!McpResult handleBash(string callerTid, string command)
 		{
 			assert(0, "unexpected call");
+		}
+
+		Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
+			int interval, int timeout, ToolCallCancellation cancellation)
+		{
+			assert(false);
 		}
 
 		Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,

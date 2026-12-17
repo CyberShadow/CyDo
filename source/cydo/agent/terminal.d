@@ -1,9 +1,10 @@
 module cydo.agent.terminal;
 
 import core.stdc.config : c_long;
-import core.stdc.errno : EINVAL, errno, ESRCH;
+import core.stdc.errno : EINTR, EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
 import core.sys.posix.fcntl : fcntl;
+import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.unistd : close;
 import core.sys.posix.sys.types : pid_t;
 
@@ -53,11 +54,12 @@ private __gshared bool pidfdGroupSignalSupported = true;
 
 /// Manages a terminal process: spawns a command with combined stdout+stderr,
 /// captures raw output bytes, and ends group supervision once the leader is
-/// reaped and output is drained. Detached survivors of natural exits can continue.
+/// reaped and output is drained. Callers can opt into killing the group when its leader exits.
 class TerminalProcess
 {
 	private Pid pid;
 	private bool ownProcessGroup;
+	private bool killGroupOnLeaderExit;
 	private bool terminationRequested;
 	private int groupFd = -1;
 	// Kept separately because reaping the leader clears pid.processID.
@@ -75,9 +77,12 @@ class TerminalProcess
 	/// Called after the leader is reaped, output is drained, and group supervision ends.
 	void delegate() onExit;
 
-	this(string[] args, string[string] env, string workDir, size_t outputByteLimit, bool ownProcessGroup = false)
+	this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
+		bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
 	{
+		assert(!killGroupOnLeaderExit || ownProcessGroup);
 		this.ownProcessGroup = ownProcessGroup;
+		this.killGroupOnLeaderExit = killGroupOnLeaderExit;
 		outputByteLimit_ = outputByteLimit;
 		auto reservation = prepareAsyncWait();
 		auto outPipe = pipe();
@@ -140,6 +145,8 @@ class TerminalProcess
 	{
 		exited = true;
 		exitStatus_ = status;
+		if (killGroupOnLeaderExit)
+			signalGroup(SIGKILL);
 		tryFireExit();
 	}
 
@@ -187,27 +194,41 @@ class TerminalProcess
 
 	/// Send SIGKILL immediately. In group mode, supervision ends once SIGKILL
 	/// has reached every member CyDo is permitted to signal.
-	void forceKill()
+	bool forceKill()
 	{
 		if (ownProcessGroup)
-			signalGroup(SIGKILL);
-		else if (pid.processID >= 0)
-			killProcess(pid, SIGKILL);
+		{
+			if (groupFd < 0)
+				return false;
+			// A pidfd becomes readable on exit, even before asyncWait delivers the reap.
+			pollfd leader = { fd: groupFd, events: POLLIN };
+			int ready;
+			do
+				ready = poll(&leader, 1, 0);
+			while (ready < 0 && errno == EINTR);
+			errnoEnforce(ready >= 0, "Cannot check terminal process pidfd");
+			return signalGroup(SIGKILL) && ready == 0;
+		}
+		if (pid.processID < 0)
+			return false;
+		killProcess(pid, SIGKILL);
+		return true;
 	}
 
-	private void signalGroup(int signal)
+	private bool signalGroup(int signal)
 	{
 		// Shutdown can request SIGKILL again while a killed group is still draining.
 		if (groupFd < 0)
-			return;
+			return false;
 		if (sendGroupSignal(signal) == 0)
 		{
 			if (signal == SIGKILL)
 				closeGroupFd();
-			return;
+			return true;
 		}
 		errnoEnforce(errno == ESRCH, "Cannot signal terminal process group");
 		closeGroupFd();
+		return false;
 	}
 
 	private int sendGroupSignal(int signal)
@@ -772,7 +793,7 @@ unittest
 		terminal = new TerminalProcess(["/bin/sh", "-c", "exec sleep infinity"],
 			null, "", 1024, ownProcessGroup: true);
 	});
-	auto guard = HangGuard("signal terminal process group immediately", &terminal.forceKill);
+	auto guard = HangGuard("signal terminal process group immediately", { terminal.forceKill(); });
 	scope (exit) guard.cancel();
 	terminal.onExit = &guard.cancel;
 	errnoEnforce(signalProcess(-terminal.processGroup, SIGTERM) == 0,
@@ -795,7 +816,7 @@ unittest
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
 		auto args = sandboxInitArgs(SandboxInitArgs.init) ~ ["/bin/sh", "-c", "ulimit -n"];
 		auto terminal = new TerminalProcess(args, null, "", 1024, ownProcessGroup: true);
-		auto guard = HangGuard("terminal open file limit", &terminal.forceKill);
+		auto guard = HangGuard("terminal open file limit", { terminal.forceKill(); });
 		scope (exit) guard.cancel();
 		terminal.onExit = &guard.cancel;
 		socketManager.loop();

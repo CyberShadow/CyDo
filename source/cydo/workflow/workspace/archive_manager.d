@@ -16,6 +16,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.runtime.launch.sandbox : sharedTmpBaseDir, sharedTmpBasePath;
 import cydo.domain.tasks.model : ArchiveState, TaskData, taskArchiveState;
 import cydo.domain.tasks.model : worktreePathForTaskDir;
+import cydo.protocol : TaskStatus;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree : archiveWorktree, hasArchiveRef, unarchiveWorktree;
 
@@ -36,7 +37,8 @@ struct ArchiveTaskSnapshot
 
 ArchiveTaskSnapshot archiveTaskSnapshot(ref const TaskData td, bool sessionRunning)
 {
-	auto running = sessionRunning || (td.processQueue !is null && td.processQueue.alivePending);
+	auto running = sessionRunning || td.hasPendingWait || td.status == TaskStatus.sleeping
+		|| (td.processQueue !is null && td.processQueue.alivePending);
 	return ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived, td.archiving, running,
 		td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
 }

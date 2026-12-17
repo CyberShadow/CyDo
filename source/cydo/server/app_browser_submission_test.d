@@ -4610,3 +4610,299 @@ unittest
 		assert(runner.sessionForTask(tid) is null);
 	}
 }
+
+@("Incoming acceptance delivers one wait cancellation and its acceptance leaves a new wait armed")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.domain.tasks.model : ConditionWaitSpec, PendingContinuation;
+	import cydo.workflow.sessions.condition_waits : ConditionWaits;
+
+	auto scratch = TestDir("waituntil-acceptance");
+	auto f = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	f.configureInitialSubmission(scratch.path);
+	auto td = &f.app.tasks[f.tid];
+	td.status = TaskStatus.active;
+	(cast(GatedSubmissionRunner) f.app.taskSessionRunner).host_.conditionWaits = delegate ConditionWaits() {
+		assert(false, "Acceptance rendered the pending cancellation again");
+	};
+	td.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil,
+		null, null, null, ConditionWaitSpec("old marker", "exit 1", 60), "The incoming message ended the wait.");
+
+	auto claim = f.app.taskSessionRunner.claimTurn(f.tid, TurnPurpose.mainWork);
+	f.app.sendPreparedTaskMessage(f.tid, f.session, claim, [ContentBlock("text", "incoming")]).ignoreResult();
+	drainNextTicks();
+	assert(f.session.sendCalls == 1 && f.submissionMessages.length == 0);
+	assert(td.acceptedSubmissionCount == 0);
+	f.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(td.pendingContinuation is null);
+	assert(f.session.sendCalls == 2 && f.submissionMessages.length == 1);
+	assert(f.session.contents[0][0].text == "incoming");
+	assert(f.session.contents[1][0].text.canFind("[SYSTEM: Wait ended]"));
+	assert(f.session.contents[1][0].text.canFind("The incoming message ended the wait."));
+	auto next = new PendingContinuation(PendingContinuation.Kind.waitUntil,
+		null, null, null, ConditionWaitSpec("new marker", "exit 1", 60));
+	td.pendingContinuation = next;
+	f.session.accept(1, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(td.pendingContinuation is next);
+	assert(f.session.sendCalls == 2 && td.acceptedSubmissionCount == 2);
+}
+
+@("Archive treats a wait pending at process reap as running")
+unittest
+{
+	import cydo.domain.tasks.model : PendingContinuation;
+
+	auto scratch = TestDir("waituntil-archive");
+	auto f = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	f.session.deliverServerExit(0);
+	assert(!f.app.taskAlive(f.tid));
+	auto task = &f.app.tasks[f.tid];
+	task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+	ArchiveTaskSnapshot snapshot;
+	assert(f.app.tryGetArchiveTask(f.tid, snapshot) && snapshot.running);
+	assert(f.app.snapshotArchiveTasks()[f.tid].running);
+}
+
+@("Browser submissions preserve a sleeping wait until the launched agent confirms")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.workflow.sessions.task_runner : DeferredExitTestSession, SleepingExitFixture;
+
+	foreach (outcome; ["launch refusal", "render failure", "first write refusal", "local enqueue then exit", "native confirmation", "app-server confirmation"])
+	{
+		auto scratch = TestDir("browser-confirmed-wake");
+		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		f.configureInitialSubmission(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path);
+		assert(f.tid == sleeper.task.tid);
+		auto td = &f.app.tasks[f.tid];
+		td.status = TaskStatus.sleeping;
+		td.agentName = "claude";
+		td.taskType = sleeper.task.taskType;
+		td.agentSessionId = sleeper.task.agentSessionId;
+		td.processQueue = sleeper.task.processQueue;
+		td.conditionWait = sleeper.task.conditionWait;
+		sleeper.session.tasks = f.app.tasks;
+		f.app.persistence = sleeper.database;
+		f.app.taskLifecycle.onSleepEnded = &sleeper.waits.onSleepEnded;
+		f.app.taskSessionRunner = sleeper.runner;
+		f.app.taskTypeCatalog = sleeper.runner.host_.taskTypeCatalog;
+		sleeper.waits.schedule(f.tid);
+		sleeper.assertIntact();
+		scope (exit) sleeper.waits.suspend(f.tid);
+
+		string submittedUuid;
+		int writes;
+		auto receipt = new Promise!AgentSubmissionReceipt;
+		sleeper.agent.configureSession = (DeferredExitTestSession target) {
+			target.submit = (const(ContentBlock)[] content, string uuid) {
+				assert(content.length == 1 && content[0].text == "browser submission");
+				++writes;
+				submittedUuid = uuid;
+				return receipt;
+			};
+		};
+		sleeper.renderFails = outcome == "render failure";
+		if (outcome == "launch refusal")
+			sleeper.agent.createFailure = "Agent launcher is unavailable";
+		enum nonce = "76df47fb-6dd1-4709-93be-f0a5510ba557";
+		bool mutationRan;
+		const appServer = outcome == "app-server confirmation";
+		if (appServer)
+		{
+			auto claim = sleeper.runner.claimTurn(f.tid, TurnPurpose.mainWork);
+			sleeper.runner.wakeSession(f.tid, target =>
+				f.app.sendPreparedTaskMessage(f.tid, target, claim, [ContentBlock("text", "browser submission")],
+					acceptedSubmissionMutation: (TaskData* accepted) {
+						assert(accepted.status == TaskStatus.active && accepted.conditionWait.isNull);
+						assert(sleeper.database.loadConditionWaits().length == 0);
+						mutationRan = true;
+					}).then((SubmissionOutcome submission) {
+						assert(submission.rejection is null);
+						sleeper.runner.settleClaim(f.tid, claim, submission);
+					})).ignoreResult();
+			drainNextTicks();
+		}
+		else
+			submitBrowserTestMessage(f, nonce);
+
+		void assertRejected(string reason)
+		{
+			assert(submissionRejectionCount(f.socket.sent) == 1);
+			assert(f.socket.sent.any!((line) {
+				auto refusal = jsonParse!SubmissionRejectionProbe(line);
+				return refusal.type == "cydo/submission_rejected" && refusal.correlation_id == nonce
+					&& refusal.reason.canFind(reason);
+			}));
+		}
+		if (outcome == "launch refusal" || outcome == "render failure")
+		{
+			assertRejected(sleeper.renderFails ? "undefined wake variable" : sleeper.agent.createFailure);
+			sleeper.assertIntact();
+			assert(sleeper.agent.createCalls == (sleeper.renderFails ? 0 : 1));
+			assert(sleeper.runner.sessionForTask(f.tid) is null && writes == 0);
+			assert(sleeper.notices.length == 0);
+			continue;
+		}
+
+		sleeper.assertIntact(false);
+		assert(sleeper.agent.createCalls == 1 && writes == 1 && submittedUuid.length > 0);
+		auto target = sleeper.agent.sessions[0];
+		if (appServer)
+		{
+			assert(!mutationRan && td.status == TaskStatus.sleeping);
+			receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			assert(mutationRan && td.acceptedSubmissionCount == 1);
+			assert(sleeper.notices == ["cancelled_by_message marker previous output"]);
+			continue;
+		}
+		if (outcome == "first write refusal")
+		{
+			receipt.reject(new Exception("first write rejected"));
+			drainNextTicks();
+			assertRejected("first write rejected");
+			assert(td.processQueue.deadPending);
+		}
+		else
+		{
+			receipt.fulfill(AgentSubmissionReceipt.localEnqueued);
+			drainNextTicks();
+			assert(td.acceptedSubmissionCount == 1);
+			sleeper.assertIntact(false);
+			assert(sleeper.notices.length == 0);
+			if (outcome == "native confirmation")
+			{
+				f.app.planHistoryBroadcast(f.tid,
+					f.session.nativeUserEcho("browser submission", null, submittedUuid));
+				drainNextTicks();
+				assert(td.status == TaskStatus.active && sleeper.database.loadConditionWaits().length == 0);
+				assert(sleeper.notices == ["cancelled_by_message marker previous output"]);
+				continue;
+			}
+			target.failureAtExit = "Launcher could not execute";
+		}
+		target.exit(outcome == "first write refusal" ? 0 : 127);
+		drainNextTicks();
+		sleeper.assertIntact();
+		assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.notices.length == 0);
+	}
+}
+
+@("A child finishing with its wake echo holds settlement until its cancellation notice")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.protocol : TurnResultEvent;
+	import cydo.workflow.sessions.task_runner : DeferredExitTestSession, SleepingExitFixture;
+
+	enum NoticeDelivery { accepted, unwritable, rejected }
+	foreach (delivery; [NoticeDelivery.accepted, NoticeDelivery.unwritable, NoticeDelivery.rejected])
+	{
+		auto scratch = TestDir("browser-confirmed-wake");
+		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		f.configureInitialSubmission(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path);
+		assert(f.tid == sleeper.task.tid);
+		auto td = &f.app.tasks[f.tid];
+		td.status = TaskStatus.sleeping;
+		td.agentName = "claude";
+		td.taskType = sleeper.task.taskType;
+		td.agentSessionId = sleeper.task.agentSessionId;
+		td.processQueue = sleeper.task.processQueue;
+		td.conditionWait = sleeper.task.conditionWait;
+		sleeper.session.tasks = f.app.tasks;
+		td.relationType = "subtask";
+		sleeper.forwardNotice = &f.app.sessionSteering.queueWaitEndedNotice;
+		sleeper.runner.host_.startJsonlWatch = (int) {};
+		sleeper.runner.host_.broadcastHistoryOperations = (int) {};
+		sleeper.runner.host_.finalizeCompletedSubTask = (id) {
+			sleeper.lifecycle.transitionTask(id, TaskStatus.active, TaskStatus.completed);
+			return sleeper.runner.host_.recordChildTerminal(id);
+		};
+		f.app.persistence = sleeper.database;
+		f.app.taskLifecycle.onSleepEnded = &sleeper.waits.onSleepEnded;
+		f.app.taskSessionRunner = sleeper.runner;
+		f.app.taskTypeCatalog = sleeper.runner.host_.taskTypeCatalog;
+		sleeper.waits.schedule(f.tid);
+		sleeper.assertIntact();
+		scope (exit) sleeper.waits.suspend(f.tid);
+
+
+		string submittedUuid;
+		string[] writes;
+		auto receipt = new Promise!AgentSubmissionReceipt;
+		auto noticeReceipt = new Promise!AgentSubmissionReceipt;
+		sleeper.agent.configureSession = (DeferredExitTestSession target) {
+			target.submit = (const(ContentBlock)[] content, string uuid) {
+				assert(content.length == 1);
+				writes ~= content[0].text;
+				if (writes.length > 1)
+					return noticeReceipt;
+				submittedUuid = uuid;
+				return receipt;
+			};
+		};
+		enum nonce = "76df47fb-6dd1-4709-93be-f0a5510ba557";
+		enum notice = "cancelled_by_message marker previous output";
+		submitBrowserTestMessage(f, nonce);
+		assert(writes == ["browser submission"] && submittedUuid.length > 0);
+		auto target = sleeper.agent.sessions[0];
+		receipt.fulfill(AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		sleeper.assertIntact(false);
+
+		void result()
+		{
+			target.emit(TranslatedEvent(toJson(TurnResultEvent(subtype: "success", result: "done")), null));
+		}
+		f.app.planHistoryBroadcast(f.tid, f.session.nativeUserEcho("browser submission", null, submittedUuid));
+		result();
+		assert(writes.length == 1 && td.status == TaskStatus.active);
+		assert(!td.processQueue.deadPending && td.turns.submissionPending);
+		assert(sleeper.notices == [notice] && sleeper.database.loadConditionWaits().length == 0);
+
+		if (delivery == NoticeDelivery.unwritable)
+			sleeper.runner.requestDead(f.tid).ignoreResult();
+		drainNextTicks();
+		if (delivery == NoticeDelivery.unwritable)
+			assert(writes.length == 1);
+		else
+		{
+			assert(writes.length == 2 && writes[1].canFind("[SYSTEM: Wait ended]") && writes[1].canFind(notice));
+			assert(td.turns.submissionPending);
+			assert(!td.processQueue.deadPending && sleeper.terminalResults.length == 0);
+			if (delivery == NoticeDelivery.accepted)
+				noticeReceipt.fulfill(AgentSubmissionReceipt.localEnqueued);
+			else
+				noticeReceipt.reject(new Exception("Wait notice write rejected"));
+			drainNextTicks();
+		}
+		if (delivery == NoticeDelivery.accepted)
+		{
+			assert(!td.processQueue.deadPending && sleeper.terminalResults.length == 0);
+			result();
+		}
+		else
+		{
+			assert(!td.turns.submissionPending);
+			assert(f.socket.sent.any!(frame =>
+				frame.canFind("Wait ended, but the notice could not be delivered") && frame.canFind(notice)));
+		}
+		assert(td.processQueue.deadPending);
+		td.naggedYieldGates.mark(YieldGate.outputs);
+		td.naggedYieldGates.mark(YieldGate.worktreeBranch);
+		td.naggedYieldGates.mark(YieldGate.diskCleanup);
+		target.exit(0);
+		drainNextTicks();
+		assert(td.status == TaskStatus.completed && sleeper.terminalResults == ["done"]);
+	}
+}

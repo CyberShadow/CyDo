@@ -19,16 +19,19 @@ export interface TestBackend {
   start(): Promise<void>;
   stop(): Promise<void>;
   crash(): Promise<void>;
-  restart(): Promise<void>;
+  restart(args?: string[]): Promise<void>;
   resetState(): void;
   wsDir: string;
 }
 
 const trackedBackends = new WeakMap<ChildProcess, string>();
 
-function spawnTrackedBackend(options: SpawnOptions): ChildProcess {
+function spawnTrackedBackend(
+  options: SpawnOptions,
+  args: string[],
+): ChildProcess {
   const marker = randomUUID();
-  const proc = spawn(process.env.CYDO_BIN!, [], {
+  const proc = spawn(process.env.CYDO_BIN!, args, {
     ...options,
     detached: true,
     env: { ...(options.env ?? process.env), CYDO_TEST_BACKEND_ID: marker },
@@ -239,7 +242,7 @@ interface BackendLifecycle {
   start(): Promise<void>;
   stop(): Promise<void>;
   crash(): Promise<void>;
-  restart(): Promise<void>;
+  restart(args?: string[]): Promise<void>;
 }
 
 /** Scope a backend with custom launch options to the fixture callback. */
@@ -285,12 +288,12 @@ export async function withBackendProcess<T>(
     | undefined;
 
   let closed = false;
-  const start = async () => {
+  const start = async (args: string[] = []) => {
     budget?.throwIfAborted();
     if (closed) throw new Error("Backend fixture has closed");
     if (current) throw new Error("Backend is already running");
     const readyBy = performance.now() + hangTimeout;
-    const proc = spawnTrackedBackend(spawnOptions);
+    const proc = spawnTrackedBackend(spawnOptions, args);
     const exited = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
@@ -386,9 +389,9 @@ export async function withBackendProcess<T>(
         if (!current) throw new Error("Backend is not running");
         return terminate(current, "crash");
       },
-      async restart() {
+      async restart(args) {
         await terminate();
-        await start();
+        await start(args);
       },
     });
     return await Promise.race(deadline ? [deadline, result] : [result]);

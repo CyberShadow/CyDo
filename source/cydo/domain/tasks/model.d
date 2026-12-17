@@ -1508,6 +1508,7 @@ final class TaskProcessQueue
 	}
 
 	@property bool deadPending() const { return pendingDead_.length > 0; }
+	version (unittest) @property size_t pendingDeadCountForTest() const { return pendingDead_.length; }
 	@property bool alivePending() const
 	{
 		return wakes_[].any!(wake => !wake.superseded);
@@ -1668,8 +1669,8 @@ final class TaskProcessQueue
 			onPendingChanged_();
 	}
 
-	/// Upgrade the existing barrier without superseding wakes queued behind it.
-	bool mergePendingDeadIntent(ulong incarnation, DeadIntent intent)
+	/// Upgrade the existing barrier and optionally supersede later wakes.
+	bool mergePendingDeadIntent(ulong incarnation, DeadIntent intent, bool supersedes = false)
 	{
 		foreach (request; pendingDead_.byKey)
 		{
@@ -1678,6 +1679,13 @@ final class TaskProcessQueue
 			if (intent.mode > request.intent.mode)
 				request.intent.mode = intent.mode;
 			request.intent.userEnd |= intent.userEnd;
+			if (supersedes && alivePending)
+			{
+				foreach (wake; wakes_[])
+					wake.superseded = true;
+				if (onPendingChanged_)
+					onPendingChanged_();
+			}
 			return true;
 		}
 		return false;
@@ -2073,6 +2081,7 @@ struct PendingContinuation
 	string resultText;
 	/// Validated and clamped WaitUntil request; only set for Kind.waitUntil.
 	ConditionWaitSpec wait;
+	string waitCancelNotice;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
 }
@@ -2126,6 +2135,7 @@ private struct NativeSubmission
 	bool receiptPublished;
 	bool orderingViolationReported;
 	SubmissionTailState tailState;
+	void delegate() onConfirmed;
 }
 
 struct PendingSubmission
@@ -2938,7 +2948,27 @@ struct TaskData
 	string resultNote;        // note from the creatable_tasks edge, returned with result
 	PendingContinuation* pendingContinuation; // null when not set, consumed by onExit
 	Nullable!ConditionWaitState conditionWait;
-	string pendingWaitCancelledNotice;
+	ulong acceptedSubmissionCount;
+
+	void acceptSubmission(TurnClaim claim)
+	{
+		turns.accept(claim);
+		++acceptedSubmissionCount;
+	}
+
+	@property bool hasPendingWait() const
+	{
+		return pendingContinuation !is null && pendingContinuation.kind == PendingContinuation.Kind.waitUntil;
+	}
+
+	string dropPendingWait()
+	{
+		if (!hasPendingWait)
+			return null;
+		auto notice = pendingContinuation.waitCancelNotice;
+		pendingContinuation = null;
+		return notice;
+	}
 	bool titleGenDone; // automatic titling settled (generated, adopted, or overridden)
 	bool nativeTitlePending; // awaiting native title from a NativeTitleAgent session
 	Promise!string titleGenHandle;   // prevent GC while running
@@ -2979,11 +3009,12 @@ struct TaskData
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
-		string correlationId = null)
+		string correlationId = null, void delegate() onConfirmed = null)
 	{
 		assert(uuid.length > 0, "native submission UUID must not be empty");
 		assert(uuid !in nativeSubmissions, "duplicate native submission UUID");
-		nativeSubmissions[uuid] = NativeSubmission(browserOriginated, correlationId, generation);
+		nativeSubmissions[uuid] = NativeSubmission(browserOriginated, correlationId, generation,
+			onConfirmed: onConfirmed);
 		recordNativeSendStep(NativeSendStep.reserved, uuid, nativeSubmissions[uuid]);
 	}
 
@@ -3092,6 +3123,11 @@ struct TaskData
 		auto result = NativeSubmissionObservation(true, (*submission).browserOriginated,
 			(*submission).correlationId,
 			true, (*submission).tailState);
+		if (auto confirm = submission.onConfirmed)
+		{
+			submission.onConfirmed = null;
+			confirm();
+		}
 		if (reportEarlyEcho)
 		{
 			submission.orderingViolationReported = true;

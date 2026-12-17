@@ -1378,3 +1378,116 @@ unittest
 	assert(failure.length == 0, failure);
 	assert(started == tid, "The singleton Request did not complete after its bootstrap receipt");
 }
+
+@("Outbox seals on a sleeping task preserve the wait until confirmation and abandon on failure")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.utils.promise : Promise;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock, TaskStatus;
+	import cydo.workflow.sessions.task_runner : DeferredExitTestSession, SleepingExitFixture;
+
+	foreach (outcome; ["launch refusal", "recall during startup", "first write refusal", "native confirmation"])
+	{
+		auto scratch = TestDir("outbox-sleeping-wake");
+		auto f = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) f.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		f.configureInitialSubmission(scratch.path);
+		auto sleeper = new SleepingExitFixture(scratch.path);
+		assert(f.tid == sleeper.task.tid);
+		auto td = &f.app.tasks[f.tid];
+		td.status = TaskStatus.sleeping;
+		td.agentName = "claude";
+		td.taskType = sleeper.task.taskType;
+		td.agentSessionId = sleeper.task.agentSessionId;
+		td.processQueue = sleeper.task.processQueue;
+		td.conditionWait = sleeper.task.conditionWait;
+		sleeper.session.tasks = f.app.tasks;
+		sleeper.runner.host_.sessionRemoving = &f.app.outbox.sessionRemoving;
+		sleeper.runner.host_.taskLaunchFailed = &f.app.outbox.launchFailed;
+		sleeper.runner.host_.broadcastHistoryOperations = (int id) { f.app.outbox.schedule(id); };
+		f.app.persistence = sleeper.database;
+		f.app.taskLifecycle.onSleepEnded = &sleeper.waits.onSleepEnded;
+		f.app.taskSessionRunner = sleeper.runner;
+		f.app.taskTypeCatalog = sleeper.runner.host_.taskTypeCatalog;
+		sleeper.waits.schedule(f.tid);
+		sleeper.assertIntact();
+		scope (exit) sleeper.waits.suspend(f.tid);
+
+		string submittedUuid;
+		int writes;
+		auto receipt = new Promise!AgentSubmissionReceipt;
+		sleeper.agent.configureSession = (DeferredExitTestSession target) {
+			if (outcome == "recall during startup")
+				target.starting = true;
+			target.submit = (const(ContentBlock)[] content, string uuid) {
+				assert(content.length == 1 && content[0].text == "sealed wake");
+				++writes;
+				submittedUuid = uuid;
+				return receipt;
+			};
+		};
+		if (outcome == "launch refusal")
+			sleeper.agent.createFailure = "Agent launcher is unavailable";
+
+		f.app.handleWsMessage(f.socket, toJson(WsMessage(
+			type: "seal_draft", tid: f.tid, correlation_id: "seal-sleep",
+			base_rev: nullable(td.draftRev), item_id: firstId, text: "sealed wake")));
+		drainNextTicks();
+
+		if (outcome == "launch refusal")
+		{
+			sleeper.assertIntact();
+			assert(sleeper.agent.createCalls == 1 && writes == 0);
+			assert(td.outbox.length == 0 && td.draft == "sealed wake");
+			continue;
+		}
+
+		assert(sleeper.agent.createCalls == 1);
+		auto target = sleeper.agent.sessions[0];
+		if (outcome == "recall during startup")
+		{
+			assert(writes == 0 && td.outbox.length == 1);
+			f.app.handleWsMessage(f.socket, toJson(WsMessage(
+				type: "recall_outbox_item", tid: f.tid, correlation_id: "recall-sleep",
+				item_id: firstId)));
+			drainNextTicks();
+			assert(writes == 0 && td.outbox.length == 0 && td.draft == "sealed wake");
+			assert(td.processQueue.deadPending);
+			target.exit(0);
+			drainNextTicks();
+			sleeper.assertIntact();
+			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.notices.length == 0);
+			continue;
+		}
+
+		sleeper.assertIntact(false);
+		assert(writes == 1 && submittedUuid.length > 0);
+		if (outcome == "first write refusal")
+		{
+			receipt.reject(new Exception("first write rejected"));
+			drainNextTicks();
+			assert(td.outbox.length == 0 && td.sending.isNull && td.draft == "sealed wake");
+			assert(td.processQueue.deadPending);
+			target.exit(0);
+			drainNextTicks();
+			sleeper.assertIntact();
+			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.notices.length == 0);
+			continue;
+		}
+
+		receipt.fulfill(AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(td.outbox.length == 0 && td.sending.isNull);
+		sleeper.assertIntact(false);
+		assert(!td.processQueue.deadPending && sleeper.notices.length == 0);
+
+		f.app.planHistoryBroadcast(f.tid, f.session.nativeUserEcho("sealed wake", null, submittedUuid));
+		drainNextTicks();
+		assert(td.status == TaskStatus.active && sleeper.database.loadConditionWaits().length == 0);
+		assert(sleeper.notices == ["cancelled_by_message marker previous output"]);
+	}
+}

@@ -311,6 +311,12 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       };
   }
 
+  // Echo the first line so tests can verify which wake reason reached the agent.
+  {
+    const m = userText.match(/\[SYSTEM: Wait ended\]\s*([^\n]+)/);
+    if (m) return { type: "text", text: `woke: ${m[1].trim()}` };
+  }
+
   // [SYSTEM: Task prompt / Session start / Mode switch / Handoff] wraps
   // executable content. Extract the body and re-match so task-level patterns
   // (call task, reply with, stall, etc.) remain visible to the mock.
@@ -1209,6 +1215,14 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       type: "tool_call",
       name: "mcp__cydo__SwitchMode",
       input: { continuation: match[1] },
+    };
+
+  match = userText.match(/^call waituntil ([^\n]+)$/im);
+  if (match)
+    return {
+      type: "tool_call",
+      name: "mcp__cydo__WaitUntil",
+      input: JSON.parse(match[1]),
     };
 
   // "call handoff <continuation> <prompt>" → MCP Handoff tool call

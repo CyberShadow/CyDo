@@ -119,7 +119,7 @@ unittest
 	f.tasks[callerTid].pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
 
 	auto result = f.dispatch("Ask", "");
-	assert(result.isError && result.text.startsWith("Tool call rejected: you already called SwitchMode/Handoff"));
+	assert(result.isError && result.text.startsWith("Tool call rejected: you already called SwitchMode, Handoff or WaitUntil"));
 	assert(f.activations == 0 && f.touches == 0);
 }
 

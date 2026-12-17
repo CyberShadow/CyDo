@@ -293,23 +293,24 @@ export class HarnessClient {
 
   expectServerError(
     tid: number,
-    message: string,
+    message: string | readonly string[],
     operation?: ErrorMessage["operation"],
   ) {
     if (this.expectedServerError)
       throw new Error("A server error expectation is already pending");
+    const messages = typeof message === "string" ? [message] : message;
     let received: ErrorMessage | undefined;
     this.expectedServerError = {
       matches: (frame) =>
         frame.tid === tid &&
-        frame.message === message &&
+        messages.includes(frame.message) &&
         frame.operation === operation,
       receive: (frame) => {
         received = frame;
       },
     };
     return this.waitFor(
-      `server error for task ${tid}: ${message}`,
+      `server error for task ${tid}: ${messages.join(" or ")}`,
       () => received,
     );
   }
@@ -338,7 +339,7 @@ export class HarnessClient {
     });
   }
 
-  private send(frame: WsRequest) {
+  send(frame: WsRequest) {
     if (!this.socket || !this.connected)
       throw new Error("WebSocket handshake is incomplete");
     const wire = JSON.stringify(frame);

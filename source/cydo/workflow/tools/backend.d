@@ -32,8 +32,10 @@ import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallDecision, ToolCallRuling, evaluatePermissionPolicy,
 	makePermissionAllowJson, makePermissionDenyJson;
+import cydo.workflow.sessions.condition_waits : ConditionWaits, conditionCheckExit, conditionCodeBlock;
+import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, DjinjaTemplate, OutputType, TaskTypeDef,
-	UserEntryPointDef, SingletonDef, WorktreeMode, byName, creatableEntryPointsOf, isInteractive, singletonsOfferedTo,
+	UserEntryPointDef, SingletonDef, WorktreeMode, waitUntilAllowed, byName, creatableEntryPointsOf, isInteractive, singletonsOfferedTo,
 	loadProjectMemory, renderContinuationPrompt, renderPrompt, resolveAgent,
 	substituteVars;
 import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
@@ -89,6 +91,7 @@ struct UserTaskSpec
 struct WorkflowToolsHost
 {
 	TaskSessionRunner delegate() taskSessionRunner;
+	ConditionWaits delegate() conditionWaits;
 	LiveToolCalls liveToolCalls;
 	TaskAgent delegate(int tid) taskAgent;
 	bool delegate(int tid) activateRunningTurn;
@@ -403,6 +406,12 @@ private:
 
 	CarrierWait[int] shownTaskWait_;
 	Mailbox[int] mailboxes_;
+	package(cydo) void parkMailbox(int tid)
+	{
+		auto queue = &mailbox(tid);
+		queue.park(queue.pushes);
+	}
+
 	package(cydo) ref Mailbox mailbox(int tid)
 	{
 		if ((tid in mailboxes_) is null) mailboxes_[tid] = Mailbox({ publishWait(tid); });
@@ -873,31 +882,8 @@ public:
 				true);
 		}
 
-		int pendingChildTid;
-		string pendingQuestion;
-		int pendingQid;
-		if (findPendingChildQuestion(tid, pendingChildTid, pendingQuestion,
-			pendingQid))
-		{
-			return McpResult(
-				"Handoff cannot continue while sub-task question qid="
-				~ to!string(pendingQid)
-				~ " is waiting for your answer. "
-				~ "Use mcp__cydo__Answer(...) first, or mcp__cydo__SwitchMode if you need a different mode before answering.",
-				true);
-		}
-
-		auto wait = describeWait(tid);
-		if (wait.batches.length || wait.questions.length)
-		{
-			string message = "Handoff cannot continue while the following are outstanding:\n";
-			foreach (batch; wait.batches)
-				foreach (child; batch.running)
-					message ~= format!"- subtask, tid=%d\n"(child);
-			foreach (question; wait.questions)
-				message ~= format!"- unanswered question, qid=%d\n"(question.qid);
-			return McpResult(message ~ "End your turn to wait for them first. Do not call Handoff before these are addressed.", true);
-		}
+		if (auto refusal = outstandingWorkRefusal(tid, "Handoff"))
+			return McpResult(refusal, true);
 
 		auto result = McpResult(
 			"Handoff to '" ~ contDef.task_type
@@ -909,6 +895,123 @@ public:
 			tid, continuation, td.taskType, contDef.task_type);
 
 		return result;
+	}
+
+	private enum terminalToolRefusal = "Tool call rejected: you already called SwitchMode, Handoff or WaitUntil. " ~
+		"Yield your turn immediately — do not make any more tool calls.";
+
+	private string outstandingWorkRefusal(int tid, string toolName)
+	{
+		import std.conv : to;
+
+		int pendingChildTid;
+		string pendingQuestion;
+		int pendingQid;
+		if (findPendingChildQuestion(tid, pendingChildTid, pendingQuestion,
+			pendingQid))
+		{
+			return toolName ~ " cannot continue while sub-task question qid="
+				~ to!string(pendingQid)
+				~ " is waiting for your answer. "
+				~ "Use mcp__cydo__Answer(...) first, or mcp__cydo__SwitchMode if you need a different mode before answering.";
+		}
+
+		auto wait = describeWait(tid);
+		if (wait.batches.length || wait.questions.length)
+		{
+			string message = toolName ~ " cannot continue while the following are outstanding:\n";
+			foreach (batch; wait.batches)
+				foreach (child; batch.running)
+					message ~= format!"- subtask, tid=%d\n"(child);
+			foreach (question; wait.questions)
+				message ~= format!"- unanswered question, qid=%d\n"(question.qid);
+			return message ~ "End your turn to wait for them first. Do not call " ~ toolName ~ " before these are addressed.";
+		}
+
+		return null;
+	}
+
+	private string waitUntilOutstandingWorkRefusal(int tid)
+	{
+		if (auto refusal = outstandingWorkRefusal(tid, "WaitUntil"))
+			return refusal;
+		return hasOutstandingWork(tid)
+			? "WaitUntil cannot continue while workflow results or mailbox messages are outstanding. End your turn to receive them first."
+			: null;
+	}
+
+	Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
+		int interval, int timeout, ToolCallCancellation cancellation)
+	{
+		import std.algorithm : canFind;
+		import std.conv : to;
+
+		int tid;
+		try
+			tid = to!int(callerTid);
+		catch (Exception)
+			return resolve(McpResult("Invalid caller task ID", true));
+		auto task = host_.getTask(tid);
+		if (task is null)
+			return resolve(McpResult("Task not found", true));
+		auto project = task.projectPath;
+		if (!waitUntilAllowed(host_.taskTypesForProject(project), host_.entryPointsForProject(project),
+			host_.singletonsForProject(project), task.taskType))
+			return resolve(McpResult("WaitUntil is not allowed for this task type", true));
+		if (description.strip.length == 0 || command.strip.length == 0
+			|| description.canFind('\0') || command.canFind('\0'))
+			return resolve(McpResult("WaitUntil requires a non-blank description and command without NUL bytes", true));
+		if (interval < 0 || timeout < 0)
+			return resolve(McpResult("WaitUntil interval and timeout must be non-negative", true));
+		if (auto refusal = waitUntilOutstandingWorkRefusal(tid))
+			return resolve(McpResult(refusal, true));
+
+		auto waits = host_.conditionWaits();
+		auto spec = waits.clampSpec(description, command, interval, timeout);
+		const submissions = task.acceptedSubmissionCount;
+		const incarnation = task.sessionIncarnation;
+		auto preflight = waits.preflight(tid, command, cancellation);
+		if (preflight is null)
+			return resolve(McpResult("A condition check is already running for this task.", true));
+		return preflight.then((ConditionCheck check) {
+			auto current = host_.getTask(tid);
+			if (current is null || current.treeKilled)
+				return McpResult("Task was deleted or killed", true);
+			if (check.outcome == ConditionCheckOutcome.unmet && current.acceptedSubmissionCount != submissions)
+				return McpResult("WaitUntil was not armed because a new message arrived.");
+			if (current.pendingContinuation !is null)
+				return McpResult(terminalToolRefusal, true);
+			if (auto refusal = waitUntilOutstandingWorkRefusal(tid))
+				return McpResult(refusal, true);
+			final switch (check.outcome)
+			{
+			case ConditionCheckOutcome.met:
+				return McpResult("Condition already met (exit 0):\n" ~ conditionCodeBlock(check.output));
+			case ConditionCheckOutcome.error:
+				return McpResult("WaitUntil check failed (" ~ conditionCheckExit(check)
+					~ "). Fix the command and call WaitUntil again.\n" ~ check.output, true);
+			case ConditionCheckOutcome.unmet:
+				auto message = format("Waiting until: %s. CyDo checks every %s seconds",
+					description, spec.intervalSeconds);
+				if (interval > 0 && interval < spec.intervalSeconds)
+					message ~= format(" (raised from %s seconds; the minimum is %s seconds)", interval, spec.intervalSeconds);
+				if (!spec.timeoutSeconds.isNull)
+					message ~= format(", giving up after %s seconds", spec.timeoutSeconds.get);
+				message ~= ". Yield your turn IMMEDIATELY: do not call any more tools or generate output. " ~
+					"Your session will end and resume when the condition is met, the wait times out, or a message arrives.";
+				string notice;
+				try
+					notice = waits.armedCancelNotice(tid, spec);
+				catch (Exception e)
+					return McpResult("WaitUntil could not prepare its wake message: " ~ e.msg, true);
+				if (cancellation.cancelled || current.sessionIncarnation != incarnation
+					|| current.sessionEndPending || current.status == TaskStatus.completed || current.status == TaskStatus.failed)
+					return McpResult("WaitUntil was not armed because its tool call ended.", true);
+				current.pendingContinuation = new PendingContinuation(
+					PendingContinuation.Kind.waitUntil, null, null, message, spec, notice);
+				return McpResult(message);
+			}
+		});
 	}
 
 	Promise!McpResult handleAskUserQuestion(string callerTid,
@@ -2078,7 +2181,7 @@ public:
 	{
 		import std.conv : to;
 
-		// Reject tool calls after SwitchMode/Handoff — the agent must yield.
+		// Reject tool calls after a terminal turn action — the agent must yield.
 		int parsedTid;
 		bool hasParsedTid = true;
 		try
@@ -2092,19 +2195,24 @@ public:
 			if (task.treeKilled)
 				return resolve(McpResult("Task was killed", true));
 			if (task.pendingContinuation !is null)
-				return resolve(McpResult(
-					"Tool call rejected: you already called SwitchMode/Handoff. "
-					~ "Yield your turn immediately — do not make any more tool calls.",
-					true));
+				return resolve(McpResult(terminalToolRefusal, true));
 		}
 
 		// Handlers reject an unparsable tid before attempting to enrich the call.
 		auto call = hasParsedTid ? host_.liveToolCalls.register(parsedTid, itemId, cancellation,
 			itemId.length == 0 && task !is null
 				&& cast(UncorrelatedMcpAgent) host_.taskAgent(parsedTid).agent !is null) : null;
+		if (call !is null && task !is null && !call.admitted
+			&& (task.status == TaskStatus.completed || task.status == TaskStatus.failed))
+		{
+			host_.liveToolCalls.settle(call);
+			return resolve(McpResult("Session ended", true));
+		}
 		if (call !is null && call.admitted)
 		{
 			assert(task !is null, "Admitted MCP call requires a live task");
+			if (task.status == TaskStatus.sleeping)
+				host_.taskSessionRunner().noteAgentActivity(parsedTid);
 			// A pending submission already owns processing and supplies the
 			// turn purpose on acceptance.
 			bool observed = task.turns.quiescent && task.turns.observeTurn();
@@ -3020,7 +3128,7 @@ public:
 		if (mailbox(tid).empty || mailbox(tid).parked)
 			return false;
 		if (td.status != TaskStatus.active && td.status != TaskStatus.alive
-			&& td.status != TaskStatus.waiting
+			&& td.status != TaskStatus.waiting && td.status != TaskStatus.sleeping
 			&& td.status != TaskStatus.completed && td.status != TaskStatus.failed)
 			return false;
 		// Closed input can precede the ending callback, including on a
@@ -12887,6 +12995,8 @@ unittest
 @("Handoff asks the parent to answer a running child's presented question first")
 unittest
 {
+	import std.algorithm : canFind;
+
 	auto scratch = TestDir("ho");
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].turns.observeTurn();
@@ -12902,12 +13012,21 @@ unittest
 		"Handoff cannot continue while sub-task question qid=%d is waiting for your answer. "
 		~ "Use mcp__cydo__Answer(...) first, or mcp__cydo__SwitchMode if you need a different mode before answering."
 	)(qid));
+	auto waiter = TaskTypeDef(name: f.tasks[1].taskType);
+	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
+	b.host_.taskTypesForProject = path => [waiter];
+	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
+		0, 0, new ToolCallCancellation));
+	assert(wait.isError && wait.text.canFind("Use mcp__cydo__Answer(...) first"));
+	assert(wait.text.canFind(format("qid=%s", qid)));
 	assert(f.tasks[1].pendingContinuation is null);
 }
 
 @("Handoff lists outstanding subtask tids and the outgoing Ask qid without accepting")
 unittest
 {
+	import std.algorithm : canFind;
+
 	auto scratch = TestDir("ho");
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[3] = TaskData(3, "local", f.projectPath);
@@ -12931,10 +13050,53 @@ unittest
 		~ "- unanswered question, qid=%d\n"
 		~ "End your turn to wait for them first. Do not call Handoff before these are addressed."
 	)(qid));
+	auto waiter = TaskTypeDef(name: f.tasks[1].taskType);
+	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
+	b.host_.taskTypesForProject = path => [waiter];
+	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
+		0, 0, new ToolCallCancellation));
+	assert(wait.isError && wait.text.canFind("- subtask, tid=2") && wait.text.canFind("- subtask, tid=3"));
+	assert(wait.text.canFind(format("- unanswered question, qid=%s", qid)));
 	assert(f.tasks[1].pendingContinuation is null);
 }
 
-@("Handoff accepts while a completed batch result is queued")
+@("WaitUntil refuses a queued Ask answer that Handoff can carry")
+unittest
+{
+	auto scratch = TestDir("ho");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[2].turns.observeTurn();
+	f.taskTypes[0].allow_wait_until = typeof(f.taskTypes[0].allow_wait_until)(true, true);
+	auto b = f.makeBackend();
+	b.host_.sessionForTask = (int tid) => null;
+	b.host_.canWrite = (int tid, AgentSession target) => true;
+	auto call = new RecordingEnricher;
+	McpResult ask, question;
+	b.handleAsk("1", call, "question to background", 2, new ToolCallCancellation)
+		.then((McpResult result) { ask = result; }).ignoreResult();
+	b.awaitEvent(2, new RecordingEnricher).then((McpResult result) { question = result; }).ignoreResult();
+	drainNextTicks();
+	auto qid = parseMailboxIncomingEvent!QuestionResult(question).qid;
+	b.onToolCallDelivered("2", question);
+
+	assert(b.backgroundCarrier(1, call) is null);
+	drainNextTicks();
+	b.onToolCallDelivered("1", ask);
+	b.handleAnswer("2", new RecordingEnricher, qid, "answer after backgrounding").ignoreResult();
+	drainNextTicks();
+	assert(b.describeWait(1) == CarrierWait(null, null, 1));
+
+	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
+		0, 0, new ToolCallCancellation));
+	assert(wait.isError && wait.text.canFind("workflow results or mailbox messages"), wait.text);
+	assert(f.tasks[1].pendingContinuation is null);
+
+	assert(!b.handleHandoff("1", "continue", "successor prompt").isError);
+	assert(f.tasks[1].pendingContinuation !is null);
+}
+
+@("WaitUntil refuses a completed batch result that Handoff can carry")
 unittest
 {
 	auto scratch = TestDir("ho");
@@ -12946,6 +13108,15 @@ unittest
 	drainNextTicks();
 	assert(b.describeWait(1) == CarrierWait(null, null, 1));
 
+	auto waiter = TaskTypeDef(name: f.tasks[1].taskType);
+	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
+	b.host_.taskTypesForProject = path => [waiter];
+	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
+		0, 0, new ToolCallCancellation));
+	assert(wait.isError && wait.text.canFind("workflow results"));
+	assert(f.tasks[1].pendingContinuation is null);
+
+	b.host_.taskTypesForProject = path => f.taskTypes;
 	assert(!b.handleHandoff("1", "continue", "successor prompt").isError);
 	assert(f.tasks[1].pendingContinuation !is null);
 }
@@ -15384,7 +15555,6 @@ unittest
 		});
 	}
 }
-
 @("Shutdown snapshots include Task calls only while admitted and parked on a registered batch")
 unittest
 {
@@ -15488,4 +15658,364 @@ unittest
 		else
 			assert(snapshot.length == 0);
 	}
+}
+
+@("WaitUntil validates capability and input and classifies real preflight results")
+unittest
+{
+	import std.algorithm : canFind;
+	import ae.net.asockets : socketManager;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+	import cydo.workflow.sessions.task_runner : OperationLaunch;
+
+	auto task = TaskData(1, "local", "/project");
+	task.taskType = "waiter";
+	auto type = TaskTypeDef(name: task.taskType);
+	auto config = CydoConfig.init;
+	bool renderFails;
+	auto waits = new ConditionWaits(ConditionWaitsHost(
+		currentConfig: () => &config,
+		acquireOperationLaunch: id => OperationLaunch.init,
+		renderWakeMessage: (id, vars) {
+			if (renderFails)
+				throw new Exception("undefined wake variable");
+			return vars["description"];
+		},
+	));
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: id => withTestProcessQueue(&task),
+		taskTypesForProject: path => [type],
+		entryPointsForProject: path => cast(UserEntryPointDef[]) null,
+		singletonsForProject: path => cast(SingletonDef[]) null,
+		conditionWaits: () => waits,
+	));
+
+	McpResult probe(string description, string command, int interval = 0)
+	{
+		Nullable!McpResult result;
+		backend.handleWaitUntil("1", description, command, interval, 0, new ToolCallCancellation)
+			.then((McpResult response) { result = response; }).ignoreResult();
+		socketManager.loop();
+		return result.get;
+	}
+
+	assert(probe("marker", "exit 1").isError);
+	type.allow_wait_until = typeof(type.allow_wait_until)(true, true);
+	assert(probe(" ", "exit 1").isError);
+	assert(probe("marker", " ").isError);
+	assert(probe("marker", "exit 1\0").isError);
+
+	auto already = probe("marker", "printf ready");
+	assert(!already.isError && already.text.canFind("Condition already met") && already.text.canFind("ready"));
+	assert(task.pendingContinuation is null);
+	auto failed = probe("marker", "printf broken; exit 3");
+	assert(failed.isError && failed.text.canFind("exit 3") && failed.text.canFind("broken"));
+	assert(task.pendingContinuation is null);
+
+	Nullable!McpResult overtaken;
+	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, new ToolCallCancellation)
+		.then((McpResult result) { overtaken = result; }).ignoreResult();
+	assert(overtaken.isNull);
+	task.acceptSubmission(task.turns.claim(TurnPurpose.mainWork));
+	socketManager.loop();
+	assert(overtaken.get.text.canFind("not armed because a new message arrived"));
+	assert(task.pendingContinuation is null);
+
+	renderFails = true;
+	auto renderFailure = probe("marker", "exit 1");
+	assert(renderFailure.isError && renderFailure.text.canFind("undefined wake variable"));
+	assert(task.pendingContinuation is null);
+	renderFails = false;
+
+	auto cancellation = new ToolCallCancellation;
+	Nullable!McpResult cancelledAfterProbe;
+	waits.preflightFulfilledForTest = {
+		assert(cancelledAfterProbe.isNull && task.pendingContinuation is null);
+		cancellation.cancel();
+	};
+	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, cancellation)
+		.then((McpResult result) { cancelledAfterProbe = result; }).ignoreResult();
+	socketManager.loop();
+	assert(cancellation.cancelled && cancelledAfterProbe.get.isError);
+	assert(cancelledAfterProbe.get.text.canFind("tool call ended"));
+	assert(task.pendingContinuation is null);
+	waits.preflightFulfilledForTest = null;
+
+	auto accepted = probe("marker", "exit 1", 1);
+	assert(!accepted.isError && accepted.text.canFind("raised from 1 seconds"));
+	assert(task.pendingContinuation.kind == PendingContinuation.Kind.waitUntil);
+	assert(task.pendingContinuation.wait.intervalSeconds == 60);
+	auto rejected = awaitCreateTaskResult(backend.dispatchTool("Bash", "1", null,
+		JSONFragment("{}"), new ToolCallCancellation));
+	assert(rejected.isError && rejected.text.canFind("Handoff or WaitUntil"));
+}
+
+@("WaitUntil refuses a second call while the first preflight shell is running")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setInterval;
+	import core.time : msecs;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+	import cydo.workflow.sessions.task_runner : OperationLaunch;
+	import std.algorithm : canFind;
+	import std.file : exists, write;
+	import std.path : buildPath;
+	import std.string : replace;
+
+	auto scratch = TestDir("concurrent-wait-until");
+	auto ready = buildPath(scratch.path, "ready");
+	auto release = buildPath(scratch.path, "release");
+	string quote(string path) { return "'" ~ path.replace("'", "'\\''") ~ "'"; }
+
+	auto task = TaskData(1, "local", "/project");
+	task.taskType = "waiter";
+	auto type = TaskTypeDef(name: task.taskType);
+	type.allow_wait_until = typeof(type.allow_wait_until)(true, true);
+	auto config = CydoConfig.init;
+	int launches;
+	auto waits = new ConditionWaits(ConditionWaitsHost(
+		currentConfig: () => &config,
+		acquireOperationLaunch: (int id) {
+			++launches;
+			return OperationLaunch.init;
+		},
+	));
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: id => withTestProcessQueue(&task),
+		taskTypesForProject: path => [type],
+		entryPointsForProject: path => cast(UserEntryPointDef[]) null,
+		singletonsForProject: path => cast(SingletonDef[]) null,
+		conditionWaits: () => waits,
+	));
+
+	auto cancellation = new ToolCallCancellation;
+	auto guard = HangGuard("overlapping WaitUntil preflights", () => cancellation.cancel());
+	scope (exit) guard.cancel();
+	Nullable!McpResult first, second;
+	bool firstPendingAtRefusal;
+	TimerTask readiness;
+	readiness = setInterval({
+		if (!exists(ready))
+			return;
+		readiness.cancel();
+		backend.handleWaitUntil("1", "second check", "exit 3", 0, 0, new ToolCallCancellation)
+			.then((McpResult response) {
+				second = response;
+				firstPendingAtRefusal = first.isNull;
+				write(release, "");
+			}).ignoreResult();
+	}, 10.msecs);
+	scope (exit) if (readiness.isWaiting()) readiness.cancel();
+
+	auto command = "touch " ~ quote(ready) ~ " && while [ ! -e " ~ quote(release)
+		~ " ]; do sleep 0.01; done && printf 'first check completed'";
+	backend.handleWaitUntil("1", "first check", command, 0, 0, cancellation)
+		.then((McpResult response) {
+			first = response;
+			if (readiness.isWaiting())
+				readiness.cancel();
+			guard.cancel();
+		}).ignoreResult();
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(launches == 1);
+	assert(firstPendingAtRefusal);
+	assert(!second.isNull && second.get.isError
+		&& second.get.text == "A condition check is already running for this task.");
+	assert(!first.isNull && !first.get.isError
+		&& first.get.text.canFind("Condition already met (exit 0)")
+		&& first.get.text.canFind("first check completed"));
+	assert(task.pendingContinuation is null);
+
+	auto stop = new ToolCallCancellation;
+	Nullable!McpResult stopped, retry;
+	backend.handleWaitUntil("1", "cancelled probe", "sleep 1000", 0, 0, stop)
+		.then((McpResult response) { stopped = response; }).ignoreResult();
+	stop.cancel();
+	backend.handleWaitUntil("1", "replacement probe", "printf retry", 0, 0, new ToolCallCancellation)
+		.then((McpResult response) { retry = response; }).ignoreResult();
+	socketManager.loop();
+	assert(launches == 3 && stopped.get.isError && !retry.get.isError);
+	assert(retry.get.text.canFind("Condition already met (exit 0)") && retry.get.text.canFind("retry"));
+}
+
+@("Sleeping mailbox launch and first-write failures keep the wait and park queued questions")
+unittest
+{
+	import cydo.agent.session : SessionSubmissionCancelled;
+	import cydo.workflow.sessions.task_runner : SleepingExitFixture;
+
+	foreach (failure; ["create", "startup", "first write", "native enqueue"])
+	{
+		auto scratch = TestDir("mailbox-provisional-wake");
+		auto f = new SleepingExitFixture(scratch.path);
+		assert(f.database.createTask() == 2);
+		f.addTask(2, TaskStatus.active, "", false);
+		f.waits.schedule(1);
+		string[] deliveryErrors;
+		auto receipt = new Promise!SubmissionOutcome;
+		bool accepted;
+		auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: id => id in f.tasks,
+			taskSessionRunner: () => f.runner,
+			shuttingDown: () => false,
+			canReceiveAsk: id => true,
+			afterWorkspacesSettled: lookup => lookup(),
+			placementsShareWorkspace: (aw, ap, bw, bp) => true,
+			persistInsertQuestion: &f.database.insertQuestion,
+			persistDeleteQuestion: &f.database.deleteQuestion,
+			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+				assert(id == 2 && from.canFind(f.tasks[id].status));
+				f.tasks[id].status = to;
+			},
+			broadcastFocusHint: (int, int) {},
+			broadcastTaskUpdate: (int) {},
+			systemKeyword: () => "SYSTEM",
+			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) => "{}",
+			readPromptFile: (path, project, vars) => vars["message"],
+			wakeSession: (id, write) => f.runner.wakeSession(id, write),
+			sessionForTask: &f.runner.sessionForTask,
+			claimTurn: (id, purpose) => f.runner.claimTurn(id, purpose),
+			settleClaim: &f.runner.settleClaim,
+			appendAndBroadcastRecoveryDeliveryDiagnostic: (int id, string subject, string body) {
+				assert(id == 1);
+				deliveryErrors ~= body;
+			},
+			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+				if (failure == "native enqueue")
+				{
+					f.task.acceptSubmission(claim);
+					commit(f.task);
+					accepted = true;
+					return resolve(SubmissionOutcome());
+				}
+				return receipt;
+			},
+		));
+		f.parkMailbox = &backend.parkMailbox;
+		f.runner.host_.pump = &backend.pump;
+		f.runner.host_.failSessionQuestionsOnExit = &backend.failSessionQuestionsOnExit;
+		if (failure == "create")
+			f.agent.createFailure = "Agent launcher is unavailable";
+		Nullable!McpResult answer;
+		backend.handleAsk("2", new RecordingEnricher, "Question for the sleeper", 1, new ToolCallCancellation)
+			.then((McpResult result) { answer = result; }).ignoreResult();
+		drainNextTicks();
+		assert(f.agent.createCalls == 1);
+		if (failure == "create")
+		{
+			assert(f.diagnostics.length == 1 && deliveryErrors.length == 1);
+			assert(backend.mailbox(1).parked && backend.mailbox(1).events.length == 1);
+			backend.mailbox(1).push(MailboxEvent(MailboxEvent.Kind.question, 0,
+				backend.mailbox(1).events[0].qid));
+			assert(backend.pump(1));
+			drainNextTicks();
+			assert(f.agent.createCalls == 2 && backend.mailbox(1).parked);
+		}
+		else
+		{
+			f.assertIntact(false);
+			if (failure == "first write")
+			{
+				receipt.fulfill(SubmissionOutcome(new Exception("first write rejected")));
+				drainNextTicks();
+				assert(f.task.processQueue.deadPending);
+			}
+			else
+				f.agent.sessions[0].failureAtExit = "Agent startup failed";
+			f.agent.sessions[0].exit(failure == "first write" ? 0 : 127);
+			if (failure == "startup")
+				receipt.fulfill(SubmissionOutcome(new SessionSubmissionCancelled("session closed")));
+			drainNextTicks();
+			assert(f.agent.createCalls == 1 && backend.mailbox(1).parked);
+			assert(backend.mailbox(1).events.length == (accepted ? 0 : 1));
+			assert(answer.isNull != accepted);
+			if (accepted)
+				assert(answer.get.text.canFind("Session ended while waiting for Ask response"));
+		}
+		f.assertIntact();
+		f.waits.suspend(1);
+	}
+}
+
+@("An admitted Ask confirms the provisional wake before putting the caller in waiting")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : SleepingExitFixture;
+
+	auto scratch = TestDir("mailbox-mcp-confirms-wake");
+	auto f = new SleepingExitFixture(scratch.path);
+	assert(f.database.createTask() == 2);
+	f.addTask(2, TaskStatus.active, "", false);
+	f.tasks[2].turns.observeTurn();
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: id => id in f.tasks,
+		taskSessionRunner: () => f.runner,
+		shuttingDown: () => false,
+		touchTask: (int) {},
+		persistLastActive: (int, long) {},
+		broadcastTaskUpdate: (int) {},
+		canReceiveAsk: id => true,
+		afterWorkspacesSettled: lookup => lookup(),
+		placementsShareWorkspace: (aw, ap, bw, bp) => true,
+		persistInsertQuestion: &f.database.insertQuestion,
+		transitionTaskFrom: &f.lifecycle.transitionTask,
+		broadcastFocusHint: (int, int) {},
+	));
+	f.message((target, claim) {
+		f.task.acceptSubmission(claim);
+		return SubmissionOutcome();
+	});
+	drainNextTicks();
+	f.assertIntact(false);
+	backend.host_.liveToolCalls.openTask(1);
+	backend.host_.liveToolCalls.toolStarted(1, "ask-item", 1);
+	backend.dispatchTool("Ask", "1", "ask-item", JSONFragment(`{"message":"Question","tid":2}`),
+		new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
+	assert(f.notices == ["cancelled_by_message marker previous output"]);
+	assert(backend.mailbox(2).events.length == 1);
+}
+
+@("A late tool request cannot reopen a sleeper ended during provisional startup")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : SleepingExitFixture;
+
+	auto scratch = TestDir("ended-provisional-mcp");
+	auto f = new SleepingExitFixture(scratch.path);
+	f.waits.schedule(1);
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: id => id in f.tasks,
+		taskSessionRunner: () => f.runner,
+		activateRunningTurn: (int) { assert(false, "Late MCP call reopened task"); return false; },
+		touchTask: (int) {},
+		persistLastActive: (int, long) {},
+		broadcastTaskUpdate: (int) {},
+	));
+	f.runner.host_.openToolCalls = &backend.host_.liveToolCalls.openTask;
+	f.runner.host_.closeToolCalls = &backend.host_.liveToolCalls.closeTask;
+	f.message((target, claim) {
+		f.task.acceptSubmission(claim);
+		return SubmissionOutcome();
+	});
+	drainNextTicks();
+	f.assertIntact(false);
+	auto target = f.agent.sessions[0];
+	backend.host_.liveToolCalls.toolStarted(1, "late-ask", 1);
+	f.runner.requestTaskEnd(1);
+	assert(f.task.status == TaskStatus.completed && f.runner.sessionForTask(1) is target);
+	auto result = awaitCreateTaskResult(backend.dispatchTool("Ask", "1", "late-ask",
+		JSONFragment(`{"message":"Late question","tid":2}`), new ToolCallCancellation));
+	assert(result.isError && result.text == "Session ended");
+	target.exit(0);
+	drainNextTicks();
+	assert(f.task.status == TaskStatus.completed && f.database.loadConditionWaits().length == 0);
 }

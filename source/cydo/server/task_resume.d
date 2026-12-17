@@ -12,6 +12,8 @@ package(cydo.server) void resumeBrowserTask(int tid, TaskData* td, lazy bool arc
 {
 	if (td is null)
 		return reply("Task does not exist");
+	if (td.status == TaskStatus.sleeping)
+		return reply("Use Wake to end the wait");
 	if (td.archived)
 		return reply("Task is archived");
 	if (archiveTransitioning)

@@ -2730,7 +2730,7 @@ unittest
 
 	auto commands = [
 		"message": A.send, "seal_draft": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
-		"resume": A.resume, "fork_task": A.fork, "undo_task": A.undo,
+		"resume": A.resume, "check_condition_wait": A.resume, "fork_task": A.fork, "undo_task": A.undo,
 		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
 		"set_draft": A.draft, "remove_draft_images": A.draft,
 		"set_task_type": A.configure, "set_entry_point": A.configure,
@@ -3052,7 +3052,7 @@ unittest
 				auto reason = decision.refusal.get.kind == K.unsupported
 					? "This task does not support " ~ command : decision.refusal.get.reason;
 				bool found;
-				auto correlatedWrite = action == A.draft || action == A.configure || action == A.resume
+				auto correlatedWrite = action == A.draft || action == A.configure || command == "resume"
 					|| command == "set_task_title" || command == "set_ask_user_draft"
 					|| command == "set_permission_draft" || command == "seal_draft";
 				foreach (payload; fixture.socket.sent)
