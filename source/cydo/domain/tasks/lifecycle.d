@@ -12,7 +12,7 @@ struct TaskTypeChange
 	private string destination;
 	TaskOverrideCarry carry;
 
-	this(TaskOverrides overrides, TaskTypeDef previousType, TaskTypeDef type,
+	this(TaskOverrides overrides, const TaskTypeDef previousType, const TaskTypeDef type,
 		string[] dirs, string previousEntryTemplate, string entryTemplate, bool usesPromptTemplate = true)
 	{
 		destination = type.name;

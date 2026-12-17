@@ -116,7 +116,7 @@ struct TaskMutationServiceHost
 	AgentSession delegate(ref TaskData task) resourceSessionForTask;
 	void delegate() delegate(int tid) beginHistoryOperation;
 
-	TaskTypeDef* delegate(string projectPath, string taskTypeName) taskTypeForProject;
+	const(TaskTypeDef)* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
 	Promise!void delegate(int tid, void delegate() granted, EndMode mode) requestTaskDead;
 	Promise!void delegate(int tid, void delegate() granted) waitForTaskExit;
@@ -3993,7 +3993,7 @@ unittest
 	};
 	host.nativeSessionState = (int) => runner.writableSession(tid) is null
 		? NativeSessionState.dead : NativeSessionState.liveReady;
-	host.taskTypeForProject = (string project, string type) => cast(TaskTypeDef*) null;
+	host.taskTypeForProject = (string project, string type) => cast(const(TaskTypeDef)*) null;
 	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = access.profile;
@@ -4597,7 +4597,7 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 		mkdir(sharedTmpPath_);
 	}
 
-	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, TaskTypeDef*, GitMetadataSource gitMetadata)
+	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, const(TaskTypeDef)*, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;

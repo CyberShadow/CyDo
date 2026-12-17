@@ -265,15 +265,15 @@ unittest // Virtual projects use the public key in the workspace list.
 }
 
 alias TaskSettingsDefaultsScope = TaskSettingsDefaults delegate(
-	TaskTypeDef type, string edgeTemplate, bool interactive, string workspace, string agentName,
+	const TaskTypeDef type, string edgeTemplate, bool interactive, string workspace, string agentName,
 	string modelClass);
 
 private enum taskTypesSerializer = SerializerOptions(
 	SerializerOptions.NullHandling.asEmpty);
 
 string buildTaskTypesList(
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string defaultTaskType,
 	string workspace,
 	const ref CydoConfig config,
@@ -294,8 +294,8 @@ string buildTaskTypesList(
 
 string buildTaskTypesListForProject(
 	string projectPath,
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string workspace,
 	const ref CydoConfig config,
 	out string[] agentErrors,
@@ -449,8 +449,8 @@ unittest
 }
 
 private EntryPointEntry[] buildEntryPointEntries(
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string workspace,
 	const ref CydoConfig config,
 	TaskSettingsDefaultsScope settingsDefaults,

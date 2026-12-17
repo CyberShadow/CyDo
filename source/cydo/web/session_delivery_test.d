@@ -184,7 +184,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				entryPointsForProject: &catalog.getEntryPointsForProject,
 				promptSearchPath: (string path) => [defs],
 				taskDir: (int tid, string workspace, string projectPath) => fixture.root,
-				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* def, Nullable!string sourceOverride) {
+				taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* def, Nullable!string sourceOverride) {
 					if (probe.blankSwitchFailure)
 						throw new Exception(" \t");
 					return "";

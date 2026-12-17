@@ -65,10 +65,10 @@ struct TaskSettingsHost
 	RuntimeState runtimeState;
 	TaskList taskList;
 	TaskAgent delegate(const TaskData* task) taskAgent;
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 	string[] delegate(string projectPath) promptSearchPath;
-	SingletonDef[] delegate(string projectPath) singletonsForProject;
+	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) outputPath;
 	TaskData* delegate(int tid) getTask;
 	Agent delegate(int tid) agentForTask;
@@ -85,7 +85,7 @@ struct TaskSettingsHost
 	bool delegate(ref const TaskData td) taskRunning;
 	bool delegate(TaskData* task) isUnstartedDraft;
 	string delegate(string projectPath) taskTypeLoadRefusal;
-	TaskTypeChange delegate(const TaskData* task, TaskTypeDef previous, TaskTypeDef destination,
+	TaskTypeChange delegate(const TaskData* task, const(TaskTypeDef) previous, const(TaskTypeDef) destination,
 		string[] dirs) prepareContinuationChange;
 	void delegate(int tid, string taskType) persistTaskType;
 	void delegate(TaskData* task, string taskType, string entryPoint, string agentName,
@@ -217,14 +217,14 @@ final class TaskSettings
 
 	TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
 	{
-		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
+		return (const(TaskTypeDef) def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
 			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
 				agentName, host.runtimeState.tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
 		};
 	}
 
-	TaskSettingsDefaults resolveTaskSettingsDefaults(TaskTypeDef def, string edgeTemplate,
+	TaskSettingsDefaults resolveTaskSettingsDefaults(const(TaskTypeDef) def, string edgeTemplate,
 		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs)
 	{
 		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;

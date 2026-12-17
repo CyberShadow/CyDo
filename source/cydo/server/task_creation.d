@@ -39,9 +39,9 @@ struct TaskCreationHost
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
 	int delegate(string workspace, string projectPath, string agentName, string entryPoint,
 		string draft, string draftSite) createTask;
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
-	SingletonDef[] delegate(string projectPath) singletonsForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
+	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string delegate(string projectPath) taskTypeLoadRefusal;
 	void delegate(Client ws, Data payload) sendTo;
 	void delegate(Client ws, int fromTid, int toTid) unicastFocusHint;

@@ -135,14 +135,14 @@ struct WorkflowToolsHost
 	void delegate(int tid, string taskStartHead) persistTaskStartHead;
 	void delegate(int tid) touchTask;
 
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 	string[] delegate(string projectPath) promptSearchPath;
-	bool[string] delegate(string projectPath) treeReadOnlyForProject;
+	const(bool[string]) delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
 	string delegate(const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) resolveTaskAgentChoice;
 	bool delegate(int tid) canReceiveAsk;
-	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
+	string delegate(const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
 	string delegate(KnownSystemMessageKind kind, string subject,
@@ -179,7 +179,7 @@ struct WorkflowToolsHost
 	string[] delegate(string projectPath) workspacesWithProject;
 	int delegate(UserTaskSpec spec) createUserTask;
 	Promise!SubmissionOutcome delegate(int tid, string prompt) startUserTask;
-	SingletonDef[] delegate(string projectPath) singletonsForProject;
+	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) workDirectory;
 	bool delegate(string aWorkspace, string aProjectPath, string bWorkspace, string bProjectPath) placementsShareWorkspace;
 	Promise!void delegate(int tid) reactivateTask;
@@ -286,12 +286,12 @@ unittest
 		persistResultText: (int tid, string resultText) {},
 		touchTask: (int tid) {},
 		taskTypesForProject: (string projectPath) => taskTypes,
-		entryPointsForProject: (string projectPath) => cast(UserEntryPointDef[]) null,
+		entryPointsForProject: (string projectPath) => cast(const(UserEntryPointDef)[]) null,
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
-		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
+		taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
 		systemKeyword: () => "SYSTEM",
@@ -501,7 +501,7 @@ public:
 		auto taskTypes = host_.taskTypesForProject(projectPath);
 		auto parentTypeDef = taskTypes.byName(parentType);
 		string resolvedTaskType = taskType;
-		CreatableTaskDef* edge;
+		const(CreatableTaskDef)* edge;
 		if (parentTypeDef !is null
 			&& parentTypeDef.creatable_tasks.length > 0)
 		{
@@ -3150,8 +3150,8 @@ public:
 			pending.unpark();
 	}
 
-	TaskTypeChange prepareContinuationChange(const TaskData* task, TaskTypeDef previous,
-		TaskTypeDef destination, string[] dirs)
+	TaskTypeChange prepareContinuationChange(const TaskData* task, const TaskTypeDef previous,
+		const TaskTypeDef destination, string[] dirs)
 	{
 		auto entry = host_.entryPointsForProject(task.projectPath).byName(task.entryPoint);
 		auto entryTemplate = entry is null ? null : entry.prompt_template;
@@ -3559,7 +3559,7 @@ private:
 			TaskNotificationChange.preserve);
 	}
 
-	string frameChildPrompt(int tid, TaskData* td, TaskTypeDef* typeDef,
+	string frameChildPrompt(int tid, TaskData* td, const(TaskTypeDef)* typeDef,
 		string prompt, string edgeTemplate, string[string] vars = null)
 	{
 		auto searchPath = host_.promptSearchPath(td.projectPath);
@@ -3570,7 +3570,7 @@ private:
 			loadProjectMemory(typeDef, td.repoPath, searchPath));
 	}
 
-	string prepareModeSwitchMessage(int tid, TaskData* td, TaskTypeDef* typeDef,
+	string prepareModeSwitchMessage(int tid, TaskData* td, const(TaskTypeDef)* typeDef,
 		ContinuationDef contDef, string edgeName, string acceptedSwitchMode,
 		Nullable!string roleOverride,
 		out string abortedToolCallCorrection)
@@ -3896,12 +3896,12 @@ import std.typecons : Nullable;
 		},
 		touchTask: (int tid) {},
 		taskTypesForProject: (string projectPath) => taskTypes,
-		entryPointsForProject: (string projectPath) => cast(UserEntryPointDef[]) null,
+		entryPointsForProject: (string projectPath) => cast(const(UserEntryPointDef)[]) null,
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
-		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
+		taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
@@ -4292,7 +4292,7 @@ version (unittest)
 				treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 				resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 				resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
-				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
+				taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) => "",
 				placementsShareWorkspace: (aWorkspace, aProjectPath, bWorkspace, bProjectPath) => true,
 				systemKeyword: () => "SYSTEM",
 				readPromptFile: (string relativePath, string projectPath,
@@ -5123,7 +5123,7 @@ unittest // Failed destination rendering preserves type and overrides.
 	b.host_.persistTaskOverrides = (int tid, TaskOverrides overrides) {
 		f.persistence.setOverrides(tid, toJson(overrides));
 	};
-	b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) {
+	b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) {
 		assert(sourceOverride.isNull);
 		throw new Exception("Destination role render failed");
 	};
@@ -8108,7 +8108,7 @@ unittest
 			f.persistence.addTaskDep(parent, child, batch, ordinal);
 		};
 		if (failure == Failure.prompt)
-			b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) {
+			b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) {
 				if (task.tid == 4)
 				{
 					assert(f.tasks[3].status == TaskStatus.active);
@@ -10913,7 +10913,7 @@ unittest
 		};
 		auto ownerError = new Exception("Handoff worktree ownership write failed");
 		if (failure == Failure.systemPrompt)
-			b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* type, Nullable!string) {
+			b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* type, Nullable!string) {
 				assert(task.tid == 3);
 				throw new Exception("successor system prompt unavailable");
 			};

@@ -61,9 +61,9 @@ struct TaskPromptsHost
 	TaskData* delegate(int tid) getTask;
 	TaskAgent delegate(const TaskData* td) taskAgent;
 	const(TaskSessionRunner.SessionBinding)* delegate(int tid) sessionBinding;
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
-	SingletonDef[] delegate(string projectPath) singletonsForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
+	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string[] delegate(string projectPath) promptSearchPath;
 	string delegate(const TaskData* td) outputPath;
 	string delegate(KnownSystemMessageKind kind, string subject, string[string] vars,
@@ -148,7 +148,7 @@ final class TaskPrompts
 			TaskOverrides(prompt_template: task.overrides.prompt_template), true);
 	}
 
-	private string renderFirstMessageTemplate(TaskData* td, TaskTypeDef* typeDef,
+	private string renderFirstMessageTemplate(TaskData* td, const(TaskTypeDef)* typeDef,
 		string textContent, string epTemplate, string* templateText = null)
 	{
 		validateFirstMessageOverride(td);
@@ -178,7 +178,7 @@ final class TaskPrompts
 		frameSessionStartMessage(td, typeDef, blocks, textContent, rendered, role, messageToSend, msgMeta);
 	}
 
-	private void frameSessionStartMessage(TaskData* td, TaskTypeDef* typeDef,
+	private void frameSessionStartMessage(TaskData* td, const(TaskTypeDef)* typeDef,
 		ContentBlock[] blocks, string textContent, string rendered, string rolePrompt,
 		out ContentBlock[] messageToSend, out string msgMeta, bool preview = false)
 	{
@@ -204,7 +204,7 @@ final class TaskPrompts
 			["task_description": textContent], "task_description");
 	}
 
-	string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
+	string taskSystemPromptForMessage(const TaskData* td, const(TaskTypeDef)* typeDef,
 		Nullable!string sourceOverride)
 	{
 		if (typeDef is null && sourceOverride.isNull)
@@ -218,7 +218,7 @@ final class TaskPrompts
 		return embedsRole ? role : null;
 	}
 
-	string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
+	string renderTaskRolePrompt(const TaskData* td, const(TaskTypeDef)* typeDef,
 		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null,
 		const(LiveHistoryBinding)* live = null)
 	{

@@ -198,6 +198,30 @@ struct TaskTypeDef
 	@Optional bool enabled = true;
 }
 
+TaskTypeDef copyTaskTypeDefinition(ref const TaskTypeDef source) pure
+{
+	import std.traits : isAssociativeArray, isDynamicArray;
+
+	TaskTypeDef result;
+	static foreach (i; 0 .. TaskTypeDef.tupleof.length)
+	{
+		static if (is(typeof(result.tupleof[i]) == SetInfo!(string[])))
+			result.tupleof[i] = SetInfo!(string[])(source.tupleof[i].value.dup, source.tupleof[i].set);
+		else static if (is(typeof(result.tupleof[i]) == string))
+			result.tupleof[i] = source.tupleof[i];
+		else static if (isAssociativeArray!(typeof(result.tupleof[i])))
+		{
+			foreach (key, value; source.tupleof[i])
+				result.tupleof[i][key] = value;
+		}
+		else static if (isDynamicArray!(typeof(result.tupleof[i])))
+			result.tupleof[i] = source.tupleof[i].dup;
+		else
+			result.tupleof[i] = source.tupleof[i];
+	}
+	return result;
+}
+
 // Top-level wrapper struct for YAML parsing (configy requires a struct).
 struct TaskTypesFile
 {
@@ -353,12 +377,12 @@ bool[string] interactiveTypeSet(const(TaskTypeDef)[] types, const(UserEntryPoint
 
 /// Type changes in the task panel use public entry points as their roots.
 /// System-only entry points cannot make a type eligible as a source or destination.
-bool[string] taskTypeChangeInteractiveSet(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+bool[string] taskTypeChangeInteractiveSet(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints)
 {
 	return interactiveTypeSet(types, entryPoints.filter!(entry => !entry.system).array);
 }
 
-string taskTypeChangeDestinationRefusal(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+string taskTypeChangeDestinationRefusal(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
 	bool[string] interactive, string destination, bool hasWorktree)
 {
 	if (types.byName(destination) is null)
@@ -380,7 +404,7 @@ string taskTypeChangeDestinationRefusal(TaskTypeDef[] types, UserEntryPointDef[]
 	return hasEntryPoint ? "Task type '" ~ destination ~ "' needs a worktree, and this task has none" : null;
 }
 
-string[] taskTypeChangeDestinations(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+string[] taskTypeChangeDestinations(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
 	string source, bool hasWorktree)
 {
 	auto interactive = taskTypeChangeInteractiveSet(types, entryPoints);
@@ -461,7 +485,7 @@ unittest // Entry point worktree requirements and keep-context reachability dete
 }
 
 /// Returns true if the type is in the public interactive cluster.
-bool isUserFacingType(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+bool isUserFacingType(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
 	string typeName)
 {
 	return (typeName in taskTypeChangeInteractiveSet(types, entryPoints)) !is null;
@@ -510,8 +534,8 @@ unittest
 	assert(waitUntilAllowed(types, entryPoints, singletons, "worker_wait"));
 }
 
-SingletonDef[] singletonsOfferedTo(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	SingletonDef[] singletons, string typeName)
+const(SingletonDef)[] singletonsOfferedTo(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
+	const(SingletonDef)[] singletons, string typeName)
 {
 	auto interactive = isInteractive(types, entryPoints, typeName);
 	return singletons.filter!(s => s.task_type != typeName
@@ -571,7 +595,7 @@ unittest
 	assert(singletonsOfferedTo(listTypes, listEntryPoints, [listSingleton], "reviewer").length == 0);
 }
 
-string formatCompactSingletonToolSummary(SingletonDef[] singletons)
+string formatCompactSingletonToolSummary(const(SingletonDef)[] singletons)
 {
 	return singletons.map!((s) {
 		if (s.isSteward)
@@ -614,8 +638,8 @@ unittest
 }
 
 /// Return the type's edges to existing, non-system entry points.
-CreatableEntryPoint[] creatableEntryPointsOf(TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints, string typeName)
+CreatableEntryPoint[] creatableEntryPointsOf(const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints, string typeName)
 {
 	CreatableEntryPoint[] result;
 	if (auto type = types.byName(typeName))
@@ -628,8 +652,8 @@ CreatableEntryPoint[] creatableEntryPointsOf(TaskTypeDef[] types,
 	return result;
 }
 
-string formatCompactCreatableEntryPointToolSummary(TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints, string typeName)
+string formatCompactCreatableEntryPointToolSummary(const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints, string typeName)
 {
 	return creatableEntryPointsOf(types, entryPoints, typeName).map!((entry) {
 		auto description = entry.edge.description.length ? entry.edge.description : entry.target.description;
@@ -1661,8 +1685,8 @@ string resolveModelClass(DjinjaTemplate expr, string workspace, string agent)
 // Validator
 // ---------------------------------------------------------------------------
 
-string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	SingletonDef[] singletons, const(string)[] delegate(string) agentMembers,
+string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
+	const(SingletonDef)[] singletons, const(string)[] delegate(string) agentMembers,
 	string[] typesDirs = null, Platform platform = currentPlatform)
 {
 	import cydo.foundation.system.framing : validateTemplateSource;
@@ -1697,7 +1721,7 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 	}
 
 	/// Validate a single ContinuationDef, returning any errors found.
-	string[] validateContinuationDef(string context, ref ContinuationDef cont)
+	string[] validateContinuationDef(string context, ref const ContinuationDef cont)
 	{
 		string[] errs;
 		if (types.byName(cont.task_type) is null)
@@ -1989,7 +2013,7 @@ package(cydo) struct KeepContextAgentConflict
 	string[] literals;
 }
 
-package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(TaskTypeDef[] types,
+package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(const(TaskTypeDef)[] types,
 	const(string)[] delegate(string) agentMembers)
 {
 	KeepContextAgentConflict[string] errors;
@@ -2081,8 +2105,8 @@ package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(
 	return errors;
 }
 
-string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	SingletonDef[] singletons, const(string)[] function(string) agentMembers,
+string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
+	const(SingletonDef)[] singletons, const(string)[] function(string) agentMembers,
 	string[] typesDirs = null)
 {
 	return validateTaskTypes(types, entryPoints, singletons,
@@ -2092,7 +2116,7 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 /// Compute which types are "tree-read-only": the type itself is read_only,
 /// and every descendant reachable without a fork edge is also read_only.
 /// A fork edge provides isolation, so the subtree behind it doesn't matter.
-bool[string] computeTreeReadOnly(TaskTypeDef[] types)
+bool[string] computeTreeReadOnly(const(TaskTypeDef)[] types)
 {
 	bool[string] cache;
 	bool[string] inProgress;
@@ -2147,12 +2171,12 @@ bool[string] computeTreeReadOnly(TaskTypeDef[] types)
 
 /// Unlike computeReachesWorktree, only inherit edges propagate, only require
 /// edges terminate the search, and fork edges are ignored.
-bool[string] computeReachesRequiredWorktree(TaskTypeDef[] types)
+bool[string] computeReachesRequiredWorktree(const(TaskTypeDef)[] types)
 {
 	return computeWorktreeReachability(types, false);
 }
 
-private bool[string] computeWorktreeReachability(TaskTypeDef[] types, bool includeFork)
+private bool[string] computeWorktreeReachability(const(TaskTypeDef)[] types, bool includeFork)
 {
 	bool[string] reaches;
 	foreach (ref def; types)
@@ -2165,7 +2189,7 @@ private bool[string] computeWorktreeReachability(TaskTypeDef[] types, bool inclu
 			|| (mode == WorktreeMode.inherit && reaches.get(target, false));
 	}
 
-	bool hasWorktreeEdge(ref TaskTypeDef def)
+	bool hasWorktreeEdge(ref const TaskTypeDef def)
 	{
 		foreach (ref edge; def.creatable_tasks)
 			if (reachesWorktree(edge.worktree, edge.resolvedType))
@@ -2282,7 +2306,7 @@ unittest // Exactly the shipped types whose workflows can require a worktree.
 /// via any edge (creatable_tasks, continuations, on_yield). Types that reach a
 /// worktree need writable git dirs in their sandbox so they can integrate
 /// worktree results (cherry-pick, merge).
-bool[string] computeReachesWorktree(TaskTypeDef[] types)
+bool[string] computeReachesWorktree(const(TaskTypeDef)[] types)
 {
 	return computeWorktreeReachability(types, true);
 }
@@ -2311,7 +2335,7 @@ unittest // An exit from a cycle makes every member reachable, in either order.
 /// A cycle is only problematic if every type in the loop has exactly one
 /// continuation (no agent decision). Types with multiple continuations
 /// represent decision points where the agent chooses — these break cycles.
-private string detectCycle(TaskTypeDef[] types, string current, string[] visited)
+private string detectCycle(const(TaskTypeDef)[] types, string current, string[] visited)
 {
 	if (visited.canFind(current))
 	{
@@ -2594,13 +2618,13 @@ struct TaskTemplateSource
 	private ParsedTemplateOverride parsedOverride;
 }
 
-TaskTemplateSource resolvePromptSource(ref TaskTypeDef def, string[] typesDirs,
+TaskTemplateSource resolvePromptSource(ref const TaskTypeDef def, string[] typesDirs,
 	string edgeTemplate = "", Nullable!string sourceOverride = Nullable!string.init)
 {
 	return resolveTemplateSource(typesDirs, edgeTemplate, sourceOverride, "First message template for task type '" ~ def.name ~ "'");
 }
 
-TaskTemplateSource resolveSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
+TaskTemplateSource resolveSystemPromptSource(ref const TaskTypeDef def, string[] typesDirs,
 	Nullable!string sourceOverride = Nullable!string.init)
 {
 	return resolveTemplateSource(typesDirs, def.system_prompt_template, sourceOverride,
@@ -2695,7 +2719,7 @@ private string renderTaskTemplate(TaskTemplateSource source, string[string] vars
 		throw new ConfigFileException(ConfigErrorKind.invalid, source.overrideField, e.msg);
 }
 
-string renderPrompt(ref TaskTypeDef def, string description, string[] typesDirs,
+string renderPrompt(ref const TaskTypeDef def, string description, string[] typesDirs,
 	string outputFile = "", string edgeTemplate = "", string[string] extraVars = null)
 {
 	auto source = resolvePromptSource(def, typesDirs, edgeTemplate);
@@ -2722,7 +2746,7 @@ string renderPromptSource(string description, TaskTemplateSource source,
 }
 
 /// Render the system prompt master with the optional role prompt.
-string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
+string renderSystemPromptSource(ref const TaskTypeDef def, string[] typesDirs,
 	TaskTemplateSource source, string outputFile = "", string[string] extraVars = null)
 {
 	import std.path : dirName;
@@ -2774,7 +2798,7 @@ package(cydo) string renderSystemPromptMaster(string taskType, string[] typesDir
 }
 
 /// Ensure MEMORY.md exists for a task that uses project memory.
-void ensureProjectMemory(TaskTypeDef* def, string projectPath)
+void ensureProjectMemory(const(TaskTypeDef)* def, string projectPath)
 {
 	import std.file : exists, mkdirRecurse, write;
 	import std.path : buildPath;
@@ -2792,7 +2816,7 @@ void ensureProjectMemory(TaskTypeDef* def, string projectPath)
 }
 
 /// Read and frame current project memory without creating files.
-string readProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDirs)
+string readProjectMemory(const(TaskTypeDef)* def, string projectPath, string[] typesDirs)
 {
 	import std.file : exists, readText;
 	import std.path : buildPath;
@@ -2822,7 +2846,7 @@ string readProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDir
 	]);
 }
 
-string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDirs)
+string loadProjectMemory(const(TaskTypeDef)* def, string projectPath, string[] typesDirs)
 {
 	ensureProjectMemory(def, projectPath);
 	return readProjectMemory(def, projectPath, typesDirs);
@@ -3127,7 +3151,7 @@ string renderContinuationPrompt(ref ContinuationDef contDef, string fallback, st
 
 /// Get description for an edge: edge description, then first line of target's
 /// agent_description, then target's name.
-private string edgeDesc(string contDesc, TaskTypeDef* targetDef)
+private string edgeDesc(string contDesc, const(TaskTypeDef)* targetDef)
 {
 	if (contDesc.length > 0) return contDesc;
 	if (targetDef !is null && targetDef.agent_description.length > 0)
@@ -3150,7 +3174,7 @@ private string formatCompactIdToolSummary(string[] ids)
 }
 
 private void appendDetailedGuidanceEntry(ref string result, string heading,
-	string id, string targetType, string description, TaskTypeDef* targetDef)
+	string id, string targetType, string description, const(TaskTypeDef)* targetDef)
 {
 	result ~= format("### %s `%s`\n", heading, id);
 	if (targetType.length > 0)
@@ -3166,7 +3190,7 @@ private void appendDetailedGuidanceEntry(ref string result, string heading,
 
 /// Format an IDs-only summary of keep_context continuations for a task type.
 /// Used to fill the {{switchmodes}} placeholder in the SwitchMode tool description.
-string formatCompactSwitchModeToolSummary(TaskTypeDef[] allTypes, string typeName)
+string formatCompactSwitchModeToolSummary(const(TaskTypeDef)[] allTypes, string typeName)
 {
 	auto def = allTypes.byName(typeName);
 	if (def is null || def.continuations.length == 0)
@@ -3183,7 +3207,7 @@ string formatCompactSwitchModeToolSummary(TaskTypeDef[] allTypes, string typeNam
 
 /// Format an IDs-only summary of !keep_context continuations for a task type.
 /// Used to fill the {{handoffs}} placeholder in the Handoff tool description.
-string formatCompactHandoffToolSummary(TaskTypeDef[] allTypes, string typeName)
+string formatCompactHandoffToolSummary(const(TaskTypeDef)[] allTypes, string typeName)
 {
 	auto def = allTypes.byName(typeName);
 	if (def is null || def.continuations.length == 0)
@@ -3200,7 +3224,7 @@ string formatCompactHandoffToolSummary(TaskTypeDef[] allTypes, string typeName)
 
 /// Format an IDs-only summary of available child task edges for a parent type.
 /// Used to fill the {{creatable_task_types}} placeholder in MCP tool descriptions.
-string formatCompactCreatableTaskTypeToolSummary(TaskTypeDef[] allTypes,
+string formatCompactCreatableTaskTypeToolSummary(const(TaskTypeDef)[] allTypes,
 	string parentTypeName)
 {
 	auto parentDef = allTypes.byName(parentTypeName);
@@ -3241,8 +3265,8 @@ private string audienceNote(ref const SingletonDef singleton, const TaskTypeDef*
 }
 
 /// Build the full task/mode/handoff guidance injected into session instructions.
-string formatGeneratedTaskGuidance(TaskTypeDef[] allTypes, string typeName,
-	SingletonDef[] singletons = null, string stewardWorkflow = null)
+string formatGeneratedTaskGuidance(const(TaskTypeDef)[] allTypes, string typeName,
+	const(SingletonDef)[] singletons = null, string stewardWorkflow = null)
 {
 	auto def = allTypes.byName(typeName);
 	if (def is null)
@@ -3339,8 +3363,8 @@ unittest
 }
 
 /// Build the generated vars required by renderSystemPromptSource() for task guidance.
-string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeName,
-	SingletonDef[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
+string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string typeName,
+	const(SingletonDef)[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
 	string outputFile = "", string[string] extraVars = null)
 {
 	import std.algorithm : any;
@@ -3380,9 +3404,9 @@ string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeNa
 }
 
 /// Load a task type system prompt with generated task/mode/handoff guidance.
-string loadTaskTypeSystemPrompt(ref TaskTypeDef def, TaskTypeDef[] allTypes,
+string loadTaskTypeSystemPrompt(ref const TaskTypeDef def, const(TaskTypeDef)[] allTypes,
 	string typeName, string[] typesDirs, bool userFacing, bool suggestions, string outputFile = "",
-	string[string] extraVars = null, SingletonDef[] singletons = null,
+	string[string] extraVars = null, const(SingletonDef)[] singletons = null,
 	Nullable!string sourceOverride = Nullable!string.init,
 	TaskTemplateSource* sourceUsed = null)
 {

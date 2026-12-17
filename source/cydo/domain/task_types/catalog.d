@@ -165,7 +165,38 @@ class TaskTypeCatalog
 		auto root = mergeTaskTypeLayers(sources);
 		auto paths = sources.map!(source => source.path).array;
 		auto snapshot = buildSnapshot(root, paths.join(", "), layers.promptDirs);
-		global = GlobalState(root, paths, snapshot);
+		global = GlobalState(root, paths);
+		installSnapshot("", snapshot);
+	}
+
+	private void installSnapshot(string projectPath, TaskTypeSnapshot snapshot)
+	{
+		if (projectPath.length == 0)
+			global.snapshot = snapshot;
+		else
+		{
+			auto installed = new TaskTypeSnapshot;
+			*installed = snapshot;
+			projects[projectPath].snapshot = installed;
+		}
+	}
+
+	version (unittest) void installTaskTypeForTest(string projectPath, TaskTypeDef type)
+	{
+		auto snapshot = *ensureProject(projectPath);
+		snapshot.types = snapshot.types.dup;
+		*snapshot.types.byName(type.name) = type;
+		snapshot.reachesWorktree = computeReachesWorktree(snapshot.types);
+		snapshot.treeReadOnly = computeTreeReadOnly(snapshot.types);
+		installSnapshot(projectPath, snapshot);
+	}
+
+	version (unittest) void installEntryPointForTest(string projectPath, UserEntryPointDef entry)
+	{
+		auto snapshot = *ensureProject(projectPath);
+		snapshot.entryPoints = snapshot.entryPoints.dup;
+		*snapshot.entryPoints.byName(entry.name) = entry;
+		installSnapshot(projectPath, snapshot);
 	}
 
 	private void ensureGlobal()
@@ -178,7 +209,7 @@ class TaskTypeCatalog
 	{
 		assert(projectPath.length > 0);
 		beforeProjectLoad(projectPath);
-		TaskTypeSnapshot* snapshot;
+		TaskTypeSnapshot snapshot;
 		string error;
 		try
 		{
@@ -196,15 +227,14 @@ class TaskTypeCatalog
 			}
 			else
 				validateSnapshot(built, global.paths.join(", "));
-			snapshot = new TaskTypeSnapshot;
-			*snapshot = built;
+			snapshot = built;
 		}
 		catch (ConfigFileException e)
 			error = e.msg;
 
 		auto state = &projects.require(projectPath, ProjectState.init);
 		if (error is null)
-			state.snapshot = snapshot;
+			installSnapshot(projectPath, snapshot);
 		state.error = error;
 		auto keptPrevious = error !is null && state.snapshot !is null;
 		if (error !is null)
@@ -272,48 +302,48 @@ class TaskTypeCatalog
 	string[] promptSearchPath(string projectPath)
 	{
 		if (projectPath.length == 0 && global.paths.length > 0)
-			return global.snapshot.promptDirs;
+			return global.snapshot.promptDirs.dup;
 		if (auto project = projectPath in projects)
 			if (project.snapshot !is null)
-				return project.snapshot.promptDirs;
+				return project.snapshot.promptDirs.dup;
 		return discoverTaskTypeLayers(configDir, taskTypesDir, taskTypesPath, projectPath).promptDirs;
 	}
 
-	TaskTypeDef[] getTaskTypesForProject(string projectPath)
+	const(TaskTypeDef)[] getTaskTypesForProject(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.types;
 	}
 
-	UserEntryPointDef[] getEntryPointsForProject(string projectPath)
+	const(UserEntryPointDef)[] getEntryPointsForProject(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.entryPoints;
 	}
 
-	SingletonDef[] singletonsForProject(string projectPath)
+	const(SingletonDef)[] singletonsForProject(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.singletons;
 	}
 
-	TaskTypeDef[] getTaskTypes()
+	const(TaskTypeDef)[] getTaskTypes()
 	{
 		return getTaskTypesForProject("");
 	}
 
-	UserEntryPointDef[] getEntryPoints()
+	const(UserEntryPointDef)[] getEntryPoints()
 	{
 		return getEntryPointsForProject("");
 	}
 
-	bool[string] reachesWorktreeFor(string projectPath)
+	const(bool[string]) reachesWorktreeFor(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.reachesWorktree;
 	}
 
-	bool[string] treeReadOnlyFor(string projectPath)
+	const(bool[string]) treeReadOnlyFor(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.treeReadOnly;
@@ -1299,4 +1329,13 @@ EOS");
 		if (projectLocal)
 			assert(error.msg.canFind(fixture.project));
 	}
+}
+
+unittest
+{
+	TaskTypeCatalog catalog;
+	static assert(!__traits(compiles,
+		catalog.getTaskTypesForProject("/project").byName("task").read_only = true));
+	static assert(!__traits(compiles,
+		catalog.getEntryPointsForProject("/project").byName("entry").task_type = "task"));
 }

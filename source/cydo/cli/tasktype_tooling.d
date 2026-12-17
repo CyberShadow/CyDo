@@ -13,7 +13,7 @@ import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, UserEntr
 // Printer
 // ---------------------------------------------------------------------------
 
-void printTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+void printTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints)
 {
 	bool[string] entryPointTargets;
 	foreach (ref ep; entryPoints)
@@ -51,7 +51,7 @@ private struct SimTask
 	string chosenContinuation;
 }
 
-void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+void simulateWorkflow(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints)
 {
 	writeln("=== Workflow Simulator ===\n");
 
@@ -285,7 +285,7 @@ void simulateWorkflow(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
 // Dot (Graphviz) Generator
 // ---------------------------------------------------------------------------
 
-void generateDot(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+void generateDot(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints)
 {
 	// Build a set of entry point target types for coloring
 	bool[string] entryPointTargets;

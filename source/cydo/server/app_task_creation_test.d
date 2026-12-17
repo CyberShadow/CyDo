@@ -121,7 +121,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -421,7 +421,7 @@ unittest
 			auto task = lookupTid in fixture.app.tasks;
 			return task is null ? null : task;
 		},
-		workspaces: () => fixture.app.config.workspaces,
+		workspaces: () => fixture.app.runtimeState.testConfig.workspaces,
 		taskDirTemplate: () {
 			taskDirReads++;
 			return fixture.app.taskDirTemplate;
@@ -457,7 +457,7 @@ unittest
 	);
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
 		SystemMessageNormalizerHost(
-			systemKeyword: () => fixture.app.config.system_keyword,
+			systemKeyword: () => fixture.app.runtimeState.testConfig.system_keyword,
 			projectPathForTask: (int lookupTid) {
 				auto task = lookupTid in fixture.app.tasks;
 				return task is null ? null : task.projectPath;
@@ -634,7 +634,7 @@ unittest
 		}
 
 		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-			TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
+			const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 		{
 			++launchAttempts;
 			throw new Exception(launchFailure);
@@ -786,21 +786,24 @@ unittest
 
 	import configy.attributes : SetInfo;
 	{
-		auto type = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("direct_test");
+		auto type = copyTaskTypeDefinition(*fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("direct_test"));
 		auto original = type.agent;
 		scope (exit)
 		{
 			type.agent = original;
 			type.allowed_agents = typeof(type.allowed_agents).init;
+			fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
 		}
 		auto spec = UserTaskSpec("create", projectPath, "isolated", "Review draft",
 			"Review these changes", fixture.tid);
 		type.agent = "test";
 		type.allowed_agents = SetInfo!(string[])(["test"], true);
+		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
 		auto tid = fixture.app.taskCreation.createUserTask(spec);
 		assert(fixture.app.tasks[tid].agentName == "test" && rowFor(tid).agentName == "test");
 		auto beforeRejected = latestTid();
 		type.agent = original;
+		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
 		auto error = collectException(fixture.app.taskCreation.createUserTask(spec));
 		assert(error !is null && error.msg.canFind("resolved to 'claude'"), error is null ? "" : error.msg);
 		assert(latestTid() == beforeRejected);
@@ -812,11 +815,16 @@ unittest
 		"system_prompt_template": `{"system_prompt_template":"Role override"}`,
 	])
 	{
-		auto type = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("direct_test");
+		auto type = copyTaskTypeDefinition(*fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("direct_test"));
 		auto inheritedRole = type.system_prompt_template;
 		type.system_prompt_template = "prompts/gate-preview-role.md";
+		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
 		write(buildPath(defs, type.system_prompt_template), "Fixture role");
-		scope (exit) type.system_prompt_template = inheritedRole;
+		scope (exit)
+		{
+			type.system_prompt_template = inheritedRole;
+			fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
+		}
 		auto replacement = jsonParse!TaskOverrides(stored);
 		auto draft = createMessage("", "privileged-template-" ~ field);
 
@@ -1007,7 +1015,10 @@ unittest
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
 	auto draftTid = latestTid();
 	auto taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
-	taskTypes.byName("direct_test").memory = true;
+	auto memoryType = copyTaskTypeDefinition(*taskTypes.byName("direct_test"));
+	memoryType.memory = true;
+	fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, memoryType);
+	taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 
 	auto setOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: draftTid);
 	foreach (case_; [
@@ -1166,13 +1177,18 @@ unittest
 	// Settings requested by task ID match the entry-point snapshot on the same scope.
 	import cydo.runtime.config : ModelSpec, ModelSpecFields;
 	auto config = &fixture.app.runtimeState.testConfig();
-	auto settingsType = taskTypes.byName("direct_test");
+	auto settingsType = copyTaskTypeDefinition(*taskTypes.byName("direct_test"));
+	void installSettingsType()
+	{
+		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, settingsType);
+		taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
+	}
 	auto entryPoints = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath);
 	auto dirs = fixture.app.taskTypeCatalog.promptSearchPath(projectPath);
 	TaskSettingsDefaults defaultsFor(string agentName)
 	{
 		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
-		return fixture.app.taskSettings.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
+		return fixture.app.taskSettings.resolveTaskSettingsDefaults(settingsType, entryPoints.byName("isolated").prompt_template,
 			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
 			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.runtimeState.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
 	}
@@ -1191,6 +1207,7 @@ unittest
 	settingsType.read_only = true;
 	settingsType.allow_native_subagents = true;
 	settingsType.system_prompt_template = "prompts/settings-role.md";
+	installSettingsType();
 	write(buildPath(defs, settingsType.system_prompt_template), "Fixture role {{ output_file }}");
 
 	auto defaults = defaultsFor("claude");
@@ -1201,6 +1218,7 @@ unittest
 		prompt_template: "Review request: {{task_description}}\n",
 		system_prompt_template: Nullable!string("Fixture role {{ output_file }}")));
 	settingsType.allowed_agents = SetInfo!(string[])(["copilot"], true);
+	installSettingsType();
 	string[] agentErrors;
 	auto projectSnapshot = jsonParse!ProjectTaskTypesListMessage(buildTaskTypesListForProject(
 		projectPath, taskTypes, entryPoints, "create", *config, agentErrors,
@@ -1211,6 +1229,7 @@ unittest
 	assert(isolated[0].settings_defaults["claude"] == defaults);
 	assert(isolated[0].model_classes["claude"] == "large");
 	settingsType.allowed_agents = typeof(settingsType.allowed_agents).init;
+	installSettingsType();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_settings",
 		tid: draftTid)));
@@ -1273,13 +1292,16 @@ unittest
 
 	import cydo.domain.task_types.definition : CreatableTaskDef;
 	settingsType.creatable_tasks = [CreatableTaskDef("delegate", "blank")];
+	installSettingsType();
 	auto constrained = defaultsFor("copilot");
 	assert(!constrained.native_subagents_permitted && !constrained.supports_effort);
 	settingsType.creatable_tasks = null;
+	installSettingsType();
 
 	settingsType.read_only = false;
 	settingsType.allow_native_subagents = false;
 	settingsType.system_prompt_template = "";
+	installSettingsType();
 
 	// Keep replacements for unchanged defaults and drop the first-message replacement when its default changes.
 	draft.correlation_id = "entry-point-draft-nonce";
@@ -1314,7 +1336,12 @@ unittest
 		amendment.overrides.prompt_template =
 			`{% macro show() %}{{ later }}{% endmacro %}{% set later = "later binding" %}{{ show() }} {{ default }}`;
 		settingsType.system_prompt_template = "prompts/settings-role.md";
-		scope (exit) settingsType.system_prompt_template = "";
+		installSettingsType();
+		scope (exit)
+		{
+			settingsType.system_prompt_template = "";
+			installSettingsType();
+		}
 		amendment.overrides.system_prompt_template = "Amended role: {{ default }}";
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(amendment));
 		assert(jsonParse!TaskOverrides(rowFor(amendmentTid).overrides) == amendment.overrides);
@@ -1453,11 +1480,16 @@ unittest
 		assert(after.first_message.text.canFind(description));
 		assert(!after.first_message.text.canFind("Amendment:") && !after.first_message.text.canFind("Review request:"));
 		auto task = tid in fixture.app.tasks;
-		auto type = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName(task.taskType);
+		auto type = copyTaskTypeDefinition(*fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName(task.taskType));
 		auto previousAllowedAgents = type.allowed_agents;
-		scope (exit) type.allowed_agents = previousAllowedAgents;
+		scope (exit)
+		{
+			type.allowed_agents = previousAllowedAgents;
+			fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
+		}
 		type.allowed_agents = SetInfo!(string[])(["test"], true);
-		assert(!resolveTaskAgentPolicy(fixture.app.config, type, task.workspace).allowed.canFind(task.agentName));
+		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, type);
+		assert(!resolveTaskAgentPolicy(fixture.app.config, &type, task.workspace).allowed.canFind(task.agentName));
 
 		fixture.app.clientHub.subscribe(fixture.socket.client, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;
@@ -1589,7 +1621,7 @@ unittest
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
 		));
-		auto previousSuggestions = app.config.suggestions;
+		auto previousSuggestions = app.runtimeState.testConfig.suggestions;
 		scope (exit) app.runtimeState.testConfig.suggestions = previousSuggestions;
 		app.runtimeState.testConfig.suggestions = false;
 		auto tid = app.createTask("create", projectPath, "claude");

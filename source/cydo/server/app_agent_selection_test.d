@@ -119,7 +119,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -865,8 +865,9 @@ YAML");
 	task.firstSubmissionAccepted = false;
 	task.agentName = "claude";
 	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
-	auto blank = app.taskTypeCatalog.getTaskTypesForProject(project).byName("blank");
+	auto blank = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(project).byName("blank"));
 	blank.agent = "{{ missing_agent_variable }}";
+	app.taskTypeCatalog.installTaskTypeForTest(project, blank);
 
 	fixture.socket.sent = null;
 	auto request = WsMessage(type: "set_entry_point", tid: task.tid,
@@ -928,9 +929,10 @@ YAML");
 	auto destination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("no_effort");
 	assert(TaskSessionRunner.resolveTaskModel(task.workspace, task.agentName, app.runtimeState.registeredAgent("copilot"), *destination, task.overrides).effort.length == 0);
 	fixture.socket.sent = null;
-	auto draftDestination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default");
+	auto draftDestination = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default"));
 	auto previousDefault = draftDestination.agent;
 	draftDestination.agent = "copilot";
+	app.taskTypeCatalog.installTaskTypeForTest(project, draftDestination);
 	request.type = "set_draft_selection";
 	request.entry_point = "empty_default";
 	request.correlation_id = "change-draft-type";
@@ -942,6 +944,7 @@ YAML");
 	stored = app.persistence.loadTasks()[0];
 	assert(stored.taskType == "empty_default" && stored.entryPoint == "empty_default" && stored.agentName == "copilot");
 	draftDestination.agent = previousDefault;
+	app.taskTypeCatalog.installTaskTypeForTest(project, draftDestination);
 	auto omitted = jsonParse!WsMessage(`{"type":"set_draft_selection"}`);
 	auto reset = jsonParse!WsMessage(`{"type":"set_draft_selection","selection_overrides":{}}`);
 	auto effort = jsonParse!WsMessage(`{"type":"set_draft_selection","selection_overrides":{"effort":"high"}}`);
@@ -1036,7 +1039,9 @@ YAML");
 	checkSelection(select("no_effort", "copilot"), "copilot", null);
 
 	// The catalog can retarget the saved entry without changing its name.
-	app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort").task_type = "empty_intersection";
+	UserEntryPointDef retargeted = *app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort");
+	retargeted.task_type = "empty_intersection";
+	app.taskTypeCatalog.installEntryPointForTest(project, retargeted);
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
 	checkSelection(select(null, null, effort.selection_overrides), "copilot", null,
 		noticePart: "Reset overrides: Effort", publishes: false);
@@ -1063,7 +1068,8 @@ YAML");
 	checkSelection(select("empty_intersection", "test"), "test", null);
 
 	// Distinct entry templates need carry even when the saved and destination types match.
-	app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort").task_type = "no_effort";
+	retargeted.task_type = "no_effort";
+	app.taskTypeCatalog.installEntryPointForTest(project, retargeted);
 	app.commitTaskSelection(task, "no_effort", "no_effort", "copilot", replacement);
 	checkSelection(select("different_prompt"), "copilot", null, noticePart: "Reset overrides: First message template");
 	assert(task.taskType == "no_effort" && task.overrides.prompt_template.isNull);
@@ -1074,7 +1080,9 @@ YAML");
 	app.runtimeState.testConfig.agents["limited"] = app.runtimeState.testConfig.agents["test"];
 	app.runtimeState.testConfig.agents["limited"].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "limited"], true);
-	app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_intersection").allowed_agents = SetInfo!(string[])(["test", "limited"], true);
+	auto limitedType = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_intersection"));
+	limitedType.allowed_agents = SetInfo!(string[])(["test", "limited"], true);
+	app.taskTypeCatalog.installTaskTypeForTest(project, limitedType);
 	task.overrides.system_prompt_template = "Stored system prompt";
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select(null, "limited"), null, null, "sandbox.allow_privileged_task_overrides", "system_prompt_template");

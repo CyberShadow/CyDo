@@ -21,8 +21,8 @@ struct SystemMessageNormalizerHost
 {
 	string delegate() systemKeyword;
 	string delegate(int tid) projectPathForTask;
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 	string delegate(string templateName, string projectPath) loadTemplateText;
 }
 

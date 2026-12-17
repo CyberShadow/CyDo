@@ -460,7 +460,7 @@ unittest
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData*) => "",
-			taskSystemPromptForMessage: (const TaskData*, TaskTypeDef*, Nullable!string) => "",
+			taskSystemPromptForMessage: (const TaskData*, const(TaskTypeDef)*, Nullable!string) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			systemKeyword: () => app.config.system_keyword,
 			broadcastTaskCreated: (TaskCreatedMessage) {},

@@ -116,7 +116,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -345,15 +345,17 @@ unittest
 	unchanged(WsMessage(type: "set_entry_point", tid: tid, correlation_id: "entry-change", entry_point: "agentic"),
 		"The entry point is fixed once the task has started; change its type instead", null);
 
-	auto destinationType = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath)
-		.byName(request.task_type);
+	auto destinationType = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(task.projectPath)
+		.byName(request.task_type));
 	auto workspaceConfig = &app.runtimeState.testConfig.workspaces[0];
 	destinationType.allowed_agents = SetInfo!(string[])(["test"], true);
+	app.taskTypeCatalog.installTaskTypeForTest(task.projectPath, destinationType);
 	workspaceConfig.allowed_agents = SetInfo!(string[])(["claude"], true);
 	unchanged(request,
 		"task type 'conversation' cannot use agent 'claude' in workspace 'local'; allowed agents: []");
 
 	destinationType.allowed_agents = SetInfo!(string[])(["claude", "test"], true);
+	app.taskTypeCatalog.installTaskTypeForTest(task.projectPath, destinationType);
 	workspaceConfig.allowed_agents = SetInfo!(string[])(["test"], true);
 	unchanged(request,
 		"task type 'conversation' cannot use agent 'claude' in workspace 'local'; allowed agents: [test]");
@@ -479,7 +481,7 @@ unittest // A deferred first submission uses the override after its type and ent
 	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-		workspaces: () => app.config.workspaces,
+		workspaces: () => app.runtimeState.testConfig.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/cydo-prompt-override/{{ tid }}"),
 	));
 	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
@@ -1007,12 +1009,12 @@ unittest
 			getTask: (int lookupTid) => lookupTid in app.tasks,
 			shuttingDown: () => false,
 			taskTypesForProject: (string path) => types,
-			entryPointsForProject: (string path) => cast(UserEntryPointDef[]) null,
+			entryPointsForProject: (string path) => cast(const(UserEntryPointDef)[]) null,
 			persistTaskType: (int taskId, string type) {},
 			emitTaskReload: (int taskId, TaskReloadReason reason) {},
 			promptSearchPath: (string path) => cast(string[]) null,
 			taskDir: (int tid, string workspace, string projectPath) => "",
-			taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* type, Nullable!string source) => "",
+			taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* type, Nullable!string source) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 				string[string] vars, string bodyVar) => "",
 			broadcastTaskUpdate: (int taskId) {},

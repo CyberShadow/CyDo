@@ -118,7 +118,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -562,7 +562,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	}
 
 	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
+		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 	{
 		if (checkWorkspace_ !is null)
 			checkWorkspace_(tid);
@@ -4707,7 +4707,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 				this.reason = reason;
 			}
 
-			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 			{
 				throw new Exception(reason);
 			}
@@ -5424,9 +5424,12 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 	app.persistence.setTaskType(tid, task.taskType);
 	app.persistence.setEntryPoint(tid, task.entryPoint);
 	app.persistence.setAgentName(tid, task.agentName);
-	auto types = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath);
-	types.byName("blank").allowed_agents = SetInfo!(string[])(["pool"], true);
-	types.byName("conversation").allowed_agents = SetInfo!(string[])(["pool"], true);
+	foreach (name; ["blank", "conversation"])
+	{
+		auto type = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(task.projectPath).byName(name));
+		type.allowed_agents = SetInfo!(string[])(["pool"], true);
+		app.taskTypeCatalog.installTaskTypeForTest(task.projectPath, type);
+	}
 
 	if (allocated)
 	{
@@ -5826,7 +5829,7 @@ unittest
 		{
 			this(TaskSessionRunnerHost host) { super(host); }
 
-			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* def, GitMetadataSource gitMetadata)
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, const(TaskTypeDef)* def, GitMetadataSource gitMetadata)
 			{
 				assert(0, "A cancelled Resume must not launch");
 			}

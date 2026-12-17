@@ -74,7 +74,7 @@ import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass, waitUntilAllowed, promptTemplateSource;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
@@ -2906,18 +2906,18 @@ public:
 	}
 
 	TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
+		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef, gitMetadata,
 			LaunchOwnership.task);
 	}
 
-	version (unittest) TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
+	version (unittest) TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent agent, const(TaskTypeDef)* def)
 	{
 		return prepareTaskSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def, inlineGitMetadataSource());
 	}
 
-	version (unittest) TaskSessionLaunch prepareOperationSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
+	version (unittest) TaskSessionLaunch prepareOperationSessionLaunch(int tid, Agent agent, const(TaskTypeDef)* def)
 	{
 		return prepareOperationSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def);
 	}
@@ -2925,7 +2925,7 @@ public:
 	/// Build a current-config launch for a one-shot operation without assigning
 	/// it to TaskData.launch. The operation caller owns sandbox cleanup.
 	TaskSessionLaunch prepareOperationSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef)
+		const(TaskTypeDef)* typeDef)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
 			inlineGitMetadataSource(),
@@ -3024,7 +3024,7 @@ public:
 	}
 
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
-		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
+		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
 		HistoryOperationLaunchContext* destination = null,
 		lazy string prefixTempDir = tempDir(), bool usesModel = true)
 	{
@@ -3059,7 +3059,7 @@ public:
 	}
 
 	private HistoryLaunchPlan planTaskSessionLaunch(const TaskData* td, TaskAgent selected,
-		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace,
+		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace,
 		HistoryOperationLaunchContext* destination, out UnsandboxedCommandExecution verdict,
 		bool historyChild = false, bool usesModel = true)
 	{
@@ -3071,7 +3071,7 @@ public:
 		assert(td.status != TaskStatus.importable || !previewWorkspace.isNull,
 			"Importable driver history requires an explicit preview workspace");
 		auto workspace = previewWorkspace.isNull ? td.workspace : previewWorkspace.get;
-		auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+		auto inherited = typeDef is null ? TaskTypeDef.init : copyTaskTypeDefinition(*typeDef);
 		inherited.name = td.taskType;
 		TaskMountPolicy mount;
 		verdict = UnsandboxedCommandExecution.no;
@@ -4392,7 +4392,7 @@ public:
 		try
 		{
 			auto typeDef = inheritedTaskTypeDef(task);
-			auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+			auto inherited = typeDef is null ? TaskTypeDef.init : copyTaskTypeDefinition(*typeDef);
 			inherited.name = task.taskType;
 			auto types = host_.taskTypeCatalog.getTaskTypesForProject(task.projectPath);
 			auto entries = host_.taskTypeCatalog.getEntryPointsForProject(task.projectPath);
@@ -4980,7 +4980,7 @@ private:
 		return td;
 	}
 
-	private TaskTypeDef* inheritedTaskTypeDef(const TaskData* td)
+	private const(TaskTypeDef)* inheritedTaskTypeDef(const TaskData* td)
 	{
 		return host_.taskTypeCatalog.getTaskTypesForProject(td.projectPath)
 			.byName(td.taskType);
@@ -4990,7 +4990,7 @@ public:
 	TaskTypeDef currentTaskTypeDef(const TaskData* td)
 	{
 		auto inherited = inheritedTaskTypeDef(td);
-		return applyTaskOverrides(inherited is null ? TaskTypeDef.init : *inherited, td.overrides);
+		return applyTaskOverrides(inherited is null ? TaskTypeDef.init : copyTaskTypeDefinition(*inherited), td.overrides);
 	}
 
 
@@ -5050,7 +5050,7 @@ public:
 	bool forkDestinationReadOnly(const TaskData* source)
 	{
 		auto typeDef = inheritedTaskTypeDef(source);
-		auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+		auto inherited = typeDef is null ? TaskTypeDef.init : copyTaskTypeDefinition(*typeDef);
 		// A history fork inherits the source worktree without owning it.
 		validateTaskReadOnly(inherited.read_only, source.overrides.read_only, source.hasWorktree, false);
 		return effectiveReadOnly(inherited, source.overrides);
@@ -5073,7 +5073,7 @@ public:
 
 private:
 	/// A user-owned session has no automatic successor.
-	TaskTypeDef* currentOnYieldDef(const TaskData* td)
+	const(TaskTypeDef)* currentOnYieldDef(const TaskData* td)
 	{
 		if (!td.firstSubmissionAccepted || td.pendingContinuation !is null || td.turns.userOwned)
 			return null;
@@ -8898,7 +8898,7 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 	}
 
 	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef, GitMetadataSource gitMetadata)
+		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;

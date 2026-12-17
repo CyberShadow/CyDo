@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -1120,7 +1120,7 @@ unittest
 		taskAgent: &app.taskAgent,
 	));
 
-	TaskTypeDef* currentTypeDef()
+	const(TaskTypeDef)* currentTypeDef()
 	{
 		return app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("parent");
 	}
@@ -1162,12 +1162,17 @@ unittest
 	{
 		auto types = app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 		auto parent = types.byName("parent");
-		auto destination = types.byName("review");
+		auto destination = copyTaskTypeDefinition(*types.byName("review"));
 		auto destDefs = app.taskTypeCatalog.promptSearchPath(projectPath)[0];
 		mkdirRecurse(buildPath(destDefs, "system_prompts"));
 		write(buildPath(destDefs, "system_prompts", "broken_dest.md"), "{{ missing_dest_var }}");
 		destination.system_prompt_template = "system_prompts/broken_dest.md";
-		scope (exit) destination.system_prompt_template = null;
+		app.taskTypeCatalog.installTaskTypeForTest(projectPath, destination);
+		scope (exit)
+		{
+			destination.system_prompt_template = null;
+			app.taskTypeCatalog.installTaskTypeForTest(projectPath, destination);
+		}
 
 		auto store = Persistence(":memory:", Durability.fast);
 		auto tid = store.createTask();

@@ -119,7 +119,7 @@ struct SessionSteeringHost
 	TaskData* delegate(int tid) getTask;
 	TaskSessionRunner delegate() taskSessionRunner;
 	HistoryEventPipeline delegate() historyPipeline;
-	TaskTypeDef[] delegate(string projectPath) taskTypesForProject;
+	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
 	string delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
 	void delegate(Client ws, Data payload) sendTo;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendWaitCancellation;
@@ -721,7 +721,7 @@ unittest
 			assert(taskFound, "Reminder inspected the session for a missing task");
 			return runner;
 		},
-		taskTypesForProject: delegate TaskTypeDef[](string) {
+		taskTypesForProject: delegate const(TaskTypeDef)[](string) {
 			assert(false, "Skipped reminder started prompt preparation");
 		},
 		buildKnownSystemMessageMeta: delegate string(KnownSystemMessageKind) {

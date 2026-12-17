@@ -44,8 +44,8 @@ struct CydoSessionTools
 }
 
 CydoSessionTools buildCydoSessionTools(
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string typeName,
 	string singletons,
 	RenderedCydoToolsOptions options = RenderedCydoToolsOptions.init,
@@ -63,7 +63,7 @@ CydoSessionTools buildCydoSessionTools(
 	return selectCydoTools(types, entryPoints, typeName, singletons, options);
 }
 
-private CydoSessionTools selectCydoTools(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+private CydoSessionTools selectCydoTools(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
 	string typeName, string singletons, RenderedCydoToolsOptions options)
 {
 	auto creatableTaskTypes = formatCompactCreatableTaskTypeToolSummary(types, typeName);
@@ -107,8 +107,8 @@ private CydoSessionTools selectCydoTools(TaskTypeDef[] types, UserEntryPointDef[
 }
 
 ToolsList buildRenderedCydoToolsList(
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string typeName,
 	string singletons,
 	RenderedCydoToolsOptions options = RenderedCydoToolsOptions.init,
@@ -140,8 +140,8 @@ ToolDescriptionViolation[] checkToolDescriptionViolations(
 }
 
 ToolDescriptionViolation[] checkRenderedCydoToolDescriptionViolations(
-	TaskTypeDef[] types,
-	UserEntryPointDef[] entryPoints,
+	const(TaskTypeDef)[] types,
+	const(UserEntryPointDef)[] entryPoints,
 	string typeName,
 	string singletons,
 	size_t maxChars = mcpToolDescriptionMaxChars,

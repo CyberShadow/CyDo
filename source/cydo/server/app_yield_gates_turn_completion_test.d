@@ -119,7 +119,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, PromptTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, PromptTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -300,8 +300,9 @@ unittest
 	assert(rows.length == 1 && rows[0].tid == caller, "A broken startup prompt must not create a singleton row");
 	{
 		import configy.attributes : SetInfo;
-		auto worker = app.taskTypeCatalog.getTaskTypesForProject(project).byName("worker");
+		auto worker = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(project).byName("worker"));
 		worker.allowed_agents = SetInfo!(string[])(["test"], true);
+		app.taskTypeCatalog.installTaskTypeForTest(project, worker);
 		results = null;
 		app.workflowTools.dispatchTool("Request", caller.to!string, "disallowed-singleton",
 			JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
@@ -311,6 +312,7 @@ unittest
 		assert(results[0].text.canFind("resolved to 'claude'") && results[0].text.canFind("[test]"));
 		assert(app.persistence.loadTasks().length == 1);
 		worker.allowed_agents = typeof(worker.allowed_agents).init;
+		app.taskTypeCatalog.installTaskTypeForTest(project, worker);
 	}
 	remove(buildPath(overrideDefs, startupPrompt));
 	results = null;

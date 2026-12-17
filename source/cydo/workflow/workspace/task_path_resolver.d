@@ -17,7 +17,7 @@ struct TaskPathResolverHost
 	TaskData* delegate(int tid) getTask;
 	const(WorkspaceConfig)[] delegate() workspaces;
 	PromptTemplate delegate() taskDirTemplate;
-	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
+	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 }
 
 class TaskPathResolver

@@ -22,7 +22,7 @@ import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
 package(cydo):
 
-string createWorktreeUnavailableReason(const TaskData* td, TaskTypeDef[] types)
+string createWorktreeUnavailableReason(const TaskData* td, const(TaskTypeDef)[] types)
 {
 	if (td.parentTid > 0)
 		return "CreateWorktree is only available to top-level tasks";

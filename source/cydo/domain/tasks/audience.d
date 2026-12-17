@@ -24,7 +24,7 @@ inout(SingletonDef)* singletonOf(ref const TaskData td, inout SingletonDef[] sin
 /// With task types, entry points and singletons unchanged, a task's audience
 /// is fixed for its lifetime. See docs/assumptions.md.
 TaskAudience taskAudience(const(TaskData)* td, scope const(TaskData)* delegate(int) lookup,
-	TaskTypeDef[] types, UserEntryPointDef[] entryPoints, SingletonDef[] singletons)
+	const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints, const(SingletonDef)[] singletons)
 {
 	auto origin = td;
 	while (!origin.resource.isVirtual && isHistoryCopyRelation(origin.relationType))
