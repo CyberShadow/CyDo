@@ -101,7 +101,7 @@ import {
   string,
   text,
 } from "../lib/inputFields";
-import { shellOutputView } from "../lib/shellOutput";
+import { shellOutputView, type ShellOutputView } from "../lib/shellOutput";
 import { useShellSemantic } from "../lib/shellSemantic";
 import { splitOutputRows } from "../lib/outputPlan";
 import type { SourceNode } from "../lib/sourceTree";
@@ -134,23 +134,25 @@ import { useSourceTree } from "../useSourceTree";
  *
  * Default Visibility Principles
  *
- * 1. Reclassification first. Treat the *classified* operation, not the raw
- *    tool name. Codex commandActions and our shell-semantic parser can
- *    downgrade a generic shell call into a file read/write/diff; the rules
- *    below apply to the classified kind.
+ * Each toolViews entry declares a result kind directly or computes it from
+ * the call's input and result. An unknown kind starts collapsed on success.
  *
- * 2. Errors are always visible. Any "hide" rule below is conditional on
- *    success. Failed tool calls (result.isError) show their output regardless
- *    of category.
+ * 1. Reclassification first. The shell-semantic parser classifies semantic
+ *    reads and diffs as local reads, writes as confirmations, and output
+ *    plans as commands. Read-only Codex command execution actions also
+ *    classify as local reads.
  *
- * 3. Output visibility on success:
- *    - Mutations (file edit/write, patch apply, semantic-shell write,
- *      status-update tools): hidden — output is just a confirmation.
- *    - Local reads (file reads, listings via Glob/Grep, semantic-shell
- *      read/diff): hidden — user can re-derive from the local source.
- *    - Remote/novel content (WebSearch, WebFetch): visible — content can't
- *      be locally re-derived.
- *    - Commands (shell stdout/stderr) and sub-agent results: visible.
+ * 2. Errors are always visible by default. The result kind governs success.
+ *
+ * 3. Output visibility on success, by ResultKind:
+ *    - confirmation: hidden. The output confirms the action or repeats
+ *      harness boilerplate.
+ *    - local-read: hidden. The user can re-derive it from the local source.
+ *    - folded: hidden. The input view already shows it (principle 5).
+ *    - remote: visible. The content comes from a remote source.
+ *    - command: visible. The result contains process output.
+ *    - agent: visible. The result contains a message from another agent.
+ *    - query: visible. The result contains state or answers.
  *
  * 4. Input visibility: visible by default, collapsed when the meaningful
  *    args are already surfaced in the subtitle/header so re-displaying them
@@ -1281,6 +1283,32 @@ type ToolInputView = (
   filePaths?: string[];
 } | null;
 
+type ResultKind =
+  | "confirmation"
+  | "local-read"
+  | "folded"
+  | "remote"
+  | "command"
+  | "agent"
+  | "query";
+
+type ResultKindOf = (call: {
+  input: Record<string, unknown>;
+  result: ToolResult;
+}) => ResultKind | undefined;
+
+type ToolView = { input?: ToolInputView; result: ResultKind | ResultKindOf };
+
+const resultKindVisible: Readonly<Record<ResultKind, boolean>> = {
+  confirmation: false,
+  "local-read": false,
+  folded: false,
+  remote: true,
+  command: true,
+  agent: true,
+  query: true,
+};
+
 function subtitleText(value: ComponentChildren) {
   return <span class="tool-subtitle">{value}</span>;
 }
@@ -2232,80 +2260,122 @@ const agyDefineSubagentView: ToolInputView = (fields) => {
   };
 };
 
-export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
-  "agy/run_command": agyRunCommandView,
-  "agy/read_file": agyReadFileView,
-  "agy/write_file": agyWriteFileView,
-  "agy/edit_file": agyEditFileView,
-  "agy/search_web": textSubtitle("query"),
-  "agy/update_steps": agyUpdateStepsView,
-  "agy/ask_question": agyAskQuestionView,
-  "agy/invoke_subagent": agyInvokeSubagentView,
-  "agy/send_message": agySendMessageView,
-  "agy/manage_task": agyManageTaskView,
-  "agy/manage_subagents": agyManageSubagentsView,
-  "agy/schedule": agyScheduleView,
-  "agy/generate_image": agyGenerateImageView,
-  "agy/define_subagent": agyDefineSubagentView,
-  "codex/fileChange": fileChangeView,
-  "codex/apply_patch": applyPatchView,
-  "codex/exec": execView,
-  "codex/wait": codexWaitView,
-  "codex/subAgentActivity": codexSubAgentActivityView,
-  "codex/spawnAgent": codexCollaborationView,
-  "codex/sendInput": codexCollaborationView,
-  "codex/resumeAgent": codexCollaborationView,
-  "codex/closeAgent": codexCollaborationView,
-  "codex/webSearch": textSubtitle("query"),
-  "codex/commandExecution": shellView(),
-  "codex/local_shell_call": shellView(),
-  "codex/exec_command": shellView(),
-  "claude/Edit": editView,
-  "claude/Write": writeView("file_path"),
-  "claude/TodoWrite": todoView,
-  [nativeAskQuestionKey]: askQuestionView,
-  "claude/ExitPlanMode": markdownView("plan"),
-  "claude/Task": taskPromptView("subagent_type", "agent_type"),
-  "claude/Agent": taskPromptView("agent_type", "agentType", true),
-  "claude/WebSearch": textSubtitle("query"),
-  "claude/WebFetch": webFetchView,
-  "claude/Bash": shellView("bash"),
-  "claude/Read": readView("file_path"),
-  "claude/Glob": fileSearchView(),
-  "claude/Grep": fileSearchView(),
-  "claude/SendMessage": sendMessageView,
-  "claude/Skill": skillView,
-  "claude/TaskCreate": taskCreateView,
-  "claude/TaskUpdate": taskUpdateView,
-  "claude/TaskOutput": taskOutputView,
-  "claude/TaskStop": taskStopView,
-  "claude/TaskGet": taskGetView,
-  "claude/TaskList": taskListView,
-  "claude/TeamCreate": textSubtitle("team_name"),
-  "claude/EnterWorktree": textSubtitle("name"),
-  "copilot/task": taskPromptView("subagent_type", "agent_type"),
-  "copilot/bash": shellView(),
-  "copilot/view": copilotView,
-  "copilot/glob": fileSearchView(),
-  "copilot/grep": fileSearchView(),
-  "copilot/report_intent": textSubtitle("intent"),
-  "pi/bash": shellView(),
-  "pi/read": readView("path"),
-  "pi/write": writeView("path"),
-  "pi/edit": piEditView,
-  "pi/grep": fileSearchView(),
-  "pi/find": fileSearchView(),
-  "pi/ls": fileSearchView(true),
-  "cydo:Bash": shellView(),
-  "cydo:UnsandboxedCommand": shellView("unsandboxed"),
-  [cydoAskQuestionKey]: askQuestionView,
-  "cydo:CreateTask": createTaskView,
-  "cydo:Ask": markdownView("message"),
-  "cydo:Answer": markdownView("message"),
-  "cydo:Request": markdownView("message", "to"),
-  "cydo:Task": taskSpecsView,
-  "cydo:Handoff": markdownView("prompt", "continuation"),
-  "cydo:SwitchMode": textSubtitle("continuation"),
+export const toolViews: Readonly<Record<string, ToolView>> = {
+  "agy/run_command": { input: agyRunCommandView, result: "command" },
+  "agy/read_file": { input: agyReadFileView, result: "local-read" },
+  "agy/write_file": { input: agyWriteFileView, result: "confirmation" },
+  "agy/edit_file": { input: agyEditFileView, result: "confirmation" },
+  "agy/search_web": { input: textSubtitle("query"), result: "remote" },
+  "agy/update_steps": { input: agyUpdateStepsView, result: "confirmation" },
+  "agy/ask_question": { input: agyAskQuestionView, result: "confirmation" },
+  "agy/invoke_subagent": { input: agyInvokeSubagentView, result: "agent" },
+  "agy/send_message": { input: agySendMessageView, result: "confirmation" },
+  "agy/manage_task": { input: agyManageTaskView, result: "confirmation" },
+  "agy/manage_subagents": {
+    input: agyManageSubagentsView,
+    result: "confirmation",
+  },
+  "agy/schedule": { input: agyScheduleView, result: "confirmation" },
+  "agy/generate_image": { input: agyGenerateImageView, result: "remote" },
+  "agy/define_subagent": {
+    input: agyDefineSubagentView,
+    result: "confirmation",
+  },
+  "codex/fileChange": { input: fileChangeView, result: "confirmation" },
+  "codex/apply_patch": { input: applyPatchView, result: "confirmation" },
+  "codex/exec": { input: execView, result: "command" },
+  "codex/wait": { input: codexWaitView, result: "command" },
+  "codex/subAgentActivity": {
+    input: codexSubAgentActivityView,
+    result: "confirmation",
+  },
+  "codex/spawnAgent": { input: codexCollaborationView, result: "confirmation" },
+  "codex/sendInput": { input: codexCollaborationView, result: "confirmation" },
+  "codex/resumeAgent": {
+    input: codexCollaborationView,
+    result: "confirmation",
+  },
+  "codex/closeAgent": { input: codexCollaborationView, result: "confirmation" },
+  "codex/webSearch": { input: textSubtitle("query"), result: "remote" },
+  "codex/commandExecution": { input: shellView(), result: "command" },
+  "codex/local_shell_call": { input: shellView(), result: "command" },
+  "codex/exec_command": { input: shellView(), result: "command" },
+  "claude/Edit": { input: editView, result: "confirmation" },
+  "claude/Write": { input: writeView("file_path"), result: "confirmation" },
+  "claude/TodoWrite": { input: todoView, result: "confirmation" },
+  [nativeAskQuestionKey]: { input: askQuestionView, result: "folded" },
+  "claude/ExitPlanMode": {
+    input: markdownView("plan"),
+    result: "confirmation",
+  },
+  "claude/Task": {
+    input: taskPromptView("subagent_type", "agent_type"),
+    result: "agent",
+  },
+  "claude/Agent": {
+    input: taskPromptView("agent_type", "agentType", true),
+    result: "agent",
+  },
+  "claude/WebSearch": { input: textSubtitle("query"), result: "remote" },
+  "claude/WebFetch": { input: webFetchView, result: "remote" },
+  "claude/Bash": { input: shellView("bash"), result: "command" },
+  "claude/Read": { input: readView("file_path"), result: "local-read" },
+  "claude/Glob": { input: fileSearchView(), result: "local-read" },
+  "claude/Grep": { input: fileSearchView(), result: "local-read" },
+  "claude/SendMessage": { input: sendMessageView, result: "confirmation" },
+  "claude/Skill": { input: skillView, result: "confirmation" },
+  "claude/TaskCreate": { input: taskCreateView, result: "confirmation" },
+  "claude/TaskUpdate": { input: taskUpdateView, result: "confirmation" },
+  "claude/TaskOutput": { input: taskOutputView, result: "command" },
+  "claude/TaskStop": { input: taskStopView, result: "confirmation" },
+  "claude/TaskGet": { input: taskGetView, result: "query" },
+  "claude/TaskList": { input: taskListView, result: "query" },
+  "claude/TeamCreate": {
+    input: textSubtitle("team_name"),
+    result: "confirmation",
+  },
+  "claude/EnterWorktree": {
+    input: textSubtitle("name"),
+    result: "confirmation",
+  },
+  "copilot/task": {
+    input: taskPromptView("subagent_type", "agent_type"),
+    result: "agent",
+  },
+  "copilot/bash": { input: shellView(), result: "command" },
+  "copilot/view": { input: copilotView, result: "local-read" },
+  "copilot/glob": { input: fileSearchView(), result: "local-read" },
+  "copilot/grep": { input: fileSearchView(), result: "local-read" },
+  "copilot/report_intent": {
+    input: textSubtitle("intent"),
+    result: "confirmation",
+  },
+  "pi/bash": { input: shellView(), result: "command" },
+  "pi/read": { input: readView("path"), result: "local-read" },
+  "pi/write": { input: writeView("path"), result: "confirmation" },
+  "pi/edit": { input: piEditView, result: "confirmation" },
+  "pi/grep": { input: fileSearchView(), result: "local-read" },
+  "pi/find": { input: fileSearchView(), result: "local-read" },
+  "pi/ls": { input: fileSearchView(true), result: "local-read" },
+  "cydo:Bash": { input: shellView(), result: "command" },
+  "cydo:UnsandboxedCommand": {
+    input: shellView("unsandboxed"),
+    result: "command",
+  },
+  [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
+  "cydo:CreateTask": { input: createTaskView, result: "confirmation" },
+  "cydo:Ask": { input: markdownView("message"), result: "agent" },
+  "cydo:Answer": { input: markdownView("message"), result: "agent" },
+  "cydo:Request": { input: markdownView("message", "to"), result: "agent" },
+  "cydo:Task": { input: taskSpecsView, result: "agent" },
+  "cydo:Handoff": {
+    input: markdownView("prompt", "continuation"),
+    result: "confirmation",
+  },
+  "cydo:SwitchMode": {
+    input: textSubtitle("continuation"),
+    result: "confirmation",
+  },
 };
 
 export function toolInputView(
@@ -2321,9 +2391,7 @@ export function toolInputView(
 } {
   const key = qualifiedToolKey(name, toolServer, driver);
   const fields = new InputFields(input);
-  const decoded = Object.hasOwn(toolInputViews, key)
-    ? toolInputViews[key]!(fields, ctx, input)
-    : null;
+  const decoded = toolViews[key]?.input?.(fields, ctx, input);
   if (!decoded) return { subtitle: null, body: formatGenericInput(input) };
   return {
     subtitle: decoded.subtitle ?? null,
@@ -2688,36 +2756,6 @@ const defaultExpandedTools = new Set([
   "agy/schedule",
   "agy/generate_image",
 ]);
-const defaultExpandedResults = new Set([
-  "claude/Bash",
-  "copilot/bash",
-  "pi/bash",
-  "agy/run_command",
-  "cydo:UnsandboxedCommand",
-  "cydo:Bash", // Copilot calls CyDo's cydo-Bash MCP tool, which arrives as name="Bash", toolServer="cydo"
-  "codex/commandExecution",
-  "codex/local_shell_call",
-  "codex/exec_command",
-  "codex/exec",
-  "codex/wait",
-  "claude/Task",
-  "claude/Agent",
-  "cydo:Task",
-  "copilot/task",
-  "cydo:Ask",
-  "cydo:Answer",
-  "cydo:Request",
-  "claude/WebSearch",
-  "codex/webSearch",
-  "agy/search_web",
-  "agy/invoke_subagent",
-  "agy/generate_image",
-  "claude/WebFetch",
-  "claude/TaskOutput",
-  "claude/TaskGet",
-  "claude/TaskList",
-]);
-
 function hasReadOnlyCommandActions(result?: ToolResult): boolean {
   const toolResult =
     result?.toolResult != null && typeof result.toolResult === "object"
@@ -2748,19 +2786,32 @@ function defaultInputExpanded(
     : defaultExpandedTools.has(qKey);
 }
 
-function defaultResultExpanded(
-  name: string,
-  toolServer: string | undefined,
-  driver: string | undefined,
-  result?: ToolResult,
-): boolean {
-  if (result?.isError) return true;
-  if (
-    toolIs(name, driver, toolServer, "codex/commandExecution") &&
-    hasReadOnlyCommandActions(result)
-  )
-    return false;
-  return defaultExpandedResults.has(qualifiedToolKey(name, toolServer, driver));
+export function resolveResultKind(
+  view: ToolView | undefined,
+  input: Record<string, unknown>,
+  result: ToolResult | undefined,
+): ResultKind | undefined {
+  const declared = view?.result;
+  return typeof declared === "function"
+    ? result && declared({ input, result })
+    : declared;
+}
+
+export function operationResultKind(
+  declared: ResultKind | undefined,
+  shell: { output?: ShellOutputView["kind"]; write: boolean } | null,
+  backgroundNotice: boolean,
+  result: ToolResult | undefined,
+  qKey: string,
+): ResultKind | undefined {
+  if (backgroundNotice) return declared;
+  if (shell?.output === "plan") return "command";
+  if (shell?.output === "git-object" || shell?.output === "diff")
+    return "local-read";
+  if (shell?.write) return "confirmation";
+  if (qKey === "codex/commandExecution" && hasReadOnlyCommandActions(result))
+    return "local-read";
+  return declared;
 }
 
 const askToolNames = new Set([nativeAskQuestionKey, cydoAskQuestionKey]);
@@ -3293,21 +3344,17 @@ export const ToolCall = memo(
       !shouldRenderSemanticOutput
         ? (extractShellOutput(name, toolServer, driver, result) ?? resultText)
         : null;
-    const semanticResultDefault = bashBackgroundNotice
-      ? null
-      : view?.kind === "plan"
-        ? true
-        : view?.kind === "git-object" ||
-            view?.kind === "diff" ||
-            semantic?.kind === "write"
-          ? false
-          : null;
+    const kind = operationResultKind(
+      resolveResultKind(toolViews[qKey], input, result),
+      semantic && { output: view?.kind, write: semantic.kind === "write" },
+      !!bashBackgroundNotice,
+      result,
+      qKey,
+    );
     const resultOpen =
       resultOpenOverride ??
-      (semanticResultDefault === true || !result?.isError
-        ? semanticResultDefault
-        : null) ??
-      defaultResultExpanded(name, toolServer, driver, result);
+      (result?.isError === true ||
+        (kind !== undefined && resultKindVisible[kind]));
     const taskOutputElement = useTaskOutputResult
       ? formatTaskOutputResult(result.toolResult as Record<string, unknown>)
       : null;

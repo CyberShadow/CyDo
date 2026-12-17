@@ -57,8 +57,10 @@ import {
   ToolCall,
   callTargetTid,
   formatCydoTaskResultItem,
+  operationResultKind,
+  resolveResultKind,
   toolInputView,
-  toolInputViews,
+  toolViews,
 } from "./ToolCall";
 
 beforeAll(() => {
@@ -403,6 +405,259 @@ function inputObject(
   );
 }
 
+describe("default visibility", () => {
+  const expectedResultVisible: Record<string, boolean> = {
+    "agy/ask_question": false,
+    "agy/define_subagent": false,
+    "agy/edit_file": false,
+    "agy/generate_image": true,
+    "agy/invoke_subagent": true,
+    "agy/manage_subagents": false,
+    "agy/manage_task": false,
+    "agy/read_file": false,
+    "agy/run_command": true,
+    "agy/schedule": false,
+    "agy/search_web": true,
+    "agy/send_message": false,
+    "agy/update_steps": false,
+    "agy/write_file": false,
+    "claude/Agent": true,
+    "claude/AskUserQuestion": false,
+    "claude/Bash": true,
+    "claude/Edit": false,
+    "claude/EnterWorktree": false,
+    "claude/ExitPlanMode": false,
+    "claude/Glob": false,
+    "claude/Grep": false,
+    "claude/Read": false,
+    "claude/SendMessage": false,
+    "claude/Skill": false,
+    "claude/Task": true,
+    "claude/TaskCreate": false,
+    "claude/TaskGet": true,
+    "claude/TaskList": true,
+    "claude/TaskOutput": true,
+    "claude/TaskStop": false,
+    "claude/TaskUpdate": false,
+    "claude/TeamCreate": false,
+    "claude/TodoWrite": false,
+    "claude/WebFetch": true,
+    "claude/WebSearch": true,
+    "claude/Write": false,
+    "codex/apply_patch": false,
+    "codex/closeAgent": false,
+    "codex/commandExecution": true,
+    "codex/exec": true,
+    "codex/exec_command": true,
+    "codex/fileChange": false,
+    "codex/local_shell_call": true,
+    "codex/resumeAgent": false,
+    "codex/sendInput": false,
+    "codex/spawnAgent": false,
+    "codex/subAgentActivity": false,
+    "codex/wait": true,
+    "codex/webSearch": true,
+    "copilot/bash": true,
+    "copilot/glob": false,
+    "copilot/grep": false,
+    "copilot/report_intent": false,
+    "copilot/task": true,
+    "copilot/view": false,
+    "cydo:Answer": true,
+    "cydo:Ask": true,
+    "cydo:AskUserQuestion": false,
+    "cydo:Bash": true,
+    "cydo:CreateTask": false,
+    "cydo:Handoff": false,
+    "cydo:Request": true,
+    "cydo:SwitchMode": false,
+    "cydo:Task": true,
+    "cydo:UnsandboxedCommand": true,
+    "pi/bash": true,
+    "pi/edit": false,
+    "pi/find": false,
+    "pi/grep": false,
+    "pi/ls": false,
+    "pi/read": false,
+    "pi/write": false,
+  };
+
+  function resultIsVisible(
+    fixture: ToolInputFixture,
+    result = makeResult({}, "ok"),
+  ): boolean {
+    const { name, driver, toolServer, sample } = fixture;
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, { name, driver, toolServer, input: sample, result }),
+      ),
+    );
+    expect(root.querySelector(".tool-result-header")).not.toBeNull();
+    return root.querySelector(".tool-result-container") !== null;
+  }
+
+  it("specifies the result default for every registered tool", () => {
+    expect(Object.keys(expectedResultVisible).sort()).toEqual(
+      Object.keys(toolViews).sort(),
+    );
+  });
+
+  it.each(Object.entries(expectedResultVisible))(
+    "%s shows its successful result by default: %s",
+    (key, visible) => {
+      expect(resultIsVisible(toolInputFixtures[key]!)).toBe(visible);
+    },
+  );
+
+  // C8 changes the default for unregistered tools.
+  it.each([
+    { name: "search_fetch", toolServer: "kagi", sample: { query: "x" } },
+    { name: "Unregistered", driver: "claude", sample: {} },
+  ])("$name starts with its unregistered result collapsed", (fixture) => {
+    expect(resultIsVisible(fixture)).toBe(false);
+  });
+
+  it("opens a failed result even when success is collapsed", () => {
+    expect(
+      resultIsVisible(
+        toolInputFixtures["claude/Read"]!,
+        makeResult({ isError: true }, "read failed"),
+      ),
+    ).toBe(true);
+  });
+
+  const readOnly = makeResult({
+    toolResult: {
+      commandActions: [
+        { type: "read" },
+        { type: "listFiles" },
+        { type: "search" },
+      ],
+    },
+  });
+  const mixed = makeResult({
+    toolResult: { commandActions: [{ type: "read" }, { type: "unknown" }] },
+  });
+
+  // Exercise an input-dependent declaration before C8 adds production ones.
+  const view: NonNullable<Parameters<typeof resolveResultKind>[0]> = {
+    result: ({ input }) => (input.query === true ? "query" : undefined),
+  };
+  const declared = resolveResultKind(view, { query: true }, readOnly);
+
+  it.each<{
+    label: string;
+    args: Parameters<typeof operationResultKind>;
+    expected: ReturnType<typeof operationResultKind>;
+  }>([
+    {
+      label: "ordinary result",
+      args: ["remote", null, false, undefined, "claude/WebSearch"],
+      expected: "remote",
+    },
+    {
+      label: "background notice",
+      args: [
+        "command",
+        { output: "diff", write: true },
+        true,
+        undefined,
+        "claude/Bash",
+      ],
+      expected: "command",
+    },
+    {
+      label: "semantic plan wins over read-only actions",
+      args: [
+        "confirmation",
+        { output: "plan", write: false },
+        false,
+        readOnly,
+        "codex/commandExecution",
+      ],
+      expected: "command",
+    },
+    {
+      label: "semantic Git object",
+      args: [
+        "command",
+        { output: "git-object", write: false },
+        false,
+        undefined,
+        "claude/Bash",
+      ],
+      expected: "local-read",
+    },
+    {
+      label: "semantic diff",
+      args: [
+        "command",
+        { output: "diff", write: false },
+        false,
+        undefined,
+        "claude/Bash",
+      ],
+      expected: "local-read",
+    },
+    {
+      label: "semantic write",
+      args: ["command", { write: true }, false, undefined, "claude/Bash"],
+      expected: "confirmation",
+    },
+    {
+      label: "Codex read-only actions",
+      args: ["command", null, false, readOnly, "codex/commandExecution"],
+      expected: "local-read",
+    },
+    {
+      label: "mixed actions",
+      args: ["command", null, false, mixed, "codex/commandExecution"],
+      expected: "command",
+    },
+    // C8 removes the Codex-specific gate.
+    {
+      label: "read-only actions outside Codex command execution",
+      args: ["command", null, false, readOnly, "claude/Bash"],
+      expected: "command",
+    },
+    {
+      label: "function kind without reclassification",
+      args: [declared, null, false, undefined, "codex/commandExecution"],
+      expected: "query",
+    },
+    {
+      label: "function kind with reclassification",
+      args: [declared, null, false, readOnly, "codex/commandExecution"],
+      expected: "local-read",
+    },
+    {
+      label: "unknown tool",
+      args: [
+        resolveResultKind(undefined, {}, readOnly),
+        null,
+        false,
+        undefined,
+        "claude/Unregistered",
+      ],
+      expected: undefined,
+    },
+    {
+      label: "undecodable function kind",
+      args: [
+        resolveResultKind(view, {}, readOnly),
+        null,
+        false,
+        undefined,
+        "codex/commandExecution",
+      ],
+      expected: undefined,
+    },
+  ])("classifies $label", ({ args, expected }) => {
+    expect(operationResultKind(...args)).toBe(expected);
+  });
+});
+
 describe("tool input views", () => {
   const roots = ownedRoots();
 
@@ -448,7 +703,7 @@ describe("tool input views", () => {
 
   it("has a fixture for every registered view", () => {
     expect(Object.keys(toolInputFixtures).sort()).toEqual(
-      Object.keys(toolInputViews).sort(),
+      Object.keys(toolViews).sort(),
     );
   });
 
