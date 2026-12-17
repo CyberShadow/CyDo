@@ -1,0 +1,23 @@
+--- a/runtime/phobos/std/typecons.d
++++ b/runtime/phobos/std/typecons.d
+@@ -3838,3 +3838,4 @@
+      */
+-    string toString()
++    // Analyze formatting only when this overload is selected.
++    string toString()()
+     {
+@@ -3843,3 +3844,3 @@
+         auto spec = singleSpec("%s");
+-        toString(app, spec);
++        this.toString(app, spec);
+         return app.data;
+@@ -3848,3 +3849,3 @@
+     /// ditto
+-    string toString() const
++    string toString()() const
+     {
+@@ -3853,3 +3854,3 @@
+         auto spec = singleSpec("%s");
+-        toString(app, spec);
++        this.toString(app, spec);
+         return app.data;

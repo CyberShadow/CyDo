@@ -96,7 +96,8 @@
           # is allocated, Socket.close skips an invalid handle (finalizers called
           # close(-1)), the GC suspend handler preserves errno, failed spawns are
           # reaped, and Linux/glibc std.process uses a posix_spawn fast path with
-          # Config.newSession. The source itself is patched because static-musl.nix
+          # Config.newSession. Defer unused Nullable formatting overloads.
+          # The source itself is patched because static-musl.nix
           # reads ldc.src. --fuzz=0 makes a nixpkgs LDC bump fail loudly: refresh
           # or drop each patch then (drop it once the bundled LDC contains the fix).
           ldc = prev.ldc.overrideAttrs (old: {
@@ -112,6 +113,7 @@
                 ./nix/ldc-patches/0006-std.process-resolve-glibc-closefrom-once-in-the-pare.patch
                 ./nix/ldc-patches/0007-Fix-9663-std.process-use-posix_spawn-on-Linux-with-g.patch
                 ./nix/ldc-patches/0008-std.process-add-Config.newSession.patch
+                ./nix/ldc-patches/0009-std.typecons-defer-Nullable-string-formatting.patch
               ];
               patchFlags = [ "-p1" "--fuzz=0" ];
             };
