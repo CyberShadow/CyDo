@@ -2800,10 +2800,6 @@ button.task-bar-title {
   text-overflow: ellipsis;
 }
 
-.input-textarea-blocked::placeholder {
-  white-space: normal;
-}
-
 .input-textarea:placeholder-shown {
   text-overflow: ellipsis;
 }

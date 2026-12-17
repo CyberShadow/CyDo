@@ -9,7 +9,6 @@ import {
   appendRecoveredDraft,
   applyTaskControl,
   reduceUnconfirmedUserMessage,
-  insertOptimisticUserInput,
 } from "./taskFrames";
 import { makeTaskState, type TaskState } from "./types";
 import type { ItemStartedEvent } from "./protocol";
@@ -51,39 +50,6 @@ const confirm = (
 };
 const reload = (task: TaskState) =>
   applyTaskControl(task, { type: "task_reload", tid: 1, reason: "exit" });
-
-it.each(["codex", "copilot"])(
-  "a wider %s replay cannot settle a held repeat by text",
-  (driver) => {
-    const recent = prompt("recent", "A different recent prompt");
-    const task = confirm({ ...makeTaskState(1), driver }, 5, [recent]);
-    const nonce = "browser-pending";
-    const withPending = insertOptimisticUserInput(task, {
-      id: "local",
-      nonce,
-      content: [{ type: "text", text }],
-    });
-    const held = withPending.messages.at(-1)!;
-    const replayed = confirm(reload(withPending), 0, [prompt("older"), recent]);
-    expect(replayed.messages).toContain(held);
-    expect(replayed.recoveredDrafts).toEqual([]);
-    const echo = { ...prompt("saved"), browser_nonce: nonce };
-    const recorded = reduceUnconfirmedUserMessage(
-      replayed,
-      prompt("receipt"),
-      nonce,
-      undefined,
-      false,
-      2,
-      undefined,
-      null,
-    );
-    const settled = reduceTaskEvent(recorded, echo, 3, undefined, { base: 2 });
-    const matching = settled.messages.filter((row) => row.nonce === nonce);
-    expect(matching).toMatchObject([{ uuid: "saved" }]);
-    expect(matching[0]?.id).not.toBe(held.id);
-  },
-);
 
 it.each(["claude", "codex"])(
   "settles a %s echo by identity at the boundary with zero overlap",

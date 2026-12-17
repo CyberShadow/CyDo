@@ -41,4 +41,37 @@ test.describe("image paste", () => {
       await expect(preview).not.toBeVisible();
     },
   );
+
+  // Claude and Pi can accept the image before the test removes it.
+  test(
+    "remove image from preview before sending",
+    { tag: ["@claude-only", "@pi-only"] },
+    async ({ page, agentType }) => {
+      await enterSession(page);
+
+      const input = page.locator(".input-textarea:visible").first();
+      await expect(input).toBeEnabled();
+
+      // Paste an image
+      await input.focus();
+      await pasteImage(page, TINY_PNG_BASE64);
+
+      // Verify preview appears
+      await expect(page.locator(".image-preview img")).toBeVisible();
+
+      // Click remove button
+      await page.locator(".image-preview-remove").click();
+
+      // Verify preview is gone
+      await expect(page.locator(".image-preview img")).not.toBeVisible();
+
+      // Send text-only message to confirm normal flow still works
+      await input.fill('reply with "text only works"');
+      await page.locator(".btn-send:visible").first().click();
+
+      await expect(assistantText(page, "text only works")).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+    },
+  );
 });

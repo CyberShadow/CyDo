@@ -348,6 +348,8 @@ const SidebarItem = memo(function SidebarItem({
           class="task-type-icon spinner"
           title={taskType && `${taskType} — archiving`}
         />
+      ) : statusClass === "starting" ? (
+        <span class="task-type-icon spinner" title="Starting…" />
       ) : hasPendingQuestion ? (
         <span
           class="task-type-icon task-type-icon-question asking"

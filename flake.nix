@@ -474,7 +474,9 @@
       e2eSpecInputs = {
         "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
-        "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
+        "harness-ui/outbox.spec.ts" = [ "lib/blocked-command.ts" "lib/outbox-requests.ts" ];
+        "ui/optimistic-message.spec.ts" = [ "lib/outbox-requests.ts" ];
+        "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" "lib/outbox-requests.ts" ];
         "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
         "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
         "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
@@ -487,7 +489,6 @@
         "ui/shell-parser-assets.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
         "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
         "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
-        "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
         "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
         "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
         "ui/wait-until.spec.ts" = [ "lib/wait-until.ts" ];
@@ -2418,6 +2419,7 @@
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/ask-user-question-vectors.json
                 ./web/src/testing/ask-identity-vectors.json
+                ./web/src/testing/composer-whitespace.json
                 ./web/src/testing/ask-comment-vectors.json
                 ./web/src/testing/user-reference-streams.json
                 ./web/src/testing/window-reference-streams.json

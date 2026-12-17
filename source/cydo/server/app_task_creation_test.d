@@ -703,7 +703,7 @@ unittest
 	// A failed, promoted task remains a valid draft target. This is what lets
 	// browser recovery persist its retained editor text before a retry/reload.
 	fixture.app.draftSync.setDraft(fixture.socket, WsMessage(type: "set_draft",
-		tid: rejectedTid,
+		tid: rejectedTid, base_rev: Nullable!long(rejected.draftRev),
 		content: JSONFragment(toJson("rejected direct first message"))));
 	assert(rejected.draft == "rejected direct first message"
 		&& rowFor(rejectedTid).draft == "rejected direct first message");
@@ -1252,6 +1252,10 @@ unittest
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
 		}
 		expectResult(WsMessage(type: "set_draft", tid: tid,
+			content: JSONFragment(toJson("must not overwrite"))), null, "validation");
+		assert(rowFor(tid).draft == "seeded by the browser" && rowFor(tid).draftRev == 1);
+		assert(fixture.app.tasks[tid].draft == "seeded by the browser" && fixture.app.tasks[tid].draftRev == 1);
+		expectResult(WsMessage(type: "set_draft", tid: tid, base_rev: Nullable!long(1),
 			content: JSONFragment(toJson("description"))), "draft_updated");
 		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
 		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "claude"));
@@ -1263,7 +1267,7 @@ unittest
 		overrides.overrides.model_class = "small";
 		expectResult(overrides, "task_updated");
 		expectResult(overrides);
-		expectResult(WsMessage(type: "set_draft", tid: -1, content: JSONFragment(`""`)),
+		expectResult(WsMessage(type: "set_draft", tid: -1, base_rev: Nullable!long(0), content: JSONFragment(`""`)),
 			null, "Task does not exist");
 		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
 			expectResult(WsMessage(type: command, tid: -1), null, "Task does not exist");
@@ -1293,7 +1297,7 @@ unittest
 		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
 			null, "Unknown agent: ");
 		fixture.app.tasks[tid].status = TaskStatus.importable;
-		expectResult(WsMessage(type: "set_draft", tid: tid, content: JSONFragment(`""`)),
+		expectResult(WsMessage(type: "set_draft", tid: tid, base_rev: Nullable!long(2), content: JSONFragment(`""`)),
 			null, "Import this session before using task commands");
 		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
 			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");

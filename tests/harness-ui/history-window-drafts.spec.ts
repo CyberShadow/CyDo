@@ -78,7 +78,6 @@ test(
         .toBe(false);
       const all = page.getByTestId("history-load-all");
       await expect(all).toBeEnabled({ timeout });
-      await expect(composer).toHaveAttribute("aria-busy", "false");
       await expect(composer).toHaveValue("");
       await all.click();
       await expect(userRows).toHaveText(prompts, { timeout });

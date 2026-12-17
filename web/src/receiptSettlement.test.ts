@@ -3,13 +3,12 @@ import {
   applyTaskControl,
   reduceTaskEvent,
   reduceUnconfirmedUserMessageIn,
-  insertOptimisticUserInput,
 } from "./taskFrames";
 import { makeTaskState } from "./types";
 import { WriteBatch } from "./writeBatch";
 
 it.each([1000, 2000])(
-  "does not search %i stored rows for an observer's optimistic nonce",
+  "does not search %i stored rows while applying receipts and echoes",
   (count) => {
     const batch = new WriteBatch();
     let task = makeTaskState(1);
@@ -76,45 +75,3 @@ it.each([1000, 2000])(
     expect(visits).toBe(0);
   },
 );
-
-it("measures settlement when the initiating browser owns a matching row", () => {
-  function countVisits(count: number) {
-    const batch = new WriteBatch();
-    let task = makeTaskState(1);
-    let visits = 0;
-    for (let seq = 0; seq < count; seq++) {
-      const nonce = String(seq);
-      task = insertOptimisticUserInput(task, {
-        id: `opt-${nonce}`,
-        nonce,
-        content: [],
-      });
-      task = reduceUnconfirmedUserMessageIn(
-        batch,
-        task,
-        { type: "item/started", item_type: "user_message", item_id: nonce },
-        nonce,
-        undefined,
-        true,
-        seq,
-        undefined,
-        null,
-      );
-      const stored = task.messages.at(-1)!;
-      Object.defineProperty(stored, "ackState", {
-        get() {
-          visits++;
-          return 2;
-        },
-      });
-      expect(task.optimisticNonces?.size).toBe(0);
-    }
-    batch.close();
-    expect(task.messages).toHaveLength(count);
-    return visits;
-  }
-  const small = countVisits(1000);
-  const large = countVisits(2000);
-  expect(small).toBe(0);
-  expect(large).toBe(small);
-});

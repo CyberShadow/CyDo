@@ -343,10 +343,8 @@ it("reuses a paused composer projection after a transcript update", () => {
   const task = { ...makeTaskState(1), paused: true };
   store.publish([entry(task)], "always");
   const previous = store.project(task.uuid, composer)!;
-  expect(previous.sendBlocked).toBeDefined();
 
   store.publish([entry({ ...task, historyLoaded: true })], "always");
   const next = store.project(task.uuid, composer)!;
-  expect(next.sendBlocked).toBe(previous.sendBlocked);
   expect(next).toBe(previous);
 });

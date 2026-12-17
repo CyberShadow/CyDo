@@ -1486,13 +1486,6 @@ class App
 		return taskSessionRunner.admitTask(tasks[tid]).decide(action);
 	}
 
-	private static string taskRefusalReason(const ref TaskActionDecision decision, string command)
-	{
-		auto refusal = decision.refusal.get;
-		return refusal.kind == TaskRefusal.Kind.unsupported
-			? "This task does not support " ~ command : refusal.reason;
-	}
-
 	package(cydo.server) void reportTaskRefusal(MutationReplySocket reply, int tid,
 		const ref TaskActionDecision decision, string command)
 	{
@@ -1593,14 +1586,12 @@ class App
 		if (task !is null && (json.type == WsRequestType.close_stdin
 			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
 			outbox.stopRequested(json.tid);
-		if (task !is null && json.type != WsRequestType.message && effectivelyPaused(*task)
+		const paused = task !is null && json.type != WsRequestType.message && effectivelyPaused(*task);
+		if (paused && json.type != WsRequestType.seal_draft
 			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
 			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
 				(socket, request, reason) => finishTaskWrite(socket, request, reason)))
 			return;
-		if (task !is null && json.type == WsRequestType.seal_draft && (task.archived || task.archiving))
-			return finishTaskWrite(ws, json, "archived");
-
 		if (task !is null && json.type == WsRequestType.kill)
 		{
 			string killScope;
@@ -1624,10 +1615,13 @@ class App
 			{
 				auto decision = admitTaskAction(json.tid, action.get);
 				version (unittest) gateDecision = decision;
-				if (!decision.admitted)
+				if (json.type == WsRequestType.seal_draft)
 				{
-					if (json.type == WsRequestType.seal_draft)
-						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
+					if (auto reason = sealRefusal(*task, paused, decision))
+						return finishTaskWrite(ws, json, reason);
+				}
+				else if (!decision.admitted)
+				{
 					if (json.correlation_id.length &&
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
@@ -4160,13 +4154,17 @@ class App
 		if (runtime !is null)
 			*runtime = admission.runtimeAgent;
 		auto capabilities = admission.capabilities;
-		if (effectivelyPaused(task))
+		auto send = admission.decide(TaskAction.send);
+		const paused = effectivelyPaused(task);
+		capabilities.send = !sealRefusal(task, paused, send).length;
+		if (paused)
 		{
 			capabilities.actions_paused = true;
 			capabilities.file_revert = false;
 			import std.conv : to;
 			static foreach (action; PausedActions)
-				__traits(getMember, capabilities, action.to!string) = false;
+				static if (action != TaskAction.send)
+					__traits(getMember, capabilities, action.to!string) = false;
 		}
 		return capabilities;
 	}

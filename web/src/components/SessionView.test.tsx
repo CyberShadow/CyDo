@@ -41,6 +41,7 @@ import {
   settleTaskType,
 } from "../existingTaskSettings";
 import type { AgentInfoEntry } from "../protocol";
+import { prepend } from "../composerModel";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { replayInitialState, replayStream } from "../testing/replayStreams";
 
@@ -72,6 +73,24 @@ beforeAll(() => {
 });
 
 const draftImageUploads = createDraftImageUploads(() => new Promise(() => {}));
+
+function modelDraftStore() {
+  let text: string | undefined;
+  const store = createOrdinaryDraftStore(
+    () => text,
+    (uuid, next) => {
+      text = next;
+      store.publish(uuid, false, true);
+    },
+  );
+  return {
+    ...store,
+    prepend(uuid: string, prefix: string) {
+      text = prepend(prefix, text ?? "");
+      store.publish(uuid, true, false);
+    },
+  };
+}
 
 function session(
   state: Partial<TaskState> = {},
@@ -121,8 +140,7 @@ function session(
         onUndoDismiss={() => {}}
         onEditMessage={() => {}}
         onEditRawEvent={() => {}}
-        onAcknowledgeRecoveredDrafts={() => {}}
-        ordinaryDraftStore={createOrdinaryDraftStore()}
+        ordinaryDraftStore={modelDraftStore()}
         onAskUserDraftEdit={() => {}}
         onAskUserDraftSave={() => {}}
         onAskUserResponse={() => {}}
@@ -224,10 +242,10 @@ it("disables condition wait controls while disconnected", () => {
   ]);
 });
 
-it("keeps a paused task's draft editable and blocks Send until resumed", async () => {
+it("keeps a paused task's draft editable and blocks Send until unpause", async () => {
   const root = roots.create();
   const onSend = vi.fn(() => true);
-  const ordinaryDraftStore = createOrdinaryDraftStore();
+  const ordinaryDraftStore = modelDraftStore();
   const task = {
     ...makeTaskState(7),
     alive: true,
@@ -269,7 +287,6 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
   expect(draft.disabled).toBe(false);
   expect(draft.readOnly).toBe(false);
-  expect(draft.placeholder).toBe("Task is paused. Resume it to send messages.");
   await act(() => {
     draft.value = "Draft written during pause";
     draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -277,8 +294,6 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
 
   const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
   expect(send.disabled).toBe(true);
-  expect(send.title).toBe("Task is paused. Resume it to send messages.");
-  expect(send.textContent).toBe("Paused");
   const pressEnter = () =>
     act(() => {
       draft.dispatchEvent(
@@ -289,9 +304,9 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
         }),
       );
     });
+  expect(draft.value).toBe("Draft written during pause");
   await pressEnter();
   expect(onSend).not.toHaveBeenCalled();
-  expect(draft.value).toBe("Draft written during pause");
 
   display(false);
   expect(end.disabled).toBe(false);
@@ -300,7 +315,29 @@ it("keeps a paused task's draft editable and blocks Send until resumed", async (
   expect(onSend).toHaveBeenCalledExactlyOnceWith(
     task.uuid,
     "Draft written during pause",
-    undefined,
+    [],
+  );
+});
+
+it("keeps Send available during a Copilot turn", async () => {
+  const root = roots.create();
+  roots.render(
+    session({
+      driver: "copilot",
+      alive: true,
+      isProcessing: true,
+      turnWorking: true,
+      historyLoaded: true,
+    }),
+    root,
+  );
+  const draft = root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+  await act(() => {
+    draft.value = "queue this behind the current turn";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(root.querySelector<HTMLButtonElement>(".btn-send")?.disabled).toBe(
+    false,
   );
 });
 
@@ -967,63 +1004,114 @@ it("shows the pool assignment label until the task has a concrete agent", () => 
   expect(infoAgent()).toBe("member (Work)");
 });
 
-it("shows a shared pending send when a storage event reaches an empty timeline", async () => {
+it("hides the welcome panel until the outbox is empty again", async () => {
   const root = roots.create();
-  const key = "cydo.outbox.v1";
-  roots.render(session({ historyLoaded: true, isProcessing: false }), root);
+  const store = new TaskStore();
+  const uuid = crypto.randomUUID();
+  await act(() => {
+    roots.render(
+      session(
+        { uuid, historyLoaded: true },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {},
+        undefined,
+        store,
+      ),
+      root,
+    );
+  });
+  const task = store.getTask(uuid)!;
   expect(root.querySelector(".welcome-prompt")).not.toBeNull();
 
-  const newValue = JSON.stringify([
-    {
-      tid: 7,
-      nonce: "pending-from-another-tab",
-      content: [{ type: "text", text: "Shared pending message" }],
-      createdAt: 0,
-    },
-  ]);
-  try {
-    await act(() => {
-      localStorage.setItem(key, newValue);
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key,
-          newValue,
-          storageArea: localStorage,
-        }),
-      );
-    });
-    expect(root.querySelector(".user-message.ack-4")?.textContent).toContain(
-      "Shared pending message",
+  await act(() => {
+    store.publish(
+      [
+        [
+          uuid,
+          {
+            ...task,
+            inputState: "starting",
+            outbox: [
+              {
+                id: "sealed",
+                text: "Shared pending message",
+                images: [],
+                state: "queued",
+              },
+            ],
+          },
+        ],
+      ],
+      "always",
     );
-    expect(root.querySelector(".welcome-prompt")).toBeNull();
+  });
+  expect(root.querySelector(".user-message")?.textContent).toContain(
+    "Shared pending message",
+  );
+  expect(root.querySelector(".welcome-prompt")).toBeNull();
 
-    await act(() => {
-      localStorage.removeItem(key);
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key,
-          oldValue: newValue,
-          storageArea: localStorage,
-        }),
-      );
-    });
-    expect(root.querySelector(".user-message")).toBeNull();
-    expect(root.querySelector(".welcome-prompt")).not.toBeNull();
-  } finally {
-    localStorage.removeItem(key);
-  }
+  await act(() => {
+    store.publish([[uuid, task]], "always");
+  });
+  expect(root.querySelector(".user-message")).toBeNull();
+  expect(root.querySelector(".welcome-prompt")).not.toBeNull();
 });
 
-it("ignores an acknowledged recovery when AskUser releases the composer", async () => {
+it("recalls a queued outbox item by task and item ID", async () => {
+  const root = roots.create();
+  const onRecall = vi.fn();
+  await act(() => {
+    roots.render(
+      session(
+        {
+          historyLoaded: true,
+          inputState: "busy",
+          outbox: [
+            {
+              id: "queued-item",
+              text: "Queued prompt",
+              images: [],
+              state: "queued",
+            },
+            {
+              id: "sending-item",
+              text: "Sending prompt",
+              images: [],
+              state: "sending",
+            },
+          ],
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onRecall },
+      ),
+      root,
+    );
+  });
+
+  const recall = Array.from(
+    root.querySelectorAll(".user-message button"),
+  ).filter((button) => button.textContent.trim() === "Return to composer");
+  expect(recall).toHaveLength(1);
+  await act(() => {
+    (recall[0] as HTMLButtonElement).click();
+  });
+  expect(onRecall).toHaveBeenCalledExactlyOnceWith(7, "queued-item");
+});
+
+it("keeps the model draft when AskUser releases the composer", async () => {
   const root = roots.create();
   const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
-  const ordinaryDraftStore = createOrdinaryDraftStore();
-  const onAcknowledgeRecoveredDrafts = vi.fn();
+  const ordinaryDraftStore = modelDraftStore();
   const display = (patch: Partial<TaskState>) => {
     roots.render(
       session({ ...task, ...patch }, false, undefined, undefined, undefined, {
         ordinaryDraftStore,
-        onAcknowledgeRecoveredDrafts,
       }),
       root,
     );
@@ -1031,10 +1119,9 @@ it("ignores an acknowledged recovery when AskUser releases the composer", async 
   const composer = () =>
     root.querySelector<HTMLTextAreaElement>(".input-box textarea");
 
-  const first = { seq: 1, text: "First recovery" };
-  display({ recoveredDrafts: [first] });
+  ordinaryDraftStore.prepend(task.uuid, "First recovery");
+  display({});
   expect(composer()?.value).toBe("First recovery");
-  expect(onAcknowledgeRecoveredDrafts).toHaveBeenCalledWith(7, 1);
   const edited = "First recovery edited";
   await act(() => {
     const textarea = composer()!;
@@ -1065,12 +1152,13 @@ it("ignores an acknowledged recovery when AskUser releases the composer", async 
   );
   expect(composer()).toBeNull();
 
-  display({ recoveredDrafts: [first] });
+  display({});
   expect(composer()?.value).toBe(edited);
 
-  display({ recoveredDrafts: [{ seq: 2, text: "Second recovery" }] });
+  await act(() => {
+    ordinaryDraftStore.prepend(task.uuid, "Second recovery");
+  });
   expect(composer()?.value).toBe(`Second recovery\n\n${edited}`);
-  expect(onAcknowledgeRecoveredDrafts).toHaveBeenLastCalledWith(7, 2);
 });
 
 it.each([
@@ -1081,23 +1169,12 @@ it.each([
   async (recovered, prefix) => {
     const root = roots.create();
     const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
-    const ordinaryDraftStore = createOrdinaryDraftStore();
-    const display = (recovered?: string) => {
+    const ordinaryDraftStore = modelDraftStore();
+    const display = () => {
       roots.render(
-        session(
-          {
-            ...task,
-            recoveredDrafts:
-              recovered === undefined ? [] : [{ seq: 1, text: recovered }],
-          },
-          false,
-          undefined,
-          undefined,
-          undefined,
-          {
-            ordinaryDraftStore,
-          },
-        ),
+        session(task, false, undefined, undefined, undefined, {
+          ordinaryDraftStore,
+        }),
         root,
       );
     };
@@ -1116,7 +1193,9 @@ it.each([
     });
     textarea.setSelectionRange(start, start + selectedText.length, "backward");
 
-    display(recovered);
+    await act(() => {
+      ordinaryDraftStore.prepend(task.uuid, recovered);
+    });
 
     expect(textarea.value).toBe(`${prefix}\n\nMy selected draft`);
     expect(document.activeElement).toBe(textarea);
@@ -1270,7 +1349,12 @@ it("hides the composer and stop actions when the server disables them", () => {
     session({
       ...state,
       canKill: false,
-      capabilities: { ...testTaskCapabilities, send: false, stop: false },
+      capabilities: {
+        ...testTaskCapabilities,
+        draft: false,
+        send: false,
+        stop: false,
+      },
     }),
   );
   expect(root.querySelector("textarea")).toBeNull();
@@ -3209,7 +3293,7 @@ describe("inline suggestions in the live transcript", () => {
       () => attribution?.accepted ?? true,
     );
     const onSuggestionOutcome = vi.fn();
-    const ordinaryDraftStore = createOrdinaryDraftStore();
+    const ordinaryDraftStore = modelDraftStore();
     const store = new TaskStore();
     const uuid = crypto.randomUUID();
     await act(() => {

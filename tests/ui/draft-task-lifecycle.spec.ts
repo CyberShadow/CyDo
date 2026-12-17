@@ -37,6 +37,7 @@ test("task created on first keystroke, deleted on blanking", async ({
 }) => {
   await enterSession(page);
 
+  const observer = await openDraftObserver(page);
   const before = await snapshotTids(page);
 
   // Type a character to trigger draft task creation
@@ -51,6 +52,8 @@ test("task created on first keystroke, deleted on blanking", async ({
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
+
+  await observer.waitFor(Number(draftTid), "x");
 
   // Clear the text to trigger draft deletion
   await input.fill("");
@@ -80,6 +83,10 @@ test("draft task becomes active on send", async ({ page, agentType }) => {
   await expect(page).toHaveURL(new RegExp(`/task/${draftTid}$`));
   await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
   await expect(input).toHaveValue("");
+
+  await expect(
+    page.locator(".user-message:visible", { hasText: "draft-active-test" }),
+  ).toHaveCount(1);
 
   // Assert agent response arrives
   await expect(assistantText(page, "draft-active-test")).toBeVisible({

@@ -42,7 +42,6 @@ interface TaskSettingsFields {
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
   errors: readonly TaskSettingsError[];
-  blockedSendAttempt?: number;
   overridesLocked?: boolean;
   titleLocked?: boolean;
   onTitleChange?: (title: string) => void;
@@ -236,7 +235,6 @@ export function TaskSettingsForm({
   awaitingDraft,
   prompts,
   errors,
-  blockedSendAttempt,
   overridesLocked = false,
   titleLocked = false,
   onTitleChange,
@@ -279,7 +277,7 @@ export function TaskSettingsForm({
     return () => {
       cancelAnimationFrame(frame);
     };
-  }, [firstError, rejectedPrompt, blockedSendAttempt, errorSelector]);
+  }, [firstError, rejectedPrompt, errorSelector]);
   const defaultsLoading = defaults === undefined;
   const gate = defaults?.allow_privileged_overrides === true;
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);

@@ -1,3 +1,4 @@
+import { sidebarRow } from "./taskProjections";
 import { taskListEntry, agentInfoEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
@@ -238,7 +239,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         undoConfirm: vi.fn(),
         undoDismiss,
         dismissAttention: vi.fn(),
-        acknowledgeRecoveredDrafts: vi.fn(),
         setArchived: state.setArchived,
         taskSettings: new Map(),
         taskPrompts: {},
@@ -308,6 +308,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
         sendSuggestionOutcome: vi.fn(),
+        recallOutboxItem: vi.fn(),
       } satisfies TaskManager;
     },
   };
@@ -1308,7 +1309,7 @@ describe("server command errors", () => {
     await act(() => {
       container.querySelector<HTMLButtonElement>(".btn-send")!.click();
     });
-    expect(controlledSubmit).toHaveBeenCalledWith("peer B", []);
+    expect(controlledSubmit).toHaveBeenCalledWith([]);
 
     const ordinaryTask = {
       capabilities: testTaskCapabilities,
@@ -2152,7 +2153,7 @@ describe("server command errors", () => {
       await act(() => {
         container.querySelector<HTMLButtonElement>(".btn-send")!.click();
       });
-      expect(freshSubmit).toHaveBeenCalledWith("fresh A", []);
+      expect(freshSubmit).not.toHaveBeenCalled();
 
       await act(() => {
         const current =
@@ -2552,6 +2553,45 @@ describe("project routes", () => {
     expect(composer()).toBeNull();
     expect(resume()?.disabled).toBe(true);
     expect(location.pathname).toBe("/task/7");
+  });
+
+  it("shows a never-accepted task with a sealed item as starting", async () => {
+    const root = mountRoute("/task/7");
+    await actStep(() => {
+      liveManager.receive!({ type: "workspaces_list", workspaces: [] });
+      liveManager.receive!({
+        type: "tasks_list",
+        complete: true,
+        tasks: [
+          {
+            ...stoppedTask,
+            status: "pending",
+            resumable: false,
+            browse_only: false,
+            first_submission_accepted: false,
+            outbox: [
+              {
+                id: "opening-prompt",
+                text: "First prompt",
+                images: [],
+                state: "queued",
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "starting queue renders in the conversation",
+      ready: () =>
+        root
+          .querySelector(".user-message")
+          ?.textContent.includes("First prompt") === true,
+    });
+    expect(
+      liveManager.manager!.store.projectTid(7, sidebarRow)?.statusClass,
+    ).toBe("starting");
+    expect(root.querySelector(".task-type-picker")).toBeNull();
   });
 
   it("explains why an empty pending browse-only task cannot start", async () => {

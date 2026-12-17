@@ -42,7 +42,6 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
   const records = new Map<number, Map<string, UploadRecord>>();
   const refusals = new Map<number, string[]>();
   const listeners = new Set<() => void>();
-
   const notify = () => {
     for (const listener of listeners) listener();
   };
@@ -139,7 +138,11 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
       const pending: PendingImage[] = [];
       const listed = new Set(list.images.map(({ id }) => id));
       for (const [id, { state }] of task ?? []) {
-        if (state.kind !== "cancelled" && !covered(state, list, listed.has(id)))
+        if (
+          !hidden.has(id) &&
+          state.kind !== "cancelled" &&
+          !covered(state, list, listed.has(id))
+        )
           pending.push(state.image);
       }
       return { persisted, pending };

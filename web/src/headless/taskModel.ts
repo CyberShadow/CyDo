@@ -18,7 +18,6 @@ import {
   applyAgentUsage,
   applyTaskControl,
   assertHistorySync,
-  updatesComposer,
   assertNever,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
@@ -35,7 +34,11 @@ import {
 
 export class TaskModel {
   readonly tasks = new Map<number, TaskState>();
-  readonly draftStore = createOrdinaryDraftStore();
+  private readonly tidByUuid = new Map<string, number>();
+  readonly draftStore = createOrdinaryDraftStore((uuid) => {
+    const tid = this.tidByUuid.get(uuid);
+    return tid === undefined ? undefined : this.tasks.get(tid)?.serverDraft;
+  });
   agentUsage: Record<string, AgentUsageMessage> = {};
   devMode: boolean | undefined;
   private readonly findings = new Set<string>();
@@ -73,6 +76,11 @@ export class TaskModel {
 
   private set(tid: number, task: TaskState) {
     assertHistorySync(task);
+    const previous = this.tasks.get(tid);
+    if (previous?.uuid !== task.uuid) {
+      if (previous) this.tidByUuid.delete(previous.uuid);
+      this.tidByUuid.set(task.uuid, tid);
+    }
     this.tasks.set(tid, task);
   }
 
@@ -162,7 +170,10 @@ export class TaskModel {
         break;
       case "task_deleted": {
         const task = this.tasks.get(msg.tid);
-        if (task) this.draftStore.retire(task.uuid);
+        if (task) {
+          this.draftStore.retire(task.uuid);
+          this.tidByUuid.delete(task.uuid);
+        }
         this.tasks.delete(msg.tid);
         break;
       }
@@ -202,12 +213,6 @@ export class TaskModel {
         const task = this.tasks.get(msg.tid);
         if (task) {
           this.set(msg.tid, applyTaskControl(task, msg));
-          if (updatesComposer(msg)) {
-            this.draftStore.applyRemote(task.uuid, {
-              old_draft: task.serverDraft ?? "",
-              new_draft: msg.text,
-            });
-          }
         }
         break;
       }

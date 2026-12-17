@@ -24,7 +24,6 @@ import {
   taskStateFromCreated,
   settleHistoryRequestError,
   taskStateFromEntry,
-  insertOptimisticUserInput,
 } from "./taskFrames";
 import { acknowledgePromptDraft } from "./promptControls";
 import {
@@ -34,6 +33,27 @@ import {
 } from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+
+it.each([
+  ["normal", {}, true, true],
+  ["paused", { paused: true }, true, false],
+  ["archived", { archived: true }, true, false],
+  ["archiving", { archiving: true }, true, false],
+  ["no draft capability", {}, false, false],
+] as const)(
+  "%s composer uses separate edit and Send capabilities",
+  (_state, flags, draft, send) => {
+    const projection = composer({
+      ...makeTaskState(),
+      ...flags,
+      composerSendBlocked: false,
+      capabilities: { ...testTaskCapabilities, draft, send },
+    });
+    expect(projection.canCompose).toBe(draft);
+    expect(projection.composerSendBlocked).toBe(!send);
+    expect(projection.suggestionSendAllowed).toBe(send);
+  },
+);
 
 it("acknowledges recoveries through a sequence without reusing it", () => {
   const first = appendRecoveredDraft(makeTaskState(), "First");
@@ -1527,19 +1547,11 @@ it("replaces the full draft image list when the server broadcasts an update", ()
   ).toThrow("Draft image sequence went backwards");
 });
 
-const optimisticNonce = "optimistic-nonce";
-it.each(submissionIdentityCases(optimisticNonce))(
-  "uses only the browser nonce for settlement and rejection after $name",
+const browserNonce = "browser-nonce";
+it.each(submissionIdentityCases(browserNonce))(
+  "uses only the browser nonce to recognize a stored submission after $name",
   ({ name, settles, frames }) => {
-    let task = insertOptimisticUserInput(
-      insertOptimisticUserInput(makeTaskState(tid), {
-        id: "local",
-        nonce: optimisticNonce,
-        content: [],
-      }),
-      { id: "other", nonce: "other-nonce", content: [] },
-    );
-    const [optimistic, other] = task.messages;
+    let task = makeTaskState(tid);
     for (const frame of frames) {
       dispatchServerFrame(
         { tid, ...frame },
@@ -1557,27 +1569,24 @@ it.each(submissionIdentityCases(optimisticNonce))(
         },
       );
     }
-    const localRows = (state: TaskState) =>
-      state.messages.filter((row) => row.ackState === 4);
-    expect(localRows(task)).toEqual(settles ? [other] : [optimistic, other]);
     if (name === "steering consumption native_uuid") {
       expect(task.messages.find((row) => row.originSeq === 1)).toMatchObject({
-        nativeSubmissionUuid: optimisticNonce,
-        expectedNativeUuid: optimisticNonce,
+        nativeSubmissionUuid: browserNonce,
+        expectedNativeUuid: browserNonce,
       });
     }
     const reject = () =>
       applyTaskControl(task, {
         type: "cydo/submission_rejected",
         tid,
-        correlation_id: optimisticNonce,
+        correlation_id: browserNonce,
         kind: "session_ended",
         reason: "Rejected",
       });
     if (settles) {
       expect(reject).toThrow(/rejection matches stored user row/);
     } else {
-      expect(localRows(reject())).toEqual([other]);
+      expect(reject()).toBe(task);
     }
   },
 );
@@ -1796,22 +1805,17 @@ it("ignores pre-window rows and throws on a live sequence gap", () => {
 });
 
 it.each(["receipt", "echo"] as const)(
-  "settles a pre-window %s without changing the stored projection",
+  "handles a pre-window %s without changing the stored projection",
   (kind) => {
     const stderr = { type: "process/stderr", text: "first" } as const;
     const loaded = endCheckpointReplay(
       reduceTaskEvent(startCheckpointReplay(2, 1), stderr, 1),
     );
     const nonce = "pre-window-submission";
-    const pending = insertOptimisticUserInput(loaded, {
-      id: "opt-1",
-      nonce,
-      content: [{ type: "text", text: "accepted" }],
-    });
     const settled =
       kind === "receipt"
         ? reduceUnconfirmedUserMessage(
-            pending,
+            loaded,
             userEvent,
             nonce,
             undefined,
@@ -1821,13 +1825,12 @@ it.each(["receipt", "echo"] as const)(
             null,
           )
         : reduceTaskEvent(
-            pending,
+            loaded,
             { ...userEvent, browser_nonce: nonce },
             0,
             undefined,
             { base: null },
           );
-    expect(settled.optimisticNonces?.has(nonce)).toBe(false);
     expect(settled.messages).toEqual(loaded.messages);
     expect(settled.historyCheckpoint).toBe(loaded.historyCheckpoint);
     const next = reduceTaskEvent(settled, { ...stderr, text: "second" }, 2);
@@ -2078,20 +2081,13 @@ it("keeps an awaiting candidate across catalog updates and a second disconnect",
   });
 });
 
-it("restashes validated history without connection-local submissions", () => {
+it("restashes validated history without carrying over recovered drafts", () => {
   const loaded = endCheckpointReplay(
     reduceTaskEvent(startCheckpointReplay(1), userEvent, 0, undefined, {
       base: null,
     }),
   );
-  const before = insertOptimisticUserInput(
-    appendRecoveredDraft(loaded, "Already acknowledged"),
-    {
-      id: "opt-1",
-      nonce: "rejected-by-peer",
-      content: [{ type: "text", text: "Rejected" }],
-    },
-  );
+  const before = appendRecoveredDraft(loaded, "Already acknowledged");
   const candidate = stashOf(before)!;
   const awaiting = enqueueHistoryRequest(
     seedRetainedTask(makeTaskState(tid), candidate),
@@ -2101,7 +2097,6 @@ it("restashes validated history without connection-local submissions", () => {
   expect(restashed.history).toBe(candidate.history);
   expect(restashed.history.messages).toEqual(loaded.messages);
   expect(awaiting.messages).toEqual([]);
-  expect(awaiting.optimisticNonces).toBeUndefined();
   expect(awaiting.recoveredDrafts).toEqual([]);
   expect(awaiting.recoveredDraftSeq).toBe(0);
 });

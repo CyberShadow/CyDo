@@ -19,9 +19,7 @@ import {
   historyHeaderOutline,
   excludeReloadDraft,
   graftHistory,
-  isOutboxOwnedUserInput,
   mergeReloadDrafts,
-  placeOptimisticAfterHistory,
   reconcileInputDraft,
   resetTaskForReload,
   snapshotUserDrafts,
@@ -486,14 +484,14 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       );
     }
     case "cydo/submission_duplicate":
-      return removeOptimisticRow(task, msg.browser_nonce);
+      return task;
     case "cydo/submission_rejected": {
       const nonce = msg.correlation_id;
       if (hasStoredSubmission(task.storedSubmissions, nonce))
         throw new Error(
           `Submission rejection matches stored user row for nonce ${nonce}`,
         );
-      return removeOptimisticRow(task, nonce);
+      return task;
     }
     case "undo_preview": {
       if (
@@ -591,7 +589,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         if (task.historyCheckpoint?.length !== task.resume.historyLength)
           throw new Error("Resume ended before reaching its history length");
         return {
-          ...placeOptimisticAfterHistory(task),
+          ...task,
           historyLength: task.resume.historyLength,
           resume: undefined,
           historyRequests: task.historyRequests.slice(1),
@@ -599,7 +597,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         };
       }
       return finishReloadDrafts({
-        ...placeOptimisticAfterHistory(task),
+        ...task,
         historyCheckpoint: task.pendingCheckpoint,
         pendingCheckpoint: undefined,
         historyLoaded: true,
@@ -652,7 +650,7 @@ export function assertHistorySync(task: TaskState): void {
       task.historyCheckpoint ||
       task.historyReplyStarted ||
       (head !== undefined && head !== "resume") ||
-      !task.messages.every(isOutboxOwnedUserInput))
+      task.messages.length > 0)
   )
     throw new Error("Awaiting resume requires an unloaded projection");
   if (
@@ -808,72 +806,6 @@ function extractTextContent(msg: AgnosticEvent): string {
   return msg.text ?? "";
 }
 
-export function insertOptimisticUserInput(
-  task: TaskState,
-  {
-    id,
-    nonce,
-    content,
-    outboxWriteFailed,
-  }: {
-    id: string;
-    nonce: string;
-    content: DisplayMessage["content"];
-    outboxWriteFailed?: boolean;
-  },
-  index = task.messages.length,
-): TaskState {
-  const messages = task.messages.slice();
-  messages.splice(index, 0, {
-    id,
-    nonce,
-    content,
-    type: "user",
-    ackState: 4,
-    pending: true,
-    isProvisional: true,
-    ...(outboxWriteFailed ? { outboxWriteFailed } : {}),
-  });
-  return {
-    ...task,
-    messages,
-    optimisticNonces: new Set(task.optimisticNonces).add(nonce),
-  };
-}
-
-export function optimisticRowIndex(task: TaskState, nonce: string): number {
-  if (!task.optimisticNonces?.has(nonce)) return -1;
-  // Local sends append their rows, so search only as far back as that send.
-  for (let index = task.messages.length - 1; index >= 0; index--) {
-    const row = task.messages[index]!;
-    if (isOutboxOwnedUserInput(row) && row.nonce === nonce) return index;
-  }
-  throw new Error(`Missing optimistic row for nonce ${nonce}`);
-}
-
-function removeOptimisticRowIn(
-  batch: WriteBatch,
-  task: TaskState,
-  nonce: string,
-): TaskState {
-  const index = optimisticRowIndex(task, nonce);
-  if (index < 0) return task;
-  const nonces = new Set(task.optimisticNonces);
-  nonces.delete(nonce);
-  const next = batch.object(task);
-  next.optimisticNonces = nonces;
-  next.messages = batch.array(task.messages);
-  next.messages.splice(index, 1);
-  return next;
-}
-
-function removeOptimisticRow(task: TaskState, nonce: string): TaskState {
-  const batch = new WriteBatch();
-  const next = removeOptimisticRowIn(batch, task, nonce);
-  batch.close();
-  return next;
-}
-
 function recordStoredSubmissionIn(
   batch: WriteBatch,
   task: TaskState,
@@ -885,9 +817,8 @@ function recordStoredSubmissionIn(
     nonce,
     kind,
   );
-  const next = removeOptimisticRowIn(batch, task, nonce);
-  if (submissions === next.storedSubmissions) return next;
-  const updated = batch.object(next);
+  if (submissions === task.storedSubmissions) return task;
+  const updated = batch.object(task);
   updated.storedSubmissions = submissions;
   return updated;
 }

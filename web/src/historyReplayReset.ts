@@ -25,37 +25,10 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
   );
 }
 
-export function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
-  return (
-    message.type === "user" &&
-    message.ackState === 4 &&
-    message.nonce !== undefined
-  );
-}
-
 export function loadingView(task: TaskState) {
   return {
     permission: permissionAwaitingAgent(task),
-    optimistic: [...(task.optimisticNonces ?? [])],
     hasMessages: task.messages.length > 0,
-  };
-}
-
-export function placeOptimisticAfterHistory(task: TaskState): TaskState {
-  const firstOptimistic = task.messages.findIndex(isOutboxOwnedUserInput);
-  if (
-    firstOptimistic < 0 ||
-    !task.messages.some(
-      (row, index) => index > firstOptimistic && !isOutboxOwnedUserInput(row),
-    )
-  )
-    return task;
-  return {
-    ...task,
-    messages: [
-      ...task.messages.filter((row) => !isOutboxOwnedUserInput(row)),
-      ...task.messages.filter(isOutboxOwnedUserInput),
-    ],
   };
 }
 
@@ -139,8 +112,7 @@ export function snapshotUserDrafts(
   const removed: DisplayMessage[] = [];
   const unconfirmed: DisplayMessage[] = [];
   for (const [index, message] of task.messages.entries()) {
-    if (!isRecoverableUserInput(message) || isOutboxOwnedUserInput(message))
-      continue;
+    if (!isRecoverableUserInput(message)) continue;
     if (anchor && index >= anchorIndex) {
       removed.push(message);
     } else if (
@@ -189,8 +161,7 @@ export function reconcileInputDraft(task: TaskState): string | undefined {
   const replayedIdentities = new Set<string>();
   if (!drafts.every((draft) => draft.removedByUndo)) {
     for (const message of task.messages) {
-      if (!isRecoverableUserInput(message) || isOutboxOwnedUserInput(message))
-        continue;
+      if (!isRecoverableUserInput(message)) continue;
       if (task.driver === "claude") {
         for (const identity of submissionIdentities(message))
           replayedIdentities.add(identity);
@@ -233,21 +204,9 @@ type HistoryFields<C extends "history" | "window" | "carried"> = {
 
 export type HistoryProjection = HistoryFields<"history" | "window">;
 
-function splitOutboxRows(messages: TaskState["messages"]) {
-  const outboxRows: DisplayMessage[] = [];
-  const historyRows: DisplayMessage[] = [];
-  for (const row of messages) {
-    (isOutboxOwnedUserInput(row) ? outboxRows : historyRows).push(row);
-  }
+function emptyHistoryProjection(): HistoryFields<"history"> {
   return {
-    historyRows: outboxRows.length ? historyRows : messages,
-    outboxRows,
-  };
-}
-
-function emptyHistoryProjection(task: TaskState): HistoryFields<"history"> {
-  return {
-    messages: splitOutboxRows(task.messages).outboxRows,
+    messages: [],
     streamingMessageCount: 0,
     lastStderrRowId: undefined,
     replacementEvents: new Map(),
@@ -277,7 +236,7 @@ export function stashHistory(task: TaskState): StashedHistory {
   const { historyCheckpoint } = task;
   if (!historyCheckpoint)
     throw new Error("Cannot stash history without a checkpoint");
-  const { historyRows } = splitOutboxRows(task.messages);
+  const historyRows = task.messages;
   const history = Object.fromEntries(
     historyFields.map((field) => [field, task[field]]),
   ) as HistoryProjection;
@@ -327,16 +286,13 @@ export function graftHistory(
   task: TaskState,
   candidate: StashedHistory,
 ): TaskState {
-  if (!task.messages.every(isOutboxOwnedUserInput))
+  if (task.messages.length > 0)
     throw new Error("Cannot graft history over a loaded transcript");
   return {
     ...task,
     ...candidate.history,
     driver: candidate.history.historyIdentity?.driver ?? task.driver,
     agentName: candidate.history.historyIdentity?.agentName ?? task.agentName,
-    messages: task.messages.length
-      ? [...candidate.history.messages, ...task.messages]
-      : candidate.history.messages,
     historyLoaded: true,
   };
 }
@@ -347,7 +303,7 @@ function resetTaskTimeline(
 ): TaskState {
   return {
     ...task,
-    ...emptyHistoryProjection(task),
+    ...emptyHistoryProjection(),
     sessionStatus: null,
     compactOutputChars: null,
     livePermissionMode: undefined,

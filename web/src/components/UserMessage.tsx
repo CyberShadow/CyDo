@@ -1,3 +1,4 @@
+import { draftImageUrl } from "../draftImages";
 import { useDevMode } from "../devMode";
 import { renderedUserContentTypes } from "../toolResultFields";
 import { ExtraFields } from "./ExtraFields";
@@ -8,6 +9,8 @@ import { Markdown } from "./Markdown";
 
 interface Props {
   message: DisplayMessage;
+  tid?: number;
+  onRecall?: (tid: number, id: string) => void;
 }
 
 export function UserImage({
@@ -28,7 +31,7 @@ export function UserImage({
   );
 }
 
-export function UserMessage({ message }: Props) {
+export function UserMessage({ message, tid, onRecall }: Props) {
   const devMode = useDevMode();
   const textParts: string[] = [];
   const imageBlocks: Array<{ data: string; media_type: string }> = [];
@@ -70,6 +73,36 @@ export function UserMessage({ message }: Props) {
         message.removed ? " removed-message" : ""
       }`}
     >
+      {message.outboxRow && (
+        <>
+          <div class="message-badges">
+            <span>{message.outboxRow.label}</span>
+            {onRecall && message.outboxRow.recallable && (
+              <button
+                type="button"
+                class="btn"
+                onClick={() => {
+                  onRecall(tid!, message.nonce!);
+                }}
+              >
+                Return to composer
+              </button>
+            )}
+          </div>
+          {tid !== undefined && message.outboxRow.images.length > 0 && (
+            <div class="user-images">
+              {message.outboxRow.images.map((image) => (
+                <img
+                  key={image.id}
+                  class="user-image"
+                  src={draftImageUrl(tid, image.id)}
+                  alt={image.name}
+                />
+              ))}
+            </div>
+          )}
+        </>
+      )}
       {imageBlocks.length > 0 && (
         <div class="user-images">
           {imageBlocks.map((img, i) => (

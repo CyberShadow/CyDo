@@ -46,8 +46,7 @@ test(
 
     await expect(prompts).toHaveCount(1, { timeout });
     await expect(replies).toHaveCount(1, { timeout });
-    await expect(composer).toHaveAttribute("aria-busy", "false");
-    expect(await composer.inputValue()).toBe(prompt);
+    await expect(composer).toHaveValue(prompt);
   },
 );
 

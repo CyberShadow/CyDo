@@ -318,7 +318,7 @@ test("New Task defaults stay independent of promoted draft selectors", async ({
     )
     .toBe(1);
   const createA = recorder.controls("create_task", { since: createAStart })[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.content).toBeUndefined();
   expect(createA.entry_point).toBe("blank");
   expect(createA.agent_name).toBe(targetAgent);
   const correlationA = requireCorrelation(createA, "A");
@@ -371,7 +371,7 @@ test("New Task defaults stay independent of promoted draft selectors", async ({
     )
     .toBe(1);
   const createB = recorder.controls("create_task", { since: createBStart })[0]!;
-  expect(createB.content).toEqual([]);
+  expect(createB.content).toBeUndefined();
   expect(createB.entry_point).toBe("blank");
   expect(createB.agent_name).toBe(targetAgent);
   const correlationB = requireCorrelation(createB, "B");

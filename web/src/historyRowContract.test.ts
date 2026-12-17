@@ -6,7 +6,6 @@ import {
   enqueueHistoryRequest,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
-  insertOptimisticUserInput,
 } from "./taskFrames";
 import { describe, expect, it } from "vitest";
 import {
@@ -364,7 +363,7 @@ it.each(
     frames.some((frame) => frame.unconfirmedUserEvent && frame.browser_nonce),
   ),
 )(
-  "preserves stored rows and settles only stamped nonces at every cut of $name",
+  "matches full-window replay across history and live delivery at every cut of $name",
   ({ frames, driver }) => {
     const initial: TaskState = { ...makeTaskState(1), driver };
     const operations = frames.map(
@@ -394,31 +393,6 @@ it.each(
                     },
             },
     );
-    const nonceOf = (op: HistoryOperation) => {
-      if (op.kind === "unconfirmed") return op.browserNonce;
-      if (
-        op.kind === "event" &&
-        op.event.type === "item/started" &&
-        op.event.item_type === "user_message"
-      )
-        return op.event.browser_nonce;
-      return undefined;
-    };
-    const nonces = [
-      ...new Set(
-        operations.map(nonceOf).filter((nonce) => nonce !== undefined),
-      ),
-    ];
-    const initiator = nonces.reduce(
-      (task, nonce, index) =>
-        insertOptimisticUserInput(task, {
-          id: `opt-${index}`,
-          nonce,
-          content: [{ type: "text", text: nonce }],
-        }),
-      { ...initial, msgIdCounter: nonces.length },
-    );
-
     const reduce = (task: TaskState, op: HistoryOperation) => {
       if (op.kind === "unconfirmed")
         return reduceUnconfirmedUserMessage(
@@ -437,7 +411,7 @@ it.each(
     };
     const stored = (task: TaskState) =>
       task.messages
-        .filter((row) => row.type === "user" && row.ackState !== 4)
+        .filter((row) => row.type === "user")
         .map(({ id: _id, ...row }) => row);
 
     for (const cut of new Set([0, ...reducerStarts(initial, operations)])) {
@@ -455,52 +429,19 @@ it.each(
             epoch: "test-epoch",
             generation: 1,
           });
-        let sender = start(initiator);
-        let observer = start(initial);
-        const pending = new Set(nonces);
-        const compare = (where: string) => {
-          const label = `cut ${cut}; split ${split}; ${where}`;
-          expect(stored(sender), label).toEqual(stored(observer));
-          expect(
-            stored(sender).every((row) => row.originSeq! >= cut),
-            label,
-          ).toBe(true);
-          expect(
-            sender.messages
-              .filter((row) => row.ackState === 4)
-              .map((row) => row.nonce),
-            label,
-          ).toEqual([...pending]);
-        };
-        for (const [index, op] of selected.entries()) {
-          if (index === split) {
-            sender = applyTaskControl(sender, {
-              type: "task_history_end",
-              tid: 1,
-            });
-            observer = applyTaskControl(observer, {
-              type: "task_history_end",
-              tid: 1,
-            });
-            compare("history end");
-          }
-          sender = reduce(sender, op);
-          observer = reduce(observer, op);
-          const nonce = nonceOf(op);
-          if (nonce !== undefined) pending.delete(nonce);
-          compare(`seq ${op.seq}`);
-        }
-        if (split === selected.length) {
-          sender = applyTaskControl(sender, {
-            type: "task_history_end",
-            tid: 1,
-          });
-          observer = applyTaskControl(observer, {
-            type: "task_history_end",
-            tid: 1,
-          });
-          compare("history end");
-        }
+        const finish = (task: TaskState) =>
+          applyTaskControl(task, { type: "task_history_end", tid: 1 });
+        const prefix = selected.slice(0, split);
+        const liveSuffix = selected.slice(split);
+        const replayed = finish(prefix.reduce(reduce, start(initial)));
+        const combined = liveSuffix.reduce(reduce, replayed);
+        const full = replay(initial, operations, cut);
+        const label = `cut ${cut}; split ${split}`;
+        expect(stored(combined), label).toEqual(stored(full));
+        expect(
+          stored(combined).every((row) => row.originSeq! >= cut),
+          label,
+        ).toBe(true);
       }
     }
   },

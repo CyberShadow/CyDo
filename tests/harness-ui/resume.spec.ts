@@ -1,3 +1,4 @@
+import { requestPromptReader } from "../lib/outbox-requests";
 import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
@@ -14,9 +15,7 @@ import {
   assistantText,
   currentTaskTid,
   enterSession,
-  historyPathForTask,
   queryLiveBackendDb,
-  readHistoryFile,
   sendMessage,
 } from "./fixtures";
 
@@ -72,10 +71,10 @@ rejectedSteerTest(
       ws.on("framesent", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (
-          frame.type === "message" &&
-          JSON.stringify(frame.content).includes(followUp)
+          frame.type === "seal_draft" &&
+          frame.text === followUp
         ) {
-          outbound.push(frame.correlation_id);
+          outbound.push(frame.item_id);
         }
       });
     });
@@ -130,6 +129,7 @@ rejectedSteerTest(
     expect(deliveries()).toBe(0);
     expect(outbound).toHaveLength(1);
 
+    await expect(page.locator(".btn-send:visible").first()).toBeEnabled();
     await composer.press("Enter");
     await expect(reply).toBeVisible();
     await expect(submitted).toHaveCount(1);
@@ -521,9 +521,9 @@ test(
   },
 );
 
-// Claude-only: uses the native user UUID from Claude's persisted transcript.
+// Claude's provider capture identifies which prompt reached the agent.
 test(
-  "retires a replayed Claude send after a backend restart",
+  "a restart after the write delivers once and resends nothing",
   { tag: "@claude-only" },
   async ({ page, backend }) => {
     const prompt = 'reply with "restart-dedup-reply"';
@@ -531,75 +531,35 @@ test(
     if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
 
     await enterSession(page);
-    await sendMessage(page, 'reply with "restart-dedup-ready"');
-    await expect(assistantText(page, "restart-dedup-ready")).toBeVisible();
     await sendMessage(page, prompt);
     await expect(assistantText(page, "restart-dedup-reply")).toBeVisible();
-
     const tid = currentTaskTid(page);
-    const userRow = readHistoryFile(historyPathForTask(tid))
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
-      .find(
-        (row) =>
-          row.type === "user" &&
-          (row.message.content === prompt ||
-            (Array.isArray(row.message.content) &&
-              row.message.content.some(
-                (block: { type: string; text?: string }) =>
-                  block.type === "text" && block.text === prompt,
-              ))),
-      );
-    const nonce: string = userRow?.uuid;
-    expect(nonce).toMatch(/^[0-9a-f-]{36}$/);
 
-    await backend.stop();
-    let receivedDuplicate = false;
+    const sends: string[] = [];
     page.on("websocket", (socket) => {
-      socket.on("framereceived", ({ payload }) => {
-        const frame = JSON.parse(payload.toString());
-        if (
-          frame.type === "cydo/submission_duplicate" &&
-          frame.tid === tid &&
-          frame.browser_nonce === nonce
-        ) {
-          receivedDuplicate = true;
-        }
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
+      socket.on("framesent", ({ payload }) => {
+        const { type } = JSON.parse(payload.toString());
+        if (type === "seal_draft" || type === "message") sends.push(type);
       });
     });
-    await page.evaluate(
-      (entry) => localStorage.setItem("cydo.outbox.v1", JSON.stringify([entry])),
-      {
-        tid,
-        nonce,
-        content: [{ type: "text", text: prompt }],
-        createdAt: Date.now(),
-      },
-    );
+    await backend.stop();
     await backend.start();
 
-    await expect
-      .poll(() => receivedDuplicate, {
-        message: "expected the duplicate receipt for the replayed send",
-      })
-      .toBe(true);
-
-    await expect
-      .poll(() => page.evaluate(() => localStorage.getItem("cydo.outbox.v1")))
-      .toBe("[]");
-    await page.locator(`.sidebar-item[data-tid="${tid}"]`).click();
+    await page.reload();
+    await expect(page).toHaveURL(new RegExp(`/task/${tid}$`));
     await expect(assistantText(page, "restart-dedup-reply")).toBeVisible();
     await expect(
       page.locator(".message.user-message:visible", { hasText: prompt }),
     ).toHaveCount(1);
+    expect(sends).toEqual([]);
 
+    const readPrompts = requestPromptReader([prompt]);
     const deliveries = readFileSync(capture, "utf8")
+      .trimEnd()
       .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as { userText: string | null })
-      .filter(({ userText }) => userText === prompt);
-    expect(deliveries).toHaveLength(1);
+      .flatMap((line) => readPrompts(JSON.parse(line)));
+    expect(deliveries).toEqual([prompt]);
   },
 );
 

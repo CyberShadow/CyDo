@@ -118,10 +118,12 @@ test.describe("explicit executable override", () => {
       });
       expect(lookup.status).toBe(0);
       await enterSession(page);
-      await sendMessage(page, 'Please reply with "unexpected PATH fallback"');
-      await expect(page.locator(".command-error-message")).toHaveText(
+      const prompt = 'Please reply with "unexpected PATH fallback"';
+      await sendMessage(page, prompt);
+      await expect(page.locator(".welcome-prompt [role='alert']")).toContainText(
         "Failed to execute `" + executable + "`: No such file or directory",
       );
+      await expect(page.locator(".input-textarea:visible")).toHaveValue(prompt);
     },
   );
 });

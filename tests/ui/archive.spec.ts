@@ -272,3 +272,96 @@ test("URL routing for archive nodes", async ({ page, agentType }) => {
   // Archive placeholder must be shown (not "Loading task...")
   await expect(page.locator(".archive-placeholder")).toBeVisible();
 });
+
+function observeArchiveComposer(page: Page) {
+  const seals: Array<{ tid: number; text: string; correlation_id: string }> = [];
+  const drafts: Array<{
+    tid: number;
+    op: string;
+    text: string;
+    correlation_id?: string;
+  }> = [];
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname !== "/_/ws") return;
+    socket.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "seal_draft") seals.push(frame);
+    });
+    socket.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "draft_updated") drafts.push(frame);
+    });
+  });
+  return { seals, drafts };
+}
+
+async function checkArchivedComposer(
+  page: Page,
+  wire: ReturnType<typeof observeArchiveComposer>,
+  text: string,
+) {
+  const tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+  const baseline = wire.seals.length;
+  const seals = () =>
+    wire.seals.slice(baseline).filter((frame) => frame.tid === tid);
+  const input = page.locator(".input-textarea:visible");
+  const send = page.locator(".btn-send:visible");
+  const archive = page.locator(".btn-banner-archive");
+
+  await archive.click();
+  await expect(archive).toHaveAttribute("aria-label", "Unarchive");
+  await expect(input).toBeEditable();
+  await input.fill(text);
+  await expect
+    .poll(() =>
+      wire.drafts.find(
+        (frame) => frame.tid === tid && frame.op === "set" && frame.text === text,
+      ),
+    )
+    .toBeDefined();
+  await expect(input).toHaveValue(text);
+
+  // Force a real pointer click so Playwright does not wait for enablement.
+  await send.click({ force: true });
+  await input.press("Enter");
+  await expect(send).toBeDisabled();
+
+  await archive.click();
+  await expect(archive).toHaveAttribute("aria-label", "Archive");
+  await expect(send).toBeEnabled();
+  expect(seals()).toEqual([]);
+
+  await send.click();
+  await expect
+    .poll(() =>
+      wire.drafts.find(
+        (frame) =>
+          frame.tid === tid &&
+          frame.op === "seal" &&
+          frame.correlation_id &&
+          frame.correlation_id === seals()[0]?.correlation_id,
+      ),
+    )
+    .toBeDefined();
+  expect(seals()).toEqual([expect.objectContaining({ text })]);
+}
+
+test("archived stopped task keeps its composer editable and seals only after unarchive", async ({
+  page,
+  agentType,
+}) => {
+  const wire = observeArchiveComposer(page);
+  await createCompletedTask(page, "before-archive", agentType);
+  await checkArchivedComposer(page, wire, 'Please reply with "after-archive"');
+});
+
+test("archived unstarted draft keeps its composer editable and seals only after unarchive", async ({
+  page,
+}) => {
+  const wire = observeArchiveComposer(page);
+  await enterSession(page);
+  await page.locator(".input-textarea:visible").fill("draft before archiving");
+  await expect(page).toHaveURL(/\/task\/\d+$/);
+  await expect(page.locator(".btn-send:visible")).toBeEnabled();
+  await checkArchivedComposer(page, wire, 'Please reply with "restored-draft"');
+});

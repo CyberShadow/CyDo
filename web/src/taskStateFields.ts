@@ -63,7 +63,6 @@ export const taskStateFieldClasses = {
   outlinePrefix: "window",
   storedSubmissions: "history",
   // Outbox-owned rows within messages also belong to the current connection.
-  optimisticNonces: "connection",
   historyLength: "window",
   historyCheckpoint: "window",
   pendingCheckpoint: "sync",
@@ -101,6 +100,8 @@ export const taskStateFieldClasses = {
   serverDraft: "catalog",
   draftRev: "catalog",
   outbox: "catalog",
+  pendingSeals: "connection",
+  composerSendBlocked: "connection",
   ordinaryDraftPresent: "connection",
   publishedReplay: "connection",
   serverDraftImages: "catalog",

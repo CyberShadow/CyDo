@@ -5313,7 +5313,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure(bo
 		app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		assert(task.status == TaskStatus.pending);
 		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_draft",
-			tid: tid, content: JSONFragment(toJson(prompt)))));
+			tid: tid, base_rev: Nullable!long(task.draftRev), content: JSONFragment(toJson(prompt)))));
 		app.handleWsMessage(fixture.socket, toJson(send));
 		drainNextTicks();
 	}

@@ -360,6 +360,7 @@ enum TaskResourceKind : string
 
 struct TaskCapabilities
 {
+	@WireSemantics("Capability admission for seal_draft. Paused, archived and archiving tasks cannot seal a prompt even when draft editing is admitted.")
 	bool send;
 	bool interrupt;
 	bool stop;
@@ -1662,6 +1663,7 @@ enum WsRequestType : string
 	suggestion_outcome = "suggestion_outcome",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
+	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_task_overrides = "set_task_overrides",
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
@@ -1684,10 +1686,13 @@ enum WsRequestType : string
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_task_type = "set_task_type",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_entry_point = "set_entry_point",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_agent_name = "set_agent_name",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_draft_selection = "set_draft_selection",
 	request_task_types = "request_task_types",
 }
@@ -1874,13 +1879,13 @@ unittest
 	@JSONOptional string draft;
 }
 
-@WireSemantics("Replace the composer text at base_rev and increment the revision. A stale base_rev returns draft_conflict without changing state.")
+@WireSemantics("Replace the composer text at base_rev and increment the revision. A missing base_rev returns validation and a stale base_rev returns draft_conflict, both without changing state.")
 @JSONPartial struct SetDraftRequest
 {
 	@JSONRequired string type = "set_draft";
 	@JSONRequired int tid = -1;
-	@WireSemantics("If omitted, the write is last-writer-wins.")
-	@JSONOptional long base_rev;
+	@WireSemantics("Required composer revision from the latest task entry or draft_updated frame.")
+	@JSONRequired long base_rev;
 	@WireSemantics("Omitting content clears the composer.")
 	@JSONOptional string content;
 	@JSONOptional string correlation_id;

@@ -959,7 +959,7 @@ templateTest(
   },
 );
 
-test("persisted editors keep delayed writes scoped to their tids across A/B/A routing", async ({
+test("persisted editors keep blur writes scoped to their tids across A/B/A routing", async ({
   page,
   browser,
   baseURL,
@@ -1046,17 +1046,13 @@ test("persisted editors keep delayed writes scoped to their tids across A/B/A ro
   await page.locator(".input-textarea:visible").fill(latestA);
   await navigateFromEditor(tidB);
   await expectControlledForm(page, textB, "blank", agentB);
-  await page.clock.runFor(499);
-  expect(writes()).toEqual([]);
-  await page.clock.runFor(1);
   await expect.poll(writes).toEqual([[tidA, latestA]]);
+  await page.clock.runFor(500);
+  expect(writes()).toEqual([[tidA, latestA]]);
 
   await page.locator(".input-textarea:visible").fill(latestB);
   await navigateFromEditor(tidA);
   await expectControlledForm(page, latestA, baselineEntryPoint, agentALatest);
-  await page.clock.runFor(499);
-  expect(writes()).toEqual([[tidA, latestA]]);
-  await page.clock.runFor(1);
   await expect.poll(writes).toEqual([
     [tidA, latestA],
     [tidB, latestB],

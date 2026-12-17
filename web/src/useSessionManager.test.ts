@@ -169,7 +169,6 @@ describe("task observation adapter", () => {
       ),
     ).toEqual({
       ...idleFacts,
-      text: "",
       entryPoint: "",
       agent: "",
       status: "pending",
@@ -218,14 +217,14 @@ describe("draft projection validation", () => {
 
   const projected = { ...task, title: form.text, agentName: form.agent };
   it("reuses the task when the draft projection is already applied", () => {
-    expect(projectDraftTask(projected, 71, form)).toBe(projected);
+    expect(projectDraftTask(projected, 71, form, form.text)).toBe(projected);
   });
 
   it.each(["title", "entryPoint", "agentName"] as const)(
     "replaces the task when the projected %s changes",
     (field) => {
       const previous = Object.freeze({ ...projected, [field]: "old value" });
-      const next = projectDraftTask(previous, 71, form);
+      const next = projectDraftTask(previous, 71, form, form.text);
       expect(next).not.toBe(previous);
       expect(next).toEqual(projected);
     },
@@ -241,6 +240,7 @@ describe("draft projection validation", () => {
         },
         71,
         { ...form, agent: null },
+        form.text,
       ),
     ).toMatchObject({
       agentName: "snapshot-agent",
@@ -250,14 +250,14 @@ describe("draft projection validation", () => {
   });
 
   it("requires the underlying task", () => {
-    expect(() => projectDraftTask(undefined, 71, form)).toThrow(
+    expect(() => projectDraftTask(undefined, 71, form, form.text)).toThrow(
       "Draft projection requires task 71",
     );
   });
 
   it("keeps the saved task type while projecting a different entry", () => {
     expect(
-      projectDraftTask(task, 71, { ...form, entryPoint: "other" }),
+      projectDraftTask(task, 71, { ...form, entryPoint: "other" }, form.text),
     ).toMatchObject({
       taskType: "snapshot-type",
       entryPoint: "other",

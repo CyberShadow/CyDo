@@ -472,6 +472,7 @@ test(
     await sendMessage(page, after);
     const afterPrompt = promptMessage(page, after);
     await expect(afterPrompt).toBeVisible({ timeout });
+    await expect(lastAssistantText(page, /^AFTER$/)).toBeVisible({ timeout });
     await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
 
     const setup = messageContaining(page, banner).locator(

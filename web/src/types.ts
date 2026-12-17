@@ -1,3 +1,4 @@
+import type { PendingSeal } from "./composerModel";
 import type { OutboxEntry } from "./protocol";
 import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
@@ -84,12 +85,15 @@ export interface DisplayMessage {
     | "parse_error";
   content: AssistantContentBlock[];
   model?: string;
-  /** Ack level: 4=sent/no backend ack, 3=backend acked, 2=agent acked, 1=in LLM context. */
+  /** Ack level: 4=outbox placeholder, 3=backend acked, 2=agent acked, 1=in LLM context. */
   ackState?: 1 | 2 | 3 | 4;
   /** Nonce correlating this message to a send; present on ackState≥3 messages. */
   nonce?: string;
-  /** The local send had no durable outbox entry because its write failed. */
-  outboxWriteFailed?: boolean;
+  outboxRow?: {
+    label: "Starting…" | "Queued" | "Sending…";
+    images: OutboxEntry["images"];
+    recallable: boolean;
+  };
   nativeSubmissionUuid?: string;
   correlationId?: string;
   pending?: boolean;
@@ -461,7 +465,6 @@ export interface TaskState {
   historyWindowStart: number;
   outlinePrefix: readonly HistoryOutlineEntry[];
   storedSubmissions?: StoredSubmissions;
-  optimisticNonces?: ReadonlySet<string>;
   historyLength: number;
   historyCheckpoint?: HistoryCheckpoint;
   pendingCheckpoint?: HistoryCheckpoint;
@@ -529,6 +532,8 @@ export interface TaskState {
   serverDraft?: string;
   draftRev: number;
   outbox: OutboxEntry[];
+  pendingSeals: readonly PendingSeal[];
+  composerSendBlocked?: boolean;
   ordinaryDraftPresent?: boolean;
   publishedReplay?: {
     draftIndicatorPresent: boolean;
@@ -593,6 +598,7 @@ export function makeTaskState(
     inputState: "stopped",
     draftRev: 0,
     outbox: [],
+    pendingSeals: sharedEmptyArray,
     serverDraftImages: { images: sharedEmptyArray, seq: 0 },
     recoveredDrafts: sharedEmptyArray,
     recoveredDraftSeq: 0,

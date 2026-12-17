@@ -1,7 +1,7 @@
 import { ConversationOutline } from "../components/ConversationOutline";
 import { conversationOutline, wholeTaskOutline } from "../conversationOutline";
 import type { TaskState } from "../types";
-import { hasDraftText } from "../ordinaryDraftStore";
+import { hasDraftText } from "../composerModel";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { TaskStore } from "../taskStore";
 import { taskUuid } from "../taskProjections";
@@ -270,7 +270,6 @@ function HeadlessSession({
       onApproveRetry={unexpectedInteraction}
       onUndoConfirm={unexpectedInteraction}
       onUndoDismiss={unexpectedInteraction}
-      onAcknowledgeRecoveredDrafts={unexpectedInteraction}
       ordinaryDraftStore={draftStore}
       draftImageUploads={createDraftImageUploads(unexpectedInteraction)}
       onSaveDraft={unexpectedInteraction}

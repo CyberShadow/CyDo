@@ -601,3 +601,29 @@ private string prepend(string prefix, string composer)
 		return prefix;
 	return prefix.stripRight ~ "\n\n" ~ composer.stripLeft;
 }
+
+unittest
+{
+	import std.json : parseJSON;
+	import std.uni : isWhite;
+	import std.utf : toUTF8;
+
+	const table = parseJSON(import("composer-whitespace.json"));
+	dchar[] white;
+	foreach (dchar cp; 0 .. 0x110000)
+		if (cp.isWhite)
+			white ~= cp;
+	assert(white == table["white"].array.map!(cp => cast(dchar) cp.integer).array);
+	foreach (value; table["white"].array)
+	{
+		auto space = [cast(dchar) value.integer].toUTF8;
+		assert(prepend("prefix" ~ space, space ~ "tail") == "prefix\n\ntail");
+		assert((space ~ "item" ~ space).strip == "item");
+	}
+	foreach (value; table["nonwhite"].array)
+	{
+		auto scalar = [cast(dchar) value.integer].toUTF8;
+		assert(prepend("prefix" ~ scalar, scalar ~ "tail") ==
+			"prefix" ~ scalar ~ "\n\n" ~ scalar ~ "tail");
+	}
+}

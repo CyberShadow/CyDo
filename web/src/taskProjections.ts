@@ -1,4 +1,4 @@
-import { hasDraftText } from "./ordinaryDraftStore";
+import { hasDraftText } from "./composerModel";
 import { historyBusy } from "./taskFrames";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { computeStatusClass } from "./taskStatus";
@@ -30,7 +30,15 @@ const statusLabels: Record<string, string> = {
   draft: "Draft",
 };
 
-function taskStatusClass(task: TaskState) {
+function startingDraft(task: TaskState): boolean {
+  return (
+    task.status === "pending" &&
+    !task.firstSubmissionAccepted &&
+    (task.alive || task.outbox.length > 0 || task.pendingSeals.length > 0)
+  );
+}
+
+function taskStatusClass(task: TaskState, starting = false) {
   return computeStatusClass({
     paused: task.paused,
     alive: task.alive,
@@ -40,6 +48,7 @@ function taskStatusClass(task: TaskState) {
     resumable: task.resumable,
     status: task.status,
     hasMessages: task.messages.length > 0,
+    startingDraft: starting,
   });
 }
 
@@ -74,7 +83,7 @@ export function linkView(task: TaskState) {
 export function ordinaryDraftIndicatorPresent(task: TaskState) {
   return (
     task.tid !== null &&
-    taskStatusClass(task) !== "draft" &&
+    taskStatusClass(task, startingDraft(task)) !== "draft" &&
     (task.ordinaryDraftPresent ?? hasDraftText(task.serverDraft ?? ""))
   );
 }
@@ -115,6 +124,7 @@ export function taskSummary(task: TaskState) {
     createdAt: task.createdAt,
     serverDraft: task.serverDraft,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
+    startingDraft: startingDraft(task),
     usageAgent: task.usageAgent,
     creatorTid: task.creatorTid,
     hasMessages: task.messages.length > 0,
@@ -154,7 +164,7 @@ export function sidebarRow(task: TaskState) {
       serverDraft: task.serverDraft,
       hasMessages: task.messages.length > 0,
     }),
-    statusClass: taskStatusClass(task),
+    statusClass: taskStatusClass(task, startingDraft(task)),
     taskType: task.taskType,
     resourceKind: task.resourceKind,
     hasPendingQuestion: task.hasPendingQuestion,
@@ -167,8 +177,15 @@ export function sidebarRow(task: TaskState) {
   };
 }
 
-export function isFoldEligible(status: TaskState["status"]) {
-  return status === "completed" || status === "failed" || status === "pending";
+export function isFoldEligible(
+  status: TaskState["status"],
+  statusClass?: string,
+) {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    (status === "pending" && statusClass !== "starting")
+  );
 }
 
 function sidebarKey(task: TaskState) {
@@ -186,7 +203,9 @@ function sidebarKey(task: TaskState) {
     childCount: task.childCount,
     lastActive: task.lastActive,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
-    statusClass: includeFoldDetails ? taskStatusClass(task) : undefined,
+    statusClass: includeFoldDetails
+      ? taskStatusClass(task, startingDraft(task))
+      : undefined,
     hasPendingQuestion: includeFoldDetails
       ? task.hasPendingQuestion
       : undefined,
@@ -208,6 +227,7 @@ export function paneIdentity(task: TaskState) {
 
 export function draftBannerMetadata(task: TaskState) {
   return {
+    error: task.error,
     canManage: !!task.capabilities?.manage,
     agentName: task.agentName,
     agentBound: task.agentBound,
@@ -248,7 +268,10 @@ export const taskIndexKeys = {
     pendingEmpty:
       task.status === "pending" &&
       task.messages.length === 0 &&
-      !task.isProcessing,
+      !task.isProcessing &&
+      !task.alive &&
+      task.outbox.length === 0 &&
+      task.pendingSeals.length === 0,
     everLoaded: task.everLoaded,
     historyLoaded: task.historyLoaded,
   }),
@@ -333,7 +356,7 @@ function canCompose(task: TaskState): boolean {
   const caps = task.capabilities;
   return (
     !!caps?.draft &&
-    (caps.send || (task.paused && !task.resourceKind)) &&
+    (!task.resourceKind || caps.send) &&
     !task.browseOnly &&
     task.status !== "importable" &&
     !(task.error && !task.alive && !task.resumable)
@@ -346,6 +369,7 @@ export function canTaskActivateSuggestion(
 ): boolean {
   return (
     canCompose(task) &&
+    (fill || !!task.capabilities?.send) &&
     (task.paused ? fill : !task.isProcessing) &&
     !task.ending &&
     !(
@@ -457,11 +481,6 @@ export function transcriptFrame(task: TaskState) {
   };
 }
 
-const pausedSendBlocked = Object.freeze({
-  reason: "Task is paused. Resume it to send messages.",
-  label: "Paused",
-});
-
 export function composer(task: TaskState) {
   const caps = task.capabilities;
   const ask = caps?.respond ? task.pendingAskUser : undefined;
@@ -487,12 +506,13 @@ export function composer(task: TaskState) {
     browseOnly: task.browseOnly,
     importWorkspaces: task.importWorkspaces,
     importUnavailableReason: task.importUnavailableReason,
-    recoveredDrafts: task.recoveredDrafts,
-    sendBlocked: task.paused ? pausedSendBlocked : undefined,
+
     isProcessing: task.isProcessing,
     resumable: task.resumable,
     serverDraft: task.serverDraft,
     serverDraftImages: task.serverDraftImages,
+    pendingSeals: task.pendingSeals,
+    composerSendBlocked: !caps?.send || task.composerSendBlocked,
     status: task.status,
     uuid: task.uuid,
     agentDialog: caps?.respond ? task.pendingAgentDialog : undefined,

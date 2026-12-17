@@ -5,24 +5,17 @@ import {
   draftUpdatedMessage,
 } from "./testFixtures/controlMessages";
 import { reduceTaskEvent } from "./taskFrames";
-import { dispatchServerFrame } from "./frameDispatch";
-import { submissionIdentityCases } from "./testing/submissionIdentityCases";
-import {
-  deliverFixtureEvent,
-  fixtureEventStream,
-} from "./testing/isolatedEventFixtures";
+import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
-import { draftBannerMetadata, sidebarRow } from "./taskProjections";
+import { composer, draftBannerMetadata, sidebarRow } from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
 import { TaskStoreContext, useTidProjection } from "./useTaskStore";
 
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
-import { expectSendWireOrder } from "./test-support/sendWireOrder";
 import type { Connection } from "./connection";
-import { InputBox } from "./components/InputBox";
 import {
   createDraftImageUploads,
   type DraftImageUploader,
@@ -30,8 +23,7 @@ import {
 } from "./draftImageUploads";
 import { DraftImageUploadRefused } from "./draftImages";
 import type { DraftImageUploadResponse } from "./protocol";
-import { DraftSessionView, SessionView } from "./components/SessionView";
-import { DevModeContext } from "./devMode";
+import { DraftSessionView } from "./components/SessionView";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
 import renderToString from "preact-render-to-string";
 import { waitFor } from "./test-support/waitFor";
@@ -48,13 +40,10 @@ import {
   type ControlledImageStore,
 } from "./controlledImageStore";
 import { actStep } from "./test-support/preactAct";
-import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
 import type {
   TaskHistoryStartMessage,
   AgnosticEvent,
-  ContentBlock,
   ControlMessage,
-  ErrorMessage,
   TaskListEntry,
 } from "./protocol";
 import { parseRoute } from "./routing";
@@ -77,7 +66,6 @@ function requireWriteId(value: unknown): string {
 }
 
 const testState = vi.hoisted(() => {
-  const emptySnapshot = [] as const;
   const state = {
     uuid: "submission-uuid",
     issuedUuids: new Set<string>(),
@@ -85,26 +73,6 @@ const testState = vi.hoisted(() => {
     hidden: true,
     animationFrames: new Map<number, (timestamp: number) => void>(),
     nextAnimationFrame: 0,
-    useRealOutbox: false,
-    outboxEntries: [] as OutboxEntry[],
-    outboxListeners: new Set<() => void>(),
-    outbox: {
-      all: vi.fn(),
-      add: vi.fn(),
-      remove: vi.fn(),
-      acceptSend: vi.fn(),
-      acknowledgeDraft: vi.fn(),
-      removeForTask: vi.fn(),
-      forgetAcceptedDraftImages: vi.fn(),
-      byTid: vi.fn(),
-      hasTask: vi.fn(),
-      byTidSnapshot: vi.fn(() => emptySnapshot),
-      hiddenDraftImageIds: vi.fn(),
-      subscribe: vi.fn((listener: () => void) => {
-        state.outboxListeners.add(listener);
-        return () => state.outboxListeners.delete(listener);
-      }),
-    },
     route: {
       workspace: "source" as string | null,
       project: "project" as string | null,
@@ -117,16 +85,17 @@ const testState = vi.hoisted(() => {
     connection: null as {
       onTaskMessage: Connection["onTaskMessage"];
       onUnconfirmedUserMessage: Connection["onUnconfirmedUserMessage"];
-      onControlMessage:
-        | ((message: ControlMessage, ownDraftEcho?: true) => void)
-        | null;
+      onControlMessage: ((message: ControlMessage) => void) | null;
       onStatusChange: Connection["onStatusChange"];
       onProtocolMismatch: Connection["onProtocolMismatch"];
       createTask: ReturnType<typeof vi.fn>;
       deleteTask: ReturnType<typeof vi.fn>;
-      saveDraft: ReturnType<typeof vi.fn>;
+      writeComposer: ReturnType<typeof vi.fn<Connection["writeComposer"]>>;
+      recallOutboxItem: ReturnType<
+        typeof vi.fn<Connection["recallOutboxItem"]>
+      >;
       removeDraftImages: ReturnType<typeof vi.fn>;
-      sendMessage: ReturnType<typeof vi.fn<Connection["sendMessage"]>>;
+      sendMessage: ReturnType<typeof vi.fn<() => never>>;
       sendSuggestionOutcome: ReturnType<
         typeof vi.fn<Connection["sendSuggestionOutcome"]>
       >;
@@ -193,77 +162,6 @@ const testState = vi.hoisted(() => {
     state.animationFrames.delete(id);
   });
 
-  state.outbox.all.mockImplementation(() => [...state.outboxEntries]);
-  state.outbox.add.mockImplementation((...additions: OutboxEntry[]) => {
-    for (const entry of additions) {
-      state.outboxEntries = state.outboxEntries.filter(
-        (candidate) =>
-          candidate.nonce !== entry.nonce &&
-          !(
-            candidate.tid === entry.tid &&
-            candidate.recoveredDraft !== undefined &&
-            entry.recoveredDraft !== undefined
-          ),
-      );
-      state.outboxEntries.push(entry);
-    }
-    for (const listener of state.outboxListeners) listener();
-    return true;
-  });
-  state.outbox.remove.mockImplementation((nonce: string) => {
-    state.outboxEntries = state.outboxEntries.filter(
-      (entry) => entry.nonce !== nonce,
-    );
-    for (const listener of state.outboxListeners) listener();
-  });
-  state.outbox.acceptSend.mockImplementation((tid: number, nonce: string) => {
-    const previous = state.outboxEntries;
-    state.outboxEntries = previous.filter(
-      (entry) =>
-        entry.tid !== tid ||
-        entry.nonce !== nonce ||
-        entry.recoveredDraft !== undefined ||
-        entry.cancelledWithAttachments,
-    );
-    if (previous.length !== state.outboxEntries.length) {
-      for (const listener of state.outboxListeners) listener();
-    }
-  });
-  state.outbox.acknowledgeDraft.mockImplementation(
-    (tid: number, nonce: string) => {
-      state.outboxEntries = state.outboxEntries.filter(
-        (entry) =>
-          entry.tid !== tid ||
-          entry.nonce !== nonce ||
-          entry.recoveredDraft === undefined,
-      );
-    },
-  );
-  state.outbox.removeForTask.mockImplementation(
-    (tid: number, keepRecoveredDraft = false) => {
-      state.outboxEntries = state.outboxEntries.filter(
-        (entry) =>
-          entry.tid !== tid ||
-          (keepRecoveredDraft && entry.recoveredDraft !== undefined),
-      );
-    },
-  );
-  state.outbox.hasTask.mockImplementation((tid: number) =>
-    state.outboxEntries.some((entry) => entry.tid === tid),
-  );
-  state.outbox.byTid.mockImplementation((tid: number) =>
-    state.outboxEntries.filter((entry) => entry.tid === tid),
-  );
-  state.outbox.hiddenDraftImageIds.mockImplementation((tid: number) => {
-    const ids = new Set<string>();
-    for (const entry of state.outbox.byTid(tid) as OutboxEntry[]) {
-      if (!isPendingSend(entry) || !Array.isArray(entry.content)) continue;
-      for (const block of entry.content as ContentBlock[]) {
-        if (block.type === "draft_image") ids.add(block.id!);
-      }
-    }
-    return ids;
-  });
   return Object.assign(state, {
     renderedPath,
     navigateBrowser: (path: string) => {
@@ -285,9 +183,7 @@ vi.mock("./connection", () => {
   class MockConnection {
     onTaskMessage: Connection["onTaskMessage"] = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
-    onControlMessage:
-      | ((message: ControlMessage, ownDraftEcho?: true) => void)
-      | null = null;
+    onControlMessage: ((message: ControlMessage) => void) | null = null;
     onStatusChange: Connection["onStatusChange"] = null;
     onProtocolMismatch: Connection["onProtocolMismatch"] = null;
     onClientError: ((message: string) => void) | null = null;
@@ -299,7 +195,7 @@ vi.mock("./connection", () => {
     readonly disconnect = vi.fn(() => {
       this.onStatusChange?.("disconnected");
     });
-    readonly createTask = vi.fn();
+    readonly createTask = vi.fn<Connection["createTask"]>();
     readonly deleteTask = vi.fn();
     readonly setTaskTitle = vi.fn();
     readonly setTaskOverrides = vi.fn();
@@ -309,9 +205,14 @@ vi.mock("./connection", () => {
     readonly setEntryPoint = vi.fn();
     readonly setAgentName = vi.fn();
     readonly setTaskType = vi.fn<Connection["setTaskType"]>();
-    readonly saveDraft = vi.fn();
+    readonly writeComposer = vi.fn<Connection["writeComposer"]>(() => true);
+    readonly recallOutboxItem = vi.fn<Connection["recallOutboxItem"]>(
+      () => true,
+    );
     readonly removeDraftImages = vi.fn();
-    readonly sendMessage = vi.fn<Connection["sendMessage"]>(() => true);
+    readonly sendMessage = vi.fn(() => {
+      throw new Error("Legacy message transport used");
+    });
     readonly sendSuggestionOutcome =
       vi.fn<Connection["sendSuggestionOutcome"]>();
     readonly requestTaskTypes = vi.fn();
@@ -325,21 +226,6 @@ vi.mock("./connection", () => {
   }
 
   return { Connection: MockConnection };
-});
-
-vi.mock("./outbox", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./outbox")>();
-  return {
-    ...actual,
-    outbox: new Proxy(testState.outbox, {
-      get(mock, method): unknown {
-        return Reflect.get(
-          testState.useRealOutbox ? actual.outbox : mock,
-          method,
-        );
-      },
-    }),
-  };
 });
 
 import {
@@ -487,21 +373,6 @@ function replyWithEmptyHistory(
     generation: 1,
   });
   connection.onControlMessage?.({ type: "task_history_end", tid });
-}
-
-async function subscribeToOrdinaryHistory(
-  connection: NonNullable<typeof testState.connection>,
-  tid: number,
-): Promise<void> {
-  await act(() => connection.onControlMessage?.(workspaceCatalog()));
-  const previousTid = testState.route.tid;
-  testState.route.tid = String(tid);
-  await renderManager();
-  await act(() => {
-    replyWithEmptyHistory(connection, tid);
-  });
-  testState.route.tid = previousTid;
-  await renderManager();
 }
 
 async function renderManager(): Promise<ManagerUnderTest> {
@@ -739,16 +610,17 @@ async function prepareSubmittingDraft() {
   }
   await act(() => {
     draftView.onTextChange("submit before acknowledgement");
-    draftView.onSubmit("submit before acknowledgement", []);
   });
-  expect(testState.connection!.createTask).toHaveBeenCalledWith(
-    "source",
-    "/source-project",
-    "entry",
-    [{ type: "text", text: "submit before acknowledgement" }],
-    undefined,
-    "submission-uuid",
-  );
+  await waitForManagerCall(() => {
+    expect(testState.connection!.createTask).toHaveBeenCalledWith(
+      "source",
+      "/source-project",
+      "entry",
+      "",
+      undefined,
+      "submission-uuid",
+    );
+  });
 }
 
 async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
@@ -765,7 +637,7 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
       "source",
       "/source-project",
       "entry",
-      undefined,
+      "",
       undefined,
       "submission-uuid",
     );
@@ -785,14 +657,7 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
       task: persistedSnapshot(71, ""),
     });
   });
-  const connection = testState.connection!;
-  await act(() => {
-    connection.onControlMessage?.({
-      type: "task_write_result",
-      tid: 71,
-      correlation_id: requireWriteId(connection.saveDraft.mock.lastCall![3]),
-    });
-  });
+  await acknowledgeComposerSave(testState.connection!);
   testState.route.tid = "71";
   const attached = (await renderManager()).draftView;
   if (!attached || attached.kind !== "resolved") {
@@ -816,12 +681,34 @@ async function prepareCreatingDraft(): Promise<string> {
       "source",
       "/source-project",
       "entry",
-      undefined,
+      "",
       undefined,
       correlationId,
     );
   });
   return correlationId;
+}
+
+async function acknowledgeComposerSave(connection: MockSocket) {
+  const request = connection.writeComposer.mock.lastCall?.[0];
+  if (request?.type !== "set_draft") throw new Error("Expected a draft save");
+  const correlation = requireWriteId(request.correlation_id);
+  await act(() => {
+    connection.onControlMessage?.(
+      draftUpdatedMessage(
+        request.tid,
+        request.base_rev + 1,
+        request.content ?? "",
+        correlation,
+      ),
+    );
+    connection.onControlMessage?.({
+      type: "task_write_result",
+      tid: request.tid,
+      correlation_id: correlation,
+    });
+  });
+  await flushAnimationFrames();
 }
 
 function activeSnapshot(tid: number): TaskSnapshotEntry {
@@ -931,9 +818,10 @@ function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
       correlation_id: correlationId,
     }) satisfies ControlMessage,
   );
+  const draft: unknown = testState.connection!.createTask.mock.lastCall?.[3];
   testState.connection!.onControlMessage?.({
     type: "task_updated",
-    task: persistedSnapshot(tid, ""),
+    task: persistedSnapshot(tid, typeof draft === "string" ? draft : ""),
   });
 }
 
@@ -960,22 +848,15 @@ function acceptSubmission(
   );
 }
 
-function rejectSubmission(correlationId: string, tid?: number) {
-  testState.connection!.onControlMessage?.({
-    type: "cydo/submission_rejected",
-    correlation_id: correlationId,
-    ...(tid === undefined ? {} : { tid }),
-    kind: "delivery_failed",
-    reason: "Agent rejected the submission",
-  });
-}
-
 type MockSocket = NonNullable<typeof testState.connection>;
 
-const observeInvalidation = vi.fn<(socket: MockSocket, tid: number) => void>();
+function sealRequests(connection: MockSocket) {
+  return connection.writeComposer.mock.calls
+    .map(([request]) => request)
+    .filter((request) => request.type === "seal_draft");
+}
 
 function historyError(socket: MockSocket, tid: number) {
-  observeInvalidation(socket, tid);
   socket.onControlMessage?.({
     type: "error",
     tid,
@@ -984,30 +865,9 @@ function historyError(socket: MockSocket, tid: number) {
   });
 }
 
-function rejectAdmission(socket: MockSocket, tid: number, nonce: string) {
-  socket.onControlMessage?.({
-    type: "cydo/submission_rejected",
-    tid,
-    correlation_id: nonce,
-    kind: "validation",
-    reason: "Request task history before sending a message",
-  });
-}
-
-function assertWire(socket: MockSocket, tid: number, ...nonces: string[]) {
-  expectSendWireOrder(
-    socket,
-    new Map([[tid, nonces]]),
-    observeInvalidation.mock.calls.flatMap(([source, tid], index) =>
-      source === socket
-        ? [{ tid, order: observeInvalidation.mock.invocationCallOrder[index]! }]
-        : [],
-    ),
-  );
-}
-
 describe("submission acknowledgement routing", () => {
   beforeEach(() => {
+    sessionStorage.clear();
     testState.route.workspace = "source";
     testState.route.project = "project";
     testState.route.tid = null;
@@ -1023,9 +883,6 @@ describe("submission acknowledgement routing", () => {
       .mockReset()
       .mockImplementation(testState.navigateBrowser);
     testState.addToast.mockReset();
-    observeInvalidation.mockClear();
-    testState.outboxEntries = [];
-    for (const method of Object.values(testState.outbox)) method.mockClear();
     manager = null;
     showDraftComposer = false;
     renderOrdinaryComposer = undefined;
@@ -1040,12 +897,6 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       render(null, root);
     });
-    if (testState.useRealOutbox) {
-      outbox.removeForTask(901);
-      localStorage.removeItem("cydo.outbox.v1");
-      localStorage.removeItem("cydo.outbox.accepted-draft-images.v1");
-      testState.useRealOutbox = false;
-    }
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
@@ -1121,65 +972,6 @@ describe("submission acknowledgement routing", () => {
     }).toEqual({ href: "/source/project/task/42", sidebarTids: [42] });
   });
 
-  it("reconciles a harness receipt by native UUID alone", async () => {
-    const { connection } = await seedOrdinaryTask(42);
-    const nativeUuid = "a32a27af-7cc1-429d-888d-637c6cfcf9dd";
-    const event = {
-      type: "item/started",
-      item_id: "harness-user",
-      item_type: "user_message",
-      content: [{ type: "text", text: "harness prompt" }],
-    } satisfies AgnosticEvent;
-    const receipt = (seq: number, base: number | null) =>
-      connection.onUnconfirmedUserMessage?.(
-        42,
-        event,
-        undefined,
-        nativeUuid,
-        false,
-        seq,
-        undefined,
-        base,
-      );
-
-    await act(() => {
-      receipt(1, null);
-    });
-
-    const messages = manager!.getByTid(42)?.messages;
-    expect(messages).toMatchObject([
-      { type: "user", isProvisional: true, nativeSubmissionUuid: nativeUuid },
-    ]);
-    expect(messages?.[0]?.uuid).toBeUndefined();
-    expect(messages?.[0]?.nonce).toBeUndefined();
-
-    await act(() => {
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        42,
-        {
-          ...event,
-          uuid: nativeUuid,
-          is_replay: true,
-        },
-        2,
-        undefined,
-        { base: 1, echoPending: true },
-      );
-    });
-    const echoed = manager!.getByTid(42)!.messages.map((message) => ({
-      id: message.id,
-      uuid: message.uuid,
-      pending: message.pending,
-    }));
-    expect(echoed).toMatchObject([{ uuid: nativeUuid }]);
-    await act(() => {
-      receipt(3, 2);
-    });
-    expect(manager!.getByTid(42)!.messages).toMatchObject(echoed);
-    expect(testState.outbox.acceptSend).not.toHaveBeenCalled();
-  });
-
   it("allocates one composition UUID on New Task before typing", async () => {
     const allocateUuid = vi.spyOn(crypto, "randomUUID");
     try {
@@ -1212,7 +1004,7 @@ describe("submission acknowledgement routing", () => {
     expect(successor).toMatchObject({ text: "", remoteTid: null });
     expect(successor?.viewKey).not.toBe(initial.viewKey);
     expect(testState.connection!.createTask).not.toHaveBeenCalled();
-    expect(testState.connection!.saveDraft).not.toHaveBeenCalled();
+    expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
   });
 
   it("keeps project catalog lookups bounded while typing a new-task draft", async () => {
@@ -1637,7 +1429,6 @@ describe("submission acknowledgement routing", () => {
         replyWithEmptyHistory(connection, tid);
         await flushAnimationFrames();
         const checkpoint = manager!.getByTid(tid)!.historyCheckpoint!;
-        testState.outboxEntries = [];
 
         await act(() => {
           connection.onStatusChange?.("disconnected");
@@ -1765,27 +1556,9 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         receive({ type: "task_deleted", tid: 71 });
       });
-      expect(testState.outbox.removeForTask).toHaveBeenCalledWith(71);
       expect(manager!.getByTid(71)).toBeUndefined();
     },
   );
-
-  it("cleans up an outbox-only task deleted before the catalog completes", async () => {
-    await renderManager();
-    const receive = testState.connection!.onControlMessage!;
-    await act(() => {
-      receive(tasksList([], false));
-    });
-    testState.outboxEntries = [
-      { tid: 71, nonce: "queued-send", content: [], createdAt: 0 },
-    ];
-    await act(() => {
-      receive({ type: "task_deleted", tid: 71 });
-    });
-    expect(manager!.tasksLoaded).toBe(false);
-    expect(manager!.getByTid(71)).toBeUndefined();
-    expect(testState.outboxEntries).toEqual([]);
-  });
 
   it("uses the later list row after a live upsert for an unlisted task", async () => {
     await renderManager();
@@ -1855,14 +1628,6 @@ describe("submission acknowledgement routing", () => {
         receive(tasksList([activeSnapshot(1)], false));
       });
       const task = manager!.getByTid(1);
-      testState.outboxEntries = [
-        {
-          tid: 3,
-          nonce: "unrelated-outbox",
-          content: [{ type: "text", text: "Queued while offline" }],
-          createdAt: 0,
-        },
-      ];
       testState.navigate.mockClear();
       testState.addToast.mockClear();
 
@@ -1877,10 +1642,6 @@ describe("submission acknowledgement routing", () => {
       expect(testState.addToast).not.toHaveBeenCalled();
       expect(testState.navigate).not.toHaveBeenCalled();
       expect(connection.requestHistory).not.toHaveBeenCalled();
-      expect(testState.outbox.removeForTask).not.toHaveBeenCalled();
-      expect(testState.outboxEntries.map(({ nonce }) => nonce)).toEqual([
-        "unrelated-outbox",
-      ]);
     },
   );
 
@@ -1888,20 +1649,11 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const connection = testState.connection!;
     const receive = connection.onControlMessage!;
-    testState.outboxEntries = [
-      {
-        tid: 2,
-        nonce: "deleted-task-outbox",
-        content: [{ type: "text", text: "Must not replay" }],
-        createdAt: 0,
-      },
-    ];
 
     await act(() => {
       receive(tasksList([activeSnapshot(2)], false));
     });
     expect(manager!.getByTid(2)).toBeDefined();
-    expect(testState.outboxEntries).toHaveLength(1);
     await act(() => {
       receive({ type: "task_deleted", tid: 2 });
     });
@@ -1913,8 +1665,7 @@ describe("submission acknowledgement routing", () => {
 
     expect(manager!.getByTid(2)).toBeUndefined();
     expect(manager!.tasksLoaded).toBe(true);
-    expect(testState.outboxEntries).toEqual([]);
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sealRequests(connection)).toEqual([]);
   });
 
   async function seedStashedReconnect(tid: number) {
@@ -1935,7 +1686,6 @@ describe("submission acknowledgement routing", () => {
     replyWithEmptyHistory(connection, tid);
     await flushAnimationFrames();
     const checkpoint = manager!.getByTid(tid)!.historyCheckpoint!;
-    testState.outboxEntries = [];
 
     await act(() => {
       connection.onStatusChange?.("disconnected");
@@ -2070,61 +1820,6 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
-  it("defers outbox reconciliation until a terminal packet proves the task set", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-    });
-    testState.outboxEntries = [
-      {
-        tid: 91,
-        nonce: "later-packet-outbox",
-        content: [{ type: "text", text: "arrives later" }],
-        createdAt: 0,
-      },
-    ];
-
-    await act(() => {
-      connection.onControlMessage?.(tasksList([], false));
-    });
-    await renderManager();
-    expect(testState.outbox.remove).not.toHaveBeenCalled();
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-
-    await act(() => {
-      connection.onControlMessage?.(tasksList([activeSnapshot(91)], true));
-    });
-    await renderManager();
-    await act(() => {
-      replyWithEmptyHistory(connection, 91);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      91,
-      [{ type: "text", text: "arrives later" }],
-      "later-packet-outbox",
-    );
-    expect(testState.outbox.remove).not.toHaveBeenCalled();
-  });
-
-  it("does not surface an unmatched submission rejection to the user", async () => {
-    await renderManager();
-
-    expect(testState.connection!.onControlMessage).not.toBeNull();
-    await act(() => {
-      testState.connection!.onControlMessage!({
-        type: "cydo/submission_rejected",
-        correlation_id: "submission-uuid",
-        tid: 17,
-        kind: "delivery_failed",
-        reason: "Agent session closed before accepting message submission",
-      } satisfies ControlMessage);
-    });
-
-    expect(manager!.serverError).toBeNull();
-  });
-
   it("requests history again for a quick send before the history error drains", async () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid);
@@ -2139,6 +1834,18 @@ describe("submission acknowledgement routing", () => {
       500,
       0,
     );
+    const first = sealRequests(connection)[0]!;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid,
+        rev: first.base_rev + 1,
+        op: "seal",
+        text: "",
+        correlation_id: first.correlation_id,
+      });
+    });
+    await flushAnimationFrames();
     historyError(connection, tid);
     expect(testState.animationFrames.size).toBe(1);
 
@@ -2147,15 +1854,11 @@ describe("submission acknowledgement routing", () => {
       manager!.send(task.uuid, "Second");
     });
     expect(connection.requestHistory).toHaveBeenCalledTimes(2);
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "quick-first-send",
-      "quick-second-send",
-    ]);
+
     await flushAnimationFrames();
     replyWithEmptyHistory(connection, tid);
     await flushAnimationFrames();
-    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
-    assertWire(connection, tid, "quick-first-send", "quick-second-send");
+    expect(sealRequests(connection)).toHaveLength(2);
   });
 
   it("keeps the replacement request when an older history request fails", async () => {
@@ -2166,7 +1869,8 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       manager!.send(task.uuid, "First");
     });
-    observeInvalidation(connection, tid);
+    testState.route.tid = String(tid);
+    await renderManager();
     connection.onControlMessage?.({ type: "task_reload", tid, reason: "exit" });
     await flushAnimationFrames();
     expect(connection.requestHistory).toHaveBeenCalledTimes(2);
@@ -2177,92 +1881,10 @@ describe("submission acknowledgement routing", () => {
       manager!.send(task.uuid, "Second");
     });
     expect(connection.requestHistory).toHaveBeenCalledTimes(2);
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "before-reload",
-      "after-reload",
-    ]);
 
     replyWithEmptyHistory(connection, tid);
     await flushAnimationFrames();
     expect(connection.requestHistory).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not resend an already written nonce when reloads surround a history reply", async () => {
-    const tid = 42;
-    const { connection, task } = await seedOrdinaryTask(tid);
-    testState.hidden = false;
-    testState.uuid = "queued-across-reloads";
-    await act(() => {
-      manager!.send(task.uuid, "Wait for the latest history");
-    });
-    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-
-    const reload = () => {
-      observeInvalidation(connection, tid);
-      connection.onControlMessage?.({
-        type: "task_reload",
-        tid,
-        reason: "exit",
-      });
-    };
-    reload();
-    replyWithEmptyHistory(connection, tid);
-    reload();
-    expect(testState.animationFrames.size).toBe(1);
-    await flushAnimationFrames();
-
-    expect(connection.requestHistory).toHaveBeenCalledTimes(3);
-    replyWithEmptyHistory(connection, tid);
-    replyWithEmptyHistory(connection, tid);
-    await flushAnimationFrames();
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    assertWire(connection, tid, "queued-across-reloads");
-  });
-
-  it("replays earlier unacknowledged sends before newer declined writes", async () => {
-    const tid = 42;
-    const { connection, task } = await seedOrdinaryTask(tid);
-    testState.uuid = "earlier";
-    await act(() => {
-      manager!.send(task.uuid, "A");
-    });
-    replyWithEmptyHistory(connection, tid);
-
-    testState.uuid = "later";
-    connection.sendMessage.mockReturnValueOnce(false);
-    await act(() => {
-      manager!.send(task.uuid, "B");
-    });
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "earlier",
-      "later",
-    ]);
-    expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual([
-      "earlier",
-      "later",
-    ]);
-
-    assertWire(connection, tid, "earlier", "later");
-
-    connection.sendMessage.mockClear();
-    connection.requestHistory.mockClear();
-    await act(() => connection.onStatusChange?.("disconnected"));
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-    });
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "earlier",
-      "later",
-    ]);
-    await act(() => {
-      replyWithEmptyHistory(connection, tid);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
-    assertWire(connection, tid, "earlier", "later");
   });
 
   it("retries ordinary history when reopening a task after its initial history fails", async () => {
@@ -2293,695 +1915,292 @@ describe("submission acknowledgement routing", () => {
     });
     expect(manager!.getByTid(tid)?.historyLoaded).toBe(true);
     expect(connection.requestHistory).toHaveBeenCalledTimes(2);
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sealRequests(connection)).toEqual([]);
   });
 
-  it("restores the controlled editor on server rejection after a failed history request", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    const image = seedEditorImage(view.editorId);
-    testState.uuid = "first-controlled-send";
-    await act(() => {
-      view.onSubmit(view.text, [storedDraftImage]);
-    });
-    expect(manager!.draftView?.lifecycle).toBe("submitting");
-    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-
-    await act(() => {
-      historyError(connection, 71);
-    });
-    expect(manager!.draftView?.lifecycle).toBe("submitting");
-    await act(() => {
-      rejectAdmission(connection, 71, "first-controlled-send");
-    });
-    const recovered = manager!.draftView;
-    expect(recovered).toMatchObject({
-      editorId: view.editorId,
-      lifecycle: "present",
-      disabled: false,
-      text: view.text,
-    });
-    if (recovered?.kind !== "resolved")
-      throw new Error("Missing recovered editor");
-    expect(imageStore.entries.get(view.editorId)).toBe(image);
-    expect(image.images).toHaveLength(1);
-    expect(testState.outboxEntries).toMatchObject([
-      { nonce: "first-controlled-send", cancelledWithAttachments: true },
-    ]);
-
-    testState.uuid = "retried-controlled-send";
-    await act(() => {
-      manager!.dismissServerError();
-      recovered.onSubmit(view.text, [storedDraftImage]);
-    });
-    expect(connection.requestHistory).toHaveBeenCalledTimes(2);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
-    await act(() => {
-      replyWithEmptyHistory(connection, 71);
-    });
-    expect(connection.sendMessage.mock.calls.slice(1)).toEqual([
-      [
-        71,
-        [
-          { type: "text", text: view.text },
-          { type: "draft_image", id: "image" },
-        ],
-        "retried-controlled-send",
-      ],
-    ]);
-    assertWire(
-      connection,
-      71,
-      "first-controlled-send",
-      "retried-controlled-send",
-    );
-  });
-
-  it.each(["receipt", "validation rejection"] as const)(
-    "replays a persisted send after remount and leaves it settled after a %s",
-    async (outcome) => {
+  it.each([undefined, "already_sent", "already_returned"])(
+    "blocks ordinary Send until a recall settles with %s",
+    async (error) => {
       const tid = 42;
-      const nonce = "pending-across-page-reload";
-      const text = "persisted across page reload";
-      const { connection: origin, task } = await seedOrdinaryTask(tid);
-      testState.uuid = nonce;
+      const { connection, task } = await seedOrdinaryTask(tid, "saved");
       await act(() => {
-        manager!.send(task.uuid, text);
+        manager!.recallOutboxItem(tid, "queued-item");
       });
-      expect(origin.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [{ type: "text", text }],
-        nonce,
-      );
-      assertWire(origin, tid, nonce);
-
-      const remount = async () => {
+      const recall = connection.recallOutboxItem.mock.lastCall![0];
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      expect(manager!.send(task.uuid, "saved", [])).toBe(false);
+      if (!error) {
         await act(() => {
-          render(null, root);
+          connection.onControlMessage?.({
+            type: "draft_updated",
+            tid,
+            rev: task.draftRev + 1,
+            op: "recall",
+            text: "returned\n\nsaved",
+            prefix: "returned",
+            correlation_id: recall.correlation_id,
+            outbox: [],
+          });
         });
-        const { connection } = await seedOrdinaryTask(tid, "");
-        await act(() => connection.onControlMessage?.(workspaceCatalog()));
-        return connection;
-      };
-      const replay = await remount();
-      expect(replay.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [{ type: "text", text }],
-        nonce,
-      );
-      await act(() => {
-        replyWithEmptyHistory(replay, tid);
-      });
-      await act(() => {
-        if (outcome === "receipt") acceptSubmission(tid, nonce, text, replay);
-        else rejectAdmission(replay, tid, nonce);
-      });
-      expect(testState.outboxEntries.filter(isPendingSend)).toEqual([]);
-      if (outcome === "validation rejection") {
-        expect(replay.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          text,
-          "recovery",
-          expect.any(String),
-        );
+        expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
       }
-      expect(replay.sendMessage).toHaveBeenCalledTimes(1);
-      assertWire(replay, tid, nonce);
-
-      const next = await remount();
-      testState.route.tid = String(tid);
-      await renderManager();
       await act(() => {
-        replyWithEmptyHistory(next, tid);
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: recall.correlation_id,
+          error,
+        });
       });
-      expect(next.requestHistory).toHaveBeenCalledTimes(1);
-      expect(next.sendMessage).not.toHaveBeenCalled();
-      assertWire(next, tid, nonce);
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+      expect(sealRequests(connection)).toEqual([]);
     },
   );
 
-  it("retries a declined persisted send on the same socket before writing the next send", async () => {
+  it("writes one ordinary seal only after the task is unpaused", async () => {
     const tid = 42;
-    const { connection, task } = await seedOrdinaryTask(tid);
-    testState.uuid = "declined";
-    connection.sendMessage
-      .mockReturnValueOnce(false)
-      .mockReturnValueOnce(false);
-    await act(() => {
-      manager!.send(task.uuid, "First");
-    });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      [{ type: "text", text: "First" }],
-      "declined",
-    );
-    expect(
-      testState.outboxEntries.filter(isPendingSend).map((entry) => entry.nonce),
-    ).toEqual(["declined"]);
-
-    testState.uuid = "next";
-    await act(() => {
-      manager!.send(task.uuid, "Second");
-    });
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "declined",
-      "declined",
-    ]);
-    expect(
-      testState.outboxEntries.filter(isPendingSend).map((entry) => entry.nonce),
-    ).toEqual(["declined", "next"]);
-
-    testState.uuid = "latest";
-    await act(() => {
-      manager!.send(task.uuid, "Third");
-    });
-    expect(connection.sendMessage.mock.calls.map((call) => call[2])).toEqual([
-      "declined",
-      "declined",
-      "declined",
-      "next",
-      "latest",
-    ]);
-    await act(() => {
-      replyWithEmptyHistory(connection, tid);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(5);
-    assertWire(connection, tid, "declined", "next", "latest");
-  });
-
-  describe("with an already-connected peer tab", () => {
-    const storageKey = "cydo.outbox.v1";
-    let peerRoot: HTMLDivElement;
-    let peer: TaskManager;
-    let peerSocket: MockSocket;
-    let sharedOutbox: (typeof import("./outbox"))["outbox"];
-    let usePeerTaskManager: typeof useTaskManager;
-    let restoreOutbox: () => void;
-
-    function PeerProbe() {
-      peer = usePeerTaskManager(() => {});
-      return null;
-    }
-
-    async function visitPeer(tid?: number) {
-      const route = tid === undefined ? "/" : `/source/project/task/${tid}`;
-      await act(() => {
-        render(
-          h(TestRoute.Provider, { value: route }, h(PeerProbe, {})),
-          peerRoot,
-        );
-      });
-    }
-
-    beforeEach(async () => {
-      ({ outbox: sharedOutbox } =
-        await vi.importActual<typeof import("./outbox")>("./outbox"));
-      const methods = Object.keys(
-        testState.outbox,
-      ) as (keyof typeof testState.outbox)[];
-      const implementations = methods.map((key) =>
-        testState.outbox[key].getMockImplementation(),
-      );
-      restoreOutbox = () => {
-        methods.forEach((key, index) => {
-          testState.outbox[key].mockImplementation(implementations[index]!);
-        });
-        localStorage.removeItem(storageKey);
-      };
-      for (const key of methods) {
-        const mock: ReturnType<typeof vi.fn> = testState.outbox[key];
-        mock.mockImplementation(sharedOutbox[key]);
-      }
-      // Each browser tab loads its own module-level task index.
-      vi.resetModules();
-      ({ useTaskManager: usePeerTaskManager } =
-        await import("./useSessionManager"));
-      peerRoot = document.createElement("div");
-      await visitPeer();
-      peerSocket = testState.connection!;
-      await act(() => peerSocket.onControlMessage?.(workspaceCatalog()));
-    });
-
-    afterEach(async () => {
-      await act(() => {
-        render(null, peerRoot);
-      });
-      restoreOutbox();
-    });
-
-    it.each(["before", "after"] as const)(
-      "leaves recovery with the origin when the peer visits %s rejection",
-      async (when) => {
-        const tid = 71;
-        const nonce = "rejected-controlled-send";
-        const view = await prepareEditableDraft();
-        const origin = testState.connection!;
-        const image = seedEditorImage(view.editorId);
-        await act(() =>
-          peerSocket.onControlMessage?.(
-            tasksList([
-              {
-                ...activeSnapshot(tid),
-                draft: "peer's existing draft",
-                isProcessing: false,
-              },
-            ]),
-          ),
-        );
-        const peerTask = peer.getByTid(tid)!;
-        peer.ordinaryDraftStore.ensure(peerTask.uuid, "peer's existing draft");
-
-        testState.uuid = nonce;
-        await act(() => {
-          view.onSubmit(view.text, [storedDraftImage]);
-        });
-        expect(origin.sendMessage).toHaveBeenCalledTimes(1);
-        await act(() => {
-          historyError(origin, tid);
-        });
-        expect(manager!.draftView?.lifecycle).toBe("submitting");
-
-        if (when === "before") {
-          await visitPeer(tid);
-          await act(() => {
-            replyWithEmptyHistory(peerSocket, tid);
-          });
-          expect(peerSocket.sendMessage).toHaveBeenCalledExactlyOnceWith(
-            tid,
-            origin.sendMessage.mock.calls[0]![1],
-            nonce,
-          );
-        }
-        await act(() => {
-          rejectAdmission(origin, tid, nonce);
-        });
-        expect(manager!.draftView).toMatchObject({
-          editorId: view.editorId,
-          lifecycle: "present",
-          text: view.text,
-        });
-        const recoveredImages = imageStore.entries.get(view.editorId)?.images;
-        expect(recoveredImages).toHaveLength(1);
-        expect(recoveredImages).toEqual(image.images);
-        expect(sharedOutbox.all().filter(isPendingSend)).toEqual([]);
-
-        if (when === "before") {
-          await act(() => {
-            rejectAdmission(peerSocket, tid, nonce);
-          });
-        } else {
-          await visitPeer(tid);
-          await act(() => {
-            replyWithEmptyHistory(peerSocket, tid);
-          });
-          expect(peerSocket.requestHistory).toHaveBeenCalledTimes(1);
-          expect(peerSocket.sendMessage).not.toHaveBeenCalled();
-        }
-        expect(peer.ordinaryDraftStore.read(peerTask.uuid)).toBe(
-          "peer's existing draft",
-        );
-        expect(peerSocket.saveDraft).not.toHaveBeenCalled();
-        expect(peer.serverError).toBeNull();
-        assertWire(origin, tid, nonce);
-        assertWire(peerSocket, tid, nonce);
-      },
-    );
-
-    it("writes a shared pending send once on revisit after the origin closes", async () => {
-      const tid = 42;
-      const nonce = "shared-unwritten-send";
-      const text = "Send from the closed tab";
-      await act(() =>
-        peerSocket.onControlMessage?.(
-          tasksList([
-            {
-              ...activeSnapshot(tid),
-              isProcessing: false,
-            },
-          ]),
-        ),
-      );
-      await visitPeer(tid);
-      await act(() => {
-        replyWithEmptyHistory(peerSocket, tid);
-      });
-      await visitPeer();
-      const { connection: origin, task } = await seedOrdinaryTask(tid);
-      testState.uuid = nonce;
-      origin.sendMessage.mockReturnValueOnce(false);
-      await act(() => {
-        manager!.send(task.uuid, text);
-      });
-      expect(origin.sendMessage).toHaveBeenCalledTimes(1);
-      expect(sharedOutbox.all().filter(isPendingSend)).toMatchObject([
-        { tid, nonce },
-      ]);
-      expect(peerSocket.sendMessage).not.toHaveBeenCalled();
-      await act(() => {
-        render(null, root);
-      });
-
-      await visitPeer(tid);
-      expect(peerSocket.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [{ type: "text", text }],
-        nonce,
-      );
-      expect(peerSocket.requestHistory).toHaveBeenCalledTimes(1);
-      await act(() => {
-        acceptSubmission(tid, nonce, text, peerSocket);
-      });
-      expect(sharedOutbox.all()).toEqual([]);
-      expect(peerSocket.sendMessage).toHaveBeenCalledTimes(1);
-      assertWire(origin, tid, nonce);
-      assertWire(peerSocket, tid, nonce);
-    });
-  });
-
-  it("keeps an acknowledged atomic create submitting until its user event", async () => {
-    await prepareSubmittingDraft();
-
-    await act(() => {
-      acknowledgeSubmission(61);
-    });
-
-    expect(testState.navigate).toHaveBeenCalledWith(
-      "/source/project/task/61",
-      true,
-    );
-    expect(testState.connection!.requestHistory).not.toHaveBeenCalled();
-
-    testState.route.tid = "61";
-    expect((await renderManager()).draftView).toMatchObject({
-      editorId: "composition:submission-uuid",
-      text: "submit before acknowledgement",
-      lifecycle: "submitting",
-      disabled: true,
-    });
-    const connection = testState.connection!;
+    const prompt = "send after unpause";
+    const { connection, task } = await seedOrdinaryTask(tid, prompt);
+    const snapshot = {
+      ...activeSnapshot(tid),
+      isProcessing: false,
+      draft: prompt,
+    };
     await act(() => {
       connection.onControlMessage?.({
-        type: "focus_hint",
-        from_tid: 0,
-        to_tid: 61,
+        type: "task_updated",
+        task: {
+          ...snapshot,
+          paused: true,
+          capabilities: {
+            ...snapshot.capabilities,
+            actions_paused: true,
+            send: false,
+          },
+        },
+      });
+    });
+    await act(() => {
+      manager!.send(task.uuid, prompt, []);
+    });
+    expect(sealRequests(connection)).toEqual([]);
+
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+    });
+    await act(() => {
+      manager!.send(task.uuid, prompt, []);
+    });
+    expect(sealRequests(connection)).toMatchObject([
+      { tid, text: prompt, composer: "", image_ids: [] },
+    ]);
+  });
+
+  it("keeps ordinary Send unavailable through a title write and a draft echo", async () => {
+    const { connection, task } = await seedOrdinaryTask(42, "prompt");
+    await act(() => {
+      manager!.setTaskTitle(42, "Waiting title", vi.fn());
+    });
+    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
+    expect(manager!.send(task.uuid, "prompt", [])).toBe(false);
+    const id = requireWriteId(connection.setTaskTitle.mock.lastCall?.[2]);
+    await act(() => {
+      manager!.ordinaryDraftStore.edit(task.uuid, "edited while settings wait");
+      manager!.saveDraft(42, "edit");
+    });
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "set_draft",
+        content: "edited while settings wait",
+      }),
+    );
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 42,
+        correlation_id: id,
+      });
+    });
+    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
+    expect(manager!.send(task.uuid, "edited while settings wait", [])).toBe(
+      false,
+    );
+    await acknowledgeComposerSave(connection);
+    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(false);
+    await act(() => {
+      expect(manager!.send(task.uuid, "edited while settings wait", [])).toBe(
+        true,
+      );
+    });
+    expect(sealRequests(connection)).toMatchObject([
+      { text: "edited while settings wait", composer: "" },
+    ]);
+    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
+  });
+
+  it("keeps New Task Send unavailable until the entry and draft save settle", async () => {
+    const correlationId = await prepareCreatingDraft();
+    const connection = testState.connection!;
+    const creating = (await renderManager()).draftView as DraftViewSnapshot;
+    expect(creating.submitReady).toBe(false);
+    await act(() => {
+      creating.onSubmit([]);
+      creating.onTextChange("latest while creating");
+      acknowledgeSubmission(71, correlationId);
+    });
+    testState.route.tid = "71";
+    const bound = (await renderManager()).draftView as DraftViewSnapshot;
+    expect(bound.text).toBe("latest while creating");
+    expect(bound.submitReady).toBe(false);
+    expect(sealRequests(connection)).toEqual([]);
+    await acknowledgeComposerSave(connection);
+    const ready = (await renderManager()).draftView as DraftViewSnapshot;
+    expect(ready.submitReady).toBe(true);
+    await act(() => {
+      ready.onSubmit([]);
+    });
+    expect(sealRequests(connection)).toMatchObject([
+      { text: "latest while creating", composer: "", image_ids: [] },
+    ]);
+    expect(manager!.getByTid(71)?.pendingSeals).toMatchObject([
+      { text: "latest while creating" },
+    ]);
+  });
+
+  it.each([undefined, "Title refused"])(
+    "keeps controlled Send unavailable during a settings write that settles with %s",
+    async (error) => {
+      const draft = await prepareEditableDraft();
+      const connection = testState.connection!;
+      await act(() => {
+        draft.onTitleChange("Waiting title");
+      });
+      const id = requireWriteId(connection.setTaskTitle.mock.lastCall?.[2]);
+      const waiting = (await renderManager()).draftView as DraftViewSnapshot;
+      expect(waiting.submitReady).toBe(false);
+      await act(() => {
+        waiting.onSubmit([]);
+      });
+      expect(sealRequests(connection)).toEqual([]);
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid: 71,
+          correlation_id: id,
+          error,
+        });
+      });
+      const ready = (await renderManager()).draftView as DraftViewSnapshot;
+      expect(ready.submitReady).toBe(true);
+      await act(() => {
+        ready.onSubmit([]);
+      });
+      expect(sealRequests(connection)).toMatchObject([
+        { text: draft.text, composer: "" },
+      ]);
+    },
+  );
+
+  it("saves a controlled edit back to the original text after a held set", async () => {
+    const draft = await prepareEditableDraft();
+    const connection = testState.connection!;
+    const original = draft.text;
+    connection.writeComposer.mockClear();
+    await act(() => {
+      draft.onTextChange("intermediate");
+    });
+    await waitForManagerCall(() => {
+      expect(connection.writeComposer).toHaveBeenCalledOnce();
+    });
+    await act(() => {
+      draft.onTextChange(original);
+    });
+    await acknowledgeComposerSave(connection);
+    await waitForManagerCall(() => {
+      expect(connection.writeComposer).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "set_draft", content: original }),
+      );
+    });
+  });
+
+  it("restores a failed welcome start from the server return", async () => {
+    showDraftComposer = true;
+    await prepareSubmittingDraft();
+    await act(() => {
+      acknowledgeSubmission(71);
+    });
+    testState.route.tid = "71";
+    await renderManager();
+    const connection = testState.connection!;
+    await acknowledgeComposerSave(connection);
+    const ready = (await renderManager()).draftView as DraftViewSnapshot;
+    await act(() => {
+      ready.onSubmit([]);
+    });
+    const seal = connection.writeComposer.mock.lastCall![0];
+    if (seal.type !== "seal_draft") throw new Error("Expected a seal");
+    const text = seal.text;
+    const queued = {
+      id: seal.item_id,
+      state: "queued" as const,
+      text,
+      images: [],
+    };
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid: 71,
+        rev: seal.base_rev + 1,
+        op: "seal",
+        text: "",
+        outbox: [queued],
+        correlation_id: seal.correlation_id,
       });
       connection.onControlMessage?.({
         type: "task_updated",
-        task: { ...activeSnapshot(61), draft: "" },
-      });
-    });
-    expect(manager!.getByTid(61)?.isProcessing).toBe(true);
-    expect(manager!.draftView).toMatchObject({
-      lifecycle: "submitting",
-      disabled: true,
-    });
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_history_start",
-        outline: [],
-        tid: 61,
-        total: 1,
-        window_start: 0,
-        history_length: 1,
-        user_before_window: false,
-        epoch: "test-epoch",
-        generation: 1,
-      });
-      connection.onTaskMessage?.(
-        61,
-        {
-          type: "item/started",
-          item_id: "history-prefix",
-          item_type: "user_message",
-          content: [{ type: "text", text: "History prefix" }],
+        task: {
+          ...persistedSnapshot(71, ""),
+          input_state: "starting",
+          draft_rev: seal.base_rev + 1,
+          outbox: [queued],
         },
-        0,
-        0,
-        { base: null },
-      );
-      connection.onControlMessage?.({ type: "task_history_end", tid: 61 });
-    });
-    expect(manager!.getByTid(61)?.historyLoaded).toBe(true);
-    expect(manager!.getByTid(61)?.messages).toMatchObject([
-      { content: [{ type: "text", text: "History prefix" }] },
-    ]);
-
-    await act(() => {
-      acceptSubmission(
-        61,
-        "other-browser-nonce",
-        "submit before acknowledgement",
-      );
-    });
-    expect((await renderManager()).draftView?.lifecycle).toBe("submitting");
-    expect(connection.createTask).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
-
-    await act(() => {
-      acceptSubmission(61, "submission-uuid", "submit before acknowledgement");
-    });
-    expect(manager!.draftView).toBeNull();
-    expect(manager!.getByTid(61)?.serverDraft ?? "").toBe("");
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "cydo/submission_duplicate",
-        tid: 61,
-        browser_nonce: "submission-uuid",
-        correlation_id: "submission-uuid",
       });
     });
     expect(manager!.draftView).toBeNull();
-    expect(connection.requestHistory).not.toHaveBeenCalled();
-    expect(
-      manager!.getByTid(61)?.messages.filter((row) => row.type === "user"),
-    ).toMatchObject([
-      { content: [{ type: "text", text: "History prefix" }] },
-      { nonce: "other-browser-nonce" },
-      { nonce: "submission-uuid" },
-    ]);
-    expect(testState.navigate).toHaveBeenCalledTimes(1);
-  });
-
-  it("publishes optimistic sends and new backend placeholders without mutating returned tasks", async () => {
-    const tid = 42;
-    const { connection, task } = await seedOrdinaryTask(tid);
-    await subscribeToOrdinaryHistory(connection, tid);
-    manager!.store.forEachTask((task) => deepFreeze(task));
-
-    const sentContent = [{ type: "text", text: "optimistic send" }];
-    await act(() => {
-      manager!.send(task.uuid, "optimistic send");
+    expect(manager!.getByTid(71)).toMatchObject({
+      inputState: "starting",
+      outbox: [queued],
     });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      sentContent,
-      expect.any(String),
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: {
+          ...persistedSnapshot(71, ""),
+          draft_rev: seal.base_rev + 1,
+          outbox: [queued],
+        },
+      });
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid: 71,
+        rev: seal.base_rev + 2,
+        op: "return",
+        text,
+        prefix: text,
+        reason: "Agent could not start",
+        outbox: [],
+      });
+    });
+    expect(manager!.draftView).toMatchObject({ text, submitReady: true });
+    expect(root.querySelector("textarea")).toMatchObject({
+      value: text,
+      disabled: false,
+    });
+    expect(testState.addToast).toHaveBeenCalledWith(
+      "error",
+      "Agent could not start",
     );
-    const sent = manager!.getByTid(tid)!;
-    expect(sent.messages).toMatchObject([
-      { type: "user", content: sentContent, pending: true },
-    ]);
-    manager!.store.forEachTask((task) => deepFreeze(task));
-
-    const peerContent = [{ type: "text" as const, text: "sent by a peer" }];
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        {
-          type: "item/started",
-          item_id: "peer-user",
-          item_type: "user_message",
-          content: peerContent,
-        },
-        "peer-nonce",
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        null,
-      );
-    });
-    const updated = manager!.getByTid(tid)!;
-    expect(updated.messages).toMatchObject([
-      { type: "user", content: sentContent, pending: true },
-      { type: "user", content: peerContent, pending: true },
-    ]);
-    expect(updated.messages[1]!.id).not.toBe(updated.messages[0]!.id);
-    manager!.store.forEachTask((task) => deepFreeze(task));
-  });
-
-  it.each(["receipt first", "echo first", "assistant before receipt"] as const)(
-    "shows one confirmed bubble for an idle Claude plan_mode send (%s)",
-    async (order) => {
-      const tid = 42;
-      await renderManager();
-      const connection = testState.connection!;
-      await act(() => {
-        connection.onControlMessage?.(
-          tasksList([
-            {
-              ...activeSnapshot(tid),
-              driver: "claude",
-              isProcessing: false,
-              task_type: "plan_mode",
-            },
-          ]),
-        );
-      });
-      await subscribeToOrdinaryHistory(connection, tid);
-      const task = manager!.getByTid(tid)!;
-      const text = "Review the plan";
-      const content = [{ type: "text" as const, text }];
-      const userEvent = {
-        type: "item/started" as const,
-        item_id: "cc-user-msg",
-        item_type: "user_message",
-        content,
-      };
-
-      await act(() => {
-        manager!.send(task.uuid, text);
-      });
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        content,
-        expect.any(String),
-      );
-      const nonce = connection.sendMessage.mock.calls[0]![2];
-      const receipt = () =>
-        connection.onUnconfirmedUserMessage?.(
-          tid,
-          { ...userEvent, pending: true },
-          nonce,
-          nonce,
-          false,
-          order === "receipt first" ? 0 : order === "echo first" ? 1 : 2,
-          nonce,
-          order === "receipt first" ? null : 0,
-        );
-      const echo = () => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            ...userEvent,
-            is_replay: true,
-            uuid: nonce,
-            browser_nonce: nonce,
-            correlation_id: nonce,
-          },
-          order === "receipt first" ? 1 : 0,
-          undefined,
-          { base: order === "receipt first" ? 0 : null },
-        );
-      };
-
-      const reply = () => {
-        const seq = order === "assistant before receipt" ? 1 : 2;
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "item/started",
-            item_id: "claude-reply",
-            item_type: "text",
-          },
-          seq,
-          undefined,
-          { rowBase: seq },
-        );
-      };
-      const userMessages = () =>
-        manager!
-          .getByTid(tid)!
-          .messages.filter((message) => message.type === "user");
-
-      if (order === "receipt first") {
-        await act(receipt);
-        await act(echo);
-        await act(reply);
-      } else {
-        await act(echo);
-        if (order === "assistant before receipt") await act(reply);
-        const confirmed = userMessages().find((row) => row.uuid === nonce)!;
-        expect(confirmed.pending).toBeUndefined();
-        await act(receipt);
-        expect(userMessages()).toEqual([confirmed]);
-        if (order === "echo first") await act(reply);
-      }
-
-      expect(
-        userMessages().map((message) => ({
-          content: message.content,
-          pending: message.pending === true,
-        })),
-      ).toEqual([{ content, pending: false }]);
-    },
-  );
-
-  it("keeps identical text from distinct sends in separate bubbles", async () => {
-    const tid = 42;
-    const { connection, task } = await seedOrdinaryTask(tid);
-    await subscribeToOrdinaryHistory(connection, tid);
-    const text = "Review the plan";
-    const content = [{ type: "text" as const, text }];
-    const event = {
-      type: "item/started" as const,
-      item_type: "user_message",
-      content,
-    };
-
-    await act(() => {
-      manager!.send(task.uuid, text);
-    });
-    const nonce = connection.sendMessage.mock.calls[0]![2];
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        { ...event, item_id: "first-user", pending: true },
-        nonce,
-        nonce,
-        false,
-        0,
-        nonce,
-        null,
-      );
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        {
-          ...event,
-          item_id: "first-user",
-          uuid: nonce,
-          browser_nonce: nonce,
-          is_replay: true,
-        },
-        1,
-        undefined,
-        { base: 0 },
-      );
-    });
-
-    const peerNonce = "peer-nonce";
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        { ...event, item_id: "second-user", pending: true },
-        peerNonce,
-        peerNonce,
-        false,
-        2,
-        peerNonce,
-        null,
-      );
-    });
-    expect(manager!.getByTid(tid)!.messages).toMatchObject([
-      { type: "user", content, uuid: nonce },
-      { type: "user", content, nonce: peerNonce, pending: true },
-    ]);
+    expect(sealRequests(connection)).toHaveLength(1);
   });
 
   it("does not route a submission acknowledgement after attachment changes", async () => {
@@ -2996,7 +2215,7 @@ describe("submission acknowledgement routing", () => {
     });
 
     expect(testState.navigate).not.toHaveBeenCalled();
-    expect(testState.connection!.requestHistory).not.toHaveBeenCalled();
+    expect(testState.connection!.writeComposer).toHaveBeenCalledOnce();
   });
 
   it("does not route a held submission acknowledgement across a pre-effect route switch", async () => {
@@ -3206,15 +2425,13 @@ describe("submission acknowledgement routing", () => {
   });
 
   it("updates draft indicators from the initial snapshot and remote saves", async () => {
-    const { connection, task } = await seedOrdinaryTask(42, "x");
+    const { connection } = await seedOrdinaryTask(42, "x");
     expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
       true,
     );
     const readInputDraft = manager!.readInputDraft;
     expect(readInputDraft(42)).toBe("x");
-    const { store, ordinaryDraftStore } = manager!;
-    ordinaryDraftStore.ensure(task.uuid, "x");
-    const versionBeforeClear = store.version;
+    const { store } = manager!;
 
     await act(() => {
       connection.onControlMessage?.({
@@ -3229,18 +2446,16 @@ describe("submission acknowledgement routing", () => {
       false,
     );
     expect(readInputDraft(42)).toBe("");
-    expect(store.version).toBe(versionBeforeClear + 1);
     expect(store.getByTid(42)).toMatchObject({
       serverDraft: undefined,
       ordinaryDraftPresent: false,
     });
-    const versionBeforeSave = store.version;
 
     await act(() => {
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 42,
-        rev: 1,
+        rev: 2,
         op: "set",
         text: "y",
       } satisfies ControlMessage);
@@ -3250,7 +2465,6 @@ describe("submission acknowledgement routing", () => {
     );
     expect(manager!.readInputDraft).toBe(readInputDraft);
     expect(readInputDraft(42)).toBe("y");
-    expect(store.version).toBe(versionBeforeSave + 1);
     expect(store.getByTid(42)).toMatchObject({
       serverDraft: "y",
       ordinaryDraftPresent: true,
@@ -3260,10 +2474,9 @@ describe("submission acknowledgement routing", () => {
   it("updates draft indicators on local blankness changes before saving", async () => {
     const { task } = await seedOrdinaryTask(42, "");
     const { ordinaryDraftStore, readInputDraft } = manager!;
-    ordinaryDraftStore.ensure(task.uuid, "");
 
     await act(() => {
-      ordinaryDraftStore.write(task.uuid, "a");
+      ordinaryDraftStore.edit(task.uuid, "a");
     });
     const inputDraftRow = manager!.store.projectTid(42, sidebarRow);
     expect(inputDraftRow?.hasOrdinaryDraft).toBe(true);
@@ -3271,19 +2484,19 @@ describe("submission acknowledgement routing", () => {
 
     const afterFirstWrite = manager;
     await act(() => {
-      ordinaryDraftStore.write(task.uuid, "ab");
+      ordinaryDraftStore.edit(task.uuid, "ab");
     });
     expect(manager).toBe(afterFirstWrite);
     expect(manager!.store.projectTid(42, sidebarRow)).toBe(inputDraftRow);
     expect(readInputDraft(42)).toBe("ab");
 
     await act(() => {
-      ordinaryDraftStore.write(task.uuid, "");
+      ordinaryDraftStore.edit(task.uuid, "");
     });
     expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
       false,
     );
-    expect(testState.connection!.saveDraft).not.toHaveBeenCalled();
+    expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
   });
 
   it("does not project a nonempty ordinary save as a server draft", async () => {
@@ -3296,17 +2509,32 @@ describe("submission acknowledgement routing", () => {
           project_path: "/source-project",
         }) satisfies ControlMessage,
       );
-      manager!.saveDraft(73, "ordinary local draft", "edit");
+    });
+    const created = manager!.getByTid(73)!;
+    await act(() => {
+      manager!.ordinaryDraftStore.edit(created.uuid, "ordinary local draft");
+      manager!.saveDraft(73, "edit");
     });
 
+    expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
+    await act(() => {
+      testState.connection!.onControlMessage?.({
+        type: "task_updated",
+        task: { ...activeSnapshot(73), draft: "", draft_rev: 5 },
+      });
+    });
     const task = (await renderManager()).getByTid(73);
-    expect(testState.connection!.saveDraft).toHaveBeenCalledWith(
-      73,
-      "ordinary local draft",
-      "edit",
+    expect(testState.connection!.writeComposer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 73,
+        base_rev: 5,
+        content: "ordinary local draft",
+        trigger: "edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
     expect(task?.serverDraft).toBeUndefined();
-    expect(task?.title).toBe("ordinary local draft");
   });
 
   it("consumes a tombstoned expected focus hint before later generic routing", async () => {
@@ -3328,7 +2556,7 @@ describe("submission acknowledgement routing", () => {
       "source",
       "/source-project",
       "entry",
-      undefined,
+      "",
       undefined,
       "submission-uuid",
     );
@@ -3527,7 +2755,7 @@ describe("submission acknowledgement routing", () => {
     });
     await act(() => {
       unavailable.onTextChange("must not create while metadata is unavailable");
-      unavailable.onSubmit("", [
+      unavailable.onSubmit([
         {
           id: "unavailable-image",
           name: "image.png",
@@ -3613,7 +2841,7 @@ describe("submission acknowledgement routing", () => {
       "source",
       "/source-project",
       "entry",
-      undefined,
+      "",
       undefined,
       "submission-uuid",
     );
@@ -3682,17 +2910,20 @@ describe("submission acknowledgement routing", () => {
       metadataReady: false,
       submitReady: false,
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     const next = controlled.draftView as DraftViewSnapshot;
     await act(() => {
       next.onTextChange("next local edit");
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "next local edit",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "next local edit",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
@@ -4256,11 +3487,11 @@ describe("submission acknowledgement routing", () => {
         throw new Error("Editing New Task draft view did not resolve");
       }
       await act(() => {
-        editing.onSubmit(text, []);
+        editing.onSubmit([]);
         vi.runOnlyPendingTimers();
       });
       expect(connection.createTask).not.toHaveBeenCalled();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
+      expect(sealRequests(connection)).toEqual([]);
 
       await act(() => {
         connection.onControlMessage?.(workspaceCatalog());
@@ -4269,7 +3500,7 @@ describe("submission acknowledgement routing", () => {
         text,
         remoteTid: null,
         metadataReady: true,
-        submitReady: true,
+        submitReady: false,
       });
       expect(root.querySelector("textarea")?.value).toBe(text);
     },
@@ -4314,7 +3545,7 @@ describe("submission acknowledgement routing", () => {
     connection.deleteTask.mockClear();
     connection.setEntryPoint.mockClear();
     connection.setAgentName.mockClear();
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
 
     testState.route.tid = "72";
     const realTaskRoute = await renderManager();
@@ -4330,11 +3561,14 @@ describe("submission acknowledgement routing", () => {
         type: "task_updated",
         task: persistedSnapshot(72, "unowned pending B"),
       } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        draftUpdatedMessage(72, 1, "unowned pending B"),
+      );
     });
     const pendingTaskRoute = await renderManager();
+    expect(pendingTaskRoute.draftView?.text).toBe("unowned pending B");
     expect(pendingTaskRoute.draftView).toMatchObject({
       editorId: "task:72",
-      text: "unowned pending B",
       metadataReady: false,
     });
     expect(pendingTaskRoute.getByTid(72)).toMatchObject({
@@ -4368,7 +3602,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.deleteTask).not.toHaveBeenCalled();
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
   });
 
   it("routes independently between persisted editors and saves each exact tid", async () => {
@@ -4391,7 +3625,7 @@ describe("submission acknowledgement routing", () => {
       text: "persisted A",
     });
 
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     connection.setEntryPoint.mockClear();
     connection.setAgentName.mockClear();
     await act(() => {
@@ -4405,7 +3639,7 @@ describe("submission acknowledgement routing", () => {
       viewKey: "task:92",
       text: "persisted B",
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
 
     await act(() => {
       b.onTextChange("local B");
@@ -4416,9 +3650,23 @@ describe("submission acknowledgement routing", () => {
       text: "local A",
     });
     await waitForManagerCall(() => {
-      expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "local A", "controlled_edit", fieldWriteId()],
-        [92, "local B", "controlled_edit", fieldWriteId()],
+      expect(connection.writeComposer.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 91,
+            content: "local A",
+            trigger: "controlled_edit",
+          }),
+        ],
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 92,
+            content: "local B",
+            trigger: "controlled_edit",
+          }),
+        ],
       ]);
     });
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -4462,7 +3710,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.deleteTask).not.toHaveBeenCalled();
   });
 
-  it("reduces a present owned task message before its controller handoff effect", async () => {
+  it("publishes the user message when a controlled draft becomes active", async () => {
     const attached = await prepareEditableDraft();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(() => {
@@ -4474,45 +3722,28 @@ describe("submission acknowledgement routing", () => {
       type: "user",
       content: [{ type: "text", text: "A became active" }],
     };
-    const originalClearTimeout = globalThis.clearTimeout;
-    let sawControllerHandoff = false;
-    const clearTimeoutSpy = vi
-      .spyOn(globalThis, "clearTimeout")
-      .mockImplementation((handle) => {
-        sawControllerHandoff = true;
-        expect(getLiveTaskForTest!(71)?.messages).toContainEqual(
-          expect.objectContaining(expected),
-        );
-        originalClearTimeout(handle);
-      });
-
-    try {
-      await act(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          71,
-          {
-            type: "item/started",
-            item_id: "active-a-message",
-            item_type: "user_message",
-            content: [{ type: "text", text: "A became active" }],
-          },
-          undefined,
-          undefined,
-          { base: null },
-        );
-      });
-      expect(sawControllerHandoff).toBe(true);
-      expect(manager!.getByTid(71)?.messages).toContainEqual(
-        expect.objectContaining(expected),
+    await act(() => {
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        71,
+        {
+          type: "item/started",
+          item_id: "active-a-message",
+          item_type: "user_message",
+          content: [{ type: "text", text: "A became active" }],
+        },
+        undefined,
+        undefined,
+        { base: null },
       );
-      expect((await renderManager()).draftView).toBeNull();
-    } finally {
-      clearTimeoutSpy.mockRestore();
-    }
+    });
+    expect(manager!.getByTid(71)?.messages).toContainEqual(
+      expect.objectContaining(expected),
+    );
+    expect((await renderManager()).draftView).toBeNull();
   });
 
-  it("reduces a present owned agent acknowledgement before its controller handoff effect", async () => {
+  it("publishes the agent acknowledgement when a controlled draft becomes active", async () => {
     const attached = await prepareEditableDraft();
     const task = manager!.getByTid(71);
     if (!task) throw new Error("A was not materialized");
@@ -4532,44 +3763,27 @@ describe("submission acknowledgement routing", () => {
       nonce: "a-agent-ack",
       ackState: 2,
     };
-    const originalClearTimeout = globalThis.clearTimeout;
-    let sawControllerHandoff = false;
-    const clearTimeoutSpy = vi
-      .spyOn(globalThis, "clearTimeout")
-      .mockImplementation((handle) => {
-        sawControllerHandoff = true;
-        expect(getLiveTaskForTest!(71)?.messages).toContainEqual(
-          expect.objectContaining(expected),
-        );
-        originalClearTimeout(handle);
-      });
-
-    try {
-      await act(() => {
-        connection.onUnconfirmedUserMessage?.(
-          71,
-          {
-            type: "item/started",
-            item_type: "user_message",
-            item_id: "a-agent-ack",
-            content: [{ type: "text", text: "acknowledge A before B" }],
-          },
-          "a-agent-ack",
-          undefined,
-          true,
-          undefined,
-          undefined,
-          null,
-        );
-      });
-      expect(sawControllerHandoff).toBe(true);
-      expect(manager!.getByTid(71)?.messages).toContainEqual(
-        expect.objectContaining(expected),
+    await act(() => {
+      connection.onUnconfirmedUserMessage?.(
+        71,
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "a-agent-ack",
+          content: [{ type: "text", text: "acknowledge A before B" }],
+        },
+        "a-agent-ack",
+        undefined,
+        true,
+        undefined,
+        undefined,
+        null,
       );
-      expect((await renderManager()).draftView).toBeNull();
-    } finally {
-      clearTimeoutSpy.mockRestore();
-    }
+    });
+    expect(manager!.getByTid(71)?.messages).toContainEqual(
+      expect.objectContaining(expected),
+    );
+    expect((await renderManager()).draftView).toBeNull();
   });
 
   it("keeps the canonical project composer available until project metadata resolves", async () => {
@@ -4603,7 +3817,7 @@ describe("submission acknowledgement routing", () => {
       waitingForMetadata.onTextChange("type before project metadata");
       waitingForMetadata.onEntryPointChange("must-not-be-used");
       waitingForMetadata.onAgentChange("must-not-be-used");
-      waitingForMetadata.onSubmit("type before project metadata", []);
+      waitingForMetadata.onSubmit([]);
     });
     await new Promise((resolve) => setTimeout(resolve, 32));
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -4626,7 +3840,7 @@ describe("submission acknowledgement routing", () => {
       "source",
       "/source-project",
       "project-entry",
-      undefined,
+      "",
       undefined,
       "submission-uuid",
     );
@@ -4680,14 +3894,15 @@ describe("submission acknowledgement routing", () => {
         metadataReady: true,
       });
 
-      resolved.onSubmit(text, []);
+      expect(resolved.submitReady).toBe(false);
+      vi.advanceTimersByTime(CREATE_DELAY_MS);
     });
     expect(connection.createTask).toHaveBeenCalledTimes(1);
     expect(connection.createTask).toHaveBeenCalledWith(
       "source",
       "/source-project",
       "project-entry",
-      [{ type: "text", text }],
+      "",
       undefined,
       "submission-uuid",
     );
@@ -4712,23 +3927,26 @@ describe("submission acknowledgement routing", () => {
       view.onTextChange("edited before catalog");
       view.onEntryPointChange("other-entry");
       view.onAgentChange("other-agent");
-      view.onSubmit("edited before catalog", []);
+      view.onSubmit([]);
     });
     const connection = testState.connection!;
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledWith(
-      91,
-      "edited before catalog",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 91,
+        content: "edited before catalog",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
     expect(connection.createTask).not.toHaveBeenCalled();
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sealRequests(connection)).toEqual([]);
     expect(manager!.getByTid(91)).toMatchObject({
       entryPoint: "entry",
       agentName: "agent",
@@ -4913,10 +4131,10 @@ describe("submission acknowledgement routing", () => {
     const view = (await renderManager()).draftView as DraftViewSnapshot;
     expect(view.submitReady).toBe(false);
     await act(() => {
-      view.onSubmit(view.text, []);
+      view.onSubmit([]);
       view.onTextChange("");
     });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sealRequests(connection)).toEqual([]);
     expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(95);
   });
 
@@ -4968,17 +4186,20 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(499);
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
 
     await act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "new text",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "new text",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
     expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
 
@@ -5010,7 +4231,7 @@ describe("submission acknowledgement routing", () => {
       submitReady: false,
     });
     expect(view.getByTid(95)?.serverDraft).toBe("server draft");
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
   });
 
   it.each(["unedited", "pending edit", "already saved"] as const)(
@@ -5029,7 +4250,7 @@ describe("submission acknowledgement routing", () => {
             vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
         });
       }
-      expect(connection.saveDraft).toHaveBeenCalledTimes(
+      expect(connection.writeComposer).toHaveBeenCalledTimes(
         variant === "already saved" ? 1 : 0,
       );
       await act(() => {
@@ -5042,20 +4263,23 @@ describe("submission acknowledgement routing", () => {
         text: variant === "unedited" ? "server draft" : "local edit",
         submitReady: false,
       });
-      expect(connection.saveDraft).toHaveBeenCalledTimes(
+      expect(connection.writeComposer).toHaveBeenCalledTimes(
         variant === "already saved" ? 1 : 0,
       );
       await act(() => {
         vi.advanceTimersByTime(1);
       });
       if (variant === "unedited")
-        expect(connection.saveDraft).not.toHaveBeenCalled();
+        expect(connection.writeComposer).not.toHaveBeenCalled();
       else
-        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          95,
-          "local edit",
-          "controlled_edit",
-          fieldWriteId(),
+        expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 95,
+            content: "local edit",
+            trigger: "controlled_edit",
+            correlation_id: expect.any(String) as unknown,
+          }),
         );
       expect(imageStore.entries.get(view.editorId)).toBe(image);
       expect(image.images).toHaveLength(1);
@@ -5089,7 +4313,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         view.onTextChange(edit);
       });
-      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(connection.writeComposer).not.toHaveBeenCalled();
       const snapshot = { ...persistedSnapshot(96), entry_point: "unavailable" };
       await act(() => {
         // Open via task_updated so this can be the epoch's first list entry.
@@ -5109,16 +4333,20 @@ describe("submission acknowledgement routing", () => {
       const task = manager.getByTid(96)!;
       expect(task.entryPoint).toBe("unavailable");
       expect(task.serverDraft).toBe(snapshot.draft);
-      expect(manager.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
-      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(manager.ordinaryDraftStore.read(task.uuid)).toBe(edit);
+      expect(task.ordinaryDraftPresent).toBeFalsy();
+      expect(connection.writeComposer).not.toHaveBeenCalled();
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        96,
-        edit,
-        "controlled_edit",
-        fieldWriteId(),
+      expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "set_draft",
+          tid: 96,
+          content: edit,
+          trigger: "controlled_edit",
+          correlation_id: expect.any(String) as unknown,
+        }),
       );
     },
   );
@@ -5141,8 +4369,14 @@ describe("submission acknowledgement routing", () => {
       view.onTextChange("transient edit");
       view.onTextChange("baseline");
     });
+    await act(() => {
+      vi.advanceTimersByTime(0);
+    });
     expect(vi.getTimerCount()).toBe(idleTimers + 1);
     await act(() => {
+      connection.onControlMessage?.(
+        draftUpdatedMessage(96, 1, "merged server text"),
+      );
       connection.onControlMessage?.({
         type: "task_updated",
         task: {
@@ -5153,17 +4387,17 @@ describe("submission acknowledgement routing", () => {
     });
     expect(vi.getTimerCount()).toBe(idleTimers + 1);
     const controlled = await renderManager();
+    expect(controlled.draftView?.text).toBe("merged server text");
     expect(controlled.draftView).toMatchObject({
       editorId: "task:96",
-      text: "merged server text",
       entryPoint: "unavailable",
       submitReady: false,
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
   });
 
   it("waits for project types and the global default on a direct route", async () => {
@@ -5291,7 +4525,7 @@ describe("submission acknowledgement routing", () => {
         "source",
         "/source-project",
         "project-entry",
-        undefined,
+        "",
         undefined,
         "submission-uuid",
       );
@@ -5484,16 +4718,17 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       fresh.onTextChange("create with fresh defaults");
-      fresh.onSubmit("create with fresh defaults", []);
     });
-    expect(connection.createTask).toHaveBeenCalledWith(
-      "source",
-      "/source-project",
-      "entry-b",
-      [{ type: "text", text: "create with fresh defaults" }],
-      undefined,
-      fresh.editorId.slice("composition:".length),
-    );
+    await waitForManagerCall(() => {
+      expect(connection.createTask).toHaveBeenCalledWith(
+        "source",
+        "/source-project",
+        "entry-b",
+        "",
+        undefined,
+        fresh.editorId.slice("composition:".length),
+      );
+    });
   });
 
   it("drops closed-interval catalogs before bootstrapping fresh project defaults", async () => {
@@ -5549,16 +4784,17 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       fresh.onTextChange("create with closed-interval defaults");
-      fresh.onSubmit("create with closed-interval defaults", []);
     });
-    expect(connection.createTask).toHaveBeenCalledWith(
-      "source",
-      "/source-project",
-      "entry-b",
-      [{ type: "text", text: "create with closed-interval defaults" }],
-      undefined,
-      fresh.editorId.slice("composition:".length),
-    );
+    await waitForManagerCall(() => {
+      expect(connection.createTask).toHaveBeenCalledWith(
+        "source",
+        "/source-project",
+        "entry-b",
+        "",
+        undefined,
+        fresh.editorId.slice("composition:".length),
+      );
+    });
   });
 
   it("does not initialize a reset editor from a pending old-epoch effect", async () => {
@@ -5600,16 +4836,17 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       fresh.onTextChange("create with fresh passive defaults");
-      fresh.onSubmit("create with fresh passive defaults", []);
     });
-    expect(connection.createTask).toHaveBeenCalledWith(
-      "source",
-      "/source-project",
-      "entry-b",
-      [{ type: "text", text: "create with fresh passive defaults" }],
-      undefined,
-      fresh.editorId.slice("composition:".length),
-    );
+    await waitForManagerCall(() => {
+      expect(connection.createTask).toHaveBeenCalledWith(
+        "source",
+        "/source-project",
+        "entry-b",
+        "",
+        undefined,
+        fresh.editorId.slice("composition:".length),
+      );
+    });
   });
 
   it("blocks submission when the entry point has no valid default agent", async () => {
@@ -5645,101 +4882,9 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       draftView.onTextChange("create without an agent default");
-      draftView.onSubmit("create without an agent default", []);
+      draftView.onSubmit([]);
     });
     expect(testState.connection!.createTask).not.toHaveBeenCalled();
-  });
-
-  it("keeps a present numeric draft submitting until its user event", async () => {
-    const draftView = await prepareEditableDraft();
-    testState.connection!.requestHistory.mockClear();
-    testState.connection!.sendMessage.mockClear();
-    testState.navigate.mockClear();
-    const connection = testState.connection!;
-    connection.saveDraft.mockClear();
-    connection.setEntryPoint.mockClear();
-    connection.setAgentName.mockClear();
-    const image = seedEditorImage(draftView.editorId);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(71, draftView.text),
-      });
-    });
-
-    await act(() => {
-      testState.uuid = "present-send-nonce";
-      draftView.onSubmit("draft to delete", []);
-    });
-
-    expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
-    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(
-      71,
-      "",
-      500,
-      0,
-    );
-    await act(() => {
-      replyWithEmptyHistory(connection, 71);
-    });
-    expect(testState.connection!.sendMessage).toHaveBeenCalledWith(
-      71,
-      [{ type: "text", text: "draft to delete" }],
-      "present-send-nonce",
-    );
-    expect(
-      testState.connection!.requestHistory.mock.invocationCallOrder[0],
-    ).toBeLessThan(
-      testState.connection!.sendMessage.mock.invocationCallOrder[0]!,
-    );
-    expect(testState.navigate).not.toHaveBeenCalled();
-
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.saveDraft).not.toHaveBeenCalled();
-    expect(connection.setEntryPoint).not.toHaveBeenCalled();
-    expect(connection.setAgentName).not.toHaveBeenCalled();
-    expect(manager!.getByTid(71)?.isProcessing).toBe(false);
-    expect(manager!.getByTid(71)?.messages).toEqual([]);
-    expect(manager!.getByTid(71)?.serverDraft).toBe(draftView.text);
-    const frozen = {
-      editorId: draftView.editorId,
-      text: "draft to delete",
-      lifecycle: "submitting",
-      disabled: true,
-    };
-    expect((await renderManager()).draftView).toMatchObject(frozen);
-    expect(imageStore.entries.get(draftView.editorId)).toBe(image);
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "draft_updated",
-        tid: 71,
-        rev: 1,
-        op: "set",
-        text: "",
-      });
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(71), draft: "" },
-      });
-    });
-    expect(manager!.getByTid(71)?.isProcessing).toBe(true);
-    expect(manager!.draftView).toMatchObject(frozen);
-
-    await act(() => {
-      acceptSubmission(71, "other-browser-nonce", "draft to delete");
-      acceptSubmission(72, "present-send-nonce", "draft to delete");
-    });
-    expect((await renderManager()).draftView).toMatchObject(frozen);
-    await act(() => {
-      acceptSubmission(71, "present-send-nonce", "draft to delete");
-    });
-    expect(manager!.draftView).toBeNull();
-    expect(manager!.getByTid(71)?.serverDraft ?? "").toBe("");
-    expect(imageStore.entries.get(draftView.editorId)?.images ?? []).toEqual(
-      [],
-    );
-    expect(testState.navigate).not.toHaveBeenCalled();
   });
 
   it("writes only the changed picker before sending a persisted draft", async () => {
@@ -5770,7 +4915,7 @@ describe("submission acknowledgement routing", () => {
     });
     const selected = (await renderManager()).draftView as DraftViewSnapshot;
     await act(() => {
-      selected.onSubmit(selected.text, []);
+      selected.onSubmit([]);
     });
     expect(connection.setDraftSelection).toHaveBeenCalledExactlyOnceWith(
       71,
@@ -5778,7 +4923,7 @@ describe("submission acknowledgement routing", () => {
       fieldWriteId(),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
-    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(sealRequests(connection)).toEqual([]);
     const correlation_id = requireWriteId(
       connection.setDraftSelection.mock.lastCall![2],
     );
@@ -5797,17 +4942,23 @@ describe("submission acknowledgement routing", () => {
         correlation_id,
       });
     });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      71,
-      [{ type: "text", text: selected.text }],
-      expect.any(String),
+    await flushAnimationFrames();
+    const ready = (await renderManager()).draftView as DraftViewSnapshot;
+    await act(() => {
+      ready.onSubmit([]);
+    });
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "seal_draft",
+        tid: 71,
+        text: selected.text,
+        composer: "",
+        image_ids: [],
+      }),
     );
     expect(
       connection.setDraftSelection.mock.invocationCallOrder[0],
-    ).toBeLessThan(connection.sendMessage.mock.invocationCallOrder[0]!);
-    expect(
-      connection.saveDraft.mock.calls.filter(([, text]) => text === ""),
-    ).toEqual([]);
+    ).toBeLessThan(connection.writeComposer.mock.invocationCallOrder.at(-1)!);
   });
 
   it("schedules creation after a detached composer finishes reading and uploads on the detached acknowledgement", async () => {
@@ -5841,7 +4992,7 @@ describe("submission acknowledgement routing", () => {
           "source",
           "/source-project",
           "entry",
-          undefined,
+          "",
           undefined,
           "submission-uuid",
         );
@@ -5978,7 +5129,7 @@ describe("submission acknowledgement routing", () => {
         Object.defineProperty(picker, "files", { value: [file] });
         connection.createTask.mockClear();
         await act(() => {
-          expect(send().disabled).toBe(false);
+          expect(send().disabled).toBe(unbound);
           picker.dispatchEvent(new Event("change", { bubbles: true }));
           enter();
         });
@@ -5988,7 +5139,7 @@ describe("submission acknowledgement routing", () => {
           enter();
         });
         expect(connection.createTask).not.toHaveBeenCalled();
-        expect(connection.sendMessage).not.toHaveBeenCalled();
+        expect(sealRequests(connection)).toEqual([]);
         expect(read).toHaveBeenCalledOnce();
         const reader = read.mock.contexts[0] as FileReader;
         const finishRead = () => {
@@ -6007,19 +5158,20 @@ describe("submission acknowledgement routing", () => {
             "source",
             "/source-project",
             "entry",
-            undefined,
+            "",
             undefined,
             "submission-uuid",
           );
           await act(() => {
             acknowledgeSubmission(71);
           });
+          await acknowledgeComposerSave(connection);
           testState.route.tid = "71";
           await renderManager();
         }
         expect(upload).toHaveBeenCalledOnce();
         expect(send().disabled).toBe(true);
-        expect(connection.sendMessage).not.toHaveBeenCalled();
+        expect(sealRequests(connection)).toEqual([]);
         const [, image] = upload.mock.calls[0]!;
         await publishDraftImages(71, [
           { id: image.id, name: image.name, media_type: image.mediaType },
@@ -6029,13 +5181,14 @@ describe("submission acknowledgement routing", () => {
         await act(() => {
           send().click();
         });
-        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          71,
-          [
-            { type: "text", text },
-            { type: "draft_image", id: image.id },
-          ],
-          "send-after-read",
+        expect(connection.writeComposer).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            type: "seal_draft",
+            tid: 71,
+            text: text,
+            composer: "",
+            image_ids: [image.id],
+          }),
         );
       } finally {
         read.mockRestore();
@@ -6339,13 +5492,14 @@ describe("submission acknowledgement routing", () => {
       expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(71, [
         storedDraftImage.id,
       ]);
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        71,
-        [
-          { type: "text", text: "send this" },
-          { type: "draft_image", id: second.id },
-        ],
-        expect.any(String),
+      expect(connection.writeComposer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          type: "seal_draft",
+          tid: 71,
+          text: "send this",
+          composer: "",
+          image_ids: [second.id],
+        }),
       );
       expect(connection.deleteTask).not.toHaveBeenCalled();
     });
@@ -6391,7 +5545,7 @@ describe("submission acknowledgement routing", () => {
         manager!.dispatchDraftIntentForTest!({
           type: "edit-text",
           editorId: `task:${tid}`,
-          text: "",
+          hasText: false,
         });
       });
       expect(connection.deleteTask.mock.calls).toEqual(hasImage ? [] : [[tid]]);
@@ -6422,709 +5576,54 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
-  it("keeps a controlled image-only draft editable when outbox staging fails", async () => {
-    await bootstrapProject();
-    testState.route.tid = "71";
-    showDraftComposer = true;
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.(
-        tasksList([
-          {
-            ...persistedSnapshot(71, ""),
-            draft_images: { images: [storedDraftImage], seq: 1 },
-          },
-        ]),
-      );
-    });
-    await renderManager();
-    testState.outbox.add.mockReturnValueOnce(false);
-    await act(() => {
-      root.querySelector<HTMLButtonElement>(".btn-send")!.click();
-    });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(manager!.draftView).toMatchObject({
-      remoteTid: 71,
-      disabled: false,
-    });
-    expect(root.querySelector(".image-preview img")).not.toBeNull();
-    expect(manager!.serverError?.message).toContain(
-      "browser storage is full or unavailable",
-    );
-  });
-
-  it.each([true, false])(
-    "restores controlled previews after an attachment rejection (indexed = %s)",
-    async (indexed) => {
-      const view = await prepareEditableDraft();
-      const connection = testState.connection!;
+  it.each(["controlled", "ordinary"] as const)(
+    "restores the %s composer and all previews after an attachment refusal",
+    async (editor) => {
       const photos = [
         { id: "png", name: "a.png", media_type: "image/png" },
         { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
       ];
+      const draft =
+        editor === "controlled" ? await prepareEditableDraft() : undefined;
+      const text = draft?.text ?? "Prompt with attachments";
+      if (!draft) await seedOrdinaryTask(71, text);
+      const connection = testState.connection!;
+      const { uuid } = manager!.getByTid(71)!;
       await publishDraftImages(71, photos);
-      showDraftComposer = true;
-      await renderManager();
-
-      const sendButton = () =>
-        root.querySelector<HTMLButtonElement>(".btn-send")!;
-      const previewUrls = () =>
-        Array.from(root.querySelectorAll(".image-preview img"), (image) =>
-          image.getAttribute("src"),
-        );
-      const urls = photos.map(({ id }) => `/_/api/draft-image?tid=71&id=${id}`);
-      expect(previewUrls()).toEqual(urls);
 
       await act(() => {
-        sendButton().click();
+        if (draft) draft.onSubmit(photos);
+        else expect(manager!.send(uuid, text, photos)).toBe(true);
       });
-      expect(testState.outboxEntries).toHaveLength(1);
-      const { nonce, content } = testState.outboxEntries[0]!;
-      expect(content).toEqual([
-        { type: "text", text: view.text },
-        { type: "draft_image", id: "png" },
-        { type: "draft_image", id: "heic" },
+      const [seal] = sealRequests(connection);
+      expect(seal).toMatchObject({
+        text,
+        image_ids: ["png", "heic"],
+        composer: "",
+      });
+      expect(manager!.getByTid(71)?.pendingSeals).toMatchObject([
+        { text, images: photos },
       ]);
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        71,
-        content,
-        nonce,
-      );
 
+      const reason = "The selected agent cannot accept the attached images";
       await act(() => {
         connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          correlation_id: nonce,
+          type: "task_write_result",
           tid: 71,
-          kind: "attachment_rejected",
-          ...(indexed && { attachment: 1 }),
-          reason: "image is no longer in the draft",
+          correlation_id: requireWriteId(seal?.correlation_id),
+          error: reason,
         });
       });
-      expect(previewUrls()).toEqual(urls);
-      expect(manager!.serverError?.message).toBe(
-        indexed
-          ? "Could not send IMG.HEIC: image is no longer in the draft"
-          : "Could not send images: image is no longer in the draft",
-      );
-    },
-  );
-
-  it("recovers only the rejected normal-message attempt and permits a new nonce", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    await publishDraftImages(71);
-    testState.navigate.mockClear();
-    testState.outbox.add({
-      tid: 94,
-      nonce: "another-attempt",
-      content: [{ type: "text", text: "other task" }],
-      createdAt: Date.now(),
-    });
-    testState.uuid = "rejected-nonce";
-    await act(() => {
-      view.onSubmit(view.text, [storedDraftImage]);
-    });
-    await act(() => {
-      rejectSubmission("unmatched-nonce", 71);
-    });
-    expect(manager!.draftView?.lifecycle).toBe("submitting");
-    expect(manager!.serverError).toBeNull();
-
-    await act(() => {
-      replyWithEmptyHistory(connection, 71);
-    });
-    await act(() => {
-      rejectSubmission("rejected-nonce", 71);
-    });
-    const recovered = manager!.draftView as DraftViewSnapshot;
-    expect(recovered).toMatchObject({
-      editorId: view.editorId,
-      remoteTid: 71,
-      lifecycle: "present",
-      disabled: false,
-      text: view.text,
-      entryPoint: view.entryPoint,
-      agent: view.agent,
-    });
-    expect(manager!.getByTid(71)?.serverDraftImages.images).toEqual([
-      storedDraftImage,
-    ]);
-    expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual([
-      "another-attempt",
-      "rejected-nonce",
-    ]);
-    expect(testState.outboxEntries[1]?.cancelledWithAttachments).toBe(true);
-    expect(manager!.serverError?.message).toBe("Agent rejected the submission");
-    expect(testState.navigate).not.toHaveBeenCalled();
-    expect(connection.deleteTask).not.toHaveBeenCalled();
-
-    await act(() => {
-      manager!.dismissServerError();
-    });
-    testState.uuid = "retry-nonce";
-    await act(() => {
-      recovered.onSubmit(recovered.text, [storedDraftImage]);
-    });
-    await act(() => {
-      rejectSubmission("rejected-nonce", 71);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
-    expect(connection.sendMessage).toHaveBeenLastCalledWith(
-      71,
-      expect.any(Array),
-      "retry-nonce",
-    );
-    expect(manager!.draftView?.lifecycle).toBe("submitting");
-    expect(manager!.serverError).toBeNull();
-  });
-
-  it.each([
-    ["validation", "error first"],
-    ["validation", "receipt first"],
-    ["native_undo_refused", "error first"],
-    ["native_undo_refused", "receipt first"],
-  ] as const)(
-    "displays paired %s exactly once with %s",
-    async (kind, order) => {
-      const validation = kind === "validation";
-      if (validation) await prepareSubmittingDraft();
-      else await prepareEditableDraft();
-      const view = manager!.draftView as DraftViewSnapshot;
-      const connection = testState.connection!;
-      const image = seedEditorImage(view.editorId);
-      testState.navigate.mockClear();
-      const tid = validation ? undefined : 71;
-      const correlation = validation ? "submission-uuid" : "native-undo-nonce";
-      if (!validation) {
-        await publishDraftImages(71);
-        testState.uuid = correlation;
-        await act(() => {
-          view.onSubmit(view.text, [storedDraftImage]);
-        });
-      }
-      const reason = validation
-        ? "Invalid draft configuration"
-        : "Native undo in progress";
-      // Legacy global errors can omit tid.
-      const error = {
-        type: "error",
-        ...(tid === undefined ? {} : { tid }),
-        message: reason,
-      } satisfies Partial<ErrorMessage> as ErrorMessage;
-      const receipt = {
-        type: "cydo/submission_rejected",
-        correlation_id: correlation,
-        tid,
-        kind,
-        reason,
-      } as const;
-      const errorFirst = order === "error first";
-      await act(() =>
-        connection.onControlMessage?.(errorFirst ? error : receipt),
-      );
-      expect(manager!.serverError).toEqual(
-        errorFirst ? { message: reason, tid } : null,
-      );
-      expect(manager!.draftView?.disabled).toBe(errorFirst);
-      if (errorFirst)
-        await act(() => {
-          manager!.dismissServerError();
-        });
-      await act(() =>
-        connection.onControlMessage?.(errorFirst ? receipt : error),
-      );
-      expect(manager!.serverError).toEqual(
-        errorFirst ? null : { message: reason, tid },
-      );
-      if (!errorFirst)
-        await act(() => {
-          manager!.dismissServerError();
-        });
-      await act(() => connection.onControlMessage?.(receipt));
-      expect(manager!.serverError).toBeNull();
-      expect(manager!.draftView).toMatchObject({
-        editorId: view.editorId,
-        text: view.text,
-        entryPoint: view.entryPoint,
-        agent: view.agent,
-        disabled: false,
-        remoteTid: view.remoteTid,
-      });
-      expect(imageStore.entries.get(view.editorId)).toBe(image);
-      expect(image.images).toHaveLength(1);
-      if (validation) expect(connection.createTask).toHaveBeenCalledTimes(1);
-      else
-        expect(testState.outboxEntries).toEqual([
-          expect.objectContaining({
-            nonce: correlation,
-            cancelledWithAttachments: true,
-          }),
-        ]);
-      expect(connection.deleteTask).not.toHaveBeenCalled();
-      expect(testState.navigate).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    "task_unavailable",
-    "task_archiving",
-    "history_cancelled",
-    "delivery_failed",
-    "session_ended",
-  ] as const)("displays unpaired %s exactly once", async (kind) => {
-    const view = await prepareEditableDraft();
-    testState.uuid = "unpaired-nonce";
-    await act(() => {
-      view.onSubmit(view.text, []);
-    });
-    const connection = testState.connection!;
-    const receipt = {
-      type: "cydo/submission_rejected",
-      correlation_id: "unpaired-nonce",
-      tid: 71,
-      kind,
-      reason: "Submission failed",
-    } as const;
-    await act(() => connection.onControlMessage?.(receipt));
-    expect(manager!.serverError).toEqual(
-      kind === "session_ended" ? null : { message: receipt.reason, tid: 71 },
-    );
-    if (kind === "session_ended") {
-      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-        "error",
-        receipt.reason,
-      );
-    } else {
-      expect(testState.addToast).not.toHaveBeenCalled();
-    }
-    expect(manager!.draftView).toMatchObject({
-      editorId: view.editorId,
-      disabled: false,
-    });
-    await act(() => {
-      manager!.dismissServerError();
-    });
-    await act(() => connection.onControlMessage?.(receipt));
-    expect(manager!.serverError).toBeNull();
-    expect(testState.outbox.remove).toHaveBeenCalledExactlyOnceWith(
-      "unpaired-nonce",
-    );
-    expect(testState.outboxEntries).toEqual([]);
-  });
-
-  it.each(["acceptance", "correlated rejection"] as const)(
-    "keeps submitting after an unrelated same-tid error until %s",
-    async (outcome) => {
-      const view = await prepareEditableDraft();
-      testState.uuid = "pending-nonce";
-      await act(() => {
-        view.onSubmit(view.text, []);
-      });
-      const connection = testState.connection!;
-      await act(() =>
-        connection.onControlMessage?.({
-          type: "error",
-          tid: 71,
-          message: "Cannot archive a running task",
-        }),
-      );
-      expect(manager!.serverError?.message).toBe(
-        "Cannot archive a running task",
-      );
-      expect(manager!.draftView).toMatchObject({
-        editorId: view.editorId,
-        lifecycle: "submitting",
-        disabled: true,
-      });
-      expect(testState.outboxEntries.map(({ nonce }) => nonce)).toEqual([
-        "pending-nonce",
-      ]);
-      expect(testState.outbox.remove).not.toHaveBeenCalled();
-      await act(() => {
-        if (outcome === "acceptance")
-          acceptSubmission(71, "pending-nonce", view.text);
-        else rejectSubmission("pending-nonce", 71);
-      });
-      if (outcome === "acceptance") expect(manager!.draftView).toBeNull();
-      else {
-        expect(manager!.draftView).toMatchObject({
-          editorId: view.editorId,
-          disabled: false,
-        });
-        expect(testState.outbox.remove).toHaveBeenCalledExactlyOnceWith(
-          "pending-nonce",
-        );
-      }
-    },
-  );
-
-  it.each(["atomic", "waiting-for-tid"] as const)(
-    "retries a rejected pre-tid %s submission only on explicit Submit",
-    async (delivery) => {
-      if (delivery === "atomic") await prepareSubmittingDraft();
-      else {
-        await prepareCreatingDraft();
-        const view = manager!.draftView as DraftViewSnapshot;
-        await act(() => {
-          view.onSubmit(view.text, []);
-        });
-      }
-      const pending = manager!.draftView as DraftViewSnapshot;
-      const connection = testState.connection!;
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      await act(() => {
-        rejectSubmission("submission-uuid");
-        vi.runOnlyPendingTimers();
-      });
-      const recovered = manager!.draftView as DraftViewSnapshot;
-      expect(recovered).toMatchObject({
-        editorId: pending.editorId,
-        text: pending.text,
-        disabled: false,
-      });
-      expect(connection.createTask).toHaveBeenCalledTimes(1);
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      expect(testState.navigate).not.toHaveBeenCalled();
-      await act(() => {
-        recovered.onSubmit(recovered.text, []);
-      });
-      expect(connection.createTask).toHaveBeenCalledTimes(2);
-      expect(connection.createTask).toHaveBeenLastCalledWith(
-        "source",
-        "/source-project",
-        "entry",
-        [{ type: "text", text: pending.text }],
-        undefined,
-        "submission-uuid",
-      );
-    },
-  );
-
-  it.each([
-    "receipt",
-    "session ended receipt",
-    "initial delivery failure",
-    "launch failure",
-  ] as const)(
-    "persists a rejected atomic draft through %s and retries it as a message",
-    async (outcome) => {
-      await prepareSubmittingDraft();
-      await act(() => {
-        acknowledgeSubmission(61);
-        replyWithEmptyHistory(testState.connection!, 61);
-      });
-      testState.route.tid = "61";
-      const pending = (await renderManager()).draftView as DraftViewSnapshot;
-      expect(pending).toMatchObject({ lifecycle: "submitting", remoteTid: 61 });
-      const connection = testState.connection!;
-      testState.navigate.mockClear();
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const cancelled = outcome === "session ended receipt";
-      if (cancelled) {
-        await act(() =>
-          connection.onControlMessage?.({
-            type: "cydo/submission_rejected",
-            correlation_id: "submission-uuid",
-            tid: 61,
-            kind: "session_ended",
-            reason: "Session ended",
-          }),
-        );
-      } else if (outcome === "receipt") {
-        await act(() => {
-          rejectSubmission("submission-uuid", 61);
-        });
-      } else {
-        const launchFailure = outcome === "launch failure";
-        const reason = launchFailure
-          ? "Agent executable missing"
-          : "Agent rejected delivery";
-        await act(() =>
-          connection.onControlMessage?.({
-            type: "task_updated",
-            task: {
-              ...persistedSnapshot(61, ""),
-              status: "failed",
-              error: reason,
-            },
-          }),
-        );
-        expect(manager!.serverError?.message).toBe(reason);
-        await act(() => {
-          manager!.dismissServerError();
-        });
-        await act(() => {
-          deliverFixtureEvent(
-            connection.onTaskMessage,
-            61,
-            {
-              type: "cydo/task_diagnostic",
-              severity: "error",
-              subject: launchFailure
-                ? "Failed to resume session"
-                : "Failed to submit initial message",
-              body: reason,
-            },
-            0,
-            undefined,
-            { rowBase: null },
-          );
-          rejectSubmission("submission-uuid", 61);
-          connection.onControlMessage?.({
-            type: "task_updated",
-            task: {
-              ...persistedSnapshot(61, ""),
-              status: "failed",
-              alive: true,
-            },
-          });
-        });
-        expect(manager!.serverError).toBeNull();
-      }
-      const recovered = (await renderManager()).draftView as DraftViewSnapshot;
-      expect(recovered).toMatchObject({
-        editorId: pending.editorId,
-        text: pending.text,
-        remoteTid: 61,
-        disabled: false,
-      });
-      await act(() => {
-        vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
-      });
-      if (outcome !== "receipt") {
-        const [recovery] = testState.outboxEntries;
-        expect(recovery).toMatchObject({
-          tid: 61,
-          recoveredDraft: pending.text,
-        });
-        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          61,
-          pending.text,
-          "controlled_edit",
-          fieldWriteId(),
-        );
-        await act(() =>
-          connection.onControlMessage?.({
-            type: "task_write_result",
-            tid: 61,
-            correlation_id: requireWriteId(
-              connection.saveDraft.mock.lastCall![3],
-            ),
-          }),
-        );
-        expect(testState.outboxEntries).toEqual([]);
-      } else {
-        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          61,
-          pending.text,
-          "controlled_edit",
-          fieldWriteId(),
-        );
-      }
-      await act(() => {
-        rejectSubmission("submission-uuid", 61);
-      });
-      expect(connection.saveDraft).toHaveBeenCalledTimes(1);
-      expect(connection.deleteTask).not.toHaveBeenCalled();
-      expect(testState.navigate).not.toHaveBeenCalled();
-
-      testState.uuid = "atomic-retry";
-      await act(() => {
-        recovered.onSubmit(recovered.text, []);
-      });
-      expect(connection.createTask).toHaveBeenCalledTimes(1);
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        61,
-        [{ type: "text", text: pending.text }],
-        "atomic-retry",
-      );
-      await act(() => {
-        acceptSubmission(61, "atomic-retry", pending.text);
-      });
-      expect(manager!.draftView).toBeNull();
-    },
-  );
-
-  it.each(["normal", "atomic"] as const)(
-    "clearing a recovered failed %s editor leaves the durable task reachable",
-    async (delivery) => {
-      const tid = delivery === "normal" ? 71 : 61;
-      if (delivery === "normal") {
-        const view = await prepareEditableDraft();
-        testState.uuid = "normal-failure";
-        await act(() => {
-          view.onSubmit(view.text, []);
-        });
-      } else {
-        await prepareSubmittingDraft();
-        await act(() => {
-          acknowledgeSubmission(tid);
-        });
-        testState.route.tid = String(tid);
-        await renderManager();
-      }
-
-      const connection = testState.connection!;
-      if (delivery === "normal") {
-        await act(() => {
-          replyWithEmptyHistory(connection, tid);
-        });
-        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          expect.any(Array),
-          "normal-failure",
-        );
-      }
-      const submitting = manager!.draftView as DraftViewSnapshot;
-      const image = seedEditorImage(submitting.editorId);
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: {
-            ...persistedSnapshot(
-              tid,
-              delivery === "normal" ? submitting.text : "",
-            ),
-            status: "failed",
-            error: "Agent executable missing",
-          },
-        });
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "cydo/task_diagnostic",
-            severity: "error",
-            subject: "Failed to resume session",
-            body: "Agent executable missing",
-          },
-          0,
-          undefined,
-          { rowBase: null },
-        );
-        rejectSubmission(
-          delivery === "normal" ? "normal-failure" : "submission-uuid",
-          tid,
-        );
-      });
-
-      const recovered = (await renderManager()).draftView as DraftViewSnapshot;
-      expect(recovered).toMatchObject({
-        editorId: submitting.editorId,
-        text: submitting.text,
-        disabled: false,
-      });
-      expect(imageStore.entries.get(recovered.editorId)).toBe(image);
-      await act(() => {
-        connection.onControlMessage?.(tasksList([]));
-      });
-      await publishDraftImages(tid);
-      showDraftComposer = true;
-      await renderManager();
+      const restored = await renderManager();
+      expect(restored.getByTid(71)?.pendingSeals).toEqual([]);
+      expect(restored.getByTid(71)?.serverDraftImages.images).toEqual(photos);
       expect(
-        root.querySelector(".image-preview img")?.getAttribute("src"),
-      ).toBe(`/_/api/draft-image?tid=${tid}&id=${storedDraftImage.id}`);
-      expect(connection.removeDraftImages).not.toHaveBeenCalled();
-      connection.saveDraft.mockClear();
-      testState.navigate.mockClear();
-      await act(() => {
-        manager!.dismissServerError();
-        manager!.dispatchDraftIntentForTest!({
-          type: "clear",
-          editorId: recovered.editorId,
-        });
-      });
-
-      await act(() => {
-        vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
-      });
-      if (delivery === "atomic")
-        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          "",
-          "controlled_clear",
-          expect.any(String),
-        );
-      else
-        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          "",
-          "controlled_clear",
-        );
-      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [storedDraftImage.id],
-      );
-      expect(testState.navigate).not.toHaveBeenCalled();
-      expect(testState.route.tid).toBe(String(tid));
-      await act(() => {
-        connection.onControlMessage?.(
-          draftUpdatedMessage(tid, 1, "", "clear-save"),
-          true,
-        );
-      });
-      const closed = await renderManager();
-      expect({
-        taskStatus: closed.getByTid(tid)?.status,
-        serverDraft: closed.getByTid(tid)?.serverDraft,
-        sidebarContainsTask: projectSidebarTasks(
-          closed.store.index("sidebar"),
-          closed.activeWorkspace,
-          "/source-project",
-        ).some((task) => task.tid === tid),
-        deleteCalls: connection.deleteTask.mock.calls,
-        controlledEditorOpen: closed.draftView !== null,
-        imagesRetained: imageStore.entries.has(recovered.editorId),
-      }).toEqual({
-        taskStatus: "failed",
-        serverDraft: undefined,
-        sidebarContainsTask: true,
-        deleteCalls: [],
-        controlledEditorOpen: false,
-        imagesRetained: false,
-      });
-    },
-  );
-
-  it.each(["atomic", "normal"] as const)(
-    "forgets a submitting editor and its %s correlation on reset",
-    async (delivery) => {
-      if (delivery === "atomic") {
-        await prepareSubmittingDraft();
-      } else {
-        const view = await prepareEditableDraft();
-        testState.uuid = "prior-message-nonce";
-        await act(() => {
-          view.onSubmit(view.text, []);
-        });
-      }
-      const previous = manager!.draftView as DraftViewSnapshot;
-      expect(previous.lifecycle).toBe("submitting");
-      seedEditorImage(previous.editorId);
-      const connection = testState.connection!;
-      testState.route.tid = null;
-      await act(() => {
-        connection.onStatusChange?.("disconnected");
-        connection.onStatusChange?.("connected");
-        emitGlobalDefaultProjectBootstrap("entry", "blank", "agent");
-      });
-      const fresh = (await renderManager()).draftView as DraftViewSnapshot;
-      expect(fresh.editorId).not.toBe(previous.editorId);
-      expect(imageStore.entries.get(previous.editorId)?.images ?? []).toEqual(
-        [],
-      );
-      await act(() => {
-        if (delivery === "atomic") rejectSubmission("submission-uuid");
-        else rejectSubmission("prior-message-nonce", 71);
-      });
-      expect(manager!.draftView).toMatchObject({
-        editorId: fresh.editorId,
-        text: "",
-        disabled: false,
-      });
-      expect(manager!.serverError).toBeNull();
+        draft
+          ? restored.draftView?.text
+          : restored.ordinaryDraftStore.read(uuid),
+      ).toBe(text);
+      expect(testState.addToast).toHaveBeenCalledWith("error", reason);
+      expect(sealRequests(connection)).toHaveLength(1);
     },
   );
 
@@ -7135,12 +5634,11 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = null;
     await renderManager();
     testState.connection!.requestHistory.mockClear();
-    testState.connection!.sendMessage.mockClear();
     testState.navigate.mockClear();
 
     await act(() => {
       testState.uuid = "detached-send-nonce";
-      attached.onSubmit("draft to delete", []);
+      attached.onSubmit([]);
     });
 
     expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
@@ -7153,15 +5651,14 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       replyWithEmptyHistory(testState.connection!, 71);
     });
-    expect(testState.connection!.sendMessage).toHaveBeenCalledWith(
-      71,
-      [{ type: "text", text: "draft to delete" }],
-      "detached-send-nonce",
-    );
-    expect(
-      testState.connection!.requestHistory.mock.invocationCallOrder[0],
-    ).toBeLessThan(
-      testState.connection!.sendMessage.mock.invocationCallOrder[0]!,
+    expect(testState.connection!.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "seal_draft",
+        tid: 71,
+        text: "draft to delete",
+        composer: "",
+        image_ids: [],
+      }),
     );
     expect(testState.navigate).not.toHaveBeenCalled();
   });
@@ -7180,7 +5677,7 @@ describe("submission acknowledgement routing", () => {
         "source",
         "/source-project",
         "entry",
-        undefined,
+        "",
         undefined,
         "submission-uuid",
       );
@@ -7203,10 +5700,9 @@ describe("submission acknowledgement routing", () => {
     });
 
     testState.route.tid = "82";
-    expect((await renderManager()).draftView).toMatchObject({
-      editorId: "task:82",
-      text: "persisted draft B",
-    });
+    const openedBeforeDeletion = (await renderManager()).draftView;
+    expect(openedBeforeDeletion).toMatchObject({ editorId: "task:82" });
+    expect(openedBeforeDeletion?.text).toBe("persisted draft B");
 
     await act(() => {
       acknowledgeSubmission(81);
@@ -7225,85 +5721,6 @@ describe("submission acknowledgement routing", () => {
     }
     expect(opened.remoteTid).toBe(82);
     expect(opened.text).toBe("persisted draft B");
-  });
-
-  it.each([
-    "delivery_failed",
-    "session_ended",
-    "history_cancelled",
-    "native_undo_refused",
-    "task_archiving",
-    "task_unavailable",
-  ] as const)("handles ordinary %s with no composer mounted", async (kind) => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(901), draft: "stored draft" },
-      } satisfies ControlMessage);
-      const task = manager!.getByTid(901)!;
-      manager!.send(task.uuid, "retry this message");
-      manager!.send(task.uuid, "outcome still unknown");
-    });
-    const [rejected, pending] = testState.outboxEntries;
-    const rejection = {
-      type: "cydo/submission_rejected",
-      correlation_id: rejected!.nonce,
-      tid: 901,
-      kind,
-      reason: "submission rejected",
-    } satisfies ControlMessage;
-
-    await act(() => {
-      connection.onControlMessage?.(rejection);
-      connection.onControlMessage?.(rejection);
-    });
-
-    expect(testState.outboxEntries).toContainEqual(pending);
-    const task = manager!.getByTid(901)!;
-    expect(task.messages.map((message) => message.nonce)).toEqual([
-      pending!.nonce,
-    ]);
-    expect(manager!.serverError).toEqual(
-      kind === "session_ended" ? null : { message: rejection.reason, tid: 901 },
-    );
-    if (kind === "session_ended") {
-      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-        "error",
-        rejection.reason,
-      );
-    } else {
-      expect(testState.addToast).not.toHaveBeenCalled();
-    }
-    if (kind === "task_unavailable") {
-      expect(connection.saveDraft).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toEqual([pending]);
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
-    } else {
-      const draft = "stored draft\n\nretry this message";
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        901,
-        draft,
-        "recovery",
-        expect.any(String),
-      );
-      const writeId = connection.saveDraft.mock.lastCall![3] as string;
-      expect(writeId).not.toBe(rejected!.nonce);
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(draft);
-      expect(testState.outboxEntries).toEqual([
-        pending,
-        { ...rejected, content: [], recoveredDraft: draft },
-      ]);
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid: 901,
-          correlation_id: writeId,
-        });
-      });
-      expect(testState.outboxEntries).toEqual([pending]);
-    }
   });
 
   describe("ordinary draft image uploads", () => {
@@ -7497,7 +5914,7 @@ describe("submission acknowledgement routing", () => {
       expect(publishedView().persisted).toEqual([]);
     });
 
-    it("keeps the preview pending until the live image list is published", async () => {
+    it("publishes live Send readiness, ending and images during history expansion", async () => {
       testState.route.tid = String(tid);
       const { connection, finishUpload } = await startUpload();
       const historyEvent = (seq: number) => {
@@ -7545,22 +5962,55 @@ describe("submission acknowledgement routing", () => {
           generation: 1,
         });
       });
-      testState.hidden = false;
+      const uuid = manager!.getByTid(tid)!.uuid;
       await act(() => {
+        manager!.ordinaryDraftStore.edit(uuid, "save during expansion");
+        manager!.saveDraft(tid, "edit");
+      });
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      await acknowledgeComposerSave(connection);
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: {
+            ...task,
+            paused: true,
+            capabilities: {
+              ...task.capabilities,
+              actions_paused: true,
+              send: false,
+            },
+          },
+        });
+      });
+      expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(true);
+      await act(() => {
+        connection.onControlMessage?.({ type: "task_updated", task });
+      });
+      expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(false);
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: { ...task, ending: true },
+        });
         connection.onControlMessage?.({
           type: "draft_images_updated",
           tid,
           draft_images: stored,
         });
       });
+      expect(manager!.getByTid(tid)?.ending).toBe(true);
       expect(getLiveTaskForTest!(tid)?.serverDraftImages).toEqual(stored);
-      expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(empty);
+      expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(stored);
+      expect(publishedView()).toEqual({ persisted: [image], pending: [] });
 
-      // HTTP completion triggers reconciliation while the list is staged during history replay.
       await act(() => {
         finishUpload({ image, seq: stored.seq });
       });
-      expect(publishedView()).toEqual({ persisted: [], pending: [pending] });
+      expect(publishedView()).toEqual({ persisted: [image], pending: [] });
 
       historyEvent(1);
       historyEvent(2);
@@ -7568,1726 +6018,6 @@ describe("submission acknowledgement routing", () => {
       await flushAnimationFrames();
       expect(publishedView()).toEqual({ persisted: [image], pending: [] });
     });
-  });
-
-  describe("ordinary sends with shared outbox storage", () => {
-    const tid = 901;
-    const image = { id: "png", name: "photo.png", media_type: "image/png" };
-    const storageKey = "cydo.outbox.v1";
-    const ledgerKey = "cydo.outbox.accepted-draft-images.v1";
-    const task = { ...activeSnapshot(tid), isProcessing: false };
-    const taskWithImage = {
-      ...task,
-      draft_images: { images: [image], seq: 1 },
-    };
-    const button = () => root.querySelector<HTMLButtonElement>(".btn-send")!;
-    const textarea = () => root.querySelector("textarea")!;
-    const previews = () => root.querySelectorAll(".image-preview img");
-
-    async function openComposer(
-      snapshot = taskWithImage,
-      renderSession?: typeof suggestionSession,
-    ) {
-      testState.useRealOutbox = true;
-      await bootstrapProject();
-      const connection = testState.connection!;
-      await act(() => connection.onControlMessage?.(tasksList([snapshot])));
-      const saveDraft = (
-        text: string,
-        trigger: Parameters<TaskManager["saveDraft"]>[2],
-      ) => manager!.saveDraft(tid, text, trigger);
-      renderOrdinaryComposer = (published) => {
-        const current = published.getByTid(tid);
-        if (!current) return null;
-        if (renderSession) return renderSession(published, current.uuid);
-        return h(InputBox, {
-          tid,
-          sessionId: current.uuid,
-          serverDraft: current.serverDraft,
-          recoveredDrafts: current.recoveredDrafts,
-          serverDraftImages: current.serverDraftImages,
-          draftImageUploads,
-          ordinaryDraftStore: published.ordinaryDraftStore,
-          heicConversion: published.heicConversion,
-          getHeicConversion: published.getHeicConversion,
-          disabled: false,
-          isProcessing: current.isProcessing,
-          onInterrupt: () => {},
-          onSend: (text, attachments) => {
-            return published.send(current.uuid, text, attachments);
-          },
-          onSaveDraft: saveDraft,
-        });
-      };
-      await renderManager();
-      return connection;
-    }
-
-    function suggestionSession(published: TaskManager, uuid: string) {
-      const noop = () => {};
-      return h(
-        TaskStoreContext.Provider,
-        { value: published.store },
-        h(DevModeContext.Provider, {
-          value: true,
-          children: h(OverlayProvider, {
-            children: h(SessionView, {
-              uuid: uuid,
-              connectionStatus: published.connectionStatus,
-              tasksLoading: !published.tasksLoaded,
-              isActive: true,
-              heicConversion: published.heicConversion,
-              getHeicConversion: published.getHeicConversion,
-              draftImageUploads,
-              ordinaryDraftStore: published.ordinaryDraftStore,
-              onSend: published.send,
-              onSuggestionOutcome: published.sendSuggestionOutcome,
-              canActivateSuggestion: published.canActivateSuggestion,
-              onSaveDraft: published.saveDraft,
-              onInterrupt: noop,
-              onKill: noop,
-              onCloseStdin: noop,
-              onResume: noop,
-              onFork: noop,
-              onUndo: noop,
-              onUndoConfirm: noop,
-              onUndoDismiss: noop,
-              onAcknowledgeRecoveredDrafts: noop,
-              onAskUserDraftEdit: noop,
-              onAskUserDraftSave: noop,
-              onAskUserResponse: noop,
-              onPermissionDraftEdit: noop,
-              onPermissionDraftSave: noop,
-              onPermissionPromptResponse: noop,
-              onPermissionPromptCancelTimeout: noop,
-              theme: "dark",
-              onToggleTheme: noop,
-              onToggleSidebar: noop,
-            }),
-          }),
-        }),
-      );
-    }
-
-    async function typePrompt(prompt: string) {
-      await act(() => {
-        textarea().value = prompt;
-        textarea().dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    }
-
-    it.each(["drain", "sent"] as const)(
-      "keeps a pending composer clear through an outbox %s update",
-      async (op) => {
-        const draft = "Previously saved composer";
-        const item = { id: "sealed-item", text: "Sealed prompt", images: [] };
-        const before = [
-          { ...item, state: op === "drain" ? "queued" : "sending" } as const,
-        ];
-        const after =
-          op === "drain" ? [{ ...item, state: "sending" } as const] : [];
-        const connection = await openComposer({
-          ...taskWithImage,
-          draft,
-          draft_rev: 1,
-          outbox: before,
-        });
-        expect(textarea().value).toBe(draft);
-        expect(manager!.getByTid(tid)?.outbox).toEqual(before);
-        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-        await typePrompt("");
-        expect(connection.saveDraft).not.toHaveBeenCalled();
-
-        await act(() => {
-          connection.onControlMessage?.({
-            type: "draft_updated",
-            tid,
-            rev: 1,
-            op,
-            text: draft,
-            outbox: after,
-          });
-        });
-        expect(manager!.getByTid(tid)?.outbox).toEqual(after);
-
-        await act(() => {
-          vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
-        });
-        expect(textarea().value).toBe("");
-        expect(connection.saveDraft).toHaveBeenCalledTimes(1);
-        expect(connection.saveDraft.mock.calls[0]?.slice(0, 3)).toEqual([
-          tid,
-          "",
-          "edit",
-        ]);
-      },
-    );
-
-    function failWritesTo(...keys: string[]) {
-      const setItem = localStorage.setItem.bind(localStorage);
-      return vi
-        .spyOn(Storage.prototype, "setItem")
-        .mockImplementation((key, value) => {
-          if (keys.includes(key))
-            throw new DOMException("outbox quota", "QuotaExceededError");
-          setItem(key, value);
-        });
-    }
-
-    it.each(["", "keep the peer's recovery"])(
-      "shows the rejection in the origin without repeating a peer's recovery (%j)",
-      async (prompt) => {
-        const connection = await openComposer();
-        await typePrompt(prompt);
-        await act(() => {
-          button().click();
-        });
-        const [submitted] = outbox.byTid(tid);
-        expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-        expect(submitted?.nonce).toBe(connection.sendMessage.mock.calls[0]![2]);
-        const peerClaim: OutboxEntry = {
-          ...submitted!,
-          cancelledWithAttachments: true,
-        };
-        outbox.add(peerClaim);
-        await act(() => {
-          rejectAdmission(connection, tid, peerClaim.nonce);
-        });
-        expect(manager!.serverError).toEqual({
-          tid,
-          message: "Request task history before sending a message",
-        });
-        expect(outbox.byTid(tid)).toEqual([peerClaim]);
-        expect(manager!.getByTid(tid)!.optimisticNonces?.size).toBe(0);
-        expect(manager!.getByTid(tid)!.recoveredDraftSeq).toBe(0);
-        expect(textarea().value).toBe("");
-        expect(previews()).toHaveLength(1);
-      },
-    );
-
-    it("does not replay a peer-cancelled send and restores the image preview", async () => {
-      const connection = await openComposer();
-      expect(previews()).toHaveLength(1);
-      await act(() => {
-        button().click();
-      });
-      const [submitted] = outbox.byTid(tid);
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [{ type: "draft_image", id: image.id }],
-        submitted!.nonce,
-      );
-      expect(previews()).toHaveLength(0);
-
-      await act(() => connection.onStatusChange?.("disconnected"));
-      await act(() => {
-        const oldValue = localStorage.getItem(storageKey);
-        const newValue = JSON.stringify([
-          { ...submitted, cancelledWithAttachments: true },
-        ]);
-        localStorage.setItem(storageKey, newValue);
-        window.dispatchEvent(
-          new StorageEvent("storage", {
-            key: storageKey,
-            oldValue,
-            newValue,
-            storageArea: localStorage,
-          }),
-        );
-      });
-
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        connection.onControlMessage?.(serverStatus());
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(tasksList([taskWithImage]));
-      });
-      expect.soft(connection.sendMessage).toHaveBeenCalledTimes(1);
-      expect(previews()).toHaveLength(1);
-    });
-
-    it("drops a deleted task's send and ledger after storage recovers at reconnect", async () => {
-      const connection = await openComposer();
-      await act(() => {
-        button().click();
-      });
-      const [submitted] = outbox.byTid(tid);
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        [{ type: "draft_image", id: image.id }],
-        submitted!.nonce,
-      );
-      const pending = localStorage.getItem(storageKey);
-      expect(JSON.parse(pending!)).toEqual([submitted]);
-      const ledger = JSON.stringify({ [tid]: ["previously-accepted"] });
-      localStorage.setItem(ledgerKey, ledger);
-
-      const quota = failWritesTo(storageKey, ledgerKey);
-      try {
-        await act(() =>
-          connection.onControlMessage?.({ type: "task_deleted", tid }),
-        );
-        expect(manager!.getByTid(tid)).toBeUndefined();
-        expect(localStorage.getItem(storageKey)).toBe(pending);
-        expect(localStorage.getItem(ledgerKey)).toBe(ledger);
-      } finally {
-        quota.mockRestore();
-      }
-
-      await act(() => connection.onStatusChange?.("disconnected"));
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        connection.onControlMessage?.(serverStatus());
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(tasksList([]));
-      });
-      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([]);
-      expect(JSON.parse(localStorage.getItem(ledgerKey)!)).not.toHaveProperty(
-        String(tid),
-      );
-    });
-
-    it("records only the successful suggestion retry after an image outbox write fails", async () => {
-      testState.route.tid = String(tid);
-      const connection = await openComposer(taskWithImage, suggestionSession);
-      await subscribeToOrdinaryHistory(connection, tid);
-      const prompt = "retry this photo";
-      const traceId = "2026-11-28T12:00:00-7-1234abcd";
-      const stream = fixtureEventStream();
-      await act(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          ...stream({
-            type: "item/started",
-            item_id: "suggested-reply",
-            item_type: "text",
-            text: `Try <suggestion>${prompt}</suggestion>.`,
-          }),
-        );
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          ...stream({
-            type: "item/completed",
-            item_id: "suggested-reply",
-          }),
-        );
-        connection.onControlMessage?.({
-          type: "suggestion_trace",
-          tid,
-          trace_id: traceId,
-        });
-      });
-      await act(() => {
-        root
-          .querySelector(".suggestion-chip")!
-          .dispatchEvent(
-            new MouseEvent("click", { bubbles: true, shiftKey: true }),
-          );
-      });
-      expect(textarea().value).toBe(prompt);
-      const messages = manager!.getByTid(tid)!.messages;
-      const quota = failWritesTo(storageKey);
-      try {
-        await act(() => {
-          button().click();
-        });
-
-        expect.soft(connection.sendMessage).not.toHaveBeenCalled();
-        expect.soft(connection.sendSuggestionOutcome).not.toHaveBeenCalled();
-        expect.soft(previews()).toHaveLength(1);
-        expect.soft(button().disabled).toBe(false);
-        expect.soft(textarea().value).toBe(prompt);
-        expect
-          .soft(manager!.serverError?.message)
-          .toBe(
-            "Could not send: browser storage is full or unavailable. Free storage and send again.",
-          );
-        expect.soft(manager!.getByTid(tid)!.messages).toEqual(messages);
-        expect.soft(manager!.getByTid(tid)!.isProcessing).toBe(false);
-        expect(localStorage.getItem(storageKey)).toBeNull();
-      } finally {
-        quota.mockRestore();
-      }
-
-      const retryPrompt = "retry this photo with a caption";
-      await typePrompt(retryPrompt);
-      await act(() => {
-        button().click();
-      });
-      const content = [
-        { type: "text", text: retryPrompt },
-        { type: "draft_image", id: image.id },
-      ];
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        content,
-        expect.any(String),
-      );
-      expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        { traceId, action: "fill", chipText: prompt },
-        retryPrompt,
-      );
-      const nonce: unknown = connection.sendMessage.mock.calls[0]![2];
-      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([
-        expect.objectContaining({ tid, nonce, content }),
-      ]);
-    });
-
-    it.each(["", "retry this photo"])(
-      "keeps the composer available when storage blocks an image send (%j)",
-      async (prompt) => {
-        const connection = await openComposer();
-        await typePrompt(prompt);
-        const messages = manager!.getByTid(tid)!.messages;
-        const quota = failWritesTo(storageKey);
-        try {
-          const attemptedNonce = "storage-blocked-image";
-          testState.uuid = attemptedNonce;
-          await act(() => {
-            button().click();
-          });
-
-          expect.soft(connection.sendMessage).not.toHaveBeenCalled();
-          expect.soft(previews()).toHaveLength(1);
-          expect.soft(button().disabled).toBe(false);
-          expect.soft(textarea().value).toBe(prompt);
-          expect
-            .soft(manager!.serverError?.message)
-            .toBe(
-              "Could not send: browser storage is full or unavailable. Free storage and send again.",
-            );
-          expect.soft(manager!.getByTid(tid)!.messages).toEqual(messages);
-          expect.soft(manager!.getByTid(tid)!.isProcessing).toBe(false);
-          expect(localStorage.getItem(storageKey)).toBeNull();
-          if (!prompt) {
-            await act(() => {
-              rejectAdmission(connection, tid, attemptedNonce);
-            });
-            expect(manager!.getByTid(tid)!.recoveredDraftSeq).toBe(0);
-            expect(previews()).toHaveLength(1);
-          }
-        } finally {
-          quota.mockRestore();
-        }
-
-        await act(() => {
-          button().click();
-        });
-        const content = [
-          ...(prompt ? [{ type: "text", text: prompt }] : []),
-          { type: "draft_image", id: image.id },
-        ];
-        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          content,
-          expect.any(String),
-        );
-        const nonce: unknown = connection.sendMessage.mock.calls[0]![2];
-        expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([
-          expect.objectContaining({ tid, nonce, content }),
-        ]);
-      },
-    );
-
-    it("still sends text when its outbox entry cannot be stored", async () => {
-      const connection = await openComposer({
-        ...task,
-        draft_images: { images: [], seq: 0 },
-      });
-      const prompt = "text only";
-      await typePrompt(prompt);
-      const quota = failWritesTo(storageKey);
-      try {
-        await act(() => {
-          button().click();
-        });
-        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          [{ type: "text", text: prompt }],
-          expect.any(String),
-        );
-        expect(localStorage.getItem(storageKey)).toBeNull();
-      } finally {
-        quota.mockRestore();
-      }
-    });
-  });
-
-  it.each(["acceptance", "rejection", "unindexed rejection"] as const)(
-    "stores ordinary attachment references in display order and reconciles previews after %s",
-    async (outcome) => {
-      testState.useRealOutbox = true;
-      const prompt = "retry this photo";
-      const tid = 901;
-      if (outcome === "acceptance") testState.route.tid = String(tid);
-      await bootstrapProject();
-      const connection = testState.connection!;
-      const images = [
-        { id: "png", name: "first.png", media_type: "image/png" },
-        { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
-      ];
-      const stored = { images, seq: images.length };
-      const consumed = { images: [], seq: stored.seq };
-      const historyEvent = (seq: number) => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "item/started",
-            item_id: `history-${seq}`,
-            item_type: "user_message",
-            content: [{ type: "text", text: `earlier message ${seq}` }],
-          },
-          seq,
-          undefined,
-          { base: null },
-        );
-      };
-      await act(() => {
-        connection.onControlMessage?.(serverStatus(1));
-        connection.onControlMessage?.(
-          tasksList([{ ...activeSnapshot(tid), draft_images: stored }]),
-        );
-      });
-      if (outcome === "acceptance") {
-        expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 1, 0);
-        await act(() => {
-          connection.onControlMessage?.({
-            type: "task_history_start",
-            outline: [],
-            tid,
-            total: 1,
-            window_start: 1,
-            history_length: 2,
-            user_before_window: true,
-            epoch: "test-epoch",
-            generation: 1,
-          });
-          historyEvent(2);
-          connection.onControlMessage?.({ type: "task_history_end", tid });
-        });
-      }
-      const task = manager!.getByTid(tid)!;
-      const previews = () =>
-        Array.from(root.querySelectorAll(".image-preview img"), (image) =>
-          image.getAttribute("src"),
-        );
-      const urls = images.map(
-        ({ id }) => `/_/api/draft-image?tid=${tid}&id=${id}`,
-      );
-      renderOrdinaryComposer = (published) =>
-        h(InputBox, {
-          tid,
-          sessionId: task.uuid,
-          recoveredDrafts: published.getByTid(tid)!.recoveredDrafts,
-          serverDraftImages: published.getByTid(tid)!.serverDraftImages,
-          draftImageUploads,
-          ordinaryDraftStore: published.ordinaryDraftStore,
-          heicConversion: published.heicConversion,
-          getHeicConversion: published.getHeicConversion,
-          disabled: false,
-          isProcessing: false,
-          onInterrupt: () => {},
-          onSend: (text, attachments) => {
-            return published.send(task.uuid, text, attachments);
-          },
-        });
-      await renderManager();
-      expect(previews()).toEqual(urls);
-      await act(() => {
-        const input = root.querySelector("textarea")!;
-        input.value = prompt;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      await act(() => {
-        root.querySelector<HTMLButtonElement>(".btn-send")!.click();
-      });
-
-      const [submitted] = outbox.byTid(tid);
-      expect(submitted?.attachmentNames).toEqual(["first.png", "IMG.HEIC"]);
-      expect(submitted?.content).toEqual([
-        { type: "text", text: prompt },
-        { type: "draft_image", id: "png" },
-        { type: "draft_image", id: "heic" },
-      ]);
-      expect(previews()).toEqual([]);
-
-      if (outcome === "acceptance") {
-        await act(() => {
-          manager!.loadMoreHistory(tid);
-          connection.onControlMessage?.({
-            type: "task_history_start",
-            outline: [],
-            tid,
-            total: 2,
-            window_start: 0,
-            history_length: 2,
-            user_before_window: false,
-            epoch: "test-epoch",
-            generation: 1,
-          });
-        });
-        testState.hidden = false;
-        await act(() => {
-          connection.onControlMessage?.({
-            type: "draft_images_updated",
-            tid,
-            draft_images: consumed,
-          });
-        });
-        expect(getLiveTaskForTest!(tid)?.serverDraftImages).toEqual(consumed);
-        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(stored);
-
-        await act(() => {
-          acceptSubmission(tid, submitted!.nonce, prompt);
-        });
-        await flushAnimationFrames();
-        expect(outbox.byTid(tid)).toEqual([]);
-        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(stored);
-        expect(previews()).toEqual([]);
-
-        historyEvent(1);
-        historyEvent(2);
-        connection.onControlMessage?.({ type: "task_history_end", tid });
-        await flushAnimationFrames();
-        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(consumed);
-        expect(previews()).toEqual([]);
-        return;
-      }
-
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          correlation_id: submitted!.nonce,
-          tid,
-          kind: "attachment_rejected",
-          ...(outcome === "rejection" && { attachment: 1 }),
-          reason: "image is no longer in the draft",
-        });
-      });
-
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(prompt);
-      expect(outbox.byTid(tid).some(isPendingSend)).toBe(false);
-      expect(manager!.serverError?.message).toBe(
-        outcome === "rejection"
-          ? "Could not send IMG.HEIC: image is no longer in the draft"
-          : "Could not send images: image is no longer in the draft",
-      );
-      expect(previews()).toEqual(urls);
-    },
-  );
-
-  it.each([false, true])(
-    "restores a session-ended draft once with reload first = %s",
-    async (reloadFirst) => {
-      await renderManager();
-      const connection = testState.connection!;
-      const tid = 901;
-      const text = "keep this draft";
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(tid),
-        });
-        manager!.send(manager!.getByTid(tid)!.uuid, text);
-        replyWithEmptyHistory(connection, tid);
-      });
-      const entry = testState.outboxEntries[0]!;
-      const receipt = {
-        type: "cydo/submission_rejected",
-        correlation_id: entry.nonce,
-        tid,
-        kind: "session_ended",
-        reason: "Session ended before the message was delivered",
-      } as const;
-      const reload = { type: "task_reload", tid, reason: "exit" } as const;
-      await act(() => {
-        connection.onControlMessage?.(reloadFirst ? reload : receipt);
-        connection.onControlMessage?.(reloadFirst ? receipt : reload);
-        connection.onControlMessage?.(receipt);
-        if (reloadFirst) replyWithEmptyHistory(connection, tid);
-      });
-      expect(manager!.serverError).toBeNull();
-      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-        "error",
-        receipt.reason,
-      );
-      const task = manager!.getByTid(tid)!;
-      expect(task.recoveredDrafts).toEqual([]);
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
-      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-      expect(writeId).not.toBe(entry.nonce);
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        text,
-        "recovery",
-        writeId,
-      );
-      expect(testState.outboxEntries).toEqual([
-        { ...entry, content: [], recoveredDraft: text },
-      ]);
-      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it.each([
-    {
-      kind: "history_cancelled",
-      newerDraft: undefined,
-      expected: "old draft\n\nnew text",
-    },
-    {
-      kind: "history_cancelled",
-      newerDraft: "typed while send was pending",
-      expected: "typed while send was pending\n\nnew text",
-    },
-    {
-      kind: "session_ended",
-      newerDraft: "typed while send was pending",
-      expected: "typed while send was pending\n\nnew text",
-    },
-  ] as const)(
-    "claims a replayed $kind receipt after reload",
-    async ({ kind, newerDraft, expected }) => {
-      await renderManager();
-      const connection = testState.connection!;
-      const tid = 901;
-      const nonce = "replayed-after-close";
-      const reason = "Message was cancelled";
-      testState.outbox.add({
-        tid,
-        nonce,
-        content: [{ type: "text", text: "new text" }],
-        createdAt: 0,
-        ...(newerDraft ? { replacesDraft: true } : {}),
-      });
-      await act(() => {
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(
-          tasksList([{ ...activeSnapshot(tid), draft: "old draft" }]),
-        );
-      });
-      const current = manager!.getByTid(tid)!;
-      manager!.ordinaryDraftStore.ensure(
-        current.uuid,
-        current.serverDraft ?? "",
-      );
-      expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 500, 0);
-      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-      await act(() => {
-        replyWithEmptyHistory(connection, tid);
-      });
-      expect(
-        connection.requestHistory.mock.invocationCallOrder[0]!,
-      ).toBeLessThan(connection.sendMessage.mock.invocationCallOrder[0]!);
-      if (newerDraft)
-        manager!.ordinaryDraftStore.write(current.uuid, newerDraft);
-      const receipt = {
-        type: "cydo/submission_rejected",
-        tid,
-        kind,
-        reason,
-        correlation_id: nonce,
-      } as const;
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_reload",
-          tid,
-          reason: "exit",
-        });
-        connection.onControlMessage?.(receipt);
-        connection.onControlMessage?.(receipt);
-        replyWithEmptyHistory(connection, tid);
-      });
-      const task = manager!.getByTid(tid)!;
-      expect(task.recoveredDrafts).toEqual([]);
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(expected);
-      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-      expect(writeId).not.toBe(nonce);
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        expected,
-        "recovery",
-        writeId,
-      );
-      expect(testState.outboxEntries).toMatchObject([
-        { nonce, recoveredDraft: expected },
-      ]);
-      if (kind === "session_ended") {
-        expect(manager!.serverError).toBeNull();
-        expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-          "error",
-          reason,
-        );
-      } else {
-        expect(manager!.serverError).toEqual({ message: reason, tid });
-        expect(testState.addToast).not.toHaveBeenCalled();
-      }
-      await act(() =>
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid,
-          correlation_id: writeId,
-        }),
-      );
-      expect(testState.outboxEntries).toEqual([]);
-    },
-  );
-
-  it.each([false, true])(
-    "requests background history on reload with pending sends = %s",
-    async (pending) => {
-      await renderManager();
-      const connection = testState.connection!;
-      const tid = 901;
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(tid),
-        });
-        if (pending)
-          manager!.send(manager!.getByTid(tid)!.uuid, "waiting for acceptance");
-      });
-      connection.requestHistory.mockClear();
-      await act(() =>
-        connection.onControlMessage?.({
-          type: "task_reload",
-          tid,
-          reason: "exit",
-        }),
-      );
-      expect(connection.requestHistory.mock.calls).toEqual(
-        pending ? [[tid, "", 500, 0]] : [],
-      );
-      if (pending) {
-        const nonce = testState.outboxEntries[0]!.nonce;
-        await act(() =>
-          connection.onUnconfirmedUserMessage?.(
-            tid,
-            {
-              type: "item/started",
-              item_id: "accepted-after-reload",
-              item_type: "user_message",
-              content: [{ type: "text", text: "waiting for acceptance" }],
-            },
-            nonce,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            null,
-          ),
-        );
-        expect(testState.outboxEntries).toEqual([]);
-      }
-    },
-  );
-
-  it("retains an image-only cancellation locally without replay", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const nonce = "cancelled-image";
-    const image = {
-      type: "image",
-      data: "aW1hZ2U=",
-      media_type: "image/png",
-    };
-    const entry = {
-      tid,
-      nonce,
-      content: [image],
-      createdAt: 0,
-    };
-    await act(() => {
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-    });
-    testState.outbox.add(entry);
-    const receipt = {
-      type: "cydo/submission_rejected",
-      tid,
-      correlation_id: nonce,
-      kind: "session_ended",
-      reason: "Session ended before submission",
-    } as const;
-    await act(() => connection.onControlMessage?.(receipt));
-    expect(testState.outboxEntries).toEqual([
-      { ...entry, cancelledWithAttachments: true },
-    ]);
-    expect(connection.saveDraft).not.toHaveBeenCalled();
-    expect(testState.addToast).toHaveBeenCalledWith("error", receipt.reason);
-
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-      connection.onControlMessage?.(receipt);
-    });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(testState.outboxEntries).toEqual([
-      { ...entry, cancelledWithAttachments: true },
-    ]);
-    expect(testState.addToast).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the app mounted when replay history reaches a closing socket", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const entry = {
-      tid,
-      nonce: "closing-during-replay",
-      content: [{ type: "text", text: "keep this queued" }],
-      createdAt: 0,
-    };
-    testState.outbox.add(entry);
-    // CLOSING can be visible through readyState before the close event
-    // clears the manager's current connection epoch.
-    connection.requestHistory.mockReturnValueOnce(false);
-    await act(() => {
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-    });
-    expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 500, 0);
-    expect(testState.outboxEntries).toEqual([entry]);
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-
-    await act(() => connection.onStatusChange?.("disconnected"));
-    await act(() => connection.onStatusChange?.("connected"));
-    connection.onControlMessage?.(serverStatus());
-    await act(() => {
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-    });
-    await act(() => {
-      replyWithEmptyHistory(connection, tid);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      tid,
-      entry.content,
-      entry.nonce,
-    );
-  });
-
-  it("leaves an unsent entry available for replay when the socket closes", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    connection.sendMessage.mockReturnValueOnce(false);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(tid),
-      });
-      manager!.send(manager!.getByTid(tid)!.uuid, "still queued");
-      replyWithEmptyHistory(connection, tid);
-    });
-    const entries = [...testState.outboxEntries];
-    expect(entries).toHaveLength(1);
-    await act(() =>
-      connection.onControlMessage?.({
-        type: "task_reload",
-        tid,
-        reason: "exit",
-      }),
-    );
-    expect(testState.outboxEntries).toEqual(entries);
-  });
-
-  it.each([
-    { observerFirst: true, duplicateInObserver: false },
-    { observerFirst: false, duplicateInObserver: false },
-    { observerFirst: true, duplicateInObserver: true },
-  ])(
-    "restores a replayed cancellation (observer reload first: $observerFirst, duplicate receipt in observer: $duplicateInObserver)",
-    async ({ observerFirst, duplicateInObserver }) => {
-      // Each browser tab has its own module state and manager, and both
-      // access the same mocked localStorage outbox.
-      vi.resetModules();
-      const { useTaskManager: useObserverManager } =
-        await import("./useSessionManager");
-      const observerRoot = document.createElement("div");
-      const observerToast = vi.fn();
-      const observerImages = createControlledImageStore();
-      function Observer() {
-        useObserverManager(observerToast, observerImages);
-        return null;
-      }
-      await act(() => {
-        render(h(Observer, {}), observerRoot);
-      });
-      const observer = testState.connection!;
-      try {
-        const tid = 901;
-        const text = "message replayed after reconnect";
-        const nonce = "reconnected-sender";
-        const taskList = {
-          type: "tasks_list",
-          complete: true,
-          tasks: [activeSnapshot(tid)],
-        } satisfies ControlMessage;
-        await act(() => {
-          observer.onControlMessage?.(workspaceCatalog());
-          observer.onControlMessage?.(taskList);
-        });
-        testState.outbox.add({
-          tid,
-          nonce,
-          content: [{ type: "text", text }],
-          createdAt: Date.now(),
-        });
-
-        await renderManager();
-        const sender = testState.connection!;
-        expect(sender).not.toBe(observer);
-        await act(() => {
-          sender.onControlMessage?.(workspaceCatalog());
-          sender.onControlMessage?.(taskList);
-        });
-        await act(() => {
-          replyWithEmptyHistory(sender, tid);
-        });
-        expect(sender.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          [{ type: "text", text }],
-          nonce,
-        );
-        expect(manager!.getByTid(tid)!.messages).toEqual([]);
-        expect(observer.sendMessage).not.toHaveBeenCalled();
-
-        const reload = { type: "task_reload", tid, reason: "exit" } as const;
-        const reason = "Session ended before the message was delivered";
-        const receipt = {
-          type: "cydo/submission_rejected",
-          correlation_id: nonce,
-          tid,
-          kind: "session_ended",
-          reason,
-        } as const;
-        await act(() => {
-          if (observerFirst) {
-            observer.onControlMessage?.(reload);
-            expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual(
-              [nonce],
-            );
-          }
-          sender.onControlMessage?.(reload);
-          if (!observerFirst) observer.onControlMessage?.(reload);
-          sender.onControlMessage?.(receipt);
-          sender.onControlMessage?.(receipt);
-          replyWithEmptyHistory(sender, tid);
-        });
-        if (duplicateInObserver) {
-          await act(() => observer.onControlMessage?.(receipt));
-          expect(testState.outboxEntries).toMatchObject([
-            { nonce, content: [], recoveredDraft: text },
-          ]);
-        }
-        const task = manager!.getByTid(tid)!;
-        expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
-        const writeId = requireWriteId(sender.saveDraft.mock.lastCall![3]);
-        expect(writeId).not.toBe(nonce);
-        expect(sender.saveDraft).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          text,
-          "recovery",
-          writeId,
-        );
-        expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-          "error",
-          reason,
-        );
-        expect(observer.saveDraft).not.toHaveBeenCalled();
-        expect(observerToast).not.toHaveBeenCalled();
-      } finally {
-        await act(() => {
-          render(null, observerRoot);
-        });
-      }
-    },
-  );
-
-  it.each([false, true])(
-    "keeps an unaccepted send recoverable after sender closes (early peer replay: %s)",
-    async (earlyReplay) => {
-      vi.resetModules();
-      const { useTaskManager: usePeerManager } =
-        await import("./useSessionManager");
-      const peerRoot = document.createElement("div");
-      const thirdRoot = document.createElement("div");
-      const peerImages = createControlledImageStore();
-      const peerToast = vi.fn();
-      function Peer() {
-        usePeerManager(peerToast, peerImages);
-        return null;
-      }
-      await renderManager();
-      const sender = testState.connection!;
-      const tid = 901;
-      const draft = "unaccepted message from closing tab";
-      const list = {
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(tid)],
-      } satisfies ControlMessage;
-      await act(() => {
-        sender.onControlMessage?.(workspaceCatalog());
-        sender.onControlMessage?.(list);
-      });
-      await subscribeToOrdinaryHistory(sender, tid);
-      await act(() => {
-        manager!.send(manager!.getByTid(tid)!.uuid, draft);
-      });
-      const entry = testState.outboxEntries[0]!;
-      expect(sender.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        entry.content,
-        entry.nonce,
-      );
-
-      // The original server-side attempt still owns the nonce after disconnect.
-      await act(() => sender.onStatusChange?.("disconnected"));
-      try {
-        await act(() => {
-          render(h(Peer, {}), peerRoot);
-        });
-        const peer = testState.connection!;
-        if (earlyReplay) {
-          await act(() => {
-            peer.onControlMessage?.(workspaceCatalog());
-            peer.onControlMessage?.(list);
-          });
-          await act(() => {
-            replyWithEmptyHistory(peer, tid);
-          });
-          expect(peer.sendMessage).toHaveBeenCalledExactlyOnceWith(
-            tid,
-            entry.content,
-            entry.nonce,
-          );
-          // handleUserMessage silently discards the replay while the original nonce is leased.
-        }
-
-        // The original attempt exits without acceptance. task_reload is broadcast,
-        // but session_ended only targets the original, now disconnected, socket.
-        await act(() => {
-          peer.onControlMessage?.({ type: "task_reload", tid, reason: "exit" });
-          if (earlyReplay) replyWithEmptyHistory(peer, tid);
-        });
-        vi.resetModules();
-        const { useTaskManager: useReopenedManager } =
-          await import("./useSessionManager");
-        function Reopened() {
-          useReopenedManager(peerToast, peerImages);
-          return null;
-        }
-        await act(() => {
-          render(h(Reopened, {}), thirdRoot);
-        });
-        const reopened = testState.connection!;
-        await act(() => {
-          reopened.onControlMessage?.(workspaceCatalog());
-          reopened.onControlMessage?.(list);
-        });
-        await act(() => {
-          replyWithEmptyHistory(reopened, tid);
-        });
-        expect(peerToast).not.toHaveBeenCalled();
-        expect(reopened.sendMessage).toHaveBeenCalledExactlyOnceWith(
-          tid,
-          entry.content,
-          entry.nonce,
-        );
-      } finally {
-        await act(() => {
-          render(null, thirdRoot);
-          render(null, peerRoot);
-        });
-      }
-    },
-  );
-
-  it.each([
-    "delivery failure",
-    "acceptance",
-    "session ended with older input",
-  ] as const)("settles %s across a task reload", async (outcome) => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const text = "new submission";
-    const olderText = "older accepted input";
-    const olderNonce = "older-accepted";
-    const accept = (nonce: string, content: string) =>
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        {
-          type: "item/started",
-          item_type: "user_message",
-          item_id: nonce,
-          content: [{ type: "text", text: content }],
-        },
-        nonce,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        null,
-      );
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
-          ...activeSnapshot(tid),
-          driver: "claude",
-          runtime_driver: "claude",
-        },
-      });
-    });
-    await subscribeToOrdinaryHistory(connection, tid);
-    await act(() => {
-      if (outcome === "session ended with older input")
-        accept(olderNonce, olderText);
-      manager!.send(manager!.getByTid(tid)!.uuid, text);
-    });
-    const entry = testState.outboxEntries[0]!;
-    const { nonce } = entry;
-    const reason = "Submission did not reach the agent";
-    testState.hidden = false;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_reload",
-        tid,
-        reason: "exit",
-      });
-      expect(testState.outboxEntries).toEqual([entry]);
-    });
-    await flushAnimationFrames();
-    await act(() => {
-      if (outcome === "acceptance") {
-        accept(nonce, text);
-      } else {
-        if (outcome === "delivery failure")
-          replyWithEmptyHistory(connection, tid);
-        connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          tid,
-          correlation_id: nonce,
-          kind:
-            outcome === "delivery failure"
-              ? "delivery_failed"
-              : "session_ended",
-          reason,
-        });
-      }
-      if (outcome !== "delivery failure")
-        replyWithEmptyHistory(connection, tid);
-      testState.hidden = true;
-      for (const [id, frame] of testState.animationFrames) {
-        testState.animationFrames.delete(id);
-        frame(0);
-      }
-    });
-    const task = manager!.getByTid(tid)!;
-    expect(task.recoveredDrafts.map(({ text }) => text)).toEqual(
-      outcome === "session ended with older input" ? [olderText] : [],
-    );
-    if (outcome === "acceptance") {
-      expect(testState.outboxEntries).toEqual([]);
-      expect(connection.saveDraft).not.toHaveBeenCalled();
-    } else {
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
-      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-      expect(writeId).not.toBe(nonce);
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        text,
-        "recovery",
-        writeId,
-      );
-      expect(testState.outboxEntries).toEqual([
-        { ...entry, content: [], recoveredDraft: text },
-      ]);
-    }
-    expect(manager!.serverError).toEqual(
-      outcome === "delivery failure" ? { message: reason, tid } : null,
-    );
-    if (outcome === "session ended with older input") {
-      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
-        "error",
-        reason,
-      );
-    } else {
-      expect(testState.addToast).not.toHaveBeenCalled();
-    }
-  });
-
-  it("replays a claimed session-ended draft after disconnect before draft acknowledgement", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const text = "recover after reconnect";
-    const snapshot = () => {
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(tid)],
-      });
-    };
-    await act(snapshot);
-    const uuid = manager!.getByTid(tid)!.uuid;
-    await act(() => {
-      manager!.send(uuid, text);
-    });
-    const entry = testState.outboxEntries[0]!;
-    const { nonce } = entry;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_reload",
-        tid,
-        reason: "exit",
-      });
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: nonce,
-        tid,
-        kind: "session_ended",
-        reason: "Session ended",
-      });
-      replyWithEmptyHistory(connection, tid);
-      connection.onStatusChange?.("disconnected");
-    });
-    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-    expect(writeId).not.toBe(nonce);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      text,
-      "recovery",
-      writeId,
-    );
-    expect(testState.outboxEntries).toEqual([
-      { ...entry, content: [], recoveredDraft: text },
-    ]);
-    connection.sendMessage.mockClear();
-    connection.saveDraft.mockClear();
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      snapshot();
-    });
-    expect(manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid)).toBe(
-      text,
-    );
-    const replayId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-    expect(replayId).not.toBe(nonce);
-    expect(replayId).not.toBe(writeId);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      text,
-      "recovery_replay",
-      replayId,
-    );
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    await act(() =>
-      connection.onControlMessage?.({
-        type: "task_write_result",
-        tid,
-        correlation_id: replayId,
-      }),
-    );
-    expect(testState.outboxEntries).toEqual([]);
-  });
-
-  it("replays recovered text from a cancelled mixed submission after a lost draft write", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const text = "recover after reconnect";
-    const snapshot = () => {
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(tid)],
-      });
-    };
-    await act(snapshot);
-    const uuid = manager!.getByTid(tid)!.uuid;
-    await act(() => {
-      manager!.send(uuid, text, [
-        {
-          id: "image",
-          name: "image.png",
-          media_type: "image/png",
-        },
-      ]);
-    });
-    const entry = testState.outboxEntries[0]!;
-    expect(entry.content).toEqual([
-      { type: "text", text },
-      { type: "draft_image", id: "image" },
-    ]);
-    const { nonce } = entry;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_reload",
-        tid,
-        reason: "exit",
-      });
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: nonce,
-        tid,
-        kind: "session_ended",
-        reason: "Session ended",
-      });
-      replyWithEmptyHistory(connection, tid);
-      connection.onStatusChange?.("disconnected");
-    });
-    const [retained, recovery] = testState.outboxEntries;
-    expect(retained).toEqual({ ...entry, cancelledWithAttachments: true });
-    expect(recovery).toMatchObject({ tid, content: [], recoveredDraft: text });
-    const recoveryNonce = recovery!.nonce;
-    expect(recoveryNonce).not.toBe(nonce);
-    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-    expect(writeId).not.toBe(recoveryNonce);
-    expect(writeId).not.toBe(nonce);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      text,
-      "recovery",
-      writeId,
-    );
-    connection.sendMessage.mockClear();
-    connection.saveDraft.mockClear();
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      snapshot();
-    });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid)).toBe(
-      text,
-    );
-    const replayId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-    expect(replayId).not.toBe(recoveryNonce);
-    expect(replayId).not.toBe(nonce);
-    expect(replayId).not.toBe(writeId);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      text,
-      "recovery_replay",
-      replayId,
-    );
-    await act(() =>
-      connection.onControlMessage?.({
-        type: "task_write_result",
-        tid,
-        correlation_id: replayId,
-      }),
-    );
-    expect(testState.outboxEntries).toEqual([retained]);
-  });
-
-  it("persists the latest edit after a peer changes a cancelled draft", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    const nonce = "cancelled-peer-draft";
-    testState.uuid = nonce;
-    await act(() => {
-      view.onSubmit(view.text, []);
-    });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "draft_updated",
-        tid: 71,
-        rev: 1,
-        op: "set",
-        text: "peer draft",
-      });
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: nonce,
-        tid: 71,
-        kind: "session_ended",
-        reason: "Session ended",
-      });
-    });
-    const recovery = testState.outboxEntries[0]!;
-    expect(recovery).toMatchObject({ tid: 71, recoveredDraft: view.text });
-    const current = (await renderManager()).draftView as DraftViewSnapshot;
-    const edited = view.text + " edited";
-    connection.saveDraft.mockClear();
-    await act(() => {
-      current.onTextChange(edited);
-      vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
-    });
-    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      71,
-      edited,
-      "controlled_edit",
-      writeId,
-    );
-    const replacement = testState.outboxEntries[0]!;
-    expect(replacement.recoveredDraft).toBe(edited);
-    expect(replacement.nonce).not.toBe(recovery.nonce);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_write_result",
-        tid: 71,
-        correlation_id: writeId,
-      });
-      connection.onStatusChange?.("disconnected");
-    });
-    expect(testState.outboxEntries).toEqual([]);
-    connection.saveDraft.mockClear();
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(71)]));
-    });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
-  });
-
-  it("retains a cancelled existing draft submission's images in the outbox", async () => {
-    const view = await prepareEditableDraft();
-    await publishDraftImages(71);
-    const nonce = "cancelled-first-send";
-    testState.uuid = nonce;
-    await act(() => {
-      view.onSubmit(view.text, [storedDraftImage]);
-    });
-    const entry = testState.outboxEntries.find((item) => item.nonce === nonce);
-    expect(entry?.content).toEqual(
-      expect.arrayContaining([
-        { type: "draft_image", id: storedDraftImage.id },
-      ]),
-    );
-    const reason = "Session ended";
-    await act(() =>
-      testState.connection!.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        kind: "session_ended",
-        tid: 71,
-        correlation_id: nonce,
-        reason,
-      }),
-    );
-    expect(manager!.draftView?.text).toBe(view.text);
-    expect(testState.addToast).toHaveBeenCalledWith("error", reason);
-    expect(testState.outboxEntries).toEqual([
-      { ...entry, cancelledWithAttachments: true },
-    ]);
-    const connection = testState.connection!;
-    connection.saveDraft.mockClear();
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(71)]));
-    });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
-  });
-
-  it("merges with the current ordinary draft and keeps an existing rejection diagnostic", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const draftListener = vi.fn();
-    const reason = "no active turn to steer";
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(901), draft: "old server draft" },
-      } satisfies ControlMessage);
-      const task = manager!.getByTid(901)!;
-      manager!.ordinaryDraftStore.ensure(task.uuid, "current ordinary draft");
-      manager!.ordinaryDraftStore.register(task.uuid, draftListener);
-      manager!.send(task.uuid, "retry this message");
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        901,
-        {
-          type: "cydo/task_diagnostic",
-          severity: "error",
-          subject: "Failed to submit message",
-          body: reason,
-        },
-        undefined,
-        undefined,
-        { rowBase: null },
-      );
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: testState.outboxEntries[0]!.nonce,
-        tid: 901,
-        kind: "delivery_failed",
-        reason,
-      } satisfies ControlMessage);
-    });
-
-    const draft = "current ordinary draft\n\nretry this message";
-    expect(draftListener.mock.calls).toEqual([
-      ["current ordinary draft"],
-      [draft],
-    ]);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      901,
-      draft,
-      "recovery",
-      expect.any(String),
-    );
-    expect(manager!.getByTid(901)!.messages).toMatchObject([
-      {
-        type: "diagnostic",
-        diagnostic: { subject: "Failed to submit message" },
-      },
-    ]);
-    expect(manager!.serverError).toBeNull();
-  });
-
-  it.each(["accepted", "rejected"] as const)(
-    "settles a message %s just before disconnect without replaying it",
-    async (outcome) => {
-      await renderManager();
-      const connection = testState.connection!;
-      const snapshot = () => {
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.({
-          type: "tasks_list",
-          complete: true,
-          tasks: [activeSnapshot(901)],
-        });
-      };
-      await act(snapshot);
-      const text = "follow-up at disconnect";
-      await act(() => {
-        manager!.send(manager!.getByTid(901)!.uuid, text);
-      });
-      const nonce = testState.outboxEntries[0]!.nonce;
-      connection.sendMessage.mockClear();
-
-      // The first save is lost. No draft receipt or server draft arrives.
-      connection.saveDraft.mockImplementationOnce(() => false);
-      testState.hidden = false;
-      await act(() => {
-        if (outcome === "rejected") {
-          rejectSubmission(nonce, 901);
-        } else {
-          connection.onUnconfirmedUserMessage?.(
-            901,
-            {
-              type: "item/started",
-              item_type: "user_message",
-              item_id: "accepted-message",
-            },
-            nonce,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            null,
-          );
-          expect(testState.outboxEntries).toEqual([]);
-          expect(testState.animationFrames.size).toBe(1);
-        }
-        connection.onStatusChange?.("disconnected");
-      });
-
-      expect(testState.outboxEntries).toMatchObject(
-        outcome === "rejected" ? [{ nonce, recoveredDraft: text }] : [],
-      );
-      testState.hidden = true;
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        snapshot();
-      });
-
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      if (outcome === "accepted") return;
-
-      const task = manager!.getByTid(901)!;
-      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
-      const [lostId, replayId] = connection.saveDraft.mock.calls.map(
-        ([tid, draft, trigger, id], index) => {
-          expect([tid, draft, trigger]).toEqual([
-            901,
-            text,
-            index === 0 ? "recovery" : "recovery_replay",
-          ]);
-          return id as string;
-        },
-      );
-      expect(connection.saveDraft).toHaveBeenCalledTimes(2);
-      expect(new Set([lostId, replayId, nonce]).size).toBe(3);
-
-      const edited = text + " edited";
-      await act(() => {
-        manager!.saveDraft(901, edited, "edit");
-      });
-      const replacement = testState.outboxEntries[0]!;
-      expect(replacement.nonce).not.toBe(nonce);
-      expect(replacement.recoveredDraft).toBe(edited);
-
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid: 901,
-          correlation_id: replayId!,
-        });
-      });
-      expect(testState.outboxEntries).toEqual([replacement]);
-
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid: 901,
-          correlation_id: connection.saveDraft.mock.lastCall![3] as string,
-        });
-        connection.onStatusChange?.("disconnected");
-      });
-      expect(testState.outboxEntries).toEqual([]);
-    },
-  );
-
-  it("settles two identical recovery saves using their own write IDs", async () => {
-    const manager = await renderManager();
-    const connection = testState.connection!;
-    const tid = 901;
-    const text = "restore this draft";
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(tid),
-      });
-      manager.send(manager.getByTid(tid)!.uuid, text);
-      rejectSubmission(testState.outboxEntries[0]!.nonce, tid);
-      manager.saveDraft(tid, text, "blur");
-    });
-    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
-    const first = connection.saveDraft.mock.calls[0]![3] as string;
-    const second = connection.saveDraft.mock.calls[1]![3] as string;
-    const recoveryNonce = testState.outboxEntries[0]!.nonce;
-    expect(new Set([first, second, recoveryNonce]).size).toBe(3);
-    await act(() => {
-      for (const correlation_id of [first, second]) {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid,
-          correlation_id,
-        });
-      }
-    });
-    expect(testState.outboxEntries).toEqual([]);
   });
 
   it("requests panel settings only after an import preview is promoted", async () => {
@@ -9369,7 +6099,7 @@ describe("submission acknowledgement routing", () => {
         status: "active",
       } as const;
       await act(() => {
-        draft.onSubmit(draft.text, []);
+        draft.onSubmit([]);
         connection.onControlMessage?.({ type: "task_updated", task: launched });
       });
       const before = await renderManager();
@@ -9599,7 +6329,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.setTaskType).toHaveBeenCalledExactlyOnceWith(
       tid,
       "write_mode",
-      expect.any(String),
+      expect.any(String) as unknown,
     );
     const correlation_id = connection.setTaskType.mock.lastCall![2];
     expect(correlation_id).not.toBe("");
@@ -9673,7 +6403,7 @@ describe("submission acknowledgement routing", () => {
       if (queued) {
         const draft = (await renderManager()).draftView as DraftViewSnapshot;
         await act(() => {
-          draft.onSubmit(draft.text, []);
+          draft.onSubmit([]);
         });
       }
       const reason = "The entry point was removed";
@@ -9693,117 +6423,26 @@ describe("submission acknowledgement routing", () => {
         disabled: false,
       });
       expect(result.serverError).toBeNull();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
+      expect(sealRequests(connection)).toEqual([]);
     },
   );
-
-  it("preserves global handling of validation after sending the first message", async () => {
-    const view = await prepareEditableDraft();
-    testState.uuid = "first-message-validation";
-    await act(() => {
-      view.onSubmit(view.text, []);
-    });
-    expect(testState.outboxEntries.map(({ nonce }) => nonce)).toEqual([
-      "first-message-validation",
-    ]);
-    const reason = "Task types for this project failed to load";
-    await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: "first-message-validation",
-        tid: 71,
-        kind: "validation",
-        reason,
-      });
-    });
-    expect(manager!.serverError).toEqual({ message: reason, tid: 71 });
-  });
-
-  it("restores a queued Send to the ordinary composer when a peer starts the draft", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    expect(connection.requestHistory).not.toHaveBeenCalled();
-    await act(() => {
-      view.onTitleChange("Waiting title");
-      view.onSubmit(view.text, []);
-    });
-    expect((await renderManager()).draftView?.waiting).toBe(true);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(71), draft: "" },
-      });
-    });
-    const active = await renderManager();
-    const task = active.getByTid(71)!;
-    expect(active.ordinaryDraftStore.read(task.uuid)).toBe(view.text);
-    expect(active.serverError).toEqual({
-      tid: 71,
-      message:
-        "The task was started from another tab. This message was not sent.",
-    });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
-      71,
-      "",
-      500,
-      0,
-    );
-  });
 
   it.each([
     {
       scenario: "rolls back a draft entry re-default refusal beside the picker",
       picker: "entry",
-      stopped: false,
       error: "No allowed default agent",
       wire: { error_field: "agent" },
     },
     {
       scenario: "rolls back a draft agent refusal beside the picker",
       picker: "agent",
-      stopped: false,
       error: "This task cannot use agent 'alternate'",
       wire: {},
     },
-    {
-      scenario: "keeps the entry point fixed in a recovered started editor",
-      picker: "entry",
-      stopped: true,
-      error: "This task cannot change entry point",
-      wire: { error_field: "agent" },
-    },
-  ] as const)("$scenario", async ({ picker, stopped, error, wire }) => {
-    const draft = await prepareEditableDraft();
+  ] as const)("$scenario", async ({ picker, error, wire }) => {
+    await prepareEditableDraft();
     const connection = testState.connection!;
-    if (stopped) {
-      const nonce = "failed-start";
-      testState.uuid = nonce;
-      await act(() => {
-        draft.onSubmit(draft.text, []);
-      });
-      expect(connection.sendMessage).toHaveBeenCalledWith(
-        71,
-        [{ type: "text", text: draft.text }],
-        nonce,
-      );
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: { ...persistedSnapshot(71, draft.text), status: "failed" },
-        });
-        rejectSubmission(nonce, 71);
-      });
-      expect(manager!.draftView).toMatchObject({
-        editorId: draft.editorId,
-        text: draft.text,
-        usesStoppedSelection: true,
-      });
-      await act(() => {
-        manager!.dismissServerError();
-      });
-    }
-
     const entry = {
       name: "entry",
       task_type: "blank",
@@ -9864,7 +6503,7 @@ describe("submission acknowledgement routing", () => {
           (button) =>
             button.querySelector(".task-type-name")?.textContent === "other",
         )!;
-        expect(other.disabled).toBe(stopped);
+        expect(other.disabled).toBe(false);
         other.click();
       } else {
         const select = agentPicker();
@@ -9873,12 +6512,6 @@ describe("submission acknowledgement routing", () => {
         select.dispatchEvent(new Event("change", { bubbles: true }));
       }
     });
-    if (stopped) {
-      expect(selectedEntry()).toBe("entry");
-      expect(connection.setEntryPoint).not.toHaveBeenCalled();
-      expect(connection.setDraftSelection).not.toHaveBeenCalled();
-      return;
-    }
     expect(selection()).toBe(picker === "entry" ? "other" : "alternate");
     const write = connection.setDraftSelection;
     expect(write).toHaveBeenCalledExactlyOnceWith(
@@ -10025,247 +6658,8 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("removes outbox entries when deleting an ordinary task", async () => {
-    await renderManager();
-    await act(() => {
-      testState.connection!.onControlMessage?.(
-        taskCreatedMessage({
-          tid: 901,
-          workspace: "source",
-          project_path: "/source-project",
-        }) satisfies ControlMessage,
-      );
-      manager!.send(manager!.getByTid(901)!.uuid, "must not survive deletion");
-    });
-    expect(testState.outbox.byTid(901)).toHaveLength(1);
-
-    await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_deleted",
-        tid: 901,
-      } satisfies ControlMessage);
-    });
-
-    expect(testState.outbox.removeForTask).toHaveBeenCalledWith(901);
-    expect(testState.outbox.byTid(901)).toEqual([]);
-    const connection = testState.connection!;
-    connection.sendMessage.mockClear();
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([]));
-    });
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-  });
-
-  it("removes outbox entries when deleting an unmaterialized task", async () => {
-    await renderManager();
-    testState.outboxEntries = [
-      {
-        tid: 902,
-        nonce: "orphaned-message",
-        content: [],
-        createdAt: 0,
-      },
-    ];
-
-    await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_deleted",
-        tid: 902,
-      } satisfies ControlMessage);
-    });
-
-    expect(testState.outbox.removeForTask).toHaveBeenCalledWith(902);
-    expect(testState.outbox.byTid(902)).toEqual([]);
-  });
-
-  it("does not replay an ordinary in-epoch send during its first passive outbox flush", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(
-        taskCreatedMessage({
-          tid: 903,
-          workspace: "source",
-          project_path: "/source-project",
-        }) satisfies ControlMessage,
-      );
-    });
-
-    const task = manager!.getByTid(903);
-    if (!task) throw new Error("Ordinary task did not materialize");
-    testState.outbox.all.mockClear();
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(903)],
-      } satisfies ControlMessage);
-      render(h(ManagerProbe, {}), root);
-      expect(manager!.getByTid(903)).toBeDefined();
-
-      testState.uuid = "ordinary-open-epoch-nonce";
-      manager!.send(task.uuid, "send before the first replay");
-      replyWithEmptyHistory(connection, 903);
-      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-      expect(connection.sendMessage).toHaveBeenCalledWith(
-        903,
-        [{ type: "text", text: "send before the first replay" }],
-        "ordinary-open-epoch-nonce",
-      );
-      expect(testState.outboxEntries).toEqual([
-        expect.objectContaining({
-          tid: 903,
-          nonce: "ordinary-open-epoch-nonce",
-          content: [{ type: "text", text: "send before the first replay" }],
-        }),
-      ]);
-      render(h(ManagerProbe, {}), root);
-    });
-
-    expect(testState.outbox.all).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(testState.outbox.remove).not.toHaveBeenCalled();
-    expect(testState.outboxEntries).toEqual([
-      expect.objectContaining({
-        tid: 903,
-        nonce: "ordinary-open-epoch-nonce",
-        content: [{ type: "text", text: "send before the first replay" }],
-      }),
-    ]);
-  });
-
-  it("replays an unacknowledged Codex send once after requesting history on reconnect", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(
-        taskCreatedMessage({
-          tid: 904,
-          workspace: "source",
-          project_path: "/source-project",
-        }) satisfies ControlMessage,
-      );
-    });
-
-    const task = manager!.getByTid(904);
-    if (!task) throw new Error("Ordinary task did not materialize");
-    await subscribeToOrdinaryHistory(connection, 904);
-    testState.uuid = "retry-after-reset-nonce";
-    await act(() => {
-      manager!.send(task.uuid, "retry in the next epoch");
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    connection.sendMessage.mockClear();
-    connection.requestHistory.mockClear();
-    testState.outbox.all.mockClear();
-
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-    });
-    expect(testState.outboxEntries).toEqual([
-      expect.objectContaining({
-        tid: 904,
-        nonce: "retry-after-reset-nonce",
-        content: [{ type: "text", text: "retry in the next epoch" }],
-      }),
-    ]);
-
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [{ ...activeSnapshot(904), driver: "codex" }],
-      } satisfies ControlMessage);
-      render(h(ManagerProbe, {}), root);
-      expect(manager!.getByTid(904)).toBeDefined();
-      render(h(ManagerProbe, {}), root);
-    });
-
-    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
-      904,
-      "",
-      500,
-      0,
-      { epoch: "test-epoch", generation: 1, length: 0, window_start: 0 },
-    );
-    expect(testState.outbox.all).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_history_start",
-        outline: [],
-        tid: 904,
-        total: 0,
-        window_start: 0,
-        history_length: 0,
-        user_before_window: false,
-        epoch: "test-epoch",
-        generation: 1,
-      });
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    await act(() => {
-      connection.onControlMessage?.({ type: "task_history_end", tid: 904 });
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      904,
-      [{ type: "text", text: "retry in the next epoch" }],
-      "retry-after-reset-nonce",
-    );
-    expect(testState.outboxEntries).toEqual([
-      expect.objectContaining({
-        tid: 904,
-        nonce: "retry-after-reset-nonce",
-        content: [{ type: "text", text: "retry in the next epoch" }],
-      }),
-    ]);
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(904),
-      } satisfies ControlMessage);
-      render(h(ManagerProbe, {}), root);
-      expect(manager!.getByTid(904)).toBeDefined();
-      render(h(ManagerProbe, {}), root);
-    });
-
-    expect(testState.outbox.all).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        904,
-        {
-          type: "item/started",
-          item_id: "accepted-after-reconnect",
-          item_type: "user_message",
-          content: [{ type: "text", text: "retry in the next epoch" }],
-        },
-        "retry-after-reset-nonce",
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        null,
-      );
-    });
-    expect(testState.outboxEntries).toEqual([]);
-  });
-
-  it("publishes only progress and reuses the batch after the first recovered-editor replay row", async () => {
-    const projection = await recoverEditableDraft();
+  it("publishes only progress and reuses the batch after the first replay row", async () => {
+    const projection = await prepareSealedTask();
     const connection = testState.connection!;
     testState.hidden = false;
 
@@ -10393,377 +6787,10 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
-  it("settles an accepted current-epoch send after revocation", async () => {
-    const tid = 903;
-    testState.route.tid = String(tid);
-    const { connection } = await seedOrdinaryTask(tid, "");
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-    });
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
-    });
-
-    await renderManager();
-    await act(() => {
-      replyWithEmptyHistory(connection, tid);
-    });
-    const task = manager!.getByTid(tid)!;
-    expect(task.capabilities?.send).toBe(true);
-    const text = "accepted before revocation";
-    const content = [{ type: "text", text }];
-    testState.uuid = "accepted-before-revocation";
-    await act(() => {
-      manager!.send(task.uuid, text);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      content,
-      testState.uuid,
-    );
-
-    // Revoke Send while this epoch's accepted send is still in flight.
-    const snapshot = activeSnapshot(tid);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
-          ...snapshot,
-          capabilities: { ...snapshot.capabilities, send: false, draft: false },
-        },
-      });
-    });
-    expect((await renderManager()).getByTid(tid)?.capabilities).toMatchObject({
-      send: false,
-      draft: false,
-    });
-    expect(testState.outboxEntries).toMatchObject([
-      { nonce: testState.uuid, content },
-    ]);
-
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        {
-          type: "item/started",
-          item_id: "native-user",
-          item_type: "user_message",
-          content,
-        },
-        testState.uuid,
-        undefined,
-        false,
-        0,
-        undefined,
-        null,
-      );
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(testState.outboxEntries).toEqual([]);
-    expect(manager!.ordinaryDraftStore.read(task.uuid) ?? "").toBe("");
-  });
-
-  it("settles an accepted previous-epoch send after reconnect with Send revoked", async () => {
-    const tid = 903;
-    testState.route.tid = String(tid);
-    const { connection, task } = await seedOrdinaryTask(tid, "");
-    const text = "accepted before disconnect";
-    const content = [{ type: "text", text }];
-    const nonce = "accepted-before-disconnect";
-    testState.uuid = nonce;
-    await act(() => {
-      manager!.send(task.uuid, text);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      content,
-      nonce,
-    );
-
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-    });
-    connection.requestHistory.mockClear();
-    const snapshot = activeSnapshot(tid);
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(
-        tasksList([
-          {
-            ...snapshot,
-            alive: false,
-            isProcessing: false,
-            capabilities: {
-              ...snapshot.capabilities,
-              send: false,
-              draft: false,
-            },
-          },
-        ]),
-      );
-    });
-    await renderManager();
-    const reopened = manager!.getByTid(tid)!;
-    expect(reopened.capabilities).toMatchObject({ send: false, draft: false });
-    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      "",
-      500,
-      0,
-    );
-    expect(connection.sendMessage.mock.calls).toEqual([
-      [tid, content, nonce],
-      [tid, content, nonce],
-    ]);
-    expect(testState.outboxEntries).toMatchObject([{ nonce, content }]);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_history_start",
-        epoch: "test-epoch",
-        generation: 1,
-        outline: [],
-        tid,
-        total: 1,
-        window_start: 0,
-        history_length: 1,
-        user_before_window: false,
-      });
-      connection.onUnconfirmedUserMessage?.(
-        tid,
-        {
-          type: "item/started",
-          item_id: "accepted-native-user",
-          item_type: "user_message",
-          content,
-        },
-        nonce,
-        undefined,
-        false,
-        0,
-        undefined,
-        null,
-      );
-      connection.onControlMessage?.({ type: "task_history_end", tid });
-    });
-    expect(testState.outboxEntries).toEqual([]);
-    expect(manager!.ordinaryDraftStore.read(reopened.uuid) ?? "").toBe("");
-  });
-
-  describe("recovery of rejected queued sends", () => {
-    const tid = 903;
-    const text = "preserve this text";
-    const nonce = "send-revoked";
-    const content = [{ type: "text", text }];
-    const snapshot = activeSnapshot(tid);
-
-    async function replayRejectedSend(canSaveDraft: boolean) {
-      testState.route.tid = String(tid);
-      const { connection, task } = await seedOrdinaryTask(tid, "");
-      testState.uuid = nonce;
-      await act(() => {
-        manager!.send(task.uuid, text);
-        connection.onStatusChange?.("disconnected");
-      });
-      const revoked = {
-        ...snapshot,
-        capabilities: {
-          ...snapshot.capabilities,
-          send: false,
-          draft: canSaveDraft,
-        },
-      };
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        connection.onControlMessage?.(serverStatus());
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(tasksList([revoked]));
-      });
-      expect(connection.sendMessage.mock.calls).toEqual([
-        [tid, content, nonce],
-        [tid, content, nonce],
-      ]);
-      expect(testState.outboxEntries).toMatchObject([{ tid, nonce, content }]);
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          tid,
-          correlation_id: nonce,
-          kind: "delivery_failed",
-          reason: "This task does not support message",
-        });
-      });
-      return { connection, revoked };
-    }
-
-    it("recovers a queued send rejected by the server after reconnect", async () => {
-      const { connection } = await replayRejectedSend(true);
-
-      expect(manager!.serverError).toEqual({
-        tid,
-        message: "This task does not support message",
-      });
-      expect(
-        manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid),
-      ).toBe(text);
-      expect(testState.outboxEntries).toMatchObject([
-        { tid, nonce, content: [], recoveredDraft: text },
-      ]);
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        text,
-        "recovery",
-        expect.any(String),
-      );
-    });
-
-    it("restores the rejected queued text after reload with Send and Draft revoked", async () => {
-      const { connection, revoked } = await replayRejectedSend(false);
-      const recovery = [{ tid, nonce, content: [], recoveredDraft: text }];
-      expect(connection.saveDraft).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toMatchObject(recovery);
-
-      // Reload the manager while preserving the browser's durable outbox.
-      await act(() => {
-        render(null, root);
-      });
-      await renderManager();
-      const reloadedConnection = testState.connection!;
-      expect(reloadedConnection).not.toBe(connection);
-      await act(() => {
-        reloadedConnection.onControlMessage?.(serverStatus());
-        reloadedConnection.onControlMessage?.(workspaceCatalog());
-        reloadedConnection.onControlMessage?.(tasksList([revoked]));
-      });
-
-      expect(reloadedConnection.sendMessage).not.toHaveBeenCalled();
-      expect(reloadedConnection.saveDraft).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toMatchObject(recovery);
-      expect(
-        manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid),
-      ).toBe(text);
-    });
-
-    it("restores unsaved first-send text into a revoked pending editor after reload", async () => {
-      const view = await prepareEditableDraft();
-      const connection = testState.connection!;
-      const pendingTid = 71;
-      const revoked = {
-        ...persistedSnapshot(pendingTid, view.text),
-        capabilities: { ...testTaskCapabilities, send: false, draft: false },
-      };
-      connection.saveDraft.mockClear();
-      testState.uuid = nonce;
-      await act(() => {
-        view.onTextChange(text);
-      });
-      const edited = manager!.draftView as DraftViewSnapshot;
-      await act(() => {
-        edited.onSubmit(text, []);
-      });
-      const refusedWrite = requireWriteId(
-        connection.saveDraft.mock.lastCall![3],
-      );
-      await act(() => {
-        connection.onControlMessage?.({ type: "task_updated", task: revoked });
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid: pendingTid,
-          correlation_id: refusedWrite,
-          error: "This task does not support set_draft",
-        });
-        connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          tid: pendingTid,
-          correlation_id: nonce,
-          kind: "delivery_failed",
-          reason: "This task does not support message",
-        });
-      });
-      const recovery = [
-        { tid: pendingTid, nonce, content: [], recoveredDraft: text },
-      ];
-      expect(testState.outboxEntries).toMatchObject(recovery);
-      expect(connection.saveDraft).toHaveBeenCalledTimes(1);
-
-      await act(() => {
-        render(null, root);
-      });
-      await renderManager();
-      const reloaded = testState.connection!;
-      await act(() => {
-        reloaded.onControlMessage?.(workspaceCatalog());
-        reloaded.onControlMessage?.(tasksList([revoked]));
-      });
-      expect(manager!.draftView).toMatchObject({ text, remoteTid: pendingTid });
-      expect(reloaded.saveDraft).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toMatchObject(recovery);
-    });
-
-    it("keeps a rejected recovery draft durable until a correlated write succeeds", async () => {
-      const { connection, revoked } = await replayRejectedSend(true);
-      const recovery = [{ tid, nonce, content: [], recoveredDraft: text }];
-      const firstWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-      expect(testState.outboxEntries).toMatchObject(recovery);
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid,
-          correlation_id: firstWrite,
-          error: "This task does not support set_draft",
-        });
-      });
-      expect(testState.outboxEntries).toMatchObject(recovery);
-
-      connection.saveDraft.mockClear();
-      connection.sendMessage.mockClear();
-      await act(() => connection.onStatusChange?.("disconnected"));
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        connection.onControlMessage?.(serverStatus());
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(tasksList([revoked]));
-      });
-      const retryWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
-      expect(retryWrite).not.toBe(firstWrite);
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        text,
-        "recovery_replay",
-        retryWrite,
-      );
-      expect(testState.outboxEntries).toMatchObject(recovery);
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid,
-          correlation_id: retryWrite,
-        });
-      });
-      expect(testState.outboxEntries).toEqual([]);
-    });
-  });
-
-  describe("protocol mismatch and outbox replay", () => {
+  describe("protocol mismatch reload", () => {
     const reloadKey = "cydo.protocolReload.v1";
     const localBuild = "page-build";
     const serverBuild = "disk-build";
-    const pendingSend: OutboxEntry = {
-      tid: 903,
-      nonce: "survive-protocol-mismatch",
-      content: [{ type: "text", text: "send after reconnect" }],
-      createdAt: 0,
-    };
-    const snapshot = {
-      type: "tasks_list",
-      complete: true,
-      tasks: [activeSnapshot(pendingSend.tid)],
-    } satisfies ControlMessage;
     let script: HTMLScriptElement;
     const reload = testState.reload;
 
@@ -10775,76 +6802,12 @@ describe("submission acknowledgement routing", () => {
       document.head.append(script);
       reload.mockReset();
       sessionStorage.removeItem(reloadKey);
-      testState.outboxEntries = [{ ...pendingSend }];
     });
 
     afterEach(() => {
       reload.mockReset();
       script.remove();
       sessionStorage.removeItem(reloadKey);
-    });
-
-    it("records the stale page reload and preserves the queued send", async () => {
-      await renderManager();
-      const connection = testState.connection!;
-      reload.mockImplementation(() => {
-        expect(JSON.parse(sessionStorage.getItem(reloadKey)!)).toEqual({
-          from: localBuild,
-          to: serverBuild,
-        });
-      });
-
-      await act(() => connection.onProtocolMismatch?.(serverBuild));
-
-      expect(reload).toHaveBeenCalledOnce();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toEqual([pendingSend]);
-    });
-
-    it("pauses replay until a matching connection clears the server mismatch notice", async () => {
-      sessionStorage.setItem(
-        reloadKey,
-        JSON.stringify({ from: localBuild, to: serverBuild }),
-      );
-      await renderManager();
-      const connection = testState.connection!;
-
-      await act(() => connection.onProtocolMismatch?.(localBuild));
-
-      expect(reload).not.toHaveBeenCalled();
-      expect(manager!.localNotices.protocol_mismatch).toMatchObject({
-        level: "alert",
-      });
-      expect(manager!.localNotices.protocol_mismatch?.impact).toMatch(
-        /restart/i,
-      );
-      expect(
-        manager!.localNotices.protocol_mismatch?.action_kind,
-      ).toBeUndefined();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      expect(testState.outboxEntries).toEqual([pendingSend]);
-
-      await act(() => connection.onStatusChange?.("connected"));
-
-      expect(manager!.localNotices.protocol_mismatch).toBeUndefined();
-      expect(sessionStorage.getItem(reloadKey)).toBeNull();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-
-      await act(() => {
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(snapshot);
-      });
-      await renderManager();
-
-      await act(() => {
-        replyWithEmptyHistory(connection, pendingSend.tid);
-      });
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        pendingSend.tid,
-        pendingSend.content,
-        pendingSend.nonce,
-      );
-      expect(reload).not.toHaveBeenCalled();
     });
 
     it("offers manual reload after an automatic reload for the same build pair", async () => {
@@ -10878,290 +6841,6 @@ describe("submission acknowledgement routing", () => {
         to: serverBuild,
       });
     });
-  });
-
-  it.each(submissionIdentityCases("matrix-send"))(
-    "settles the matching outbox entry only by browser nonce on $name",
-    async ({ settles, frames }) => {
-      const { connection, task } = await seedOrdinaryTask(42);
-      const nonce = "matrix-send";
-      testState.uuid = nonce;
-      await act(() => {
-        manager!.send(task.uuid, "local prompt");
-      });
-      const other = {
-        tid: 42,
-        nonce: "different-send",
-        content: [],
-        createdAt: 1,
-      };
-      testState.outboxEntries.push(other);
-      const pending = (key: string) =>
-        testState.outboxEntries.some(
-          (entry) => entry.nonce === key && isPendingSend(entry),
-        );
-      expect(pending(nonce)).toBe(true);
-      for (const frame of frames) {
-        await act(() => {
-          dispatchServerFrame(
-            { tid: 42, ...frame },
-            {
-              onTaskMessage: connection.onTaskMessage,
-              onUnconfirmedUserMessage: connection.onUnconfirmedUserMessage,
-              onControlMessage: connection.onControlMessage,
-              reportClientError: (message) => {
-                throw new Error(message);
-              },
-            },
-          );
-        });
-        await flushAnimationFrames();
-      }
-      expect(pending(nonce)).toBe(!settles);
-      expect(pending(other.nonce)).toBe(true);
-    },
-  );
-
-  describe("duplicate submission receipts", () => {
-    const pendingSend: OutboxEntry = {
-      tid: 903,
-      nonce: "already-accepted",
-      content: [{ type: "text", text: "persisted prompt" }],
-      createdAt: 0,
-    };
-    const snapshot = {
-      type: "tasks_list",
-      complete: true,
-      tasks: [activeSnapshot(pendingSend.tid)],
-    } satisfies ControlMessage;
-    const receipt = {
-      type: "cydo/submission_duplicate",
-      tid: pendingSend.tid,
-      browser_nonce: pendingSend.nonce,
-      correlation_id: pendingSend.nonce,
-    } satisfies ControlMessage;
-
-    beforeEach(async () => {
-      await renderManager();
-      await act(() => {
-        testState.connection!.onControlMessage?.(workspaceCatalog());
-        testState.connection!.onControlMessage?.(snapshot);
-      });
-      testState.outboxEntries = [pendingSend];
-    });
-
-    it("retires the pending send without adding a message or replaying it on reconnect", async () => {
-      const connection = testState.connection!;
-      expect(manager!.getByTid(pendingSend.tid)!.messages).toEqual([]);
-
-      await act(() => connection.onControlMessage?.(receipt));
-
-      expect(testState.outboxEntries).toEqual([]);
-      expect(manager!.getByTid(pendingSend.tid)!.messages).toEqual([]);
-
-      await act(() => connection.onStatusChange?.("disconnected"));
-      await act(() => {
-        connection.onStatusChange?.("connected");
-        connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(snapshot);
-      });
-      await renderManager();
-
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-    });
-
-    it.each(["browser_nonce", "correlation_id"] as const)(
-      "settles a duplicate control only when %s is the browser nonce",
-      async (field) => {
-        testState.outboxEntries = [];
-        const task = manager!.getByTid(pendingSend.tid)!;
-        await act(() => {
-          manager!.send(task.uuid, "persisted prompt");
-        });
-        const [entry] = testState.outboxEntries;
-        expect(entry).toBeDefined();
-        expect(manager!.getByTid(task.tid!)!.messages).toMatchObject([
-          { nonce: entry!.nonce, ackState: 4 },
-        ]);
-
-        await act(() =>
-          testState.connection!.onControlMessage?.({
-            ...receipt,
-            browser_nonce: "other-browser-nonce",
-            correlation_id: "other-correlation-id",
-            [field]: entry!.nonce,
-          }),
-        );
-
-        const settles = field === "browser_nonce";
-        expect(testState.outboxEntries.some(isPendingSend)).toBe(!settles);
-        expect(manager!.getByTid(task.tid!)!.messages).toMatchObject(
-          settles ? [] : [{ nonce: entry!.nonce, ackState: 4 }],
-        );
-      },
-    );
-
-    it.each([
-      { field: "tid", override: { tid: 904 } },
-      {
-        field: "identity",
-        override: {
-          browser_nonce: "different-browser-nonce",
-          correlation_id: "different-correlation-id",
-        },
-      },
-    ])(
-      "preserves the pending send when the $field differs",
-      async ({ override }) => {
-        await act(() =>
-          testState.connection!.onControlMessage?.({ ...receipt, ...override }),
-        );
-
-        expect(testState.outboxEntries).toEqual([pendingSend]);
-      },
-    );
-  });
-
-  it("replays an outbox entry only after a fresh epoch tasks list", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.(workspaceCatalog());
-    });
-
-    testState.outboxEntries = [
-      {
-        tid: 903,
-        nonce: "survive-reconnect",
-        content: [{ type: "text", text: "replay after reset" }],
-        createdAt: 0,
-      },
-    ];
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(903)],
-      } satisfies ControlMessage);
-      render(h(ManagerProbe, {}), root);
-      expect(manager!.getByTid(903)).toBeDefined();
-
-      connection.onStatusChange?.("disconnected");
-    });
-
-    expect(testState.outbox.remove).not.toHaveBeenCalled();
-    expect(testState.outboxEntries).toEqual([
-      {
-        tid: 903,
-        nonce: "survive-reconnect",
-        content: [{ type: "text", text: "replay after reset" }],
-        createdAt: 0,
-      },
-    ]);
-    expect(connection.sendMessage).not.toHaveBeenCalled();
-
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(serverStatus());
-      connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(903)],
-      } satisfies ControlMessage);
-    });
-    await renderManager();
-
-    await act(() => {
-      replyWithEmptyHistory(connection, 903);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      903,
-      [{ type: "text", text: "replay after reset" }],
-      "survive-reconnect",
-    );
-
-    const beforeRejection = manager!.store.getByTid(903)!;
-    const versionBeforeRejection = manager!.store.version;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        tid: 903,
-        correlation_id: "survive-reconnect",
-        kind: "delivery_failed",
-        reason: "rejected on new connection",
-      } satisfies ControlMessage);
-    });
-    expect(manager!.store.version).toBe(versionBeforeRejection + 1);
-    expect(manager!.store.getByTid(903)).toEqual({
-      ...beforeRejection,
-      ordinaryDraftPresent: true,
-    });
-    expect(testState.outboxEntries).toMatchObject([
-      { nonce: "survive-reconnect", recoveredDraft: "replay after reset" },
-    ]);
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      903,
-      "replay after reset",
-      "recovery",
-      expect.any(String),
-    );
-    const task = manager!.getByTid(903)!;
-    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
-      "replay after reset",
-    );
-  });
-
-  it("reconciles an orphaned outbox entry from an empty fresh snapshot once", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.(workspaceCatalog());
-    });
-    testState.outboxEntries = [
-      {
-        tid: 904,
-        nonce: "empty-snapshot-orphan",
-        content: [{ type: "text", text: "must be removed" }],
-        createdAt: 0,
-      },
-    ];
-
-    await act(() => {
-      connection.onStatusChange?.("disconnected");
-    });
-    testState.outbox.all.mockClear();
-    testState.outbox.remove.mockClear();
-
-    await act(() => {
-      connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(workspaceCatalog());
-    });
-    expect(testState.outbox.all).not.toHaveBeenCalled();
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [],
-      } satisfies ControlMessage);
-    });
-    expect(testState.outbox.remove).toHaveBeenCalledTimes(1);
-    expect(testState.outbox.remove).toHaveBeenCalledWith(
-      "empty-snapshot-orphan",
-    );
-    expect(testState.outboxEntries).toEqual([]);
-    expect(testState.outbox.all).toHaveBeenCalledTimes(1);
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(905),
-      } satisfies ControlMessage);
-    });
-    expect(testState.outbox.remove).toHaveBeenCalledTimes(1);
-    expect(testState.outbox.all).toHaveBeenCalledTimes(1);
   });
 
   it("reconciles a detached current acknowledgement with its latest form before generic focus resumes", async () => {
@@ -11210,7 +6889,7 @@ describe("submission acknowledgement routing", () => {
       "source",
       "/source-project",
       "entry",
-      undefined,
+      "",
       undefined,
       sourceDraft.editorId.slice("composition:".length),
     );
@@ -11227,7 +6906,7 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     connection.setEntryPoint.mockClear();
     connection.setAgentName.mockClear();
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     connection.requestHistory.mockClear();
     testState.navigate.mockClear();
 
@@ -11247,13 +6926,7 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(connection.requestHistory).not.toHaveBeenCalled();
     expect(connection.setDraftSelection).not.toHaveBeenCalled();
-    expect(connection.saveDraft).toHaveBeenCalledTimes(1);
-    expect(connection.saveDraft).toHaveBeenCalledWith(
-      tid,
-      "latest detached text",
-      "controlled_task_created",
-      fieldWriteId(),
-    );
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     const acknowledged = await renderManager();
     expect(acknowledged.getByTid(tid)).toMatchObject({
       tid,
@@ -11285,6 +6958,16 @@ describe("submission acknowledgement routing", () => {
         task: activeSnapshot(tid),
       } satisfies ControlMessage);
     });
+    expect(connection.writeComposer).toHaveBeenCalledTimes(1);
+    expect(connection.writeComposer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: tid,
+        content: "latest detached text",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
+    );
     expect((await renderManager()).getByTid(tid)).toMatchObject({
       tid,
       status: "active",
@@ -11388,7 +7071,6 @@ describe("submission acknowledgement routing", () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid, "Before");
     const { ordinaryDraftStore } = manager!;
-    ordinaryDraftStore.ensure(task.uuid, "Before");
     await act(() => {
       connection.onControlMessage?.({
         type: "task_reload",
@@ -11408,14 +7090,22 @@ describe("submission acknowledgement routing", () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid, "original");
     const { ordinaryDraftStore } = manager!;
-    ordinaryDraftStore.ensure(task.uuid, "original");
-    ordinaryDraftStore.write(task.uuid, "saved");
-    ordinaryDraftStore.write(task.uuid, "original");
+    ordinaryDraftStore.edit(task.uuid, "saved");
+    await act(() => {
+      manager!.saveDraft(tid, "edit");
+    });
+    ordinaryDraftStore.edit(task.uuid, "original");
 
     await act(() => {
       connection.onControlMessage?.(
-        draftUpdatedMessage(tid, 1, "saved", "own-save"),
-        true,
+        draftUpdatedMessage(
+          tid,
+          1,
+          "saved",
+          requireWriteId(
+            connection.writeComposer.mock.lastCall![0].correlation_id,
+          ),
+        ),
       );
     });
     expect(manager!.getByTid(tid)).toMatchObject({
@@ -11424,7 +7114,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect(ordinaryDraftStore.read(task.uuid)).toBe("original");
 
-    ordinaryDraftStore.write(task.uuid, "saved");
+    ordinaryDraftStore.edit(task.uuid, "saved");
     await act(() => {
       connection.onControlMessage?.(draftUpdatedMessage(tid, 2, "peer"));
     });
@@ -11433,7 +7123,6 @@ describe("submission acknowledgement routing", () => {
 
   it("CAS-reduces same-rAF ordinary A to B to C updates", async () => {
     const { connection, task } = await seedOrdinaryTask(42, "A");
-    manager!.ordinaryDraftStore.ensure(task.uuid, "A");
     const received: string[] = [];
     const unregister = manager!.ordinaryDraftStore.register(
       task.uuid,
@@ -11469,7 +7158,6 @@ describe("submission acknowledgement routing", () => {
 
   it("CAS-reduces a same-rAF ordinary A to B to clear sequence", async () => {
     const { connection, task } = await seedOrdinaryTask(42, "A");
-    manager!.ordinaryDraftStore.ensure(task.uuid, "A");
 
     testState.hidden = false;
     connection.onControlMessage?.({
@@ -11493,9 +7181,8 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(42)?.draftRev).toBe(2);
   });
 
-  it("keeps absent ordinary blank, equal, and divergent local scalars distinct", async () => {
-    const { connection, task } = await seedOrdinaryTask();
-    manager!.ordinaryDraftStore.ensure(task.uuid, "");
+  it("adopts peer drafts while clean and preserves a divergent local edit", async () => {
+    const { connection, task } = await seedOrdinaryTask(42, "");
 
     testState.hidden = false;
     connection.onControlMessage?.({
@@ -11508,24 +7195,23 @@ describe("submission acknowledgement routing", () => {
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("B");
 
-    manager!.ordinaryDraftStore.retire(task.uuid);
-    manager!.ordinaryDraftStore.ensure(task.uuid, "B");
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      rev: 1,
+      rev: 2,
       op: "set",
       text: "C",
     } satisfies ControlMessage);
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("C");
 
-    manager!.ordinaryDraftStore.retire(task.uuid);
-    manager!.ordinaryDraftStore.ensure(task.uuid, "local");
+    await act(() => {
+      manager!.ordinaryDraftStore.edit(task.uuid, "local");
+    });
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 42,
-      rev: 1,
+      rev: 3,
       op: "set",
       text: "D",
     } satisfies ControlMessage);
@@ -11535,7 +7221,7 @@ describe("submission acknowledgement routing", () => {
 
   it("retires ordinary scalars on UUID replacement, definitive deletion, and disconnect", async () => {
     const { connection, task } = await seedOrdinaryTask();
-    manager!.ordinaryDraftStore.ensure(task.uuid, "local A");
+    manager!.ordinaryDraftStore.edit(task.uuid, "local A");
 
     expect(manager!.store.getTask(task.uuid)).toBeDefined();
     await act(() => {
@@ -11559,7 +7245,7 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.store.getTask(task.uuid)).toBeUndefined();
 
     await act(() => {
-      manager!.ordinaryDraftStore.ensure(replaced.uuid, "local B");
+      manager!.ordinaryDraftStore.edit(replaced.uuid, "local B");
       connection.onControlMessage?.({
         type: "task_deleted",
         tid: 42,
@@ -11572,7 +7258,7 @@ describe("submission acknowledgement routing", () => {
       } satisfies ControlMessage);
       const fresh = manager!.getByTid(43);
       if (!fresh) throw new Error("Expected fresh ordinary task");
-      manager!.ordinaryDraftStore.ensure(fresh.uuid, "local C");
+      manager!.ordinaryDraftStore.edit(fresh.uuid, "local C");
       connection.onStatusChange?.("disconnected");
       expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBeUndefined();
     });
@@ -11580,7 +7266,7 @@ describe("submission acknowledgement routing", () => {
 
   it("retires an ordinary scalar when controlled ownership takes its task", async () => {
     const { task } = await seedOrdinaryTask(71, "ordinary A");
-    manager!.ordinaryDraftStore.ensure(task.uuid, "ordinary local");
+    manager!.ordinaryDraftStore.edit(task.uuid, "ordinary local");
 
     expect(manager!.store.getTask(task.uuid)).toBeDefined();
     const correlationId = await prepareCreatingDraft();
@@ -11598,73 +7284,22 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
 
-  it("retires the ordinary draft override in a same-UUID controlled snapshot", async () => {
-    await prepareEditableDraft();
-    const { store, ordinaryDraftStore } = manager!;
-    const task = store.getByTid(71)!;
-    ordinaryDraftStore.ensure(task.uuid, "ordinary local");
-    expect(store.getByTid(71)?.ordinaryDraftPresent).toBe(true);
-    const versionBeforeSnapshot = store.version;
-
+  it("preserves the shared composer when a snapshot keeps the same controlled task", async () => {
+    const view = await prepareEditableDraft();
+    const task = manager!.getByTid(71)!;
     await act(() => {
+      view.onTextChange("unsaved local edit");
       testState.connection!.onControlMessage?.({
         type: "task_updated",
-        task: persistedSnapshot(71, "draft to delete"),
+        task: persistedSnapshot(71, view.text),
       });
     });
 
-    expect(ordinaryDraftStore.read(task.uuid)).toBeUndefined();
-    expect(store.getByTid(71)).toMatchObject({
-      uuid: task.uuid,
-      ordinaryDraftPresent: undefined,
-    });
-    expect(store.version).toBe(versionBeforeSnapshot + 1);
-  });
-
-  it("does not resurrect an accepted controlled peer draft after submit and remount", async () => {
-    await prepareEditableDraft();
-    const connection = testState.connection!;
-
-    testState.hidden = false;
-    connection.onControlMessage?.({
-      type: "draft_updated",
-      tid: 71,
-      rev: 1,
-      op: "set",
-      text: "peer B",
-    } satisfies ControlMessage);
-    await flushAnimationFrames();
-
-    const accepted = (await renderManager()).draftView;
-    if (!accepted || accepted.kind !== "resolved")
-      throw new Error("Expected controlled draft after accepted update");
-    expect(accepted.text).toBe("peer B");
-
-    await act(() => {
-      testState.uuid = "peer-draft-send";
-      accepted.onSubmit("peer B", []);
-    });
-    await act(() => {
-      acceptSubmission(71, "peer-draft-send", "peer B");
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(71), draft: "" },
-      });
-    });
-    await flushAnimationFrames();
-    expect(manager!.draftView).toBeNull();
-    const released = (await renderManager()).getByTid(71);
-    if (!released) throw new Error("Expected released ordinary task");
-    expect(manager!.ordinaryDraftStore.read(released.uuid)).toBeUndefined();
-    await act(() => {
-      expect(
-        manager!.ordinaryDraftStore.ensure(
-          released.uuid,
-          released.serverDraft ?? "",
-        ),
-      ).toBe("");
-    });
-    expect(manager!.ordinaryDraftStore.read(released.uuid)).toBe("");
+    expect(manager!.draftView?.text).toBe("unsaved local edit");
+    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
+      "unsaved local edit",
+    );
+    expect(manager!.getByTid(71)?.ordinaryDraftPresent).toBeFalsy();
   });
 
   it("discards peer draft deltas while a numeric clear waits for its deletion acknowledgement", async () => {
@@ -11686,10 +7321,9 @@ describe("submission acknowledgement routing", () => {
     });
     expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
 
-    manager!.ordinaryDraftStore.ensure(task.uuid, "draft to delete");
     connection.onControlMessage?.(peerUpdate);
     await flushAnimationFrames();
-    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("draft to delete");
+    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
     expect(manager!.getByTid(71)).toBeUndefined();
 
     connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
@@ -11723,7 +7357,7 @@ describe("submission acknowledgement routing", () => {
             break;
           case "submit":
             testState.uuid = "attachment-send";
-            attached.onSubmit(attached.text, []);
+            attached.onSubmit([]);
             acceptSubmission(71, "attachment-send", attached.text);
             break;
           case "external delete":
@@ -11750,86 +7384,6 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it("commits a controlled receipt without routing it to a released editor", async () => {
-    const attached = await prepareEditableDraft();
-    const connection = testState.connection!;
-
-    await act(() => {
-      testState.uuid = "receipt-send";
-      attached.onSubmit("draft to delete", []);
-    });
-    testState.hidden = false;
-    acceptSubmission(71, "receipt-send", "draft to delete");
-    connection.onControlMessage?.({
-      type: "draft_updated",
-      tid: 71,
-      rev: 1,
-      op: "set",
-      text: "peer B",
-    } satisfies ControlMessage);
-    await flushAnimationFrames();
-
-    const released = manager!.getByTid(71);
-    if (!released) throw new Error("Expected submitted task");
-    expect(manager!.draftView).toBeNull();
-    expect(manager!.ordinaryDraftStore.read(released.uuid)).toBeUndefined();
-    expect(released.serverDraft).toBe("peer B");
-    expect(released.draftRev).toBe(1);
-    await act(() => {
-      expect(
-        manager!.ordinaryDraftStore.ensure(
-          released.uuid,
-          released.serverDraft ?? "",
-        ),
-      ).toBe("peer B");
-    });
-  });
-
-  it("routes an ordinary receipt to controlled ownership created earlier in the same rAF", async () => {
-    await prepareCreatingDraft();
-    const connection = testState.connection!;
-
-    testState.uuid = "ordinary-71-uuid";
-    connection.onControlMessage?.(
-      tasksList([persistedSnapshot(71, "ordinary A")]),
-    );
-    testState.uuid = "submission-uuid";
-    const ordinary = manager!.getByTid(71);
-    if (!ordinary) throw new Error("Expected ordinary task");
-    manager!.ordinaryDraftStore.ensure(ordinary.uuid, "ordinary A");
-    const received: string[] = [];
-    manager!.ordinaryDraftStore.register(ordinary.uuid, (text) => {
-      received.push(text);
-    });
-    received.length = 0;
-
-    testState.hidden = false;
-    connection.onControlMessage?.(
-      taskCreatedMessage({
-        agent_name: "agent",
-        tid: 71,
-        workspace: "source",
-        project_path: "/source-project",
-        correlation_id: "submission-uuid",
-      }) satisfies ControlMessage,
-    );
-    connection.onControlMessage?.({
-      type: "draft_updated",
-      tid: 71,
-      rev: 1,
-      op: "set",
-      text: "controlled B",
-    } satisfies ControlMessage);
-    await flushAnimationFrames();
-
-    testState.route.tid = "71";
-    const controlled = (await renderManager()).draftView;
-    if (!controlled || controlled.kind !== "resolved")
-      throw new Error("Expected task_created to own the draft");
-    expect(received).toEqual([]);
-    expect(controlled.text).toBe("editing create before acknowledgement");
-    expect(manager!.getByTid(71)?.serverDraft).toBe("controlled B");
-  });
   it("settles a pending numeric save on pagehide while detached", async () => {
     const pageEvents = new EventTarget();
     const previousWindow = Object.getOwnPropertyDescriptor(
@@ -11843,24 +7397,27 @@ describe("submission acknowledgement routing", () => {
     try {
       const view = await prepareEditableDraft();
       const connection = testState.connection!;
-      connection.saveDraft.mockClear();
+      connection.writeComposer.mockClear();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       await act(() => {
         view.onTextChange("detached pagehide edit");
       });
       testState.route.tid = null;
       await renderManager();
-      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(connection.writeComposer).not.toHaveBeenCalled();
       await act(() => {
         pageEvents.dispatchEvent(new Event("pagehide"));
         pageEvents.dispatchEvent(new Event("pagehide"));
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        71,
-        "detached pagehide edit",
-        "controlled_pagehide",
-        fieldWriteId(),
+      expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "set_draft",
+          tid: 71,
+          content: "detached pagehide edit",
+          trigger: "controlled_pagehide",
+          correlation_id: expect.any(String) as unknown,
+        }),
       );
     } finally {
       await act(() => {
@@ -11875,22 +7432,25 @@ describe("submission acknowledgement routing", () => {
   it("flushes a pending numeric save when the manager unmounts", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(() => {
       view.onTextChange("pending teardown edit");
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
 
     await act(() => {
       render(null, root);
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      71,
-      "pending teardown edit",
-      "controlled_teardown",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 71,
+        content: "pending teardown edit",
+        trigger: "controlled_teardown",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
@@ -11900,11 +7460,10 @@ describe("submission acknowledgement routing", () => {
     [false, true],
     [true, true],
   ])(
-    "preserves editor observations for full replay with status=%s and working=%s",
+    "preserves the sealed task transcript through full replay with status=%s and working=%s",
     async (status, working) => {
-      await prepareSubmittingDraft();
+      await prepareSealedTask();
       const connection = testState.connection!;
-      const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
       const tid = 71;
       const event = {
         type: "item/started",
@@ -11912,10 +7471,6 @@ describe("submission acknowledgement routing", () => {
         item_id: "history-user",
         content: [{ type: "text", text: "Stored user prompt" }],
       } satisfies AgnosticEvent;
-      const activity = {
-        type: "task-observed",
-        observation: { tid, hasMessages: true },
-      };
       const historyStart: TaskHistoryStartMessage = {
         type: "task_history_start",
         outline: [],
@@ -11927,105 +7482,86 @@ describe("submission acknowledgement routing", () => {
         epoch: "test-epoch",
         generation: 1,
       };
-      try {
-        await act(() => {
-          connection.onControlMessage?.(
-            taskCreatedMessage({
-              agent_name: "agent",
-              tid,
-              workspace: "source",
-              project_path: "/source-project",
-              correlation_id: "submission-uuid",
-            }),
-          );
-          connection.onControlMessage?.(historyStart);
+      await act(() => {
+        connection.onControlMessage?.(historyStart);
+      });
+      await act(() => {
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          event,
+          1,
+          undefined,
+          {
+            base: null,
+          },
+        );
+      });
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_state",
+          tid,
+          session_status: status
+            ? { type: "session/status", status: "compacting" }
+            : null,
+          session_status_ts: status ? 1 : null,
+          turn_working_ts: working ? 2 : null,
+          ask_user_question: null,
+          permission_prompt: null,
+          agent_dialog: null,
+          history_operations: null,
+          permission_mode: null,
+          suggestion_trace_id: null,
         });
-        reduceDraft.mockClear();
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+      });
+      expect(manager!.getByTid(tid)?.historyLoaded).toBe(true);
+      expect(manager!.getByTid(tid)?.messages).toMatchObject([
+        { content: event.content },
+      ]);
+
+      const boundary = { kind: "user", anchor: "history-anchor" } as const;
+      for (const target of [0, 1]) {
         await act(() => {
           deliverFixtureEvent(
             connection.onTaskMessage,
             tid,
-            event,
-            1,
-            undefined,
             {
-              base: null,
+              type: "cydo/boundary_patch",
+              boundary,
+              native_uuid_ambiguous: false,
             },
+            target + 2,
+            undefined,
+            { base: target },
           );
         });
-        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
-          activity,
-        ]);
-
-        reduceDraft.mockClear();
-        await act(() => {
-          connection.onControlMessage?.({
-            type: "task_state",
-            tid,
-            session_status: status
-              ? { type: "session/status", status: "compacting" }
-              : null,
-            session_status_ts: status ? 1 : null,
-            turn_working_ts: working ? 2 : null,
-            ask_user_question: null,
-            permission_prompt: null,
-            agent_dialog: null,
-            history_operations: null,
-            permission_mode: null,
-            suggestion_trace_id: null,
-          });
-          connection.onControlMessage?.({ type: "task_history_end", tid });
-        });
-        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject(
-          Array.from(
-            { length: Number(status) + Number(working) },
-            () => activity,
-          ),
-        );
-
-        const boundary = { kind: "user", anchor: "history-anchor" } as const;
-        for (const target of [0, 1]) {
-          reduceDraft.mockClear();
-          await act(() => {
-            deliverFixtureEvent(
-              connection.onTaskMessage,
-              tid,
-              {
-                type: "cydo/boundary_patch",
-                boundary,
-                native_uuid_ambiguous: false,
-              },
-              target + 2,
-              undefined,
-              { base: target },
-            );
-          });
-          expect(reduceDraft).not.toHaveBeenCalled();
-        }
-        expect(
-          getLiveTaskForTest!(tid)?.replacementEvents.get(1),
-        ).toMatchObject({
-          history_boundary: boundary,
-        });
-
-        await act(() => {
-          connection.onUnconfirmedUserMessage?.(
-            tid,
-            { ...event, pending: true },
-            undefined,
-            "peer-native-id",
-            false,
-            4,
-            undefined,
-            null,
-          );
-        });
-        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
-          activity,
-        ]);
-      } finally {
-        reduceDraft.mockRestore();
       }
+      expect(getLiveTaskForTest!(tid)?.replacementEvents.get(1)).toMatchObject({
+        history_boundary: boundary,
+      });
+
+      await act(() => {
+        connection.onUnconfirmedUserMessage?.(
+          tid,
+          {
+            ...event,
+            content: [{ type: "text", text: "Live prompt" }],
+            pending: true,
+          },
+          undefined,
+          "peer-native-id",
+          false,
+          4,
+          undefined,
+          null,
+        );
+      });
+      expect(manager!.getByTid(tid)?.messages).toMatchObject([
+        { content: event.content },
+        { content: [{ type: "text", text: "Live prompt" }] },
+      ]);
     },
   );
 
@@ -12123,17 +7659,17 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it("drops a detached pending save when the transport epoch closes", async () => {
+  it("rebases a detached pending save after reconnect", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(() => {
       view.onTextChange("unsaved offline edit");
     });
     testState.route.tid = null;
     await renderManager();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     await act(() => {
       connection.onStatusChange?.("disconnected");
       connection.onStatusChange?.("connected");
@@ -12148,11 +7684,17 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 71,
+        content: "server text in new epoch\n\nunsaved offline edit",
+      }),
+    );
     testState.route.tid = "71";
     expect((await renderManager()).draftView).toMatchObject({
       editorId: "task:71",
-      text: "server text in new epoch",
+      text: "server text in new epoch\n\nunsaved offline edit",
     });
   });
 
@@ -12198,11 +7740,14 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(catalogWithoutEntry);
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "one local edit",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "one local edit",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -12215,7 +7760,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect(
       controlled.ordinaryDraftStore.read(controlled.getByTid(95)!.uuid),
-    ).toBeUndefined();
+    ).toBe("one local edit");
   });
 
   it.each(["snapshot-first", "catalog-first"] as const)(
@@ -12263,7 +7808,7 @@ describe("submission acknowledgement routing", () => {
         task: activeSnapshot(72),
       }),
     );
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(() => {
       view.onTextChange("two route changes");
@@ -12274,15 +7819,18 @@ describe("submission acknowledgement routing", () => {
     testState.route.project = "other-project";
     testState.route.tid = null;
     await renderManager();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      71,
-      "two route changes",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 71,
+        content: "two route changes",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
@@ -12310,28 +7858,25 @@ describe("submission acknowledgement routing", () => {
     const second = (await renderManager()).draftView as DraftViewSnapshot;
     await act(() => {
       second.onTextChange("latest submitted text");
-      second.onSubmit("latest submitted text", []);
+      second.onSubmit([]);
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
     await act(() => {
       replyWithEmptyHistory(connection, 96);
     });
     expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(95);
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      96,
-      [{ type: "text", text: "latest submitted text" }],
-      expect.any(String),
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "seal_draft",
+        tid: 96,
+        text: "latest submitted text",
+        composer: "",
+        image_ids: [],
+      }),
     );
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      96,
-      "latest submitted text",
-      "submission_flush",
-      fieldWriteId(),
-    );
-    expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
-      connection.sendMessage.mock.invocationCallOrder[0]!,
-    );
+    expect(connection.writeComposer.mock.calls).toHaveLength(1);
   });
+
   it("a pre-save snapshot queued behind a rejecting catalog keeps the controlled text", async () => {
     const snapshot = persistedSnapshot(95, "server draft");
     const view = await seedPreCatalogPersistedDraft(snapshot);
@@ -12349,15 +7894,18 @@ describe("submission acknowledgement routing", () => {
       text: "latest local edit",
       submitReady: false,
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "latest local edit",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "latest local edit",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
@@ -12373,7 +7921,7 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.(catalogWithoutEntry);
     connection.onControlMessage?.({ type: "task_updated", task: snapshot });
     await flushAnimationFrames();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     expect((await renderManager()).draftView).toMatchObject({
       editorId: "task:95",
       text: "settled local text",
@@ -12390,15 +7938,18 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "settled local text",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "settled local text",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
-  it("never creates an ordinary scalar for a controlled pending task across catalog changes", async () => {
+  it("keeps the shared composer through catalog changes for a controlled pending task", async () => {
     const snapshot = persistedSnapshot(95, "old server text");
     testState.route.tid = "95";
     await renderManager();
@@ -12435,17 +7986,20 @@ describe("submission acknowledgement routing", () => {
         text,
         submitReady,
       });
-      expect(controlled.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
-      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(controlled.getByTid(task.tid!)?.ordinaryDraftPresent).toBeFalsy();
+      expect(connection.writeComposer).not.toHaveBeenCalled();
     }
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      95,
-      "edit 4",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "edit 4",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
   });
 
@@ -12481,12 +8035,27 @@ describe("submission acknowledgement routing", () => {
         expect((await renderManager()).draftView).toMatchObject({
           editorId: opened.editorId,
           text,
-          submitReady: true,
+          submitReady: false,
         });
+        await acknowledgeComposerSave(connection);
       }
-      expect(connection.saveDraft.mock.calls).toEqual([
-        [95, "first settled edit", "controlled_edit", fieldWriteId()],
-        [95, "second settled edit", "controlled_edit", fieldWriteId()],
+      expect(connection.writeComposer.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 95,
+            content: "first settled edit",
+            trigger: "controlled_edit",
+          }),
+        ],
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 95,
+            content: "second settled edit",
+            trigger: "controlled_edit",
+          }),
+        ],
       ]);
     },
   );
@@ -12584,7 +8153,7 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("reopens from the last server observation when a same-epoch snapshot omits its draft", async () => {
+  it("reopens with its unsaved text when a same-epoch snapshot omits its draft", async () => {
     const view = await seedPreCatalogPersistedDraft(
       persistedSnapshot(95, "server baseline"),
     );
@@ -12615,9 +8184,15 @@ describe("submission acknowledgement routing", () => {
     });
     expect((await renderManager()).draftView).toMatchObject({
       editorId: "task:95",
-      text: "server baseline",
+      text: "unsaved sidebar projection",
     });
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: 95,
+        content: "unsaved sidebar projection",
+      }),
+    );
   });
 
   const permutations = (items: readonly number[]): number[][] =>
@@ -12681,11 +8256,14 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        95,
-        "settled local text",
-        "controlled_edit",
-        fieldWriteId(),
+      expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "set_draft",
+          tid: 95,
+          content: "settled local text",
+          trigger: "controlled_edit",
+          correlation_id: expect.any(String) as unknown,
+        }),
       );
       testState.route.tid = "95";
       const controlled = await renderManager();
@@ -12694,9 +8272,9 @@ describe("submission acknowledgement routing", () => {
         editorId: "task:95",
         text: "settled local text",
         agent: "agent",
-        submitReady: !rejecting,
+        submitReady: false,
       });
-      expect(controlled.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
+      expect(controlled.getByTid(task.tid!)?.ordinaryDraftPresent).toBeFalsy();
       if (rejecting) {
         emit(projectTaskTypes("entry", "blank"));
         await flushAnimationFrames();
@@ -12704,9 +8282,11 @@ describe("submission acknowledgement routing", () => {
           editorId: "task:95",
           text: "settled local text",
           agent: "agent",
-          submitReady: true,
+          submitReady: false,
         });
-        expect(controlled.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
+        expect(
+          controlled.getByTid(task.tid!)?.ordinaryDraftPresent,
+        ).toBeFalsy();
       }
     },
   );
@@ -12788,7 +8368,7 @@ describe("submission acknowledgement routing", () => {
   );
 
   it.each(retirementCases)(
-    "verification $retirement retires pending edits detached=$detached batched=$batched",
+    "verification $retirement settles pending edits detached=$detached batched=$batched",
     async ({ retirement, detached, batched }) => {
       const tid = 95;
       testState.route.tid = String(tid);
@@ -12828,15 +8408,23 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(conn.saveDraft).not.toHaveBeenCalled();
       expect(conn.deleteTask).not.toHaveBeenCalled();
       testState.route.tid = String(tid);
       const settled = await renderManager();
       expect(settled.draftView).toBeNull();
       if (retirement === "task_deleted") {
         expect(settled.getByTid(tid)).toBeUndefined();
+        expect(conn.writeComposer).not.toHaveBeenCalled();
       } else {
         expect(settled.getByTid(tid)?.serverDraft).toBeUndefined();
+        expect(settled.readInputDraft(tid)).toBe("pending local edit");
+        expect(conn.writeComposer).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            type: "set_draft",
+            tid,
+            content: "pending local edit",
+          }),
+        );
       }
     },
   );
@@ -12859,7 +8447,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.createTask).toHaveBeenCalledTimes(2);
     });
 
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     testState.navigate.mockClear();
     const ack = taskCreatedMessage({
       agent_name: "agent",
@@ -12873,7 +8461,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(ack);
     });
     expect(connection.deleteTask.mock.calls).toEqual([[71]]);
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(manager!.getByTid(71)).toBeUndefined();
     expect(manager!.draftView).toMatchObject({
@@ -12928,7 +8516,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({ type: "task_deleted", tid: 91 });
     });
     expect(connection.deleteTask.mock.calls).toEqual([[91]]);
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     expect(manager!.getByTid(91)).toBeUndefined();
     testState.route.tid = null;
     expect((await renderManager()).draftView).toMatchObject({
@@ -12996,19 +8584,21 @@ describe("submission acknowledgement routing", () => {
       open.onTextChange("edit A");
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      task.tid,
-      "edit A",
-      "controlled_edit",
-      fieldWriteId(),
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "set_draft",
+        tid: task.tid,
+        content: "edit A",
+        trigger: "controlled_edit",
+        correlation_id: expect.any(String) as unknown,
+      }),
     );
-    const firstWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
 
     const editing = (await renderManager()).draftView as DraftViewSnapshot;
     await act(() => {
       editing.onTextChange("edit B");
     });
-    expect(connection.saveDraft).toHaveBeenCalledTimes(1);
+    expect(connection.writeComposer).toHaveBeenCalledTimes(1);
     await act(() =>
       connection.onControlMessage?.({
         type: "task_updated",
@@ -13019,22 +8609,18 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+    expect(connection.writeComposer).toHaveBeenCalledTimes(1);
     expect(manager!.serverError).toBeNull();
 
+    await acknowledgeComposerSave(connection);
+    expect(connection.writeComposer).toHaveBeenCalledTimes(2);
     await act(() =>
       connection.onControlMessage?.({
         type: "task_write_result",
         tid: task.tid,
-        correlation_id: firstWrite,
-      }),
-    );
-    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
-    await act(() =>
-      connection.onControlMessage?.({
-        type: "task_write_result",
-        tid: task.tid,
-        correlation_id: requireWriteId(connection.saveDraft.mock.lastCall![3]),
+        correlation_id: requireWriteId(
+          connection.writeComposer.mock.lastCall![0].correlation_id,
+        ),
         error: "This task does not support set_draft",
       }),
     );
@@ -13044,10 +8630,10 @@ describe("submission acknowledgement routing", () => {
       text: "edit B",
       textLocked: true,
     });
-    expect(manager!.serverError).toEqual({
-      tid: task.tid,
-      message: "This task does not support set_draft",
-    });
+    expect(testState.addToast).toHaveBeenCalledWith(
+      "error",
+      "This task does not support set_draft",
+    );
   });
 
   it("commits a queued peer update after editor release and adopts later peer updates", async () => {
@@ -13149,14 +8735,14 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(93)).toBeUndefined();
     expect(manager!.getByTid(92)).toBeUndefined();
     expect(manager!.draftView).toBeNull();
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
 
     testState.hidden = true;
     testState.route.tid = null;
     await act(() => connection.onStatusChange?.("connected"));
     await bootstrapProject();
     expect((await renderManager()).draftView).toMatchObject({
-      text: "",
+      text: "editing create before acknowledgement",
       remoteTid: null,
     });
     await act(() =>
@@ -13202,18 +8788,32 @@ describe("submission acknowledgement routing", () => {
       }
       testState.route.tid = null;
       await renderManager();
-      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(connection.writeComposer).not.toHaveBeenCalled();
       await act(() => {
         window.dispatchEvent(new Event("pagehide"));
       });
-      expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "edit 91", "controlled_pagehide", fieldWriteId()],
-        [92, "edit 92", "controlled_pagehide", fieldWriteId()],
+      expect(connection.writeComposer.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 91,
+            content: "edit 91",
+            trigger: "controlled_pagehide",
+          }),
+        ],
+        [
+          expect.objectContaining({
+            type: "set_draft",
+            tid: 92,
+            content: "edit 92",
+            trigger: "controlled_pagehide",
+          }),
+        ],
       ]);
       await act(() => {
         vi.runOnlyPendingTimers();
       });
-      expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+      expect(connection.writeComposer).toHaveBeenCalledTimes(2);
     } finally {
       await act(() => {
         render(null, root);
@@ -13246,34 +8846,30 @@ describe("submission acknowledgement routing", () => {
     return reduceTaskEvent(task, event, seq, ts, refs);
   }
 
-  async function recoverEditableDraft() {
-    const view = await prepareEditableDraft();
-    const nonce = "recovered-nonce";
-    testState.uuid = nonce;
+  async function prepareSealedTask() {
+    await prepareSubmittingDraft();
     await act(() => {
-      view.onSubmit(view.text, []);
+      acknowledgeSubmission(71);
     });
+    testState.route.tid = "71";
+    await renderManager();
+    await acknowledgeComposerSave(testState.connection!);
+    const draft = (await renderManager()).draftView as DraftViewSnapshot;
     await act(() => {
-      rejectSubmission(nonce, 71);
+      draft.onSubmit([]);
     });
-    expect(manager!.draftView).toMatchObject({
-      editorId: view.editorId,
-      text: view.text,
-      disabled: false,
-    });
-    const projection = {
-      title: view.text,
-      entryPoint: "entry",
+    const task = manager!.getByTid(71)!;
+    return {
+      title: task.title,
+      entryPoint: task.entryPoint,
       agentName: "agent",
-      taskType: "blank",
+      taskType: task.taskType,
     };
-    expect(manager!.getByTid(71)).toMatchObject(projection);
-    return projection;
   }
 
-  describe("recovered draft editor", () => {
+  describe("sealed task history", () => {
     it("seals and publishes once per loaded-task flush", async () => {
-      const projection = await recoverEditableDraft();
+      const projection = await prepareSealedTask();
       const connection = testState.connection!;
       await act(() => {
         connection.onControlMessage?.({

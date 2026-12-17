@@ -137,11 +137,11 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
       try {
         const frame = JSON.parse(payload.toString());
         if (
-          frame?.type === "message" &&
-          typeof frame.correlation_id === "string" &&
-          JSON.stringify(frame.content ?? "").includes("stall session")
+          frame?.type === "seal_draft" &&
+          typeof frame.item_id === "string" &&
+          frame.text.includes("stall session")
         ) {
-          followUpNonce = frame.correlation_id;
+          followUpNonce = frame.item_id;
         }
       } catch {
         // ignore non-JSON frames

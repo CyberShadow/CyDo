@@ -9,10 +9,12 @@ import {
 } from "./fixtures";
 import type { Page } from "./fixtures";
 import type {
+  CreateTaskRequest,
   DraftUpdatedMessage,
   FocusHintMessage,
   ItemStartedEvent,
   ProjectTaskTypesListMessage,
+  SealDraftRequest,
   SequencedUserReceipt,
   TaskListEntry,
   TasksListMessage,
@@ -31,7 +33,9 @@ type ControlFrame = Partial<
     Pick<TasksListMessage, "complete"> &
     Pick<FocusHintMessage, "from_tid" | "to_tid"> &
     Pick<SequencedUserReceipt, "browser_nonce"> &
-    Pick<DraftUpdatedMessage, "text"> &
+    Pick<CreateTaskRequest, "draft"> &
+    Pick<DraftUpdatedMessage, "text" | "op"> &
+    Pick<SealDraftRequest, "composer"> &
     Pick<ProjectTaskTypesListMessage, "entry_points"> & {
       [K in keyof Pick<SequencedUserReceipt, "unconfirmedUserEvent">]: Partial<
         Pick<ItemStartedEvent, "item_type">
@@ -45,20 +49,12 @@ type ControlFrame = Partial<
 
 type CreateRequest = {
   correlationId: string | null;
-  content: unknown;
-  order: number;
+  draft: string;
 };
 
 type CreatedTask = {
   tid: number;
   correlationId: string | null;
-};
-
-type RawMessage = {
-  tid: number | null;
-  nonce: string | null;
-  content: unknown;
-  order: number;
 };
 
 type BrowserNavigation = {
@@ -112,7 +108,6 @@ interface DraftRaceProxy {
     type: string,
     query?: { tid?: number; direction?: ControlDirection },
   ): readonly ObservedControl[];
-  rawMessages(): readonly RawMessage[];
   isCreateAckHeld(correlationId: string): boolean;
   isDeleteAckHeld(tid: number): boolean;
   isProjectTypesResponseHeld(): boolean;
@@ -142,22 +137,23 @@ function controlTargetsTid(frame: ControlFrame, tid: number): boolean {
   return frame.tid === tid || frame.to_tid === tid || frame.task?.tid === tid;
 }
 
-function isEmptyCreateContent(content: unknown): boolean {
-  return Array.isArray(content) && content.length === 0;
-}
-
-async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
+async function installDraftRaceProxy(
+  page: Page,
+  {
+    holdSelectionReceipt = false,
+  } = {},
+): Promise<DraftRaceProxy> {
   const createRequests: CreateRequest[] = [];
   const deleteRequests: number[] = [];
   const taskCreated: CreatedTask[] = [];
   const taskDeleted: number[] = [];
-  const rawMessages: RawMessage[] = [];
   const observations: ObservedControl[] = [];
   const bootstrapFrames = new Set<string>();
   let tasksListComplete = false;
   const deferredServerFrames: SocketMessage[] = [];
 
   let createCorrelation: string | null = null;
+  let selectionCorrelation: string | undefined;
   let heldServerFrames: HeldServerFrames | null = null;
   let armedDeleteTid: number | null = null;
   let armedAcceptanceTid: number | null = null;
@@ -214,6 +210,12 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
       if (frame?.type === "tasks_list" && frame.complete === true)
         tasksListComplete = true;
       recordControl("server-received", frame);
+      if (
+        frame?.type === "task_write_result" &&
+        selectionCorrelation !== undefined &&
+        frame.correlation_id === selectionCorrelation
+      )
+        return;
 
       if (frame?.type === "task_created" && typeof frame.tid === "number") {
         taskCreated.push({
@@ -315,7 +317,7 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
 
     browserSocket.onMessage((message) => {
       const frame = parseControlFrame(message);
-      const observed = recordControl("browser-to-server", frame);
+      recordControl("browser-to-server", frame);
       if (frame?.type === "create_task") {
         const correlationId =
           typeof frame.correlation_id === "string"
@@ -323,29 +325,19 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
             : null;
         createRequests.push({
           correlationId,
-          content: frame.content,
-          order: observed?.order ?? 0,
+          draft: frame.draft ?? "",
         });
         if (
           createCorrelation === null &&
           correlationId !== null &&
-          isEmptyCreateContent(frame.content)
+          !frame.draft
         )
           createCorrelation = correlationId;
       }
       if (frame?.type === "delete_task" && typeof frame.tid === "number")
         deleteRequests.push(frame.tid);
-      if (frame?.type === "message") {
-        rawMessages.push({
-          tid: typeof frame.tid === "number" ? frame.tid : null,
-          nonce:
-            typeof frame.correlation_id === "string"
-              ? frame.correlation_id
-              : null,
-          content: frame.content,
-          order: observed?.order ?? 0,
-        });
-      }
+      if (holdSelectionReceipt && frame?.type === "set_draft_selection")
+        selectionCorrelation = frame.correlation_id;
       serverSocket.send(message);
     });
     serverSocket.onMessage(relayServerFrame);
@@ -417,7 +409,6 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
           (query?.tid === undefined ||
             controlTargetsTid(observation.frame, query.tid)),
       ),
-    rawMessages: () => rawMessages,
     isCreateAckHeld: (correlationId) =>
       heldServerFrames?.kind === "create" &&
       heldServerFrames.correlationId === correlationId,
@@ -852,65 +843,7 @@ async function settleDeliveredServerFrame(page: Page) {
   );
 }
 
-function contentContainsText(content: unknown, text: string): boolean {
-  return (
-    Array.isArray(content) &&
-    content.some(
-      (block) =>
-        typeof block === "object" &&
-        block !== null &&
-        (block as { type?: unknown; text?: unknown }).type === "text" &&
-        (block as { text?: unknown }).text === text,
-    )
-  );
-}
 
-async function observeDeleteAcknowledgementProcessing(page: Page) {
-  await page.evaluate(() => {
-    const storage = Storage.prototype as Storage & {
-      __cydoDraftDeleteSetItemWrapped?: boolean;
-      __cydoDraftDeleteOriginalSetItem?: Storage["setItem"];
-    };
-    const testWindow = window as Window & {
-      __cydoDraftDeleteOutboxWrites?: number;
-    };
-    testWindow.__cydoDraftDeleteOutboxWrites = 0;
-    if (storage.__cydoDraftDeleteSetItemWrapped) return;
-
-    storage.__cydoDraftDeleteOriginalSetItem = storage.setItem;
-    storage.setItem = function (key: string, value: string) {
-      if (key === "cydo.outbox.v1") {
-        testWindow.__cydoDraftDeleteOutboxWrites =
-          (testWindow.__cydoDraftDeleteOutboxWrites ?? 0) + 1;
-      }
-      storage.__cydoDraftDeleteOriginalSetItem!.call(this, key, value);
-    };
-    storage.__cydoDraftDeleteSetItemWrapped = true;
-  });
-}
-
-async function waitForDeleteAcknowledgementProcessing(page: Page) {
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          (
-            window as Window & {
-              __cydoDraftDeleteOutboxWrites?: number;
-            }
-          ).__cydoDraftDeleteOutboxWrites ?? 0,
-      ),
-    )
-    .toBeGreaterThan(0);
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => resolve());
-        });
-      }),
-  );
-}
 
 async function observeStaleProjection(
   page: Page,
@@ -1121,7 +1054,7 @@ test("clear and retype creates a successor while the original create is held", a
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1137,7 +1070,7 @@ test("clear and retype creates a successor while the original create is held", a
   proxy.armDeleteAckHold(tidA);
   await expect.poll(() => proxy.createRequests.length).toBe(2);
   const createB = proxy.createRequests[1]!;
-  expect(createB.content).toEqual([]);
+  expect(createB.draft).toBe("");
   const correlationB = requireCorrelation(createB, "B");
   expect(correlationB).not.toBe(correlationA);
   const tidB = await waitForCreatedTid(proxy, correlationB);
@@ -1180,7 +1113,7 @@ test("clear replaces an unacknowledged draft with a usable blank form", async ({
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1209,10 +1142,9 @@ test("clear replaces an unacknowledged draft with a usable blank form", async ({
   await expectNoObservedLoadingFallback(page);
   await expectNoStaleProjection(page, tidA);
 
-  await observeDeleteAcknowledgementProcessing(page);
   proxy.releaseDeleteAck(tidA);
-
-  await waitForDeleteAcknowledgementProcessing(page);
+  await waitForServerDelivery(proxy, "task_deleted", tidA);
+  await settleDeliveredServerFrame(page);
   await expectControlledTextarea(page, "");
   await expectNoTaskLoading(page);
   await expectNoObservedLoadingFallback(page);
@@ -1237,7 +1169,7 @@ test("post-tid clear and retype creates a successor while deletion is held", asy
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1269,7 +1201,7 @@ test("post-tid clear and retype creates a successor while deletion is held", asy
 
   await expect.poll(() => proxy.createRequests.length).toBe(2);
   const createB = proxy.createRequests[1]!;
-  expect(createB.content).toEqual([]);
+  expect(createB.draft).toBe("");
   const correlationB = requireCorrelation(createB, "B");
   expect(correlationB).not.toBe(correlationA);
   const tidB = await waitForCreatedTid(proxy, correlationB);
@@ -1292,17 +1224,7 @@ test("post-tid clear and retype creates a successor while deletion is held", asy
   expect(proxy.taskDeleted.filter((tid) => tid === tidA)).toHaveLength(1);
 });
 
-async function expectSubmittingComposer(page: Page, prompt: string) {
-  await expect(page.locator(".task-type-picker:visible")).toBeVisible();
-  const textarea = page.locator(".input-textarea:visible");
-  await expect(textarea).toHaveValue(prompt);
-  await expect(textarea).toBeDisabled();
-  const submit = page.locator(".btn-send:visible");
-  await expect(submit).toHaveText("Submitting…");
-  await expect(submit).toBeDisabled();
-}
-
-test("submitting during a held empty create delivers one raw message after acknowledgement", async ({
+test("Send stays disabled until a held empty create is acknowledged", async ({
   page,
   agentType,
 }) => {
@@ -1321,7 +1243,7 @@ test("submitting during a held empty create delivers one raw message after ackno
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1344,67 +1266,41 @@ test("submitting during a held empty create delivers one raw message after ackno
   await expectControlledTextarea(page, prompt);
   const submit = page.locator(".btn-send:visible");
   await expect(input).toBeEnabled();
-  await expect(submit).toBeEnabled();
+  expect(await submit.isDisabled()).toBe(true);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
-  await submit.click();
+  await expectControlledTextarea(page, prompt);
 
-  expect(proxy.createRequests).toHaveLength(1);
-  expect(proxy.createRequests[0]!.content).toEqual([]);
-  expect(proxy.rawMessages()).toHaveLength(0);
-  expect(
-    proxy
-      .controls("set_draft", { direction: "browser-to-server" })
-      .filter((control) => control.frame.content === prompt),
-  ).toHaveLength(0);
-
-  await expectSubmittingComposer(page, prompt);
-  proxy.releaseCreateAck();
-  proxy.armAcceptanceHold(tidA);
-
-  const messagesForTid = () =>
-    proxy.rawMessages().filter(({ tid }) => tid === tidA);
-  await expect.poll(() => messagesForTid().length).toBe(1);
-  const rawMessages = messagesForTid();
   const outbound = { tid: tidA, direction: "browser-to-server" } as const;
-  const historyRequests = proxy.controls("request_history", outbound);
+  const seals = () => proxy.controls("seal_draft", outbound);
+  expect(proxy.createRequests).toHaveLength(1);
+  expect(seals()).toHaveLength(0);
+
+  proxy.releaseCreateAck();
+  await expect(submit).toBeEnabled();
+  expect(seals()).toHaveLength(0);
+  await submit.click();
+  await expect.poll(() => seals().length).toBe(1);
+  const [seal] = seals();
+  expect(seal!.frame).toMatchObject({ text: prompt, composer: "" });
   const selectionWrites = proxy.controls("set_draft_selection", outbound);
-  const draftWrites = proxy.controls("set_draft", outbound);
-  expect(historyRequests).toHaveLength(1);
   expect(selectionWrites.map(({ frame }) => frame)).toEqual([
     expect.objectContaining({ selection_overrides: { effort: "low" } }),
   ]);
-  const [overrideWrite] = selectionWrites;
-  expect(overrideWrite!.frame.entry_point).toBeUndefined();
-  expect(overrideWrite!.frame.agent_name).toBeUndefined();
-  expect(overrideWrite!.order).toBeLessThan(rawMessages[0]!.order);
+  expect(selectionWrites[0]!.order).toBeLessThan(seal!.order);
   expect(proxy.controls("set_task_title", outbound)[0]?.frame).toMatchObject({
     title: "Title edited during create",
   });
-  expect(historyRequests[0]!.order).toBeLessThan(rawMessages[0]!.order);
-  expect(draftWrites).toHaveLength(1);
-  expect(draftWrites[0]!.frame.content).toBe(prompt);
-  expect(draftWrites[0]!.order).toBeLessThan(rawMessages[0]!.order);
-  expect(rawMessages).toHaveLength(1);
-  expect(rawMessages[0]!.nonce).toBeTruthy();
-  expect(rawMessages[0]!.nonce).not.toBe(correlationA);
-  expect(contentContainsText(rawMessages[0]!.content, prompt)).toBe(true);
-  expect(proxy.createRequests).toHaveLength(1);
-  await expect.poll(() => proxy.isAcceptanceHeld(tidA)).toBe(true);
   await expect(page).toHaveURL(new RegExp(`/task/${tidA}$`));
-  await expectSubmittingComposer(page, prompt);
-  proxy.releaseAcceptanceHold(tidA);
-  await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
-  await expect(
-    page.locator(".message.user-message", { hasText: prompt }),
-  ).toHaveCount(1);
+  await expect(input).toHaveValue("");
   await expect(assistantText(page, "held-create-submit-once")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
-
+  await expect(
+    page.locator(".message.user-message:visible", { hasText: prompt }),
+  ).toHaveCount(1);
   expect(proxy.createRequests).toHaveLength(1);
-  expect(messagesForTid()).toEqual(rawMessages);
-  expect(proxy.controls("set_draft", outbound)).toEqual(draftWrites);
-  await expect(page.locator(".sidebar-item .draft-label")).toHaveCount(0);
+  expect(seals()).toEqual([seal]);
+  expect(proxy.controls("message", { direction: "browser-to-server" })).toEqual([]);
 });
 
 test("submitted present draft never overlaps its user message in the ordinary composer", async ({
@@ -1420,7 +1316,7 @@ test("submitted present draft never overlaps its user message in the ordinary co
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const create = proxy.createRequests[0]!;
-  expect(create.content).toEqual([]);
+  expect(create.draft).toBe("");
   const correlationId = requireCorrelation(create, "persisted draft");
   const tid = await waitForCreatedTid(proxy, correlationId);
   expect(proxy.isCreateAckHeld(correlationId)).toBe(true);
@@ -1444,43 +1340,23 @@ test("submitted present draft never overlaps its user message in the ordinary co
   await page.locator(".btn-send:visible").click();
 
   await expect.poll(() => proxy.isAcceptanceHeld(tid)).toBe(true);
-  await settleDeliveredServerFrame(page);
-  await expectSubmittingComposer(page, prompt);
-  expect(
-    proxy.rawMessages().filter((message) => message.tid === tid),
-  ).toHaveLength(1);
-  const emptyDraftWrites = () =>
-    proxy
-      .controls("set_draft", { tid, direction: "browser-to-server" })
-      .filter(({ frame }) => frame.content === "");
-  expect(emptyDraftWrites()).toHaveLength(0);
-  expect(
-    proxy
-      .controls("draft_updated", { tid, direction: "server-delivered" })
-      .some(({ frame }) => frame.text === ""),
-  ).toBe(true);
-
-  await page.evaluate(() => {
-    const capture = () => {
-      if (document.querySelector(".task-type-picker")) return;
-      const textarea = [
-        ...document.querySelectorAll<HTMLTextAreaElement>(".input-textarea"),
-      ].find((input) => input.getClientRects().length > 0);
-      if (!textarea) return;
-      textarea.dataset.firstOrdinaryValue = textarea.value;
-      observer.disconnect();
-    };
-    const observer = new MutationObserver(capture);
-    observer.observe(document.body, { childList: true, subtree: true });
-  });
-  proxy.releaseAcceptanceHold(tid);
   await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
-  await expect(input).toHaveAttribute("data-first-ordinary-value", "");
-  await expect(
-    page.locator(".message.user-message:visible", { hasText: prompt }),
-  ).toHaveCount(1);
+  await expect(input).toBeEditable();
   await expect(input).toHaveValue("");
-  expect(emptyDraftWrites()).toHaveLength(0);
+  const row = page.locator(".message.user-message:visible", { hasText: prompt });
+  await expect(row).toHaveCount(1);
+  expect(proxy.controls("draft_updated", {
+    tid, direction: "server-delivered",
+  }).map(({ frame }) => frame)).toContainEqual(
+    expect.objectContaining({ op: "seal", text: "" }),
+  );
+
+  proxy.releaseAcceptanceHold(tid);
+  await expect(assistantText(page, "no-submission-draft-overlap")).toBeVisible();
+  await expect(row).toHaveCount(1);
+  await expect(input).toHaveValue("");
+  expect(proxy.controls("set_draft", { tid, direction: "browser-to-server" })
+    .filter(({ frame }) => frame.content === "")).toEqual([]);
 });
 
 test("detached acknowledgement persists the latest controlled form without routing", async ({
@@ -1497,7 +1373,7 @@ test("detached acknowledgement persists the latest controlled form without routi
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1594,7 +1470,7 @@ test("returning before acknowledgement promotes the same attached composition", 
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
-  expect(createA.content).toEqual([]);
+  expect(createA.draft).toBe("");
   const correlationA = requireCorrelation(createA, "A");
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
@@ -1650,4 +1526,147 @@ test("returning before acknowledgement promotes the same attached composition", 
     1,
   );
   expect(proxy.deleteRequests).toEqual([]);
+});
+
+test("draft edits persist while a settings receipt is held", async ({
+  page: peer,
+}) => {
+  const page = await peer.context().newPage();
+  const proxy = await installDraftRaceProxy(page, {
+    holdSelectionReceipt: true,
+  });
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
+
+  const input = page.locator(".input-textarea:visible");
+  const prompt = "Saved prompt before editing";
+  const edit = "New edit while settings settle";
+  await input.fill(prompt);
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const create = proxy.createRequests[0]!;
+  expect(create.draft).toBe("");
+  const tid = await waitForCreatedTid(
+    proxy,
+    requireCorrelation(create, "empty background create"),
+  );
+  proxy.releaseCreateAck();
+  await expect(page).toHaveURL(new RegExp(`/task/${tid}$`));
+  await expect
+    .poll(() =>
+      proxy
+        .controls("draft_updated", { direction: "server-delivered", tid })
+        .map(({ frame }) => frame),
+    )
+    .toContainEqual(expect.objectContaining({ op: "set", text: prompt }));
+
+  await taskDetailsToggle(page).click();
+  const effort = page.getByLabel("Effort", { exact: true });
+  await effort.fill("low");
+  await effort.press("Enter");
+  await taskDetailsToggle(page).click();
+
+  const outbound = { direction: "browser-to-server", tid } as const;
+  const selection = () =>
+    proxy.controls("set_draft_selection", outbound)[0]?.frame;
+  await expect
+    .poll(selection)
+    .toMatchObject({ selection_overrides: { effort: "low" } });
+  const resultForSelection = ({ frame }: ObservedControl) =>
+    frame.correlation_id === selection()!.correlation_id;
+  await expect
+    .poll(() =>
+      proxy
+        .controls("task_write_result", { direction: "server-received" })
+        .some(resultForSelection),
+    )
+    .toBe(true);
+  expect(
+    proxy
+      .controls("task_write_result", { direction: "server-delivered" })
+      .some(resultForSelection),
+  ).toBe(false);
+
+  const send = page.locator(".btn-send:visible");
+  await expect(send).toBeDisabled();
+  await input.fill(edit);
+  await expect(input).toHaveValue(edit);
+  // Blur to flush the edit while the settings receipt is still held.
+  await input.press("Tab");
+  await expect(input).not.toBeFocused();
+  await expect
+    .poll(() =>
+      proxy
+        .controls("draft_updated", { direction: "server-received", tid })
+        .map(({ frame }) => frame),
+    )
+    .toContainEqual(expect.objectContaining({ op: "set", text: edit }));
+  await expect(send).toBeDisabled();
+
+  const taskUrl = page.url();
+  await page.close();
+  await peer.goto(taskUrl);
+  expect(proxy.controls("seal_draft", outbound)).toHaveLength(0);
+  await expect(peer.locator(".input-textarea:visible")).toHaveValue(edit, {
+    timeout: 5000,
+  });
+});
+
+test("reconnect preserves New Task text after the empty create commits without an acknowledgement", async ({
+  page,
+}) => {
+  const prompt = "New Task text typed before reconnect";
+  let create: ControlFrame | undefined;
+  let created: ControlFrame | undefined;
+  let snapshot: TaskListEntry | undefined;
+  let disconnect: (() => Promise<void>) | undefined;
+
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      const reconnecting = disconnect !== undefined;
+      let hold = false;
+      if (!reconnecting)
+        disconnect = () =>
+          socket.close({ code: 1012, reason: "test disconnect" });
+      socket.onMessage((data) => {
+        const frame = parseControlFrame(data);
+        if (frame?.type === "create_task") create ??= frame;
+        server.send(data);
+      });
+      server.onMessage((data) => {
+        const frame = parseControlFrame(data);
+        if (reconnecting && frame?.type === "tasks_list") {
+          const list = JSON.parse(data.toString()) as TasksListMessage;
+          snapshot ??= list.tasks.find(({ tid }) => tid === created?.tid);
+        }
+        if (
+          !reconnecting &&
+          frame?.type === "task_created" &&
+          frame.correlation_id === create?.correlation_id
+        ) {
+          created = frame;
+          hold = true;
+        }
+        if (!hold) socket.send(data);
+      });
+    },
+  );
+
+  await enterSession(page);
+  await page.locator(".input-textarea:visible").fill(prompt);
+  await expect.poll(() => created?.tid).toEqual(expect.any(Number));
+  expect(create).toMatchObject({
+    draft: "",
+    correlation_id: expect.any(String),
+  });
+  await expectControlledTextarea(page, prompt);
+
+  await disconnect!();
+  await expect.poll(() => snapshot?.tid).toBe(created!.tid);
+  expect(snapshot?.draft ?? "").toBe("");
+  await expect(page.locator(".input-textarea:visible")).toHaveValue(prompt, {
+    timeout: 5000,
+  });
 });

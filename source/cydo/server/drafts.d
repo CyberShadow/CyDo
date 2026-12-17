@@ -72,7 +72,9 @@ final class DraftSync
 		TaskData* td;
 		if (tid < 0 || (td = host.lookupTask(tid)) is null)
 			return host.finishTaskWrite(senderWs, json, "Task does not exist");
-		if (!json.base_rev.isNull && json.base_rev.get != td.draftRev)
+		if (json.base_rev.isNull)
+			return host.finishTaskWrite(senderWs, json, "validation");
+		if (json.base_rev.get != td.draftRev)
 			return host.finishTaskWrite(senderWs, json, "draft_conflict");
 		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		host.persistDraft(tid, draft);
@@ -377,14 +379,14 @@ unittest
 	{
 		events = [];
 		sync.setDraft(sender, WsMessage(type: "set_draft", tid: tid,
-			correlation_id: "missing", content: JSONFragment(`"new"`)));
+			correlation_id: "missing", base_rev: Nullable!long(0), content: JSONFragment(`"new"`)));
 		assert(events == [format!"receipt tid=%d correlation=missing error=Task does not exist"(tid)]);
 		assert(task.draft == "old");
 	}
 
 	events = [];
 	sync.setDraft(sender, WsMessage(type: "set_draft", tid: task.tid,
-		correlation_id: "saved", content: JSONFragment(`"new"`)));
+		correlation_id: "saved", base_rev: Nullable!long(task.draftRev), content: JSONFragment(`"new"`)));
 	assert(task.draft == "new");
 	assert(events == ["persist", "broadcast", "receipt tid=42 correlation=saved error="]);
 }
@@ -430,7 +432,7 @@ unittest
 		auto writeCount = logger.writes.length;
 		events = [];
 		sync.setDraft(ws, WsMessage(type: "set_draft", tid: task.tid,
-			content: JSONFragment(toJson(draft)), trigger: JSONFragment(rawTrigger)));
+			base_rev: Nullable!long(task.draftRev), content: JSONFragment(toJson(draft)), trigger: JSONFragment(rawTrigger)));
 		assert(events == ["persist " ~ draft, "broadcast write", "receipt"]);
 		assert(logger.writes.length == writeCount + 1);
 	}

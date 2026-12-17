@@ -1,8 +1,8 @@
-import type { RecoveredDraft } from "../types";
 /**
  * @vitest-environment jsdom
  * @vitest-environment-options { "pretendToBeVisual": true }
  */
+import { prepend } from "../composerModel";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { options, render } from "preact";
@@ -22,6 +22,29 @@ const SESSION = "session-uuid";
 const RECOVERED = 'Please reply with "CODEX_ROLLBACK_DEAD"';
 const TYPED =
   "Reply exactly with CODEX_FALLBACK_RESPONSE. CODEX_FALLBACK_PROMPT";
+
+function draftModel() {
+  const text = new Map<string, string>();
+  const store = createOrdinaryDraftStore(
+    (uuid) => text.get(uuid),
+    (uuid, value) => {
+      text.set(uuid, value);
+      store.publish(uuid, false, true);
+    },
+  );
+  function publish(uuid: string, value: string, prepended = false) {
+    text.set(uuid, value);
+    store.publish(uuid, prepended, false);
+  }
+  return {
+    store,
+    text,
+    publish,
+    addPrefix(prefix: string) {
+      publish(SESSION, prepend(prefix, text.get(SESSION) ?? ""), true);
+    },
+  };
+}
 
 function actSync(update: () => void) {
   // Preact flushes synchronous callbacks before returning from act.
@@ -57,9 +80,7 @@ function fill(textarea: HTMLTextAreaElement, value: string) {
 interface MountOptions {
   sessionId?: string;
   serverDraft?: string;
-  recoveredDrafts?: readonly RecoveredDraft[];
-  onRecoveredDraftsConsumed?: (throughSeq: number) => void;
-  onSaveDraft?: (draft: string, trigger: DraftSaveTrigger) => boolean;
+  onSaveDraft?: (trigger: DraftSaveTrigger) => boolean;
 }
 
 const draftImageUploads = createDraftImageUploads(() => new Promise(() => {}));
@@ -83,8 +104,6 @@ function ordinaryInput(
       sessionId={options.sessionId ?? SESSION}
       tid={42}
       serverDraft={options.serverDraft}
-      recoveredDrafts={options.recoveredDrafts ?? []}
-      onRecoveredDraftsConsumed={options.onRecoveredDraftsConsumed}
       ordinaryDraftStore={store}
       draftImageUploads={draftImageUploads}
       onSaveDraft={options.onSaveDraft}
@@ -96,15 +115,10 @@ describe("recovered input draft vs. a concurrently typed message", () => {
   let container: HTMLDivElement;
   let sent: string[];
   let store: OrdinaryDraftStore;
+  let model: ReturnType<typeof draftModel>;
 
-  const mount = (
-    recoveredDrafts?: readonly RecoveredDraft[],
-    onSaveDraft?: MountOptions["onSaveDraft"],
-  ) => {
-    render(
-      ordinaryInput(store, sent, { recoveredDrafts, onSaveDraft }),
-      container,
-    );
+  const mount = () => {
+    render(ordinaryInput(store, sent), container);
   };
   const textarea = () =>
     container.querySelector<HTMLTextAreaElement>("textarea")!;
@@ -112,7 +126,8 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     container.querySelector<HTMLButtonElement>(".btn-send")!;
 
   beforeEach(() => {
-    store = createOrdinaryDraftStore();
+    model = draftModel();
+    store = model.store;
     sent = [];
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -125,13 +140,41 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     container.remove();
   });
 
-  it("prepends recovered text when recovery and input arrive in the same frame", () => {
+  it("treats U+0085 alone as blank on ordinary Send", () => {
+    actSync(mount);
+    actSync(() => {
+      fill(textarea(), "\u0085");
+    });
+
+    expect(sendButton().disabled).toBe(true);
+    actSync(() => {
+      textarea().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("preserves U+FEFF alone as content on ordinary Send", () => {
+    actSync(mount);
+    actSync(() => {
+      fill(textarea(), "\uFEFF");
+    });
+
+    expect(sendButton().disabled).toBe(false);
+    actSync(() => {
+      sendButton().click();
+    });
+    expect(sent).toEqual(["\uFEFF"]);
+  });
+
+  it("prepends recovered text when a model prepend follows input in the same frame", () => {
     actSync(() => {
       mount();
     });
     actSync(() => {
-      mount([{ seq: 1, text: RECOVERED }]);
       fill(textarea(), TYPED);
+      model.addPrefix(RECOVERED);
     });
 
     const combined = `${RECOVERED}\n\n${TYPED}`;
@@ -142,76 +185,17 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     });
     expect(sent).toEqual([combined]);
   });
-  it("applies pending effects for overlapping recovery snapshots only once", () => {
-    const first = { seq: 1, text: "FIRST" };
-    const second = { seq: 2, text: "SECOND" };
-    const typed = "Typed draft";
-    const afterFirst = `FIRST\n\n${typed}`;
-    const afterSecond = `SECOND\n\n${afterFirst}`;
-    const acknowledged = vi.fn<(throughSeq: number) => void>();
-    const snapshots: (string | undefined)[] = [];
-    const display = (recoveredDrafts: readonly RecoveredDraft[]) => {
-      render(
-        ordinaryInput(store, sent, {
-          recoveredDrafts,
-          onRecoveredDraftsConsumed: (throughSeq) => {
-            snapshots.push(store.read(SESSION));
-            acknowledged(throughSeq);
-          },
-        }),
-        container,
-      );
-    };
-
-    actSync(() => {
-      display([]);
-      fill(textarea(), typed);
-    });
-    actSync(() => {
-      display([first]);
-      expect(acknowledged).not.toHaveBeenCalled();
-      display([first, second]);
-      expect(acknowledged.mock.calls).toEqual([[1]]);
-    });
-    expect(acknowledged.mock.calls).toEqual([[1], [2]]);
-    expect(snapshots).toEqual([afterFirst, afterSecond]);
-    expect(textarea().value).toBe(afterSecond);
-    expect(store.read(SESSION)).toBe(afterSecond);
-
-    actSync(() => {
-      display([second]);
-    });
-    expect(textarea().value).toBe(afterSecond);
-    expect(store.read(SESSION)).toBe(afterSecond);
-  });
-
   it.each(["\r\n", "\r"])(
-    "leaves the next edit's caret alone after stale recovery of a remote draft with %j",
+    "leaves the next edit's caret alone after a replacement with %j",
     (lineEnding) => {
-      const recovered = { seq: 1, text: RECOVERED };
+      actSync(mount);
       actSync(() => {
-        mount([recovered], () => true);
-      });
-      const remote = `Remote${lineEnding}draft`;
-      actSync(() => {
-        mount();
-        expect(
-          store.applyRemote(SESSION, {
-            old_draft: RECOVERED,
-            new_draft: remote,
-          }),
-        ).toBe(true);
+        model.publish(SESSION, `Remote${lineEnding}draft`);
       });
       const input = textarea();
       expect(input.value).toBe("Remote\ndraft");
       input.focus();
       input.setSelectionRange(1, 1);
-
-      actSync(() => {
-        mount([recovered]);
-      });
-      expect(store.read(SESSION)).toBe(remote);
-      expect(input.selectionStart).toBe(1);
 
       actSync(() => {
         input.value = "Remote!\ndraft";
@@ -231,12 +215,12 @@ describe("recovered input draft vs. a concurrently typed message", () => {
       fill(textarea(), current);
     });
     actSync(() => {
-      mount([
-        { seq: 1, text: "FIRST" },
-        { seq: 2, text: "SECOND" },
-      ]);
+      model.addPrefix("FIRST");
+      model.addPrefix("SECOND");
     });
-    expect(textarea().value).toBe("SECOND\n\nFIRST");
+    expect(textarea().value).toBe(
+      current.trim() ? "SECOND\n\nFIRST\n\nFIRST" : "SECOND\n\nFIRST",
+    );
   });
   it("keeps the caret at the join when its leading whitespace is stripped", () => {
     actSync(() => {
@@ -248,7 +232,7 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     });
     textarea().setSelectionRange(1, 1);
     actSync(() => {
-      mount([{ seq: 1, text: "First" }]);
+      model.addPrefix("First");
     });
     expect(textarea().value).toBe("First\n\nDraft");
     expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([
@@ -268,7 +252,7 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     textarea().setSelectionRange(1, 3);
     const setSelection = vi.spyOn(textarea(), "setSelectionRange");
     actSync(() => {
-      mount([{ seq: 1, text: "First" }]);
+      model.addPrefix("First");
     });
     expect(textarea().value).toBe("First\n\nDraft");
     expect(document.activeElement).toBe(button);
@@ -280,6 +264,7 @@ describe("ordinary draft scalar delivery", () => {
   let container: HTMLDivElement;
   let sent: string[];
   let store: OrdinaryDraftStore;
+  let model: ReturnType<typeof draftModel>;
 
   const mount = (serverDraft?: string, sessionId = SESSION) => {
     render(ordinaryInput(store, sent, { serverDraft, sessionId }), container);
@@ -290,7 +275,8 @@ describe("ordinary draft scalar delivery", () => {
     container.querySelector<HTMLButtonElement>(".btn-send")!;
 
   beforeEach(() => {
-    store = createOrdinaryDraftStore();
+    model = draftModel();
+    store = model.store;
     sent = [];
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -317,14 +303,16 @@ describe("ordinary draft scalar delivery", () => {
             container,
           );
           // Connection reset clears the store before Preact commits the unmount.
+          fill(textarea(), "edit before disconnect");
           store.clear();
+          model.text.clear();
         },
         () => {
           expect(store.read(SESSION)).toBeUndefined();
         },
       );
       actSync(() => {
-        store.ensure(SESSION, "new connection's draft");
+        model.text.set(SESSION, "new connection's draft");
         window.dispatchEvent(new Event("pagehide"));
         vi.runAllTimers();
       });
@@ -339,8 +327,8 @@ describe("ordinary draft scalar delivery", () => {
     actBeforePaint(
       () => {
         mount("A");
-        store.applyRemote(SESSION, { old_draft: "A", new_draft: "B" });
-        store.applyRemote(SESSION, { old_draft: "B", new_draft: "C" });
+        model.publish(SESSION, "B");
+        model.publish(SESSION, "C");
       },
       () => {
         expect(store.read(SESSION)).toBe("C");
@@ -353,8 +341,8 @@ describe("ordinary draft scalar delivery", () => {
     actBeforePaint(
       () => {
         mount("A");
-        store.applyRemote(SESSION, { old_draft: "A", new_draft: "B" });
-        store.applyRemote(SESSION, { old_draft: "B", new_draft: "" });
+        model.publish(SESSION, "B");
+        model.publish(SESSION, "");
       },
       () => {
         expect(store.read(SESSION)).toBe("");
@@ -363,40 +351,8 @@ describe("ordinary draft scalar delivery", () => {
     );
   });
 
-  it("accepts sender-excluded non-contiguous compare-and-swap updates", () => {
-    actBeforePaint(
-      () => {
-        mount("A");
-        store.write(SESSION, "A");
-        store.applyRemote(SESSION, { old_draft: "A", new_draft: "B" });
-        store.write(SESSION, "B");
-        store.applyRemote(SESSION, { old_draft: "B", new_draft: "C" });
-      },
-      () => {
-        expect(textarea().value).toBe("C");
-      },
-    );
-  });
-
-  it("preserves a locally divergent draft", () => {
-    actSync(() => {
-      mount("server text");
-      fill(textarea(), "local text");
-    });
-    actSync(() => {
-      store.applyRemote(SESSION, {
-        old_draft: "server text",
-        new_draft: "peer text",
-      });
-    });
-
-    expect(store.read(SESSION)).toBe("local text");
-    expect(textarea().value).toBe("local text");
-  });
-
   describe("saving ordinary drafts", () => {
-    const saveDraft =
-      vi.fn<(draft: string, trigger: DraftSaveTrigger) => boolean>();
+    const saveDraft = vi.fn<(trigger: DraftSaveTrigger) => boolean>();
     const renderDraft = (options: MountOptions) => {
       actSync(() => {
         render(ordinaryInput(store, sent, options), container);
@@ -463,233 +419,24 @@ describe("ordinary draft scalar delivery", () => {
       expect(saveDraft).not.toHaveBeenCalled();
 
       blurComposer();
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
-        "draft before blur",
-        "blur",
-      );
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("blur");
       advanceDraftTimer();
 
       expect(saveDraft).toHaveBeenCalledTimes(1);
       expect(console.warn).not.toHaveBeenCalled();
     });
 
-    it("saves recovered input once when it reaches the mounted composer", () => {
-      renderDraft({ onSaveDraft: saveDraft });
-      renderDraft({
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: saveDraft,
-      });
-      advanceDraftTimer();
-
-      expect(textarea().value).toBe(RECOVERED);
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(RECOVERED, "recovery");
-      expect(console.warn).not.toHaveBeenCalled();
-    });
-
-    it("saves an existing store recovery once across composer remounts", () => {
-      store.ensure(SESSION, "");
-      store.recover(SESSION, [{ seq: 1, text: RECOVERED }]);
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-      expect(textarea().value).toBe(RECOVERED);
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(RECOVERED, "recovery");
-
-      actSync(() => {
-        render(null, container);
-      });
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-
-      expect(textarea().value).toBe(RECOVERED);
-      expect(saveDraft).toHaveBeenCalledTimes(1);
-    });
-
-    it("does not save when recovery leaves existing text unchanged", () => {
-      store.ensure(SESSION, "existing draft");
-      store.recover(SESSION, [{ seq: 1, text: "existing draft" }]);
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-
-      expect(textarea().value).toBe("existing draft");
-      expect(saveDraft).not.toHaveBeenCalled();
-    });
-
-    it.each(["\r\n", "\r"])(
-      "acknowledges matching recovery without saving a draft containing %j",
-      (lineEnding) => {
-        const serverDraft = `Existing${lineEnding}draft`;
-        const acknowledged = vi.fn<(throughSeq: number) => void>();
-        renderDraft({ serverDraft, onSaveDraft: saveDraft });
-        renderDraft({
-          serverDraft,
-          recoveredDrafts: [{ seq: 1, text: "Existing\ndraft" }],
-          onRecoveredDraftsConsumed: acknowledged,
-          onSaveDraft: saveDraft,
-        });
-        advanceDraftTimer();
-
-        expect(acknowledged).toHaveBeenCalledExactlyOnceWith(1);
-        actSync(() => {
-          expect(
-            store.applyRemote(SESSION, {
-              old_draft: serverDraft,
-              new_draft: "peer",
-            }),
-          ).toBe(true);
-        });
-        expect(textarea().value).toBe("peer");
-        expect(saveDraft).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each(["debounce", "unmount"])(
-      "saves the latest edited recovery when a channel registers after %s",
-      (flush) => {
-        renderDraft({ recoveredDrafts: [{ seq: 1, text: RECOVERED }] });
-        const edited = `${RECOVERED} with an edit`;
-        actSync(() => {
-          fill(textarea(), edited);
-        });
-        if (flush === "unmount") {
-          actSync(() => {
-            render(null, container);
-          });
-        } else {
-          advanceDraftTimer();
-        }
-
+    it.each(["replacement", ""])(
+      "cancels the pending edit save when the model publishes %j",
+      (next) => {
         renderDraft({ onSaveDraft: saveDraft });
-        advanceDraftTimer();
-
-        expect(textarea().value).toBe(edited);
-        expect(saveDraft.mock.calls.map(([text]) => text)).toEqual([edited]);
-      },
-    );
-
-    it("retries the latest edited recovery after the channel rejects its saves", () => {
-      const unavailable = vi.fn(() => false);
-      renderDraft({
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: unavailable,
-      });
-      expect(unavailable).toHaveBeenCalledWith(RECOVERED, "recovery");
-
-      const edited = `${RECOVERED} with an edit`;
-      actSync(() => {
-        fill(textarea(), edited);
-      });
-      advanceDraftTimer();
-      expect(unavailable).toHaveBeenCalledWith(edited, "edit");
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-
-      expect(saveDraft.mock.calls.map(([text]) => text)).toEqual([edited]);
-    });
-
-    it("clears pending recovery after a debounced edit saves successfully", () => {
-      const channel = vi.fn<
-        (draft: string, trigger: DraftSaveTrigger) => boolean
-      >(() => false);
-      renderDraft({
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: channel,
-      });
-      expect(channel).toHaveBeenCalledWith(RECOVERED, "recovery");
-
-      const edited = `${RECOVERED} with an edit`;
-      channel.mockReturnValue(true);
-      actSync(() => {
-        fill(textarea(), edited);
-      });
-      advanceDraftTimer();
-      expect(channel.mock.calls).toEqual([
-        [RECOVERED, "recovery"],
-        [edited, "edit"],
-      ]);
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-      expect(saveDraft).not.toHaveBeenCalled();
-    });
-
-    it("retries a cleared recovery after a failed save and a stale peer update", () => {
-      const unavailable = vi.fn(() => false);
-      renderDraft({
-        serverDraft: "server text",
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: unavailable,
-      });
-      expect(unavailable).toHaveBeenCalledExactlyOnceWith(
-        `${RECOVERED}\n\nserver text`,
-        "recovery",
-      );
-
-      actSync(() => {
-        fill(textarea(), "");
-      });
-      advanceDraftTimer();
-      expect(unavailable).toHaveBeenLastCalledWith("", "edit");
-
-      actSync(() => {
-        store.applyRemote(SESSION, {
-          old_draft: "server text",
-          new_draft: "peer text",
-        });
-      });
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-
-      expect.soft(textarea().value).toBe("");
-      expect(saveDraft.mock.calls.map(([text]) => text)).toEqual([""]);
-    });
-
-    it.each([
-      {
-        update: "replacement",
-        serverDraft: "shared",
-        initialEdit: "shared edit",
-        oldDraft: "shared",
-        newDraft: "replacement",
-      },
-      {
-        update: "replacement that changes only the raw line endings",
-        serverDraft: "old",
-        initialEdit: "line one\nline two",
-        oldDraft: "line one\nline two",
-        newDraft: "line one\r\nline two",
-      },
-      {
-        update: "submit-clear or server acceptance clear",
-        serverDraft: "old",
-        initialEdit: "prompt",
-        oldDraft: "prompt",
-        newDraft: "",
-      },
-    ])(
-      "cancels the pending edit save after a matching peer $update",
-      ({ serverDraft, initialEdit, oldDraft, newDraft }) => {
-        renderDraft({ serverDraft, onSaveDraft: saveDraft });
         actSync(() => {
-          fill(textarea(), initialEdit);
+          fill(textarea(), "typed draft");
         });
-        if (initialEdit !== oldDraft) {
-          actSync(() => {
-            fill(textarea(), oldDraft);
-          });
-        }
         actSync(() => {
-          expect(
-            store.applyRemote(SESSION, {
-              old_draft: oldDraft,
-              new_draft: newDraft,
-            }),
-          ).toBe(true);
+          model.publish(SESSION, next);
         });
-        expect(store.read(SESSION)).toBe(newDraft);
-        expect(textarea().value).toBe(newDraft.replace(/\r\n/g, "\n"));
+        expect(textarea().value).toBe(next);
 
         advanceDraftTimer();
         blurComposer();
@@ -700,76 +447,6 @@ describe("ordinary draft scalar delivery", () => {
         expect(saveDraft).not.toHaveBeenCalled();
       },
     );
-
-    it("discharges a pending recovery when a matching peer clear is accepted", () => {
-      const unavailable = vi.fn(() => false);
-      const merged = `${RECOVERED}\n\nserver text`;
-      renderDraft({
-        serverDraft: "server text",
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: unavailable,
-      });
-      expect(unavailable).toHaveBeenCalledExactlyOnceWith(merged, "recovery");
-
-      actSync(() => {
-        expect(
-          store.applyRemote(SESSION, { old_draft: merged, new_draft: "" }),
-        ).toBe(true);
-      });
-      expect(textarea().value).toBe("");
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-      expect(saveDraft).not.toHaveBeenCalled();
-    });
-
-    it("accepts matching peer updates after an edit expires without a save channel", () => {
-      renderDraft({ serverDraft: "original" });
-      actSync(() => {
-        fill(textarea(), "edited");
-        vi.advanceTimersByTime(501);
-      });
-      renderDraft({ onSaveDraft: saveDraft });
-      actSync(() => {
-        vi.advanceTimersByTime(501);
-      });
-      expect(saveDraft).not.toHaveBeenCalled();
-
-      actSync(() => {
-        expect(
-          store.applyRemote(SESSION, {
-            old_draft: "edited",
-            new_draft: "peer",
-          }),
-        ).toBe(true);
-        expect(
-          store.applyRemote(SESSION, { old_draft: "peer", new_draft: "" }),
-        ).toBe(true);
-      });
-      expect(textarea().value).toBe("");
-      expect(saveDraft).not.toHaveBeenCalled();
-    });
-
-    it("retries a recovery when a working save channel registers", () => {
-      const unavailable = vi.fn(() => false);
-      renderDraft({ onSaveDraft: unavailable });
-      renderDraft({
-        recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-        onSaveDraft: unavailable,
-      });
-      advanceDraftTimer();
-
-      expect(textarea().value).toBe(RECOVERED);
-      expect(unavailable).toHaveBeenCalledExactlyOnceWith(
-        RECOVERED,
-        "recovery",
-      );
-
-      renderDraft({ onSaveDraft: saveDraft });
-      advanceDraftTimer();
-
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(RECOVERED, "recovery");
-    });
   });
 
   it("saves typed input without a warning", () => {
@@ -789,7 +466,7 @@ describe("ordinary draft scalar delivery", () => {
         vi.advanceTimersByTime(500);
       });
 
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("typed draft", "edit");
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("edit");
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
@@ -797,45 +474,7 @@ describe("ordinary draft scalar delivery", () => {
     }
   });
 
-  it("saves a recovery merged with typed input without a warning", () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const saveDraft = vi.fn(() => true);
-    try {
-      actSync(() => {
-        render(
-          ordinaryInput(store, sent, { onSaveDraft: saveDraft }),
-          container,
-        );
-        fill(textarea(), TYPED);
-      });
-      actSync(() => {
-        render(
-          ordinaryInput(store, sent, {
-            recoveredDrafts: [{ seq: 1, text: RECOVERED }],
-            onSaveDraft: saveDraft,
-          }),
-          container,
-        );
-      });
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
-        `${RECOVERED}\n\n${TYPED}`,
-        "recovery",
-      );
-
-      actSync(() => {
-        vi.advanceTimersByTime(500);
-      });
-
-      expect(saveDraft).toHaveBeenCalledTimes(1);
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it("saves typed input on blur after accepting an identical remote echo", () => {
+  it("saves typed input on blur after the model republishes the same text", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const saveDraft = vi.fn(() => true);
     try {
@@ -848,18 +487,13 @@ describe("ordinary draft scalar delivery", () => {
         fill(textarea(), "typed draft");
       });
       actSync(() => {
-        expect(
-          store.applyRemote(SESSION, {
-            old_draft: "typed draft",
-            new_draft: "typed draft",
-          }),
-        ).toBe(true);
+        model.publish(SESSION, "typed draft");
       });
       actSync(() => {
         textarea().blur();
       });
 
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("typed draft", "blur");
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("blur");
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
@@ -873,10 +507,7 @@ describe("ordinary draft scalar delivery", () => {
       fill(textarea(), "draft before teardown");
       render(null, container);
     });
-    expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
-      "draft before teardown",
-      "unmount",
-    );
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith("unmount");
   });
 
   it("flushes the current draft on pagehide", () => {
@@ -892,10 +523,7 @@ describe("ordinary draft scalar delivery", () => {
     actSync(() => {
       fill(textarea(), "draft typed before reload");
       window.dispatchEvent(new window.Event("pagehide"));
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
-        "draft typed before reload",
-        "pagehide",
-      );
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("pagehide");
     });
   });
 
@@ -917,52 +545,31 @@ describe("ordinary draft scalar delivery", () => {
     });
     actSync(() => {
       window.dispatchEvent(new window.Event("pagehide"));
-      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("", "submit_clear");
-    });
-  });
-
-  it("preserves absent-composer compare-and-swap results across remount", () => {
-    store.ensure("blank", "");
-    store.ensure("equal", "A");
-    store.ensure("divergent", "local");
-    store.applyRemote("blank", { old_draft: "A", new_draft: "B" });
-    store.applyRemote("equal", { old_draft: "A", new_draft: "B" });
-    store.applyRemote("divergent", { old_draft: "A", new_draft: "B" });
-
-    actSync(() => {
-      mount(undefined, "blank");
-      expect(textarea().value).toBe("B");
-      render(null, container);
-      mount(undefined, "equal");
-      expect(textarea().value).toBe("B");
-      render(null, container);
-      mount(undefined, "divergent");
-      expect(textarea().value).toBe("local");
+      expect(saveDraft).not.toHaveBeenCalled();
     });
   });
 
   it("reflects controls before render, between render and layout, and after registration", () => {
-    store.applyRemote("before", { old_draft: "A", new_draft: "B" });
+    model.publish("before", "B");
     actSync(() => {
       mount(undefined, "before");
       expect(textarea().value).toBe("B");
       render(null, container);
     });
 
-    const betweenStore = createOrdinaryDraftStore();
+    const between = draftModel();
     actBeforePaint(
       () => {
         render(
           <>
-            {ordinaryInput(betweenStore, sent, {
+            {ordinaryInput(between.store, sent, {
               sessionId: "between",
               serverDraft: "A",
             })}
             <RemoteUpdate
-              store={betweenStore}
-              sessionId="between"
-              oldDraft="A"
-              newDraft="B"
+              publish={() => {
+                between.publish("between", "B");
+              }}
             />
           </>,
           container,
@@ -976,17 +583,17 @@ describe("ordinary draft scalar delivery", () => {
     actSync(() => {
       render(null, container);
     });
-    const afterStore = createOrdinaryDraftStore();
+    const after = draftModel();
     actBeforePaint(
       () => {
         render(
-          ordinaryInput(afterStore, sent, {
+          ordinaryInput(after.store, sent, {
             sessionId: "after",
             serverDraft: "A",
           }),
           container,
         );
-        afterStore.applyRemote("after", { old_draft: "A", new_draft: "B" });
+        after.publish("after", "B");
       },
       () => {
         expect(textarea().value).toBe("B");
@@ -995,17 +602,7 @@ describe("ordinary draft scalar delivery", () => {
   });
 });
 
-function RemoteUpdate({
-  store,
-  sessionId,
-  oldDraft,
-  newDraft,
-}: {
-  store: OrdinaryDraftStore;
-  sessionId: string;
-  oldDraft: string;
-  newDraft: string;
-}) {
-  store.applyRemote(sessionId, { old_draft: oldDraft, new_draft: newDraft });
+function RemoteUpdate({ publish }: { publish: () => void }) {
+  publish();
   return null;
 }

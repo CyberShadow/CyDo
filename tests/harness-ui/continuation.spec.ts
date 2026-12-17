@@ -535,7 +535,7 @@ test(
     page.on("websocket", (ws) => {
       ws.on("framesent", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
-        if (frame.type === "message") messageTargets.push(frame.tid);
+        if (frame.type === "seal_draft") messageTargets.push(frame.tid);
       });
       ws.on("framereceived", (event) => {
         try {

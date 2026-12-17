@@ -1640,7 +1640,7 @@ unittest
 	void saveDraft(string draft)
 	{
 		fixture.app.draftSync.setDraft(fixture.socket, WsMessage(type: "set_draft",
-			tid: fixture.tid, content: JSONFragment(toJson(draft))));
+			tid: fixture.tid, base_rev: Nullable!long(task.draftRev), content: JSONFragment(toJson(draft))));
 		assert(task.draft == draft && fixture.app.persistence.loadTasks()[0].draft == draft);
 	}
 
@@ -2630,8 +2630,8 @@ unittest
 
 		void save(string draft, string rawTrigger)
 		{
-			app.handleWsMessage(peer, format!`{"type":"set_draft","tid":%d,"content":%s,"trigger":%s}`(
-				tid, toJson(draft), rawTrigger));
+			app.handleWsMessage(peer, format!`{"type":"set_draft","tid":%d,"base_rev":%d,"content":%s,"trigger":%s}`(
+				tid, app.tasks[tid].draftRev, toJson(draft), rawTrigger));
 			assert(app.persistence.loadTasks()[0].draft == draft);
 		}
 
@@ -2683,6 +2683,7 @@ unittest
 	WsMessage setDraft;
 	setDraft.type = "set_draft";
 	setDraft.tid = fixture.tid;
+	setDraft.base_rev = td.draftRev;
 	setDraft.content = JSONFragment(toJson("first draft"));
 	fixture.app.draftSync.setDraft(draftSender, setDraft);
 	assert(draftSender.sent.length == 1 && draftSender.sent[0] == fixture.socket.sent[0]);
@@ -2690,6 +2691,7 @@ unittest
 	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
 	assert(firstDraft.type == "draft_updated" && firstDraft.tid == fixture.tid
 		&& firstDraft.rev == 1 && firstDraft.text == "first draft");
+	setDraft.base_rev = td.draftRev;
 	setDraft.content = JSONFragment(toJson("recovered draft"));
 	setDraft.correlation_id = "draft-write";
 	fixture.app.draftSync.setDraft(draftSender, setDraft);
@@ -3205,6 +3207,36 @@ unittest
 		}
 	}
 	assert(fixture.session.sendCalls == 0 && !app.tasks[tid].browserSubmissionInFlight);
+}
+
+@("Published Send capability agrees with seal admission during pause and archive transitions")
+unittest
+{
+	auto project = TestDir("seal-admission");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.status = TaskStatus.active;
+	assert(app.currentTaskCapabilities(*task).send);
+
+	auto request = WsMessage(type: "seal_draft", tid: tid,
+		base_rev: Nullable!long(task.draftRev), item_id: "00000000-0000-4000-8000-000000000022",
+		text: "blocked prompt", correlation_id: "seal-admission");
+	foreach (state; ["paused", "archived", "archiving"])
+	{
+		task.paused = state == "paused";
+		task.archived = state == "archived";
+		task.archiving = state == "archiving";
+		auto capabilities = app.currentTaskCapabilities(*task);
+		assert(capabilities.draft && !capabilities.send, state);
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(fixture.socket.sent.length == before + 1, state);
+		assertTaskWriteResult(fixture.socket.sent[before], request, task.paused ? "paused" : "archived");
+		assert(!task.outbox.length && task.draftRev == request.base_rev.get, state);
+	}
 }
 
 @("Virtual tasks refuse Pause and inherit the owner's request guard")
@@ -4523,8 +4555,8 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d,"content":"keep editing"}`(tid));
-	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d}`(tid));
+	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d,"base_rev":0,"content":"keep editing"}`(tid));
+	app.handleWsMessage(fixture.socket, format!`{"type":"set_draft","tid":%d,"base_rev":1}`(tid));
 
 	auto row = app.persistence.loadTasks()[0];
 	assert(row.draftRev == 2 && row.draft == "");

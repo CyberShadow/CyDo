@@ -4,7 +4,6 @@ import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import {
   reduceTaskEvent,
   applyTaskControl,
-  insertOptimisticUserInput,
   reduceUnconfirmedUserMessage,
 } from "./taskFrames";
 import { hasStoredSubmission } from "./storedSubmissions";
@@ -142,15 +141,7 @@ function makeRichState(): TaskState {
       input: { file_path: "/tmp/project/a.txt" },
     },
   };
-  return insertOptimisticUserInput(
-    task,
-    {
-      id: "pending-1",
-      nonce: "nonce-1",
-      content: [{ type: "text", text: "local pending" }],
-    },
-    2,
-  );
+  return task;
 }
 
 describe("history replay reset", () => {
@@ -228,26 +219,12 @@ describe("history replay reset", () => {
     expect(replayed.messages[0]?.blockIds).toHaveLength(3);
   });
 
-  it("preserves optimistic user input while discarding and replaying diagnostics", () => {
+  it("replays a diagnostic once and recovers acknowledged input", () => {
     const before = reduceMessage(
-      insertOptimisticUserInput(
-        {
-          ...makeTaskState(1, true, true),
-          driver: "claude",
-          messages: [
-            {
-              id: "user-1",
-              type: "user",
-              content: [{ type: "text", text: "unreplayed input" }],
-            },
-          ],
-        },
-        {
-          id: "pending-1",
-          nonce: "nonce-1",
-          content: [{ type: "text", text: "optimistic input" }],
-        },
-      ),
+      {
+        ...makeTaskState(1, true, true),
+        driver: "claude",
+      },
       asEvent({
         type: "cydo/task_diagnostic",
         severity: "error",
@@ -270,7 +247,7 @@ describe("history replay reset", () => {
       { ...before, messages: [...before.messages, pending] },
       { type: "task_reload", tid: 1, reason: "history_unavailable" },
     );
-    expect(reloading.messages).toEqual([before.messages[1]]);
+    expect(reloading.messages).toEqual([]);
     const request = {
       ...reloading,
       historyRequests: ["replace" as const],
@@ -287,7 +264,7 @@ describe("history replay reset", () => {
       generation: 1,
     };
     const reset = applyTaskControl(request, start);
-    expect(reset.messages).toEqual([before.messages[1]]);
+    expect(reset.messages).toEqual([]);
     const replayed = applyTaskControl(
       reduceTaskEvent(
         reset,
@@ -467,18 +444,6 @@ describe("history replay reset", () => {
         preReloadDrafts: snapshotUserDrafts(before),
       });
     }
-
-    it("leaves pre-acceptance input out of the reload draft", () => {
-      const before = insertOptimisticUserInput(
-        { ...makeTaskState(1, true, true), driver: "claude" },
-        {
-          id: "pending",
-          nonce: "browser-send",
-          content: [{ type: "text", text: "original input" }],
-        },
-      );
-      expect(snapshotUserDrafts(before)).toBeUndefined();
-    });
 
     it("matches a harness draft by its native submission UUID", () => {
       const pending = {
@@ -765,9 +730,7 @@ describe("history replay reset", () => {
       { ...first, messages: makeRichState().messages },
       header,
     );
-    expect(next.messages).toEqual(
-      makeRichState().messages.filter((message) => message.ackState === 4),
-    );
+    expect(next.messages).toEqual([]);
     expect(next).toMatchObject({
       historyReloadCycle: "awaiting",
       historyLoaded: false,
@@ -805,17 +768,7 @@ describe("history replay reset", () => {
     expect(reset.pendingAskUser).toEqual(before.pendingAskUser);
     expect(reset.pendingPermission).toEqual(before.pendingPermission);
 
-    expect(reset.messages).toEqual([
-      {
-        id: "pending-1",
-        type: "user",
-        content: [{ type: "text", text: "local pending" }],
-        ackState: 4,
-        nonce: "nonce-1",
-        pending: true,
-        isProvisional: true,
-      },
-    ]);
+    expect(reset.messages).toEqual([]);
     expect(reset.replacementEvents.size).toBe(0);
     expect(reset.sessionInfo).toBeNull();
     expect(reset.totalCost).toBeUndefined();
@@ -901,9 +854,7 @@ describe("history replay reset", () => {
       turnWorking: false,
       totalCost: undefined,
     });
-    expect(reset.messages).toEqual(
-      before.messages.filter((row) => row.ackState === 4),
-    );
+    expect(reset.messages).toEqual([]);
     expect(reset.replacementEvents.size).toBe(0);
     expect(reset.blocks.size).toBe(0);
     expect(reset.itemIdMap.size).toBe(0);
@@ -939,7 +890,6 @@ describe("history replay reset", () => {
       model: "codex-max",
     });
     expect(replayed.messages.map((message) => message.subtype)).toEqual([
-      undefined,
       "init",
       "metadata",
     ]);
@@ -1006,16 +956,8 @@ describe("history replay reset", () => {
     ).toHaveLength(1);
   });
 
-  it("keeps local pending user messages until a receipt gives their echo a base", () => {
-    const initial = insertOptimisticUserInput(
-      { ...makeTaskState(1, true, true), msgIdCounter: 1 },
-      {
-        id: "pending-1",
-        nonce: "nonce-1",
-        content: [{ type: "text", text: "local pending" }],
-      },
-    );
-
+  it("reconciles a stored receipt with its replayed echo", () => {
+    const initial = makeTaskState(1, true, true);
     const unrelatedReplay = reduceMessage(
       resetTaskForHistoryReplay(initial, 1),
       asEvent({
@@ -1029,10 +971,6 @@ describe("history replay reset", () => {
       undefined,
       { base: null },
     );
-
-    expect(
-      unrelatedReplay.messages.some((message) => message.nonce === "nonce-1"),
-    ).toBe(true);
 
     const settled = reduceUnconfirmedUserMessage(
       unrelatedReplay,
@@ -1048,9 +986,6 @@ describe("history replay reset", () => {
       1,
       undefined,
       null,
-    );
-    expect(settled.messages.some((message) => message.id === "pending-1")).toBe(
-      false,
     );
     expect(
       settled.messages.filter((message) => message.nonce === "nonce-1"),
@@ -1086,47 +1021,6 @@ describe("history replay reset", () => {
       ),
     ).toHaveLength(1);
   });
-
-  it.each(["codex", "copilot"])(
-    "keeps a held %s row when identical replay has no submission identity",
-    (driver) => {
-      const initial = insertOptimisticUserInput(
-        { ...makeTaskState(1, true, true), driver, msgIdCounter: 1 },
-        {
-          id: "pending-1",
-          nonce: "nonce-1",
-          content: [{ type: "text", text: "local pending" }],
-        },
-      );
-
-      const matchingReplay = reduceMessage(
-        resetTaskForHistoryReplay(initial, 1),
-        asEvent({
-          type: "item/started",
-          item_id: "u-1",
-          item_type: "user_message",
-          content: [{ type: "text", text: "local pending" }],
-          is_replay: true,
-        }),
-        undefined,
-        undefined,
-        { base: null },
-      );
-
-      expect(
-        matchingReplay.messages.filter(
-          (message) => message.nonce === "nonce-1",
-        ),
-      ).toHaveLength(1);
-      expect(
-        matchingReplay.messages.filter((message) =>
-          message.content.some(
-            (block) => block.type === "text" && block.text === "local pending",
-          ),
-        ),
-      ).toHaveLength(2);
-    },
-  );
 });
 
 it("restores context when a suffix replay expands to include its owner", () => {
@@ -1207,7 +1101,7 @@ it("restores context when a suffix replay expands to include its owner", () => {
   ]);
 });
 
-it("snapshots only unconfirmed input outside the outbox when history is unavailable", () => {
+it("snapshots only nonblank unconfirmed input when history is unavailable", () => {
   const user = (
     id: string,
     flags: Partial<DisplayMessage> = {},
@@ -1218,23 +1112,19 @@ it("snapshots only unconfirmed input outside the outbox when history is unavaila
     content: [{ type: "text", text: id }],
     ...flags,
   });
-  const task = insertOptimisticUserInput(
-    {
-      ...makeTaskState(1),
-      driver: "claude",
-      messages: [
-        user("u1"),
-        user("u2"),
-        user("p2", { echoPending: true }),
-        user("blank", {
-          pending: true,
-          content: [{ type: "text", text: " \t\r\n" }],
-        }),
-      ],
-    },
-    { id: "p1", nonce: "send-1", content: user("p1").content },
-    2,
-  );
+  const task: TaskState = {
+    ...makeTaskState(1),
+    driver: "claude",
+    messages: [
+      user("u1"),
+      user("u2"),
+      user("p2", { echoPending: true }),
+      user("blank", {
+        pending: true,
+        content: [{ type: "text", text: " \t\r\n" }],
+      }),
+    ],
+  };
   for (const reason of [
     "exit",
     "history_unavailable",
@@ -1365,14 +1255,7 @@ it.each([
     );
     const expanded = reduceMessage(
       reduceMessage(
-        resetTaskForHistoryReplay(
-          insertOptimisticUserInput(confirmed, {
-            id: "local-1",
-            nonce: "local-1",
-            content: saved.content,
-          }),
-          2,
-        ),
+        resetTaskForHistoryReplay(confirmed, 2),
         { ...retained, is_replay: true },
         0,
         undefined,
@@ -1383,7 +1266,6 @@ it.each([
       undefined,
       { base: null },
     );
-    expect(expanded.messages[0]?.nonce).toBe("local-1");
     const live = {
       ...expanded,
       historyLoaded: true,

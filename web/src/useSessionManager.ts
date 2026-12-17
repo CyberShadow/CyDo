@@ -1,7 +1,18 @@
+import {
+  composerReady,
+  hasDraftText,
+  trimD,
+  makeComposer,
+  normalizeTextareaValue,
+  reduceComposer,
+  type ComposerEvent,
+  type ComposerModel,
+  type PendingSeal,
+  type ServerComposer,
+} from "./composerModel";
 import type { AgentDialogResponseRequest } from "./generated/protocol";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
-import { browserSubmissionMessageId } from "./messageId";
 import { acknowledgePromptDraft } from "./promptControls";
 import {
   canTaskActivateSuggestion,
@@ -64,7 +75,6 @@ import type {
   AgentUsageMessage,
   AgnosticEvent,
   ControlMessage,
-  ContentBlock,
   AskUserQuestionDraft,
   DraftImage,
   DraftUpdatedMessage,
@@ -93,7 +103,6 @@ import { makeTaskState } from "./types";
 import {
   applyAgentUsage,
   applyTaskControl,
-  updatesComposer,
   hasHistoryBoundary,
   assertHistorySync,
   frameOrigin,
@@ -103,18 +112,14 @@ import {
   reduceTaskEventIn,
   reduceUnconfirmedUserMessageIn,
   acknowledgeRecoveredDrafts as acknowledgeTaskRecoveredDrafts,
-  appendRecoveredDraft,
   enqueueHistoryRequest,
   settleHistoryRequestError,
   taskStateFromCreated,
   taskStateFromEntry,
   type HistoryBoundaryEvent,
-  insertOptimisticUserInput,
-  optimisticRowIndex,
 } from "./taskFrames";
 import {
   loadingView,
-  placeOptimisticAfterHistory,
   seedRetainedTask,
   stashInvalidatedBy,
   stashOf,
@@ -123,16 +128,8 @@ import {
 import { deepFreeze } from "./testing/deepFreeze";
 import { WriteBatch } from "./writeBatch";
 import {
-  displayedSendContent,
-  isPendingSend,
-  outbox,
-  type OutboxEntry,
-} from "./outbox";
-import {
-  canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
   submissionIdentities,
-  browserSubmissionNonce,
 } from "./userText";
 import {
   agentPickerReady,
@@ -149,7 +146,7 @@ import {
   isActiveObservation,
   reduceDraft,
   type DraftEffect,
-  type DraftFlushTrigger,
+  DRAFT_SAVE_DELAY_MS,
   type DraftEvent,
   type TaskSettingsError,
   type EditorState,
@@ -173,52 +170,6 @@ import {
   taskPath,
 } from "./routing";
 
-const IMAGE_OUTBOX_WRITE_ERROR =
-  "Could not send: browser storage is full or unavailable. Free storage and send again.";
-
-function buildContentBlocks(text: string, images?: readonly DraftImage[]) {
-  return [
-    ...(text ? [{ type: "text", text }] : []),
-    ...(images ?? []).map(({ id }) => ({ type: "draft_image", id })),
-  ];
-}
-
-function bindDraftRecovery(tid: number, text: string): string | undefined {
-  const recovery = outbox
-    .byTid(tid)
-    .find((entry) => entry.recoveredDraft !== undefined);
-  if (!recovery || recovery.recoveredDraft === text) return recovery?.nonce;
-  const entry = {
-    ...recovery,
-    nonce: crypto.randomUUID(),
-    recoveredDraft: text,
-  };
-  outbox.add(entry);
-  return entry.nonce;
-}
-
-function stageSubmissionRecovery(
-  entry: OutboxEntry,
-  draft: string | undefined,
-) {
-  const attachments = (entry.content as ContentBlock[]).some(
-    (block) => block.type === "image" || block.type === "draft_image",
-  );
-  const recovery: OutboxEntry[] = [];
-  if (attachments) recovery.push({ ...entry, cancelledWithAttachments: true });
-  if (draft !== undefined) {
-    recovery.push({
-      tid: entry.tid,
-      nonce: attachments ? crypto.randomUUID() : entry.nonce,
-      content: [],
-      createdAt: entry.createdAt,
-      recoveredDraft: draft,
-    });
-  }
-  if (recovery.length > 0) outbox.add(...recovery);
-  else outbox.remove(entry.nonce);
-}
-
 function assertNeverDraftEffect(effect: never): never {
   throw new Error(`Unexpected draft effect: ${JSON.stringify(effect)}`);
 }
@@ -229,12 +180,7 @@ export type { AgentInfoEntry, EntryPointInfo } from "./draftReconciler";
 
 export type TypeInfo = import("./generated/protocol").TypeInfoEntry;
 
-export type DraftLifecycle =
-  | "idle"
-  | "creating"
-  | "present"
-  | "deleting"
-  | "submitting";
+export type DraftLifecycle = "idle" | "creating" | "present" | "deleting";
 
 interface DraftViewBase {
   viewKey: string;
@@ -252,7 +198,6 @@ interface DraftViewBase {
   metadataReady: boolean;
   submitReady: boolean;
   composerResetToken: number;
-  waiting?: boolean;
   textLocked?: boolean;
 }
 
@@ -285,10 +230,11 @@ export interface DraftViewSnapshot extends DraftViewBase {
   requestPrompts: () => void;
   editorId: EditorId;
   onTextChange: (text: string) => void;
+  onBlur?: () => void;
   onRemoveAttachment: (id: string) => void;
   onEntryPointChange: (entryPoint: string) => void;
   onAgentChange: (agent: string) => void;
-  onSubmit: (text: string, images: readonly DraftImage[]) => void;
+  onSubmit: (images: readonly DraftImage[]) => void;
 }
 
 export type DraftView = UnresolvedDraftView | DraftViewSnapshot;
@@ -367,6 +313,7 @@ export interface TaskManager {
   tasksLoaded: boolean;
   canActivateSuggestion: (uuid: string, fill: boolean) => boolean;
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
+  recallOutboxItem: (tid: number, id: string) => void;
   interrupt: (uuid: string) => void;
   kill: (uuid: string, scope: KillScope) => void;
   checkConditionWait: (tid: number) => void;
@@ -399,7 +346,6 @@ export interface TaskManager {
   ) => void;
   undoDismiss: (tid: number) => void;
   dismissAttention: (tid: number) => void;
-  acknowledgeRecoveredDrafts: (tid: number, throughSeq: number) => void;
   pendingTitleSaves: ReadonlySet<number>;
   setTaskTitle: (
     tid: number,
@@ -407,7 +353,7 @@ export interface TaskManager {
     onResult: (success: boolean) => void,
   ) => void;
   setArchived: (tid: number, archived: boolean) => void;
-  saveDraft: (tid: number, draft: string, trigger: DraftSaveTrigger) => boolean;
+  saveDraft: (tid: number, trigger: DraftSaveTrigger) => boolean;
   editAskUserDraft: (
     tid: number,
     toolUseId: string,
@@ -491,20 +437,25 @@ interface ControlledDraftOwner {
   readonly lifetime: number;
 }
 
-type DraftUpdatedReceipt =
-  | { readonly kind: "own" }
-  | { readonly kind: "ordinary" }
-  | { readonly kind: "controlled"; readonly owner: ControlledDraftOwner };
-
-function sameControlledDraftOwner(
-  left: ControlledDraftOwner,
-  right: ControlledDraftOwner,
-) {
-  return left.editorId === right.editorId && left.lifetime === right.lifetime;
-}
-
 function mintCompositionId(): CompositionId {
   return `composition:${crypto.randomUUID()}`;
+}
+
+type ComposerStoreEntry = { model: ComposerModel };
+
+const noPendingSeals: readonly PendingSeal[] = [];
+function pendingSeals(model: ComposerModel, previous: readonly PendingSeal[]) {
+  if (model.op?.kind !== "seal") return noPendingSeals;
+  return previous[0] === model.op.item ? previous : [model.op.item];
+}
+
+function serverComposer(task: TaskState): ServerComposer {
+  return {
+    rev: task.draftRev,
+    text: normalizeTextareaValue(task.serverDraft ?? ""),
+    outboxIds: task.outbox.map(({ id }) => id),
+    imageIds: task.serverDraftImages.images.map(({ id }) => id),
+  };
 }
 
 function makeDraftViewSnapshot(
@@ -517,8 +468,10 @@ function makeDraftViewSnapshot(
   manageAllowed: boolean,
   metadataReady: boolean,
   submitReady: boolean,
+  composer: ComposerModel | undefined,
   composerResetToken: number,
   editText: (editorId: EditorId, text: string) => void,
+  flushText: (editorId: EditorId) => void,
   removeAttachment: (editorId: EditorId, id: string) => void,
   dispatch: (event: DraftEvent) => void,
   submit: (editorId: EditorId, images: readonly DraftImage[]) => void,
@@ -529,18 +482,16 @@ function makeDraftViewSnapshot(
 ): DraftViewSnapshot {
   const form =
     editor.desired.kind === "none"
-      ? { text: "", title: "", ...editor.defaults }
+      ? { title: "", ...editor.defaults }
       : editor.desired;
   const lifecycle: DraftLifecycle =
-    editor.desired.kind === "submitting"
-      ? "submitting"
-      : editor.remote.kind === "creating"
-        ? "creating"
-        : editor.remote.kind === "present"
-          ? "present"
-          : editor.remote.kind === "deleting"
-            ? "deleting"
-            : "idle";
+    editor.remote.kind === "creating"
+      ? "creating"
+      : editor.remote.kind === "present"
+        ? "present"
+        : editor.remote.kind === "deleting"
+          ? "deleting"
+          : "idle";
   const disabled = composerDisabled || editor.desired.kind !== "editing";
   const { entryPoint, agent, agentResolving, overrides } = selectionView(
     state,
@@ -576,41 +527,25 @@ function makeDraftViewSnapshot(
     projectName,
     projectPath: editor.project.projectPath,
     remoteTid: draftRemoteTid(editor),
-    text:
-      editor.desired.kind === "editing"
-        ? (editor.desired.send?.text ?? form.text)
-        : form.text,
+    text: composer?.local ?? "",
     entryPoint: entryPoint ?? "",
     agent: agent ?? "",
     agentResolving,
     usesStoppedSelection: !usesDraftSelection(editor.remote),
     lifecycle,
     disabled,
-    waiting:
-      editor.desired.kind === "editing" && editor.desired.send !== undefined,
-    textLocked:
-      disabled ||
-      !textAllowed ||
-      (editor.desired.kind === "editing" && editor.desired.send !== undefined),
+    textLocked: disabled || !textAllowed,
     metadataReady,
     submitReady,
     composerResetToken,
+    onBlur: () => {
+      flushText(editorId);
+    },
     onTextChange: (text) => {
-      if (
-        disabled ||
-        !textAllowed ||
-        (editor.desired.kind === "editing" && editor.desired.send)
-      )
-        return;
-      editText(editorId, text);
+      if (!disabled && textAllowed) editText(editorId, text);
     },
     onRemoveAttachment: (id) => {
-      if (
-        disabled ||
-        (editor.desired.kind === "editing" && editor.desired.send)
-      )
-        return;
-      removeAttachment(editorId, id);
+      if (!disabled) removeAttachment(editorId, id);
     },
     onEntryPointChange: (entryPoint) => {
       if (disabled || !metadataReady) return;
@@ -620,7 +555,7 @@ function makeDraftViewSnapshot(
       if (disabled || !metadataReady) return;
       dispatch({ type: "change-agent", editorId, agent });
     },
-    onSubmit: (_text, images) => {
+    onSubmit: (images) => {
       if (disabled || !submitReady) return;
       submit(editorId, images);
     },
@@ -645,11 +580,6 @@ export function taskObservationFromEntry(
 ): TaskObservation {
   const observation: TaskObservation = { tid: entry.tid };
   if (
-    Object.prototype.hasOwnProperty.call(entry, "draft") &&
-    typeof entry.draft === "string"
-  )
-    observation.text = entry.draft;
-  if (
     Object.prototype.hasOwnProperty.call(entry, "entry_point") &&
     typeof entry.entry_point === "string"
   )
@@ -672,11 +602,12 @@ export function projectDraftTask(
   task: TaskState | undefined,
   tid: number,
   form: ProjectedDraftForm,
+  composerText: string,
 ): TaskState {
   if (!task) throw new Error(`Draft projection requires task ${tid}`);
   const title = hasDraftTitle(form.title)
     ? form.title
-    : projectedTitle(form.text);
+    : projectedTitle(composerText);
   const agentName = form.agent ?? task.agentName;
   if (
     title === task.title &&
@@ -688,7 +619,7 @@ export function projectDraftTask(
 }
 
 function projectedTitle(text: string): string | undefined {
-  return text.trim().split("\n")[0]?.slice(0, 100) || undefined;
+  return trimD(text).split("\n")[0]?.slice(0, 100) || undefined;
 }
 
 const emptyAgents: readonly AgentInfoEntry[] = Object.freeze([]);
@@ -743,8 +674,14 @@ function replayComposerFields(live: TaskState) {
   return {
     ordinaryDraftPresent: live.ordinaryDraftPresent,
     serverDraft: live.serverDraft,
+    serverDraftImages: live.serverDraftImages,
+    composerSendBlocked: live.composerSendBlocked,
+    ending: live.ending,
+    capabilities: live.capabilities,
+    inputState: live.inputState,
     draftRev: live.draftRev,
     outbox: live.outbox,
+    pendingSeals: live.pendingSeals,
     publishedReplay: {
       draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
       suggestionSendAllowed: canTaskActivateSuggestion(live),
@@ -767,7 +704,10 @@ function persistedDraft(task: TaskState):
     task.browseOnly ||
     !task.projectPath ||
     task.status !== "pending" ||
-    task.messages.length !== 0 ||
+    task.firstSubmissionAccepted ||
+    task.outbox.length !== 0 ||
+    task.pendingSeals.length !== 0 ||
+    task.messages.some(({ type }) => type === "user" || type === "assistant") ||
     task.isProcessing ||
     task.alive ||
     !task.entryPoint
@@ -777,7 +717,6 @@ function persistedDraft(task: TaskState):
     workspace: task.workspace,
     projectPath: task.projectPath,
     tid: task.tid,
-    text: task.serverDraft ?? "",
     serverDraftImages: task.serverDraftImages,
     title: task.title ?? "",
     overrides: task.overrides ?? emptyDraftOverrides,
@@ -794,14 +733,10 @@ const subscribeNothing = () => () => {};
 function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
   const operations = useMemo(() => {
-    const publishState = (state: TaskState) => {
-      const ordered = isFullHistoryReplay(state)
-        ? placeOptimisticAfterHistory(state)
+    const publishState = (state: TaskState) =>
+      import.meta.env.DEV || import.meta.env.MODE === "test"
+        ? deepFreeze(state)
         : state;
-      return import.meta.env.DEV || import.meta.env.MODE === "test"
-        ? deepFreeze(ordered)
-        : ordered;
-    };
 
     const stageReplay = (uuid: string, next: TaskState) => {
       if (!isFullHistoryReplay(next) || !store.getTask(uuid))
@@ -827,8 +762,14 @@ function useTaskPublication() {
         if (
           published.ordinaryDraftPresent !== draft.ordinaryDraftPresent ||
           published.serverDraft !== draft.serverDraft ||
+          published.serverDraftImages !== draft.serverDraftImages ||
+          published.composerSendBlocked !== draft.composerSendBlocked ||
+          published.ending !== draft.ending ||
+          published.capabilities !== draft.capabilities ||
+          published.inputState !== draft.inputState ||
           published.draftRev !== draft.draftRev ||
           published.outbox !== draft.outbox ||
+          published.pendingSeals !== draft.pendingSeals ||
           (published.publishedReplay
             ? published.publishedReplay.draftIndicatorPresent
             : ordinaryDraftIndicatorPresent(published)) !==
@@ -972,12 +913,24 @@ export function useTaskManager(
     publishDirtyTasks,
     getPublishedTask,
   } = useTaskPublication();
+  const composers = useRef(new Map<EditorId | number, ComposerStoreEntry>());
+  const disconnectedWelcome = useRef(new Map<string, ComposerStoreEntry>());
+  const composerListeners = useRef(
+    new Map<EditorId | number, Set<() => void>>(),
+  );
+  const ordinaryEdit = useRef<(uuid: string, text: string) => void>(() => {});
   const [ordinaryDraftStore] = useState(() =>
-    createOrdinaryDraftStore((uuid, ordinaryDraftPresent) => {
-      const task = liveStates.get(uuid);
-      if (task && task.ordinaryDraftPresent !== ordinaryDraftPresent)
-        commitTask(uuid, { ...task, ordinaryDraftPresent }, "if-present");
-    }),
+    createOrdinaryDraftStore(
+      (uuid) => {
+        const tid = liveStates.get(uuid)?.tid;
+        return typeof tid === "number"
+          ? composers.current.get(tid)?.model.local
+          : undefined;
+      },
+      (uuid, text) => {
+        ordinaryEdit.current(uuid, text);
+      },
+    ),
   );
   const readInputDraft = useCallback(
     (tid: number) => {
@@ -1256,8 +1209,6 @@ export function useTaskManager(
   const deletedHistoryRequestsRef = useRef(
     new Map<number, { outstanding: number; started: boolean }>(),
   );
-  const outboxReplayedEpochRef = useRef<number | null>(null);
-  const outboxAttemptedNoncesRef = useRef(new Set<string>());
   const tasksListEpochRef = useRef<number | null>(null);
   const tasksListAcceptedTidsRef = useRef(new Set<number>());
   const tasksListPhaseRef = useRef<"awaiting" | "receiving" | "complete">(
@@ -1275,19 +1226,11 @@ export function useTaskManager(
       }
     >(),
   );
-  const saveRuntimeRef = useRef(
-    new Map<
-      number,
-      {
-        editorId: EditorId;
-        formVersion: number;
-        handle: ReturnType<typeof setTimeout>;
-      }
-    >(),
+  const composerTimers = useRef(
+    new Map<EditorId | number, ReturnType<typeof setTimeout>>(),
   );
   const createTokenRef = useRef(0);
   const correlationToEditorRef = useRef(new Map<string, EditorId>());
-  const submissionCorrelationToEditorRef = useRef(new Map<string, EditorId>());
   const controlledOwnerByTidRef = useRef(
     new Map<number, ControlledDraftOwner>(),
   );
@@ -1301,51 +1244,34 @@ export function useTaskManager(
     throw new Error("Draft effect executor is not installed");
   });
 
-  const rebuildDraftIndexes = useCallback(
-    (state: DraftState) => {
-      const previousOwners = controlledOwnerByTidRef.current;
-      const nextOwners = new Map<number, ControlledDraftOwner>();
-      correlationToEditorRef.current.clear();
-      submissionCorrelationToEditorRef.current.clear();
-      tombstoneTidToEditorRef.current.clear();
-      for (const editorId of Object.keys(state.editors) as EditorId[]) {
-        const { remote, desired } = getEditor(state, editorId);
-        if (remote.kind === "creating") {
-          correlationToEditorRef.current.set(remote.correlationId, editorId);
-        }
-        if (desired.kind === "submitting") {
-          const { attempt } = desired;
-          if (attempt.delivery === "atomic-create") {
-            correlationToEditorRef.current.set(attempt.correlationId, editorId);
-          } else {
-            submissionCorrelationToEditorRef.current.set(
-              attempt.messageCorrelationId,
-              editorId,
-            );
-          }
-        }
-        if (remote.kind === "present") {
-          const previous = previousOwners.get(remote.tid);
-          nextOwners.set(
-            remote.tid,
-            previous?.editorId === editorId
-              ? previous
-              : {
-                  editorId,
-                  lifetime: ++nextControlledOwnerLifetimeRef.current,
-                },
-          );
-          const uuid = tidToUuid.get(remote.tid);
-          if (uuid) ordinaryDraftStore.retire(uuid);
-        }
-        if (remote.kind === "deleting") {
-          tombstoneTidToEditorRef.current.set(remote.tid, editorId);
-        }
+  const rebuildDraftIndexes = useCallback((state: DraftState) => {
+    const previousOwners = controlledOwnerByTidRef.current;
+    const nextOwners = new Map<number, ControlledDraftOwner>();
+    correlationToEditorRef.current.clear();
+    tombstoneTidToEditorRef.current.clear();
+    for (const editorId of Object.keys(state.editors) as EditorId[]) {
+      const { remote } = getEditor(state, editorId);
+      if (remote.kind === "creating") {
+        correlationToEditorRef.current.set(remote.correlationId, editorId);
       }
-      controlledOwnerByTidRef.current = nextOwners;
-    },
-    [ordinaryDraftStore],
-  );
+      if (remote.kind === "present") {
+        const previous = previousOwners.get(remote.tid);
+        nextOwners.set(
+          remote.tid,
+          previous?.editorId === editorId
+            ? previous
+            : {
+                editorId,
+                lifetime: ++nextControlledOwnerLifetimeRef.current,
+              },
+        );
+      }
+      if (remote.kind === "deleting") {
+        tombstoneTidToEditorRef.current.set(remote.tid, editorId);
+      }
+    }
+    controlledOwnerByTidRef.current = nextOwners;
+  }, []);
 
   const removeTaskIdentity = useCallback(
     (tid: number) => {
@@ -1403,11 +1329,18 @@ export function useTaskManager(
     (
       tid: number,
       list = findByTid(tid)?.serverDraftImages ?? { images: [], seq: 0 },
-    ) =>
-      draftImageUploads?.view(tid, list, new Set()) ?? {
-        persisted: list.images,
-        pending: [],
-      },
+    ) => {
+      const op = composers.current.get(tid)?.model.op;
+      const hidden = new Set(
+        op?.kind === "seal" ? op.item.images.map(({ id }) => id) : [],
+      );
+      return (
+        draftImageUploads?.view(tid, list, hidden) ?? {
+          persisted: list.images.filter(({ id }) => !hidden.has(id)),
+          pending: [],
+        }
+      );
+    },
     [draftImageUploads],
   );
 
@@ -1468,7 +1401,12 @@ export function useTaskManager(
   const projectDraft = useCallback(
     (tid: number, form: ProjectedDraftForm) => {
       const task = findByTid(tid);
-      const updated = projectDraftTask(task, tid, form);
+      const updated = projectDraftTask(
+        task,
+        tid,
+        form,
+        composers.current.get(tid)?.model.local ?? "",
+      );
       if (updated !== task) commitTask(updated.uuid, updated);
     },
     [commitTask],
@@ -1578,61 +1516,6 @@ export function useTaskManager(
     [expandHistory],
   );
 
-  const flushOutbox = useCallback(
-    (tid: number, inHand?: OutboxEntry) => {
-      const entries = outbox.byTid(tid);
-      const pending = entries.filter(isPendingSend);
-      if (inHand && !entries.some(({ nonce }) => nonce === inHand.nonce))
-        pending.push(inHand);
-      const eligible = pending.filter(
-        (entry) => !outboxAttemptedNoncesRef.current.has(entry.nonce),
-      );
-      if (
-        !eligible.length ||
-        !historyConfigRef.current ||
-        !requestTaskHistory(tid)
-      )
-        return;
-
-      for (const entry of eligible) {
-        if (
-          !connRef.current?.sendMessage(
-            tid,
-            entry.content as ContentBlock[],
-            entry.nonce,
-          )
-        )
-          break;
-        outboxAttemptedNoncesRef.current.add(entry.nonce);
-      }
-    },
-    [requestTaskHistory],
-  );
-
-  const sendMessageAttempt = useCallback(
-    (
-      tid: number,
-      content: ContentBlock[],
-      nonce: string,
-      options?: { attachmentNames?: string[] },
-    ) => {
-      const createdAt = Date.now();
-      const stored = outbox.add({
-        tid,
-        nonce,
-        content,
-        createdAt,
-        ...options,
-      });
-      if (!stored && content.some((block) => block.type === "draft_image")) {
-        return;
-      }
-      flushOutbox(tid, { tid, nonce, content, createdAt, ...options });
-      return { stored };
-    },
-    [flushOutbox],
-  );
-
   const [pendingTitleSaves, setPendingTitleSaves] = useState<
     ReadonlySet<number>
   >(() => new Set());
@@ -1660,13 +1543,12 @@ export function useTaskManager(
     new Map<
       string,
       | { kind: "prompt-draft"; tid: number }
-      | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
       | { kind: "resume"; tid: number }
+      | { kind: "composer" | "recall"; tid: number }
       | {
           kind: "draft";
           editorId: EditorId;
           tid: number;
-          recoveryNonce?: string;
         }
       | {
           kind: "panel-settings";
@@ -1680,30 +1562,171 @@ export function useTaskManager(
         }
     >(),
   );
+  const composerWritePending = useCallback(
+    (tid: number) =>
+      [...writeOwnersRef.current.values()].some(
+        (owner) =>
+          owner.tid === tid &&
+          (owner.kind === "draft" ||
+            owner.kind === "panel-settings" ||
+            owner.kind === "panel-title" ||
+            owner.kind === "recall"),
+      ),
+    [],
+  );
+
+  const composerSendBlocked = useCallback(
+    (tid: number, model = composers.current.get(tid)?.model) =>
+      !composerReady(model) || composerWritePending(tid),
+    [composerWritePending],
+  );
+
+  const publishComposerReadiness = useCallback(
+    (tid: number) => {
+      const task = findByTid(tid);
+      const blocked = composerSendBlocked(tid);
+      if (task && task.composerSendBlocked !== blocked)
+        commitTask(task.uuid, { ...task, composerSendBlocked: blocked });
+    },
+    [commitTask, composerSendBlocked],
+  );
+
+  const dispatchComposer = useCallback(
+    (key: EditorId | number, event: ComposerEvent, publishTask = true) => {
+      const entry = composers.current.get(key)!;
+      const previous = entry.model;
+      const { model, effects, prepended } = reduceComposer(
+        previous,
+        event,
+        crypto.randomUUID(),
+      );
+      entry.model = model;
+      for (const effect of effects) {
+        if (effect.type === "toast")
+          addToastRef.current("error", effect.reason);
+        else {
+          const request = effect.request;
+          if (!connRef.current?.writeComposer(request))
+            throw new Error("Composer request outside its connection epoch");
+          writeOwnersRef.current.set(request.correlation_id!, {
+            kind: "composer",
+            tid: request.tid,
+          });
+        }
+      }
+      if (typeof key === "number" && publishTask) {
+        const task = findByTid(key);
+        if (task) {
+          const pending = pendingSeals(model, task.pendingSeals);
+          const blocked = composerSendBlocked(key, model);
+          const owner = controlledOwnerByTidRef.current.get(key);
+          const editor = owner && draftStore.state.editors[owner.editorId];
+          const controlled =
+            editor?.desired.kind === "editing" &&
+            model.op?.kind !== "seal" &&
+            !task.outbox.length;
+          const title = controlled
+            ? editor.desired.kind === "editing" &&
+              hasDraftTitle(editor.desired.title)
+              ? editor.desired.title
+              : projectedTitle(model.local)
+            : task.title;
+          const ordinaryDraftPresent = !controlled && hasDraftText(model.local);
+          if (
+            task.pendingSeals !== pending ||
+            task.composerSendBlocked !== blocked ||
+            task.title !== title ||
+            !!task.ordinaryDraftPresent !== ordinaryDraftPresent
+          )
+            commitTask(task.uuid, {
+              ...task,
+              pendingSeals: pending,
+              composerSendBlocked: blocked,
+              ordinaryDraftPresent,
+              title,
+            });
+          if (model.local !== previous.local)
+            ordinaryDraftStore.publish(
+              task.uuid,
+              prepended,
+              event.type === "edit",
+            );
+        }
+      }
+      if (model !== previous)
+        for (const listener of composerListeners.current.get(key) ?? [])
+          listener();
+      return model;
+    },
+    [commitTask, composerSendBlocked, draftStore, ordinaryDraftStore],
+  );
+
+  const ensureComposer = useCallback(
+    (key: EditorId | number, task?: TaskState) => {
+      const existing = composers.current.get(key);
+      if (existing) return existing;
+      const tid = typeof key === "number" ? key : undefined;
+      const entry = {
+        model: {
+          ...makeComposer(
+            isCurrentOpenEpoch(openConnectionEpochRef.current),
+            tid,
+          ),
+          local: task?.serverDraft ?? "",
+        },
+      };
+      composers.current.set(key, entry);
+      return entry;
+    },
+    [isCurrentOpenEpoch],
+  );
+
+  const editorKey = useCallback(
+    (editorId: EditorId) => {
+      const { remote } = getEditor(draftStore.state, editorId);
+      return remote.kind === "present" ? remote.tid : editorId;
+    },
+    [draftStore],
+  );
+
+  const editOrdinary = useCallback(
+    (uuid: string, text: string) => {
+      const tid = liveStates.get(uuid)?.tid;
+      if (typeof tid === "number") {
+        ensureComposer(tid, liveStates.get(uuid));
+        dispatchComposer(tid, { type: "edit", text });
+      }
+    },
+    [dispatchComposer, ensureComposer],
+  );
+  ordinaryEdit.current = editOrdinary;
+
+  const recallOutboxItem = useCallback(
+    (tid: number, item_id: string) => {
+      const correlation_id = crypto.randomUUID();
+      if (
+        connRef.current?.recallOutboxItem({
+          type: "recall_outbox_item",
+          tid,
+          item_id,
+          correlation_id,
+        })
+      ) {
+        writeOwnersRef.current.set(correlation_id, { kind: "recall", tid });
+        publishComposerReadiness(tid);
+      }
+    },
+    [publishComposerReadiness],
+  );
   const saveDraft = useCallback(
-    (tid: number, draft: string, trigger: DraftSaveTrigger) => {
-      const recoveryNonce = bindDraftRecovery(tid, draft);
+    (tid: number, trigger: DraftSaveTrigger) => {
       const task = findByTid(tid);
       if (!task?.capabilities?.draft) return false;
-      let sent: boolean | undefined;
-      if (recoveryNonce !== undefined) {
-        const id = crypto.randomUUID();
-        writeOwnersRef.current.set(id, {
-          kind: "recovered-draft",
-          tid,
-          recoveryNonce,
-        });
-        sent = connRef.current?.saveDraft(tid, draft, trigger, id);
-      } else {
-        sent = connRef.current?.saveDraft(tid, draft, trigger);
-      }
-      if (task.status === "pending" && task.messages.length === 0) {
-        const title = draft.trim().split("\n")[0]?.slice(0, 100) || undefined;
-        if (title !== task.title) commitTask(task.uuid, { ...task, title });
-      }
-      return sent ?? false;
+      ensureComposer(tid, task);
+      dispatchComposer(tid, { type: "flush", trigger });
+      return isCurrentOpenEpoch(openConnectionEpochRef.current);
     },
-    [commitTask],
+    [dispatchComposer, ensureComposer, isCurrentOpenEpoch],
   );
 
   const showServerError = useCallback((message: string, tid?: number) => {
@@ -1711,69 +1734,39 @@ export function useTaskManager(
     setServerError({ message, tid });
   }, []);
 
-  const mergeRecoveredDraft = useCallback(
-    (task: TaskState, text: string): string | undefined => {
-      const current =
-        ordinaryDraftStore.read(task.uuid) ?? task.serverDraft ?? "";
-      const draft = text
-        ? current
-          ? `${current}\n\n${text}`
-          : text
-        : undefined;
-      ordinaryDraftStore.ensure(task.uuid, draft ?? current);
-      return draft;
-    },
-    [ordinaryDraftStore],
-  );
-
   const sendRealTask = useCallback(
     (uuid: string, text: string, images?: readonly DraftImage[]) => {
       const task = liveStates.get(uuid);
-      if (!task || task.tid === null) {
+      if (!task || task.tid === null)
         throw new Error(`Cannot send to missing real task ${uuid}`);
-      }
-      const { tid } = task;
-      const content = buildContentBlocks(text, images);
-      const displayContent = displayedSendContent(content);
-      const nonce = crypto.randomUUID();
-      const sent = sendMessageAttempt(tid, content, nonce, {
-        attachmentNames: images?.map(({ name }) => name),
-      });
-      if (!sent) {
-        const draft = mergeRecoveredDraft(task, text);
-        if (draft !== undefined) {
-          ordinaryDraftStore.write(uuid, draft);
-          ordinaryDraftStore.save(uuid, (text) =>
-            saveDraft(tid, text, "recovery"),
-          );
-        }
-        showServerError(IMAGE_OUTBOX_WRITE_ERROR, tid);
+      if (
+        !isCurrentOpenEpoch(openConnectionEpochRef.current) ||
+        !task.capabilities?.send ||
+        task.ending ||
+        composerSendBlocked(task.tid)
+      )
         return false;
-      }
-      const current = liveStates.get(uuid)!;
-      const updated = insertOptimisticUserInput(
-        {
-          ...current,
-          isProcessing: true,
-          suggestionTraceId: undefined,
-        },
-        {
-          id: browserSubmissionMessageId(nonce),
-          nonce,
-          content: displayContent,
-          outboxWriteFailed: !sent.stored,
-        },
-      );
-      commitTask(uuid, updated);
+      const attachments = taskAttachmentView(task.tid);
+      if (attachments.pending.length) return false;
+      const settled = images ?? [];
+      if (!hasDraftText(text) && !settled.length) return false;
+      dispatchComposer(task.tid, {
+        type: "press",
+        item: { id: crypto.randomUUID(), text: trimD(text), images: settled },
+      });
+      const current = liveStates.get(task.uuid)!;
+      if (current.suggestionTraceId !== undefined)
+        commitTask(task.uuid, { ...current, suggestionTraceId: undefined });
+      requestTaskHistory(task.tid);
       return true;
     },
     [
-      sendMessageAttempt,
-      mergeRecoveredDraft,
-      ordinaryDraftStore,
-      saveDraft,
-      showServerError,
       commitTask,
+      composerSendBlocked,
+      dispatchComposer,
+      isCurrentOpenEpoch,
+      requestTaskHistory,
+      taskAttachmentView,
     ],
   );
 
@@ -1831,82 +1824,18 @@ export function useTaskManager(
               editor.project.workspace,
               editor.project.projectPath,
               effect.entryPoint,
-              effect.content
-                ? buildContentBlocks(effect.content.text, effect.content.images)
-                : undefined,
+              "",
               effect.agent,
               effect.correlationId,
             );
             break;
           }
 
-          case "ensure-draft-save": {
-            const existing = saveRuntimeRef.current.get(effect.tid);
-            if (
-              existing &&
-              existing.editorId === effect.editorId &&
-              existing.formVersion === effect.formVersion
-            )
-              break;
-            if (existing) clearTimeout(existing.handle);
-            const handle = setTimeout(() => {
-              const current = saveRuntimeRef.current.get(effect.tid);
-              if (
-                !current ||
-                current.editorId !== effect.editorId ||
-                current.formVersion !== effect.formVersion ||
-                current.handle !== handle
-              )
-                return;
-              saveRuntimeRef.current.delete(effect.tid);
-              const result = applyDraftEvent({
-                type: "save-timer-due",
-                editorId: effect.editorId,
-                tid: effect.tid,
-                formVersion: effect.formVersion,
-              });
-              executeDraftEffectsRef.current(result.effects);
-            }, effect.delayMs);
-            saveRuntimeRef.current.set(effect.tid, {
-              editorId: effect.editorId,
-              formVersion: effect.formVersion,
-              handle,
-            });
-            break;
-          }
-
-          case "cancel-draft-save": {
-            const existing = saveRuntimeRef.current.get(effect.tid);
-            if (
-              existing &&
-              existing.editorId === effect.editorId &&
-              existing.formVersion === effect.formVersion
-            ) {
-              clearTimeout(existing.handle);
-              saveRuntimeRef.current.delete(effect.tid);
-            }
-            break;
-          }
-
           case "write-field": {
-            const { tid, field, value, id, editorId } = effect;
-            const recoveryNonce =
-              field === "text" ? bindDraftRecovery(tid, value) : undefined;
-            writeOwnersRef.current.set(id, {
-              kind: "draft",
-              editorId,
-              tid,
-              recoveryNonce,
-            });
-            const conn = connRef.current;
-            switch (field) {
-              case "text":
-                conn?.saveDraft(tid, value, effect.trigger, id);
-                break;
-              case "title":
-                conn?.setTaskTitle(tid, value, id);
-                break;
-            }
+            const { tid, value, id, editorId } = effect;
+            writeOwnersRef.current.set(id, { kind: "draft", editorId, tid });
+            publishComposerReadiness(tid);
+            connRef.current?.setTaskTitle(tid, value, id);
             break;
           }
           case "write-selection": {
@@ -1920,6 +1849,7 @@ export function useTaskManager(
               stoppedField,
             } = effect;
             writeOwnersRef.current.set(id, { kind: "draft", editorId, tid });
+            publishComposerReadiness(tid);
             const conn = connRef.current;
             switch (stoppedField) {
               case "agent":
@@ -1943,7 +1873,9 @@ export function useTaskManager(
             break;
 
           case "clear-task-draft": {
-            saveDraft(effect.tid, "", "controlled_clear");
+            ensureComposer(effect.tid, findByTid(effect.tid));
+            dispatchComposer(effect.tid, { type: "edit", text: "" });
+            saveDraft(effect.tid, "controlled_clear");
             const list = findByTid(effect.tid)?.serverDraftImages;
             if (list) {
               for (const { id } of taskAttachmentView(effect.tid, list)
@@ -1953,50 +1885,17 @@ export function useTaskManager(
             break;
           }
 
-          case "restore-started-draft": {
-            const task = findByTid(effect.tid);
-            if (task) {
-              ordinaryDraftStore.ensure(task.uuid, effect.text);
-              ordinaryDraftStore.write(task.uuid, effect.text);
-              ordinaryDraftStore.save(task.uuid, (draft) =>
-                saveDraft(effect.tid, draft, "restore_started_draft"),
-              );
-            }
-            break;
-          }
-
           case "project-draft":
             projectDraft(effect.tid, effect.form);
             break;
 
           case "delete-task": {
+            composers.current.delete(effect.tid);
             const uuid = tidToUuid.get(effect.tid);
             if (uuid !== undefined) unpublishTask(uuid);
             const editor = getEditor(draftStore.state, effect.editorId);
             returnFromDeletedDraft(editor.project, effect.tid);
             connRef.current?.deleteTask(effect.tid);
-            break;
-          }
-
-          case "send-first-message": {
-            requestTaskHistory(effect.tid);
-            const { text, images } = effect.content;
-            const sent = sendMessageAttempt(
-              effect.tid,
-              buildContentBlocks(text, images),
-              effect.messageCorrelationId,
-              { attachmentNames: images.map(({ name }) => name) },
-            );
-            if (!sent) {
-              executeDraftEffectsRef.current(
-                applyDraftEvent({
-                  type: "submission-rejected",
-                  editorId: effect.editorId,
-                  tid: effect.tid,
-                  reason: IMAGE_OUTBOX_WRITE_ERROR,
-                }).effects,
-              );
-            }
             break;
           }
 
@@ -2007,15 +1906,16 @@ export function useTaskManager(
     },
     [
       applyDraftEvent,
+      dispatchComposer,
+      ensureComposer,
       draftImageUploads,
       taskAttachmentView,
       draftStore,
       returnFromDeletedDraft,
-      ordinaryDraftStore,
       projectDraft,
+      publishComposerReadiness,
       saveDraft,
       showServerError,
-      sendMessageAttempt,
       unpublishTask,
     ],
   );
@@ -2030,6 +1930,7 @@ export function useTaskManager(
       relationType: string | undefined,
       agentName: string,
       capabilities: TaskCreatedMessage["capabilities"],
+      composerText: string,
       desired: Exclude<
         ReturnType<typeof getEditor>["desired"],
         { kind: "none" }
@@ -2037,18 +1938,15 @@ export function useTaskManager(
     ) => {
       if (desired.entryPoint === null)
         throw new Error("Created draft requires an entry point");
-      const submitting = desired.kind === "submitting";
-      const title = submitting
-        ? undefined
-        : hasDraftTitle(desired.title)
-          ? desired.title
-          : projectedTitle(desired.text);
+      const title = hasDraftTitle(desired.title)
+        ? desired.title
+        : projectedTitle(composerText);
       const base = makeTaskState(
         tid,
         false,
         false,
         title,
-        submitting,
+        false,
         workspace,
         projectPath,
         parentTid,
@@ -2069,7 +1967,7 @@ export function useTaskManager(
         ...base,
         agentName,
         capabilities,
-        everLoaded: submitting,
+        composerSendBlocked: true,
       };
       bindTaskUuid(tid, task.uuid);
       commitTask(task.uuid, task);
@@ -2110,20 +2008,12 @@ export function useTaskManager(
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
-      const submittingEditorId = nonce
-        ? (submissionCorrelationToEditorRef.current.get(nonce) ??
-          correlationToEditorRef.current.get(nonce))
-        : undefined;
       const effects = editorId
-        ? applyDraftEvent(
-            editorId === submittingEditorId
-              ? { type: "submission-accepted", editorId, tid }
-              : {
-                  type: "task-observed",
-                  editorId,
-                  observation: { tid, hasMessages: true },
-                },
-          ).effects
+        ? applyDraftEvent({
+            type: "task-observed",
+            editorId,
+            observation: { tid, hasMessages: true },
+          }).effects
         : [];
       const uuid = tidToUuid.get(tid);
       if (!uuid) {
@@ -2218,64 +2108,65 @@ export function useTaskManager(
             unsendRequestsRef.current.delete(msg.correlation_id);
         }
       }
-      if (recoveredDraft !== undefined) {
-        // An image-only confirmation can arrive after its bubble is gone.
-        const next =
-          recoveredDraft.trim() === ""
-            ? { ...updated }
-            : appendRecoveredDraft(updated, recoveredDraft);
-        if (!stagesHistoryReplay(updated)) commitTask(uuid, next);
-        else markDirty(dirty, uuid, next);
-      } else markDirty(dirty, uuid, updated);
+      markDirty(dirty, uuid, updated);
+      if (recoveredDraft !== undefined)
+        dispatchComposer(tid, { type: "prepend", text: recoveredDraft });
       executeDraftEffectsRef.current(effects);
     },
-    [observeTaskMessage, commitTask],
+    [observeTaskMessage, dispatchComposer],
   );
 
   const handleDraftUpdatedMessage = useCallback(
-    (msg: DraftUpdatedMessage, receipt: DraftUpdatedReceipt) => {
-      const { tid, text } = msg;
-      const task = findByTid(tid);
-      if (!task) return;
+    (msg: DraftUpdatedMessage) => {
+      const task = findByTid(msg.tid);
+      if (!task || tombstoneTidToEditorRef.current.has(msg.tid)) return;
+      const previous = composers.current.get(msg.tid)?.model;
       const updated = applyTaskControl(task, msg);
-      liveStates.set(task.uuid, updated);
-
-      let result: ReturnType<typeof applyDraftEvent> | undefined;
-      if (
-        updatesComposer(msg) &&
-        !tombstoneTidToEditorRef.current.has(tid) &&
-        receipt.kind !== "own"
-      ) {
-        const owner = controlledOwnerByTidRef.current.get(tid);
-        if (
-          owner &&
-          (receipt.kind === "ordinary" ||
-            sameControlledDraftOwner(owner, receipt.owner))
-        ) {
-          result = applyDraftEvent({
-            type: "task-observed",
-            editorId: owner.editorId,
-            observation: { tid, text },
-          });
-        } else if (receipt.kind === "ordinary") {
-          ordinaryDraftStore.applyRemote(task.uuid, {
-            old_draft: task.serverDraft ?? "",
-            new_draft: text,
-          });
-        }
-      }
-
-      commitTask(
-        task.uuid,
-        {
-          ...updated,
-          ordinaryDraftPresent: ordinaryDraftStore.presence(task.uuid),
-        },
-        "if-present",
+      // The draft frame can carry the composer image list as well as a receipt.
+      const model = dispatchComposer(
+        msg.tid,
+        { type: "frame", frame: msg },
+        false,
       );
-      if (result) executeDraftEffects(result.effects);
+      const controlled =
+        controlledOwnerByTidRef.current.has(msg.tid) &&
+        !updated.outbox.length &&
+        model.op?.kind !== "seal";
+      const editorId = controlledOwnerByTidRef.current.get(msg.tid)?.editorId;
+      const editor = editorId ? draftStore.state.editors[editorId] : undefined;
+      const title =
+        controlled &&
+        editor?.desired.kind === "editing" &&
+        !hasDraftTitle(editor.desired.title)
+          ? projectedTitle(model.local)
+          : updated.title;
+      commitTask(task.uuid, {
+        ...updated,
+        title,
+        pendingSeals: pendingSeals(model, task.pendingSeals),
+        composerSendBlocked: composerSendBlocked(msg.tid, model),
+        ordinaryDraftPresent: !controlled && hasDraftText(model.local),
+      });
+      if (model.local !== previous?.local)
+        ordinaryDraftStore.publish(
+          task.uuid,
+          msg.op === "return" || msg.op === "recall",
+          false,
+        );
+      if (
+        msg.op === "return" &&
+        msg.reason &&
+        getActiveTaskId() === String(msg.tid)
+      )
+        addToastRef.current("error", msg.reason);
     },
-    [applyDraftEvent, executeDraftEffects, ordinaryDraftStore, commitTask],
+    [
+      commitTask,
+      composerSendBlocked,
+      dispatchComposer,
+      draftStore,
+      ordinaryDraftStore,
+    ],
   );
 
   const [taskPrompts, setTaskPrompts] = useState<
@@ -2323,7 +2214,9 @@ export function useTaskManager(
       const existing = findByTid(entry.tid);
       const observation = taskObservationFromEntry(
         entry,
-        (existing?.messages.length ?? 0) > 0,
+        (existing?.messages.length ?? 0) > 0 &&
+          (entry.status !== "pending" ||
+            entry.first_submission_accepted === true),
       );
       const tombstoneEditorId = tombstoneTidToEditorRef.current.get(entry.tid);
       const effects: DraftEffect[] = [];
@@ -2387,9 +2280,17 @@ export function useTaskManager(
           });
       }
       bindTaskUuid(entry.tid, updated.uuid);
+      const entryModel = ensureComposer(entry.tid, updated);
+      const base = serverComposer(updated);
+      const model = dispatchComposer(
+        entry.tid,
+        entryModel.model.connected
+          ? { type: "entry", entry: base }
+          : { type: "recover", snapshot: base },
+        false,
+      );
       const owner = controlledOwnerByTidRef.current.get(entry.tid);
       if (owner) {
-        ordinaryDraftStore.retire(updated.uuid, false);
         effects.push(
           ...applyDraftEvent({
             type: "task-observed",
@@ -2400,7 +2301,11 @@ export function useTaskManager(
       }
       const seeded = {
         ...(stash ? seedRetainedTask(updated, stash) : updated),
-        ordinaryDraftPresent: ordinaryDraftStore.presence(updated.uuid),
+        pendingSeals: pendingSeals(model, updated.pendingSeals),
+        composerSendBlocked: composerSendBlocked(entry.tid, model),
+        ordinaryDraftPresent:
+          !controlledOwnerByTidRef.current.has(entry.tid) &&
+          hasDraftText(model.local),
       };
       return {
         updated: stash ? (ensureHistory(seeded, "") ?? seeded) : seeded,
@@ -2411,78 +2316,13 @@ export function useTaskManager(
       applyDraftEvent,
       bindTaskUuid,
       ensureHistory,
-      ordinaryDraftStore,
+      composerSendBlocked,
+      ensureComposer,
+      dispatchComposer,
       releaseTombstonedActivity,
       invalidateTaskPrompts,
       updateTaskSettings,
     ],
-  );
-
-  const recoverSubmission = useCallback(
-    (
-      editorId: EditorId,
-      tid?: number,
-      receipt?: Extract<ControlMessage, { type: "cydo/submission_rejected" }>,
-      reason?: string,
-    ) => {
-      const { desired, remote, observed } = getEditor(
-        draftStore.state,
-        editorId,
-      );
-      if (desired.kind !== "submitting") {
-        if (remote.kind === "creating" && tid === undefined)
-          executeDraftEffects(
-            applyDraftEvent({
-              type: "submission-rejected",
-              editorId,
-              reason,
-              errorField: receipt?.error_field,
-            }).effects,
-          );
-        return false;
-      }
-      const boundTid = remote.kind === "present" ? remote.tid : undefined;
-      if (tid !== boundTid)
-        throw new Error("Submission rejection has the wrong task ID");
-      const { attempt } = desired;
-      if (remote.kind === "present") {
-        const nonce =
-          attempt.delivery === "atomic-create"
-            ? attempt.correlationId
-            : attempt.messageCorrelationId;
-        const existing = outbox
-          .byTid(remote.tid)
-          .find((entry) => entry.nonce === nonce && isPendingSend(entry));
-        if (receipt?.kind === "task_unavailable") {
-          if (existing) outbox.remove(nonce);
-        } else {
-          const draft =
-            observed.text !== desired.text ? desired.text : undefined;
-          if (existing || desired.images.length > 0 || draft !== undefined) {
-            stageSubmissionRecovery(
-              existing ?? {
-                tid: remote.tid,
-                nonce,
-                content: buildContentBlocks(desired.text, desired.images),
-                createdAt: Date.now(),
-              },
-              draft,
-            );
-          }
-        }
-      }
-      executeDraftEffects(
-        applyDraftEvent({
-          type: "submission-rejected",
-          editorId,
-          tid,
-          reason,
-          errorField: receipt?.error_field,
-        }).effects,
-      );
-      return desired;
-    },
-    [applyDraftEvent, draftStore, executeDraftEffects],
   );
 
   const handleControlMessage = useCallback(
@@ -2528,12 +2368,6 @@ export function useTaskManager(
           if (!owner || owner.tid !== msg.tid)
             throw new Error(`Unknown task write result: ${msg.correlation_id}`);
           writeOwnersRef.current.delete(msg.correlation_id);
-          if (
-            msg.error === undefined &&
-            "recoveryNonce" in owner &&
-            owner.recoveryNonce !== undefined
-          )
-            outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
           switch (owner.kind) {
             case "prompt-draft": {
               const task = findByTid(msg.tid);
@@ -2547,12 +2381,37 @@ export function useTaskManager(
               }
               break;
             }
+            case "composer": {
+              if (
+                msg.error === undefined ||
+                tombstoneTidToEditorRef.current.has(msg.tid)
+              )
+                break;
+              const task = findByTid(msg.tid);
+              if (!task) break;
+              dispatchComposer(msg.tid, {
+                type: "refused",
+                correlation: msg.correlation_id,
+                error: msg.error,
+              });
+              break;
+            }
+            case "recall":
+              if (msg.error !== undefined)
+                addToastRef.current(
+                  "info",
+                  msg.error === "already_sent"
+                    ? "The message was already sent."
+                    : msg.error === "already_returned"
+                      ? "The message was already returned to the composer."
+                      : msg.error,
+                );
+              publishComposerReadiness(owner.tid);
+              break;
             case "resume":
               if (msg.error !== undefined) showServerError(msg.error, msg.tid);
               break;
-            case "recovered-draft":
-              break;
-            case "draft":
+            case "draft": {
               if (draftStore.state.editors[owner.editorId])
                 executeDraftEffects(
                   applyDraftEvent({
@@ -2564,7 +2423,9 @@ export function useTaskManager(
                     notice: msg.notice,
                   }).effects,
                 );
+              publishComposerReadiness(owner.tid);
               break;
+            }
             case "panel-settings": {
               const settings = taskSettingsRef.current.get(owner.tid)!;
               updateTaskSettings(owner.tid, {
@@ -2585,6 +2446,7 @@ export function useTaskManager(
                           msg.error_field,
                         ),
               });
+              publishComposerReadiness(owner.tid);
               break;
             }
             case "panel-title":
@@ -2595,6 +2457,7 @@ export function useTaskManager(
               });
               owner.onResult(msg.error === undefined);
               if (msg.error !== undefined) showServerError(msg.error, msg.tid);
+              publishComposerReadiness(owner.tid);
               break;
           }
           break;
@@ -2713,17 +2576,27 @@ export function useTaskManager(
                 relationType,
                 msg.agent_name,
                 msg.capabilities,
+                composers.current.get(editorId)?.model.local ?? "",
                 desired,
               );
             }
-            if (
-              desired.kind === "submitting" &&
-              desired.attempt.delivery === "atomic-create"
-            ) {
-              const task = findByTid(tid)!;
-              commitTask(task.uuid, enqueueHistoryRequest(task, "replace"));
+            const unbound = composers.current.get(editorId);
+            if (unbound && desired.kind !== "none") {
+              composers.current.set(tid, unbound);
+            } else if (desired.kind !== "none") {
+              ensureComposer(tid);
             }
             executeDraftEffects(result.effects);
+            if (composers.current.has(tid))
+              dispatchComposer(tid, {
+                type: "bind",
+                tid,
+              });
+            if (unbound) {
+              composers.current.delete(editorId);
+              clearTimeout(composerTimers.current.get(editorId));
+              composerTimers.current.delete(editorId);
+            }
             if (desired.kind !== "none" && attachedProjectName) {
               navigate(
                 { workspace, project: attachedProjectName, tid: String(tid) },
@@ -2737,7 +2610,7 @@ export function useTaskManager(
           // without a matching draft — e.g. from another code path).
           const t = taskStateFromCreated(msg);
           bindTaskUuid(tid, t.uuid);
-          commitTask(t.uuid, t);
+          commitTask(t.uuid, { ...t, composerSendBlocked: true });
           break;
         }
         case "tasks_list": {
@@ -2831,23 +2704,12 @@ export function useTaskManager(
           break;
         }
         case "task_updated": {
-          const { tid, status, error } = msg.task;
-          const previousStatus = findByTid(tid)?.status;
           const result = applyTaskSnapshotEntry(msg.task);
           if (!result) break;
           const { updated, effects } = result;
           commitTask(updated.uuid, updated);
           executeDraftEffects(effects);
-          const owner = controlledOwnerByTidRef.current.get(tid);
-          if (!owner) break;
-          const { desired } = getEditor(draftStore.state, owner.editorId);
-          if (
-            desired.kind === "submitting" &&
-            status === "failed" &&
-            previousStatus !== "failed"
-          ) {
-            recoverSubmission(owner.editorId, tid, undefined, error);
-          }
+          if (updated.pendingSeals.length) requestTaskHistory(updated.tid!);
           break;
         }
         case "cydo/submission_duplicate": {
@@ -2858,109 +2720,21 @@ export function useTaskManager(
           break;
         }
         case "cydo/submission_rejected": {
-          // Only the live submission receipt recovers a draft. History
-          // diagnostics are display events and never settle the outbox.
-          const { correlation_id, tid, kind, reason, attachment } = msg;
-          const task = tid === undefined ? undefined : findByTid(tid);
-          const updated = task && applyTaskControl(task, msg);
-          if (task && updated && updated !== task)
-            commitTask(task.uuid, updated);
-          const attachmentError = (name?: string) =>
-            `Could not send ${
-              attachment === undefined
-                ? "images"
-                : (name ?? `image ${attachment + 1}`)
-            }: ${reason}`;
-          const editorId =
-            submissionCorrelationToEditorRef.current.get(correlation_id) ??
-            correlationToEditorRef.current.get(correlation_id);
-          if (editorId) {
-            const { desired } = getEditor(draftStore.state, editorId);
-            const images =
-              desired.kind === "submitting" ? desired.images : undefined;
-            const display =
-              kind === "attachment_rejected"
-                ? attachmentError(
-                    attachment === undefined
-                      ? undefined
-                      : images?.[attachment]?.name,
-                  )
-                : reason;
-            const recovered = recoverSubmission(
-              editorId,
-              tid,
-              msg,
-              kind === "native_undo_refused" || kind === "session_ended"
-                ? undefined
-                : display,
+          const editorId = correlationToEditorRef.current.get(
+            msg.correlation_id,
+          );
+          if (editorId !== undefined) {
+            const model = composers.current.get(editorId)?.model;
+            executeDraftEffects(
+              applyDraftEvent({
+                type: "create-rejected",
+                editorId,
+                reason: msg.reason,
+                errorField: msg.error_field,
+                hasText: model && hasDraftText(model.local),
+              }).effects,
             );
-            if (recovered && kind === "session_ended")
-              addToastRef.current("error", reason);
-            break;
           }
-          if (tid === undefined) break;
-          const entry = outbox
-            .byTid(tid)
-            .find(
-              (entry) => entry.nonce === correlation_id && isPendingSend(entry),
-            );
-          if (!entry) {
-            const optimistic =
-              task?.messages[optimisticRowIndex(task, correlation_id)];
-            if (!optimistic) break;
-            if (
-              optimistic.outboxWriteFailed &&
-              updated &&
-              kind !== "task_unavailable"
-            ) {
-              const text = canonicalUserTextFromDisplayMessage(optimistic);
-              if (text.trim())
-                commitTask(updated.uuid, appendRecoveredDraft(updated, text));
-            }
-          } else if (task && kind !== "task_unavailable") {
-            const text = canonicalUserTextFromContentAndMeta(
-              entry.content as ContentBlock[],
-            );
-            const draft = mergeRecoveredDraft(task, text);
-            stageSubmissionRecovery(entry, draft);
-            if (draft !== undefined) {
-              ordinaryDraftStore.write(task.uuid, draft);
-              ordinaryDraftStore.save(task.uuid, (text) =>
-                saveDraft(tid, text, "recovery"),
-              );
-            }
-          } else {
-            outbox.remove(correlation_id);
-          }
-          if (!task) break;
-          if (kind === "session_ended") {
-            addToastRef.current("error", reason);
-            break;
-          }
-          if (kind === "attachment_rejected") {
-            showServerError(
-              attachmentError(
-                attachment === undefined
-                  ? undefined
-                  : entry?.attachmentNames?.[attachment],
-              ),
-              tid,
-            );
-            break;
-          }
-          const hasDiagnostic =
-            task.messages.some(
-              (message) =>
-                message.diagnostic?.subject === "Failed to submit message" &&
-                canonicalUserTextFromDisplayMessage(message) === reason,
-            ) ||
-            [...task.blocks.values()].some(
-              (block) =>
-                block.type === "diagnostic" &&
-                block.subject === "Failed to submit message" &&
-                block.text === reason,
-            );
-          if (!hasDiagnostic) showServerError(reason, tid);
           break;
         }
         case "focus_hint": {
@@ -2996,10 +2770,7 @@ export function useTaskManager(
           // Re-request history if this is the active task — the useEffect
           // won't re-fire because activeTaskId hasn't changed.
           let final = reset;
-          if (
-            String(tid) === getActiveTaskId() ||
-            outbox.byTid(tid).some(isPendingSend)
-          ) {
+          if (String(tid) === getActiveTaskId()) {
             const workspace =
               t.status === "importable"
                 ? (readBrowserRoute().workspace ?? "")
@@ -3008,7 +2779,6 @@ export function useTaskManager(
           }
 
           commitTask(t.uuid, final, "if-present");
-          if (final !== reset) flushOutbox(tid);
           break;
         }
         case "task_history_resume":
@@ -3029,7 +2799,18 @@ export function useTaskManager(
           if (!t0) break;
 
           const t = applyTaskControl(t0, msg);
-          commitTask(t0.uuid, t, "if-present");
+          const through = t.recoveredDrafts.at(-1)?.seq;
+          if (through === undefined) {
+            commitTask(t0.uuid, t, "if-present");
+          } else {
+            commitTask(
+              t0.uuid,
+              acknowledgeTaskRecoveredDrafts(t, through),
+              "if-present",
+            );
+            for (const { text } of t.recoveredDrafts)
+              dispatchComposer(tid, { type: "prepend", text });
+          }
           break;
         }
         case "task_prompts":
@@ -3081,13 +2862,7 @@ export function useTaskManager(
             ? applyDraftEvent({ type: "task-deleted", editorId, tid })
             : null;
           draftImageUploads?.forgetTask(tid);
-          if (
-            tasksListPhaseRef.current !== "receiving" ||
-            task ||
-            editorId ||
-            outbox.hasTask(tid)
-          )
-            outbox.removeForTask(tid);
+          composers.current.delete(tid);
           if (taskSettingsRef.current.has(tid))
             updateTaskSettings(tid, undefined);
           removeTaskIdentity(tid);
@@ -3144,7 +2919,16 @@ export function useTaskManager(
           }
           break;
         }
-        case "draft_images_updated":
+        case "draft_images_updated": {
+          const task = findByTid(msg.tid);
+          if (!task) break;
+          commitTask(task.uuid, applyTaskControl(task, msg), "if-present");
+          dispatchComposer(msg.tid, {
+            type: "images",
+            ids: msg.draft_images.images.map(({ id }) => id),
+          });
+          break;
+        }
         case "agent_dialog":
         case "ask_user_question":
         case "ask_user_draft_updated":
@@ -3258,6 +3042,10 @@ export function useTaskManager(
       returnFromDeletedDraft,
       taskRoute,
       executeDraftEffects,
+      ensureComposer,
+      dispatchComposer,
+      publishComposerReadiness,
+      requestTaskHistory,
       materializeDraftTask,
       draftStore,
       removeTaskIdentity,
@@ -3267,9 +3055,6 @@ export function useTaskManager(
       applyTaskSnapshotEntry,
       ensureHistory,
       requestHistory,
-      flushOutbox,
-      recoverSubmission,
-      mergeRecoveredDraft,
       ordinaryDraftStore,
       saveDraft,
       showServerError,
@@ -3281,6 +3066,12 @@ export function useTaskManager(
 
   useEffect(() => {
     const localBuildId = readLocalBuildId();
+    const legacyOutboxKey = "cydo.outbox.v1";
+    if (localStorage.getItem(legacyOutboxKey) !== null) {
+      console.warn("Discarding the legacy browser message queue.");
+      localStorage.removeItem(legacyOutboxKey);
+      localStorage.removeItem("cydo.outbox.accepted-draft-images.v1");
+    }
     const conn = new Connection(localBuildId);
     connRef.current = conn;
 
@@ -3310,7 +3101,6 @@ export function useTaskManager(
       | {
           kind: "draftUpdated";
           msg: DraftUpdatedMessage;
-          receipt: DraftUpdatedReceipt;
         }
       | {
           kind: "control";
@@ -3335,8 +3125,7 @@ export function useTaskManager(
         if (!isCurrentOpenEpoch(item.epoch)) continue;
         if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
           continue;
-        if (item.kind === "draftUpdated")
-          handleDraftUpdatedMessage(item.msg, item.receipt);
+        if (item.kind === "draftUpdated") handleDraftUpdatedMessage(item.msg);
         else if (item.kind === "control") {
           const { msg } = item;
           handleControlMessage(dirty, msg);
@@ -3425,29 +3214,23 @@ export function useTaskManager(
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    const flushPendingDraftSaves = (trigger: DraftFlushTrigger) => {
-      for (const runtime of saveRuntimeRef.current.values()) {
-        const result = applyDraftEvent({
-          type: "flush",
-          editorId: runtime.editorId,
-          trigger,
-        });
-        executeDraftEffects(result.effects);
+    const flushPendingDraftSaves = (trigger: DraftSaveTrigger) => {
+      for (const key of composers.current.keys()) {
+        if (composerTimers.current.has(key) || typeof key !== "number")
+          dispatchComposer(key, { type: "flush", trigger });
       }
     };
     const onPageHide = () => {
       flushPendingDraftSaves("controlled_pagehide");
     };
-    if (typeof window !== "undefined")
-      window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pagehide", onPageHide);
 
     const cancelDraftTimers = () => {
       for (const runtime of createRuntimeRef.current.values())
         clearTimeout(runtime.handle);
-      for (const runtime of saveRuntimeRef.current.values())
-        clearTimeout(runtime.handle);
+      for (const timer of composerTimers.current.values()) clearTimeout(timer);
       createRuntimeRef.current.clear();
-      saveRuntimeRef.current.clear();
+      composerTimers.current.clear();
     };
 
     conn.onSessionEnded = () => {
@@ -3506,6 +3289,17 @@ export function useTaskManager(
         setTaskSettings(taskSettingsRef.current);
         setWorkspacesReceived(false);
         historyConfigRef.current = undefined;
+        for (const [projectKey, editorId] of Object.entries(
+          draftStore.state.newTaskByProject,
+        )) {
+          const entry = composers.current.get(editorId);
+          if (entry?.model.local)
+            disconnectedWelcome.current.set(projectKey, entry);
+        }
+        for (const [key] of composers.current) {
+          dispatchComposer(key, { type: "disconnect" }, false);
+          if (typeof key !== "number") composers.current.delete(key);
+        }
         for (const task of liveStates.values()) {
           if (task.tid === null) continue;
           const stash = stashOf(task);
@@ -3523,7 +3317,6 @@ export function useTaskManager(
         tidToUuid.clear();
         ordinaryDraftStore.clear();
         historyChannelRef.current = new HistoryChannel();
-        outboxReplayedEpochRef.current = null;
         tasksListEpochRef.current = null;
         tasksListAcceptedTidsRef.current.clear();
         tasksListPhaseRef.current = "awaiting";
@@ -3548,7 +3341,6 @@ export function useTaskManager(
         });
         historyChannelRef.current = new HistoryChannel();
         openConnectionEpochRef.current = connectionEpochRef.current;
-        outboxAttemptedNoncesRef.current.clear();
         tasksListAcceptedTidsRef.current.clear();
         tasksListPhaseRef.current = "awaiting";
         initialNoticeLoadRef.current = true;
@@ -3567,17 +3359,7 @@ export function useTaskManager(
       } else scheduleFlush();
     };
 
-    const acceptOutboxSend = (tid: number, nonce: string) => {
-      outbox.acceptSend(tid, nonce);
-    };
-
     conn.onTaskMessage = (tid, msg, seq, ts, refs, cursor) => {
-      const nonce = browserSubmissionNonce(msg);
-      if (
-        nonce !== undefined &&
-        isCurrentOpenEpoch(openConnectionEpochRef.current)
-      )
-        acceptOutboxSend(tid, nonce);
       enqueue({ kind: "task", tid, msg, seq, ts, refs, cursor });
     };
     conn.onUnconfirmedUserMessage = (
@@ -3590,12 +3372,6 @@ export function useTaskManager(
       correlationId,
       base,
     ) => {
-      // Settle delivery immediately while keeping history replay batched.
-      if (
-        browserNonce !== undefined &&
-        isCurrentOpenEpoch(openConnectionEpochRef.current)
-      )
-        acceptOutboxSend(tid, browserNonce);
       enqueue({
         kind: "unconfirmed",
         tid,
@@ -3608,45 +3384,18 @@ export function useTaskManager(
         base,
       });
     };
-    conn.onControlMessage = (msg, ownDraftEcho) => {
+    conn.onControlMessage = (msg) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
-      if (msg.type === "task_created" && msg.correlation_id) {
-        const editorId = correlationToEditorRef.current.get(msg.correlation_id);
-        const editor = editorId
-          ? getEditor(draftStore.state, editorId)
-          : undefined;
-        if (
-          editor?.remote.kind === "creating" &&
-          editor.desired.kind === "submitting" &&
-          editor.desired.attempt.delivery === "atomic-create"
-        )
-          historyChannelRef.current.expect(msg.tid, "");
-      }
       historyChannelRef.current.receive(msg);
-      if (msg.type === "cydo/submission_duplicate") {
-        acceptOutboxSend(msg.tid, msg.browser_nonce);
-        enqueue({ kind: "control", msg }, true);
-        return;
-      }
       if (msg.type === "draft_updated") {
-        const owner = controlledOwnerByTidRef.current.get(msg.tid);
-        enqueue({
-          kind: "draftUpdated",
-          msg,
-          receipt: ownDraftEcho
-            ? { kind: "own" }
-            : owner
-              ? { kind: "controlled", owner: { ...owner } }
-              : { kind: "ordinary" },
-        });
+        enqueue({ kind: "draftUpdated", msg });
         return;
       }
       enqueue(
         { kind: "control", msg },
         msg.type === "task_write_result" ||
           msg.type === "cydo/submission_rejected" ||
-          msg.type === "draft_images_updated" ||
-          (msg.type === "task_deleted" && outbox.byTid(msg.tid).length > 0),
+          msg.type === "draft_images_updated",
       );
     };
     conn.onClientError = (message) => {
@@ -3672,6 +3421,7 @@ export function useTaskManager(
     clearTasks,
     controlledImageStore,
     draftImageUploads,
+    dispatchComposer,
     handleTaskMessage,
     handleDraftUpdatedMessage,
     handleControlMessage,
@@ -3746,9 +3496,17 @@ export function useTaskManager(
   );
   const {
     metadata: draftMetadata,
-    editorId: routeEditorId,
+    editorId: ownedRouteEditorId,
     tombstoned,
   } = draftStructure;
+  const showingOutbox = useLayoutExternalStore(
+    activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
+    () => {
+      const task = activeTid === null ? undefined : store.getByTid(activeTid);
+      return Boolean(task && (task.outbox.length || task.pendingSeals.length));
+    },
+  );
+  const routeEditorId = showingOutbox ? undefined : ownedRouteEditorId;
   const projectEntryPoints = draftMetadata.catalogs;
 
   // Track the task and ownership inputs to the redirect and history guards.
@@ -3756,7 +3514,7 @@ export function useTaskManager(
     activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
     () => {
       if (activeTid === null) return "null";
-      const held = routeEditorId !== undefined || tombstoned;
+      const held = ownedRouteEditorId !== undefined || tombstoned;
       const task = store.getByTid(activeTid);
       return JSON.stringify(
         task
@@ -3822,79 +3580,43 @@ export function useTaskManager(
     )
       return;
     if (tombstoneTidToEditorRef.current.has(tid)) return;
-    if (controlledOwnerByTidRef.current.has(tid)) return;
+    if (
+      ownedRouteEditorId !== undefined ||
+      controlledOwnerByTidRef.current.has(tid)
+    )
+      return;
     const t = findByTid(tid);
     if (!t) return;
     const requested = ensureHistory(t, activeHistoryWorkspace);
     if (!requested) return;
     if (requested !== t) commitTask(t.uuid, requested, "if-present");
-    flushOutbox(tid);
   }, [
     connected,
     activeHistoryTid,
     activeHistoryWorkspace,
     activeHistoryUuid,
-    routeEditorId,
+    ownedRouteEditorId,
     tombstoned,
     ui.history,
     commitTask,
     ensureHistory,
-    flushOutbox,
   ]);
 
-  // Replay outbox entries after tasks_list arrives and WS is connected.
-  // The backend deduplicates by nonce, so replaying is safe.
   useEffect(() => {
     const epoch = renderedConnectionEpoch;
-    if (
-      !connected ||
-      tasksListEpoch !== epoch ||
-      tasksListEpochRef.current !== epoch ||
-      !isCurrentOpenEpoch(epoch)
-    )
+    if (!connected || tasksListEpoch !== epoch || !isCurrentOpenEpoch(epoch))
       return;
-    if (outboxReplayedEpochRef.current === epoch) return;
-    outboxReplayedEpochRef.current = epoch;
     const taskIsMissing = (tid: number) => !tidToUuid.has(tid);
-    outbox.forgetAcceptedDraftImages(taskIsMissing);
     draftImageUploads?.forgetMissingTasks(taskIsMissing);
-    const entries = outbox.all();
-    let dropped = 0;
-    const flushed = new Set<number>();
-    for (const entry of entries) {
-      if (!tidToUuid.has(entry.tid)) {
-        outbox.remove(entry.nonce);
-        dropped++;
-        continue;
-      }
-      if (entry.recoveredDraft !== undefined) {
-        const task = findByTid(entry.tid)!;
-        ordinaryDraftStore.ensure(task.uuid, entry.recoveredDraft);
-        ordinaryDraftStore.write(task.uuid, entry.recoveredDraft);
-        ordinaryDraftStore.save(task.uuid, (draft) =>
-          saveDraft(entry.tid, draft, "recovery_replay"),
-        );
-        continue;
-      }
-      if (isPendingSend(entry) && !flushed.has(entry.tid)) {
-        flushed.add(entry.tid);
-        flushOutbox(entry.tid);
-      }
-    }
-    if (dropped > 0) {
-      console.warn(
-        `[outbox] dropped ${dropped} unsent message(s): task no longer exists`,
-      );
-    }
+    for (const tid of composers.current.keys())
+      if (typeof tid === "number" && taskIsMissing(tid))
+        composers.current.delete(tid);
   }, [
     connected,
     tasksListEpoch,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
     draftImageUploads,
-    ordinaryDraftStore,
-    saveDraft,
-    flushOutbox,
   ]);
 
   // Project task types are keyed by the canonical workspace metadata path,
@@ -3956,7 +3678,7 @@ export function useTaskManager(
         !connected ||
         !routeDraftProject?.projectPath ||
         !workspaceAcceptsTasks(routeDraftProject.workspace) ||
-        routeEditorId !== undefined ||
+        ownedRouteEditorId !== undefined ||
         tombstoned
       )
         return null;
@@ -3986,9 +3708,9 @@ export function useTaskManager(
         ...snapshot,
         attachmentCount: persisted.length + pending.length,
       },
-      recoveredText: outbox
-        .byTid(snapshot.tid)
-        .find((entry) => entry.recoveredDraft !== undefined)?.recoveredDraft,
+      hasText: hasDraftText(
+        composers.current.get(snapshot.tid)?.model.local ?? "",
+      ),
     };
   }, [selectedDraft, taskAttachmentView]);
 
@@ -4012,10 +3734,22 @@ export function useTaskManager(
       const { workspace, projectPath } = routeDraftProject;
       const projectKey = createProjectKey(workspace, projectPath);
       if (!draftStore.state.newTaskByProject[projectKey]) {
+        const editorId = mintCompositionId();
+        const retained = disconnectedWelcome.current.get(projectKey);
+        if (retained) {
+          disconnectedWelcome.current.delete(projectKey);
+          retained.model = {
+            ...makeComposer(true),
+            local: retained.model.local,
+          };
+          composers.current.set(editorId, retained);
+        }
+        const { model } = ensureComposer(editorId);
         dispatchDraftIntent({
           type: "attach-new-task",
           project: { workspace, projectPath },
-          editorId: mintCompositionId(),
+          editorId,
+          hasText: hasDraftText(model.local),
         });
       }
     } else if (openPersistedEvent) {
@@ -4024,9 +3758,11 @@ export function useTaskManager(
   }, [
     activeTaskId,
     connected,
+    ensureComposer,
+    dispatchComposer,
     dispatchDraftIntent,
     draftStore,
-    routeEditorId,
+    ownedRouteEditorId,
     isCurrentOpenEpoch,
     openPersistedEvent,
     renderedConnectionEpoch,
@@ -4035,30 +3771,82 @@ export function useTaskManager(
 
   const editDraftText = useCallback(
     (editorId: EditorId, text: string) => {
+      const key = editorKey(editorId);
       const count = editorAttachmentCount(editorId);
       dispatchDraftIntent({ type: "set-attachment-count", editorId, count });
-      const editor = getEditor(draftStore.state, editorId);
-      const blank = text.trim() === "";
-      let successor: CompositionId | undefined;
+      ensureComposer(key);
+      const model = dispatchComposer(key, { type: "edit", text });
+      const hasText = hasDraftText(model.local);
+      const hasPending = Boolean(
+        model.op?.kind === "seal" || model.base?.outboxIds.length,
+      );
+      dispatchDraftIntent({
+        type: "edit-text",
+        editorId,
+        hasText,
+        hasPending,
+        successor:
+          !hasText && !count && typeof key !== "number"
+            ? mintCompositionId()
+            : undefined,
+      });
       if (
-        blank &&
-        count === 0 &&
-        editor.desired.kind === "editing" &&
-        editor.desired.text !== "" &&
-        editor.remote.kind !== "present"
+        typeof key !== "number" &&
+        draftStore.state.editors[editorId]?.desired.kind !== "editing"
       ) {
-        successor = mintCompositionId();
+        composers.current.delete(key);
+        clearTimeout(composerTimers.current.get(key));
+        composerTimers.current.delete(key);
+        return;
       }
-      dispatchDraftIntent({ type: "edit-text", editorId, text, successor });
+      if (!composers.current.has(key)) return;
+      const previousTimer = composerTimers.current.get(key);
+      if (previousTimer !== undefined) clearTimeout(previousTimer);
+      composerTimers.current.set(
+        key,
+        setTimeout(() => {
+          composerTimers.current.delete(key);
+          if (composers.current.has(key))
+            dispatchComposer(key, {
+              type: "flush",
+              trigger: "controlled_edit",
+            });
+        }, DRAFT_SAVE_DELAY_MS),
+      );
     },
-    [dispatchDraftIntent, draftStore, editorAttachmentCount],
+    [
+      dispatchComposer,
+      dispatchDraftIntent,
+      editorAttachmentCount,
+      editorKey,
+      ensureComposer,
+    ],
+  );
+
+  const flushControlledDraft = useCallback(
+    (editorId: EditorId) => {
+      if (!draftStore.state.editors[editorId]) return;
+      const key = editorKey(editorId);
+      const timer = composerTimers.current.get(key);
+      if (timer === undefined) return;
+      clearTimeout(timer);
+      composerTimers.current.delete(key);
+      if (composers.current.has(key))
+        dispatchComposer(key, { type: "flush", trigger: "blur" });
+    },
+    [dispatchComposer, draftStore, editorKey],
   );
 
   const removeDraftAttachment = useCallback(
     (editorId: EditorId, id: string) => {
       const { remote, desired } = getEditor(draftStore.state, editorId);
-      if (desired.kind !== "editing" || desired.send)
+      if (desired.kind !== "editing")
         throw new Error("Only an editing draft can remove attachments");
+      const model = composers.current.get(editorKey(editorId))?.model;
+      const hasText = hasDraftText(model?.local ?? "");
+      const hasPending = Boolean(
+        model?.op?.kind === "seal" || model?.base?.outboxIds.length,
+      );
       if (remote.kind === "present") {
         const task = findByTid(remote.tid)!;
         draftImageUploads!.remove(remote.tid, id, task.serverDraftImages);
@@ -4066,7 +3854,7 @@ export function useTaskManager(
       const attachmentCount = editorAttachmentCount(editorId, id);
       const successor =
         attachmentCount === 0 &&
-        desired.text.trim() === "" &&
+        !hasText &&
         (remote.kind === "absent" || remote.kind === "creating")
           ? mintCompositionId()
           : undefined;
@@ -4075,6 +3863,8 @@ export function useTaskManager(
         editorId,
         attachmentCount,
         successor,
+        hasText,
+        hasPending,
       };
       const entry = controlledImageStore?.entries.get(editorId);
       if (entry?.images.some((image) => image.id === id)) {
@@ -4096,20 +3886,24 @@ export function useTaskManager(
       draftImageUploads,
       draftStore,
       editorAttachmentCount,
+      editorKey,
     ],
   );
 
   const submitDraft = useCallback(
     (editorId: EditorId, images: readonly DraftImage[]) => {
       if (!editorSubmittable(draftStore.state, editorId)) return;
-      dispatchDraftIntent({
-        type: "submit",
-        editorId,
-        images,
-        messageCorrelationId: crypto.randomUUID(),
-      });
+      const editor = getEditor(draftStore.state, editorId);
+      if (editor.remote.kind !== "present" || editor.desired.kind !== "editing")
+        return;
+      const tid = editor.remote.tid;
+      const task = findByTid(tid);
+      const model = composers.current.get(tid)?.model;
+      const staged = controlledImageStore?.entries.get(editorId);
+      if (!task || !model || (staged && controlledIntakeCount(staged))) return;
+      sendRealTask(task.uuid, model.local, images);
     },
-    [dispatchDraftIntent, draftStore],
+    [controlledImageStore, draftStore, sendRealTask],
   );
 
   const canActivateSuggestion = useCallback(
@@ -4328,19 +4122,6 @@ export function useTaskManager(
     [],
   );
 
-  const acknowledgeRecoveredDrafts = useCallback(
-    (tid: number, throughSeq: number) => {
-      const task = findByTid(tid);
-      if (!task?.recoveredDrafts.some(({ seq }) => seq <= throughSeq)) return;
-      commitTask(
-        task.uuid,
-        acknowledgeTaskRecoveredDrafts(task, throughSeq),
-        "if-present",
-      );
-    },
-    [commitTask],
-  );
-
   const resume = useCallback((uuid: string) => {
     const t = liveStates.get(uuid);
     if (!t || t.tid === null || t.archived) return;
@@ -4380,10 +4161,11 @@ export function useTaskManager(
         tid,
         field: "overrides",
       });
+      publishComposerReadiness(tid);
       updateTaskSettings(tid, { ...settings, edit: state });
       conn.setTaskOverrides(tid, write.overrides, write.id);
     },
-    [updateTaskSettings],
+    [publishComposerReadiness, updateTaskSettings],
   );
 
   const onExistingAgentChange = useCallback(
@@ -4408,10 +4190,11 @@ export function useTaskManager(
         tid,
         field: "agent",
       });
+      publishComposerReadiness(tid);
       updateTaskSettings(tid, { ...settings, edit: state });
       conn.setAgentName(tid, write.agentName, write.id);
     },
-    [updateTaskSettings],
+    [publishComposerReadiness, updateTaskSettings],
   );
 
   const onExistingTaskTypeChange = useCallback(
@@ -4429,10 +4212,11 @@ export function useTaskManager(
         tid,
         field: "taskType",
       });
+      publishComposerReadiness(tid);
       updateTaskSettings(tid, { ...settings, edit: state });
       conn.setTaskType(tid, write.taskType, write.id);
     },
-    [updateTaskSettings],
+    [publishComposerReadiness, updateTaskSettings],
   );
 
   const setTaskTitle = useCallback(
@@ -4442,10 +4226,11 @@ export function useTaskManager(
       }
       const id = crypto.randomUUID();
       writeOwnersRef.current.set(id, { kind: "panel-title", tid, onResult });
+      publishComposerReadiness(tid);
       setPendingTitleSaves((pending) => new Set(pending).add(tid));
       connRef.current?.setTaskTitle(tid, title, id);
     },
-    [],
+    [publishComposerReadiness],
   );
 
   const setArchived = useCallback((tid: number, archived: boolean) => {
@@ -4728,6 +4513,8 @@ export function useTaskManager(
         ? subscribeNothing
         : store.subscribeTid(draftRoute.remoteTid);
     let previousState: DraftState | undefined;
+    let previousComposer: ComposerModel | undefined;
+    const key = draftRoute.remoteTid ?? editorId;
     let previousTextAllowed = false;
     let previousManageAllowed = false;
     let previousConfigureAllowed = false;
@@ -4738,13 +4525,19 @@ export function useTaskManager(
       subscribe: (listener) => {
         const unsubscribeDraft = draftStore.subscribe(listener);
         const unsubscribeTask = subscribeTask(listener);
+        const listeners = composerListeners.current.get(key) ?? new Set();
+        composerListeners.current.set(key, listeners);
+        listeners.add(listener);
         return () => {
           unsubscribeDraft();
           unsubscribeTask();
+          listeners.delete(listener);
+          if (!listeners.size) composerListeners.current.delete(key);
         };
       },
       getSnapshot: () => {
         let state = draftStore.state;
+        const composer = composers.current.get(key)?.model;
         const task =
           draftRoute.remoteTid === null
             ? undefined
@@ -4757,9 +4550,13 @@ export function useTaskManager(
         const textAllowed = local || !!caps?.draft;
         const manageAllowed = local || !!caps?.manage;
         const configureAllowed = local || !!caps?.configure;
-        const sendAllowed = local || !!caps?.send;
+        const sendAllowed =
+          !!task?.capabilities?.send &&
+          !task.ending &&
+          task.composerSendBlocked === false;
         if (
           state === previousState &&
+          composer === previousComposer &&
           textAllowed === previousTextAllowed &&
           manageAllowed === previousManageAllowed &&
           configureAllowed === previousConfigureAllowed &&
@@ -4768,6 +4565,7 @@ export function useTaskManager(
         )
           return view;
         previousState = state;
+        previousComposer = composer;
         previousTextAllowed = textAllowed;
         previousManageAllowed = manageAllowed;
         previousConfigureAllowed = configureAllowed;
@@ -4790,8 +4588,10 @@ export function useTaskManager(
           manageAllowed,
           configureAllowed && editorMetadataReady(state, editorId),
           sendAllowed && editorSubmittable(state, editorId),
+          composer,
           composerResetEpochRef.current,
           editDraftText,
+          flushControlledDraft,
           removeDraftAttachment,
           dispatchDraftIntent,
           submitDraft,
@@ -4802,7 +4602,7 @@ export function useTaskManager(
               if (remoteTid !== null && editor.desired.kind !== "none")
                 connRef.current?.requestTaskPrompts(
                   remoteTid,
-                  editor.desired.text,
+                  composer?.local ?? "",
                 );
             },
           },
@@ -4815,6 +4615,7 @@ export function useTaskManager(
     draftRoute,
     draftStore,
     editDraftText,
+    flushControlledDraft,
     openPersistedEvent,
     removeDraftAttachment,
     submitDraft,
@@ -4843,6 +4644,7 @@ export function useTaskManager(
     tasksLoaded,
     canActivateSuggestion,
     send,
+    recallOutboxItem,
     interrupt,
     kill,
     setPaused,
@@ -4863,7 +4665,6 @@ export function useTaskManager(
     undoConfirm,
     undoDismiss,
     dismissAttention,
-    acknowledgeRecoveredDrafts,
     pendingTitleSaves,
     taskSettings,
     taskPrompts,

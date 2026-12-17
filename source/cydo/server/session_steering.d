@@ -33,7 +33,7 @@ import cydo.server.task_list : TaskList;
 import cydo.server.task_prompts : TaskPrompts, preparePrompt;
 import cydo.protocol.user_event : messageText;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision, TaskRefusal, TaskSessionRunner;
 
 package(cydo):
 
@@ -41,6 +41,23 @@ alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
 	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
 	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
 	TaskAction.background_tool_call, TaskAction.approve_retry);
+
+string taskRefusalReason(const ref TaskActionDecision decision, string command)
+{
+	auto refusal = decision.refusal.get;
+	return refusal.kind == TaskRefusal.Kind.unsupported
+		? "This task does not support " ~ command : refusal.reason;
+}
+
+string sealRefusal(const ref TaskData task, bool paused,
+	const ref TaskActionDecision decision)
+{
+	if (paused)
+		return "paused";
+	if (task.archived || task.archiving)
+		return "archived";
+	return decision.admitted ? null : taskRefusalReason(decision, WsRequestType.seal_draft);
+}
 
 private bool rejectsPausedCommand(string command, Nullable!TaskAction action)
 {
@@ -58,9 +75,6 @@ bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskA
 	enum reason = "Task is paused";
 	switch (json.type)
 	{
-		case WsRequestType.seal_draft:
-			finishTaskWrite(ws, json, "paused");
-			return true;
 		case WsRequestType.undo_task:
 			TaskMutationService.rejectUndoTask(ws, json, reason);
 			return true;

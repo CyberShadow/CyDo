@@ -167,7 +167,7 @@ describe("DraftSessionView draft availability", () => {
     createdByTid?: number,
     actions?: Pick<
       Parameters<typeof DraftSessionView>[0],
-      "onSetArchived" | "canKill" | "killScope" | "onKill"
+      "onSetArchived" | "canKill" | "killScope" | "onKill" | "taskError"
     >,
     taskDriver?: "codex",
     savedTypeAllowedAgents?: readonly string[],
@@ -268,6 +268,52 @@ describe("DraftSessionView draft availability", () => {
       expect(bar.lastElementChild?.matches(".theme-toggle")).toBe(true);
     },
   );
+
+  it("shows a startup error beside the returned prompt", () => {
+    const returned: DraftViewSnapshot = {
+      kind: "resolved",
+      editorId: "task:5",
+      viewKey: "task:5",
+      workspace: "workspace",
+      projectName: "project",
+      projectPath: "/project",
+      remoteTid: 5,
+      text: "First prompt returned",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      titleLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
+      entryPoint: "implement",
+      agent: "codex",
+      lifecycle: "present",
+      disabled: false,
+      metadataReady: true,
+      submitReady: true,
+      composerResetToken: 0,
+      onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      onEntryPointChange: vi.fn(),
+      onAgentChange: vi.fn(),
+      onSubmit: vi.fn(),
+    };
+    mount(returned, undefined, undefined, undefined, {
+      taskError: "The agent could not start",
+    });
+    expect(controls().textarea.value).toBe("First prompt returned");
+    expect(container.querySelector("[role='alert']")?.textContent).toBe(
+      "The agent could not start",
+    );
+  });
 
   it("discards a pending image read from the retired editor after clear", async () => {
     const reader = mockImageReader();
@@ -592,20 +638,19 @@ describe("DraftSessionView draft availability", () => {
     expect(onSetArchived).toHaveBeenCalledOnce();
   });
 
-  it("offers Kill in the submitting draft and in the mobile header", async () => {
+  it("offers Kill in the bound draft and in the mobile header", async () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: query === "(max-width: 768px)",
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     }));
     const onKill = vi.fn();
-    mount(
-      { ...settingsDraft(), lifecycle: "submitting" },
-      undefined,
-      undefined,
-      undefined,
-      { canKill: true, killScope: "process", onKill, onSetArchived: vi.fn() },
-    );
+    mount(settingsDraft(), undefined, undefined, undefined, {
+      canKill: true,
+      killScope: "process",
+      onKill,
+      onSetArchived: vi.fn(),
+    });
     expect(container.querySelector(".btn-banner-stop")).not.toBeNull();
     await toggleDetails();
     const mobileKill =
@@ -910,7 +955,7 @@ describe("DraftSessionView draft availability", () => {
     },
   );
 
-  it("opens task details and shows the title error when Send is blocked", async () => {
+  it("allows Send after a previously reported title refusal", async () => {
     const view = settingsDraft();
     mount({
       ...view,
@@ -929,9 +974,7 @@ describe("DraftSessionView draft availability", () => {
       controls().send.click();
     });
     expect(view.onSubmit).toHaveBeenCalledOnce();
-    expect(panel()?.querySelector('[role="alert"]')?.textContent).toBe(
-      "Title must be under 200 characters",
-    );
+    expect(panel()).toBeNull();
   });
 
   it("reopens task details on a repeated rejection with the same reason", async () => {
@@ -977,7 +1020,20 @@ describe("DraftSessionView draft availability", () => {
     expect(requestPrompts).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects dropped attachments while a resolved draft is submitting", async () => {
+  it("keeps the welcome editor editable with Send disabled before a task exists", async () => {
+    const view = { ...settingsDraft(), remoteTid: null, text: "Welcome text" };
+    mount(view);
+    const { textarea, send } = controls();
+    expect(textarea.value).toBe("Welcome text");
+    expect(textarea.disabled).toBe(false);
+    expect(send.disabled).toBe(true);
+    await act(() => {
+      send.click();
+    });
+    expect(view.onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("rejects dropped attachments while a resolved draft is disabled", async () => {
     const imageReader = mockImageReader();
     const onEntryPointChange = vi.fn();
     const draftView = {
@@ -1005,7 +1061,7 @@ describe("DraftSessionView draft availability", () => {
       requestPrompts: vi.fn(),
       entryPoint: "implement",
       agent: "codex",
-      lifecycle: "submitting",
+      lifecycle: "present",
       disabled: true,
       metadataReady: true,
       submitReady: true,
@@ -1021,9 +1077,6 @@ describe("DraftSessionView draft availability", () => {
       mount(draftView);
       expectFullyDisabledControls();
       expect(container.querySelector("textarea")?.value).toBe("submit this");
-      expect(container.querySelector(".btn-send")?.textContent).toBe(
-        "Submitting…",
-      );
 
       const { taskTypePicker, taskTypeButtons } = controls();
       await act(() => {

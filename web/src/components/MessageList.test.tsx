@@ -1,9 +1,5 @@
 import { fixtureEventStream } from "../testing/isolatedEventFixtures";
-import {
-  append,
-  replay,
-  type HistoryOperation,
-} from "../historyWindowTestHelpers";
+import { replay, type HistoryOperation } from "../historyWindowTestHelpers";
 import { replayStream } from "../testing/replayStreams";
 import recordedWindows from "../testing/window-reference-streams.json";
 import { reduceMessage } from "../sessionReducer";
@@ -31,13 +27,11 @@ import {
   type UndoPending,
 } from "../types";
 
-import { outbox } from "../outbox";
+import { serverEndpoints } from "../serverEndpoints";
 import {
   applyTaskControl,
   enqueueHistoryRequest,
   reduceTaskEvent,
-  reduceUnconfirmedUserMessage,
-  insertOptimisticUserInput,
 } from "../taskFrames";
 import type { AgnosticEvent } from "../protocol";
 import { TaskStore } from "../taskStore";
@@ -172,18 +166,30 @@ type TestMessageListProps = Omit<
   "taskUuid" | "containerRef"
 > & {
   blocks: Map<string, Block>;
+  outbox?: TaskState["outbox"];
+  inputState?: TaskState["inputState"];
+  store?: TaskStore;
 };
 
-function MessageListWithTaskLinks({ blocks, ...props }: TestMessageListProps) {
+function MessageListWithTaskLinks({
+  blocks,
+  outbox = [],
+  inputState = "stopped",
+  store,
+  ...props
+}: TestMessageListProps) {
   const task = {
     ...makeTaskState(props.taskTid),
     messages: props.messages,
     blocks,
+    outbox,
+    inputState,
   };
   return withTaskLinks(
     <MessageList {...props} taskUuid={task.uuid} containerRef={createRef()} />,
     {
       tasks: new Map([[task.uuid, task]]),
+      store,
     },
   );
 }
@@ -515,111 +521,89 @@ describe("MessageList top-edge badges", () => {
   });
 });
 
-it.each([true, false])(
-  "shows one user bubble after a late Claude receipt (browser nonce: %s)",
-  (hasBrowserNonce) => {
+it.each([
+  { inputState: "stopped", state: "queued", label: "Starting…" },
+  { inputState: "starting", state: "queued", label: "Starting…" },
+  { inputState: "busy", state: "queued", label: "Queued" },
+  { inputState: "ready", state: "sending", label: "Sending…" },
+] as const)(
+  "shows $label for a $state outbox item when input is $inputState",
+  ({ inputState, state, label }) => {
     const root = roots.create();
-    const tid = 7;
-    const nonce = "send-nonce";
-    const content = [{ type: "text" as const, text: "Review the plan" }];
-    const pending = insertOptimisticUserInput(
-      { ...makeTaskState(tid), driver: "claude" },
-      { id: "optimistic", nonce, content },
+    roots.render(
+      nestedTranscript({
+        ...makeTaskState(7),
+        inputState,
+        outbox: [{ id: "sealed", text: "Review the plan", images: [], state }],
+      }),
+      root,
     );
-    const show = (state: TaskState) => {
-      roots.render(
-        <MessageListWithTaskLinks
-          taskTid={tid}
-          messages={state.messages}
-          replacementEvents={state.replacementEvents}
-          blocks={state.blocks}
-          isProcessing={false}
-          bandStatus=""
-        />,
-        root,
-      );
-    };
 
-    outbox.add({ tid, nonce, content, createdAt: 1 });
-    try {
-      show(pending);
-      expect(root.querySelectorAll(".user-message")).toHaveLength(1);
-
-      const echo = {
-        type: "item/started",
-        item_id: "cc-user-msg",
-        item_type: "user_message",
-        content,
-        is_replay: true,
-        uuid: nonce,
-        correlation_id: nonce,
-        ...(hasBrowserNonce && { browser_nonce: nonce }),
-      } satisfies AgnosticEvent;
-      const echoed = reduceMessage(pending, echo, 1, undefined, { base: null });
-      const settled = reduceUnconfirmedUserMessage(
-        echoed,
-        echo,
-        nonce,
-        nonce,
-        false,
-        2,
-        nonce,
-        1,
-      );
-      expect(settled.messages).toHaveLength(1);
-      expect(settled.messages[0]?.nonce).toBe(
-        hasBrowserNonce ? nonce : undefined,
-      );
-      show(settled);
-
-      expect(outbox.byTid(tid)).toHaveLength(1);
-      expect(root.querySelectorAll(".user-message")).toHaveLength(1);
-      expect(root.querySelector("#msg-user-nonce-send-nonce")).toBeNull();
-    } finally {
-      outbox.remove(nonce);
-    }
+    const row = root.querySelector(".user-message");
+    expect(row?.textContent).toContain("Review the plan");
+    expect(row?.querySelector("span")?.textContent).toBe(label);
   },
 );
 
-it.each(["hi", ""])(
-  "omits pending draft image references from the outbox placeholder with text %j",
-  (text) => {
-    const root = roots.create();
-    const tid = 7;
-    const nonce = "pending-photo";
-    outbox.add({
-      tid,
-      nonce,
-      content: [
-        ...(text ? [{ type: "text", text }] : []),
-        { type: "draft_image", id: "x" },
-      ],
-      createdAt: 1,
-    });
-    try {
-      roots.render(
-        <DevModeContext.Provider value={true}>
-          <MessageListWithTaskLinks
-            taskTid={tid}
-            messages={[]}
-            replacementEvents={new Map()}
-            blocks={new Map()}
-            isProcessing={false}
-            bandStatus=""
-          />
-        </DevModeContext.Provider>,
-        root,
-      );
+it("hides an outbox row when history arrives with its browser nonce", () => {
+  const root = roots.create();
+  const id = "sealed";
+  const text = "Review the plan";
+  const pending: TaskState = {
+    ...makeTaskState(7),
+    inputState: "ready",
+    outbox: [{ id, text, images: [], state: "sending" }],
+  };
+  roots.render(nestedTranscript(pending), root);
+  expect(root.querySelector(".user-message")?.textContent).toContain(
+    "Sending…",
+  );
 
-      const placeholder = root.querySelector("#msg-user-nonce-pending-photo");
-      expect(placeholder).not.toBeNull();
-      if (text) expect(placeholder?.textContent).toContain(text);
-      expect(root.querySelector(".unknown-block")).toBeNull();
-    } finally {
-      outbox.remove(nonce);
-    }
-  },
-);
+  const history = reduceMessage(
+    pending,
+    {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "agent-user-message",
+      browser_nonce: id,
+      content: [{ type: "text", text }],
+    },
+    1,
+    undefined,
+    { base: null },
+  );
+  roots.render(nestedTranscript(history), root);
+
+  const rows = root.querySelectorAll(".user-message");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.textContent).toBe(text);
+});
+
+it.each(["hi", ""])("renders an outbox attachment with text %j", (text) => {
+  const root = roots.create();
+  roots.render(
+    <DevModeContext.Provider value={true}>
+      {nestedTranscript({
+        ...makeTaskState(7),
+        outbox: [
+          {
+            id: "pending-photo",
+            text,
+            images: [{ id: "x", name: "photo.png", media_type: "image/png" }],
+            state: "queued",
+          },
+        ],
+      })}
+    </DevModeContext.Provider>,
+    root,
+  );
+
+  const photo = root.querySelector('.user-message img[alt="photo.png"]');
+  expect(photo?.getAttribute("src")).toBe(
+    `${serverEndpoints.draftImage}?tid=7&id=x`,
+  );
+  expect(root.querySelector(".unknown-block")).toBeNull();
+});
 
 describe("MessageList sub-task end footer", () => {
   it.each([
@@ -2066,12 +2050,15 @@ it("renders a nested text item whose ID was used in its parent turn", () => {
   expect(html).toContain("separately scoped child");
 });
 
-function nestedTranscript(task: TaskState) {
+function nestedTranscript(task: TaskState, store?: TaskStore) {
   return (
     <MessageListWithTaskLinks
       taskTid={7}
       messages={task.messages}
       blocks={task.blocks}
+      outbox={task.outbox}
+      inputState={task.inputState}
+      store={store}
       replacementEvents={task.replacementEvents}
       isProcessing={false}
       bandStatus=""
@@ -2263,7 +2250,8 @@ it("bounds child comparisons when an outbox row is added beside owners sharing a
     makeTaskState(7),
   );
   const root = roots.create();
-  roots.render(nestedTranscript(task), root);
+  const store = new TaskStore();
+  roots.render(nestedTranscript(task, store), root);
   const nested = () =>
     Array.from(root.querySelectorAll(".sub-agent-messages"), nestedTexts);
   const expected = Array.from({ length: owners }, () =>
@@ -2291,20 +2279,31 @@ it("bounds child comparisons when an outbox row is added beside owners sharing a
   const nonce = "shared-agent-outbox";
   try {
     void act(() => {
-      outbox.add({
-        tid: 7,
-        nonce,
-        content: "Queued alongside agents",
-        createdAt: 1,
-      });
+      const current = store.getByTid(7)!;
+      store.publish(
+        [
+          [
+            current.uuid,
+            {
+              ...current,
+              outbox: [
+                {
+                  id: nonce,
+                  text: "Queued alongside agents",
+                  images: [],
+                  state: "queued",
+                },
+              ],
+            },
+          ],
+        ],
+        "always",
+      );
     });
     expect(root.querySelector(`#msg-user-nonce-${nonce}`)).not.toBeNull();
     expect(nested()).toEqual(expected);
   } finally {
     scan.mockRestore();
-    void act(() => {
-      outbox.remove(nonce);
-    });
   }
   expect(visits).toBeLessThanOrEqual(children);
 });
@@ -2817,58 +2816,6 @@ describe("MessageList history window", () => {
       root,
     );
   }
-
-  it("keeps an optimistic row mounted through its receipt, echo and replay", () => {
-    stubResizeObserver();
-    const root = roots.create();
-    const nonce = "send";
-    const id = "user-nonce-send";
-    const content = [{ type: "text" as const, text: "Prompt" }];
-    const initial = { ...makeTaskState(1), driver: "claude" as const };
-    const pending = insertOptimisticUserInput(initial, { id, nonce, content });
-    const receipt: HistoryOperation = {
-      kind: "unconfirmed",
-      seq: 1,
-      base: null,
-      browserNonce: nonce,
-      event: {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: "receipt",
-        content,
-      },
-    };
-    const echo: HistoryOperation = {
-      kind: "event",
-      seq: 2,
-      ts: 2,
-      refs: { base: 1 },
-      event: {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: "echo",
-        uuid: "echo",
-        browser_nonce: nonce,
-        content,
-      },
-    };
-
-    const wrapper = () => root.querySelector("#msg-user-nonce-send");
-    renderWindow(root, pending);
-    const original = wrapper();
-    expect(original).not.toBeNull();
-
-    const received = append(pending, [receipt]);
-    renderWindow(root, received);
-    expect(wrapper()).toBe(original);
-
-    const echoed = append(received, [echo]);
-    renderWindow(root, echoed);
-    expect(wrapper()).toBe(original);
-
-    renderWindow(root, replay(echoed, [receipt, echo], 0));
-    expect(wrapper()).toBe(original);
-  });
 
   it("retains the right DOM node when two protocol rows share a browser nonce", async () => {
     stubResizeObserver();

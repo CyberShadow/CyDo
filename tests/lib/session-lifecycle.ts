@@ -25,9 +25,10 @@ export async function fillComposer(
 ) {
   const view = taskView(client, tid);
   await expect(view.activePane.locator(".input-textarea")).toBeEnabled();
-  const task = client.tasks.get(tid)!;
-  client.draftStore.ensure(task.uuid, task.serverDraft ?? "");
-  client.draftStore.write(task.uuid, text);
+  client.saveDraft(tid, text);
+  await client.waitFor("saved composer text", () =>
+    client.tasks.get(tid)?.serverDraft === text,
+  );
   const inputBox = view.activePane.locator(".input-box", {
     has: view.locator(".input-textarea"),
   });
@@ -40,7 +41,6 @@ export async function sendFromComposer(
   text: string,
 ) {
   await fillComposer(client, tid, text);
-  client.draftStore.write(client.tasks.get(tid)!.uuid, "");
   client.saveDraft(tid, "");
   client.sendMessage(tid, text.trim());
 }

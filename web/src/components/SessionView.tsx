@@ -1,3 +1,4 @@
+import { hasDraftText } from "../composerModel";
 import type { KillScope } from "../generated/protocol";
 import {
   SuggestionChipContext,
@@ -132,6 +133,7 @@ interface SessionViewProps {
   onToggleOutline?: () => void;
   onCloseOutline?: () => void;
   onUnsend?: (tid: number, nonce: string) => void;
+  onRecall?: (tid: number, id: string) => void;
   onCompactTask?: (tid: number, instructions: string) => void;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
@@ -141,13 +143,8 @@ interface SessionViewProps {
     revertFiles: boolean,
   ) => void;
   onUndoDismiss: (tid: number) => void;
-  onAcknowledgeRecoveredDrafts: (tid: number, throughSeq: number) => void;
   ordinaryDraftStore: OrdinaryDraftStore;
-  onSaveDraft?: (
-    tid: number,
-    draft: string,
-    trigger: DraftSaveTrigger,
-  ) => boolean;
+  onSaveDraft?: (tid: number, trigger: DraftSaveTrigger) => boolean;
   addToast?: (level: ToastEntry["level"], message: string) => void;
   onAskUserDraftEdit: (
     tid: number,
@@ -276,12 +273,12 @@ function SessionViewInner({
   onToggleOutline,
   onCloseOutline,
   onUnsend,
+  onRecall,
   onCompactTask,
   onBackgroundToolCall,
   onApproveRetry,
   onUndoConfirm,
   onUndoDismiss,
-  onAcknowledgeRecoveredDrafts,
   ordinaryDraftStore,
   onSaveDraft,
   addToast,
@@ -351,7 +348,7 @@ function SessionViewInner({
     [onCloseOutline],
   );
 
-  const pendingOutbox = usePendingOutbox(tid);
+  const { items: pendingOutbox } = usePendingOutbox(tid);
   const canConfigure = task.canConfigure;
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
   const orphan =
@@ -942,7 +939,7 @@ function SessionViewInner({
         />
       )}
       <div class="session-body">
-        {!task.historyLoaded ? (
+        {!task.historyLoaded && pendingOutbox.length === 0 ? (
           <SessionLoading
             received={task.historyReceived}
             total={task.historyTotal}
@@ -973,6 +970,7 @@ function SessionViewInner({
             onUndoConfirm={onUndoConfirm}
             onUndoDismiss={onUndoDismiss}
             onUnsend={onUnsend}
+            onRecall={onRecall}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
             onEditMessage={onEditMessage}
@@ -1019,7 +1017,6 @@ function SessionViewInner({
         importWorkspaceLinks={importWorkspaceLinks}
         onInterrupt={onInterrupt}
         onSaveDraft={onSaveDraft}
-        onAcknowledgeRecoveredDrafts={onAcknowledgeRecoveredDrafts}
         onSuggestionOutcome={onSuggestionOutcome}
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
@@ -1189,6 +1186,7 @@ type TranscriptHostProps = Pick<
   | "onUndoConfirm"
   | "onUndoDismiss"
   | "onUnsend"
+  | "onRecall"
   | "onBackgroundToolCall"
   | "onApproveRetry"
   | "onEditMessage"
@@ -1213,6 +1211,7 @@ const TranscriptHost = memo(function TranscriptHost({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  onRecall,
   onBackgroundToolCall,
   onApproveRetry,
   onEditMessage,
@@ -1269,6 +1268,7 @@ const TranscriptHost = memo(function TranscriptHost({
       onUndoConfirm={onUndoConfirm}
       onUndoDismiss={onUndoDismiss}
       onUnsend={task.alive && task.canUnsend ? onUnsend : undefined}
+      onRecall={onRecall}
       taskEnding={task.ending}
       onBackgroundToolCall={
         task.alive && task.supportsToolCallBackgrounding
@@ -1313,7 +1313,6 @@ type ComposerAreaProps = Pick<
   | "importWorkspaceLinks"
   | "onInterrupt"
   | "onSaveDraft"
-  | "onAcknowledgeRecoveredDrafts"
   | "onSuggestionOutcome"
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
@@ -1346,7 +1345,6 @@ const ComposerArea = memo(function ComposerArea({
   importWorkspaceLinks,
   onInterrupt,
   onSaveDraft,
-  onAcknowledgeRecoveredDrafts,
   onSuggestionOutcome,
   onAskUserDraftEdit,
   onAskUserDraftSave,
@@ -1361,6 +1359,13 @@ const ComposerArea = memo(function ComposerArea({
   quoteSelection,
 }: ComposerAreaProps) {
   const task = useTaskProjection(uuid, composer)!;
+  const hiddenImageIds = useMemo(
+    () =>
+      new Set(
+        task.pendingSeals.flatMap((seal) => seal.images.map(({ id }) => id)),
+      ),
+    [task.pendingSeals],
+  );
   const store = useTaskStore();
   const readSuggestionTraceId = useCallback(
     () => store.getTask(uuid)?.suggestionTraceId,
@@ -1383,16 +1388,8 @@ const ComposerArea = memo(function ComposerArea({
   }, [onPromote, tid]);
 
   const handleSaveDraft = useCallback(
-    (draft: string, trigger: DraftSaveTrigger) =>
-      onSaveDraft?.(tid, draft, trigger) ?? false,
+    (trigger: DraftSaveTrigger) => onSaveDraft?.(tid, trigger) ?? false,
     [onSaveDraft, tid],
-  );
-
-  const handleRecoveredDraftsConsumed = useCallback(
-    (throughSeq: number) => {
-      onAcknowledgeRecoveredDrafts(tid, throughSeq);
-    },
-    [onAcknowledgeRecoveredDrafts, tid],
   );
 
   // Recheck after each composer render so a newly mounted input or import
@@ -1563,6 +1560,7 @@ const ComposerArea = memo(function ComposerArea({
           getHeicConversion={getHeicConversion}
           key="input-box"
           onSend={handleSend}
+          submitDisabled={task.composerSendBlocked}
           suggestionSendAllowed={isActive && task.suggestionSendAllowed}
           canActivateSuggestion={
             canActivateSuggestion
@@ -1579,14 +1577,12 @@ const ComposerArea = memo(function ComposerArea({
           isProcessing={task.isProcessing}
           ending={task.ending}
           disabled={connectionStatus !== "connected"}
-          sendBlocked={task.sendBlocked}
           imageInputUnavailable={task.imageInputUnavailable}
           sessionId={task.uuid}
           tid={tid}
-          recoveredDrafts={task.recoveredDrafts}
-          onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
           serverDraft={task.serverDraft}
           serverDraftImages={task.serverDraftImages}
+          hiddenImageIds={hiddenImageIds}
           draftImageUploads={draftImageUploads!}
           ordinaryDraftStore={ordinaryDraftStore}
           onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
@@ -1802,6 +1798,7 @@ interface DraftSessionViewProps {
   draftImageUploads?: DraftImageUploads;
   serverDraftImages?: DraftImageList;
   createdByTid?: number;
+  taskError?: string;
   archived?: boolean;
   archiving?: boolean;
   paused?: boolean;
@@ -1835,6 +1832,7 @@ export function DraftSessionView({
   draftImageUploads,
   serverDraftImages,
   createdByTid,
+  taskError,
   archived,
   archiving,
   paused,
@@ -1844,7 +1842,6 @@ export function DraftSessionView({
   onKill,
 }: DraftSessionViewProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [blockedSendAttempt, setBlockedSendAttempt] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const insertTextRef = useRef<((text: string) => void) | null>(null);
   const pasteTextRef = useRef<((text: string) => void) | null>(null);
@@ -1856,7 +1853,6 @@ export function DraftSessionView({
     (draftView.remoteTid === null || savedTypeAllowedAgents !== undefined);
   const configurationDisabled =
     draftView.disabled ||
-    draftView.waiting ||
     !draftView.metadataReady ||
     (draftView.kind === "resolved" && draftView.selectionLocked);
 
@@ -1869,7 +1865,7 @@ export function DraftSessionView({
 
   useLayoutEffect(() => {
     const target =
-      draftView.text.trim() || configurationDisabled
+      hasDraftText(draftView.text) || configurationDisabled
         ? inputRef.current
         : entryPointPickerRef.current;
     focus(target, !disabled);
@@ -2015,7 +2011,6 @@ export function DraftSessionView({
     ({ field }) => field === "agent",
   );
   const firstError = settings?.errors[0]?.message ?? settingsDefaults?.error;
-  const hasSettingsError = firstError !== undefined;
   const settingsErrorVersion = settings?.settingsErrorVersion;
   useEffect(() => {
     if (firstError !== undefined) setSettingsOpen(true);
@@ -2044,14 +2039,10 @@ export function DraftSessionView({
   const changeAgent = (agent: string) => {
     if (draftView.kind === "resolved") draftView.onAgentChange(agent);
   };
-  const submit = (text: string, images: readonly DraftImage[]) => {
+  const submit = (images: readonly DraftImage[]) => {
     if (draftView.kind === "resolved") {
-      if (hasSettingsError) {
-        setSettingsOpen(true);
-        setBlockedSendAttempt((attempt) => attempt + 1);
-      }
       requestNotificationPermissionFromGesture();
-      draftView.onSubmit(text, images);
+      draftView.onSubmit(images);
     }
   };
 
@@ -2074,7 +2065,6 @@ export function DraftSessionView({
           errors={settings.errors.filter(
             (error) => error !== entryWriteError && error !== agentWriteError,
           )}
-          blockedSendAttempt={blockedSendAttempt}
           disabledReason={
             draftView.disabled
               ? "Task settings are unavailable while the draft is locked"
@@ -2083,7 +2073,7 @@ export function DraftSessionView({
                 : undefined
           }
           overridesLocked={settings.settingsLocked || !draftView.metadataReady}
-          titleLocked={draftView.waiting || settings.titleLocked}
+          titleLocked={settings.titleLocked}
           onTitleChange={settings.onTitleChange}
           onOverridesChange={settings.onOverridesChange}
         />
@@ -2095,11 +2085,9 @@ export function DraftSessionView({
       settingsDefaults,
       settingsAgent,
       createdByTid,
-      blockedSendAttempt,
       entryWriteError,
       agentWriteError,
       draftView.disabled,
-      draftView.waiting,
       draftView.metadataReady,
     ],
   );
@@ -2143,6 +2131,11 @@ export function DraftSessionView({
             <LogoBanner />
           </div>
           {notices && <NoticeBar notices={notices} />}
+          {taskError && (
+            <p class="task-settings-error" role="alert">
+              {taskError}
+            </p>
+          )}
           <SessionConfig
             entryPoints={entryPoints}
             selected={draftView.entryPoint}
@@ -2197,15 +2190,11 @@ export function DraftSessionView({
             }
             value={draftView.text}
             onChange={changeText}
+            onBlur={
+              draftView.kind === "resolved" ? draftView.onBlur : undefined
+            }
             onSubmit={submit}
-            submitDisabled={
-              !draftView.submitReady || draftView.waiting === true
-            }
-            submitLabel={
-              draftView.lifecycle === "submitting" || draftView.waiting === true
-                ? "Submitting…"
-                : undefined
-            }
+            submitDisabled={!draftView.submitReady}
             composerResetToken={draftView.composerResetToken}
             imageStore={imageStore}
             tid={draftView.remoteTid ?? undefined}

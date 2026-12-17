@@ -1,9 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { resetTaskForReload } from "../historyReplayReset";
-import {
-  applyRecoveredInputDraft,
-  createOrdinaryDraftStore,
-} from "../ordinaryDraftStore";
+import { prepend } from "../composerModel";
 import {
   acknowledgeRecoveredDrafts,
   appendRecoveredDraft,
@@ -12,13 +9,11 @@ import {
 } from "../taskFrames";
 import { makeTaskState } from "../types";
 
-describe("applyRecoveredInputDraft", () => {
+describe("prepend", () => {
   it.each(["", " \n\t "])(
     "restores a prompt into a blank composer (%j)",
     (current) => {
-      expect(applyRecoveredInputDraft("Restored prompt\n", current)).toBe(
-        "Restored prompt\n",
-      );
+      expect(prepend("Restored prompt\n", current)).toBe("Restored prompt\n");
     },
   );
 
@@ -31,10 +26,10 @@ describe("applyRecoveredInputDraft", () => {
       " Recovered prompt\n\nUser draft ",
     ],
   ])("prepends %j to the current draft %j", (recovered, current, expected) => {
-    expect(applyRecoveredInputDraft(recovered, current)).toBe(expected);
+    expect(prepend(recovered, current)).toBe(expected);
   });
 
-  it("prepends a prompt recovered at replay end after consuming Unsend recovery", () => {
+  it("keeps a replay omission available after acknowledging Unsend recovery", () => {
     const unsent = "Unsent follow-up";
     const omitted = "Prompt missing from replay";
     const task = resetTaskForReload({ ...makeTaskState(1), driver: "claude" }, [
@@ -53,52 +48,17 @@ describe("applyRecoveredInputDraft", () => {
     });
 
     const confirmedUnsend = appendRecoveredDraft(replaying, unsent);
-    const store = createOrdinaryDraftStore();
-    store.ensure(confirmedUnsend.uuid, "");
-    store.recover(confirmedUnsend.uuid, confirmedUnsend.recoveredDrafts);
-    expect(store.read(confirmedUnsend.uuid)).toBe(unsent);
+    expect(confirmedUnsend.recoveredDrafts).toEqual([{ seq: 1, text: unsent }]);
     const replayed = applyTaskControl(
       acknowledgeRecoveredDrafts(confirmedUnsend, 1),
       { type: "task_history_end", tid: 1 },
     );
     expect(replayed.recoveredDrafts).toEqual([{ seq: 2, text: omitted }]);
-    store.recover(replayed.uuid, replayed.recoveredDrafts);
-    expect(store.read(replayed.uuid)).toBe(`${omitted}\n\n${unsent}`);
   });
 
-  it("compares normalized line endings before deduplicating", () => {
-    expect(applyRecoveredInputDraft("First\r\nsecond", " First\rsecond ")).toBe(
-      " First\nsecond ",
+  it("normalizes line endings on both sides and retains identical text", () => {
+    expect(prepend("First\r\nsecond", " First\rsecond ")).toBe(
+      "First\nsecond\n\nFirst\nsecond ",
     );
   });
-
-  it.each(["Restored prompt", " \nRestored prompt\t "])(
-    "keeps the existing draft %j when it matches the recovery",
-    (current) => {
-      expect(applyRecoveredInputDraft("Restored prompt", current)).toBe(
-        current,
-      );
-    },
-  );
-});
-
-it("applies sequenced recoveries once for the lifetime of a draft entry", () => {
-  const store = createOrdinaryDraftStore();
-  const taskUuid = "task";
-  const listener = vi.fn();
-  const first = { seq: 1, text: "First" };
-  const second = { seq: 2, text: "Second" };
-  store.ensure(taskUuid, "");
-  store.register(taskUuid, listener);
-  listener.mockClear();
-
-  expect(store.recover(taskUuid, [first, second])).toBe(true);
-  expect(store.recover(taskUuid, [first, second])).toBe(false);
-  expect(store.read(taskUuid)).toBe("Second\n\nFirst");
-  expect(listener).toHaveBeenCalledExactlyOnceWith("Second\n\nFirst");
-
-  store.retire(taskUuid);
-  store.ensure(taskUuid, "");
-  store.recover(taskUuid, [first]);
-  expect(store.read(taskUuid)).toBe("First");
 });

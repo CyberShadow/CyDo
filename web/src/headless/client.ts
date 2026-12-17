@@ -728,7 +728,14 @@ export class HarnessClient {
   }
 
   saveDraft(tid: number, draft: string) {
-    this.send({ type: "set_draft", tid, content: draft });
+    const task = this.tasks.get(tid);
+    if (!task) throw new Error(`Unknown task ${tid}`);
+    this.send({
+      type: "set_draft",
+      tid,
+      base_rev: task.draftRev,
+      content: draft,
+    });
   }
 
   seal(

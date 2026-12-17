@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+
 import { taskListEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import type { Connection } from "./connection";

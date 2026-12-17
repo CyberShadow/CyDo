@@ -353,13 +353,13 @@ function AppContent() {
     loadMoreHistory,
     loadAllHistory,
     unsendMessage,
+    recallOutboxItem,
     backgroundToolCall,
     compactTask,
     approveRetry,
     undoConfirm,
     undoDismiss,
     dismissAttention,
-    acknowledgeRecoveredDrafts,
     ordinaryDraftStore,
     readInputDraft,
     pendingTitleSaves,
@@ -902,6 +902,7 @@ function AppContent() {
                         composer={draftComposer}
                         unresolvedProjectMessage={unresolvedProjectMessage}
                         taskDriver={draftTask?.driver}
+                        taskError={draftTask?.error}
                         agentBound={draftTask?.agentBound}
                         firstSubmissionAccepted={
                           draftTask?.firstSubmissionAccepted
@@ -990,14 +991,12 @@ function AppContent() {
                           onLoadMoreHistory={loadMoreHistory}
                           onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}
+                          onRecall={recallOutboxItem}
                           onBackgroundToolCall={backgroundToolCall}
                           onCompactTask={compactTask}
                           onApproveRetry={approveRetry}
                           onUndoConfirm={undoConfirm}
                           onUndoDismiss={undoDismiss}
-                          onAcknowledgeRecoveredDrafts={
-                            acknowledgeRecoveredDrafts
-                          }
                           ordinaryDraftStore={ordinaryDraftStore}
                           onSaveDraft={saveDraft}
                           theme={theme}

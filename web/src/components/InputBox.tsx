@@ -1,6 +1,6 @@
+import { hasDraftText, trimD, trimEndD } from "../composerModel";
 import { SuggestionChipContext } from "./SuggestionChip";
 import closeIcon from "../icons/close.svg?raw";
-import type { RecoveredDraft } from "../types";
 import { debounce } from "../debounce";
 import { RefObject } from "preact";
 import {
@@ -16,7 +16,6 @@ import type { DraftSaveTrigger } from "../connection";
 import { useDevMode } from "../devMode";
 import { draftImageUrl, type PendingImage } from "../draftImages";
 import type { DraftImageUploads } from "../draftImageUploads";
-import { outbox } from "../outbox";
 import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { isHeicType, sniffImageType } from "../imageSniff";
 import type {
@@ -33,11 +32,11 @@ import {
   type ControlledImageStore,
 } from "../controlledImageStore";
 import {
-  normalizeTextareaValue,
   type DraftSuggestionOrigin,
   type SuggestionOutcome,
   type OrdinaryDraftStore,
 } from "../ordinaryDraftStore";
+import { normalizeTextareaValue, trimStartD } from "../composerModel";
 
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
 
@@ -49,6 +48,7 @@ interface CommonProps {
   isProcessing: boolean;
   ending?: boolean;
   disabled: boolean;
+  submitDisabled?: boolean;
   inputRef?: RefObject<HTMLTextAreaElement>;
   insertTextRef?: RefObject<((text: string) => void) | null>;
   pasteTextRef?: RefObject<((text: string) => void) | null>;
@@ -57,7 +57,6 @@ interface CommonProps {
 
 interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
-  sendBlocked?: { reason: string; label: string };
   onSend: (text: string, images?: readonly DraftImage[]) => boolean;
   suggestionSendAllowed?: boolean;
   canActivateSuggestion?: (fill: boolean) => boolean;
@@ -65,11 +64,10 @@ interface OrdinaryProps extends CommonProps {
   draftImageUploads: DraftImageUploads;
   sessionId: string;
   tid?: number;
-  recoveredDrafts: readonly RecoveredDraft[];
-  onRecoveredDraftsConsumed?: (throughSeq: number) => void;
+  hiddenImageIds?: Set<string>;
   serverDraft?: string;
   ordinaryDraftStore: OrdinaryDraftStore;
-  onSaveDraft?: (text: string, trigger: DraftSaveTrigger) => boolean;
+  onSaveDraft?: (trigger: DraftSaveTrigger) => boolean;
   readSuggestionTraceId?: () => string | undefined;
   onSuggestionOutcome?: (outcome: SuggestionOutcome, sentText: string) => void;
 }
@@ -78,13 +76,12 @@ interface ControlledProps extends CommonProps {
   mode: "controlled";
   value: string;
   onChange: (value: string) => void;
-  onSubmit: (text: string, images: readonly DraftImage[]) => void;
+  onBlur?: () => void;
+  onSubmit: (images: readonly DraftImage[]) => void;
   tid?: number;
   serverDraftImages?: DraftImageList;
   draftImageUploads?: DraftImageUploads;
   onRemoveAttachment?: (id: string) => void;
-  submitDisabled?: boolean;
-  submitLabel?: string;
   composerResetToken: number;
   imageStore?: ControlledImageStore;
   imageKey?: string;
@@ -518,10 +515,7 @@ function inputPlaceholder({
   ending,
   disabled,
   isProcessing,
-  sendBlocked,
-}: Pick<CommonProps, "ending" | "disabled" | "isProcessing"> &
-  Pick<OrdinaryProps, "sendBlocked">) {
-  if (sendBlocked) return sendBlocked.reason;
+}: Pick<CommonProps, "ending" | "disabled" | "isProcessing">) {
   return ending
     ? "Session ending..."
     : disabled
@@ -547,12 +541,15 @@ function sameItems<T>(left: readonly T[], right: readonly T[]) {
   );
 }
 
+const visibleComposerImages = new Set<string>();
+
 function useComposerImages(
   tid: number | undefined,
   list: DraftImageList,
   uploads: DraftImageUploads | undefined,
+  hidden = visibleComposerImages,
 ) {
-  function readImages(hidden: ReadonlySet<string>) {
+  const imageView = () => {
     if (tid === undefined) return { persisted: [], pending: [] };
     return (
       uploads?.view(tid, list, hidden) ?? {
@@ -560,52 +557,34 @@ function useComposerImages(
         pending: [],
       }
     );
-  }
-  const imageView = () =>
-    readImages(tid === undefined ? new Set() : outbox.hiddenDraftImageIds(tid));
+  };
   const subscribe = useCallback(
-    (listener: () => void) => {
-      if (tid === undefined) return () => {};
-      const unsubscribeUploads = uploads?.subscribe(listener);
-      const unsubscribeOutbox = outbox.subscribe(listener);
-      return () => {
-        unsubscribeUploads?.();
-        unsubscribeOutbox();
-      };
-    },
-    [tid, uploads],
+    (listener: () => void) => uploads?.subscribe(listener) ?? (() => {}),
+    [uploads],
   );
   const cache = useRef<{
-    view: ReturnType<typeof readImages>;
+    view: ReturnType<typeof imageView>;
     refusals: readonly string[];
-    entries: ReturnType<typeof outbox.byTidSnapshot> | undefined;
-    hidden: ReadonlySet<string>;
   }>();
   const { view, refusals } = useLayoutExternalStore(subscribe, () => {
-    const hidden =
-      tid === undefined ? new Set<string>() : outbox.hiddenDraftImageIds(tid);
-    const entries = tid === undefined ? undefined : outbox.byTidSnapshot(tid);
-    const view = readImages(hidden);
+    const view = imageView();
     const refusals = tid === undefined ? [] : (uploads?.refusals(tid) ?? []);
     const previous = cache.current;
     if (
       previous &&
-      previous.entries === entries &&
-      previous.hidden.size === hidden.size &&
-      [...hidden].every((id) => previous.hidden.has(id)) &&
       sameItems(previous.view.persisted, view.persisted) &&
       sameItems(previous.view.pending, view.pending) &&
       sameItems(previous.refusals, refusals)
     )
       return previous;
-    return (cache.current = { view, refusals, entries, hidden });
+    return (cache.current = { view, refusals });
   });
   return { ...view, refusals, imageView };
 }
 
 function OrdinaryInputBox({
   onSend,
-  sendBlocked,
+  submitDisabled = false,
   suggestionSendAllowed = false,
   canActivateSuggestion,
   onInterrupt,
@@ -617,10 +596,9 @@ function OrdinaryInputBox({
   getHeicConversion,
   sessionId,
   tid,
-  recoveredDrafts,
-  onRecoveredDraftsConsumed,
   serverDraft,
   serverDraftImages = emptyDraftImageList,
+  hiddenImageIds,
   draftImageUploads,
   ordinaryDraftStore,
   onSaveDraft,
@@ -649,26 +627,35 @@ function OrdinaryInputBox({
   const saveDraftDebounced = useMemo(
     () =>
       debounce((trigger: DraftSaveTrigger) => {
-        if (draftActive.current && onSaveDraft)
-          ordinaryDraftStore.save(sessionId, (draft) =>
-            onSaveDraft(draft, trigger),
-          );
+        if (draftActive.current && onSaveDraft) onSaveDraft(trigger);
       }, 500),
-    [onSaveDraft, ordinaryDraftStore, sessionId],
+    [onSaveDraft],
   );
-  const saveRecovery = useCallback(() => {
-    if (onSaveDraft)
-      ordinaryDraftStore.saveRecovery(sessionId, (draft) =>
-        onSaveDraft(draft, "recovery"),
-      );
-  }, [onSaveDraft, ordinaryDraftStore, sessionId]);
   const applyText = useCallback(
-    (next: string) => {
+    (next: string, prepended?: boolean) => {
+      const previous = normalizeTextareaValue(textRef.current);
+      const textarea = textareaRef.current;
+      if (
+        prepended &&
+        next !== previous &&
+        textarea === document.activeElement &&
+        textarea
+      ) {
+        const trimmed = trimStartD(previous);
+        const removedLead = previous.length - trimmed.length;
+        const prefix = next.length - trimmed.length;
+        recoverySelection.current = {
+          start: prefix + Math.max(0, textarea.selectionStart - removedLead),
+          end: prefix + Math.max(0, textarea.selectionEnd - removedLead),
+          direction: textarea.selectionDirection,
+        };
+      }
       if (next !== textRef.current) saveDraftDebounced.cancel();
       textRef.current = next;
+      if (textarea && textarea.value !== next) textarea.value = next;
       setText(next);
     },
-    [saveDraftDebounced],
+    [saveDraftDebounced, textareaRef],
   );
 
   const {
@@ -676,7 +663,12 @@ function OrdinaryInputBox({
     pending,
     imageView,
     refusals: uploadRefusals,
-  } = useComposerImages(tid, serverDraftImages, draftImageUploads);
+  } = useComposerImages(
+    tid,
+    serverDraftImages,
+    draftImageUploads,
+    hiddenImageIds,
+  );
   const {
     attachmentsBusy,
     isDragging,
@@ -720,14 +712,12 @@ function OrdinaryInputBox({
       saveDraftDebounced.cancel();
       window.removeEventListener("pagehide", flushDraft);
     };
-    ordinaryDraftStore.ensure(sessionId, serverDraft ?? "");
     const unregister = ordinaryDraftStore.register(
       sessionId,
       applyText,
       invalidate,
     );
     draftActive.current = true;
-    saveRecovery();
     window.addEventListener("pagehide", flushDraft);
 
     return () => {
@@ -736,13 +726,7 @@ function OrdinaryInputBox({
       unregister();
     };
     // The snapshot seeds a new owner. Remote updates reach the registered listener.
-  }, [
-    applyText,
-    ordinaryDraftStore,
-    saveDraftDebounced,
-    saveRecovery,
-    sessionId,
-  ]);
+  }, [applyText, ordinaryDraftStore, saveDraftDebounced, sessionId]);
 
   useEffect(() => {
     const clearPendingChipDrag = () => {
@@ -776,7 +760,7 @@ function OrdinaryInputBox({
     insertTextRef.current = (quoted: string) => {
       const previous = textRef.current;
       changeDraft.current(
-        previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted,
+        hasDraftText(previous) ? `${trimEndD(previous)}\n\n${quoted}` : quoted,
       );
       textareaRef.current?.focus();
       requestAnimationFrame(() => {
@@ -839,44 +823,12 @@ function OrdinaryInputBox({
     }
   }, [text, textareaRef]);
 
-  useEffect(() => {
-    const lastRecovery = recoveredDrafts.at(-1);
-    if (!lastRecovery || !draftActive.current) return;
-    // Textarea selection offsets count CRLF as a single newline.
-    const current = normalizeTextareaValue(textRef.current);
-    const textarea = textareaRef.current;
-    const selection = textarea &&
-      textarea === document.activeElement && {
-        start: textarea.selectionStart,
-        end: textarea.selectionEnd,
-        direction: textarea.selectionDirection,
-      };
-    const trimmedStart = current.trimStart();
-    const changed = ordinaryDraftStore.recover(sessionId, recoveredDrafts);
-    if (changed) saveRecovery();
-    if (changed && selection && trimmedStart) {
-      const removedLead = current.length - trimmedStart.length;
-      const prefixLen = textRef.current.length - trimmedStart.length;
-      recoverySelection.current = {
-        start: Math.max(selection.start - removedLead, 0) + prefixLen,
-        end: Math.max(selection.end - removedLead, 0) + prefixLen,
-        direction: selection.direction,
-      };
-    }
-    onRecoveredDraftsConsumed?.(lastRecovery.seq);
-  }, [
-    recoveredDrafts,
-    onRecoveredDraftsConsumed,
-    ordinaryDraftStore,
-    saveRecovery,
-    sessionId,
-    textareaRef,
-  ]);
-
   const composerBlocked = (pending: readonly PendingImage[]) =>
-    disabled || !!ending || attachmentsBusy(pending);
-  const cannotSend = (pending: readonly PendingImage[]) =>
-    composerBlocked(pending) || sendBlocked !== undefined;
+    disabled ||
+    submitDisabled ||
+    !!ending ||
+    tid === undefined ||
+    attachmentsBusy(pending);
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
     clearRefusals();
@@ -887,9 +839,12 @@ function OrdinaryInputBox({
   const emptyAvailableDraft = (
     draft: string,
     pending: readonly PendingImage[],
-  ) => !draft.trim() && !attachmentsBusy(pending);
+  ) => !hasDraftText(draft) && !attachmentsBusy(pending);
   const inlineEnabled =
-    suggestionSendAllowed && !disabled && emptyAvailableDraft(text, pending);
+    suggestionSendAllowed &&
+    !disabled &&
+    !submitDisabled &&
+    emptyAvailableDraft(text, pending);
   const activateInlineSuggestion = (suggestion: string, fill: boolean) => {
     if (
       !canActivateSuggestion?.(fill) ||
@@ -928,23 +883,12 @@ function OrdinaryInputBox({
 
   const send = () => {
     const { persisted: images, pending } = imageView();
-    if (!draftActive.current || cannotSend(pending)) return;
-    const trimmed = text.trim();
+    if (!draftActive.current || composerBlocked(pending)) return;
+    const trimmed = trimD(textRef.current);
     if (!trimmed && images.length === 0) return;
     const origin = ordinaryDraftStore.readSuggestionOrigin(sessionId);
-    if (textRef.current) {
-      ordinaryDraftStore.discard(sessionId);
-      saveDraftDebounced.cancel();
-      onSaveDraft?.("", "submit_clear");
-    } else {
-      saveDraftDebounced.flush("submit_clear");
-    }
-    const accepted = sendMessage(
-      trimmed,
-      images.length > 0 ? images : undefined,
-    );
-    if (!accepted && origin)
-      ordinaryDraftStore.restoreSuggestionOrigin(sessionId, origin);
+    const accepted = sendMessage(trimmed, images);
+    if (accepted) saveDraftDebounced.cancel();
     if (accepted && devMode && origin) onSuggestionOutcome?.(origin, trimmed);
     textareaRef.current?.focus();
   };
@@ -990,9 +934,8 @@ function OrdinaryInputBox({
       <textarea
         key="textarea"
         ref={textareaRef}
-        class={`text-input input-textarea${sendBlocked ? " input-textarea-blocked" : ""}`}
+        class="text-input input-textarea"
         value={text}
-        aria-busy={recoveredDrafts.length > 0}
         onInput={(event) => {
           const chipText = pendingChipDragText.current;
           const chip =
@@ -1010,7 +953,6 @@ function OrdinaryInputBox({
           ending,
           disabled,
           isProcessing,
-          sendBlocked,
         })}
         disabled={disabled}
         rows={1}
@@ -1035,11 +977,16 @@ function OrdinaryInputBox({
       <button
         key="send"
         class="btn btn-send"
+        onMouseDown={(event) => {
+          event.preventDefault();
+        }}
         onClick={send}
-        title={sendBlocked?.reason}
-        disabled={cannotSend(pending) || (!text.trim() && images.length === 0)}
+        disabled={
+          composerBlocked(pending) ||
+          (!hasDraftText(text) && images.length === 0)
+        }
       >
-        {sendBlocked?.label ?? "Send"}
+        Send
       </button>
     </div>
   );
@@ -1055,9 +1002,9 @@ function ControlledInputBox({
   getHeicConversion,
   value,
   onChange,
+  onBlur,
   onSubmit,
   submitDisabled = false,
-  submitLabel = "Send",
   composerResetToken,
   imageStore,
   imageKey,
@@ -1101,7 +1048,11 @@ function ControlledInputBox({
     draftImageUploads,
   );
   const sendBlocked = (pending: readonly PendingImage[]) =>
-    disabled || submitDisabled || !!ending || attachmentsBusy(pending);
+    disabled ||
+    submitDisabled ||
+    tid === undefined ||
+    !!ending ||
+    attachmentsBusy(pending);
   const allRefusals = [
     ...refusals(images.length + pending.length > 0),
     ...uploadRefusals,
@@ -1116,7 +1067,9 @@ function ControlledInputBox({
 
   useLayoutEffect(() => {
     valueRef.current = value;
-  }, [value]);
+    const textarea = textareaRef.current;
+    if (textarea && textarea.value !== value) textarea.value = value;
+  });
 
   const change = (next: string) => {
     valueRef.current = next;
@@ -1127,7 +1080,9 @@ function ControlledInputBox({
     if (!insertTextRef) return;
     insertTextRef.current = (quoted: string) => {
       const previous = valueRef.current;
-      change(previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted);
+      change(
+        hasDraftText(previous) ? `${trimEndD(previous)}\n\n${quoted}` : quoted,
+      );
       textareaRef.current?.focus();
       requestAnimationFrame(() => {
         if (textareaRef.current)
@@ -1176,9 +1131,12 @@ function ControlledInputBox({
 
   const submit = () => {
     const { persisted, pending } = imageView();
-    const text = valueRef.current.trim();
-    if (sendBlocked(pending) || (!text && !persisted.length)) return;
-    onSubmit(text, persisted);
+    if (
+      sendBlocked(pending) ||
+      (!hasDraftText(valueRef.current) && !persisted.length && !staged.length)
+    )
+      return;
+    onSubmit(persisted);
     clearRefusals();
     textareaRef.current?.focus();
   };
@@ -1242,6 +1200,7 @@ function ControlledInputBox({
         onInput={(event) => {
           change((event.target as HTMLTextAreaElement).value);
         }}
+        onBlur={onBlur}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
         placeholder={inputPlaceholder({ ending, disabled, isProcessing })}
@@ -1263,12 +1222,16 @@ function ControlledInputBox({
       <button
         key="send"
         class="btn btn-send"
+        onMouseDown={(event) => {
+          event.preventDefault();
+        }}
         onClick={submit}
         disabled={
-          sendBlocked(pending) || (!value.trim() && images.length === 0)
+          sendBlocked(pending) ||
+          (!hasDraftText(value) && images.length === 0 && staged.length === 0)
         }
       >
-        {submitLabel}
+        Send
       </button>
     </div>
   );

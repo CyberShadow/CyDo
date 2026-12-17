@@ -448,7 +448,7 @@ harnessTest(
     await fillComposer(client, tid, prompt);
     // master resume.spec.ts:382
     await expect(view.locator(".btn-send:visible").first()).toBeEnabled();
-    client.draftStore.write(client.tasks.get(tid)!.uuid, "");
+    // Clear the draft saved by fillComposer before sending the raw message.
     client.saveDraft(tid, "");
     client.sendMessage(tid, prompt);
     await waitForTaskResult(client, tid, "sub-task-done");

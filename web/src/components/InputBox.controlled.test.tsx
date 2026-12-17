@@ -135,7 +135,7 @@ function mockImageReader() {
 describe("controlled InputBox", () => {
   let container: HTMLDivElement;
   let changes: string[];
-  let submits: Array<{ text: string; images: readonly DraftImage[] }>;
+  let submits: Array<readonly DraftImage[]>;
 
   const mount = (
     value: string,
@@ -148,12 +148,13 @@ describe("controlled InputBox", () => {
           heicConversion={{ available: false }}
           getHeicConversion={() => ({ available: false })}
           mode="controlled"
+          tid={42}
           value={value}
           onChange={(next) => {
             changes.push(next);
           }}
-          onSubmit={(text, images) => {
-            submits.push({ text, images });
+          onSubmit={(images) => {
+            submits.push(images);
           }}
           composerResetToken={composerResetToken}
           onInterrupt={() => {}}
@@ -184,6 +185,28 @@ describe("controlled InputBox", () => {
     container.remove();
   });
 
+  it("treats U+0085 alone as blank on controlled Send", async () => {
+    mount("\u0085");
+
+    expect(send().disabled).toBe(true);
+    await updateInput(() => {
+      textarea().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+    });
+    expect(submits).toEqual([]);
+  });
+
+  it("allows U+FEFF alone as content on controlled Send", async () => {
+    mount("\uFEFF");
+
+    expect(send().disabled).toBe(false);
+    await updateInput(() => {
+      send().click();
+    });
+    expect(submits).toEqual([[]]);
+  });
+
   it("renders the supplied value and emits the exact controlled edit", async () => {
     mount("first value");
     expect(textarea().value).toBe("first value");
@@ -198,13 +221,13 @@ describe("controlled InputBox", () => {
     expect(textarea().value).toBe("server snapshot");
   });
 
-  it("does not consult or mutate the ordinary draft cache", async () => {
-    const ordinaryDraftStore = createOrdinaryDraftStore();
-    ordinaryDraftStore.ensure("ordinary-session", "ordinary cached text");
+  it("uses the controlled value and reports edits through onChange", async () => {
+    const read = vi.fn(() => "ordinary model text");
+    const edit = vi.fn();
+    const ordinaryDraftStore = createOrdinaryDraftStore(read, edit);
     mount("controlled text", 0, {
       sessionId: "ordinary-session",
       serverDraft: "ordinary server text",
-      recoveredDrafts: [{ seq: 1, text: "ordinary recovered text" }],
       ordinaryDraftStore,
     });
 
@@ -215,14 +238,12 @@ describe("controlled InputBox", () => {
     });
 
     expect(changes).toEqual(["new controlled text"]);
-    expect(ordinaryDraftStore.read("ordinary-session")).toBe(
-      "ordinary cached text",
-    );
+    expect(read).not.toHaveBeenCalled();
+    expect(edit).not.toHaveBeenCalled();
   });
 
   it("restores only the supplied snapshot after unmount and remount", () => {
-    const ordinaryDraftStore = createOrdinaryDraftStore();
-    ordinaryDraftStore.ensure("ordinary-session", "stale cache");
+    const ordinaryDraftStore = createOrdinaryDraftStore(() => "stale text");
     mount("slot snapshot", 0, { ordinaryDraftStore });
     void act(() => {
       render(null, container);
@@ -313,15 +334,14 @@ describe("controlled InputBox", () => {
       send().click();
     });
     expect(changes).toEqual([]);
-    expect(submits).toEqual([{ text: "send this", images: [image] }]);
+    expect(submits).toEqual([[image]]);
     expect(textarea().value).toBe("  send this  ");
 
     mount("  send this  ", 0, {
       ...attachments,
       disabled: true,
-      submitLabel: "Submitting…",
     });
-    expect(send().textContent).toBe("Submitting…");
+    expect(send().textContent).toBe("Send");
     expect(send().disabled).toBe(true);
     expect(container.querySelectorAll(".image-preview img")).toHaveLength(1);
 
@@ -329,10 +349,10 @@ describe("controlled InputBox", () => {
     expect(container.querySelectorAll(".image-preview img")).toHaveLength(0);
   });
 
-  it("disables Send for an unbound image-only composition", async () => {
+  it("keeps Send disabled after an unbound image is ready", async () => {
     const imageReader = mockImageReader();
     try {
-      mount("", 0);
+      mount("", 0, { tid: undefined });
       await updateInput(() => pasteImage(textarea()));
       await imageReader.completeNext();
       await waitFor(() => {
@@ -591,7 +611,6 @@ describe("controlled InputBox", () => {
           disabled={false}
           sessionId="ordinary-image-session"
           tid={42}
-          recoveredDrafts={[]}
           ordinaryDraftStore={ordinaryDraftStore}
           serverDraftImages={serverDraftImages}
           draftImageUploads={draftImageUploads}

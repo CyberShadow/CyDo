@@ -10,13 +10,12 @@ import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { options, type VNode } from "preact";
 import { act } from "preact/test-utils";
-import { assert, expect, it, onTestFinished, vi } from "vitest";
+import { assert, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "./app";
 import { Markdown } from "./components/Markdown";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { TaskOrigin } from "./components/TaskOrigin";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
-import { outbox } from "./outbox";
 import type {
   AgnosticEvent,
   ServerStatusMessage,
@@ -31,6 +30,10 @@ import {
 } from "./test-support/renderCounts";
 import { makeTaskState, type DisplayMessage } from "./types";
 import { TaskStoreContext } from "./useTaskStore";
+
+beforeEach(() => {
+  sessionStorage.clear();
+});
 
 vi.hoisted(() => {
   vi.stubGlobal("requestIdleCallback", vi.fn());
@@ -398,20 +401,38 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
       );
     });
     expect(location.pathname).toBe(`/source/project/task/${tid}`);
-    const writeId = connection.saveDraft.mock.lastCall?.[3];
+    expect(connection.writeComposer).not.toHaveBeenCalled();
+    await flushPublication(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: taskListEntry({
+          tid,
+          workspace: "source",
+          project_path: projectPath,
+          entry_point: "entry",
+          agent_name: "agent",
+          status: "pending",
+          draft: "",
+          draft_rev: 0,
+        }),
+      });
+    });
+    const request = connection.writeComposer.mock.lastCall?.[0];
+    const writeId = request?.correlation_id;
     assert(writeId);
     await act(() => {
+      connection.onControlMessage(draftUpdatedMessage(tid, 1, "A", writeId));
       connection.onControlMessage({
         type: "task_write_result",
         tid,
         correlation_id: writeId,
       });
     });
-    connection.saveDraft.mockClear();
+    connection.writeComposer.mockClear();
     takeCounts();
     const sameTitle = await type("A\nB");
     const changedTitle = await type("AB\nB");
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.writeComposer).not.toHaveBeenCalled();
     const composerCounts = {
       ...idlePaneCounts,
       DraftSessionHost: 1,
@@ -800,18 +821,26 @@ it("updates only the last assistant row on a text delta in a ten-turn transcript
   expect(setup.rowBuilds).toBe(20);
 });
 
-async function queueCompletionPlaceholder(transcript: Element) {
-  const nonce = "render-isolation-completion-outbox";
-  const content = "Queued during completion";
-  onTestFinished(() =>
-    act(() => {
-      outbox.remove(nonce);
-    }),
-  );
-  await act(() => {
-    outbox.add({ tid, nonce, content, createdAt: 1 });
+function publishQueuedMessage(tid: number, id: string, text: string) {
+  connection.onControlMessage({
+    type: "draft_updated",
+    tid,
+    op: "seal",
+    rev: 1,
+    text: "",
+    outbox: [{ id, text, state: "queued", images: [] }],
   });
-  expect(transcript.textContent).toContain(content);
+}
+
+async function queueCompletionPlaceholder(
+  transcript: Element,
+  flushPublication: (fn: () => void) => Promise<void>,
+) {
+  const text = "Queued during completion";
+  await flushPublication(() => {
+    publishQueuedMessage(tid, "render-isolation-completion-outbox", text);
+  });
+  expect(transcript.textContent).toContain(text);
 }
 
 it("renders the list and only the completed row on item completion", async () => {
@@ -825,7 +854,7 @@ it("renders the list and only the completed row on item completion", async () =>
   expect(takeCounts().MessageView).toBe(20);
   expect(takeTranscriptRenders().listTids).toContain(tid);
 
-  await queueCompletionPlaceholder(transcript);
+  await queueCompletionPlaceholder(transcript, flushPublication);
   takeCounts();
   takeTranscriptRenders();
 
@@ -909,7 +938,10 @@ it("isolates sub-agent text renders on delta and completion", async () => {
   });
   expect(setup.nested).toBeGreaterThan(0);
 
-  await queueCompletionPlaceholder(root.querySelector(".message-list")!);
+  await queueCompletionPlaceholder(
+    root.querySelector(".message-list")!,
+    flushPublication,
+  );
   takeCounts();
   takeTranscriptRenders();
 
@@ -994,7 +1026,7 @@ it("updates only the owning row when nested completion shares its tool ID with e
   expect(setup.get(earlier!.id)).toBeGreaterThan(0);
   expect(setup.get(owner!.id)).toBeGreaterThan(0);
 
-  await queueCompletionPlaceholder(transcript);
+  await queueCompletionPlaceholder(transcript, flushPublication);
   takeTranscriptRenders();
   takeRowRenders();
 
@@ -1385,16 +1417,13 @@ it("updates only suggestion chips when composer eligibility changes", async () =
   }
 });
 
-it("disables a sent suggestion immediately while older history is replaying", async () => {
+it("seals a suggestion while older history is replaying", async () => {
   const { root, flushPublication } = await mountTranscript(
     "Try <suggestion>run the tests</suggestion>.",
     undefined,
     false,
     { ask: false, historyWindowStart: 4 },
   );
-  onTestFinished(() => {
-    for (const { nonce } of outbox.byTid(tid)) outbox.remove(nonce);
-  });
   const chip = root.querySelector<HTMLElement>(".suggestion-chip")!;
   expect(chip.getAttribute("aria-disabled")).toBe("false");
   const loadMore = Array.from(root.querySelectorAll("button")).find(
@@ -1423,13 +1452,13 @@ it("disables a sent suggestion immediately while older history is replaying", as
   // Replay still owns transcript publication, while current task eligibility
   // is already visible to the chip.
   expect(store.getByTid(tid)?.isProcessing).toBe(false);
-  expect(chip.getAttribute("aria-disabled")).toBe("true");
-  await act(() => {
-    chip.click();
-  });
-  expect(outbox.byTid(tid).map((entry) => entry.content)).toEqual([
-    [{ type: "text", text: "run the tests" }],
-  ]);
+  expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "seal_draft",
+      text: "run the tests",
+      image_ids: [],
+    }),
+  );
 });
 
 it.each(["navigation", "disconnect"] as const)(
@@ -1454,7 +1483,7 @@ it.each(["navigation", "disconnect"] as const)(
       expect(chip.getAttribute("aria-disabled")).toBe("false");
       chip.click();
     });
-    expect(outbox.byTid(tid)).toEqual([]);
+    expect(connection.writeComposer).not.toHaveBeenCalled();
   },
 );
 
@@ -2116,45 +2145,35 @@ it("renders only the changed row in a hidden mounted transcript", async () => {
 });
 
 it("renders only the affected task's list for an outbox-only change", async () => {
-  const { activeList, hidden, takeCounts, takeTranscriptRenders } =
-    await mountTwoTranscripts();
+  const {
+    activeList,
+    hidden,
+    flushPublication,
+    takeCounts,
+    takeTranscriptRenders,
+  } = await mountTwoTranscripts();
   const backgroundList = hidden.querySelector(".message-list")!;
   expect(takeTranscriptRenders().listTids).toEqual(
     expect.arrayContaining([tid, backgroundTid]),
   );
-  const nonce = "render-isolation-outbox";
   const content = "Queued transcript message";
-  const backgroundNonce = "render-isolation-background-outbox";
-  const backgroundContent = "Queued background message";
+  const background = "Queued background message";
   expect(activeList.textContent).not.toContain(content);
 
-  try {
-    await act(() => {
-      outbox.add({
-        tid: backgroundTid,
-        nonce: backgroundNonce,
-        content: backgroundContent,
-        createdAt: 1,
-      });
-    });
-    expect(backgroundList.textContent).toContain(backgroundContent);
-    takeCounts();
-    takeTranscriptRenders();
+  await flushPublication(() => {
+    publishQueuedMessage(backgroundTid, "background-outbox", background);
+  });
+  expect(backgroundList.textContent).toContain(background);
+  takeCounts();
+  takeTranscriptRenders();
 
-    await act(() => {
-      outbox.add({ tid, nonce, content, createdAt: 1 });
-    });
-
-    expect(activeList.textContent).toContain(content);
-    expect(backgroundList.textContent).toContain(backgroundContent);
-    expect(backgroundList.textContent).not.toContain(content);
-    expect(takeTranscriptRenders().listTids).toEqual([tid]);
-  } finally {
-    await act(() => {
-      outbox.remove(nonce);
-      outbox.remove(backgroundNonce);
-    });
-  }
+  await flushPublication(() => {
+    publishQueuedMessage(tid, "active-outbox", content);
+  });
+  expect(activeList.textContent).toContain(content);
+  expect(backgroundList.textContent).toContain(background);
+  expect(backgroundList.textContent).not.toContain(content);
+  expect(takeTranscriptRenders().listTids).toEqual([tid]);
 });
 
 it("updates the draft creator when the draft's keyed snapshot changes", async () => {
@@ -2953,7 +2972,9 @@ it("restores the ordinary composer draft after eviction", async () => {
   // The save debounce elapses during the eviction grace period.
   await advance(defaultUnrenderAfter);
   expect(
-    connection.saveDraft.mock.calls.map(([id, draft]) => [id, draft]),
+    connection.writeComposer.mock.calls.map(([request]) =>
+      request.type === "set_draft" ? [request.tid, request.content] : null,
+    ),
   ).toContainEqual([tid, text]);
   await runIdle();
   expect(pane(tid)).toBeNull();
@@ -2995,14 +3016,17 @@ it("flushes a pending composer draft save on eviction", async () => {
   });
   await visitOtherTasks();
   await advance(idleDelay);
-  expect(connection.saveDraft).not.toHaveBeenCalled();
+  expect(connection.writeComposer).not.toHaveBeenCalled();
 
   await runIdle();
   expect(pane(tid)).toBeNull();
-  expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-    tid,
-    text,
-    "unmount",
+  expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "set_draft",
+      tid,
+      content: text,
+      trigger: "unmount",
+    }),
   );
 
   await revisitEvicted(tid);
@@ -3054,12 +3078,15 @@ it.each([false, true])(
     expect(pane(tid)).toBeNull();
 
     const sentText = remoteEdit ? "Changed on another client" : text;
-    if (remoteEdit) {
-      await flushPublication(() => {
-        connection.onControlMessage(draftUpdatedMessage(tid, 1, text, "save"));
+    const draftWrite = connection.writeComposer.mock.lastCall?.[0];
+    assert(draftWrite?.type === "set_draft");
+    await flushPublication(() => {
+      connection.onControlMessage(
+        draftUpdatedMessage(tid, 1, text, draftWrite.correlation_id),
+      );
+      if (remoteEdit)
         connection.onControlMessage(draftUpdatedMessage(tid, 2, sentText));
-      });
-    }
+    });
     await revisitEvicted(tid);
     expect(
       pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea")?.value,
@@ -3067,14 +3094,8 @@ it.each([false, true])(
     await act(() => {
       pane(tid)!.querySelector<HTMLButtonElement>(".btn-send")!.click();
     });
-    onTestFinished(() => {
-      for (const [, , nonce] of connection.sendMessage.mock.calls)
-        outbox.remove(nonce);
-    });
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      [{ type: "text", text: sentText }],
-      expect.any(String),
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "seal_draft", tid, text: sentText }),
     );
     if (remoteEdit) {
       expect(connection.sendSuggestionOutcome).not.toHaveBeenCalled();

@@ -21,7 +21,6 @@ import {
   SuggestionChipContext,
 } from "./SuggestionChip";
 import * as imageSniff from "../imageSniff";
-import { outbox } from "../outbox";
 import type {
   DraftImage,
   DraftImageList,
@@ -65,7 +64,14 @@ let currentConversion: HeicConversionStatus;
 const status = () => container.querySelector('[role="status"]');
 
 beforeEach(() => {
-  ordinaryDraftStore = createOrdinaryDraftStore();
+  const drafts = new Map<string, string>();
+  ordinaryDraftStore = createOrdinaryDraftStore(
+    (uuid) => drafts.get(uuid),
+    (uuid, text) => {
+      drafts.set(uuid, text);
+      ordinaryDraftStore.publish(uuid, false, true);
+    },
+  );
   draftImageUploads = createDraftImageUploads(uploadPending);
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -77,8 +83,6 @@ afterEach(() => {
   });
   container.remove();
   draftImageUploads.dispose();
-  outbox.removeForTask(tid);
-  outbox.removeForTask(tid + 1);
   vi.restoreAllMocks();
 });
 
@@ -89,6 +93,8 @@ function mount(
     imageInputUnavailable?: string;
     isProcessing?: boolean;
     ending?: boolean;
+    submitDisabled?: boolean;
+    unbound?: boolean;
     composerResetToken?: number;
     imageKey?: string;
     controlledTid?: number;
@@ -97,7 +103,9 @@ function mount(
     getHeicConversion?: () => HeicConversionStatus;
     imageStore?: ReturnType<typeof createControlledImageStore>;
     serverDraftImages?: DraftImageList;
+    hiddenImageIds?: Set<string>;
     onSend?: (text: string, images?: readonly DraftImage[]) => boolean;
+    onSubmit?: (images: readonly DraftImage[]) => void;
   } = {},
 ) {
   currentConversion = options.heicConversion ?? unavailable;
@@ -115,8 +123,7 @@ function mount(
         <InputBox
           {...common}
           sessionId={options.sessionId ?? "session"}
-          recoveredDrafts={[]}
-          tid={tid}
+          tid={options.unbound ? undefined : tid}
           ordinaryDraftStore={ordinaryDraftStore}
           draftImageUploads={draftImageUploads}
           onSend={options.onSend ?? (() => true)}
@@ -130,7 +137,7 @@ function mount(
           onChange={() => {}}
           tid={options.controlledTid}
           draftImageUploads={draftImageUploads}
-          onSubmit={options.onSend ?? (() => {})}
+          onSubmit={options.onSubmit ?? (() => {})}
         />
       ),
       container,
@@ -240,42 +247,6 @@ it.each(modes)(
   },
 );
 
-it.each(modes)(
-  "isolates accepted outbox image ledger renders to the owning task in the %s composer",
-  async (mode) => {
-    const backgroundTid = tid + 1;
-    for (const owner of [tid, backgroundTid]) {
-      const nonce = `accepted-image-${owner}`;
-      outbox.add({
-        tid: owner,
-        nonce,
-        content: [{ type: "draft_image", id: draftImage.id }],
-        createdAt: 0,
-      });
-      outbox.acceptSend(owner, nonce);
-    }
-    const renders = countComposerRenders();
-    mount(mode, {
-      controlledTid: tid,
-      serverDraftImages: { images: [draftImage], seq: 1 },
-    });
-    expect(previews()).toHaveLength(0);
-    const initial = renders();
-
-    await act(() => {
-      outbox.forgetAcceptedDraftImages((owner) => owner === backgroundTid);
-    });
-    expect(outbox.hiddenDraftImageIds(backgroundTid).size).toBe(0);
-    expect(renders()).toBe(initial);
-
-    await act(() => {
-      outbox.forgetAcceptedDraftImages((owner) => owner === tid);
-    });
-    expect(renders()).toBeGreaterThan(initial);
-    expect(previews()).toHaveLength(1);
-  },
-);
-
 it.each(modes)("opens the multiple-image picker in the %s composer", (mode) => {
   mount(mode);
   const openPicker = vi.spyOn(picker(), "click");
@@ -356,9 +327,11 @@ it.each(modes)(
   "keeps the existing image available to send in the %s composer",
   async (mode) => {
     const onSend = vi.fn(() => true);
+    const onSubmit = vi.fn();
     const props = {
       controlledTid: tid,
       onSend,
+      onSubmit,
       serverDraftImages: { images: [draftImage], seq: 1 },
     };
     mount(mode, props);
@@ -372,7 +345,9 @@ it.each(modes)(
     await act(() => {
       sendButton().click();
     });
-    expect(onSend).toHaveBeenCalledExactlyOnceWith("", [draftImage]);
+    if (mode === "ordinary")
+      expect(onSend).toHaveBeenCalledExactlyOnceWith("", [draftImage]);
+    else expect(onSubmit).toHaveBeenCalledExactlyOnceWith([draftImage]);
   },
 );
 
@@ -479,6 +454,29 @@ it("shows the connecting placeholder in a disconnected ordinary composer", () =>
   const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
   expect(textarea.placeholder).toBe("Connecting...");
 });
+
+it.each(["ordinary", "controlled"] as const)(
+  "gates the %s Send button on connection, task, content and composer readiness",
+  (mode) => {
+    const ready = {
+      controlledTid: tid,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+    };
+    mount(mode, ready);
+    expect(sendButton().disabled).toBe(false);
+
+    for (const blocked of [
+      { disabled: true },
+      { ending: true },
+      { submitDisabled: true },
+      { unbound: true, controlledTid: undefined, serverDraftImages: undefined },
+      { serverDraftImages: { images: [], seq: 2 } },
+    ]) {
+      mount(mode, { ...ready, ...blocked });
+      expect(sendButton().disabled).toBe(true);
+    }
+  },
+);
 
 it("keeps an upload pending across composer remount until the image is published", async () => {
   const uploader = holdUpload();
@@ -602,7 +600,7 @@ it("hides and removes a cancelled upload that reaches the server after remount",
   await act(() => {
     sendButton().click();
   });
-  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, undefined);
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, []);
 
   mount("ordinary", { onSend, serverDraftImages: afterRemoval });
   reconcilePublishedList(afterRemoval, requestRemoval);
@@ -643,7 +641,7 @@ it("excludes an upload cancelled after HTTP success while server removal is outs
   await act(() => {
     sendButton().click();
   });
-  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, undefined);
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, []);
 
   mount("ordinary", { onSend, serverDraftImages: afterRemoval });
   reconcilePublishedList(afterRemoval, requestRemoval);
@@ -711,33 +709,21 @@ it("blocks button and keyboard submission while a file is uploading", async () =
   expect(input.value).toBe("Describe this photo");
 });
 
-it("hides only the persisted images referenced by unsettled sends for this task", async () => {
+it("hides only the persisted images referenced by the pending seal", () => {
   const peerImage = { ...draftImage, id: "peer" };
-  mount("ordinary", {
-    serverDraftImages: { images: [draftImage, peerImage], seq: 2 },
-  });
+  const serverDraftImages = { images: [draftImage, peerImage], seq: 2 };
   const sources = () =>
     Array.from(previews(), (image) => image.getAttribute("src"));
   const firstUrl = `/_/api/draft-image?tid=${tid}&id=${draftImage.id}`;
   const peerUrl = `/_/api/draft-image?tid=${tid}&id=${peerImage.id}`;
-  const entry = {
-    tid,
-    nonce: "photo-send",
-    content: [{ type: "draft_image", id: draftImage.id }],
-    createdAt: 0,
-  };
+  mount("ordinary", { serverDraftImages });
   expect(sources()).toEqual([firstUrl, peerUrl]);
-  await act(() => {
-    outbox.add({ ...entry, tid: tid + 1, nonce: "other-send" });
-  });
-  expect(sources()).toEqual([firstUrl, peerUrl]);
-  await act(() => {
-    outbox.add(entry);
+  mount("ordinary", {
+    serverDraftImages,
+    hiddenImageIds: new Set([draftImage.id]),
   });
   expect(sources()).toEqual([peerUrl]);
-  await act(() => {
-    outbox.add({ ...entry, cancelledWithAttachments: true });
-  });
+  mount("ordinary", { serverDraftImages });
   expect(sources()).toEqual([firstUrl, peerUrl]);
 });
 
@@ -814,7 +800,7 @@ it("hides a locally removed persisted image and sends without it before the broa
   expect(previews()).toHaveLength(0);
   expect(onSend).toHaveBeenCalledExactlyOnceWith(
     "Send without the removed photo",
-    undefined,
+    [],
   );
 
   reconcilePublishedList(list, requestRemoval);
@@ -860,8 +846,7 @@ it("clears a refusal when sending a text-only suggestion", async () => {
           isProcessing={false}
           onInterrupt={() => {}}
           sessionId="session"
-          recoveredDrafts={[]}
-          ordinaryDraftStore={createOrdinaryDraftStore()}
+          ordinaryDraftStore={ordinaryDraftStore}
           draftImageUploads={draftImageUploads}
           tid={tid}
           serverDraftImages={{ images: [draftImage], seq: 1 }}
@@ -1460,73 +1445,4 @@ it("keeps a published refusal when returning to its editor with a different rese
   expect(status()).toBeNull();
   mount("controlled", a);
   expect(status()?.textContent).toContain("photo.heic");
-});
-
-it("keeps a peer's accepted image hidden before the local server list catches up", async () => {
-  const storageKey = "cydo.outbox.v1";
-  const entry = {
-    tid,
-    nonce: "peer-send",
-    content: [{ type: "draft_image", id: draftImage.id }],
-    createdAt: 0,
-  };
-  const onSend = vi.fn();
-  mount("ordinary", {
-    onSend,
-    serverDraftImages: { images: [draftImage], seq: 1 },
-  });
-  expect(previews()).toHaveLength(1);
-
-  const pendingValue = JSON.stringify([entry]);
-  await act(() => {
-    localStorage.setItem(storageKey, pendingValue);
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: storageKey,
-        newValue: pendingValue,
-        storageArea: localStorage,
-      }),
-    );
-  });
-  expect(previews()).toHaveLength(0);
-
-  const oldValue = localStorage.getItem(storageKey);
-  const ledgerKey = "cydo.outbox.accepted-draft-images.v1";
-  const acceptedValue = JSON.stringify({ [tid]: [draftImage.id] });
-  await act(() => {
-    localStorage.setItem(ledgerKey, acceptedValue);
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: ledgerKey,
-        newValue: acceptedValue,
-        storageArea: localStorage,
-      }),
-    );
-    localStorage.setItem(storageKey, "[]");
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: storageKey,
-        oldValue,
-        newValue: "[]",
-        storageArea: localStorage,
-      }),
-    );
-  });
-  expect(outbox.byTid(tid)).toEqual([]);
-  expect(previews()).toHaveLength(0);
-
-  const input = container.querySelector("textarea")!;
-  await act(() => {
-    input.value = "send without the consumed image";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(() => {
-    sendButton().click();
-  });
-  expect(onSend).toHaveBeenCalledExactlyOnceWith(
-    "send without the consumed image",
-    undefined,
-  );
-  mount("ordinary", { onSend, serverDraftImages: { images: [], seq: 1 } });
-  expect(previews()).toHaveLength(0);
 });

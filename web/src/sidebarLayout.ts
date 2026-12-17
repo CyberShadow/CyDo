@@ -237,7 +237,7 @@ function subtreeCollapsible(node: TreeNode, tasksLoading: boolean): boolean {
   return (
     !hasIncompleteChildren(node, tasksLoading) &&
     node.task.status !== undefined &&
-    isFoldEligible(node.task.status) &&
+    isFoldEligible(node.task.status, node.task.statusClass) &&
     node.children.every((child) => subtreeCollapsible(child, tasksLoading))
   );
 }

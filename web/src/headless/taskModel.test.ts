@@ -6,7 +6,7 @@ import {
   measureBatchCopies,
   receiptAndCancellation,
 } from "../test-support/receiptCopyWorkload";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   PROTOCOL_FINGERPRINT,
   type ItemStartedEvent,
@@ -27,7 +27,7 @@ function userMessage(text: string): ItemStartedEvent {
 
 describe("TaskModel", () => {
   it.each(["drain", "sent"] as const)(
-    "keeps a local composer clear through an outbox %s update",
+    "keeps the authoritative composer through an outbox %s update",
     (op) => {
       const model = new TaskModel();
       const tid = 1;
@@ -43,8 +43,6 @@ describe("TaskModel", () => {
         task: taskListEntry({ tid, draft, draft_rev: 1, outbox: before }),
       });
       const { uuid } = model.tasks.get(tid)!;
-      model.draftStore.ensure(uuid, draft);
-      model.draftStore.write(uuid, "");
 
       model.applyControl({
         type: "draft_updated",
@@ -56,10 +54,7 @@ describe("TaskModel", () => {
       });
 
       expect(model.tasks.get(tid)?.outbox).toEqual(after);
-      const save = vi.fn(() => true);
-      model.draftStore.save(uuid, save);
-      expect(model.draftStore.read(uuid)).toBe("");
-      expect(save).toHaveBeenCalledExactlyOnceWith("");
+      expect(model.draftStore.read(uuid)).toBe(draft);
     },
   );
 
@@ -524,7 +519,6 @@ it.each([false, true])(
       type: "task_updated",
       task: taskListEntry({ tid: 1, draft: "Before" }),
     });
-    model.draftStore.ensure(uuid, "Before");
     if (reload) {
       model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
       expect(model.tasks.get(1)?.serverDraft).toBe("Before");
@@ -554,7 +548,11 @@ it("removes the deleted task and retires its draft", () => {
     }),
   );
   const uuid = model.tasks.get(1)!.uuid;
-  model.draftStore.ensure(uuid, "Draft");
+  model.applyControl({
+    type: "task_updated",
+    task: taskListEntry({ tid: 1, draft: "Draft" }),
+  });
+  expect(model.draftStore.read(uuid)).toBe("Draft");
   model.applyControl({ type: "task_deleted", tid: 1 });
   expect([...model.tasks.keys()]).toEqual([2]);
   expect(model.draftStore.read(uuid)).toBeUndefined();

@@ -18,13 +18,13 @@ import type {
   AgnosticEvent,
   CydoTaskWaitingEvent,
   TurnEndReason,
+  TaskInputState,
 } from "../protocol";
 import type { ConditionWaitView } from "../generated/protocol";
 import { ConditionWaitSection, TaskWaitingView } from "./ToolCall";
-import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
+import { usePendingOutbox, type PendingOutboxEntry } from "../usePendingOutbox";
 import { browserSubmissionMessageId } from "../messageId";
-import { usePendingOutbox } from "../usePendingOutbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
@@ -78,6 +78,7 @@ interface Props {
   onUndoDismiss?: (tid: number) => void;
   /** Withdraw a queued, not yet consumed message (by its send nonce). */
   onUnsend?: (tid: number, nonce: string) => void;
+  onRecall?: (tid: number, id: string) => void;
   taskEnding?: boolean;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   /** Overrule an auto mode classifier denial (live tasks only). */
@@ -632,6 +633,7 @@ const MessageView = memo(
     onUndoSelect,
     onUndoDismiss,
     onUnsend,
+    onRecall,
     taskEnding,
     onBackgroundToolCall,
     onApproveRetry,
@@ -653,6 +655,7 @@ const MessageView = memo(
     onUndoSelect?: UndoSelection;
     onUndoDismiss?: () => void;
     onUnsend?: (nonce: string) => void;
+    onRecall?: (tid: number, id: string) => void;
     taskEnding?: boolean;
     onBackgroundToolCall?: (toolUseId: string) => void;
     onApproveRetry?: (toolName: string, input: unknown) => void;
@@ -725,7 +728,7 @@ const MessageView = memo(
         inner = msg.cydoMeta ? (
           <SystemUserMessage message={msg} />
         ) : (
-          <UserMessage message={msg} />
+          <UserMessage message={msg} tid={tid} onRecall={onRecall} />
         );
         const badges = messageBadges(msg);
         badgeRow = (
@@ -1038,6 +1041,7 @@ const MessageView = memo(
     prev.onUndoSelect === next.onUndoSelect &&
     prev.onUndoDismiss === next.onUndoDismiss &&
     prev.onUnsend === next.onUnsend &&
+    prev.onRecall === next.onRecall &&
     prev.taskEnding === next.taskEnding &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
@@ -1061,27 +1065,38 @@ function isUnsendable(msg: DisplayMessage): boolean {
   );
 }
 
-const outboxPlaceholders = new WeakMap<OutboxEntry, DisplayMessage>();
+function isScrolledUp(el: HTMLElement) {
+  return el.scrollTop < -1;
+}
 
-function outboxPlaceholder(entry: OutboxEntry): DisplayMessage {
+const outboxPlaceholders = new WeakMap<PendingOutboxEntry, DisplayMessage>();
+
+function outboxPlaceholder(
+  entry: PendingOutboxEntry,
+  inputState: TaskInputState,
+): DisplayMessage {
+  const label =
+    entry.state === "sending"
+      ? "Sending…"
+      : inputState === "stopped" || inputState === "starting"
+        ? "Starting…"
+        : "Queued";
   const cached = outboxPlaceholders.get(entry);
-  if (cached) return cached;
-  const content = Array.isArray(entry.content)
-    ? displayedSendContent(entry.content as DisplayMessage["content"])
-    : [{ type: "text" as const, text: String(entry.content) }];
+  if (cached?.outboxRow?.label === label) return cached;
   const placeholder: DisplayMessage = {
-    id: browserSubmissionMessageId(entry.nonce),
+    id: browserSubmissionMessageId(entry.id),
     type: "user",
-    content,
+    content: [{ type: "text", text: entry.text }],
     ackState: 4,
-    nonce: entry.nonce,
+    nonce: entry.id,
+    outboxRow: {
+      label,
+      images: entry.images,
+      recallable: entry.state === "queued",
+    },
   };
   outboxPlaceholders.set(entry, placeholder);
   return placeholder;
-}
-
-function isScrolledUp(el: HTMLElement) {
-  return el.scrollTop < -1;
 }
 
 export function MessageList({
@@ -1103,6 +1118,7 @@ export function MessageList({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  onRecall,
   taskEnding,
   onBackgroundToolCall,
   onApproveRetry,
@@ -1117,7 +1133,7 @@ export function MessageList({
   onCheckConditionWait,
   subtaskEnd,
 }: Props) {
-  const pending = usePendingOutbox(taskTid);
+  const { items: pending, inputState } = usePendingOutbox(taskTid);
 
   // Compose outbox entries at render time: show synthetic ack-4 placeholders
   // for sends whose identity is absent from the timeline.
@@ -1129,10 +1145,10 @@ export function MessageList({
       ),
     );
     const extras = pending
-      .filter((e) => !existingIdentities.has(e.nonce))
-      .map(outboxPlaceholder);
+      .filter((entry) => !existingIdentities.has(entry.id))
+      .map((entry) => outboxPlaceholder(entry, inputState));
     return extras.length === 0 ? messages : [...messages, ...extras];
-  }, [messages, pending]);
+  }, [messages, pending, inputState]);
   const handleFork = useMemo(
     () =>
       onFork
@@ -1354,6 +1370,7 @@ export function MessageList({
                     onUndoSelect={handleUndoSelect}
                     onUndoDismiss={handleUndoDismiss}
                     onUnsend={isUnsendable ? handleUnsend : undefined}
+                    onRecall={onRecall}
                     taskEnding={taskEnding}
                     onBackgroundToolCall={handleBackgroundToolCall}
                     onApproveRetry={handleApproveRetry}

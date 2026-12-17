@@ -1,10 +1,8 @@
 import { existsSync, readFileSync } from "fs";
-import type { WsMessage } from "../../web/src/protocol";
 import {
   assistantText,
   enterSession,
   expect,
-  flushRendering,
   responseTimeout,
   sendMessage,
   taskDetailsToggle,
@@ -454,11 +452,15 @@ restrictedTest(
   },
 );
 
-test("blocked Send reopens settings and reveals the rejected title", async ({
+test("Send uses the saved title after a later title is rejected", async ({
   page,
+  agentType,
 }) => {
   let writes = 0;
-  let submissions = 0;
+  let savedTitleObserved = false;
+  const submissions: string[] = [];
+  const savedTitle = "Saved task title";
+  const prompt = 'Please reply with "title-unchanged"';
   await page.routeWebSocket(
     (url) => url.pathname === "/_/ws",
     (socket) => {
@@ -466,14 +468,28 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
       socket.onMessage((raw) => {
         const message = JSON.parse(raw.toString());
         if (message.type === "set_task_title") writes++;
-        if (message.type === "message") submissions++;
+        if (message.type === "seal_draft") submissions.push(message.text);
         server.send(raw);
+      });
+      server.onMessage((raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.type === "title_update" && message.title === savedTitle)
+          savedTitleObserved = true;
+        socket.send(raw);
       });
     },
   );
   await enterSession(page);
   const settings = taskDetailsToggle(page);
   await settings.click();
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill(savedTitle);
+  await expect.poll(() => savedTitleObserved).toBe(true);
+  await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
+    "title",
+    savedTitle,
+  );
   await page
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("x".repeat(200));
@@ -497,22 +513,22 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
     .toBe(0);
   await settings.click();
   await expect(detailsPanel(page)).toBeHidden();
-  await page
-    .locator(".input-box textarea:visible")
-    .fill("This draft is ready to send");
+  await page.locator(".input-box textarea:visible").fill(prompt);
   const send = page.locator(".btn-send:visible");
   await expect(send).toBeEnabled();
   await send.click();
-  await expect(error).toBeVisible();
-  expect(writes).toBe(1);
-  expect(submissions).toBe(0);
-  await page
-    .getByRole("textbox", { name: "Title", exact: true })
-    .fill("Valid title");
-  await expect(error).toBeHidden();
-  await settings.click();
-  await send.click();
-  await expect.poll(() => submissions).toBe(1);
+  await expect(assistantText(page, "title-unchanged")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  await expect(page.locator(".user-message", { hasText: prompt })).toHaveCount(
+    1,
+  );
+  await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
+    "title",
+    savedTitle,
+  );
+  expect(writes).toBe(2);
+  expect(submissions).toEqual([prompt]);
 });
 
 async function expectRejectedTemplateInView(
@@ -522,7 +538,8 @@ async function expectRejectedTemplateInView(
 ) {
   await enterSession(page);
   await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-  await page.locator(".input-textarea:visible").fill("A persisted draft");
+  const message = 'Please reply with "template-refused-delivery"';
+  await page.locator(".input-textarea:visible").fill(message);
   await expect(page).toHaveURL(/\/task\/\d+/);
   const toggle = taskDetailsToggle(page);
   const panel = detailsPanel(page);
@@ -539,7 +556,7 @@ async function expectRejectedTemplateInView(
     .filter({ hasText: `${kind} template` });
   await expect(error).toContainText("read_only");
   await toggle.click();
-  await page.locator(".btn-send:visible").click();
+  await toggle.click();
   await expect(prompt).toHaveAttribute("aria-pressed", "true");
   await expect(editor).toHaveAttribute("aria-pressed", "true");
   await expect(template).toHaveValue(rejected);
@@ -562,21 +579,20 @@ async function expectRejectedTemplateInView(
     )
     .toBeGreaterThanOrEqual(0);
 
-  const other = kind === "First message" ? "System prompt" : "First message";
-  await panel.getByRole("button", { name: other, exact: true }).click();
-  await panel.getByRole("button", { name: "Preview", exact: true }).click();
-  await expect(error).toHaveCount(0);
+  await toggle.click();
+  await expect(page.locator(".btn-send:visible").first()).toBeEnabled();
   await page.locator(".input-textarea:visible").press("Enter");
-  await expect(prompt).toHaveAttribute("aria-pressed", "true");
-  await expect(editor).toHaveAttribute("aria-pressed", "true");
-  await expect(template).toHaveValue(rejected);
-  await expect(error).toContainText("read_only");
-  await expect(error).toBeInViewport({ ratio: 1 });
+  await expect(assistantText(page, "template-refused-delivery")).toBeVisible({
+    timeout: responseTimeout("claude"),
+  });
+  await expect(page.locator(".user-message", { hasText: message })).toHaveCount(
+    1,
+  );
 }
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
-  "blocked Send reveals the rejected first message template on mobile",
+  "the rejected first message template stays visible before Send on mobile",
   { tag: "@claude-only" },
   async ({ page }) => {
     await expectRejectedTemplateInView(page, "First message", 390);
@@ -585,7 +601,7 @@ restrictedTest(
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
-  "blocked Send reveals the rejected system prompt template on mobile",
+  "the rejected system prompt template stays visible before Send on mobile",
   { tag: "@claude-only" },
   async ({ page }) => {
     await expectRejectedTemplateInView(page, "System prompt", 390);
@@ -594,7 +610,7 @@ restrictedTest(
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
-  "blocked Send reveals the rejected first message template on desktop",
+  "the rejected first message template stays visible before Send on desktop",
   { tag: "@claude-only" },
   async ({ page }) => {
     await expectRejectedTemplateInView(page, "First message", 1440);
@@ -603,90 +619,96 @@ restrictedTest(
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
-  "blocked Send reveals the rejected system prompt template on desktop",
+  "the rejected system prompt template stays visible before Send on desktop",
   { tag: "@claude-only" },
   async ({ page }) => {
     await expectRejectedTemplateInView(page, "System prompt", 1440);
   },
 );
 
-// Codex tasks refuse image attachments, so the composer disables attaching.
-test("a U+FEFF-only title survives draft reload", { tag: "@no-codex" }, async ({ page }) => {
-  const title = "\ufeff";
-  let persisted = false;
-  let cleared = false;
-  await page.routeWebSocket(
-    (url) => url.pathname === "/_/ws",
-    (socket) => {
-      const server = socket.connectToServer();
-      server.onMessage((raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.type === "title_update" && frame.title === title)
-          persisted = true;
-        if (frame.type === "title_update" && frame.title === "") cleared = true;
-        socket.send(raw);
-      });
-    },
-  );
-  await enterSession(page);
-  const settings = taskDetailsToggle(page);
-  const input = page.getByRole("textbox", { name: "Title", exact: true });
-  const reset = page.getByRole("button", { name: "Reset Title", exact: true });
-  await settings.click();
-  await input.fill(title);
-  await expect(page).toHaveURL(/\/task\/\d+/);
-  await expect.poll(() => persisted).toBe(true);
-  await expect(reset).toBeVisible();
-  await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
-    "title",
-    title,
-  );
+// This reload case attaches an image using the vision-capable Claude and Pi fixtures.
+test(
+  "a U+FEFF-only title survives draft reload",
+  { tag: ["@claude-only", "@pi-only"] },
+  async ({ page }) => {
+    const title = "\ufeff";
+    let persisted = false;
+    let cleared = false;
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        server.onMessage((raw) => {
+          const frame = JSON.parse(raw.toString());
+          if (frame.type === "title_update" && frame.title === title)
+            persisted = true;
+          if (frame.type === "title_update" && frame.title === "")
+            cleared = true;
+          socket.send(raw);
+        });
+      },
+    );
+    await enterSession(page);
+    const settings = taskDetailsToggle(page);
+    const input = page.getByRole("textbox", { name: "Title", exact: true });
+    const reset = page.getByRole("button", {
+      name: "Reset Title",
+      exact: true,
+    });
+    await settings.click();
+    await input.fill(title);
+    await expect(page).toHaveURL(/\/task\/\d+/);
+    await expect.poll(() => persisted).toBe(true);
+    await expect(reset).toBeVisible();
+    await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
+      "title",
+      title,
+    );
 
-  await page.reload();
-  await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
-    "title",
-    title,
-  );
-  await expect(settings).toHaveAttribute("data-modified", /.*/);
-  await settings.click();
-  await expect(input).toHaveValue(title);
-  await expect(reset).toBeVisible();
-  await expect(page.locator(".input-textarea:visible")).toHaveValue("");
-  const taskUrl = page.url();
-  await taskDetailsToggle(page).click();
-  const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Attach images" }).click();
-  await (await chooser).element().setInputFiles({
-    name: "test.png",
-    mimeType: "image/png",
-    buffer: Buffer.from(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
-      "base64",
-    ),
-  });
-  const attachment = page.locator(".image-preview img");
-  await expect(attachment).toBeVisible();
-  await taskDetailsToggle(page).click();
-  await reset.click();
-  await expect(settings).not.toHaveAttribute("data-modified", /.*/);
-  await expect.poll(() => cleared).toBe(true);
-  await expect(attachment).toBeVisible();
-  await expect(page).toHaveURL(taskUrl);
-  await page.reload();
-  await expect(page).toHaveURL(taskUrl);
-  await expect(page.locator(".input-textarea:visible")).toHaveValue("");
-});
+    await page.reload();
+    await expect(page.locator(".task-bar-title:visible")).toHaveAttribute(
+      "title",
+      title,
+    );
+    await expect(settings).toHaveAttribute("data-modified", /.*/);
+    await settings.click();
+    await expect(input).toHaveValue(title);
+    await expect(reset).toBeVisible();
+    await expect(page.locator(".input-textarea:visible")).toHaveValue("");
+    const taskUrl = page.url();
+    await taskDetailsToggle(page).click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Attach images" }).click();
+    await (await chooser).element().setInputFiles({
+      name: "test.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    });
+    const attachment = page.locator(".image-preview img");
+    await expect(attachment).toBeVisible();
+    await taskDetailsToggle(page).click();
+    await reset.click();
+    await expect(settings).not.toHaveAttribute("data-modified", /.*/);
+    await expect.poll(() => cleared).toBe(true);
+    await expect(attachment).toBeVisible();
+    await expect(page).toHaveURL(taskUrl);
+    await page.reload();
+    await expect(page).toHaveURL(taskUrl);
+    await expect(page.locator(".input-textarea:visible")).toHaveValue("");
+  },
+);
 
-test("Send retains the text chosen before a delayed title receipt", async ({
+test("Send stays disabled until the title receipt arrives", async ({
   page,
-  context,
 }) => {
   let release: (() => void) | undefined;
   let titleWriteId: string | undefined;
-  let firstMessage: unknown;
-  let observedPeer = false;
-  const original = "The message I clicked Send on";
-  const peerText = "Peer text typed after Send";
+  let firstSeal: { text: string; composer: string } | undefined;
+  const original = "The draft before editing the title";
+  const laterText = "Text edited while the title receipt is pending";
   await page.routeWebSocket(
     (url) => url.pathname === "/_/ws",
     (socket) => {
@@ -695,10 +717,8 @@ test("Send retains the text chosen before a delayed title receipt", async ({
         const frame = JSON.parse(raw.toString());
         if (frame.type === "set_task_title")
           titleWriteId = frame.correlation_id;
-        if (frame.type === "message")
-          firstMessage = frame.content.find(
-            (item: { type: string }) => item.type === "text",
-          )?.text;
+        if (frame.type === "seal_draft")
+          firstSeal = { text: frame.text, composer: frame.composer };
         server.send(raw);
       });
       server.onMessage((raw) => {
@@ -708,11 +728,7 @@ test("Send retains the text chosen before a delayed title receipt", async ({
           frame.correlation_id === titleWriteId
         )
           release = () => socket.send(raw);
-        else {
-          if (frame.type === "draft_updated" && frame.text === peerText)
-            observedPeer = true;
-          socket.send(raw);
-        }
+        else socket.send(raw);
       });
     },
   );
@@ -724,28 +740,28 @@ test("Send retains the text chosen before a delayed title receipt", async ({
   await page.getByRole("textbox", { name: "Title", exact: true }).fill("Title");
   await expect.poll(() => release !== undefined).toBe(true);
   await taskDetailsToggle(page).click();
-  await page.locator(".btn-send:visible").click();
-  await expect(input).toBeDisabled();
-  const peer = await context.newPage();
-  await peer.goto(page.url());
-  await peer.locator(".input-box textarea:visible").fill(peerText);
-  await expect.poll(() => observedPeer).toBe(true);
+  const send = page.locator(".btn-send:visible");
+  await expect(send).toBeDisabled();
   await expect(input).toHaveValue(original);
+  await input.fill(laterText);
+  await expect(send).toBeDisabled();
+  expect(firstSeal).toBeUndefined();
+
   release!();
-  await expect.poll(() => firstMessage).toBeDefined();
-  expect(firstMessage).toBe(original);
+  await expect(send).toBeEnabled();
+  expect(firstSeal).toBeUndefined();
+  await send.click();
+  await expect(input).toHaveValue("");
+  await expect.poll(() => firstSeal).toEqual({ text: laterText, composer: "" });
 });
 
-test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
+test("a rejected title write leaves the composer ready to send", async ({
   page,
-  context,
 }) => {
   let release: (() => void) | undefined;
   let textSaved = false;
-  let observedPeer = false;
   const outgoingMessages: unknown[] = [];
-  const original = "My original draft to retain if Send fails";
-  const peerText = "Peer text arriving during the settings wait";
+  const original = "Draft to keep if the title write fails";
   await page.routeWebSocket(
     (url) => url.pathname === "/_/ws",
     (socket) => {
@@ -756,19 +772,14 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
           release = () => server.send(raw);
           return;
         }
-        if (frame.type === "message") {
-          outgoingMessages.push(
-            frame.content.find((item: { type: string }) => item.type === "text")
-              ?.text,
-          );
+        if (frame.type === "seal_draft") {
+          outgoingMessages.push(frame.text);
         }
         server.send(raw);
       });
       server.onMessage((raw) => {
         const frame = JSON.parse(raw.toString());
         if (frame.type === "task_write_result") textSaved = true;
-        if (frame.type === "draft_updated" && frame.text === peerText)
-          observedPeer = true;
         socket.send(raw);
       });
     },
@@ -784,18 +795,15 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
     .fill("x".repeat(200));
   await expect.poll(() => release !== undefined).toBe(true);
   await taskDetailsToggle(page).click();
-  await page.locator(".btn-send:visible").click();
-  await expect(input).toBeDisabled();
-  const peer = await context.newPage();
-  await peer.goto(page.url());
-  await peer.locator(".input-box textarea:visible").fill(peerText);
-  await expect.poll(() => observedPeer).toBe(true);
+  const send = page.locator(".btn-send:visible");
+  await expect(send).toBeDisabled();
   await expect(input).toHaveValue(original);
   release!();
   await expect(
     page
       .getByRole("alert")
-      .filter({ hasText: "Title must be under 200 characters" }),
+      .filter({ hasText: "Title must be under 200 characters" })
+      .first(),
   ).toBeVisible();
   await expect(input).toBeEnabled();
   expect(outgoingMessages).toEqual([]);
@@ -804,266 +812,70 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Valid title");
   await taskDetailsToggle(page).click();
-  await page.locator(".btn-send:visible").click();
+  await send.click();
   await expect.poll(() => outgoingMessages).toEqual([original]);
 });
-// The peer-start race uses the Claude submission path.
+// Claude and Pi have image-capable fixtures for exercising the upload gate.
 test(
-  "a peer start preserves this tab's waiting Send",
-  { tag: "@claude-only" },
-  async ({ page, context, agentType }) => {
-    const original = "This message was waiting to send";
-    const peerText = "Start this task in the peer tab";
-    const checkpointTitle = "Title after the peer start";
-    const laterTitle = "Title after history is visible";
-    let titleWriteId: string | undefined;
-    let heldOriginalFrames: (() => void)[] | undefined = [];
-    let sawDraftTitleResult = false;
-    let sawLaterWrite = false;
-    const outgoing: Pick<WsMessage, "correlation_id" | "content">[] = [];
-    let peerSubmission: (typeof outgoing)[number] | undefined;
-    let heldPeerFrames: (() => void)[] | undefined = [];
-    let sawDuplicate = false;
-    const historyErrors: string[] = [];
-    const watchHistoryErrors = (tab: typeof page) => {
-      const recordHistoryError = (message: string) => {
-        if (/Invalid history sequence|does not match user message/.test(message))
-          historyErrors.push(message);
-      };
-      tab.on("pageerror", (error) => recordHistoryError(error.message));
-      tab.on("console", (message) => recordHistoryError(message.text()));
-    };
-    watchHistoryErrors(page);
-    await page.routeWebSocket(
-      (url) => url.pathname === "/_/ws",
-      (socket) => {
-        const server = socket.connectToServer();
-        socket.onMessage((raw) => {
-          const msg: WsMessage = JSON.parse(raw.toString());
-          if (msg.type === "set_task_title") {
-            titleWriteId ??= msg.correlation_id;
-            if (msg.title === laterTitle) sawLaterWrite = true;
-          }
-          if (msg.type === "message")
-            outgoing.push({
-              correlation_id: msg.correlation_id,
-              content: msg.content,
-            });
-          if (
-            heldOriginalFrames &&
-            (heldOriginalFrames.length > 0 || msg.type === "set_task_title")
-          )
-            heldOriginalFrames.push(() => server.send(raw));
-          else server.send(raw);
-        });
-        server.onMessage((raw) => {
-          const msg = JSON.parse(raw.toString());
-          if (
-            msg.type === "task_write_result" &&
-            msg.correlation_id === titleWriteId
-          )
-            sawDraftTitleResult = true;
-          if (
-            msg.type === "cydo/submission_duplicate" &&
-            msg.browser_nonce === peerSubmission?.correlation_id
-          )
-            sawDuplicate = true;
-          socket.send(raw);
-        });
+  "Send stays disabled while an image upload is outstanding",
+  { tag: ["@claude-only", "@pi-only"] },
+  async ({ page }) => {
+    let uploadStarted = false;
+    const uploadGate = Promise.withResolvers<void>();
+    let submitted: unknown;
+    const prompt = "Include this image in the message";
+    await page.route(
+      (url) => url.pathname === "/_/api/draft-image",
+      async (route) => {
+        if (route.request().method() === "POST") {
+          uploadStarted = true;
+          await uploadGate.promise;
+        }
+        await route.continue();
       },
     );
-
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
+      socket.on("framesent", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "seal_draft") submitted = frame.image_ids;
+      });
+    });
     await enterSession(page);
-    const composer = page.locator(".input-textarea:visible");
-    await composer.fill(original);
-    await expect(page).toHaveURL(/\/task\/\d+/);
-    await taskDetailsToggle(page).click();
-    await page
-      .getByRole("textbox", { name: "Title", exact: true })
-      .fill("Waiting title");
-    await expect.poll(() => heldOriginalFrames!.length).toBeGreaterThan(0);
-    await taskDetailsToggle(page).click();
-    await page.locator(".btn-send:visible").click();
-    await expect(composer).toBeDisabled();
+    const input = page.locator(".input-textarea:visible");
+    const send = page.locator(".btn-send:visible");
+    await input.fill(prompt);
+    await expect(send).toBeEnabled();
 
-    const peer = await context.newPage();
-    watchHistoryErrors(peer);
-    await peer.routeWebSocket(
-      (url) => url.pathname === "/_/ws",
-      (socket) => {
-        const server = socket.connectToServer();
-        socket.onMessage((raw) => {
-          const msg: WsMessage = JSON.parse(raw.toString());
-          if (msg.type === "message")
-            peerSubmission ??= {
-              correlation_id: msg.correlation_id,
-              content: msg.content,
-            };
-          server.send(raw);
-        });
-        // Keep the shared outbox entry pending by delaying peer receipts.
-        server.onMessage((raw) => {
-          if (
-            heldPeerFrames &&
-            (heldPeerFrames.length > 0 ||
-              (peerSubmission &&
-                raw.toString().includes(peerSubmission.correlation_id)))
-          )
-            heldPeerFrames.push(() => socket.send(raw));
-          else socket.send(raw);
-        });
-      },
-    );
-    await peer.goto(page.url());
-    await sendMessage(peer, peerText);
-    const error = page.locator(".command-error-dialog");
-    await expect(error).toContainText(
-      "The task was started from another tab. This message was not sent.",
-    );
-    await expect(composer).toHaveValue(original);
-    expect(sawDraftTitleResult).toBe(false);
-    const originalFramesToRelease = heldOriginalFrames!;
-    heldOriginalFrames = undefined;
-    for (const deliver of originalFramesToRelease) deliver();
-    await expect.poll(() => sawDraftTitleResult).toBe(true);
-    await expect.poll(() => heldPeerFrames!.length).toBeGreaterThan(0);
-    await expect
-      .poll(() =>
-        outgoing.some(
-          (frame) => frame.correlation_id === peerSubmission?.correlation_id,
+    try {
+      const chooser = page.waitForEvent("filechooser");
+      await page.getByRole("button", { name: "Attach images" }).click();
+      await (await chooser).element().setInputFiles({
+        name: "test.png",
+        mimeType: "image/png",
+        buffer: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
+          "base64",
         ),
-      )
-      .toBe(true);
-    const framesToRelease = heldPeerFrames!;
-    heldPeerFrames = undefined;
-    for (const deliver of framesToRelease) deliver();
-    await expect.poll(() => sawDuplicate).toBe(true);
+      });
+      await expect.poll(() => uploadStarted).toBe(true);
+      await expect(send).toBeDisabled();
+      await expect(input).toHaveValue(prompt);
+      expect(submitted).toBeUndefined();
+    } finally {
+      uploadGate.resolve();
+    }
 
-    // The next title result checkpoints handling of the draft title result.
-    await error.getByRole("button", { name: "Dismiss" }).click();
-    const titleButton = page.locator("button.task-bar-title:visible");
-    const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
-    const saveTitle = page.getByRole("button", { name: "Save", exact: true });
-    await titleButton.click();
-    await titleInput.fill(checkpointTitle);
-    await saveTitle.click();
-    await expect(titleButton).toHaveText(checkpointTitle);
-    await expect(titleInput).toBeHidden();
-    await expect(composer).toHaveValue(original);
-
-    await expect(assistantText(page, peerText)).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
-    await flushRendering(page);
-    // Observe a later outgoing frame on the same socket before checking Sends.
-    await titleButton.click();
-    await titleInput.fill(laterTitle);
-    await saveTitle.click();
-    await expect.poll(() => sawLaterWrite).toBe(true);
-    await expect(composer).toHaveValue(original);
-    expect(peerSubmission).toEqual({
-      correlation_id: expect.any(String),
-      content: [{ type: "text", text: peerText }],
-    });
-    expect(
-      outgoing.filter((frame) =>
-        JSON.stringify(frame.content).includes(original),
-      ),
-    ).toEqual([]);
-    for (const frame of outgoing) expect(frame).toEqual(peerSubmission);
-
-    await expect(assistantText(peer, peerText)).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
-    expect(historyErrors).toEqual([]);
-    console.log(
-      `Original tab replayed ${peerSubmission!.correlation_id} and received cydo/submission_duplicate. Both tabs displayed the peer reply without history errors.`,
-    );
-
-    await peer.reload();
-    const history = peer.locator(".message.user-message:visible");
-    await expect(history).toHaveCount(1);
-    await expect(history).toContainText(peerText);
-    expect(historyErrors).toEqual([]);
+    const preview = page.locator(".image-preview img");
+    await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
+    const imageId = new URL(
+      (await preview.getAttribute("src"))!,
+      page.url(),
+    ).searchParams.get("id");
+    expect(imageId).toBeTruthy();
+    await expect(send).toBeEnabled();
+    expect(submitted).toBeUndefined();
+    await send.click();
+    await expect.poll(() => submitted).toEqual([imageId]);
   },
 );
-
-// Codex tasks refuse image attachments, so the composer disables attaching.
-test("settings stay locked during an attached Send", { tag: "@no-codex" }, async ({ page }) => {
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  const titleWrites: string[] = [];
-  let submitted: unknown;
-  let titleId: string | undefined;
-  let release: (() => void) | undefined;
-  await page.routeWebSocket(
-    (url) => url.pathname === "/_/ws",
-    (socket) => {
-      const server = socket.connectToServer();
-      socket.onMessage((raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.type === "set_task_title") {
-          titleId = frame.correlation_id;
-          titleWrites.push(frame.title);
-        }
-        if (frame.type === "message") submitted = frame.content;
-        server.send(raw);
-      });
-      server.onMessage((raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (
-          frame.type === "task_write_result" &&
-          frame.correlation_id === titleId &&
-          !release
-        )
-          release = () => socket.send(raw);
-        else socket.send(raw);
-      });
-    },
-  );
-  await enterSession(page);
-  await taskDetailsToggle(page).click();
-  await page
-    .getByRole("textbox", { name: "Title", exact: true })
-    .fill("Only a title");
-  await expect.poll(() => release !== undefined).toBe(true);
-  await expect(page).toHaveURL(/\/task\/\d+/);
-  await page
-    .locator(".input-textarea:visible")
-    .fill("This message keeps its selected settings");
-  await taskDetailsToggle(page).click();
-  const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Attach images" }).click();
-  await (await chooser).element().setInputFiles({
-    name: "test.png",
-    mimeType: "image/png",
-    buffer: Buffer.from(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
-      "base64",
-    ),
-  });
-  const preview = page.locator(".image-preview img");
-  await expect(preview).toBeVisible();
-  await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
-  const imageId = new URL(
-    (await preview.getAttribute("src"))!,
-    page.url(),
-  ).searchParams.get("id");
-  expect(imageId).toBeTruthy();
-  await page.locator(".btn-send:visible").click();
-  await expect(page.locator(".input-textarea:visible")).toBeDisabled();
-  await taskDetailsToggle(page).click();
-  const reset = page.getByRole("button", { name: "Reset Title", exact: true });
-  await expect(reset).toBeDisabled();
-  release!();
-  await expect.poll(() => submitted).toBeDefined();
-  expect(submitted).toEqual(
-    expect.arrayContaining([{ type: "draft_image", id: imageId }]),
-  );
-  const launchedTitle = await page
-    .locator(".task-bar-title:visible")
-    .getAttribute("title");
-  expect(errors).toEqual([]);
-  expect(launchedTitle).toBe("Only a title");
-  expect(titleWrites).toEqual(["Only a title"]);
-});

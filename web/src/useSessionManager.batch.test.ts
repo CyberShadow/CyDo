@@ -3,7 +3,6 @@ import { reduceTaskEvent } from "./taskFrames";
 // @vitest-environment jsdom
 
 import { TaskStoreContext } from "./useTaskStore";
-import { expectSendWireOrder } from "./test-support/sendWireOrder";
 import { loadingView } from "./historyReplayReset";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
@@ -39,7 +38,6 @@ import {
   type TaskManager,
 } from "./useSessionManager";
 import { WriteBatch } from "./writeBatch";
-import { withTaskLinks } from "./test-support/taskLinks";
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
@@ -71,17 +69,6 @@ vi.mock("./connection", () => ({
   },
 }));
 
-vi.mock("./outbox", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./outbox")>();
-  return {
-    ...actual,
-    outbox: {
-      ...actual.outbox,
-      acceptSend: vi.fn(actual.outbox.acceptSend.bind(actual.outbox)),
-    },
-  };
-});
-
 // The hook assigns the callbacks when it connects.
 const MockConnection = vi.hoisted(
   () =>
@@ -94,8 +81,10 @@ const MockConnection = vi.hoisted(
       onStatusChange!: NonNullable<Connection["onStatusChange"]>;
 
       readonly requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
-      readonly sendMessage = vi.fn<Connection["sendMessage"]>(() => true);
-      readonly saveDraft = vi.fn<Connection["saveDraft"]>();
+      readonly writeComposer = vi.fn<Connection["writeComposer"]>(() => true);
+      readonly recallOutboxItem = vi.fn<Connection["recallOutboxItem"]>(
+        () => true,
+      );
       readonly sendAgentDialogResponse =
         vi.fn<Connection["sendAgentDialogResponse"]>();
       readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
@@ -304,7 +293,7 @@ describe("task event batches", () => {
     });
     expect(connection.resumeTask).toHaveBeenCalledExactlyOnceWith(
       tid,
-      expect.any(String),
+      expect.any(String) as unknown,
     );
     expect(currentTask()).toBe(task);
     const correlation_id = connection.resumeTask.mock.calls[0]![1];
@@ -702,82 +691,6 @@ describe("task event batches", () => {
     connection.onControlMessage({ type: "task_history_end", tid });
   }
 
-  async function completeInitialHistory() {
-    await requestInitialHistory(3);
-    await flush(() => {
-      startHistory(0);
-      endHistory();
-    });
-  }
-
-  it.each([false, true])(
-    "writes when outbox storage fails and recovers on rejection (%s)",
-    async (rejected) => {
-      await requestInitialHistory(3);
-      const setItem = localStorage.setItem.bind(localStorage);
-      const write = vi
-        .spyOn(localStorage, "setItem")
-        .mockImplementation((key, value) => {
-          if (key === "cydo.outbox.v1") {
-            throw new DOMException(
-              "Outbox quota exceeded",
-              "QuotaExceededError",
-            );
-          }
-          setItem(key, value);
-        });
-      try {
-        await act(() => {
-          manager.send(currentTask().uuid, "Send despite storage failure");
-        });
-        expect(write).toHaveBeenCalledWith(
-          "cydo.outbox.v1",
-          expect.any(String),
-        );
-        expect(localStorage.getItem("cydo.outbox.v1")).toBeNull();
-        expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-
-        const nonce = connection.sendMessage.mock.calls[0]![2];
-        if (rejected) {
-          await act(() => {
-            connection.onControlMessage({
-              type: "error",
-              tid,
-              operation: "request_history",
-              message: "History unavailable",
-            });
-            connection.onControlMessage({
-              type: "cydo/submission_rejected",
-              tid,
-              kind: "validation",
-              correlation_id: nonce,
-              reason: "Request task history before sending a message",
-            });
-          });
-          expect(currentTask().messages).toEqual([]);
-          expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual(
-            ["Send despite storage failure"],
-          );
-        } else {
-          await flush(() => {
-            startHistory(0);
-            endHistory();
-          });
-        }
-        expect(connection.sendMessage.mock.calls).toEqual([
-          [
-            tid,
-            [{ type: "text", text: "Send despite storage failure" }],
-            expect.any(String),
-          ],
-        ]);
-        expectSendWireOrder(connection, new Map([[tid, [nonce]]]));
-      } finally {
-        write.mockRestore();
-      }
-    },
-  );
-
   it("ignores deleted history replies while the next selected task loads", async () => {
     const survivorTid = tid + 1;
     const user = {
@@ -915,11 +828,9 @@ describe("task event batches", () => {
     });
   }
 
-  it("verifier keeps an omitted live acknowledgement out of the window while settling the outbox", async () => {
+  it("verifier keeps an omitted live acknowledgement out of the window after replaying history", async () => {
     await requestInitialHistory(3);
     await publishWindow(10);
-    const { outbox } = await import("./outbox");
-    const accept = vi.spyOn(outbox, "acceptSend");
     await flush(() => {
       connection.onUnconfirmedUserMessage(
         tid,
@@ -948,7 +859,6 @@ describe("task event batches", () => {
       );
     });
     expect(currentTask().messages).toEqual(before);
-    accept.mockClear();
     await flush(() => {
       connection.onUnconfirmedUserMessage(
         tid,
@@ -960,7 +870,6 @@ describe("task event batches", () => {
         undefined,
         null,
       );
-      expect(accept.mock.calls).toEqual([[tid, "receipt-under-window"]]);
       deliverFixtureEvent(
         connection.onTaskMessage,
         tid,
@@ -974,291 +883,10 @@ describe("task event batches", () => {
     expect(currentTask().messages.at(-1)?.uuid).toBe("after-omitted-receipt");
   });
 
-  it("removes an optimistic row whose receipt precedes the window", async () => {
-    await requestInitialHistory(3);
-    await publishWindow(11);
-    await act(() => {
-      manager.send(currentTask().uuid, "Held prompt");
-    });
-    const held = currentTask().messages.at(-1)!;
-    const { outbox } = await import("./outbox");
-    const accept = vi.spyOn(outbox, "acceptSend");
-    expect(held.ackState).toBe(4);
-    expect(typeof held.nonce).toBe("string");
-    await flush(() => {
-      connection.onUnconfirmedUserMessage(
-        tid,
-        historyUser("accepted"),
-        held.nonce,
-        undefined,
-        true,
-        8,
-        undefined,
-        null,
-      );
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        historyUser("next"),
-        11,
-        undefined,
-        { base: null },
-      );
-    });
-    expect(accept).toHaveBeenCalledWith(tid, held.nonce);
-    expect(currentTask().messages).toMatchObject([
-      { uuid: "recent" },
-      { uuid: "next" },
-    ]);
-  });
-
-  it.each(["echo", "cancel"] as const)(
-    "verifier converges after an omitted receipt followed by live %s",
-    async (outcome) => {
-      await requestInitialHistory(3);
-      await publishWindow(12);
-      await act(() => {
-        manager.send(currentTask().uuid, "Held prompt");
-      });
-      const held = currentTask().messages.at(-1)!;
-      const { outbox } = await import("./outbox");
-      const accept = vi.spyOn(outbox, "acceptSend");
-      await flush(() => {
-        connection.onUnconfirmedUserMessage(
-          tid,
-          { ...historyUser("Held prompt"), pending: true },
-          held.nonce,
-          held.nonce,
-          false,
-          8,
-          held.nonce,
-          null,
-        );
-      });
-      expect(accept).toHaveBeenCalledWith(tid, held.nonce);
-      expect(currentTask().messages.map((row) => row.uuid)).toEqual(["recent"]);
-      await flush(() => {
-        connection.onTaskMessage(
-          tid,
-          outcome === "echo"
-            ? {
-                ...historyUser(held.nonce!),
-                is_replay: true,
-                browser_nonce: held.nonce,
-                correlation_id: held.nonce,
-              }
-            : {
-                type: "user_message/consumed",
-                uuid: held.nonce!,
-                correlation_id: held.nonce,
-                consumed_as: "cancelled",
-              },
-          12,
-          12,
-          { base: 8 },
-        );
-      });
-      expect(currentTask().messages.map((row) => row.uuid)).toEqual(
-        outcome === "echo" ? ["recent", held.nonce] : ["recent"],
-      );
-    },
-  );
-
-  it.each(["omitted", "duplicate", "matched receipt"] as const)(
-    "matches a replayed observer echo after %s settlement",
-    async (disposition) => {
-      await requestInitialHistory(3);
-      await act(() => {
-        manager.send(currentTask().uuid, "Held prompt");
-      });
-      const nonce = currentTask().messages.at(-1)!.nonce!;
-      await flush(() => {
-        startWindow(9, 2, 13);
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          historyUser("recent"),
-          9,
-          undefined,
-          { base: null },
-        );
-        connection.onTaskMessage(
-          tid,
-          {
-            ...historyUser("native-echo"),
-            is_replay: true,
-            correlation_id: nonce,
-          },
-          12,
-          12,
-          { base: disposition === "omitted" ? 8 : null },
-        );
-        endHistory();
-      });
-      const observerRows = currentTask().messages.filter(
-        (row) => row.ackState !== 4,
-      );
-      expect(loadingView(currentTask()).optimistic).toEqual([nonce]);
-      expect(observerRows.map((row) => row.uuid)).toEqual([
-        "recent",
-        "native-echo",
-      ]);
-      if (disposition === "duplicate") {
-        await act(() => {
-          connection.onControlMessage({
-            type: "cydo/submission_duplicate",
-            tid,
-            browser_nonce: nonce,
-            correlation_id: nonce,
-          });
-        });
-      } else {
-        const omitted = disposition === "omitted";
-        await flush(() => {
-          connection.onUnconfirmedUserMessage(
-            tid,
-            historyUser("receipt"),
-            nonce,
-            undefined,
-            true,
-            omitted ? 8 : 13,
-            nonce,
-            omitted ? null : 12,
-          );
-        });
-      }
-      expect(currentTask().messages).toEqual(observerRows);
-    },
-  );
-
-  it("settles and renders only the matching prompt on a browser-stamped echo", async () => {
+  it("creates a stored row from a new server receipt", async () => {
     await requestInitialHistory(3);
     await publishWindow(10);
-    const prompt = "UniquePendingPromptForConfirmation";
-    await act(() => {
-      manager.send(currentTask().uuid, "first pending");
-      manager.send(currentTask().uuid, prompt);
-    });
-    const [first, second] = currentTask().messages.filter(
-      (row) => row.ackState === 4,
-    );
-    const { outbox } = await import("./outbox");
-    let pending = [
-      { tid, nonce: first!.nonce!, content: "first pending", createdAt: 1 },
-      { tid, nonce: second!.nonce!, content: prompt, createdAt: 2 },
-    ];
-    const entries = vi.spyOn(outbox, "byTid").mockImplementation(() => pending);
-    const accept = vi
-      .spyOn(outbox, "acceptSend")
-      .mockClear()
-      .mockImplementation((_tid, nonce) => {
-        pending = pending.filter((entry) => entry.nonce !== nonce);
-      });
-    try {
-      expect(renderSession().split(prompt)).toHaveLength(2);
-      await flush(() => {
-        connection.onTaskMessage(
-          tid,
-          {
-            ...historyUser("native-echo"),
-            browser_nonce: second!.nonce,
-            content: [{ type: "text", text: prompt }],
-          },
-          10,
-          10,
-          { base: null },
-        );
-      });
-      expect(
-        currentTask().messages.filter((row) => row.ackState === 4),
-      ).toEqual([first]);
-      expect(
-        currentTask().messages.filter((row) => row.originSeq === 10),
-      ).toHaveLength(1);
-      expect(accept).toHaveBeenCalledExactlyOnceWith(tid, second!.nonce);
-      expect(renderSession().split(prompt)).toHaveLength(2);
-    } finally {
-      entries.mockRestore();
-      accept.mockReset();
-    }
-  });
-
-  it("keeps two pending sends after stored rows in an intermediate replay publication", async () => {
-    await requestInitialHistory(3);
-    await act(() => {
-      manager.send(currentTask().uuid, "First pending");
-      manager.send(currentTask().uuid, "Second pending");
-      manager.send(currentTask().uuid, "Settled during replay");
-    });
-    const pending = currentTask().messages.slice(0, 2);
-    const settled = currentTask().messages[2]!.nonce!;
-    await flush(() => {
-      startWindow(9, 3);
-    });
-    await flush(() => {
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        historyUser("older"),
-        9,
-        undefined,
-        { base: null },
-      );
-      connection.onUnconfirmedUserMessage(
-        tid,
-        historyUser("unrelated"),
-        settled,
-        undefined,
-        false,
-        10,
-        settled,
-        null,
-      );
-    });
-    expect(currentTask().historyLoaded).toBe(false);
-    expect(currentTask().messages.map((row) => row.originSeq)).toEqual([
-      9,
-      10,
-      undefined,
-      undefined,
-    ]);
-    expect(currentTask().messages.slice(-2)).toEqual(pending);
-    await flush(() => {
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        historyUser("newer"),
-        11,
-        undefined,
-        { base: null },
-      );
-      endHistory();
-    });
-    expect(currentTask().messages.map((row) => row.originSeq)).toEqual([
-      9,
-      10,
-      11,
-      undefined,
-      undefined,
-    ]);
-    expect(currentTask().messages.slice(-2)).toEqual(pending);
-  });
-
-  it("creates a stored row when a creating receipt follows duplicate settlement", async () => {
-    await requestInitialHistory(3);
-    await publishWindow(10);
-    await act(() => {
-      manager.send(currentTask().uuid, "Held prompt");
-    });
-    const nonce = currentTask().messages.at(-1)!.nonce!;
-    await act(() => {
-      connection.onControlMessage({
-        type: "cydo/submission_duplicate",
-        tid,
-        browser_nonce: nonce,
-        correlation_id: nonce,
-      });
-    });
+    const nonce = "server-receipt";
     expect(currentTask().messages.map((row) => row.uuid)).toEqual(["recent"]);
     await flush(() => {
       connection.onUnconfirmedUserMessage(
@@ -1278,161 +906,79 @@ describe("task event batches", () => {
     ]);
   });
 
-  describe.each([false, true])(
-    "mounted replay reset (agent acked=%s)",
-    (acked) => {
-      it.each(["replay receipt", "live receipt", "confirmation only"] as const)(
-        "keeps stored rows in observer order with %s",
-        async (settlement) => {
-          const { outbox } = await import("./outbox");
-          const accept = vi.spyOn(outbox, "acceptSend");
-          accept.mockClear();
-          const receipt = {
-            ...historyUser("receipt"),
-            pending: true,
-            content: [{ type: "text" as const, text: "Server-framed content" }],
-            meta: {
-              label: "Session start",
-              bodyVar: "task_description",
-              vars: { task_description: "Server-framed content" },
-            },
-          };
+  it("recalls a queued item through the server and adopts the returned composer", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const item = {
+      id: "queued-item",
+      text: "Original prompt",
+      images: [],
+      state: "queued",
+    } as const;
+    await flush(() => {
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "seal",
+        text: "Follow-up",
+        outbox: [{ ...item, images: [] }],
+      });
+    });
+    expect(currentTask().outbox.map(({ id }) => id)).toEqual([item.id]);
 
-          async function prepare() {
-            await requestInitialHistory(3);
-            await publishWindow();
-            path = `/source/project/task/${tid}`;
-            vi.stubGlobal("location", { pathname: path });
-            await act(() => {
-              render(h(Probe, {}), root);
-            });
-          }
+    await act(() => {
+      manager.recallOutboxItem(tid, item.id);
+    });
+    expect(connection.recallOutboxItem).toHaveBeenCalledExactlyOnceWith({
+      type: "recall_outbox_item",
+      tid,
+      item_id: item.id,
+      correlation_id: expect.any(String) as unknown,
+    });
+    const request = connection.recallOutboxItem.mock.lastCall![0];
+    await flush(() => {
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        rev: 2,
+        op: "recall",
+        prefix: item.text,
+        text: "Original prompt\n\nFollow-up",
+        outbox: [],
+        correlation_id: request.correlation_id,
+      });
+    });
+    expect(currentTask().outbox).toEqual([]);
+    expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(
+      "Original prompt\n\nFollow-up",
+    );
+    expect(connection.writeComposer).not.toHaveBeenCalled();
+  });
 
-          await prepare();
-          await act(() => {
-            manager.send(currentTask().uuid, "Optimistic text");
-          });
-          const held = currentTask().messages.at(-1)!;
-          expect(held).toMatchObject({ ackState: 4 });
-          const nonce = held.nonce!;
-          const receiveReceipt = () => {
-            connection.onUnconfirmedUserMessage(
-              tid,
-              receipt,
-              nonce,
-              "native",
-              acked,
-              10,
-              nonce,
-              null,
-            );
-          };
-
-          async function replay(initiator: boolean) {
-            const snapshots = [];
-            const snapshot = () =>
-              getLiveTaskForTest!(tid)!
-                .messages.filter(
-                  (row) => row.type === "user" && row.ackState !== 4,
-                )
-                .map(({ id: _id, ...row }) => row);
-            const replayReceipt = settlement === "replay receipt";
-            await flush(() => {
-              connection.onControlMessage({
-                type: "task_reload",
-                tid,
-                reason: "edit",
-              });
-            });
-            snapshots.push(snapshot());
-            await flush(() => {
-              const rows = replayReceipt ? 2 : 1;
-              startWindow(9, rows, 9 + rows);
-            });
-            snapshots.push(snapshot());
-            await flush(() => {
-              deliverFixtureEvent(
-                connection.onTaskMessage,
-                tid,
-                historyUser("older"),
-                9,
-                undefined,
-                { base: null },
-              );
-            });
-            snapshots.push(snapshot());
-            expectLoadingView(1);
-            if (initiator) expect(accept).not.toHaveBeenCalled();
-            if (replayReceipt) {
-              await flush(receiveReceipt);
-              if (initiator)
-                expect(accept).toHaveBeenCalledExactlyOnceWith(tid, nonce);
-              snapshots.push(snapshot());
-              expectLoadingView(2);
-            }
-            await flush(endHistory);
-            snapshots.push(snapshot());
-            expect(snapshot().map((row) => row.originSeq)).toEqual(
-              replayReceipt ? [9, 10] : [9],
-            );
-            if (initiator && !replayReceipt) {
-              expect(currentTask().messages.at(-1)).toEqual(held);
-              expect(accept).not.toHaveBeenCalled();
-            }
-            if (settlement === "live receipt") {
-              await flush(receiveReceipt);
-            } else if (settlement === "confirmation only") {
-              await flush(() => {
-                connection.onTaskMessage(
-                  tid,
-                  { ...historyUser("confirmed"), browser_nonce: nonce },
-                  10,
-                  10,
-                  { base: null },
-                );
-              });
-            }
-            if (settlement !== "confirmation only") {
-              expect(currentTask().messages.at(-1)).toMatchObject({
-                content: receipt.content,
-                cydoMeta: receipt.meta,
-                ackState: acked ? 2 : 3,
-              });
-              if (initiator)
-                expect(accept).toHaveBeenCalledExactlyOnceWith(tid, nonce);
-            }
-            expect(currentTask().messages.map((row) => row.originSeq)).toEqual([
-              9, 10,
-            ]);
-            if (initiator) {
-              const expectedId =
-                settlement === "confirmation only" ? "user-echo-1-10" : held.id;
-              expect(currentTask().messages[1]?.id).toBe(expectedId);
-            }
-            return {
-              snapshots,
-              rows: currentTask().messages.map(({ id: _id, ...row }) => row),
-            };
-          }
-
-          try {
-            const initiating = await replay(true);
-            await act(() => {
-              render(null, root);
-            });
-            await act(() => {
-              render(h(Probe, {}), root);
-            });
-            await publishTaskList();
-            await prepare();
-            expect(await replay(false)).toEqual(initiating);
-          } finally {
-            accept.mockRestore();
-          }
-        },
-      );
-    },
-  );
+  it("reports an already-sent recall without changing the composer", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const draft = manager.ordinaryDraftStore.read(currentTask().uuid);
+    await act(() => {
+      manager.recallOutboxItem(tid, "sent-item");
+    });
+    const request = connection.recallOutboxItem.mock.lastCall![0];
+    await act(() => {
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id: request.correlation_id,
+        error: "already_sent",
+      });
+    });
+    expect(addToast).toHaveBeenCalledWith(
+      "info",
+      "The message was already sent.",
+    );
+    expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(draft);
+    expect(connection.writeComposer).not.toHaveBeenCalled();
+  });
 
   it("counts a persisted agent-acked envelope during initial replay", async () => {
     await requestInitialHistory(3);
@@ -1463,90 +1009,6 @@ describe("task event batches", () => {
     expect(currentTask().historyReceived).toBe(2);
     await flush(endHistory);
     expect(currentTask().messages.at(-1)).toMatchObject({ ackState: 2 });
-  });
-
-  it("settles a cancelled Copilot receipt live and after tab reload with one server draft", async () => {
-    const prompt = "Recover this Copilot prompt";
-    await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: listedTask("copilot"),
-      });
-    });
-    await completeInitialHistory();
-    await act(() => {
-      manager.send(currentTask().uuid, prompt);
-    });
-    const nonce = connection.sendMessage.mock.lastCall![2];
-    const accept = () => {
-      connection.onUnconfirmedUserMessage(
-        tid,
-        { ...historyUser(nonce), content: [{ type: "text", text: prompt }] },
-        nonce,
-        undefined,
-        true,
-        0,
-        nonce,
-        null,
-      );
-    };
-    const cancel = () => {
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        {
-          type: "user_message/consumed",
-          uuid: nonce,
-          correlation_id: nonce,
-          consumed_as: "cancelled",
-        },
-        1,
-        undefined,
-        { base: 0 },
-      );
-    };
-    const expectSettled = () => {
-      expect(currentTask()).toMatchObject({
-        driver: "copilot",
-        historyLoaded: true,
-        messages: [],
-        serverDraft: prompt,
-        recoveredDrafts: [],
-      });
-    };
-
-    await flush(accept);
-    expect(currentTask().messages).toEqual([
-      expect.objectContaining({ ackState: 2, nonce }),
-    ]);
-    await flush(() => {
-      connection.onControlMessage({
-        type: "draft_updated",
-        tid,
-        rev: 1,
-        op: "set",
-        text: prompt,
-      });
-    });
-    expect(currentTask().serverDraft).toBe(prompt);
-    await flush(cancel);
-    expectSettled();
-
-    await act(() => {
-      render(null, root);
-    });
-    await act(() => {
-      render(h(Probe, {}), root);
-    });
-    await publishTaskList("copilot", prompt);
-    await requestInitialHistory(3);
-    await flush(() => {
-      startHistory(2);
-      accept();
-      cancel();
-      endHistory();
-    });
-    expectSettled();
   });
 
   it("requests twice the visible history span, then requests the entire history", async () => {
@@ -1588,7 +1050,6 @@ describe("task event batches", () => {
     await publishWindow();
     const { uuid, messages } = currentTask();
     const drafts = manager.ordinaryDraftStore;
-    drafts.ensure(uuid, "");
     await act(() => {
       manager.loadMoreHistory(tid);
     });
@@ -1612,7 +1073,7 @@ describe("task event batches", () => {
       ["", false],
     ] as const) {
       await act(() => {
-        drafts.write(uuid, draft);
+        drafts.edit(uuid, draft);
       });
       expect(hasOrdinaryDraft()).toBe(present);
       expect(currentTask()).toMatchObject({
@@ -1640,11 +1101,11 @@ describe("task event batches", () => {
     expect(hasOrdinaryDraft()).toBe(false);
   });
 
-  it("publishes the server fallback during expansion when no composer owns the draft", async () => {
+  it("publishes the peer composer update during expansion", async () => {
     await requestInitialHistory(3);
     await publishWindow();
     const { uuid, messages } = currentTask();
-    expect(manager.ordinaryDraftStore.read(uuid)).toBeUndefined();
+    expect(manager.ordinaryDraftStore.read(uuid)).toBe("");
     await act(() => {
       manager.loadMoreHistory(tid);
     });
@@ -1671,9 +1132,16 @@ describe("task event batches", () => {
           draft: "server fallback",
         }),
       });
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "set",
+        text: "server fallback",
+      });
     });
     expect(currentTask().messages).toBe(messages);
-    expect(manager.ordinaryDraftStore.read(uuid)).toBeUndefined();
+    expect(manager.ordinaryDraftStore.read(uuid)).toBe("server fallback");
     expect(present()).toBe(true);
     await flush(() => {
       connection.onControlMessage({
@@ -1913,7 +1381,7 @@ describe("task event batches", () => {
     expect(task).toMatchObject({
       historyLoaded: true,
       historyWindowStart: 0,
-      recoveredDrafts: [{ seq: 1, text: "not-persisted" }],
+      recoveredDrafts: [],
       recoveredDraftSeq: 1,
     });
     expect(
@@ -2143,8 +1611,8 @@ describe("task event batches", () => {
         historyRequests: index === 0 ? ["replace"] : [],
         messages: [{ uuid }],
       });
-      expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual(
-        index === 0 ? [] : ["unpersisted"],
+      expect(manager.readInputDraft(tid)).toBe(
+        index === 0 ? "" : "unpersisted",
       );
     }
   });
@@ -2183,9 +1651,7 @@ describe("task event batches", () => {
     await publishWindow();
     expect(currentTask().recoveredDrafts).toEqual([]);
     await publishWindow();
-    expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
-      "draft A",
-    ]);
+    expect(manager.readInputDraft(tid)).toBe("draft A");
     await route(true);
 
     await flush(() => {
@@ -2201,13 +1667,7 @@ describe("task event batches", () => {
     await publishWindow();
     await route(true);
     expect(manager.activeTaskId).toBe(String(tid));
-    expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
-      "draft A",
-      "draft B",
-    ]);
-    await act(() => {
-      manager.acknowledgeRecoveredDrafts(tid, 2);
-    });
+    expect(manager.readInputDraft(tid)).toBe("draft B\n\ndraft A");
     expect(currentTask().recoveredDrafts).toEqual([]);
   });
 
@@ -2822,7 +2282,7 @@ describe("task event batches", () => {
     };
   }
 
-  function sessionView(acknowledge = manager.acknowledgeRecoveredDrafts) {
+  function sessionView() {
     const noop = () => {};
     return h(
       TaskStoreContext.Provider,
@@ -2844,7 +2304,6 @@ describe("task event batches", () => {
           onUndo: noop,
           onUndoConfirm: noop,
           onUndoDismiss: noop,
-          onAcknowledgeRecoveredDrafts: acknowledge,
           ordinaryDraftStore: manager.ordinaryDraftStore,
           draftImageUploads: createDraftImageUploads(vi.fn()),
           onAskUserDraftEdit: noop,
@@ -2913,9 +2372,6 @@ describe("task event batches", () => {
     expect(live.historyLoaded).toBe(false);
     expect(loadingView(published)).toEqual({
       permission: permissionAwaitingAgent(live),
-      optimistic: live.messages
-        .filter((row) => row.ackState === 4)
-        .map((row) => row.nonce),
       hasMessages: live.messages.length > 0,
     });
     expect(published.historyReceived).toBe(expectedReceived);
@@ -2924,12 +2380,9 @@ describe("task event batches", () => {
 
   it("publishes each replace-replay change to the loading view", async () => {
     await requestInitialHistory(3);
-    await act(() => {
-      for (const prompt of ["receipt", "early echo", "control"])
-        manager.send(currentTask().uuid, prompt);
-    });
-    const [receiptNonce, echoNonce, controlNonce] =
-      loadingView(currentTask()).optimistic;
+    const receiptNonce = "receipt";
+    const echoNonce = "echo";
+    const controlNonce = "correlation";
     await submitPermission();
 
     const step = async (received: number, receive: () => void) => {
@@ -2955,7 +2408,6 @@ describe("task event batches", () => {
     await step(0, () => {
       startHistory(8);
     });
-    expect(loadingView(currentTask()).optimistic).toHaveLength(3);
     await step(1, () => {
       receipt(receiptNonce, 1, null);
     });
@@ -2994,33 +2446,6 @@ describe("task event batches", () => {
         { base: 1 },
       );
     });
-    expect(loadingView(currentTask()).optimistic).toEqual([controlNonce]);
-    // Sender controls flush synchronously.
-    await act(() => {
-      connection.onControlMessage({
-        type: "cydo/submission_duplicate",
-        tid,
-        browser_nonce: controlNonce!,
-        correlation_id: "duplicate",
-      });
-    });
-    expectLoadingView(5);
-    expect(loadingView(currentTask()).optimistic).toEqual([]);
-    await act(() => {
-      manager.send(currentTask().uuid, "Rejected during replay");
-    });
-    const rejected = loadingView(currentTask()).optimistic.at(-1)!;
-    await act(() => {
-      connection.onControlMessage({
-        type: "cydo/submission_rejected",
-        tid,
-        correlation_id: rejected,
-        kind: "session_ended",
-        reason: "Rejected",
-      });
-    });
-    expectLoadingView(5);
-    expect(loadingView(currentTask()).optimistic).toEqual([]);
     await step(6, () => {
       receipt(echoNonce, 6, 3);
     });
@@ -3051,36 +2476,11 @@ describe("task event batches", () => {
         operations.push(operation);
         if (operations.length === 200) break;
       }
-      const nonces = new Set(
-        operations.flatMap((operation) => {
-          if (operation.kind === "reject") return [operation.nonce];
-          if (
-            operation.kind === "event" &&
-            operation.event.type === "item/started" &&
-            operation.event.browser_nonce !== undefined
-          )
-            return [operation.event.browser_nonce];
-          return [];
-        }),
-      );
-      await act(() => {
-        for (const nonce of nonces) {
-          const allocate = vi
-            .spyOn(crypto, "randomUUID")
-            .mockReturnValueOnce(nonce as ReturnType<Crypto["randomUUID"]>);
-          try {
-            manager.send(currentTask().uuid, nonce);
-          } finally {
-            allocate.mockRestore();
-          }
-        }
-      });
       await flush(() => {
         startHistory(
           operations.filter((operation) => operation.kind !== "reject").length,
         );
       });
-      expect(loadingView(currentTask()).optimistic).toEqual([...nonces]);
       expectLoadingView(0);
       const sequenceByOriginal = new Map<number, number>();
       let seq = 0;
@@ -3128,7 +2528,6 @@ describe("task event batches", () => {
         expectLoadingView(seq);
       }
       await flush(endHistory);
-      expect(loadingView(currentTask()).optimistic).toEqual([]);
     },
   );
 
@@ -3256,431 +2655,11 @@ describe("task event batches", () => {
     }
   });
 
-  it.each([false, true])(
-    "keeps both withdrawal confirmations until acknowledged (staged replay: %s)",
-    async (staged) => {
-      await requestInitialHistory(3);
-      await publishWindow();
-      const first = "First withdrawn prompt";
-      const second = "Second withdrawn prompt";
-      await act(() => {
-        manager.send(currentTask().uuid, first);
-      });
-      const firstNonce = connection.sendMessage.mock.lastCall![2];
-      await act(() => {
-        manager.send(currentTask().uuid, second);
-      });
-      const secondNonce = connection.sendMessage.mock.lastCall![2];
-      await act(() => {
-        manager.unsendMessage(tid, firstNonce);
-        manager.unsendMessage(tid, secondNonce);
-      });
-      expect(connection.unsendMessage.mock.calls).toEqual([
-        [tid, firstNonce],
-        [tid, secondNonce],
-      ]);
-
-      const confirm = (nonce: string) => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "user_message/consumed",
-            uuid: nonce,
-            consumed_as: "cancelled",
-            correlation_id: nonce,
-          },
-          undefined,
-          undefined,
-          { base: null },
-        );
-      };
-      const firstDraft = { seq: 1, text: first };
-      const secondDraft = { seq: 2, text: second };
-
-      if (!staged) {
-        await flush(() => {
-          confirm(firstNonce);
-          confirm(secondNonce);
-        });
-        expect(currentTask().recoveredDrafts).toEqual([
-          firstDraft,
-          secondDraft,
-        ]);
-        const acknowledge = vi.fn(manager.acknowledgeRecoveredDrafts);
-        const composerRoot = document.createElement("div");
-        document.body.appendChild(composerRoot);
-        try {
-          await act(() => {
-            render(withTaskLinks(sessionView(acknowledge)), composerRoot);
-          });
-          expect(composerRoot.querySelector("textarea")?.value).toBe(
-            `${second}\n\n${first}`,
-          );
-          expect(acknowledge).toHaveBeenCalledExactlyOnceWith(
-            tid,
-            secondDraft.seq,
-          );
-          expect(currentTask().recoveredDrafts).toEqual([]);
-          expect(getLiveTaskForTest!(tid)?.recoveredDrafts).toEqual([]);
-        } finally {
-          await act(() => {
-            render(null, composerRoot);
-          });
-          composerRoot.remove();
-        }
-        return;
-      }
-
-      await flush(() => {
-        confirm(firstNonce);
-      });
-      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
-      await act(() => {
-        manager.loadMoreHistory(tid);
-      });
-      await flush(() => {
-        startWindow(6, 1);
-      });
-      await flush(() => {
-        confirm(secondNonce);
-      });
-      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
-      expect(getLiveTaskForTest!(tid)?.recoveredDrafts).toEqual([
-        firstDraft,
-        secondDraft,
-      ]);
-
-      await act(() => {
-        manager.acknowledgeRecoveredDrafts(tid, firstDraft.seq);
-        manager.acknowledgeRecoveredDrafts(tid, firstDraft.seq);
-      });
-      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
-      await flush(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          historyUser("earlier"),
-          6,
-          undefined,
-          { base: null },
-        );
-        endHistory();
-      });
-      expect(currentTask().recoveredDrafts).toEqual([secondDraft]);
-    },
-  );
-
-  it("leaves a typed composer draft unchanged when withdrawing an image-only message", async () => {
-    await requestInitialHistory(3);
-    await publishWindow(10);
-    const image = { id: "image", name: "image.png", media_type: "image/png" };
-    const draftImages = { images: [image], seq: 1 };
-    await act(() => {
-      connection.onControlMessage({
-        type: "draft_images_updated",
-        tid,
-        draft_images: draftImages,
-      });
-    });
-    const { outbox } = await import("./outbox");
-    vi.spyOn(outbox, "add").mockReturnValueOnce(true);
-    await act(() => {
-      manager.send(currentTask().uuid, "", [image]);
-    });
-    const [sentTid, content, nonce] = connection.sendMessage.mock.lastCall!;
-    expect(sentTid).toBe(tid);
-    expect(content).toEqual([{ type: "draft_image", id: image.id }]);
-
-    const composerRoot = document.createElement("div");
-    document.body.appendChild(composerRoot);
-    const display = () => {
-      render(withTaskLinks(sessionView()), composerRoot);
-    };
-    try {
-      await act(display);
-      const textarea = composerRoot.querySelector("textarea")!;
-      const typed = "Typed while waiting";
-      await act(() => {
-        manager.unsendMessage(tid, nonce);
-        textarea.value = typed;
-        textarea.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      expect(connection.unsendMessage).toHaveBeenCalledWith(tid, nonce);
-      expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(typed);
-      await act(() => {
-        for (const [id, callback] of frames) {
-          frames.delete(id);
-          callback(0);
-        }
-      });
-      await flush(() => {
-        connection.onUnconfirmedUserMessage(
-          tid,
-          { ...historyUser(nonce), pending: true },
-          nonce,
-          nonce,
-          false,
-          10,
-          nonce,
-          null,
-        );
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "user_message/consumed",
-            uuid: nonce,
-            consumed_as: "cancelled",
-            correlation_id: nonce,
-          },
-          11,
-          undefined,
-          { base: 10 },
-        );
-      });
-      const queued = currentTask().recoveredDrafts;
-      await act(display);
-
-      expect(textarea.value).toBe(typed);
-      expect(
-        currentTask().messages.some((message) => message.nonce === nonce),
-      ).toBe(false);
-      expect(currentTask().serverDraftImages).toEqual(draftImages);
-      expect(
-        composerRoot.querySelector(".image-previews img")?.getAttribute("src"),
-      ).toBe(`/_/api/draft-image?tid=${tid}&id=${image.id}`);
-      expect(queued).toEqual([]);
-      expect(currentTask().recoveredDrafts).toEqual([]);
-      expect(currentTask().recoveredDraftSeq).toBe(0);
-    } finally {
-      await act(() => {
-        render(null, composerRoot);
-      });
-      composerRoot.remove();
-    }
-  });
-
-  it.each([false, true])(
-    "converges after one receipt (agent acked=%s), echo and consumption",
-    async (acked) => {
-      const text = "Send once";
-      await completeInitialHistory();
-      await act(() => {
-        manager.send(currentTask().uuid, text);
-      });
-      const nonce = connection.sendMessage.mock.lastCall![2];
-      const expectedId = `user-nonce-${nonce}`;
-      const nativeUuid = "native-echo";
-      const serverContent = [{ type: "text" as const, text: "Framed prompt" }];
-      const meta = {
-        label: "Session start",
-        bodyVar: "task_description",
-        vars: { task_description: text },
-      };
-      const receipt = {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: "cc-user-msg",
-        pending: true,
-        content: serverContent,
-        meta,
-      } satisfies ReplayEvent["event"] & { meta: typeof meta };
-      const echo = {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: "cc-user-msg",
-        content: [{ type: "text", text }],
-        pending: false,
-        is_replay: true,
-        browser_nonce: nonce,
-        uuid: nativeUuid,
-      } satisfies ReplayEvent["event"];
-      const userRows = () =>
-        getLiveTaskForTest!(tid)!.messages.filter((row) => row.type === "user");
-
-      async function receive() {
-        const snapshots = [];
-        await flush(() => {
-          connection.onUnconfirmedUserMessage(
-            tid,
-            receipt,
-            nonce,
-            nativeUuid,
-            acked,
-            0,
-            nonce,
-            null,
-          );
-        });
-        expect(userRows()).toEqual([
-          expect.objectContaining({
-            id: expectedId,
-            content: serverContent,
-            cydoMeta: meta,
-            seq: 0,
-            originSeq: 0,
-            ackState: acked ? 2 : 3,
-          }),
-        ]);
-        snapshots.push(userRows().map((row) => ({ ...row })));
-        await flush(() => {
-          connection.onTaskMessage(tid, echo, 1, 1, {
-            base: 0,
-            echoPending: true,
-          });
-        });
-        expect(userRows()).toEqual([
-          expect.objectContaining({
-            id: expectedId,
-            originSeq: 1,
-            echoPending: true,
-            cydoMeta: meta,
-          }),
-        ]);
-        snapshots.push(userRows().map((row) => ({ ...row })));
-        await flush(() => {
-          connection.onTaskMessage(
-            tid,
-            {
-              type: "user_message/consumed",
-              uuid: "different-consumption-identity",
-              correlation_id: nonce,
-              consumed_as: "steering",
-              native_uuid: nativeUuid,
-            },
-            2,
-            2,
-            { base: 1 },
-          );
-        });
-        expect(userRows()).toEqual([
-          expect.objectContaining({
-            id: expectedId,
-            originSeq: 1,
-            isSteering: true,
-            pending: undefined,
-          }),
-        ]);
-        snapshots.push(userRows().map((row) => ({ ...row })));
-        return snapshots;
-      }
-
-      expect(userRows()).toHaveLength(1);
-      expect(userRows()[0]!.id).toBe(expectedId);
-      const initiating = await receive();
-
-      await act(() => {
-        render(null, root);
-      });
-      await act(() => {
-        render(h(Probe, {}), root);
-      });
-      await publishTaskList();
-      expect(userRows()).toEqual([]);
-      await requestInitialHistory(3);
-      await flush(() => {
-        connection.onControlMessage({
-          type: "task_history_start",
-          epoch: "test-epoch",
-          generation: 1,
-          outline: [],
-          tid,
-          total: 3,
-          window_start: 0,
-          history_length: 3,
-          user_before_window: false,
-        });
-      });
-      expect(await receive()).toEqual(initiating);
-      await flush(endHistory);
-      expect(
-        currentTask().messages.filter((row) => row.type === "user"),
-      ).toEqual(initiating.at(-1));
-    },
-  );
-
-  it("restores a locally withdrawn prompt when the confirmation is replayed", async () => {
-    const text = "Restore my queued prompt";
-    await completeInitialHistory();
-    await act(() => {
-      manager.send(currentTask().uuid, text);
-    });
-    const nonce = connection.sendMessage.mock.lastCall![2];
-    await act(() => {
-      manager.unsendMessage(tid, nonce);
-    });
-    expect(connection.unsendMessage).toHaveBeenCalledWith(tid, nonce);
-
-    path = `/source/project/task/${tid}`;
-    vi.stubGlobal("location", { pathname: path });
-    await flush(() => {
-      connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
-    });
-    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 3, 0);
-    await flush(() => {
-      connection.onControlMessage({
-        type: "task_history_start",
-        outline: [],
-        tid,
-        total: 3,
-        window_start: 0,
-        history_length: 3,
-        user_before_window: false,
-        epoch: "test-epoch",
-        generation: 1,
-      });
-    });
-    await flush(() => {
-      deliver({ ...replayEvents[0]!, seq: 0 });
-    });
-    await flush(() => {
-      deliver({ ...replayEvents[1]!, seq: 1 });
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        {
-          type: "user_message/consumed",
-          uuid: "queued-prompt",
-          consumed_as: "cancelled",
-          correlation_id: nonce,
-        },
-        2,
-        1,
-        { base: null },
-      );
-    });
-
-    expect(currentTask()).toMatchObject({
-      historyLoaded: false,
-      historyReceived: 3,
-      recoveredDrafts: [{ seq: 1, text: text }],
-      recoveredDraftSeq: 1,
-    });
-
-    const historyOperations = { fork: {}, undo: {} };
-    await flush(() => {
-      connection.onControlMessage({
-        type: "history_operations",
-        tid,
-        history_operations: historyOperations,
-      });
-      endHistory();
-    });
-    expect(currentTask()).toMatchObject({
-      historyLoaded: true,
-      historyReceived: undefined,
-      historyOperations,
-      recoveredDrafts: [{ seq: 1, text: text }],
-      recoveredDraftSeq: 1,
-    });
-  });
-
   it.each([true, false])(
     "only restores the withdrawn draft for its requester across a normal reload (requester %s)",
     async (requester) => {
       await requestInitialHistory(3);
-      const prompt = "Withdraw this queued prompt";
+      const prompt = "Withdraw this recorded steering prompt";
       const queued = {
         type: "item/started",
         item_type: "user_message",
@@ -3738,112 +2717,9 @@ describe("task event batches", () => {
         );
         endHistory();
       });
-      expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual(
-        requester ? [prompt] : [],
-      );
+      expect(manager.readInputDraft(tid)).toBe(requester ? prompt : "");
     },
   );
-
-  it.each(["requesting tab", "fresh tab", "reloaded requester"] as const)(
-    "restores a withdrawn draft only for its requester (%s)",
-    async (tab) => {
-      const text = "Restore my queued prompt";
-      let nonce = "old-cancellation";
-      if (tab !== "fresh tab") {
-        await completeInitialHistory();
-        await act(() => {
-          manager.send(currentTask().uuid, text);
-        });
-        nonce = connection.sendMessage.mock.lastCall![2]!;
-        await act(() => {
-          manager.unsendMessage(tid, nonce);
-        });
-      }
-      if (tab === "reloaded requester") {
-        await act(() => {
-          render(null, root);
-        });
-        await act(() => {
-          render(h(Probe, {}), root);
-        });
-        await publishServerStatus(3);
-        await publishTaskList();
-      }
-      const confirm = () => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          {
-            type: "user_message/consumed",
-            uuid: "queued-prompt",
-            consumed_as: "cancelled",
-            correlation_id: nonce,
-          },
-          0,
-          1,
-          { base: null },
-        );
-      };
-      if (tab === "requesting tab") {
-        await flush(confirm);
-        expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
-          text,
-        ]);
-      } else {
-        if (tab === "fresh tab") await requestInitialHistory(3);
-        await flush(() => {
-          startHistory(1);
-          confirm();
-          endHistory();
-        });
-        expect(currentTask().recoveredDrafts).toEqual([]);
-      }
-    },
-  );
-
-  it("keeps a root pending message when a nested replay echo matches its text", async () => {
-    await requestInitialHistory(3);
-    const user = {
-      type: "item/started",
-      item_type: "user_message",
-      item_id: "same",
-      content: [{ type: "text", text: "same" }],
-    } satisfies ReplayEvent["event"];
-    await flush(() => {
-      startHistory(2);
-      connection.onUnconfirmedUserMessage(
-        tid,
-        user,
-        "root-nonce",
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        null,
-      );
-      deliverFixtureEvent(
-        connection.onTaskMessage,
-        tid,
-        {
-          ...user,
-          uuid: "child-user",
-          parent_tool_use_id: "child-scope",
-          is_replay: true,
-          is_sidechain: true,
-        },
-        1,
-        undefined,
-        { base: null },
-      );
-      endHistory();
-    });
-    expect(
-      currentTask().messages.filter((row) => row.type === "user"),
-    ).toMatchObject([
-      { nonce: "root-nonce", ackState: 3, pending: true },
-      { uuid: "child-user", parentToolUseId: "child-scope" },
-    ]);
-  });
 
   describe("wire stderr adjacency", () => {
     it("groups live stderr the same as persisted replay across a live session status", async () => {
@@ -4047,32 +2923,5 @@ describe("task event batches", () => {
         ]);
       },
     );
-
-    it("merges adjacent wire stderr even when an optimistic user row is inserted locally", async () => {
-      await flush(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          { type: "process/stderr", text: "first" },
-          0,
-        );
-      });
-      await act(() => {
-        manager.send(currentTask().uuid, "local optimistic message");
-      });
-      await flush(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          { type: "process/stderr", text: "second" },
-          1,
-        );
-      });
-      const rows = currentTask().messages;
-      expect(rows.map((row) => row.type)).toEqual(["system", "user"]);
-      expect(rows[0]?.content).toEqual([
-        { type: "text", text: "first\nsecond" },
-      ]);
-    });
   });
 });

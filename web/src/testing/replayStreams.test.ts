@@ -376,18 +376,14 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           );
           break;
         case "reject":
-          expect(state.messages.some((m) => m.nonce === operation.nonce)).toBe(
-            true,
-          );
-          state = applyTaskControl(state, {
-            type: "cydo/submission_rejected",
-            correlation_id: operation.nonce,
-            kind: "validation",
-            reason: "Invalid submission",
-          });
-          expect(state.messages.some((m) => m.nonce === operation.nonce)).toBe(
-            false,
-          );
+          expect(
+            applyTaskControl(state, {
+              type: "cydo/submission_rejected",
+              correlation_id: operation.nonce,
+              kind: "validation",
+              reason: "Invalid submission",
+            }),
+          ).toBe(state);
           break;
       }
       expect(

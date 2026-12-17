@@ -10,12 +10,11 @@ import {
   replaceHistoryBoundary,
   reduceMessage as reduceStoredMessage,
 } from "./sessionReducer";
-import { type DisplayMessage, makeTaskState, TaskState } from "./types";
+import { makeTaskState, type TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
 import {
   reduceTaskEvent,
   applyTaskControl,
-  insertOptimisticUserInput,
   reduceUnconfirmedUserMessage,
 } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
@@ -413,13 +412,17 @@ describe("Claude session cost", () => {
 
 describe("task diagnostic reducer", () => {
   it("keeps an out-of-turn terminal diagnostic as a top-level message", () => {
-    const state = insertOptimisticUserInput(
-      { ...makeState(), msgIdCounter: 1 },
+    const state = reduceMessage(
+      makeState(),
       {
-        id: "pending-user",
-        nonce: "nonce-1",
-        content: [{ type: "text", text: "optimistic input" }],
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "stored-user",
+        text: "Stored input",
       },
+      16,
+      undefined,
+      { base: null },
     );
     const diagnostic = {
       type: "cydo/task_diagnostic" as const,
@@ -1633,31 +1636,6 @@ describe("submission rejection", () => {
     kind: "validation",
     reason: "Invalid submission",
   } as const;
-
-  it("removes only the optimistic user message with the rejected nonce", () => {
-    const confirmed: DisplayMessage = {
-      id: "confirmed",
-      type: "user",
-      content: [{ type: "text", text: "same text" }],
-      nonce: "confirmed-nonce",
-    };
-    const task = insertOptimisticUserInput(
-      insertOptimisticUserInput(
-        { ...makeState(), messages: [confirmed] },
-        {
-          id: "rejected",
-          nonce: "rejected-nonce",
-          content: confirmed.content,
-        },
-      ),
-      { id: "other-pending", nonce: "other-nonce", content: confirmed.content },
-    );
-    const otherPending = task.messages.at(-1);
-
-    const next = applyTaskControl(task, rejection);
-
-    expect(next.messages).toEqual([confirmed, otherPending]);
-  });
 
   it("throws if the rejected nonce belongs to a stored user row", () => {
     const task = reduceTaskEvent(

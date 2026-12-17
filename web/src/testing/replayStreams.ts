@@ -1,5 +1,4 @@
 import askVectors from "./ask-user-question-vectors.json";
-import { insertOptimisticUserInput } from "../taskFrames";
 import type { HistoryReferences } from "../frameDispatch";
 import type { AgnosticEvent, ItemStartedEvent } from "../protocol";
 import { makeTaskState, type TaskState } from "../types";
@@ -32,31 +31,23 @@ type AskUserQuestionOutcome =
   | "native"
   | "cancelled"
   | "denied";
-const queuedMessages = ["reject", "replay", "pending-replay"] as const;
+const queuedMessages = ["replay", "pending-replay"] as const;
 
 export function replayInitialState(driver: Driver): TaskState {
-  return insertOptimisticUserInput(
-    {
-      ...makeTaskState(1),
-      driver,
-      messages: queuedMessages.slice(1).map((nonce, index) => ({
-        id: `opt-${index + 2}`,
-        type: "user",
-        content: [{ type: "text", text: nonce }],
-        ackState: 3,
-        pending: true,
-        nonce,
-        isProvisional: true,
-      })),
-      msgIdCounter: queuedMessages.length,
-    },
-    {
-      id: "opt-1",
-      nonce: "reject",
-      content: [{ type: "text", text: "reject" }],
-    },
-    0,
-  );
+  return {
+    ...makeTaskState(1),
+    driver,
+    messages: queuedMessages.map((nonce, index) => ({
+      id: `opt-${index + 2}`,
+      type: "user",
+      content: [{ type: "text", text: nonce }],
+      ackState: 3,
+      pending: true,
+      nonce,
+      isProvisional: true,
+    })),
+    msgIdCounter: queuedMessages.length + 1,
+  };
 }
 
 export function* replayStream(

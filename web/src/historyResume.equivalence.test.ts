@@ -2,12 +2,7 @@ import { fieldsOfClass } from "./taskStateFields";
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { HistoryReferences } from "./frameDispatch";
-import {
-  placeOptimisticAfterHistory,
-  isOutboxOwnedUserInput,
-  seedRetainedTask,
-  stashOf,
-} from "./historyReplayReset";
+import { seedRetainedTask, stashOf } from "./historyReplayReset";
 import type { HistoryOperation } from "./historyWindowTestHelpers";
 import type { AgnosticEvent, SystemInitMessage } from "./protocol";
 import { taskListEntry } from "./testFixtures/controlMessages";
@@ -418,7 +413,6 @@ describe("resume equivalence", () => {
         ? {
             ...catalog,
             messages: local.messages,
-            optimisticNonces: local.optimisticNonces,
             msgIdCounter: local.msgIdCounter,
           }
         : catalog;
@@ -475,11 +469,8 @@ describe("resume equivalence", () => {
           throw new Error(
             `Wrong bundle history length at ${name} cut ${cut.label}`,
           );
-        // The continuous socket still owns its unanswered local rows.
         const comparableLive = {
           ...live,
-          messages: live.messages.filter((row) => !isOutboxOwnedUserInput(row)),
-          optimisticNonces: undefined,
           historyLength: length,
         };
         const comparisons: [string, unknown, unknown][] = [
@@ -580,7 +571,7 @@ describe("windowed resume equivalence", () => {
           expect(applyRows(resumed, omittedRows)).toEqual(resumed);
           expect([
             ...diff(resumed, {
-              ...placeOptimisticAfterHistory(continuous),
+              ...continuous,
               historyLength: length,
             }),
           ]).toEqual([]);

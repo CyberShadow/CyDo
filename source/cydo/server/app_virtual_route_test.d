@@ -1120,7 +1120,7 @@ unittest
 	const tid = f.task.tid;
 	enum imageId = "00000000-0000-4000-8000-000000000201";
 	app.handleWsMessage(f.base.socket, toJson(WsMessage(type: "set_draft", tid: tid,
-		content: JSONFragment(toJson(f.prompt)))));
+		base_rev: Nullable!long(f.task.draftRev), content: JSONFragment(toJson(f.prompt)))));
 	f.base.uploadTestDraftPng(tid, imageId);
 	auto image = app.persistence.loadComposerImage(tid, imageId).get;
 	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);

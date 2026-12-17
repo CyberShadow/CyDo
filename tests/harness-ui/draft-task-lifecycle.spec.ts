@@ -1,4 +1,4 @@
-import type { ContentBlock, WsMessage } from "../../web/src/protocol";
+import type { ContentBlock, WsRequest } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -34,11 +34,8 @@ async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
   return newTid!;
 }
 
-test("fast type and send before task_created", async ({ page, agentType }) => {
-  const sends: Array<Pick<WsMessage, "type"> &
-    Partial<Pick<WsMessage, "correlation_id">> & {
-      content?: Pick<ContentBlock, "type" | "text">[];
-    }> = [];
+test("fast typing must wait for task_created before Send", async ({ page, agentType }) => {
+  const sends: WsRequest[] = [];
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname === "/_/ws") {
       socket.on("framesent", ({ payload }) =>
@@ -56,11 +53,16 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
   const clockStart = new Date();
   await page.clock.install({ time: clockStart });
   await page.clock.pauseAt(new Date(clockStart.getTime() + 60_000));
-  // Keep the draft-creation timer pending until this first send.
+  // Keep the background draft creation timer pending.
   await input.fill('Please reply with "fast-send-test"');
-  await input.press("Enter");
+  const send = page.locator(".btn-send:visible").first();
+  await expect(send).toBeDisabled();
+  await expect(input).toHaveValue('Please reply with "fast-send-test"');
+  expect(sends.some(({ type }) => type === "seal_draft")).toBe(false);
   await page.clock.resume();
   await expect(page).toHaveURL(/\/task\/\d+/);
+  await expect(send).toBeEnabled();
+  await send.click();
   await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
   await expect(input).toHaveValue("");
   await expect(
@@ -69,20 +71,19 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
     }),
   ).toHaveCount(1);
 
-  // Assert agent response arrives (the atomic create+send path handled it)
   await expect(assistantText(page, "fast-send-test")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
 
-  const atomic = sends.find(
-    (frame) =>
-      frame.type === "create_task" &&
-      frame.content?.some(
-        (block) =>
-          block.type === "text" && block.text?.includes("fast-send-test"),
-      ),
-  );
-  expect(atomic?.correlation_id).toBeTruthy();
+  const create = sends.find(({ type }) => type === "create_task");
+  expect(create?.correlation_id).toBeTruthy();
+  const seals = sends.filter((frame) => frame.type === "seal_draft");
+  expect(seals).toHaveLength(1);
+  const seal = seals[0]!;
+  expect(seal.text).toBe('Please reply with "fast-send-test"');
+  expect(seal.tid).toBe(currentTaskTid(page));
+  expect(sends.indexOf(seal)).toBeGreaterThan(sends.indexOf(create!));
+  expect(sends.some(({ type }) => type === "message")).toBe(false);
   if (agentType === "claude") {
     await expect
       .poll(
@@ -109,7 +110,7 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
         },
         { timeout: responseTimeout(agentType) },
       )
-      .toBe(atomic?.correlation_id);
+      .toBe(seal.item_id);
   }
 
   // Assert no zombie draft tasks remain — any new sidebar items should not

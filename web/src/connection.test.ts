@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "./connection";
-import { draftUpdatedMessage } from "./testFixtures/controlMessages";
 import {
   PROTOCOL_FINGERPRINT,
   type AgentUsageMessage,
   type ServerStatusMessage,
-  type SetDraftRequest,
 } from "./generated/protocol";
 
 class MockWebSocket {
@@ -220,7 +218,7 @@ describe("Connection client behavior", () => {
       workspace: "workspace",
       project_path: "/project",
       entry_point: "entry",
-      content: [],
+      draft: "",
     };
     expect(socket.send).toHaveBeenNthCalledWith(
       1,
@@ -237,22 +235,21 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
-  it("sends a draft trigger alongside the recovery correlation ID", () => {
+  it("writes the composer with its server revision and correlation ID", () => {
     const conn = new Connection();
     conn.connect();
     const socket = completeHandshake(MockWebSocket.instances[0]!);
-    expect(
-      conn.saveDraft(42, "rejected draft", "recovery", "submission-id"),
-    ).toBe(true);
-
+    const request = {
+      type: "set_draft" as const,
+      tid: 42,
+      base_rev: 3,
+      content: "composer text",
+      correlation_id: "draft-write",
+      trigger: "edit" as const,
+    };
+    expect(conn.writeComposer(request)).toBe(true);
     expect(socket.send).toHaveBeenCalledExactlyOnceWith(
-      JSON.stringify({
-        type: "set_draft",
-        tid: 42,
-        content: "rejected draft",
-        correlation_id: "submission-id",
-        trigger: "recovery",
-      }),
+      JSON.stringify(request),
     );
     conn.disconnect();
   });
@@ -302,109 +299,16 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
-  it("identifies draft echoes by this connection's pending correlation IDs", () => {
-    const conn = new Connection();
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-    const onControl = vi.fn();
-    conn.onControlMessage = onControl;
-
-    expect(conn.saveDraft(42, "local draft", "edit")).toBe(true);
-    const request = JSON.parse(
-      socket.send.mock.calls[0]![0] as string,
-    ) as SetDraftRequest;
-    expect(request.correlation_id).toEqual(expect.any(String));
-
-    const peer = draftUpdatedMessage(
-      43,
-      1,
-      "peer draft",
-      request.correlation_id,
-    );
-    const echo = draftUpdatedMessage(
-      42,
-      2,
-      "local draft",
-      request.correlation_id,
-    );
-    socket.emitMessage(JSON.stringify(peer));
-    socket.emitMessage(JSON.stringify(echo));
-    socket.emitMessage(
-      JSON.stringify({
-        type: "task_write_result",
-        tid: 42,
-        correlation_id: request.correlation_id,
-      }),
-    );
-    expect(onControl.mock.calls).toEqual([[peer], [echo, true]]);
-
-    expect(conn.saveDraft(42, "stale", "edit", "refused")).toBe(true);
-    socket.emitMessage(
-      JSON.stringify({
-        type: "task_write_result",
-        tid: 42,
-        correlation_id: "refused",
-        error: "draft_conflict",
-      }),
-    );
-    const later = draftUpdatedMessage(42, 3, "peer draft", "refused");
-    socket.emitMessage(JSON.stringify(later));
-    expect(onControl).toHaveBeenLastCalledWith(later);
-    conn.disconnect();
-  });
-
-  it("consumes ordinary draft results, including results received before the echo", () => {
-    const conn = new Connection();
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-    const onControl = vi.fn();
-    conn.onControlMessage = onControl;
-
-    conn.saveDraft(42, "saved", "edit");
-    const save = JSON.parse(
-      socket.send.mock.calls[0]![0] as string,
-    ) as SetDraftRequest;
-    socket.emitMessage(
-      JSON.stringify({
-        type: "task_write_result",
-        tid: 42,
-        correlation_id: save.correlation_id,
-      }),
-    );
-    expect(onControl).not.toHaveBeenCalled();
-    const echo = draftUpdatedMessage(42, 1, "saved", save.correlation_id);
-    socket.emitMessage(JSON.stringify(echo));
-    expect(onControl).toHaveBeenLastCalledWith(echo, true);
-
-    conn.saveDraft(42, "rejected", "edit");
-    const rejected = JSON.parse(
-      socket.send.mock.calls[1]![0] as string,
-    ) as SetDraftRequest;
-    socket.emitMessage(
-      JSON.stringify({
-        type: "task_write_result",
-        tid: 42,
-        correlation_id: rejected.correlation_id,
-        error: "Task does not exist",
-      }),
-    );
-    expect(onControl).toHaveBeenLastCalledWith({
-      type: "error",
-      tid: 42,
-      message: "Task does not exist",
-    });
-    conn.disconnect();
-  });
-
   it("reports a draft frame as unsent when the socket is closed", () => {
     const conn = new Connection();
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-    socket.readyState = 3; // WebSocket.CLOSED
-
-    expect(conn.saveDraft(42, "local draft", "mount")).toBe(false);
-    expect(socket.send).not.toHaveBeenCalled();
-    conn.disconnect();
+    expect(
+      conn.writeComposer({
+        type: "set_draft",
+        tid: 42,
+        base_rev: 3,
+        content: "local draft",
+      }),
+    ).toBe(false);
   });
 
   it("reports the first matching handshake after an unsuccessful initial attempt", async () => {
@@ -520,7 +424,16 @@ describe("Connection client behavior", () => {
     const socket = MockWebSocket.instances[0]!;
     socket.emitOpen();
     expect(received).toEqual([]);
-    conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+    conn.writeComposer({
+      type: "seal_draft",
+      tid: 7,
+      base_rev: 0,
+      text: "hello",
+      composer: "",
+      image_ids: [],
+      item_id: "item-id",
+      correlation_id: "seal-id",
+    });
     expect(socket.send).not.toHaveBeenCalled();
 
     socket.emitMessage(JSON.stringify(matchingServerStatus));
@@ -552,7 +465,16 @@ describe("Connection client behavior", () => {
     );
     socket.emitMessage(tasksList(true));
     socket.emitMessage(taskEvent(7));
-    conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+    conn.writeComposer({
+      type: "seal_draft",
+      tid: 7,
+      base_rev: 0,
+      text: "hello",
+      composer: "",
+      image_ids: [],
+      item_id: "item-id",
+      correlation_id: "seal-id",
+    });
 
     expect(onMismatch).toHaveBeenCalledExactlyOnceWith(
       matchingServerStatus.build_id,
@@ -613,7 +535,16 @@ describe("Connection client behavior", () => {
       socket.emitMessage(JSON.stringify(matchingServerStatus));
       socket.emitMessage(tasksList(true));
       socket.emitMessage(taskEvent(7));
-      conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+      conn.writeComposer({
+        type: "seal_draft",
+        tid: 7,
+        base_rev: 0,
+        text: "hello",
+        composer: "",
+        image_ids: [],
+        item_id: "item-id",
+        correlation_id: "seal-id",
+      });
 
       expect(onMismatch).toHaveBeenCalledExactlyOnceWith(null);
       expect(onStatus).not.toHaveBeenCalled();
