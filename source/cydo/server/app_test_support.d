@@ -752,7 +752,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return task is null ? null : task;
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
-			reportUnavailableHistory: &app.reportUnavailableHistory,
+			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: (string event, string) => event,
 			makeTaskDiagnosticEventJson: (string subject, string body) {
 				TaskDiagnosticEvent event;
@@ -4053,7 +4053,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		invalidateJsonlLineage: &app.jsonlTracker.invalidateLineage,
 		resetSubmissionLineage: (int id, Watermark watermark, TaskReloadReason reason, string anchor) {
 			++reloads;
-			app.resetSubmissionLineage(id, watermark, reason, anchor);
+			app.historyLineage.resetSubmissionLineage(id, watermark, reason, anchor);
 		},
 	));
 	driver.session.onTranscriptRows = (const(string)[] rows) {
@@ -4723,7 +4723,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
 			historyOperations: (int taskId, Agent agent) => HistoryOperations.init,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
-			reportUnavailableHistory: &app.reportUnavailableHistory,
+			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			sendBrowserSubmissionReceipt: &app.sendBrowserSubmissionReceipt,
 			isSubscribed: &app.clientHub.isSubscribed,
@@ -4938,7 +4938,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		sendPendingChildAnswerReminder: &app.workflowTools.sendPendingChildAnswerReminder,
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
-		resetHistoryWatermarkOnly: &app.resetHistoryWatermarkOnly,
+		resetHistoryWatermarkOnly: &app.historyLineage.resetHistoryWatermarkOnly,
 
 		transitionTaskFrom: &app.transitionTask,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,

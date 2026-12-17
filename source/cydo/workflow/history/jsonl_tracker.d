@@ -2262,7 +2262,7 @@ unittest
 // for a task whose history was never loaded during its live session and
 // whose native JSONL is unavailable at exit, must never report — that is the
 // exclusive job of the post-exit config-only reset that runs after this pair
-// (App.resetHistoryWatermark), which is the sole owner of the diagnostic for
+// (HistoryLineage.resetHistoryWatermark), which is the sole owner of the diagnostic for
 // the exit sequence.
 unittest
 {

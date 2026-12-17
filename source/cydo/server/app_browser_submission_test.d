@@ -1555,9 +1555,9 @@ private void testBrowserSubmissionAfterReload(bool changeLineage, bool rejectHis
 	assert(app.clientHub.isSubscribed(fixture.socket, tid));
 	const lineage = task.history.lineage;
 	if (changeLineage)
-		app.resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
+		app.historyLineage.resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
 	else
-		app.resetHistoryWatermarkAfterExit(tid);
+		app.historyLineage.resetHistoryWatermarkAfterExit(tid);
 	assert(!app.clientHub.isSubscribed(fixture.socket, tid));
 	assert((task.history.lineage != lineage) == changeLineage);
 	if (rejectHistory || invalidWireSuffix.length)
@@ -2395,7 +2395,7 @@ unittest
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
 	assert(fixture.submissionMessages.length == 0);
 
-	app.resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
+	app.historyLineage.resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
 	drainNextTicks();
 
 	assert(accepted);
@@ -2849,7 +2849,7 @@ unittest
 	auto message = testBrowserSubmission(fixture.tid, "cancelled browser submission",
 		"00000000-0000-4000-8000-000000000006");
 	fixture.app.handleUserMessage(fixture.socket, message);
-	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+	fixture.app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
 	drainNextTicks();
 
 	assert(fixture.session.sendCalls == 0);
@@ -2875,7 +2875,7 @@ unittest
 		auto session = makeCopilotSubmissionSessionForTest(echo, reply);
 		app.runtimeState.testAgentsByName["test"] = new CopilotAgent;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
-		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
+		app.jsonlTracker.onLineageInvalidated = &app.historyLineage.handleHistoryLineageInvalidated;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.noLiveBinding();
 		size_t userEchoes;
 		session.onOutput = (TranslatedEvent event) {
@@ -2969,7 +2969,7 @@ unittest
 		assert(submissionRejectionCount(fixture.socket.sent) == 0);
 		assert(nonce in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
 
-		fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+		fixture.app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
 		drainNextTicks();
 
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -4085,7 +4085,7 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 	if (scenario == CopilotBrowserReceiptCase.resetBeforeReply)
 	{
 		assert(outcomes.length == 0 && !claim.accepted);
-		app.resetSubmissionLineage(tid, Watermark.none());
+		app.historyLineage.resetSubmissionLineage(tid, Watermark.none());
 	}
 	if (scenario == CopilotBrowserReceiptCase.delivered || scenario == CopilotBrowserReceiptCase.exitBeforeEcho)
 	{
@@ -4137,7 +4137,7 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 			outcomePendingAtReset = outcomes.length == 0;
 			recoveredBeforeReset = claim.accepted && task.draft == recovered
 				&& task.pendingSubmissions.length == 0;
-			app.resetSubmissionLineage(tid, Watermark.none());
+			app.historyLineage.resetSubmissionLineage(tid, Watermark.none());
 		});
 
 	if (scenario == CopilotBrowserReceiptCase.eof || scenario == CopilotBrowserReceiptCase.userStop)
@@ -4299,7 +4299,7 @@ version (unittest) private void testQueuedCopilotSubmissionFailure(bool internal
 			++settlements;
 			settleTurn();
 		};
-		app.resetSubmissionLineage(tid, Watermark.none());
+		app.historyLineage.resetSubmissionLineage(tid, Watermark.none());
 		drainNextTicksAndDueTimers();
 		assert(settlements == 1 && task.turns.quiescent && !task.draft.length);
 		assert(task.pendingSubmissions.length == 0);

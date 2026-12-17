@@ -1279,7 +1279,7 @@ unittest
 		.inFlightUiNonceLineage) !is null);
 
 	auto oldGeneration = fixture.app.tasks[fixture.tid].history.generation;
-	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+	fixture.app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
 	assert(fixture.app.tasks[fixture.tid].history.generation != oldGeneration);
 	assert(fixture.app.tasks[fixture.tid].history.length == 0);
 	// The old local echo record must not label the first native echo of the
@@ -1377,7 +1377,7 @@ unittest
 	app.sessionSteering.unsendMessage(fixture.socket,
 		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: nonce));
 	assert(session.withdrawnUuid == uuid);
-	app.resetHistoryWatermarkOnly(fixture.tid);
+	app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
 	auto frames = fixture.socket.sent.length;
 	session.withdrawal.fulfill(true);
@@ -1492,7 +1492,7 @@ version (unittest)
 			app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 				getTask: &app.lookupTask,
 				resolveTaskHistory: &app.resolveTaskHistory,
-				reportUnavailableHistory: &app.reportUnavailableHistory,
+				reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 				makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 				injectAgentNameIntoSessionInit: (string event, string) => event,
 				normalizeKnownSystemMessageMeta: (string event, int) => event,
@@ -1822,7 +1822,7 @@ unittest
 	test.socket.sent.length = 0;
 	auto generation = test.task.history.generation;
 
-	test.app.resetHistoryWatermarkAfterExit(test.tid);
+	test.app.historyLineage.resetHistoryWatermarkAfterExit(test.tid);
 	assert(!test.app.clientHub.isSubscribed(test.socket, test.tid));
 	assert(!test.task.history.isLoaded && test.task.history.generation != generation);
 	assert(test.socket.sent.length == 1);

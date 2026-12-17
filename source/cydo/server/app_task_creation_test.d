@@ -636,7 +636,7 @@ unittest
 	auto cancelled = &fixture.app.tasks[cancelledTid];
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
-	fixture.app.resetHistoryWatermarkOnly(cancelledTid);
+	fixture.app.historyLineage.resetHistoryWatermarkOnly(cancelledTid);
 	fixture.session.gates[0].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
 	drainNextTicks();
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -684,7 +684,7 @@ unittest
 
 	// An agent can reject its outstanding delivery before exit resets history.
 	fixture.session.reject(1, "initial direct submission rejected");
-	fixture.app.resetHistoryWatermarkOnly(rejectedTid);
+	fixture.app.historyLineage.resetHistoryWatermarkOnly(rejectedTid);
 	drainNextTicks();
 	auto afterRejectedReceipt = rowFor(rejectedTid);
 	assert(rejected.status == TaskStatus.failed && rejected.history.length == 1
@@ -949,7 +949,7 @@ unittest
 		},
 		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
 		recordChildTerminal: (int tid) => false,
-		resetHistoryWatermarkOnly: &fixture.app.resetHistoryWatermarkOnly,
+		resetHistoryWatermarkOnly: &fixture.app.historyLineage.resetHistoryWatermarkOnly,
 
 	));
 	fixture.app.taskSessionRunner = failingRunner;

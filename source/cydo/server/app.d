@@ -40,8 +40,8 @@ import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
+import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
-import cydo.server.history_lineage : HistoryLineage;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.client_prompts : ClientPrompts;
@@ -68,7 +68,7 @@ import cydo.web.snapshots : buildAgentsList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance, withBrowserNonce;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 import cydo.server.route_submissions : RouteSubmissions, RouteSubmissionsHost, browserSubmissionRejectionReason;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
@@ -86,7 +86,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -118,7 +118,7 @@ import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath;
-import cydo.domain.storage.persistence : Durability, LoadedHistory, OutboxItem, Persistence, logDraftWrite, openDatabase;
+import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence, logDraftWrite, openDatabase;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
@@ -222,7 +222,6 @@ class App
 	{
 		this.configDir = configDir;
 		clientHub = new ClientHub();
-		historyLineage = new HistoryLineage(&clientHub.hasSubscribers, &releaseIdleHistory);
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
@@ -351,6 +350,17 @@ class App
 			getTask: &lookupTask,
 			resolveTaskHistory: &resolveTaskHistory,
 			effectivelyPaused: &effectivelyPaused,
+			shuttingDown: () => shuttingDown,
+		));
+		historyLineage = new HistoryLineage(HistoryLineageHost(
+			clientHub: clientHub,
+			jsonlTracker: &jsonlTracker,
+			historyOperationsPublisher: historyOperationsPublisher,
+			taskSessionRunner: () => taskSessionRunner,
+			historyPipeline: () => historyPipeline,
+			getTask: &lookupTask,
+			resolveTaskHistory: &resolveTaskHistory,
+			emitTaskReload: &emitTaskReload,
 			shuttingDown: () => shuttingDown,
 		));
 		routeSubmissions = new RouteSubmissions(RouteSubmissionsHost(
@@ -796,7 +806,7 @@ class App
 			resourceHistoryInvalidated: &publishResourceHistoryReset,
 			reloadResourceSubscriber: &clientHub.reloadResourceSubscriber,
 			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
-			reportUnavailableHistory: &reportUnavailableHistory,
+			reportUnavailableHistory: &historyLineage.reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
 			normalizeKnownSystemMessageMeta: &systemMessageNormalizer.normalizeKnownSystemMessageMeta,
 			replayMetaJson: &systemMessageNormalizer.replayMetaJson,
@@ -958,8 +968,8 @@ class App
 			decidePreToolUse: &workflowTools.decidePreToolUse,
 			withdrawToolPermissionPrompt: &workflowTools.withdrawToolPermissionPrompt,
 			cancelExitBackgroundWork: &derivedTextJobs.discardInFlightSuggestions,
-			resetHistoryWatermarkOnly: &resetHistoryWatermarkOnly,
-			resetHistoryWatermarkAfterExit: &resetHistoryWatermarkAfterExit,
+			resetHistoryWatermarkOnly: &historyLineage.resetHistoryWatermarkOnly,
+			resetHistoryWatermarkAfterExit: &historyLineage.resetHistoryWatermarkAfterExit,
 			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
 			touchAndPersistLastActive: &touchAndPersistLastActive,
 			transitionTask: &transitionTask,
@@ -1040,7 +1050,7 @@ class App
 			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
 			servedHistoryMode: &historyOperationsPublisher.servedHistoryMode,
 			resolveTaskHistory: &resolveTaskHistory,
-			reportUnavailableHistory: &reportUnavailableHistory,
+			reportUnavailableHistory: &historyLineage.reportUnavailableHistory,
 			requireLiveHistoryLaunch: (int tid, const ref HistoryAccess access) {
 				return taskSessionRunner.requireLiveHistoryLaunch(tid, access);
 			},
@@ -1080,7 +1090,7 @@ class App
 				td.clearSubmissionCorrelationState();
 				jsonlTracker.invalidateLineage(tid);
 			},
-			resetSubmissionLineage: &resetSubmissionLineage,
+			resetSubmissionLineage: &historyLineage.resetSubmissionLineage,
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
 			},
@@ -1108,7 +1118,7 @@ class App
 		jsonlTracker.onClaudePromptUuidsBecameAmbiguous = &historyPipeline.withholdAmbiguousClaudePrompts;
 		jsonlTracker.onClaudePromptBoundaryWithheld = &historyPipeline.withholdClaudePromptBoundary;
 		// Only Copilot's file shrink detection fires this hook.
-		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
+		jsonlTracker.onLineageInvalidated = &historyLineage.handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &jsonlTracker.admitClaudeQueueRowForTask;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		jsonlTracker.onUndoHistoryAppended = &historyOperationsPublisher.scheduleUndoHistoryAppended;
@@ -3330,7 +3340,7 @@ class App
 				if (!entry.historyChanged)
 					continue;
 				jsonlTracker.invalidateLineage(entry.tid);
-				resetSubmissionLineage(entry.tid, entry.watermark, TaskReloadReason.history_lineage);
+				historyLineage.resetSubmissionLineage(entry.tid, entry.watermark, TaskReloadReason.history_lineage);
 			}
 			foreach (tid; removed)
 				publishTaskDeletion(tid);
@@ -3554,36 +3564,6 @@ class App
 		return taskSessionRunner.resolveLiveHistoryWatch(tid);
 	}
 
-	package(cydo.server) void reportUnavailableHistory(int tid,
-		const ref TaskHistoryResolution resolution)
-	{
-		reportUnavailableHistory(tid, resolution, false);
-	}
-
-	private void reportUnavailableHistory(int tid,
-		const ref TaskHistoryResolution resolution, bool reload)
-	{
-		assert(resolution.kind == TaskHistoryResolutionKind.unavailable,
-			"Only unavailable history resolutions may be reported");
-		auto td = tid in tasks;
-		assert(td !is null, "Unavailable history report requires an existing task");
-		assert(!td.resource.isVirtual, "The pipeline installs virtual history diagnostics");
-		auto unavailable = resolution.requireUnavailable();
-		auto body = unavailableHistoryBody(unavailable);
-		if (unavailable.kind == UnavailableHistoryKind.driverRead)
-		{
-			historyPipeline.appendLoadDiagnostic(tid, "Failed to load session history", body);
-			return;
-		}
-		if (reload)
-			td.history.reload(Watermark.unreadable());
-		else
-			resetSubmissionLineage(tid, Watermark.unreadable());
-		td.history.load((ulong) => LoadedHistory.init);
-		emitTaskReload(tid, TaskReloadReason.history_unavailable);
-		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
-	}
-
 	package(cydo.server) HistoryForkDestination prepareHistoryForkDestination(int tid, const ref HistoryAccess access,
 		const ref HistoryOperationLaunchContext destination)
 	{
@@ -3769,109 +3749,6 @@ class App
 				"retries_left": (maxMemoryKillResumes - notice.attempt).to!string,
 			]);
 		});
-	}
-
-	package(cydo.server) void resetHistoryWatermarkAfterExit(int tid)
-	{
-		resetHistoryWatermark(tid, true);
-	}
-
-	package(cydo.server) void resetHistoryWatermarkOnly(int tid)
-	{
-		resetHistoryWatermark(tid, false);
-	}
-
-	package(cydo.server) void handleHistoryLineageInvalidated(int tid)
-	{
-		auto td = tid in tasks;
-		assert(td !is null, "history lineage invalidated for missing task");
-		jsonlTracker.invalidateLineage(tid);
-		auto resolution = resolveTaskHistory(tid);
-		if (resolution.kind == TaskHistoryResolutionKind.access)
-			resetSubmissionLineage(tid, historyWatermark(resolution.requireAccess()), TaskReloadReason.history_lineage);
-		else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
-		{
-			reportUnavailableHistory(tid, resolution);
-			return;
-		}
-		else
-			resetSubmissionLineage(tid, Watermark.none(), TaskReloadReason.history_lineage);
-		jsonlTracker.startJsonlWatch(tid);
-	}
-
-	package(cydo.server) void resetSubmissionLineage(int tid, Watermark wm)
-	{
-		if (auto session = sessionForTask(tid))
-			session.invalidatePendingSubmittedMessages();
-		auto task = &tasks[tid];
-		task.clearSubmissionCorrelationState();
-		task.history.reset(wm);
-	}
-
-	package(cydo.server) void resetSubmissionLineage(int tid, Watermark wm, TaskReloadReason reason, string undoAnchor = null)
-	{
-		resetSubmissionLineage(tid, wm);
-		emitTaskReload(tid, reason, undoAnchor);
-	}
-
-	private void releaseIdleHistory(int tid)
-	{
-		if (shuttingDown)
-			return;
-		auto task = tid in tasks;
-		if (task is null || task.resource.isVirtual || clientHub.hasSubscribers(tid)
-			|| taskSessionRunner.historyOwner(tid) != HistoryOwner.none
-			|| !task.history.isLoaded || historyPipeline.hasPendingHistory(tid))
-			return;
-		auto resolution = resolveTaskHistory(tid);
-		if (resolution.kind != TaskHistoryResolutionKind.access)
-			return;
-		auto watermark = historyWatermark(resolution.requireAccess());
-		if (!watermark.isDeferred)
-			return;
-		jsonlTracker.invalidateLineage(tid);
-		deferLoadedHistory(task, watermark);
-		infof("Released history for task %d", tid);
-	}
-
-	private static void deferLoadedHistory(TaskData* task, Watermark watermark)
-	{
-		task.clearSubmissionCorrelationState();
-		task.history.reload(watermark);
-	}
-
-	private void resetHistoryWatermark(int tid, bool continuingLineage)
-	{
-		auto task = tid in tasks;
-		if (task is null)
-			return;
-		assert(!task.resource.isVirtual, "The pipeline owns virtual history invalidation");
-		auto previousHistoryMode = historyOperationsPublisher.servedHistoryMode(tid);
-		jsonlTracker.invalidateLineage(tid);
-		auto resolution = resolveTaskHistory(tid);
-		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
-		{
-			if (continuingLineage)
-				task.clearSubmissionCorrelationState();
-			reportUnavailableHistory(tid, resolution, continuingLineage);
-		}
-		else
-		{
-			Watermark wm;
-			if (resolution.kind == TaskHistoryResolutionKind.access)
-				wm = historyWatermark(resolution.requireAccess());
-			else if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
-				wm = Watermark.unreadable();
-			if (continuingLineage)
-			{
-				deferLoadedHistory(task, wm);
-				emitTaskReload(tid);
-			}
-			else
-				resetSubmissionLineage(tid, wm, TaskReloadReason.exit);
-		}
-		if (!continuingLineage && previousHistoryMode != historyOperationsPublisher.servedHistoryMode(tid))
-			historyOperationsPublisher.schedule(tid);
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,

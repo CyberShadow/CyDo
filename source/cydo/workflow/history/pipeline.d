@@ -262,7 +262,7 @@ class HistoryEventPipeline
 
 	/// Exit-path variant of `ensureHistoryLoaded`. On exit, the live binding
 	/// is about to be torn down and re-resolved against config alone by the
-	/// post-exit reset (App.resetHistoryWatermark); that later resolution is
+	/// post-exit reset (HistoryLineage.resetHistoryWatermark); that later resolution is
 	/// the sole owner of the unavailable-history diagnostic for the exit
 	/// sequence, so this variant loads history the same way but never reports.
 	Nullable!TaskHistoryResolution ensureHistoryLoadedForExit(int tid)

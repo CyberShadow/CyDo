@@ -1510,18 +1510,17 @@ unittest
 		runner.resolveTaskHistoryOverride = (int) => unavailable;
 		app.taskSessionRunner = runner;
 
-		// `App.start()` (not `App`'s default constructor) is what wires
-		// historyPipeline/jsonlTracker/derivedTextJobs in production; this
-		// fixture wires the same collaborators by hand, using the App's own
-		// private resolveTaskHistory/reportUnavailableHistory so the exit
-		// path under test exercises the real reporting logic.
+		// App.start wires the history pipeline, tracker, and derived text jobs
+		// in production. This fixture wires them by hand and binds
+		// App.resolveTaskHistory and HistoryLineage.reportUnavailableHistory
+		// so the exit path exercises the real reporting logic.
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
-			reportUnavailableHistory: &app.reportUnavailableHistory,
+			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 		));
@@ -1609,11 +1608,11 @@ unittest
 	}
 
 	// resetHistoryWatermarkAfterExit — the default onExit branch.
-	checkNeverLoaded((App app, int tid) => app.resetHistoryWatermarkAfterExit(tid), "after-exit");
-	checkAlreadyLoaded((App app, int tid) => app.resetHistoryWatermarkAfterExit(tid), "after-exit");
+	checkNeverLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkAfterExit(tid), "after-exit");
+	checkAlreadyLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkAfterExit(tid), "after-exit");
 	// resetHistoryWatermarkOnly — used on startup failure and during undo.
-	checkNeverLoaded((App app, int tid) => app.resetHistoryWatermarkOnly(tid), "only");
-	checkAlreadyLoaded((App app, int tid) => app.resetHistoryWatermarkOnly(tid), "only");
+	checkNeverLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkOnly(tid), "only");
+	checkAlreadyLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkOnly(tid), "only");
 }
 
 unittest
