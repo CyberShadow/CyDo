@@ -1,0 +1,54 @@
+import { parseArgs } from "node:util";
+import { layoutsCommand } from "./lib/image.mjs";
+import { fetchCommand, infoCommand, stringsCommand } from "./lib/strings.mjs";
+
+const commands = new Map([
+  ["fetch", { usage: "<version>…", multiple: true, run: fetchCommand }],
+  ["info", { usage: "<version|path>", run: infoCommand }],
+  [
+    "strings",
+    {
+      usage: "<version|path> [--grep RE]",
+      options: { grep: { type: "string" } },
+      run: stringsCommand,
+    },
+  ],
+  [
+    "layouts",
+    {
+      usage: "<version|path> --field NAME [--field NAME]…",
+      options: { field: { type: "string", multiple: true } },
+      required: "field",
+      run: layoutsCommand,
+    },
+  ],
+]);
+
+try {
+  const [name, ...args] = process.argv.slice(2);
+  const command = commands.get(name);
+  if (!command) {
+    const usage = [...commands]
+      .map(([key, { usage }]) => `  ${key} ${usage}`)
+      .join("\n");
+    throw new Error(
+      `Usage: node scripts/claude-aot/claude-aot.mjs <command> …\n${usage}`,
+    );
+  }
+  const { positionals, values } = parseArgs({
+    args,
+    options: command.options,
+    allowPositionals: true,
+  });
+  if (
+    !positionals.length ||
+    (!command.multiple && positionals.length !== 1) ||
+    (command.required && !values[command.required])
+  ) {
+    throw new Error(`Usage: ${name} ${command.usage}`);
+  }
+  await command.run(positionals, values);
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

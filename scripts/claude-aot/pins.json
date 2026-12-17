@@ -1,0 +1,18 @@
+{
+  "5": {
+    "name": "@oven/bun-linux-x64",
+    "version": "1.4.5-canary.20261207.1",
+    "sha256": "ade836a24133919ccefb51bc167428cec19ab7ae0aaf3d0602ad9c6c62acb629",
+    "integrity": "sha512-j6noSISDSDGH21YeEwwxjMqWeYPK1PBYGqRXckU+UDqgRe26/d2xM2pIjBfHhnfW2Tu7Cf6ToZbDVMGkGQ36/A==",
+    "binarySha256": "0f93f488e30fadc00ec65e497bca3f9eb09feb8da4c4b36ef004a201bb612d3a",
+    "revision": "1.4.6-canary.1+547abca51"
+  },
+  "6": {
+    "name": "@oven/bun-linux-x64",
+    "version": "1.4.5-canary.20261215.1",
+    "sha256": "e5d1daa4bba230c57e2435d8457c49830be257c213eed16b2c10dee13f7b17ed",
+    "integrity": "sha512-x6bOszFoDNLRR4pzTTLWOIVwZdjKsrWbgT9Be0ZDY6IEktDAmykkowAWojVMc5kbFHEqvEJLhWfsgcqnPe1+nQ==",
+    "binarySha256": "97cdbff569f97e8b4d06e45d0b18f8ec1abba7c688b8236c91f87a3a0febe833",
+    "revision": "1.5.0-canary.1+835db4a3f"
+  }
+}

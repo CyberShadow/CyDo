@@ -31,6 +31,8 @@ nix develop -ic env -C web npm run dev             # Frontend dev server with ho
 nix build         # Build the full application
 ```
 
+To investigate a new Claude Code CLI build (for example before bumping the pin), see `docs/claude-aot.md`.
+
 **Testing:**
 ```bash
 nix flake check   # Run all tests — the single "all tests pass" command
