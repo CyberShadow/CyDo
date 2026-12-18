@@ -330,11 +330,12 @@ final class Outbox
 			return resolve();
 		}
 		auto item = task.outbox[0];
-		if (item.images.length && !target.supportsImages)
-		{
-			returnAll(*task, "This agent does not support image attachments");
-			return resolve();
-		}
+		if (item.images.length)
+			if (auto reason = target.imageInputRefusal)
+			{
+				returnAll(*task, reason);
+				return resolve();
+			}
 		task.outbox = task.outbox[1 .. $];
 		task.sending = nullable(item);
 		task.drainedOutboxIds[item.id] = true;

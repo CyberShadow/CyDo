@@ -108,7 +108,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
+import cydo.agent.session : refuseUnacceptedImages, NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -2533,7 +2533,7 @@ class App
 		assert(task !is null, "User message submission task disappeared");
 		auto kind = submissionRejectionKind(e);
 		const unavailable = cast(TaskAgentUnavailable) e !is null;
-		if (kind != BrowserSubmissionRejectionKind.session_ended
+		if (kind != BrowserSubmissionRejectionKind.session_ended && kind != BrowserSubmissionRejectionKind.attachment_rejected
 			&& kind != BrowserSubmissionRejectionKind.history_cancelled
 			&& !((cast(TaskWakeFailed) e || (unavailable && !taskAlive(tid))) && task.error.length)
 			&& (task.status != TaskStatus.failed || (unavailable && taskAlive(tid))))
@@ -2811,8 +2811,7 @@ class App
 		void delegate() releaseSessionStart = null)
 	{
 		import std.uuid : randomUUID;
-		import std.algorithm : min, filter;
-		import std.array : array;
+		import std.algorithm : min;
 
 		Promise!AgentSubmissionReceipt submission;
 		scope (exit) if (submission is null && releaseSessionStart !is null) releaseSessionStart();
@@ -2853,9 +2852,8 @@ class App
 		}
 
 		// --- send to agent ---
-		const(ContentBlock)[] toSend = target.supportsImages
-			? content
-			: content.filter!(b => b.type != "image").array;
+		if (auto refusal = refuseUnacceptedImages(content, target))
+			return resolve(SubmissionOutcome(refusal));
 		auto submissionGeneration = td.history.generation;
 		string nativeSubmissionUuid;
 		if (claude && browserOriginated)
@@ -2947,13 +2945,13 @@ class App
 			{
 				auto claudeSession = cast(ClaudeCodeSession) target;
 				assert(claudeSession !is null);
-				submission = claudeSession.sendCompactCommand(toSend, nativeSubmissionUuid);
+				submission = claudeSession.sendCompactCommand(content, nativeSubmissionUuid);
 			}
 			else if (manualCodexReminder)
 			{
 				auto codex = cast(CodexSession) target;
 				assert(codex !is null && compactAgent !is null);
-				submission = codex.sendCompactionReminder(toSend);
+				submission = codex.sendCompactionReminder(content);
 			}
 			else if (copilot)
 			{
@@ -2962,7 +2960,7 @@ class App
 				};
 				// This receipt decision runs inside the SDK reply. It must not
 				// synchronously invalidate lineage, stop the task or exit.
-				submission = copilot.sendBrowserMessage(toSend, nonce, isContextBootstrap, () {
+				submission = copilot.sendBrowserMessage(content, nonce, isContextBootstrap, () {
 					if (sessionForTask(tid) is target && tasks[tid].history.generation != submissionGeneration)
 						return cast(Exception) new SubmissionHistoryCancelled(
 							"Submission was cancelled because task history changed");
@@ -2976,7 +2974,7 @@ class App
 				});
 			}
 			else
-				submission = target.sendMessage(toSend, nonce, isContextBootstrap,
+				submission = target.sendMessage(content, nonce, isContextBootstrap,
 					nativeSubmissionUuid, source);
 		catch (Exception e)
 		{

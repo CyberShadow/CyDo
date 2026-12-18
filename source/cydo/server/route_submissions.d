@@ -1,13 +1,10 @@
 module cydo.server.route_submissions;
 
-import std.algorithm : filter;
-import std.array : array;
-
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.utils.promise : Promise;
 
 import cydo.agent.session : AgentSubmissionReceipt, MessageSource, SessionSubmissionCancelled,
-	submissionRejectionKind;
+	refuseUnacceptedImages, submissionRejectionKind;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
@@ -62,8 +59,8 @@ final class RouteSubmissions
 		if (lease.isNull)
 			return reject(dispatchTask);
 		auto route = lease.get.route;
-		const(ContentBlock)[] toSend = route.supportsImages
-			? blocks : blocks.filter!(block => block.type != "image").array;
+		if (auto refusal = refuseUnacceptedImages(blocks, route))
+			return reject(dispatchTask, refusal);
 		auto history = host_.historyPipeline();
 
 		void accept(AgentSubmissionReceipt receipt)
@@ -95,7 +92,7 @@ final class RouteSubmissions
 
 		Promise!AgentSubmissionReceipt submission;
 		try
-			submission = route.sendMessage(toSend, nonce, false, null, MessageSource.user);
+			submission = route.sendMessage(blocks, nonce, false, null, MessageSource.user);
 		catch (Exception e)
 		{
 			rejectSubmission(e);

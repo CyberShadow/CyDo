@@ -2863,7 +2863,9 @@ export function useTaskManager(
             commitTask(task.uuid, updated);
           const attachmentError = (name?: string) =>
             `Could not send ${
-              name ?? `image ${(attachment ?? 0) + 1}`
+              attachment === undefined
+                ? "images"
+                : (name ?? `image ${attachment + 1}`)
             }: ${reason}`;
           const editorId =
             submissionCorrelationToEditorRef.current.get(correlation_id) ??

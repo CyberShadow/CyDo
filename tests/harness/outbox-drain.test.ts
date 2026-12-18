@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import type { TaskState } from "../../web/src/types";
 import type { AgentType } from "../lib/agent";
 import { sendWhileBackendStopped } from "../lib/backend-commands";
 import { blockedCommand } from "../lib/blocked-command";
 import { harnessTest } from "../lib/harness";
-import { requestPromptReader } from "../lib/outbox-requests";
+import { requestPrompts } from "../lib/outbox-requests";
 
 const workspace = "/tmp/cydo-test-workspace";
 const launcher = `${workspace}/outbox-agent`;
@@ -41,38 +41,6 @@ exec '${executable.replaceAll("'", "'\\''")}' "$@"
     );
   },
 };
-
-function requestPrompts(agentType: AgentType, ...prompts: string[]) {
-  const capture = {
-    agy: process.env.MOCK_GEMINI_CAPTURE,
-    claude: process.env.MOCK_ANTHROPIC_CAPTURE,
-    codex: process.env.MOCK_OPENAI_CAPTURE,
-    copilot: "/tmp/copilot-proxy.log",
-    pi: process.env.MOCK_ANTHROPIC_CAPTURE,
-  }[agentType];
-  assert.ok(capture, `Missing mock API request log for ${agentType}`);
-  const read = () =>
-    existsSync(capture)
-      ? readFileSync(capture, "utf8").split("\n").slice(0, -1)
-      : [];
-  const offset = read().length;
-  return () => {
-    const readPrompts = requestPromptReader(prompts);
-    return read()
-      .slice(offset)
-      .flatMap((line): string[] => {
-        if (agentType === "copilot") {
-          const captured = /chat completions requestMessages=(.+)$/.exec(
-            line,
-          )?.[1];
-          return captured
-            ? readPrompts({ messages: JSON.parse(captured) })
-            : [];
-        }
-        return readPrompts(JSON.parse(line));
-      });
-  };
-}
 
 async function seal(client: HarnessClient, tid: number, text: string) {
   const item = client.seal(tid, client.tasks.get(tid)!.draftRev, text);

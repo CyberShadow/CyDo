@@ -2,6 +2,7 @@ module cydo.agent.session;
 
 import cydo.runtime.launch.types : MemoryKill;
 
+import std.algorithm : any;
 import std.datetime.systime : Clock, SysTime;
 import std.typecons : Nullable;
 
@@ -53,6 +54,24 @@ final class NativeUndoSubmissionRefusal : Exception
 	}
 }
 
+enum unsupportedImageInput = "This agent does not support image attachments";
+
+final class ImageInputRefused : Exception
+{
+	this(string reason)
+	{
+		super(reason);
+	}
+}
+
+Exception refuseUnacceptedImages(const(ContentBlock)[] content, AgentSession target)
+{
+	if (content.any!(block => block.type == "image"))
+		if (auto reason = target.imageInputRefusal)
+			return new ImageInputRefused(reason);
+	return null;
+}
+
 BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
 {
 	if (cast(SessionSubmissionCancelled) failure)
@@ -61,6 +80,8 @@ BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
 		return BrowserSubmissionRejectionKind.history_cancelled;
 	if (cast(NativeUndoSubmissionRefusal) failure)
 		return BrowserSubmissionRejectionKind.native_undo_refused;
+	if (cast(ImageInputRefused) failure)
+		return BrowserSubmissionRejectionKind.attachment_rejected;
 	return BrowserSubmissionRejectionKind.delivery_failed;
 }
 
@@ -354,8 +375,9 @@ interface AgentSession
 	/// Discard submitted messages buffered locally across a history-lineage reset.
 	void invalidatePendingSubmittedMessages();
 
-	/// Whether this agent supports image content blocks.
-	@property bool supportsImages() const;
+	/// Null if image blocks are accepted, otherwise the user-facing refusal reason.
+	/// Drivers whose acceptance depends on live state recheck at write time.
+	@property string imageInputRefusal();
 
 	/// Send a protocol-level interrupt (cancel current turn gracefully).
 	void interrupt();

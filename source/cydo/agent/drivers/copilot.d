@@ -37,7 +37,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
-import cydo.agent.session : AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : unsupportedImageInput, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1730,7 +1730,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		});
 	}
 
-	@property bool supportsImages() const { return false; }
+	@property string imageInputRefusal() { return unsupportedImageInput; }
 
 	void interrupt()
 	{

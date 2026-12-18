@@ -31,7 +31,7 @@ import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSes
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunnerHost, makeTestTaskSessionRunner;
 import cydo.workflow.tools.backend : WorkflowToolsHost, makeTestWorkflowToolsBackend;
-import std.algorithm : canFind, filter, map;
+import std.algorithm : canFind, filter, find, map;
 import std.array : array;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -1094,6 +1094,7 @@ unittest
 	auto f = new VirtualRouteHistoryFixture(scratch.path);
 	scope (exit) f.close();
 	f.loadForSend();
+	f.route.acceptsImages = true;
 	auto app = f.base.app;
 	enum imageId = "00000000-0000-4000-8000-000000000201";
 	f.base.uploadTestDraftPng(f.task.tid, imageId);
@@ -1105,6 +1106,39 @@ unittest
 	drainNextTicks();
 	assert(f.task.draft.length == 0 && f.task.draftImages.length == 0);
 	assert(app.persistence.loadDraftImage(f.task.tid, imageId).isNull);
+}
+
+@("A virtual browser send with an image the route refuses is rejected and keeps the draft")
+unittest
+{
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	scope (exit) f.close();
+	f.loadForSend();
+	f.route.acceptsImages = false;
+	auto app = f.base.app;
+	const tid = f.task.tid;
+	enum imageId = "00000000-0000-4000-8000-000000000201";
+	app.handleWsMessage(f.base.socket, toJson(WsMessage(type: "set_draft", tid: tid,
+		content: JSONFragment(toJson(f.prompt)))));
+	f.base.uploadTestDraftPng(tid, imageId);
+	auto image = app.persistence.loadComposerImage(tid, imageId).get;
+	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);
+
+	f.submit(imageId);
+
+	assert(f.route.sendCalls == 0);
+	auto rejected = f.publications("cydo/submission_rejected");
+	assert(rejected.length == 1);
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
+	assert(rejection.tid == tid && rejection.correlation_id == f.nonce);
+	assert(rejection.kind == BrowserSubmissionRejectionKind.attachment_rejected);
+	assert(rejection.reason == "This agent does not support image attachments");
+	assert(f.nonce !in f.task.inFlightUiNonceLineage);
+	assert(f.historyFrames.length == 0 && f.task.history.length == 0);
+	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);
+	assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].draft == f.prompt);
+	assert(app.persistence.loadComposerImage(tid, imageId).get == image);
 }
 
 @("A stale virtual route receipt rejects the browser nonce and releases its lease")

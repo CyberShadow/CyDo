@@ -28,7 +28,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -8248,7 +8248,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 		return resolve(AgentSubmissionReceipt.localEnqueued);
 	}
 	void invalidatePendingSubmittedMessages() {}
-	@property bool supportsImages() const { return false; }
+	@property string imageInputRefusal() { return unsupportedImageInput; }
 	void interrupt() {}
 
 	bool kill() { return true; }

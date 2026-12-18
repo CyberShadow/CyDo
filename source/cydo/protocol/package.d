@@ -1097,6 +1097,7 @@ enum BrowserSubmissionRejectionKind : string
 	native_undo_refused = "native_undo_refused",
 	history_cancelled = "history_cancelled",
 	delivery_failed = "delivery_failed",
+	@WireSemantics(`Also sent after admission when the task's agent or current model refuses images. Draft text and images stay in the composer.`)
 	attachment_rejected = "attachment_rejected",
 	session_ended = "session_ended",
 }

@@ -1783,7 +1783,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			});
 	}
 	void invalidatePendingSubmittedMessages() { assert(false, "Pi history changes are unsupported"); }
-	@property bool supportsImages() const { return true; }
+	@property string imageInputRefusal() { return null; }
 	bool kill()
 	{
 		closeDialogRelay();

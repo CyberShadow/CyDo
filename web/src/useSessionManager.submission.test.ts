@@ -6453,57 +6453,62 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
-  it("restores persisted previews and names the rejected controlled attachment", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    const photos = [
-      { id: "png", name: "a.png", media_type: "image/png" },
-      { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
-    ];
-    await publishDraftImages(71, photos);
-    showDraftComposer = true;
-    await renderManager();
+  it.each([true, false])(
+    "restores controlled previews after an attachment rejection (indexed = %s)",
+    async (indexed) => {
+      const view = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const photos = [
+        { id: "png", name: "a.png", media_type: "image/png" },
+        { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
+      ];
+      await publishDraftImages(71, photos);
+      showDraftComposer = true;
+      await renderManager();
 
-    const sendButton = () =>
-      root.querySelector<HTMLButtonElement>(".btn-send")!;
-    const previewUrls = () =>
-      Array.from(root.querySelectorAll(".image-preview img"), (image) =>
-        image.getAttribute("src"),
-      );
-    const urls = photos.map(({ id }) => `/_/api/draft-image?tid=71&id=${id}`);
-    expect(previewUrls()).toEqual(urls);
+      const sendButton = () =>
+        root.querySelector<HTMLButtonElement>(".btn-send")!;
+      const previewUrls = () =>
+        Array.from(root.querySelectorAll(".image-preview img"), (image) =>
+          image.getAttribute("src"),
+        );
+      const urls = photos.map(({ id }) => `/_/api/draft-image?tid=71&id=${id}`);
+      expect(previewUrls()).toEqual(urls);
 
-    await act(() => {
-      sendButton().click();
-    });
-    expect(testState.outboxEntries).toHaveLength(1);
-    const { nonce, content } = testState.outboxEntries[0]!;
-    expect(content).toEqual([
-      { type: "text", text: view.text },
-      { type: "draft_image", id: "png" },
-      { type: "draft_image", id: "heic" },
-    ]);
-    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-      71,
-      content,
-      nonce,
-    );
-
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: nonce,
-        tid: 71,
-        kind: "attachment_rejected",
-        attachment: 1,
-        reason: "image is no longer in the draft",
+      await act(() => {
+        sendButton().click();
       });
-    });
-    expect(previewUrls()).toEqual(urls);
-    expect(manager!.serverError?.message).toBe(
-      "Could not send IMG.HEIC: image is no longer in the draft",
-    );
-  });
+      expect(testState.outboxEntries).toHaveLength(1);
+      const { nonce, content } = testState.outboxEntries[0]!;
+      expect(content).toEqual([
+        { type: "text", text: view.text },
+        { type: "draft_image", id: "png" },
+        { type: "draft_image", id: "heic" },
+      ]);
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        71,
+        content,
+        nonce,
+      );
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          correlation_id: nonce,
+          tid: 71,
+          kind: "attachment_rejected",
+          ...(indexed && { attachment: 1 }),
+          reason: "image is no longer in the draft",
+        });
+      });
+      expect(previewUrls()).toEqual(urls);
+      expect(manager!.serverError?.message).toBe(
+        indexed
+          ? "Could not send IMG.HEIC: image is no longer in the draft"
+          : "Could not send images: image is no longer in the draft",
+      );
+    },
+  );
 
   it("recovers only the rejected normal-message attempt and permits a new nonce", async () => {
     const view = await prepareEditableDraft();
@@ -8012,7 +8017,7 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it.each(["acceptance", "rejection"] as const)(
+  it.each(["acceptance", "rejection", "unindexed rejection"] as const)(
     "stores ordinary attachment references in display order and reconciles previews after %s",
     async (outcome) => {
       testState.useRealOutbox = true;
@@ -8160,7 +8165,7 @@ describe("submission acknowledgement routing", () => {
           correlation_id: submitted!.nonce,
           tid,
           kind: "attachment_rejected",
-          attachment: 1,
+          ...(outcome === "rejection" && { attachment: 1 }),
           reason: "image is no longer in the draft",
         });
       });
@@ -8168,7 +8173,9 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(prompt);
       expect(outbox.byTid(tid).some(isPendingSend)).toBe(false);
       expect(manager!.serverError?.message).toBe(
-        "Could not send IMG.HEIC: image is no longer in the draft",
+        outcome === "rejection"
+          ? "Could not send IMG.HEIC: image is no longer in the draft"
+          : "Could not send images: image is no longer in the draft",
       );
       expect(previews()).toEqual(urls);
     },

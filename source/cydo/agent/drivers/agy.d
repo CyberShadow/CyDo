@@ -1510,7 +1510,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		rejectPendingPrompts(new SubmissionHistoryCancelled("history lineage changed"));
 	}
 
-	@property bool supportsImages() const { return true; }
+	@property string imageInputRefusal() { return null; }
 
 	void interrupt()
 	{

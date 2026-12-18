@@ -3111,7 +3111,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			message.receipt.reject(failure);
 	}
 
-	@property bool supportsImages() const { return true; }
+	@property string imageInputRefusal() { return null; }
 
 	/// Send a protocol-level interrupt via stdin (control_request with subtype "interrupt").
 	/// This tells Claude Code to cancel the current turn gracefully without killing the process.

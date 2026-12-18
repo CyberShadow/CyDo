@@ -40,7 +40,7 @@ version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
-import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView;
+import cydo.agent.session : unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView;
 import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
@@ -3071,7 +3071,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			settleTurnStartWaiters();
 	}
 
-	@property bool supportsImages() const { return false; }
+	@property string imageInputRefusal() { return unsupportedImageInput; }
 
 	private void updateThreadIdle(scope void delegate() change)
 	{

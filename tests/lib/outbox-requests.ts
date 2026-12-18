@@ -1,3 +1,7 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import type { AgentType } from "./agent";
+
 type ProviderPart = {
   type?: string;
   text?: string;
@@ -94,5 +98,37 @@ export function requestPromptReader(prompts: readonly string[]) {
                 prompts.filter((prompt) => line.trim() === prompt),
               ),
       );
+  };
+}
+
+export function requestPrompts(agentType: AgentType, ...prompts: string[]) {
+  const capture = {
+    agy: process.env.MOCK_GEMINI_CAPTURE,
+    claude: process.env.MOCK_ANTHROPIC_CAPTURE,
+    codex: process.env.MOCK_OPENAI_CAPTURE,
+    copilot: "/tmp/copilot-proxy.log",
+    pi: process.env.MOCK_ANTHROPIC_CAPTURE,
+  }[agentType];
+  assert.ok(capture, `Missing mock API request log for ${agentType}`);
+  const read = () =>
+    existsSync(capture)
+      ? readFileSync(capture, "utf8").split("\n").slice(0, -1)
+      : [];
+  const offset = read().length;
+  return () => {
+    const readPrompts = requestPromptReader(prompts);
+    return read()
+      .slice(offset)
+      .flatMap((line): string[] => {
+        if (agentType === "copilot") {
+          const captured = /chat completions requestMessages=(.+)$/.exec(
+            line,
+          )?.[1];
+          return captured
+            ? readPrompts({ messages: JSON.parse(captured) })
+            : [];
+        }
+        return readPrompts(JSON.parse(line));
+      });
   };
 }
