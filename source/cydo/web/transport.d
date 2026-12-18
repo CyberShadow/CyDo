@@ -18,7 +18,7 @@ import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextT
 import ae.net.endpoint : SocketEndpoint;
 import ae.net.http.common : HttpRequest, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
-import ae.net.http.server : HttpServer, HttpServerConnection, HttpsServer;
+import ae.net.http.server : HttpServer, HttpServerConnection;
 import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
@@ -38,6 +38,7 @@ import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
 import cydo.web.endpoints : EndpointKind, classifyEndpoint, pwaPublicFiles, webSocketResource;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
+import cydo.web.tls : createHttpsServer;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
 version (unittest) import cydo.domain.storage.persistence : Durability;
@@ -227,12 +228,7 @@ class TransportAdapter
 	{
 		tls_ = !!(sslCert || sslKey);
 		if (tls_)
-		{
-			auto https = new HttpsServer();
-			https.ctx.setCertificate(sslCert);
-			https.ctx.setPrivateKey(sslKey);
-			server_ = https;
-		}
+			server_ = createHttpsServer(sslCert, sslKey);
 		else
 			server_ = new HttpServer();
 

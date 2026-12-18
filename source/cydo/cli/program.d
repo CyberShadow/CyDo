@@ -13,7 +13,6 @@ import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConf
 
 import ae.net.asockets : socketManager, DisconnectType;
 import ae.net.http.websocket : WebSocketAdapter;
-import ae.net.ssl.openssl;
 import ae.sys.data : Data, setGCThreshold;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -22,13 +21,12 @@ import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
 
-mixin SSLUseLib;
-
 import cydo.mcp : McpResult;
 import cydo.mcp.tools : LaunchedTask, ToolsBackend, ValidatedTask;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.web.client_hub : ClientHub;
+static import cydo.web.tls;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	DiscoveryTaskSnapshot, ImportableTaskSpec;

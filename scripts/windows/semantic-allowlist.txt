@@ -63,6 +63,7 @@ cydo.server.environment
 cydo.web.auth_http
 cydo.web.endpoints
 cydo.web.request_policy
+cydo.web.tls
 cydo.workflow.batch.registry
 cydo.workflow.discovery.scanner
 cydo.workflow.history.user_message_origin

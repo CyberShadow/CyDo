@@ -20,7 +20,6 @@ import ae.utils.main : main;
 
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
 import ae.net.http.websocket : WebSocketAdapter;
-import ae.net.ssl.openssl;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
@@ -29,8 +28,6 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
-
-mixin SSLUseLib;
 
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult;

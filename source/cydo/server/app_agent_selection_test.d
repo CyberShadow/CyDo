@@ -24,7 +24,6 @@ import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConf
 import ae.utils.main : main;
 import ae.net.asockets : socketManager, DisconnectType, onNextTick;
 import ae.net.http.websocket : WebSocketAdapter;
-import ae.net.ssl.openssl;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
