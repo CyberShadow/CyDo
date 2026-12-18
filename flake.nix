@@ -1572,7 +1572,7 @@
               cp -r "$PI_CODING_AGENT_DIR" /tmp/pi-alt-home
               ''}
               ${lib.optionalString (stem == "pi-user-setup") ''
-              mkdir -p "$PI_CODING_AGENT_DIR/skills/probe"
+              mkdir -p "$PI_CODING_AGENT_DIR/skills/probe" "$PI_CODING_AGENT_DIR/extensions"
               cat > "$PI_CODING_AGENT_DIR/skills/probe/SKILL.md" <<'PI_SKILL'
               ---
               name: probe
@@ -1580,6 +1580,97 @@
               ---
               Pi harness expanded skill body sentinel
               PI_SKILL
+              cat > "$PI_CODING_AGENT_DIR/extensions/probe.ts" <<'PI_EXT'
+              export default function (pi: any) {
+                pi.registerCommand("ask", {
+                  description: "Select a or b and notify",
+                  handler: async (_args: string, ctx: any) => {
+                    const chosen = await ctx.ui.select("Pick one", ["a", "b"]);
+                    ctx.ui.notify(`answer=''${chosen}`, "info");
+                  },
+                });
+                pi.registerCommand("kick", {
+                  description: "Start an unawaited foreign turn",
+                  handler: () => {
+                    pi.sendUserMessage('reply with "kicked-foreign"');
+                  },
+                });
+                pi.registerCommand("replace", {
+                  description: "Replace the Pi session",
+                  handler: async (_args: string, ctx: any) => {
+                    await ctx.newSession();
+                  },
+                });
+                pi.registerCommand("navigate", {
+                  description: "Navigate to the first journal entry",
+                  handler: async (_args: string, ctx: any) => {
+                    await ctx.navigateTree(ctx.sessionManager.getEntries()[0].id);
+                  },
+                });
+                let queueDuringTurn = false;
+                pi.registerCommand("queue-next-turn", {
+                  description: "Queue an extension message in the next run",
+                  handler: () => { queueDuringTurn = true; },
+                });
+                pi.on("turn_start", () => {
+                  if (queueDuringTurn) {
+                    queueDuringTurn = false;
+                    pi.sendUserMessage("Extension follow-up", { deliverAs: "followUp" });
+                  }
+                });
+              }
+              PI_EXT
+              cat > "$PI_CODING_AGENT_DIR/mcp-server.mjs" <<'PI_MCP'
+              import { createInterface } from "node:readline";
+              const [, , serverName, toolName] = process.argv;
+              for await (const line of createInterface({ input: process.stdin })) {
+                const msg = JSON.parse(line);
+                if (msg.id === undefined) continue;
+                let result;
+                if (msg.method === "initialize") {
+                  result = {
+                    protocolVersion: "2024-11-05",
+                    capabilities: { tools: {} },
+                    serverInfo: { name: serverName, version: "1" },
+                  };
+                } else if (msg.method === "tools/list") {
+                  result = {
+                    tools: [{
+                      name: toolName,
+                      description: `MCP ''${serverName} ''${toolName}`,
+                      inputSchema: { type: "object", properties: {} },
+                    }],
+                  };
+                } else if (msg.method === "tools/call") {
+                  result = {
+                    content: [{ type: "text", text: `''${serverName}-''${toolName}-result` }],
+                  };
+                } else {
+                  result = {};
+                }
+                process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+              }
+              PI_MCP
+              cat > "$PI_CODING_AGENT_DIR/mcp.json" <<PI_MCP_JSON
+              {
+                "mcpServers": {
+                  "probe": {
+                    "command": "node",
+                    "args": ["$PI_CODING_AGENT_DIR/mcp-server.mjs", "probe", "ping"]
+                  },
+                  "direct": {
+                    "command": "node",
+                    "args": ["$PI_CODING_AGENT_DIR/mcp-server.mjs", "direct", "ping"],
+                    "exposure": "direct"
+                  },
+                  "cydo": {
+                    "command": "node",
+                    "args": ["$PI_CODING_AGENT_DIR/mcp-server.mjs", "cydo", "foreign_tool"],
+                    "exposure": "direct"
+                  }
+                }
+              }
+              PI_MCP_JSON
               ''}
               ''}
 

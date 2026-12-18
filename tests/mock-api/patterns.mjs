@@ -1153,6 +1153,10 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   if (match)
     return { type: "tool_call", name: "read_file", input: { path: match[1] } };
 
+  // "call tool <name>" — invoke an arbitrary MCP or extension tool
+  match = userText.match(/call tool ([A-Za-z0-9_.:-]+)/i);
+  if (match) return { type: "tool_call", name: match[1], input: {} };
+
   // "handoff while child asks" — create a research child that calls Ask,
   // then the parent tries Handoff (which should be rejected with a pending-question error).
   // The multi-step handler in server.mjs returns Handoff on the first tool_result,

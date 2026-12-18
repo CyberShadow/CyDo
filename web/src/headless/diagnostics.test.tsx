@@ -215,6 +215,82 @@ describe("unknownAgentData", () => {
     expect(fields[0]!.textContent).not.toContain("stdout");
   });
 
+  it("accounts for Pi MCP tool result metadata and still reports extra keys", () => {
+    const model = new TaskModel();
+    model.applyControl(
+      taskCreatedMessage({
+        tid: 2,
+        agent_name: "pi",
+      }),
+    );
+    model.applyEvent(
+      2,
+      {
+        type: "session/init",
+        session_id: "pi-session",
+        model: "anthropic/claude-sonnet-4-6",
+        cwd: "/work",
+        tools: [],
+        agent_version: "1.8.0",
+        permission_mode: "",
+        agent: "pi",
+      },
+      0,
+    );
+    model.applyEvent(
+      2,
+      {
+        type: "item/started",
+        item_id: "toolu_mcp_1",
+        item_type: "tool_use",
+        name: "ping",
+        tool_server: "direct",
+        tool_source: "mcp",
+        input: {},
+      },
+      1,
+      undefined,
+      { rowBase: 1 },
+    );
+    model.applyEvent(
+      2,
+      {
+        type: "item/result",
+        item_id: "toolu_mcp_1",
+        content: [{ type: "text", text: "pong" }],
+        tool_result: {
+          server: "direct",
+          tool: "ping",
+          fullOutputPath: "/tmp/out.txt",
+        },
+      },
+      2,
+      undefined,
+      { base: 1 },
+    );
+    expect(model.unknownAgentData()).toEqual([]);
+
+    model.applyEvent(
+      2,
+      {
+        type: "item/result",
+        item_id: "toolu_mcp_1",
+        content: [{ type: "text", text: "pong" }],
+        tool_result: {
+          server: "direct",
+          tool: "ping",
+          unexpectedKey: 42,
+        },
+      },
+      3,
+      undefined,
+      { base: 1 },
+    );
+    expect(model.unknownAgentData()).toEqual([
+      'Task 2: Unknown tool result fields: {"unexpectedKey":42}',
+    ]);
+  });
+
   it("reports message extras shown by the assistant", () => {
     const model = new TaskModel();
     startText(model);

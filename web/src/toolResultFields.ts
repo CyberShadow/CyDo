@@ -278,13 +278,20 @@ const knownResultFields: Record<string, Set<string>> = {
   "cydo:Handoff": new Set(["message"]),
 };
 
+// Pi 1.8.0's builtin MCP extension (dist/extensions/mcp/tools.js:54) attaches
+// server/tool identity and an optional fullOutputPath on every MCP toolResult.
+const piMcpResultFields = new Set(["server", "tool", "fullOutputPath"]);
+
 export function unknownToolResultFields(
   name: string,
   toolServer: string | undefined,
   driver: string | undefined,
   toolResult: Record<string, unknown>,
 ): Record<string, unknown> {
-  const known = knownResultFields[qualifiedToolKey(name, toolServer, driver)];
+  const known =
+    driver === "pi" && toolServer && toolServer !== "cydo"
+      ? piMcpResultFields
+      : knownResultFields[qualifiedToolKey(name, toolServer, driver)];
   return Object.fromEntries(
     Object.entries(toolResult).filter(([key]) => !known?.has(key)),
   );

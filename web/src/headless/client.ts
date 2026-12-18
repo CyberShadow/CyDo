@@ -17,6 +17,7 @@ import type {
   AskUserQuestionSubmission,
   WsRequest,
 } from "../protocol";
+import type { AgentDialogResponseRequest } from "../generated/protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
@@ -656,6 +657,21 @@ export class HarnessClient {
         answers,
         ...(comment ? { comment } : {}),
       } satisfies AskUserQuestionSubmission),
+    });
+  }
+
+  respondAgentDialog(
+    tid: number,
+    outcome: AgentDialogResponseRequest["outcome"],
+    value?: string,
+  ) {
+    const dialog = this.tasks.get(tid)!.pendingAgentDialog!;
+    this.send({
+      type: "agent_dialog_response",
+      tid,
+      dialog_id: dialog.dialog_id,
+      outcome,
+      ...(value !== undefined ? { value } : {}),
     });
   }
 

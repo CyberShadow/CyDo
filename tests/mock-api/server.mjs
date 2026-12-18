@@ -409,7 +409,7 @@ function anthropicTool(res, name, input) {
         },
       };
     default:
-      if (name.startsWith("mcp__cydo__")) return { name, input };
+      if (name.startsWith("mcp__")) return { name, input };
       throw new Error(`Unsupported Pi fixture tool: ${name}`);
   }
 }
