@@ -21,18 +21,17 @@ import std.algorithm.searching : endsWith;
 import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
-import std.file : dirEntries, exists, mkdirRecurse, remove, SpanMode;
+import std.file : dirEntries, exists, FileException, mkdirRecurse, remove, SpanMode;
+import std.logger : warningf;
 import std.path : baseName, buildPath, dirName, isAbsolute;
 import std.stdio : File;
 import std.string : strip;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
 
-private enum nativeTools = ["read", "bash", "edit", "write"];
 private enum backgroundIsolationFlags = ["--no-approve", "--no-extensions", "--no-mcp",
 	"--no-skills", "--no-prompt-templates"];
-
-private enum rpcSessionFlags = ["--no-extensions", "--no-mcp", "--no-prompt-templates"];
+private enum rpcSessionFlags = ["--no-prompt-templates"];
 
 final class PiAgent : Agent
 {
@@ -127,7 +126,7 @@ final class PiAgent : Agent
 
 	private struct RpcLaunch
 	{
-		string[] args, tools;
+		string[] args;
 		string sessionDir, resumePath, correction, extension, prompt;
 	}
 
@@ -188,12 +187,8 @@ final class PiAgent : Agent
 		writeSessionArtifact(prompt, config.appendSystemPrompt);
 		scope (failure) remove(prompt);
 
-		auto tools = nativeTools.dup;
-		foreach (tool; config.includeTools)
-			tools ~= "mcp__cydo__" ~ tool;
-		args ~= rpcSessionFlags ~ ["-e", extension, "--tools", tools.join(","),
-			"--append-system-prompt", prompt];
-		return RpcLaunch(args, tools, sessionDir, resumePath, correction, extension, prompt);
+		args ~= rpcSessionFlags ~ ["-e", extension, "--append-system-prompt", prompt];
+		return RpcLaunch(args, sessionDir, resumePath, correction, extension, prompt);
 	}
 
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
@@ -210,8 +205,16 @@ final class PiAgent : Agent
 				? null : launch.sandbox.agentScope.get.host.slice), workDir: launch.workDir, logName: "pi");
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
-			rpc.tools, () => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
-			() => remove(rpc.prompt), () => launchDefaultsProbe(launch));
+			() => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
+			() {
+				import core.stdc.errno : ENOENT;
+
+				try
+					remove(rpc.prompt);
+				catch (FileException error)
+					if (error.errno != ENOENT)
+						warningf("Could not remove Pi session prompt: %s", error.msg);
+			}, () => launchDefaultsProbe(launch));
 		extensionPath = rpc.extension;
 		return session;
 	}
@@ -411,9 +414,7 @@ unittest
 	auto first = agent.prepareRpcLaunch(12, null, launch, config);
 	assert(first.args == ["/bin/pi", "--mode", "rpc", "--agent-dir", profile.root,
 		"--session-dir", buildPath(profile.root, "sessions", "--workspace-job-wt--"),
-		"--no-extensions", "--no-mcp", "--no-prompt-templates"]
-		~ ["-e", first.extension, "--tools", "read,bash,edit,write,mcp__cydo__Ask,mcp__cydo__Answer",
-			"--append-system-prompt", first.prompt]);
+		"--no-prompt-templates", "-e", first.extension, "--append-system-prompt", first.prompt]);
 	assert(readText(first.prompt) == config.appendSystemPrompt);
 	auto source = readText(first.extension).lineSplitter.front;
 	enum declaration = "const config = ";
@@ -508,6 +509,8 @@ SH", "pi-launch", argvFile, state]);
 			if (jsonParse!EventType(event.translated).type == "session/init")
 			{
 				initialized = jsonParse!SessionInitEvent(event.translated).session_id;
+				auto args = readText(argvFile).splitLines();
+				remove(args[args.countUntil("--append-system-prompt") + 1]);
 				session.end(EndMode.finishTurn);
 			}
 		};
@@ -670,5 +673,5 @@ unittest
 	auto result = execute([node, probe, extension, log, hangTimeout.total!"msecs".to!string]);
 	assert(result.status == 0, result.output);
 	static struct Result { string[] cases; }
-	assert(jsonParse!Result(result.output.strip).cases == ["B1", "B2", "B3", "B4", "B5", "B6"]);
+	assert(jsonParse!Result(result.output.strip).cases == ["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
 }

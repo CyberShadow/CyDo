@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 
 export default async function (pi) {
   const child = spawn(config.cydo, ["mcp-server"], {
@@ -83,6 +84,7 @@ export default async function (pi) {
         name: `mcp__cydo__${name}`,
         label: name,
         description,
+        exposure: "model-only",
         parameters: inputSchema,
         async execute(toolCallId, args, signal) {
           const result = await request(
@@ -108,6 +110,30 @@ export default async function (pi) {
         },
       });
     }
+    const bridgePath = fileURLToPath(import.meta.url);
+    const warnedForeign = new Set();
+    pi.on("before_agent_start", (_event, ctx) => {
+      const foreign = new Set();
+      for (const tool of pi.getAllTools()) {
+        if (tool.name.startsWith("mcp__cydo__") && tool.sourceInfo?.path !== bridgePath) {
+          foreign.add(tool.name);
+          if (!warnedForeign.has(tool.name)) {
+            warnedForeign.add(tool.name);
+            ctx.ui.notify(
+              `Ignored tool ${tool.name} from ${tool.sourceInfo?.path ?? "another source"}: the mcp__cydo__ namespace is reserved for CyDo.`,
+              "warning",
+            );
+          }
+        }
+      }
+      if (foreign.size > 0) {
+        const active = pi.getActiveTools();
+        const filtered = active.filter((name) => !foreign.has(name));
+        if (filtered.length !== active.length) {
+          pi.setActiveTools(filtered);
+        }
+      }
+    });
     pi.registerCommand(config.correction, {
       description: "Record the CyDo workflow result",
       handler: (content) =>

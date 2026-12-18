@@ -990,6 +990,7 @@ enum TaskDiagnosticSeverity : string
 	error = "error",
 }
 
+@WireSemantics("Persisted task diagnostic. Pi emits an error diagnostic before ending the session when a user extension rewrites a CyDo message, queues a user message during a run, replaces the session, or navigates the session tree.")
 struct TaskDiagnosticEvent
 {
 	string type = "cydo/task_diagnostic";
@@ -1198,7 +1199,7 @@ struct ItemStartedEvent
 	@JSONOptional bool is_replay;
 	@JSONOptional bool is_synthetic;
 	@JSONOptional LocalCommandRecovery local_command_recovery;
-	@WireSemantics("Copilot correction messages arrive as meta user items.")
+	@WireSemantics("Copilot correction messages arrive as meta user items. Pi custom messages with display: true arrive as meta user_message items labelled with meta_kinds set to [customType]; Pi extension-originated user messages arrive as uncorrelated user_message items without correlation_id or native_submission_uuid.")
 	@JSONOptional bool is_meta;
 	@JSONOptional string[] meta_kinds;
 	@JSONOptional bool is_steering;
@@ -2816,7 +2817,7 @@ struct BoundaryPatchEvent
 	bool native_uuid_ambiguous;
 }
 
-@WireSemantics("Pi's started reply accepts the opening submission. If the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic.")
+@WireSemantics("Pi's started reply accepts the opening submission; if the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic. Pi's handled reply accepts the submission, publishes its correlated user_message row live, and emits turn/result only when idle.")
 @WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
 @WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the browser receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")

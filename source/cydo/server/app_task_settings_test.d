@@ -887,7 +887,7 @@ unittest
 			~ `"message":{"role":"user","content":[{"type":"text","text":"Retry on the same task"}]}}` ~ "\n");
 		// Registration completes before any assistant event arrives.
 		assert(second.command.type == "get_entries" && task.agentSessionId.length == 0);
-		second.verifyHistory();
+		second.reply("get_entries", `{"entries":[],"leafId":null}`);
 		assert(task.agentSessionId == "session" && persistedIds == ["session"]);
 		second.event(`{"type":"message_start","message":{"role":"assistant","content":[]}}`);
 		second.settle(false);
@@ -960,7 +960,8 @@ unittest
 			app.jsonlTracker.resolveTaskHistory = &app.resolveTaskHistory;
 			host.broadcastTask = (int id, TranslatedEvent event) {
 				auto type = translatedEventHead(event.translated).type;
-				if (type == "agent/unrecognized")
+				assert(type != "agent/unrecognized", event.raw);
+				if (type == "agent/notice")
 				{
 					assert(correctionFails && event.raw == correctionError, event.raw);
 					++correctionErrors;
@@ -1092,7 +1093,7 @@ unittest
 					break;
 			}
 			pi.event(`{"type":"agent_settled","aborted":false}`);
-			pi.reply("get_entries", `{"entries":[` ~ row ~ `],"leafId":"60a84e66"}`);
+			pi.verifyHistory(`{"entries":[` ~ row ~ `],"leafId":"60a84e66"}`);
 			assert(pi.closed);
 			pi.exit(0);
 			assert(piExits == 2 && app.taskSessionRunner.sessionForTask(tid) is null);

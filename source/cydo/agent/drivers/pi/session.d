@@ -15,7 +15,7 @@ import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.protocol;
 import cydo.runtime.launch.types : MemoryKill;
-import std.algorithm : any, count, countUntil, filter, find, findSplit, map, startsWith;
+import std.algorithm : any, canFind, count, countUntil, filter, find, findSplit, map, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.exception : enforce;
@@ -24,15 +24,24 @@ import std.path : dirName;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
 
-private final class PiMessageRewritten : Exception
+private class PiUserSetupFailure : Exception
+{
+	string subject, raw;
+
+	this(string subject, string body, string raw)
+	{
+		super(body);
+		this.subject = subject;
+		this.raw = raw;
+	}
+}
+
+private final class PiMessageRewritten : PiUserSetupFailure
 {
 	enum explanation = "Pi rewrote this message (a /skill: or prompt-template command, or an extension input hook). CyDo can't track rewritten messages yet; see docs/PI.md.";
-	string raw;
-
 	this(string raw)
 	{
-		super(explanation);
-		this.raw = raw;
+		super("Pi rewrote a CyDo message", explanation, raw);
 	}
 }
 
@@ -76,7 +85,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private DefaultsProbe defaultsProbe;
 	private void delegate() finishOwnerExit, reapedHandler;
 	private SessionEnding ending;
-	private PiMessageRewritten rewriteFailure;
+	private PiUserSetupFailure userSetupFailure;
 	private EndMode requestedEnd;
 	private string startupError, startupStderr;
 	private enum Phase { starting, running, retired }
@@ -84,7 +93,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private string correction;
 	private Promise!void pendingCorrection;
 	private Exception correctionError;
-	private string leaf;
+	private string leaf, sessionFile;
+	private size_t checksPending;
 	private string compactionsThrough;
 	private Promise!void historyCheck;
 	private final class ManualCompaction
@@ -95,6 +105,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		Exception boundaryFailure;
 	}
 	private ManualCompaction manualCompaction;
+	private bool foreignCompaction;
 	private enum DialogRelay { open, cancelling, closed }
 	private DialogRelay dialogRelay;
 	private struct DialogRequest
@@ -123,7 +134,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private struct Command
 	{
 		string type;
-		void delegate(Record, Exception) complete;
+		void delegate(Record, Exception, string) complete;
 	}
 	private Command[string] pending;
 	private ulong serial;
@@ -141,6 +152,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private enum AbortState { none, deferred, sent }
 	private AbortState abort;
 	private bool runActive;
+	private bool foreignRunStarting, foreignOpenerPending, echoForeign;
 	private bool switchingModel, explicitModel, explicitEffort;
 	private string[] reported;
 	private enum QueueClear { none, requested, reported }
@@ -160,12 +172,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private bool producedItems;
 
 	this(AgentProcess process, SessionConfig config, string resumeId, string sessionDir, string resumePath,
-		string correction, string[] tools, Promise!string delegate() probeVersion,
+		string correction, Promise!string delegate() probeVersion,
 		void delegate(string, string) registerPath, void delegate() cleanup,
 		AgentProcess delegate() launchDefaultsProbe = null)
 	{
 		this(connectionFor(process), config, resumeId, sessionDir, resumePath,
-			correction, tools, probeVersion, registerPath, launchDefaultsProbe);
+			correction, probeVersion, registerPath, launchDefaultsProbe);
 		bindProcess(process, cleanup);
 	}
 
@@ -198,9 +210,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private void onLineHandlerError(Exception error)
 	{
-		if (rewriteFailure)
+		if (userSetupFailure)
 			return;
-		if (auto rewrite = cast(PiMessageRewritten) error)
+		if (auto rewrite = cast(PiUserSetupFailure) error)
 			failUserSetup(rewrite);
 		else
 			failProtocol(error.msg);
@@ -209,7 +221,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private void processExited(int status, void delegate() cleanup)
 	{
 		// Pi may have saved the prompt before exiting without answering the barrier.
-		if (journalRegistrationPending && exists(unregisteredJournalPath))
+		if (sessionFile.length && journalRegistrationPending && exists(sessionFile))
 			registerFreshJournal();
 		auto cause = phase == Phase.starting ? EndingCause.startupFailed : EndingCause.exited;
 		if (phase == Phase.starting)
@@ -219,11 +231,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		output.afterHeld(() => beginEnding(cause, startupError));
 		auto unanswered = pending;
 		pending = null;
-		Exception failure = rewriteFailure;
+		Exception failure = userSetupFailure;
 		if (failure is null)
 			failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
 		foreach (command; unanswered)
-			command.complete(Record.init, failure);
+			command.complete(Record.init, failure, null);
 		if (manualCompaction !is null)
 			finishCompaction(failure);
 		void finish()
@@ -257,7 +269,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	}
 
 	private this(PiConnection connection, SessionConfig config, string resumeId, string sessionDir, string resumePath,
-		string correction, string[] tools, Promise!string delegate() probeVersion,
+		string correction, Promise!string delegate() probeVersion,
 		void delegate(string, string) registerPath, AgentProcess delegate() launchDefaultsProbe = null)
 	{
 		this(connection);
@@ -283,7 +295,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 		ready = selectionRequest!(Phase.starting, SessionState)(GetState()).then((SessionState state) {
 			enforce(phase == Phase.starting, "Pi startup was retired");
-			enforce(dirName(state.sessionFile) == sessionDir, "Pi reported a session file outside " ~ sessionDir);
+			enforce(state.sessionId.length && !state.sessionId.canFind('\0'), "Pi reported an invalid session ID");
+			enforce(state.sessionFile.length && !state.sessionFile.canFind('\0')
+				&& dirName(state.sessionFile) == sessionDir, "Pi reported a session file outside " ~ sessionDir);
 			validateResume(state);
 			if (resumeId.length)
 			{
@@ -331,11 +345,14 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				return probeVersion().then((actual) {
 					enforce(phase == Phase.starting, "Pi startup was retired");
 					auto model = modelKey(state.model);
+					sessionFile = state.sessionFile;
 					phase = Phase.running;
+					if (unregisteredJournalPath.length && exists(unregisteredJournalPath))
+						registerFreshJournal();
 					notifyIdleChanged(false);
 					notifyInputState();
 					emit(SessionInitEvent(session_id: state.sessionId, model: model,
-						cwd: config.workDir, tools: tools, agent_version: actual, agent: "pi",
+						cwd: config.workDir, tools: [], agent_version: actual, agent: "pi",
 						agent_name: config.agentName));
 					if (actual != piTestedVersion)
 						warn("Untested Pi version", "Pi " ~ actual ~ " differs from the tested version " ~ piTestedVersion);
@@ -368,18 +385,17 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private void confirmFirstJournal()
 	{
-		if (!unregisteredJournalPath.length || journalRegistrationPending)
+		if (phase != Phase.running || !unregisteredJournalPath.length || journalRegistrationPending)
 			return;
 		journalRegistrationPending = true;
 		// Pi publishes user message_end immediately before its synchronous append.
 		// It processes get_entries only after the append has returned.
 		// A backend crash before the ID is saved can orphan the first journal.
 		// Claude has the same first-prompt window.
-		writeRpc(GetEntries(since: leaf), (record, failure) {
+		writeRpc!false(GetEntries(since: leaf), (record, failure, raw) {
 			// A closed transport leaves the barrier unanswered; processExited handles it.
 			if (failure && record.type != RecordType.response)
 				return;
-			journalRegistrationPending = false;
 			if (failure)
 				throw failure;
 			parseReply!EntriesReply(record);
@@ -496,12 +512,21 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
-	private void writeRpc(T)(T command, void delegate(Record, Exception) complete)
+	// Journal reads used to verify or publish a boundary must bypass the write gate.
+	private void writeRpc(bool waitForHistory = true, T)(T command, void delegate(Record, Exception, string) complete)
 	{
-		if (rewriteFailure)
+		if (!canWrite())
 		{
-			complete(Record.init, rewriteFailure);
+			complete(Record.init, userSetupFailure is null ? new Exception("Pi session is closing") : userSetupFailure, null);
 			return;
+		}
+		static if (waitForHistory)
+		{
+			if (checksPending)
+			{
+				historyCheck.then(() => writeRpc(command, complete)).ignoreResult();
+				return;
+			}
 		}
 		command.id = (++serial).to!string;
 		pending[command.id] = Command(cast(string) command.type, complete);
@@ -510,14 +535,14 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		catch (Exception error)
 		{
 			pending.remove(command.id);
-			complete(Record.init, error);
+			complete(Record.init, error, null);
 		}
 	}
 
-	private Promise!Record rpc(T)(T command)
+	private Promise!Record rpc(bool waitForHistory = true, T)(T command)
 	{
 		auto reply = new Promise!Record;
-		writeRpc(command, (record, failure) {
+		writeRpc!waitForHistory(command, (record, failure, raw) {
 			if (failure)
 				reply.reject(failure);
 			else
@@ -531,6 +556,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		enum retired = expected == Phase.starting ? "Pi startup was retired" : "Pi session is closing";
 		if (phase != expected || (expected == Phase.running && ending.begun))
 			return reject!Reply(new Exception(retired));
+		static if (expected == Phase.running)
+		{
+			if (checksPending)
+				return historyCheck.then(() => selectionRequest!(expected, Reply)(command));
+		}
 		return rpc(command).then((record) {
 			enforce(phase == expected, retired);
 			static if (!is(Reply == void))
@@ -540,7 +570,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private auto request(Reply, T)(T command)
 	{
-		return rpc(command).then((record) => parseReply!Reply(record));
+		return rpc!false(command).then((record) => parseReply!Reply(record));
 	}
 
 	private Reply parseReply(Reply)(Record record)
@@ -614,7 +644,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	{
 		const before = reported;
 		clearing = QueueClear.requested;
-		writeRpc(ClearQueue(), (record, failure) {
+		writeRpc(ClearQueue(), (record, failure, raw) {
 			scope (exit) notifyInputState();
 			auto clearState = clearing;
 			clearing = QueueClear.none;
@@ -627,7 +657,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			auto reply = parseReply!ClearQueueReply(record);
 			enforce(clearState == QueueClear.reported && reply.steering == before && !reply.followUp.length,
 				"Pi clear_queue reply does not match the queue before clearing");
-			assert(echoes[] == submissions);
+			enforce(echoes[] == submissions, "Pi delivered a queued message while clearing the queue");
 			echoes = null;
 			if (ending.begun && !finishingTurn())
 				return;
@@ -645,7 +675,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private bool promptDispatchBlocked()
 	{
-		return !canWrite() || manualCompaction !is null || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
+		return phase != Phase.running || !canWrite() || checksPending > 0
+			|| foreignCompaction || manualCompaction !is null || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
 			|| (ending.begun && !finishingTurn());
 	}
 
@@ -671,21 +702,21 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		queued.popFront();
 		// Pi reports text pushes and removals separately from echo delivery.
 		echoes ~= submission;
-		writeRpc(submission.prompt, (record, failure) {
+		writeRpc(submission.prompt, (record, failure, raw) {
 			scope (exit) notifyInputState();
-			if (rewriteFailure)
+			if (userSetupFailure)
 			{
 				inFlight = null;
 				abort = AbortState.none;
 				if (!submission.redelivery)
-					submission.receipt.reject(rewriteFailure);
+					submission.receipt.reject(userSetupFailure);
 				return;
 			}
 			enforce(inFlight is submission, "Pi replied to a prompt that is not in flight");
 			try
 			{
 				if (!failure)
-					acceptPrompt(submission, parseReply!PromptReply(record));
+					acceptPrompt(submission, parseReply!PromptReply(record), raw);
 				else if (record.type == RecordType.response)
 					enforce(!submission.queuePushReported, "Pi rejected a prompt after reporting its queue push");
 			}
@@ -711,17 +742,45 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
-	private void acceptPrompt(Submission submission, PromptReply reply)
+	private void acceptPrompt(Submission submission, PromptReply reply, string raw)
 	{
+		if (reply.disposition == "handled")
+		{
+			enforce(!submission.queuePushReported, "Pi handled a prompt after reporting its queue push");
+			enforce(echoes.length > 0 && echoes[$ - 1] is submission && !submission.accepted,
+				"Pi handled a prompt out of order");
+			echoes.popBack();
+			if (!submission.redelivery)
+			{
+				submission.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				output.hold(submission.barrier);
+				output.commit(submission.barrier);
+			}
+			ContentBlock[] blocks;
+			if (submission.prompt.message.length || !submission.prompt.images.length)
+				blocks ~= ContentBlock("text", submission.prompt.message);
+			foreach (ref image; submission.prompt.images)
+				blocks ~= ContentBlock("image", data: image.data, media_type: image.mimeType);
+			auto start = ItemStartedEvent(item_id: randomUUID().toString(), item_type: "user_message",
+				text: submission.prompt.message, content: blocks,
+				correlation_id: submission.correlation, native_submission_uuid: submission.nativeUuid);
+			auto event = TranslatedEvent(toJson(start), raw);
+			event.isContextBootstrap = submission.contextBootstrap;
+			output.publishEcho(submission.barrier, event);
+			if (!runActive)
+				emit(TurnResultEvent(subtype: "success", end_reason: TurnEndReason.completed), raw);
+			requestHistoryCheck(raw);
+			return;
+		}
 		enforce(reply.disposition == "started" || reply.disposition == "queued",
-			"Pi handled a normal prompt as an extension command");
+			"Pi returned an unknown prompt disposition: " ~ reply.disposition);
 		if (reply.disposition == "started")
 		{
 			enforce(!submission.queuePushReported, "Pi started a prompt after reporting its queue push");
-			// --no-extensions leaves only the CyDo bridge. It has no settlement
-			// hook that can delay agent_settled past a new started receipt.
+			// Pi defers prompts during settlement hooks until after agent_settled.
+			// A run promoted by a queue push was already active in Pi.
 			enforce(!runActive, "Pi started a run while one was active");
-			enforce(echoId.length == 0 && echoes[$ - 1] is submission,
+			enforce(echoId.length == 0 && echoes.length > 0 && echoes[$ - 1] is submission,
 				"Pi started a prompt while echoing another submission");
 			enforce(!echoes[][0 .. $ - 1].any!(s => !s.accepted || !s.steering),
 				"Pi started a run with an outstanding non-steering echo");
@@ -762,7 +821,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			enforce(pendingCorrection is null, "A Pi correction is already outstanding");
 			auto result = new Promise!void;
 			pendingCorrection = result;
-			writeRpc(Prompt(message: "/" ~ correction ~ " " ~ text), (record, failure) {
+			writeRpc(Prompt(message: "/" ~ correction ~ " " ~ text), (record, failure, raw) {
 				auto error = correctionError;
 				pendingCorrection = null;
 				correctionError = null;
@@ -785,12 +844,90 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
+	private void requestHistoryCheck(string raw)
+	{
+		if (phase != Phase.running)
+			return;
+		++checksPending;
+		historyCheck = historyCheck.then(() {
+			auto done = new Promise!void;
+			Record entries, state;
+			Exception entriesFailure, stateFailure;
+			int replies;
+			void finish()
+			{
+				if (++replies != 2)
+					return;
+				scope (exit)
+				{
+					const wasIdle = idle;
+					--checksPending;
+					notifyIdleChanged(wasIdle);
+					notifyInputState();
+					closeWhenIdle();
+					output.whenIdle(&sendNext);
+					done.fulfill();
+				}
+				classifyHistory(entries, entriesFailure, state, stateFailure, raw);
+			}
+			writeRpc!false(GetEntries(since: leaf), (record, failure, replyRaw) {
+				entries = record;
+				entriesFailure = failure;
+				finish();
+			});
+			writeRpc!false(GetState(), (record, failure, replyRaw) {
+				state = record;
+				stateFailure = failure;
+				finish();
+			});
+			return done;
+		});
+	}
+
+	private void classifyHistory(Record entries, Exception entriesFailure,
+		Record stateRecord, Exception stateFailure, string raw)
+	{
+		if (userSetupFailure || entries.type != RecordType.response || stateRecord.type != RecordType.response)
+			return;
+		if (stateFailure)
+		{
+			failProtocol(stateFailure.msg);
+			return;
+		}
+		SessionState state;
+		EntriesReply batch;
+		try
+		{
+			state = parseReply!SessionState(stateRecord);
+			if (!entriesFailure)
+				batch = parseReply!EntriesReply(entries);
+		}
+		catch (Exception error)
+		{
+			failProtocol(error.msg);
+			return;
+		}
+		if (state.sessionId != journalId || state.sessionFile != sessionFile)
+		{
+			failUserSetup("Pi extension replaced the session",
+				"A Pi extension replaced the session. CyDo can't follow it; resuming continues the original session.", raw);
+			return;
+		}
+		if (entriesFailure || !extendsLeaf(leaf, batch))
+		{
+			failUserSetup("Pi extension navigated the session tree",
+				"A Pi extension navigated the session tree. CyDo can't follow it; resuming continues the original session.", raw);
+			return;
+		}
+		leaf = batch.leafId;
+	}
+
 	private void receive(string raw)
 	{
 		const wasIdle = idle;
 		scope (exit) notifyIdleChanged(wasIdle);
 		scope (exit) notifyInputState();
-		if (rewriteFailure)
+		if (userSetupFailure)
 		{
 			// Finish outstanding commands as failed without processing reply
 			// payloads or tracking events from a run we can no longer follow.
@@ -807,7 +944,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					{
 						auto command = *ptr;
 						pending.remove(reply.id);
-						command.complete(Record.init, rewriteFailure);
+						command.complete(Record.init, userSetupFailure, null);
 					}
 			return;
 		}
@@ -829,11 +966,16 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			enforce(ptr !is null && ptr.type == record.command, "Unmatched Pi RPC reply: " ~ raw);
 			auto command = *ptr;
 			pending.remove(record.id);
-			command.complete(record, record.success ? null : new Exception(record.error));
+			command.complete(record, record.success ? null : new Exception(record.error), raw);
 			closeWhenIdle();
 			break;
 		case RecordType.agent_start:
-			enforce(runActive, "Pi emitted agent_start without a run");
+			if (!runActive || foreignRunStarting)
+			{
+				runActive = true;
+				foreignRunStarting = false;
+				foreignOpenerPending = true;
+			}
 			emit(TurnWorkingEvent(), raw);
 			break;
 		case RecordType.agent_settled:
@@ -841,14 +983,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			enforce(echoId.length == 0, "Pi settled a run during a user echo");
 			enforce(!echoes[].any!(s => s.accepted && !s.steering),
 				"Pi settled a run without echoing its prompt");
-			runActive = false;
+			runActive = foreignRunStarting = foreignOpenerPending = false;
 			// A steer after a complete assistant stop can replay as two turns.
 			// Live output follows Pi's single settlement for the whole run.
-			historyCheck = historyCheck.then(() => request!EntriesReply(GetEntries(since: leaf)))
-				.then((batch) {
-					enforce(extendsLeaf(leaf, batch), "Pi entries no longer extend the previous leaf");
-					leaf = batch.leafId;
-				}).except((Exception error) => unknown(error.msg, raw));
+			requestHistoryCheck(raw);
 			if (producedItems)
 				emit(TurnStopEvent(model: lastAssistant.model), raw);
 			auto result = turnResult(lastAssistant, record.aborted);
@@ -876,6 +1014,16 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			{
 				enforce(runActive, "Pi started a user echo without a run");
 				enforce(echoId.length == 0, "Pi started a second user echo");
+				if (foreignOpenerPending)
+				{
+					foreignOpenerPending = false;
+					echoForeign = true;
+					echoId = randomUUID().toString();
+					foreach (event; translateMessage(record.message, echoId, raw))
+						output.publish(event);
+					producedItems = true;
+					break;
+				}
 				matchEcho(record.message, raw);
 				echoId = randomUUID().toString();
 				auto events = translateMessage(record.message, echoId, raw);
@@ -888,6 +1036,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				output.publishEcho(echoes[0].barrier, events[0]);
 				producedItems = true;
 			}
+			else if (record.message.role == "custom")
+				foreignOpenerPending = false;
 			break;
 		case RecordType.message_update:
 			enforce(runActive, "Pi updated an assistant message without a run");
@@ -899,8 +1049,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			if (record.message.role == "user")
 			{
 				enforce(echoId.length > 0, "Pi ended a user echo without starting it");
-				matchEcho(record.message, raw);
-				echoes.popFront();
+				if (echoForeign)
+					echoForeign = false;
+				else
+				{
+					matchEcho(record.message, raw);
+					echoes.popFront();
+				}
 				echoId = null;
 				confirmFirstJournal();
 				break;
@@ -912,6 +1067,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 						if (auto tool = cast(int) index in streamedTools)
 							identifyTool(*tool, block, raw);
 				lastAssistant = record.message;
+				confirmFirstJournal();
 			}
 			auto events = translateMessage(record.message,
 				record.message.role == "assistant" ? assistantId : randomUUID().toString(), raw);
@@ -930,7 +1086,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 						"Pi omitted a streamed tool call from message_end: " ~ tool.id);
 			break;
 		case RecordType.queue_update:
+			const pushed = inFlight !is null && inFlight.queuePushReported;
 			updateReportedQueue(record.steering, record.followUp, raw);
+			// Pi queues only into an active run, including before agent_start.
+			if (!runActive && !pushed && inFlight !is null && inFlight.queuePushReported)
+				runActive = foreignRunStarting = true;
 			break;
 		case RecordType.extension_ui_request:
 			receiveDialog(parsed.extensionUiRequest, raw);
@@ -948,13 +1108,19 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			if (pendingCorrection !is null && correctionError is null
 				&& record.event == "command" && record.extensionPath == "command:" ~ correction)
 				correctionError = new Exception("Pi correction failed: " ~ record.error);
-			unknown("Pi extension error: " ~ record.error, raw);
+			warn("Pi extension error", record.extensionPath ~ " (" ~ record.event ~ "): " ~ record.error, raw);
 			break;
 		case RecordType.compaction_start:
 			if (record.reason == "manual")
 			{
 				auto operation = manualCompaction;
-				assert(operation !is null && !operation.started);
+				if (operation is null || operation.started)
+				{
+					enforce(!foreignCompaction && (operation is null || operation.ended),
+						"Pi started overlapping compactions");
+					foreignCompaction = true;
+					break;
+				}
 				operation.started = true;
 				operation.acceptance.fulfill();
 				output.commit(operation.barrier);
@@ -964,14 +1130,28 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			}
 			break;
 		case RecordType.compaction_end:
+			ManualCompaction operation;
+			const endedForeign = record.reason == "manual" && foreignCompaction;
 			if (record.reason == "manual")
 			{
-				assert(manualCompaction !is null && manualCompaction.started && !manualCompaction.ended);
-				manualCompaction.ended = true;
-				manualCompaction.aborted = record.aborted;
+				if (endedForeign)
+					foreignCompaction = false;
+				else
+				{
+					operation = manualCompaction;
+					enforce(operation !is null && operation.started && !operation.ended,
+						"Pi ended a compaction it did not start");
+					operation.ended = true;
+					operation.aborted = record.aborted;
+				}
 			}
-			if (!record.aborted && record.result)
-				publishCompaction(record.result, raw, record.reason == "manual" ? manualCompaction : null);
+			if (!record.aborted && record.result && phase == Phase.running)
+				publishCompaction(record.result, raw, operation);
+			if (endedForeign)
+			{
+				closeWhenIdle();
+				output.whenIdle(&sendNext);
+			}
 			break;
 		case RecordType.agent_end, RecordType.turn_start, RecordType.turn_end,
 			RecordType.tool_execution_start, RecordType.tool_execution_update,
@@ -993,8 +1173,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	@property bool idle()
 	{
-		return phase == Phase.running && !ending.begun && canWrite()
-			&& !runActive && manualCompaction is null && !switchingModel && inFlight is null
+		return phase == Phase.running && !ending.begun && canWrite() && !checksPending
+			&& !runActive && !foreignCompaction && manualCompaction is null && !switchingModel && inFlight is null
 			&& abort == AbortState.none && clearing == QueueClear.none && !queued.length
 			&& !echoes[].any!(s => s.accepted && s.steering);
 	}
@@ -1008,6 +1188,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	/// Reserve the session through the native reply and journal boundary.
 	Promise!void compact(string instructions)
 	{
+		if (checksPending)
+			return historyCheck.then(() => compact(instructions));
 		enforce(idle, "Pi compact requires a live, idle session");
 		auto operation = manualCompaction = new ManualCompaction;
 		operation.acceptance = new Promise!void;
@@ -1015,10 +1197,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		output.hold(operation.barrier);
 		notifyIdleChanged(true);
 		notifyInputState();
-		writeRpc(Compact(customInstructions: instructions.length ? instructions : null), (record, failure) {
+		writeRpc(Compact(customInstructions: instructions.length ? instructions : null), (record, failure, raw) {
 			if (!operation.started)
 			{
-				assert(failure !is null);
+				enforce(failure !is null, "Pi replied to a compaction it did not start");
 				finishCompaction(failure);
 				return;
 			}
@@ -1083,7 +1265,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		// dispatched. Advance this cursor only through a published compaction.
 		historyCheck = historyCheck.then(() => request!EntriesReply(GetEntries(since: compactionsThrough)))
 			.then((batch) {
-				if (rewriteFailure)
+				if (userSetupFailure)
 					return;
 				enforce(extendsLeaf(compactionsThrough, batch), "Pi entries no longer extend the compaction cursor");
 				auto matches = batch.entries.find!(entry => entry.type == "compaction"
@@ -1103,7 +1285,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private void updateReportedQueue(string[] steering, string[] followUp, string raw)
 	{
 		enum mismatch = "Pi queue snapshot does not follow from CyDo's submissions";
-		enforce(!followUp.length, "Pi reported a follow-up queue without a submission");
+		enum subject = "Pi extension queued a message CyDo can't follow";
+		enum body = "A Pi extension queued a user message during a run using sendUserMessage. CyDo can't follow extension-queued user messages; see docs/PI.md.";
+		if (followUp.length)
+			throw new PiUserSetupFailure(subject, body, raw);
 		if (clearing != QueueClear.none)
 		{
 			enforce(clearing == QueueClear.requested && !steering.length, mismatch);
@@ -1121,7 +1306,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			return;
 		}
 
-		enforce(steering.length + 1 == reported.length, mismatch);
+		if (steering.length + 1 != reported.length)
+			throw new PiUserSetupFailure(subject, body, raw);
 		size_t difference;
 		while (difference < steering.length && steering[difference] == reported[difference])
 			++difference;
@@ -1360,12 +1546,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	private void emit(T)(T event, string raw = null)
 	{
-		if (!rewriteFailure)
+		if (!userSetupFailure)
 			output.publish(TranslatedEvent(toJson(event), raw));
 	}
 	private void unknown(string message, string raw)
 	{
-		if (!rewriteFailure)
+		if (!userSetupFailure)
 			output.publish(TranslatedEvent(makeUnrecognizedEvent(message), raw));
 	}
 	private void warn(string subject, string body, string raw = null)
@@ -1373,12 +1559,22 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		emit(AgentNoticeEvent(severity: TaskDiagnosticSeverity.warning, subject: subject,
 			body: markdownLiteral(body)), raw);
 	}
-	private void failUserSetup(PiMessageRewritten failure)
+	private void failUserSetup(string subject, string body, string raw)
 	{
-		rewriteFailure = failure;
+		failUserSetup(new PiUserSetupFailure(subject, body, raw));
+	}
+
+	private void failUserSetup(PiUserSetupFailure failure)
+	{
+		userSetupFailure = failure;
 		output.publish(TranslatedEvent(toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
-			subject: "Pi rewrote a CyDo message", body: failure.msg)), failure.raw));
-		if (unregisteredJournalPath.length)
+			subject: failure.subject, body: failure.msg)), failure.raw));
+		if (phase == Phase.starting)
+		{
+			phase = Phase.retired;
+			startupError = failure.msg;
+		}
+		if (sessionFile.length && unregisteredJournalPath.length)
 			journalRegistrationPending = true;
 		loseSession(failure.msg);
 	}
@@ -1430,7 +1626,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	}
 	private bool canWrite()
 	{
-		return !rewriteFailure && !connection.inputClosed() && !connection.exited();
+		return !userSetupFailure && !connection.inputClosed() && !connection.exited();
 	}
 
 	private void requestAbort()
@@ -1454,7 +1650,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		const wasIdle = idle;
 		abort = AbortState.sent;
 		notifyIdleChanged(wasIdle);
-		writeRpc(Abort(), (record, failure) {
+		writeRpc(Abort(), (record, failure, raw) {
 			scope (exit) notifyInputState();
 			abort = AbortState.none;
 			if (failure)
@@ -1518,13 +1714,16 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private bool canFinish()
 	{
 		return phase == Phase.running && ending.begun && ending.cause == EndingCause.requested && !inputClosed()
-			&& !runActive && manualCompaction is null && !switchingModel && pending.length == 0
+			&& !runActive && !foreignCompaction && manualCompaction is null && !switchingModel && pending.length == 0
+			&& pendingCorrection is null && abort != AbortState.sent
 			&& (!finishingTurn() || (clearing == QueueClear.none
 				&& !echoes[].any!(s => s.accepted && s.steering) && !queued[].any!(s => s.redelivery)));
 	}
 
 	Promise!void setModel(ModelChange change)
 	{
+		if (checksPending)
+			return historyCheck.then(() => setModel(change));
 		assert(!switchingModel, "A Pi model switch is already pending");
 		if (!idle)
 			return reject!void(new Exception(betweenTurnsRejection));
@@ -1699,6 +1898,7 @@ version (unittest)
 		bool exited;
 
 		private string journal;
+		private string replayLeaf;
 		this(SessionConfig config = SessionConfig.init, string journalPath = null, bool resume = false)
 		{
 			// Stream fixtures start with a journal. Journal creation tests pass a new path.
@@ -1710,7 +1910,7 @@ version (unittest)
 				() => "Agent scope unavailable", (bool) { assert(0, "Test session has no freezer"); }, () {},
 				(void delegate() callback) { if (callback !is null) callback(); }),
 				config, resume ? "session" : "", dirName(journal), resume ? journal : "", "cydo-correct-nonce",
-				["read", "bash"], () { ++versionProbes; return resolve(piTestedVersion); }, (id, path) {});
+				() { ++versionProbes; return resolve(piTestedVersion); }, (id, path) {});
 			session.onOutput = (event) { events ~= event; };
 		}
 
@@ -1786,9 +1986,29 @@ version (unittest)
 			event(`{"type":"agent_settled","aborted":` ~ toJson(aborted) ~ "}");
 		}
 
-		void verifyHistory()
+		string defaultStateJson(string thinkingLevel = "off", string modelId = "fixture")
 		{
-			reply("get_entries", emptyEntries);
+			return `{"model":{"provider":"anthropic","id":` ~ toJson(modelId) ~ `},"thinkingLevel":`
+				~ toJson(thinkingLevel)
+				~ `,"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
+				~ `"sessionFile":` ~ toJson(journal) ~ `,"sessionId":"session"}`;
+		}
+
+		void verifyWith(const(char)[] entriesData, const(char)[] stateData,
+			string entriesError = null, string stateError = null)
+		{
+			auto all = commands();
+			assert(all.length >= 2);
+			auto entriesCmd = all[$ - 2];
+			auto stateCmd = all[$ - 1];
+			assert(entriesCmd.type == "get_entries" && stateCmd.type == "get_state");
+			replyTo(entriesCmd, entriesData, entriesError);
+			replyTo(stateCmd, stateData, stateError);
+		}
+
+		void verifyHistory(const(char)[] entries = emptyEntries, string thinkingLevel = "off", string modelId = "fixture")
+		{
+			verifyWith(entries, defaultStateJson(thinkingLevel, modelId));
 		}
 
 		Promise!AgentSubmissionReceipt submitCapturePrompt(Prompt prompt)
@@ -1823,13 +2043,44 @@ version (unittest)
 					receipt.ignoreResult();
 			size_t checkedWrites = writes.length;
 			string[] automaticWrites;
+			void answerUnrecordedQueries()
+			{
+				for (size_t i; i < automaticWrites.length;)
+				{
+					auto cmd = jsonParse!Input(automaticWrites[i]);
+					if (cmd.type == "get_entries" || cmd.type == "get_state")
+					{
+						automaticWrites = automaticWrites[0 .. i] ~ automaticWrites[i + 1 .. $];
+						replyTo(cmd, cmd.type == "get_entries"
+							? `{"entries":[],"leafId":` ~ (replayLeaf.length ? toJson(replayLeaf) : "null") ~ "}"
+							: defaultStateJson());
+						automaticWrites ~= writes[checkedWrites .. $];
+						checkedWrites = writes.length;
+					}
+					else
+						++i;
+				}
+			}
 			foreach (line; jsonlRows(capture))
 			{
 				if (beforeLine)
 					beforeLine(line);
 				switch (jsonParse!WireType(line).type)
 				{
+				case "get_entries", "get_state":
+					auto captured = jsonParse!Input(line);
+					foreach (i, pending; automaticWrites)
+					{
+						auto cmd = jsonParse!Input(pending);
+						if (cmd.type != captured.type)
+							continue;
+						commands[captured.id] = cmd;
+						automaticWrites = automaticWrites[0 .. i] ~ automaticWrites[i + 1 .. $];
+						break;
+					}
+					break;
 				case "prompt":
+					answerUnrecordedQueries();
 					auto prompt = jsonParse!Prompt(line);
 					if (auto originalId = prompt.id in redrivenIds)
 					{
@@ -1855,6 +2106,7 @@ version (unittest)
 					}
 					break;
 				case "abort":
+					answerUnrecordedQueries();
 					assert(automaticWrites.length == 0, line);
 					auto before = writes.length;
 					session.interrupt();
@@ -1863,6 +2115,7 @@ version (unittest)
 					++checkedWrites;
 					break;
 				case "clear_queue":
+					answerUnrecordedQueries();
 					assert(automaticWrites.length == 1, line);
 					auto cmd = jsonParse!Input(automaticWrites[0]);
 					assert(cmd.type == "clear_queue", line);
@@ -1870,27 +2123,45 @@ version (unittest)
 					automaticWrites = null;
 					break;
 				case "response":
-					assert(automaticWrites.length == 0, line);
 					auto reply = classify(line).record;
-					auto cmd = commands[reply.id];
-					assert(cmd.type == reply.command);
-					replyTo(cmd, reply.data ? reply.data.json : null, reply.success ? null : reply.error);
+					auto cmd = reply.id in commands;
+					if (reply.command == "get_entries" || reply.command == "get_state")
+					{
+						// Some recorder probes have no equivalent CyDo write.
+						if (cmd is null)
+							break;
+						if (reply.success && reply.command == "get_entries")
+						{
+							import std.json : JSONType, JSONValue, parseJSON;
+							auto data = parseJSON(reply.data.json);
+							auto since = jsonParse!GetEntries(writes.find!(wire => jsonParse!Input(wire).id == cmd.id)[0]).since;
+							auto rows = data["entries"].array;
+							auto prefix = rows.countUntil!(entry => entry["id"].str == since);
+							if (prefix >= 0)
+								data["entries"] = JSONValue(rows[prefix + 1 .. $]);
+							replayLeaf = data["leafId"].type == JSONType.null_ ? null : data["leafId"].str;
+							replyTo(*cmd, data.toString());
+						}
+						else if (reply.success)
+							replyTo(*cmd, defaultStateJson());
+						else
+							replyTo(*cmd, error: reply.error);
+					}
+					else
+					{
+						assert(cmd !is null && cmd.type == reply.command, line);
+						replyTo(*cmd, reply.data ? reply.data.json : null, reply.success ? null : reply.error);
+					}
 					commands.remove(reply.id);
 					break;
 				default:
 					event(line);
 					break;
 				}
-				while (checkedWrites < writes.length)
-				{
-					auto write = writes[checkedWrites++];
-					auto cmd = jsonParse!Input(write);
-					if (cmd.type == "get_entries")
-						replyTo(cmd, emptyEntries);
-					else
-						automaticWrites ~= write;
-				}
+				automaticWrites ~= writes[checkedWrites .. $];
+				checkedWrites = writes.length;
 			}
+			answerUnrecordedQueries();
 			assert(commands.length == 0 && automaticWrites.length == 0);
 			return receipts;
 		}
@@ -1921,10 +2192,7 @@ version (unittest)
 
 		void state(string thinkingLevel = "off", string modelId = "fixture")
 		{
-			reply("get_state", `{"model":{"provider":"anthropic","id":` ~ toJson(modelId) ~ `},"thinkingLevel":`
-				~ toJson(thinkingLevel)
-				~ `,"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
-				~ `"sessionFile":` ~ toJson(journal) ~ `,"sessionId":"session"}`);
+			reply("get_state", defaultStateJson(thinkingLevel, modelId));
 		}
 
 		void finishStartup(string entries = `{"entries":[],"leafId":null}`)
@@ -2050,9 +2318,10 @@ version (unittest)
 		test.session.onInputStateChanged = () { changes ~= test.session.inputState; };
 		test.settle(false);
 		assert(settled && test.session.inputState == InputState.busy);
+		assert(test.commands.count!(cmd => cmd.type == "clear_queue") == 0);
+		test.verifyHistory();
 		auto clear = test.commands.find!(cmd => cmd.type == "clear_queue");
 		assert(clear.length != 0);
-		test.verifyHistory();
 		test.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
 		test.replyTo(clear[0], `{"steering":["retained"],"followUp":[]}`);
 		assert(test.command.type == "prompt" && test.command.message == "retained");
@@ -2407,7 +2676,7 @@ version (unittest)
 				receiveWithLineHandler(test, queueUpdate);
 			receiveWithLineHandler(test, opener[echo]);
 			assert(rejected is null);
-			auto rewrite = test.session.rewriteFailure;
+			auto rewrite = test.session.userSetupFailure;
 			assert(rewrite !is null && rewrite.raw == opener[echo]);
 			if (ordering == "push after echo")
 				receiveWithLineHandler(test, queueUpdate);
@@ -2461,7 +2730,7 @@ version (unittest)
 		enum capturedRemoval = `{"type":"queue_update","steering":["B"],"followUp":[]}`;
 		auto twoRemoved = capturedRemoval.replace(`["B"]`, "[]");
 		receiveWithLineHandler(queue, twoRemoved);
-		assert(queue.countEvents("agent/unrecognized") == 1 && queue.countEvents("cydo/task_diagnostic") == 0);
+		assert(queue.countEvents("agent/unrecognized") == 0 && queue.countEvents("cydo/task_diagnostic") == 1);
 	}
 
 	@("Pi rejects each noncanonical image outcome without rejecting its unmodified capture")
@@ -2634,23 +2903,25 @@ version (unittest)
 	@("Pi rejects queue snapshots outside the reporting-list transitions")
 	unittest
 	{
+		enum foreignQueue = "A Pi extension queued a user message during a run using sendUserMessage. CyDo can't follow extension-queued user messages; see docs/PI.md.";
 		auto test = new FakePi;
 		test.finishStartup();
 		test.start("run");
 		test.send("A").ignoreResult();
 		expectPiViolation(test, `{"type":"queue_update","steering":["B","C"],"followUp":[]}`,
-			"Pi queue snapshot does not follow from CyDo's submissions");
+			foreignQueue);
 		expectPiViolation(test, `{"type":"queue_update","steering":["A"],"followUp":["B"]}`,
-			"Pi reported a follow-up queue without a submission");
+			foreignQueue);
 		test.event(`{"type":"queue_update","steering":["A"],"followUp":[]}`);
 		test.reply("prompt", steered);
 		test.send("C").ignoreResult();
 		test.event(`{"type":"queue_update","steering":["A","C"],"followUp":[]}`);
 		test.reply("prompt", steered);
 
-		foreach (snapshot; [`["C","A"]`, `["A","C"]`, `["B"]`])
-			expectPiViolation(test, `{"type":"queue_update","steering":` ~ snapshot ~ `,"followUp":[]}`,
-				"Pi queue snapshot does not follow from CyDo's submissions");
+		foreach (snapshot; [`["C","A"]`, `["A","C"]`])
+			expectPiViolation(test, `{"type":"queue_update","steering":` ~ snapshot ~ `,"followUp":[]}`, foreignQueue);
+		expectPiViolation(test, `{"type":"queue_update","steering":["B"],"followUp":[]}`,
+			"Pi queue snapshot does not follow from CyDo's submissions");
 
 		// Reports remove by text independently of which submission is
 		// delivered next. Even successive valid removals carry no echo ID.
@@ -2728,7 +2999,7 @@ version (unittest)
 			assert(!test.closed && test.writes.length == 1);
 			test.state();
 			assert(!test.closed && test.command.type == "get_entries");
-			test.verifyHistory();
+			test.reply("get_entries", emptyEntries);
 			assert(!test.closed && test.command.type == "get_state");
 			test.state();
 			assert(initializedWhileOpen && !nativeId.length && test.countEvents("session/init") == 1);
@@ -2758,7 +3029,7 @@ version (unittest)
 			assert(test.command.type == "get_entries" && !registered.length);
 			if (scenario == "missing")
 			{
-				auto error = collectException(test.verifyHistory());
+				auto error = collectException(test.reply("get_entries", emptyEntries));
 				assert(error !is null && error.msg == "Pi did not create its journal: " ~ journal);
 				assert(!registered.length);
 			}
@@ -2878,8 +3149,8 @@ version (unittest)
 		assert(!test.closed);
 		test.event(`{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}`);
 		test.event(`{"type":"agent_settled","aborted":false}`);
-		assert(test.command.type == "get_entries" && !test.closed);
-		test.reply("get_entries", `{"entries":[],"leafId":null}`);
+		assert(test.command.type == "get_state" && !test.closed);
+		test.verifyHistory();
 		assert(test.closed);
 	}
 
@@ -3200,7 +3471,7 @@ version (unittest)
 		auto abort = test.command;
 		test.event("{\"type\":\"agent_settled\",\"aborted\":true}");
 		assert(test.countEvents("turn/result") == 1);
-		test.reply("get_entries", "{\"entries\":[],\"leafId\":null}");
+		test.verifyHistory();
 		assert(!test.closed);
 		test.replyTo(abort);
 		assert(test.closed && test.countEvents("turn/result") == 1);
@@ -3208,7 +3479,7 @@ version (unittest)
 		assert(test.terminations == 1);
 	}
 
-	@("Pi rejects failed and handled normal prompts and accepts handled corrections")
+	@("Pi rejects failed normal prompts and accepts handled prompts and corrections")
 	unittest
 	{
 		auto test = new FakePi;
@@ -3235,12 +3506,13 @@ version (unittest)
 		test.reply("prompt", `{"disposition":"started"}`);
 		assert(!corrected && failure == "Pi did not handle the CyDo correction");
 
-		test.session.sendMessage([ContentBlock("text", "not a correction")])
-			.except((Exception error) { failure = error.msg; }).ignoreResult();
-		drainNextTicks();
-		assertThrown!Exception(test.reply("prompt", "{\"disposition\":\"handled\"}"));
-		drainNextTicks();
-		assert(failure == "Pi handled a normal prompt as an extension command");
+		bool accepted;
+		test.send("an extension input").then((AgentSubmissionReceipt receipt) {
+			accepted = receipt == AgentSubmissionReceipt.appServerAccepted;
+		}).ignoreResult();
+		test.reply("prompt", handled);
+		assert(accepted && test.countUserEchoes() == 1 && test.countEvents("turn/result") == 1);
+		test.verifyHistory();
 	}
 
 	@("Pi redrives a steer whose queued receipt follows normal settlement")
@@ -3299,7 +3571,8 @@ version (unittest)
 	{
 		FakePi.Input abort;
 		auto test = stoppedWithRetainedSteers(abort);
-		expectPiViolation(test, queueCleared, "Pi queue snapshot does not follow from CyDo's submissions");
+		expectPiViolation(test, queueCleared,
+			"A Pi extension queued a user message during a run using sendUserMessage. CyDo can't follow extension-queued user messages; see docs/PI.md.");
 	}
 
 	@("Pi rejects clear replies with the wrong steering snapshot or follow-ups")
@@ -3396,7 +3669,6 @@ version (unittest)
 		import std.exception : collectException;
 		auto test = new FakePi;
 		test.finishStartup();
-		expectPiViolation(test, agentStart, "Pi emitted agent_start without a run");
 		expectPiViolation(test, abortedSettlement, "Pi settled without an active run");
 		enum assistantEnd = `{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}`;
 		expectPiViolation(test, assistantEnd, "Pi ended an assistant or tool result message without a run");
@@ -3506,11 +3778,11 @@ version (unittest)
 			assert(test.writes.length == written + 1);
 			test.settle();
 			test.verifyHistory();
-			assert(test.writes.length == written + 2);
+			assert(test.writes.length == written + 3);
 			test.replyTo(abort);
 			if (failure is null)
 			{
-				assert(test.writes.length == written + 3 && test.command.type == "clear_queue");
+				assert(test.writes.length == written + 4 && test.command.type == "clear_queue");
 				test.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
 				test.reply("clear_queue", `{"steering":["b"],"followUp":[]}`);
 				assert(test.command.type == "prompt" && test.command.message == "b");
@@ -3546,11 +3818,11 @@ version (unittest)
 			assert(test.writes.length == written);
 			test.settle(false);
 			test.verifyHistory();
-			assert(test.writes.length == written + 1);
+			assert(test.writes.length == written + 2);
 			auto result = test.events.filter!(e => translatedEventHead(e.translated).type == "turn/result").array;
 			assert(result.length == 1 && jsonParse!TurnResultEvent(result[0].translated).end_reason == TurnEndReason.completed);
 			test.replyTo(abort, error: failure);
-			assert(test.writes.length == written + 2 && test.command.message == "b");
+			assert(test.writes.length == written + 3 && test.command.message == "b");
 			auto notices = test.events.filter!(e => translatedEventHead(e.translated).type == "agent/notice").array;
 			assert(notices.length == (failure is null ? 0 : 1));
 			if (failure)
@@ -3777,7 +4049,7 @@ version (unittest)
 		auto guard = HangGuard("Pi exit after startup input loss", { child.kill(); });
 		scope (exit) guard.cancel();
 		auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
-			["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {});
+			() => resolve(piTestedVersion), (id, path) {}, {});
 		InputState[] changes;
 		bool ending, exited;
 		session.onEnding = (EndingCause, string) { ending = true; };
@@ -3830,14 +4102,14 @@ printf '{"type":"response","id":"3","command":"get_state","success":true,"data":
 IFS= read -r command
 printf '%s\n' 'prompt received' >&2
 while ! test -f "$1"; do sleep 0.01; done
-printf '%s\n' '{"type":"agent_start"}'
+printf '%s\n' '{"type":"agent_settled","aborted":true}'
 if IFS= read -r command; then exit 1; fi
 printf '%s\n' 'stdin closed' >&2
 printf '%s\n' '{"type":"response","id":"4","command":"prompt","success":true,"data":{"disposition":"started"}}'
 PEER", "pi-peer", gate, state]);
 		auto guard = HangGuard("Pi malformed process record", () { child.kill(); });
 		auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
-			["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {});
+			() => resolve(piTestedVersion), (id, path) {}, {});
 		bool accepted, peerSawEOF;
 		string[] diagnostics;
 		session.onOutput = (event) {
@@ -3870,7 +4142,7 @@ PEER", "pi-peer", gate, state]);
 		session.onExit = (status) { exitStatus = status; guard.cancel(); };
 		socketManager.loop();
 		guard.assertNotFired();
-		assert(diagnostics == [makeUnrecognizedEvent("Pi emitted agent_start without a run")], diagnostics.join("\n"));
+		assert(diagnostics == [makeUnrecognizedEvent("Pi settled without an active run")], diagnostics.join("\n"));
 		assert(exitStatus == 0 && peerSawEOF && accepted);
 		assert(session.serial == 4 && session.abort == PiSession.AbortState.none);
 	}
@@ -4390,7 +4662,7 @@ PEER", "pi-peer", gate, state]);
 		configured.reply("get_state", stateData(records[0]));
 		configured.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"fixture"}]}`);
 		configured.reply("set_model", `{"provider":"anthropic","id":"fixture"}`);
-		configured.verifyHistory();
+		configured.reply("get_entries", emptyEntries);
 		configured.state();
 		assert(!configured.closed && configured.session.startupFailure.length == 0);
 		assert(configured.countEvents("session/init") == 1);
@@ -4516,7 +4788,7 @@ PEER", "pi-peer", gate, state]);
 			test.state();
 			assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
 			test.reply("set_thinking_level");
-			test.verifyHistory();
+			test.reply("get_entries", emptyEntries);
 			test.state("low");
 			assert(test.countEvents("session/init") == 1);
 
@@ -4637,7 +4909,7 @@ PEER", "pi-owner", state, ownerGate, finishTurn ? "finish" : "pending"]);
 		}
 
 		session = new PiSession(owner, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
-			["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {
+			() => resolve(piTestedVersion), (id, path) {}, {
 				assert(owner.exited && probe.exited);
 				++cleanups;
 			}, {
@@ -4783,6 +5055,1127 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 
 	@("Pi shutdown sends TERM to the owner and closes the defaults probe through EOF")
 	unittest { checkDefaultsProbeExit(ProbeExitScenario.shutdown); }
+
+	private ItemStartedEvent[] allUsers(FakePi test)
+	{
+		return test.events
+			.filter!(event => translatedEventHead(event.translated).item_type == "user_message"
+				&& translatedEventHead(event.translated).type == "item/started")
+			.map!(event => jsonParse!ItemStartedEvent(event.translated)).array;
+	}
+
+	@("Pi handles foreign runs from /kick and /custom without diagnostics")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		// 1. rpc-foreign-run-handled (/kick): handled while idle, then foreign user turn.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			bool accepted;
+			string[] lines = jsonlRows(import("pi/rpc-foreign-run-handled.ndjson")).array;
+			auto prompt = jsonParse!Prompt(lines[0]);
+			test.submitCapturePrompt(prompt).then((r) {
+				accepted = r == AgentSubmissionReceipt.appServerAccepted;
+			}).ignoreResult();
+			auto promptCmd = test.command();
+			auto resp = classify(lines[1]).record;
+			auto handledLine = FakePi.replyLine(promptCmd, resp.data.json);
+			test.event(handledLine);
+			assert(accepted);
+			assert(test.countEvents("turn/result") == 1);
+			// Post-handled identity check
+			assert(test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			assert(test.events.any!(event => event.raw == handledLine
+				&& translatedEventHead(event.translated).item_type == "user_message"));
+			// Foreign run follows
+			foreach (line; lines[2 .. $])
+				test.event(line);
+			// The check following settlement is serialized behind the handled check.
+			test.verifyHistory();
+			test.verifyHistory();
+			assert(test.events.any!(event => translatedEventHead(event.translated).item_type == "text"));
+			assert(test.countEvents("agent/unrecognized") == 0);
+			assert(test.countEvents("cydo/task_diagnostic") == 0);
+			assert(test.countEvents("turn/working") == 1);
+			assert(test.countEvents("turn/result") == 2);
+			auto users = allUsers(test);
+			assert(users.length == 2);
+			assert(users[0].text == "/kick" && users[0].correlation_id == "capture-1");
+			assert(users[1].text == "from extension" && users[1].correlation_id.length == 0);
+		}
+
+		// 2. rpc-foreign-custom (/custom): foreign run opens with a custom message and completes.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			string[] lines = jsonlRows(import("pi/rpc-foreign-custom.ndjson")).array;
+			auto prompt = jsonParse!Prompt(lines[0]);
+			test.submitCapturePrompt(prompt).ignoreResult();
+			auto promptCmd = test.command();
+			auto resp = classify(lines[1]).record;
+			test.replyTo(promptCmd, resp.data.json);
+			test.verifyHistory();
+			foreach (line; lines[2 .. $])
+				test.event(line);
+			test.verifyHistory();
+			assert(test.countEvents("agent/unrecognized") == 0);
+			assert(test.countEvents("cydo/task_diagnostic") == 0);
+			assert(test.countEvents("turn/working") == 1);
+			assert(test.countEvents("turn/result") == 2);
+		}
+	}
+
+	@("Pi handles extension commands idle and busy, and awaited foreign runs before handled")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		// 1. rpc-handled-command: idle emits row + turn/result; busy emits row only until settlement.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			FakePi.Input[string] cmds;
+			size_t resultsAfterIdleHandled, resultsAfterBusyHandled;
+			foreach (line; jsonlRows(import("pi/rpc-handled-command.ndjson")))
+			{
+				auto type = jsonParse!TypeProbe(line).type;
+				if (type == "prompt")
+				{
+					auto prompt = jsonParse!Prompt(line);
+					test.submitCapturePrompt(prompt).ignoreResult();
+					cmds[prompt.id] = test.command();
+				}
+				else if (type == "get_state" || type == "get_entries")
+					continue;
+				else if (type == "response")
+				{
+					auto r = classify(line).record;
+					if (r.command == "get_state" || r.command == "get_entries")
+						continue;
+					test.replyTo(cmds[r.id], r.data.json);
+					if (r.command == "prompt" && jsonParse!PromptReply(r.data.json).disposition == "handled")
+						test.verifyHistory();
+					if (r.id == "1")
+						resultsAfterIdleHandled = test.countEvents("turn/result");
+					if (r.id == "5")
+						resultsAfterBusyHandled = test.countEvents("turn/result");
+				}
+				else
+				{
+					test.event(line);
+					if (type == "agent_settled")
+						test.verifyHistory();
+				}
+			}
+			auto users = allUsers(test);
+			assert(users.length == 3 && users[0].text == "/ping idle" && users[0].correlation_id == "capture-1");
+			assert(users[2].text == "/ping busy" && users[2].correlation_id == "capture-5");
+			assert(resultsAfterIdleHandled == 1);
+			assert(resultsAfterBusyHandled == 1, "Busy handled command must not emit turn/result");
+			assert(test.countEvents("turn/result") == 2, "Run settlement emits the second turn/result");
+			assert(test.countEvents("agent/unrecognized") == 0);
+		}
+
+		// 2. rpc-handled-awaited-run: foreign run starts before handled and settles after it.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			FakePi.Input promptCmd;
+			size_t resultsAfterHandled;
+			foreach (line; jsonlRows(import("pi/rpc-handled-awaited-run.ndjson")))
+			{
+				auto type = jsonParse!TypeProbe(line).type;
+				if (type == "prompt")
+				{
+					test.submitCapturePrompt(jsonParse!Prompt(line)).ignoreResult();
+					promptCmd = test.command();
+				}
+				else if (type == "get_state" || type == "get_entries")
+					continue;
+				else if (type == "response")
+				{
+					auto r = classify(line).record;
+					if (r.command == "prompt")
+					{
+						test.replyTo(promptCmd, r.data.json);
+						resultsAfterHandled = test.countEvents("turn/result");
+						test.verifyHistory();
+					}
+				}
+				else
+				{
+					test.event(line);
+					if (type == "agent_settled")
+						test.verifyHistory();
+				}
+			}
+			auto users = allUsers(test);
+			assert(users.length == 2 && !users[0].correlation_id.length);
+			assert(users[1].text == "/awaited" && users[1].correlation_id == "capture-1");
+			assert(resultsAfterHandled == 0, "Foreign run was active when handled arrived");
+			assert(test.countEvents("turn/result") == 1);
+			assert(test.countEvents("agent/unrecognized") == 0);
+			assert(test.countEvents("cydo/task_diagnostic") == 0);
+		}
+	}
+
+	@("Pi renders display:true custom messages as labelled meta rows live and on replay")
+	unittest
+	{
+		import cydo.agent.drivers.pi.translate : createHistoryReplay;
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		// Live path on rpc-custom-display.ndjson
+		auto test = new FakePi;
+		test.finishStartup();
+		foreach (receipt; test.replay(import("pi/rpc-custom-display.ndjson")))
+			receipt.ignoreResult();
+		assert(test.countEvents("agent/unrecognized") == 0);
+		auto liveUsers = allUsers(test);
+		auto liveMeta = liveUsers.filter!(u => u.is_meta).array;
+		assert(liveMeta.length == 1);
+		assert(liveMeta[0].text == "Visible custom note");
+		assert(liveMeta[0].meta_kinds == ["probe_note"]);
+		assert(!liveUsers.any!(u => u.text == "Hidden custom note"));
+
+		// Replay path on rpc-custom-display.session.jsonl
+		auto replay = createHistoryReplay();
+		TranslatedEvent[] replayed;
+		int lineNo;
+		foreach (line; jsonlRows(import("pi/rpc-custom-display.session.jsonl")))
+			replayed ~= replay.translateHistoryLine(line, ++lineNo);
+		replayed ~= replay.finishHistoryReplay();
+		ItemStartedEvent[] replayMeta;
+		foreach (ev; replayed)
+		{
+			auto head = translatedEventHead(ev.translated);
+			assert(head.type != "agent/unrecognized", ev.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+			{
+				auto item = jsonParse!ItemStartedEvent(ev.translated);
+				assert(item.text != "Hidden custom note");
+				if (item.is_meta)
+					replayMeta ~= item;
+			}
+		}
+		assert(replayMeta.length == 1);
+		assert(replayMeta[0].text == "Visible custom note");
+		assert(replayMeta[0].meta_kinds == ["probe_note"]);
+	}
+
+	@("Pi reports extension_error as a warning notice and fails fast on a foreign push inside the steer receipt window")
+	unittest
+	{
+		// 1. rpc-extension-error -> warning notice, no agent/unrecognized.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			foreach (receipt; test.replay(import("pi/rpc-extension-error.ndjson")))
+				receipt.ignoreResult();
+			assert(test.countEvents("agent/unrecognized") == 0);
+			auto notices = test.events
+				.filter!(e => translatedEventHead(e.translated).type == "agent/notice")
+				.map!(e => jsonParse!AgentNoticeEvent(e.translated))
+				.array;
+			assert(notices.length == 1);
+			assert(notices[0].severity == TaskDiagnosticSeverity.warning);
+			assert(notices[0].subject == "Pi extension error");
+			assert(notices[0].body == markdownLiteral("command:boom (command): probe extension boom"));
+		}
+
+		// 2. Mutated foreign push inside the receipt window while CyDo's steer is in flight -> rewrite failure.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.start("run");
+			Exception rejected;
+			test.send("cydo steer").except((Exception error) { rejected = error; }).ignoreResult();
+			auto steerCmd = test.command();
+			enum foreignPush = `{"type":"queue_update","steering":["extension pushed first"],"followUp":[]}`;
+			receiveWithLineHandler(test, foreignPush);
+			assertRewriteDiagnostic(test, foreignPush);
+			receiveWithLineHandler(test, FakePi.replyLine(steerCmd, steered));
+			assert(rejected !is null && rejected.msg.canFind("Pi rewrote this message"));
+			assert(test.countEvents("agent/unrecognized") == 0);
+		}
+	}
+
+	@("Pi holds waiting prompts until both handled history replies arrive")
+	unittest
+	{
+		// 1a. Handled identity check passes: waiting prompt is written only after BOTH get_entries and get_state reply.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.send("/ping").ignoreResult();
+			auto cmd1 = test.command();
+			test.send("waiting-after-handled").ignoreResult();
+			const writesBeforeHandled = test.writes.length;
+			test.replyTo(cmd1, handled);
+			assert(test.writes.length == writesBeforeHandled + 2
+				&& test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message == "waiting-after-handled"));
+			test.replyTo(test.commands[$ - 2], `{"entries":[],"leafId":null}`);
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message == "waiting-after-handled"));
+			test.state();
+			assert(test.command.type == "prompt" && test.command.message == "waiting-after-handled");
+		}
+
+		// 1b. Handled identity check fails on session replacement: waiting prompt is never written and receipt rejects.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.send("/replace").ignoreResult();
+			auto cmd1 = test.command();
+			Exception rejected;
+			test.send("must-not-start-in-replacement").except((Exception e) { rejected = e; }).ignoreResult();
+			test.replyTo(cmd1, handled);
+			assert(test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			test.verifyWith(`{"entries":[],"leafId":null}`,
+				`{"model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":"off",`
+				~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
+				~ `"sessionFile":"/tmp/other.jsonl","sessionId":"other-session"}`);
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message == "must-not-start-in-replacement"));
+			assert(rejected !is null && test.closed);
+		}
+
+		// 1c. Handled identity check fails on tree navigation: waiting prompt is never written and receipt rejects.
+		{
+			auto test = new FakePi;
+			test.finishStartup(`{"entries":[{"type":"model_change","id":"e1","parentId":null,"timestamp":"2026-12-05T00:00:00Z","provider":"anthropic","modelId":"fixture"}],"leafId":"e1"}`);
+			test.send("/rewind").ignoreResult();
+			auto cmd1 = test.command();
+			Exception rejected;
+			test.send("must-not-append-wrong-branch").except((Exception e) { rejected = e; }).ignoreResult();
+			test.replyTo(cmd1, handled);
+			assert(test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			test.verifyWith(`{"entries":[],"leafId":"other-leaf"}`, test.defaultStateJson());
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message == "must-not-append-wrong-branch"));
+			assert(rejected !is null && test.closed);
+		}
+
+	}
+
+	@("Pi registers a fresh journal created by a custom-opened turn on assistant message_end and on exit")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import cydo.foundation.text.jsonl : jsonlRows;
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto lines = jsonlRows(import("pi/rpc-custom-opener-fresh.ndjson")).array;
+		auto sessionJsonl = import("pi/rpc-custom-opener-fresh.session.jsonl");
+
+		foreach (exitBeforeConfirmation; [false, true])
+		{
+			auto scratch = TestDir("pi-custom-opener-fresh");
+			auto journalPath = buildPath(scratch.path, "custom-opener.jsonl");
+			auto test = new FakePi(SessionConfig.init, journalPath);
+			string startedId, persistedId;
+			test.session.onNativeSessionStarted = (id) { startedId = id; };
+			test.session.onNativeSessionPersisted = (id) { persistedId = id; };
+			test.finishStartup();
+			FakePi.Input prompt;
+			foreach (line; lines[2 .. $])
+			{
+				auto type = jsonParse!TypeProbe(line).type;
+				if (type == "prompt")
+				{
+					test.submitCapturePrompt(jsonParse!Prompt(line)).ignoreResult();
+					prompt = test.command();
+				}
+				else if (type == "response")
+				{
+					auto response = classify(line).record;
+					if (response.command == "prompt")
+					{
+						test.replyTo(prompt, response.data.json);
+						test.verifyHistory();
+					}
+				}
+				else if (type != "get_state" && type != "get_entries")
+				{
+					const firstAssistant = type == "message_end" && classify(line).record.message.role == "assistant";
+					if (firstAssistant)
+						write(journalPath, sessionJsonl);
+					test.event(line);
+					if (firstAssistant)
+					{
+						assert(test.command.type == "get_entries" && !persistedId.length);
+						if (exitBeforeConfirmation)
+						{
+							test.exit(137);
+							break;
+						}
+						test.reply("get_entries", emptyEntries);
+					}
+					if (type == "agent_settled")
+						test.verifyHistory();
+				}
+			}
+			assert(startedId == "session" && persistedId == "session");
+			assert(test.countEvents("agent/unrecognized") == 0);
+		}
+	}
+
+	@("Pi gates SwitchMode corrections on both history replies")
+	unittest
+	{
+		enum handled = `{"disposition":"handled"}`;
+
+		// 1a. SwitchMode correction is held during a pending handled identity check and sent after it passes.
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.send("/ok").ignoreResult();
+			test.reply("prompt", handled);
+			assert(test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			bool fulfilled;
+			test.session.correctAbortedToolCall("fix-tool").then(() { fulfilled = true; }).ignoreResult();
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message.startsWith("/cydo-correct-nonce ")));
+			test.replyTo(test.commands[$ - 2], `{"entries":[],"leafId":null}`);
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message.startsWith("/cydo-correct-nonce ")));
+			test.state();
+			assert(test.command.type == "prompt" && test.command.message == "/cydo-correct-nonce fix-tool");
+			test.reply("prompt", handled);
+			assert(fulfilled);
+		}
+
+		// 1b. SwitchMode correction is held during a pending check and dropped without writing on identity loss.
+		{
+			auto test = new FakePi;
+			test.finishStartup(`{"entries":[{"type":"model_change","id":"e1","parentId":null,"timestamp":"2026-12-05T00:00:00Z","provider":"anthropic","modelId":"fixture"}],"leafId":"e1"}`);
+			test.send("/replace").ignoreResult();
+			test.reply("prompt", handled);
+			assert(test.commands[$ - 2].type == "get_entries" && test.command.type == "get_state");
+			Exception rejected;
+			test.session.correctAbortedToolCall("must-not-write").except((Exception e) { rejected = e; }).ignoreResult();
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message.startsWith("/cydo-correct-nonce ")));
+			test.verifyWith(`{"entries":[],"leafId":null}`,
+				`{"model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":"off",`
+				~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
+				~ `"sessionFile":"/tmp/other.jsonl","sessionId":"other-session"}`);
+			assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).message.startsWith("/cydo-correct-nonce ")));
+			assert(rejected !is null && test.closed);
+		}
+
+	}
+
+	@("Pi holds manual compaction through the handled history check")
+	unittest
+	{
+		foreach (bool navigated; [false, true])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.send("/check").ignoreResult();
+			test.reply("prompt", handled);
+			auto queries = test.commands[$ - 2 .. $];
+			assert(queries[0].type == "get_entries" && queries[1].type == "get_state");
+			auto writes = test.writes.length;
+
+			bool accepted;
+			Exception rejected;
+			test.session.compact("Keep the decisions").then(() { accepted = true; })
+				.except((Exception error) { rejected = error; }).ignoreResult();
+			drainNextTicks();
+			assert(test.writes.length == writes && !accepted && rejected is null);
+			test.replyTo(queries[0], navigated ? `{"entries":[],"leafId":"other-leaf"}` : emptyEntries);
+			assert(test.writes.length == writes && !accepted && rejected is null);
+			test.replyTo(queries[1], test.defaultStateJson());
+
+			if (navigated)
+			{
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+				assert(test.writes.length == writes && !accepted && rejected !is null);
+			}
+			else
+			{
+				assert(test.writes.length == writes + 1 && test.command.type == "compact");
+				assert(jsonParse!Compact(test.writes[$ - 1]).customInstructions == "Keep the decisions");
+				assert(!accepted && rejected is null);
+				test.event(`{"type":"compaction_start","reason":"manual"}`);
+				assert(accepted && rejected is null);
+				test.exit(137);
+			}
+		}
+	}
+
+	@("Pi holds a model change through the handled history check")
+	unittest
+	{
+		foreach (bool navigated; [false, true])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.send("/check").ignoreResult();
+			test.reply("prompt", handled);
+			auto queries = test.commands[$ - 2 .. $];
+			assert(queries[0].type == "get_entries" && queries[1].type == "get_state");
+			auto writes = test.writes.length;
+
+			bool switched;
+			Exception rejected;
+			test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
+				.then(() { switched = true; }).except((Exception error) { rejected = error; }).ignoreResult();
+			drainNextTicks();
+			assert(test.writes.length == writes && !switched && rejected is null);
+			test.replyTo(queries[0], navigated ? `{"entries":[],"leafId":"other-leaf"}` : emptyEntries);
+			assert(test.writes.length == writes && !switched && rejected is null);
+			test.replyTo(queries[1], test.defaultStateJson());
+
+			if (navigated)
+			{
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+				assert(test.writes.length == writes && !switched && rejected !is null);
+			}
+			else
+			{
+				assert(test.writes.length == writes + 1);
+				test.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"replacement"}]}`);
+				assert(test.command.type == "set_model");
+				auto model = jsonParse!SetModel(test.writes[$ - 1]);
+				assert(model.provider == "anthropic" && model.modelId == "replacement");
+				test.reply("set_model", `{"provider":"anthropic","id":"replacement"}`);
+				test.reply("set_thinking_level");
+				test.state("low", "replacement");
+				assert(switched && rejected is null);
+			}
+		}
+	}
+
+	@("Pi holds a correction through a settlement check queued during the handled history check")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		enum Settlement { verified, navigated, invalid }
+		auto lines = jsonlRows(import("pi/rpc-foreign-run-handled.ndjson")).array;
+		foreach (outcome; [Settlement.verified, Settlement.navigated, Settlement.invalid])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			test.submitCapturePrompt(jsonParse!Prompt(lines[0])).ignoreResult();
+			test.reply("prompt", handled);
+			auto first = test.commands[$ - 2 .. $];
+			assert(first[0].type == "get_entries" && first[1].type == "get_state");
+			auto writes = test.writes.length;
+
+			bool corrected;
+			Exception rejected;
+			test.session.correctAbortedToolCall("fix-tool").then(() { corrected = true; })
+				.except((Exception error) { rejected = error; }).ignoreResult();
+			drainNextTicks();
+			assert(test.writes.length == writes && !corrected && rejected is null);
+			foreach (line; lines[2 .. $])
+				test.event(line);
+			assert(test.writes.length == writes && !corrected && rejected is null);
+
+			test.replyTo(first[0], emptyEntries);
+			assert(test.writes.length == writes && !corrected && rejected is null);
+			test.replyTo(first[1], test.defaultStateJson());
+			assert(test.writes.length == writes + 2 && !corrected && rejected is null);
+			auto second = test.commands[$ - 2 .. $];
+			assert(second[0].type == "get_entries" && second[1].type == "get_state");
+			test.replyTo(second[0], outcome == Settlement.navigated ? `{"entries":[],"leafId":"other-leaf"}` : emptyEntries);
+			assert(test.writes.length == writes + 2 && !corrected && rejected is null);
+
+			final switch (outcome)
+			{
+			case Settlement.verified:
+				test.replyTo(second[1], test.defaultStateJson());
+				assert(test.writes.length == writes + 3);
+				assert(test.command.type == "prompt" && test.command.message == "/cydo-correct-nonce fix-tool");
+				assert(!corrected && rejected is null);
+				test.reply("prompt", handled);
+				assert(corrected && rejected is null);
+				break;
+			case Settlement.navigated:
+				test.replyTo(second[1], test.defaultStateJson());
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+				assert(test.writes.length == writes + 2 && !corrected && rejected !is null);
+				break;
+			case Settlement.invalid:
+				test.replyTo(second[1], null, "Internal state failure");
+				assert(test.closed && test.countEvents("agent/unrecognized") == 1
+					&& test.countEvents("cydo/task_diagnostic") == 0);
+				assert(test.writes.length == writes + 2 && !corrected && rejected !is null);
+				break;
+			}
+		}
+	}
+
+	@("G1/J2: Pi registers a startup-created fresh journal and gates the first prompt until post-startup verification")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+
+		// Stock Pi startup order when session_start calls sendUserMessage (startup-order.txt):
+		// agent_start -> user/assistant message_end -> agent_end -> agent_settled arrive BEFORE initial get_state.
+		auto scratch = TestDir("pi-startup-journal");
+		auto journalPath = buildPath(scratch.path, "startup.jsonl");
+		auto testState = `{"model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":"off",`
+			~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
+			~ `"sessionFile":` ~ toJson(journalPath) ~ `,"sessionId":"startup-session"}`;
+		auto test = new FakePi(SessionConfig.init, journalPath, false);
+		string startedId, persistedId;
+		test.session.onNativeSessionStarted = (id) { startedId = id; };
+		test.session.onNativeSessionPersisted = (id) { persistedId = id; };
+
+		// Queue the first user prompt before the startup events arrive.
+		test.send("first").ignoreResult();
+
+		// Initial get_state is in flight; session_start runs a foreign turn and creates the journal file first.
+		auto initialGetState = test.command();
+		assert(initialGetState.type == "get_state");
+		test.event(`{"type":"agent_start"}`);
+		assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).type == "prompt"));
+		test.event(`{"type":"turn_start"}`);
+		test.event(`{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"from session_start"}]}}`);
+		write(journalPath, `{"type":"session","version":3,"id":"startup-session","timestamp":"2026-12-05T00:00:00Z","cwd":"/tmp"}` ~ "\n");
+		test.event(`{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"from session_start"}]}}`);
+		test.event(`{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"stop","model":"fixture"}}`);
+		test.event(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop","model":"fixture"}}`);
+		test.event(`{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop","model":"fixture"}}`);
+		test.event(`{"type":"agent_end","messages":[]}`);
+		test.settle();
+		// No verification RPC is written during Phase.starting; first prompt stays gated.
+		assert(test.writes.length == 1 && startedId.length == 0 && persistedId.length == 0);
+
+		// Startup replies arrive and validate identity.
+		test.replyTo(initialGetState, testState);
+		auto startupEntries = test.command();
+		assert(startupEntries.type == "get_entries");
+		assert(!test.writes.any!(w => jsonParse!(FakePi.Input)(w).type == "prompt"));
+		test.replyTo(startupEntries, `{"entries":[{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-05T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"from session_start"}]}}],"leafId":"m1"}`);
+		// Still not registered until final startup get_state validates identity.
+		assert(startedId.length == 0 && persistedId.length == 0);
+		test.reply("get_state", testState);
+		assert(startedId == "startup-session" && persistedId == "startup-session");
+		assert(test.command.type == "prompt" && test.command.message == "first");
+		assert(test.countEvents("agent/unrecognized") == 0);
+	}
+
+
+	@("Pi correlates the first queued prompt without clearing the foreign run's queue")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		enum note = `"message":{"role":"custom","customType":"preflight","content":"visible note before the run","display":true}`;
+		auto capture = import("pi/rpc-startup-foreign-queued.ndjson");
+		foreach (withNote; [false, true])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			string[] lines;
+			foreach (line; jsonlRows(capture))
+			{
+				if (withNote && jsonParse!TypeProbe(line).type == "agent_start")
+					lines ~= [`{"type":"message_start",` ~ note ~ "}", `{"type":"message_end",` ~ note ~ "}"];
+				lines ~= line;
+			}
+			foreach (receipt; test.replay(lines.join("\n")))
+				receipt.ignoreResult();
+			auto users = allUsers(test);
+			assert(users.length == (withNote ? 3 : 2));
+			if (withNote)
+				assert(users[0].is_meta && users[0].text == "visible note before the run");
+			assert(users[$ - 2].text == `reply with "startup-foreign"` && !users[$ - 2].correlation_id.length);
+			assert(users[$ - 1].text == `reply with "cydo-first"`
+				&& users[$ - 1].correlation_id == "capture-1" && users[$ - 1].is_steering);
+			assert(test.commands.count!(cmd => cmd.type == "clear_queue") == 0);
+			assert(test.countEvents("turn/result") == 1 && !test.closed);
+			assert(test.countEvents("agent/unrecognized") == 0 && test.countEvents("cydo/task_diagnostic") == 0);
+		}
+	}
+
+	private void assertPiSetupFailure(FakePi test, string subject, string body)
+	{
+		assert(test.closed && test.countEvents("agent/unrecognized") == 0);
+		auto diagnostics = test.events
+			.filter!(event => translatedEventHead(event.translated).type == "cydo/task_diagnostic").array;
+		assert(diagnostics.length == 1);
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(diagnostics[0].translated);
+		assert(diagnostic.severity == TaskDiagnosticSeverity.error);
+		assert(diagnostic.subject == subject && diagnostic.body == body);
+	}
+
+	private enum replacedSubject = "Pi extension replaced the session";
+	private enum replacedBody = "A Pi extension replaced the session. CyDo can't follow it; resuming continues the original session.";
+	private enum navigatedSubject = "Pi extension navigated the session tree";
+	private enum navigatedBody = "A Pi extension navigated the session tree. CyDo can't follow it; resuming continues the original session.";
+	private enum oneEntry = `{"entries":[{"type":"model_change","id":"e1","parentId":null,"timestamp":"2026-12-05T00:00:00Z","provider":"anthropic","modelId":"fixture"}],"leafId":"e1"}`;
+
+	@("Pi rejects waiting input when a handled command replaces the session or moves the leaf")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		foreach (replaceSession; [false, true])
+		{
+			auto capture = replaceSession ? import("pi/rpc-new-session.ndjson") : import("pi/rpc-navigate-tree.ndjson");
+			auto lines = jsonlRows(capture).array;
+			auto initial = jsonParse!SessionState(classify(lines[1]).record.data.json);
+			auto test = new FakePi;
+			EndingCause[] endings;
+			test.session.onEnding = (cause, reason) { endings ~= cause; };
+			test.finishStartup();
+			// Replay the initial turn with its recorded leaf, then drive the handled
+			// response and its identity replies one at a time.
+			auto command = lines.countUntil!(line => jsonParse!TypeProbe(line).type == "prompt"
+				&& jsonParse!Prompt(line).message.startsWith("/"));
+			assert(command > 2);
+			foreach (receipt; test.replay(lines[2 .. command].join("\n")))
+				receipt.ignoreResult();
+			test.submitCapturePrompt(jsonParse!Prompt(lines[command])).ignoreResult();
+			foreach (line; lines[command + 1 .. $])
+			{
+				auto record = classify(line).record;
+				if (record.type == RecordType.response && record.command == "prompt")
+				{
+					test.reply("prompt", record.data.json);
+					break;
+				}
+				if (jsonParse!TypeProbe(line).type != "get_state")
+					test.event(line);
+			}
+			Exception rejected;
+			auto writes = test.writes.length;
+			test.send("waiting after handled").except((Exception error) { rejected = error; }).ignoreResult();
+			assert(test.writes.length == writes);
+			auto state = lines[$ - (replaceSession ? 1 : 3)];
+			auto response = classify(state).record;
+			assert(response.command == "get_state" && response.success);
+			auto stateData = replaceSession ? response.data.json.idup
+				: test.defaultStateJson();
+			if (replaceSession)
+				assert(jsonParse!SessionState(stateData).sessionId != initial.sessionId);
+			auto entries = classify(lines[$ - 1]).record;
+			if (replaceSession)
+				test.verifyWith(null, stateData, "Entry not found");
+			else
+				test.verifyWith(entries.data.json, stateData);
+			assert(test.writes.length == writes && rejected !is null && endings == [EndingCause.lost]);
+			if (replaceSession)
+				assertPiSetupFailure(test, replacedSubject, replacedBody);
+			else
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+		}
+	}
+
+	@("Pi distinguishes settlement navigation, invalid replies and transport loss")
+	unittest
+	{
+		enum Scenario { movedLeaf, missingEntry, failedState, malformedEntries, transportLoss }
+		foreach (scenario; [Scenario.movedLeaf, Scenario.missingEntry, Scenario.failedState,
+			Scenario.malformedEntries, Scenario.transportLoss])
+		{
+			auto test = new FakePi;
+			test.finishStartup(oneEntry);
+			test.start("active");
+			test.settle();
+			Exception rejected;
+			auto writes = test.writes.length;
+			test.send("blocked by settlement").except((Exception error) { rejected = error; }).ignoreResult();
+			assert(test.writes.length == writes);
+			final switch (scenario)
+			{
+			case Scenario.movedLeaf:
+				test.verifyHistory(`{"entries":[],"leafId":"other-leaf"}`);
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+				break;
+			case Scenario.missingEntry:
+				test.verifyWith(null, test.defaultStateJson(), "Entry not found: e1");
+				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
+				break;
+			case Scenario.failedState:
+				test.verifyWith(emptyEntries, null, null, "Internal state failure");
+				break;
+			case Scenario.malformedEntries:
+				test.verifyWith(`{"entries":[],"leafId":7}`,
+					`{"sessionId":"replacement","sessionFile":"/tmp/replaced.jsonl","model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":"off","steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`);
+				break;
+			case Scenario.transportLoss:
+				auto events = test.events.length;
+				test.exit(137);
+				assert(test.events.length == events && test.session.checksPending == 0);
+				break;
+			}
+			if (scenario == Scenario.failedState || scenario == Scenario.malformedEntries)
+				assert(test.closed && test.countEvents("agent/unrecognized") == 1
+					&& test.countEvents("cydo/task_diagnostic") == 0);
+			assert(test.writes.length == writes && rejected !is null);
+		}
+	}
+
+	@("Pi reports a foreign steer as an extension setup diagnostic and ends only the session")
+	unittest
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		auto lines = jsonlRows(import("pi/rpc-foreign-steer.ndjson")).array;
+		auto firstPush = lines.countUntil!(line => jsonParse!TypeProbe(line).type == "queue_update");
+		assert(firstPush > 0);
+		auto test = new FakePi;
+		EndingCause[] endings;
+		test.session.onEnding = (cause, reason) { endings ~= cause; };
+		test.finishStartup();
+		foreach (receipt; test.replay(lines[0 .. firstPush].join("\n")))
+			receipt.ignoreResult();
+		receiveWithLineHandler(test, lines[firstPush]);
+		assertPiSetupFailure(test, "Pi extension queued a message CyDo can't follow",
+			"A Pi extension queued a user message during a run using sendUserMessage. CyDo can't follow extension-queued user messages; see docs/PI.md.");
+		assert(test.events.any!(event => translatedEventHead(event.translated).type == "cydo/task_diagnostic"
+			&& event.raw == lines[firstPush]));
+		assert(endings == [EndingCause.lost]);
+		auto writes = test.writes.length;
+		Exception rejected;
+		test.send("after loss").except((Exception error) { rejected = error; }).ignoreResult();
+		drainNextTicks();
+		assert(rejected !is null && test.writes.length == writes);
+	}
+
+	private enum manualStart = `{"type":"compaction_start","reason":"manual"}`;
+	private enum manualAborted = `{"type":"compaction_end","reason":"manual","aborted":true}`;
+
+	@("Pi rejects malformed manual compaction lifecycles at the line handler")
+	unittest
+	{
+		foreach (caseName; ["overlap", "unexpected end", "success before start"])
+		{
+			auto test = new FakePi;
+			EndingCause[] endings;
+			test.session.onEnding = (cause, reason) { endings ~= cause; };
+			test.finishStartup();
+			string expected;
+			switch (caseName)
+			{
+			case "overlap":
+				receiveWithLineHandler(test, manualStart);
+				assert(!test.closed);
+				receiveWithLineHandler(test, manualStart);
+				expected = "Pi started overlapping compactions";
+				break;
+			case "unexpected end":
+				receiveWithLineHandler(test, manualAborted);
+				expected = "Pi ended a compaction it did not start";
+				break;
+			case "success before start":
+				Exception rejected;
+				test.session.compact("").except((Exception error) { rejected = error; }).ignoreResult();
+				receiveWithLineHandler(test, FakePi.replyLine(test.command, `{}`));
+				test.exit(0);
+				assert(rejected !is null);
+				break;
+			default: assert(0);
+			}
+			assert(test.closed && endings == [EndingCause.lost] && test.countEvents("agent/unrecognized") == 1);
+			if (expected.length)
+				assert(test.events.any!(event => event.translated == makeUnrecognizedEvent(expected)));
+		}
+	}
+
+	@("Pi fails the clear reply after a foreign run delivered a retained steer")
+	unittest
+	{
+		FakePi.Input abort;
+		auto test = stoppedWithRetainedSteers(abort);
+		EndingCause[] endings;
+		test.session.onEnding = (cause, reason) { endings ~= cause; };
+		test.replyTo(abort);
+		auto clear = test.command;
+		assert(clear.type == "clear_queue");
+		test.event(queueCleared);
+		test.event(agentStart);
+		test.echo("foreign opener");
+		test.echo("A");
+		receiveWithLineHandler(test, FakePi.replyLine(clear, clearedSteers));
+		assert(test.closed && endings == [EndingCause.lost]);
+		assert(test.events.any!(event => event.translated
+			== makeUnrecognizedEvent("Pi delivered a queued message while clearing the queue")));
+	}
+
+	@("Pi rejects a started receipt after promoting a foreign run that never settles")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.send("first").ignoreResult();
+		test.event(`{"type":"queue_update","steering":["first"],"followUp":[]}`);
+		test.reply("prompt", steered);
+		Exception rejected;
+		test.send("second").except((Exception error) { rejected = error; }).ignoreResult();
+		assert(test.command.type == "prompt" && test.command.message == "second");
+		receiveWithLineHandler(test, FakePi.replyLine(test.command, started));
+		assert(test.closed && rejected !is null && rejected.msg == "Pi started a run while one was active");
+		assert(test.countEvents("agent/unrecognized") == 1);
+	}
+
+	@("Pi reports a startup foreign queue failure without registering its journal on exit")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("pi-startup-foreign-queue");
+		auto journal = buildPath(scratch.path, "startup.jsonl");
+		auto test = new FakePi(SessionConfig.init, journal);
+		string[] started, persisted;
+		int[] exits;
+		test.session.onNativeSessionStarted = (id) { started ~= id; };
+		test.session.onNativeSessionPersisted = (id) { persisted ~= id; };
+		test.session.onExit = (status) { exits ~= status; };
+
+		test.event(agentStart);
+		test.echo("from session_start");
+		write(journal, `{"type":"session","version":3,"id":"session","timestamp":"2026-12-05T00:00:00Z","cwd":"/tmp"}` ~ "\n");
+		test.state();
+		test.reply("get_entries", emptyEntries);
+		assert(test.command.type == "get_state" && !test.closed && !started.length && !persisted.length);
+		receiveWithLineHandler(test, `{"type":"queue_update","steering":["from extension"],"followUp":[]}`);
+		enum subject = "Pi extension queued a message CyDo can't follow";
+		enum body = "A Pi extension queued a user message during a run using sendUserMessage. CyDo can't follow extension-queued user messages; see docs/PI.md.";
+		assertPiSetupFailure(test, subject, body);
+
+		test.exit(0);
+		assert(exits == [0] && test.countEvents("session/init") == 0);
+		assert(!started.length && !persisted.length && test.session.startupFailure == body);
+	}
+
+	@("Pi rejects an empty startup session ID without registering the journal")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+		import std.string : replace;
+
+		auto scratch = TestDir("pi-startup-empty-id");
+		auto journal = buildPath(scratch.path, "startup.jsonl");
+		auto test = new FakePi(SessionConfig.init, journal);
+		string[] started, persisted;
+		int[] exits;
+		test.session.onNativeSessionStarted = (id) { started ~= id; };
+		test.session.onNativeSessionPersisted = (id) { persisted ~= id; };
+		test.session.onExit = (status) { exits ~= status; };
+
+		write(journal, `{"type":"session","version":3,"id":"session","timestamp":"2026-12-05T00:00:00Z","cwd":"/tmp"}` ~ "\n");
+		test.reply("get_state", test.defaultStateJson().replace(`"sessionId":"session"`, `"sessionId":""`));
+		assert(test.closed && test.writes.length == 1);
+		test.exit(0);
+		assert(exits == [0] && test.session.startupFailure == "Pi reported an invalid session ID");
+		assert(!started.length && !persisted.length && test.countEvents("session/init") == 0);
+	}
+
+	@("Pi rejects a changed startup identity without registering the journal on exit")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+		import std.path : buildPath;
+		import std.string : replace;
+
+		auto scratch = TestDir("pi-startup-identity");
+		auto journal = buildPath(scratch.path, "created.jsonl");
+		auto test = new FakePi(SessionConfig.init, journal);
+		string persisted;
+		test.session.onNativeSessionPersisted = (id) { persisted = id; };
+		test.state();
+		write(journal, "created\n");
+		test.reply("get_entries", emptyEntries);
+		test.reply("get_state", test.defaultStateJson().replace(`"sessionId":"session"`, `"sessionId":"replacement"`));
+		test.exit(0);
+		assert(test.closed && test.session.startupFailure == "Pi changed its session ID or journal path during startup");
+		assert(!persisted.length);
+	}
+
+	private struct CapturedCompaction
+	{
+		string start, end;
+		const(char)[] entries;
+	}
+
+	private CapturedCompaction[] foreignCompactions()
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		CapturedCompaction[] compactions;
+		foreach (line; jsonlRows(import("pi/rpc-foreign-compaction.ndjson")))
+		{
+			auto record = classify(line).record;
+			if (record.type == RecordType.compaction_start)
+				compactions ~= CapturedCompaction(start: line);
+			else if (record.type == RecordType.compaction_end)
+				compactions[$ - 1].end = line;
+			else if (record.type == RecordType.response && record.command == "get_entries")
+				compactions[$ - 1].entries = record.data.json;
+		}
+		assert(compactions.length == 2);
+		return compactions;
+	}
+
+	@("Pi holds prompts during a captured idle extension compaction and publishes its boundary")
+	unittest
+	{
+		auto compact = foreignCompactions()[0];
+		auto test = new FakePi;
+		test.finishStartup();
+		receiveWithLineHandler(test, compact.start);
+		assert(!test.closed && !test.session.idle);
+		auto writes = test.writes.length;
+		test.send("after compaction").ignoreResult();
+		assert(test.writes.length == writes);
+		receiveWithLineHandler(test, compact.end);
+		assert(test.countEvents("session/compacted") == 0);
+		auto lookup = test.commands[writes .. $].find!(command => command.type == "get_entries");
+		assert(lookup.length);
+		test.replyTo(lookup[0], compact.entries);
+		assert(test.countEvents("session/compacted") == 1 && test.countEvents("turn/result") == 0);
+		assert(test.countEvents("turn/working") == 0 && test.countEvents("agent/unrecognized") == 0);
+		assert(test.commands.count!(command => command.type == "prompt" && command.message == "after compaction") == 1);
+		assert(!test.closed);
+	}
+
+	private enum FinishCompaction { succeeded, aborted, missingEntry }
+
+	private void checkFinishDuringForeignCompaction(FinishCompaction outcome)
+	{
+		auto compact = foreignCompactions()[0];
+		auto test = new FakePi;
+		test.finishStartup();
+		test.start("finish this turn");
+		test.settle(false);
+		auto replies = test.commands[$ - 2 .. $];
+		assert(replies[0].type == "get_entries" && replies[1].type == "get_state");
+		auto writes = test.writes.length;
+		test.session.end(EndMode.finishTurn);
+		drainNextTicks();
+		assert(!test.closed);
+
+		receiveWithLineHandler(test, compact.start);
+		test.replyTo(replies[0], emptyEntries);
+		assert(!test.closed);
+		test.replyTo(replies[1], test.defaultStateJson());
+		assert(!test.closed && test.writes.length == writes);
+
+		// Check stdin in the output callback to verify publication precedes EOF.
+		test.session.onOutput = (event) {
+			if (translatedEventHead(event.translated).type == "session/compacted")
+				assert(!test.closed);
+			test.events ~= event;
+		};
+		receiveWithLineHandler(test, outcome == FinishCompaction.aborted ? manualAborted : compact.end);
+		assert(test.countEvents("session/compacted") == 0);
+		if (outcome == FinishCompaction.aborted)
+			assert(test.writes.length == writes);
+		else
+		{
+			assert(!test.closed && test.writes.length == writes + 1);
+			test.reply("get_entries", outcome == FinishCompaction.succeeded ? compact.entries : emptyEntries);
+		}
+		assert(test.closed && test.closes == 1);
+		assert(test.countEvents("session/compacted") == (outcome == FinishCompaction.succeeded ? 1 : 0));
+		assert(test.countEvents("agent/unrecognized") == (outcome == FinishCompaction.missingEntry ? 1 : 0));
+	}
+
+	@("Pi Finish Turn publishes a foreign compaction before closing stdin")
+	unittest { checkFinishDuringForeignCompaction(FinishCompaction.succeeded); }
+
+	@("Pi Finish Turn closes after a foreign compaction aborts without looking up a journal entry")
+	unittest { checkFinishDuringForeignCompaction(FinishCompaction.aborted); }
+
+	@("Pi Finish Turn closes after reporting a foreign compaction with no journal entry")
+	unittest { checkFinishDuringForeignCompaction(FinishCompaction.missingEntry); }
+
+	@("Pi waits for extension compaction to finish before redriving retained steers")
+	unittest
+	{
+		auto compact = foreignCompactions()[1];
+		FakePi.Input outstandingAbort;
+		auto test = stoppedWithRetainedSteers(outstandingAbort);
+		assertInterrupted(test);
+		receiveWithLineHandler(test, compact.start);
+		test.replyTo(outstandingAbort);
+		assert(test.commands.count!(command => command.type == "clear_queue") == 0);
+		test.session.interrupt();
+		assert(test.command.type == "abort" && test.command.id != outstandingAbort.id);
+		test.reply("abort");
+		assert(test.commands.count!(command => command.type == "clear_queue") == 0);
+		auto writesBeforeEnd = test.writes.length;
+		receiveWithLineHandler(test, compact.end);
+		auto lookup = test.commands[writesBeforeEnd .. $].find!(command => command.type == "get_entries");
+		assert(lookup.length);
+		test.replyTo(lookup[0], compact.entries);
+		auto clear = test.commands.find!(command => command.type == "clear_queue");
+		assert(clear.length);
+		test.event(queueCleared);
+		test.replyTo(clear[0], clearedSteers);
+		assert(test.command.type == "prompt" && test.command.message == "A");
+		assert(test.countEvents("session/compacted") == 1 && test.countEvents("turn/result") == 1);
+		assert(test.countEvents("agent/unrecognized") == 0 && !test.closed);
+	}
+
+	@("Pi publishes sequential extension compactions without creating turns")
+	unittest
+	{
+		import std.json : JSONValue, parseJSON;
+
+		auto test = new FakePi;
+		test.finishStartup();
+		foreach (i, compact; foreignCompactions())
+		{
+			test.event(compact.start);
+			test.event(compact.end);
+			auto data = parseJSON(compact.entries);
+			if (i)
+			{
+				auto rows = data["entries"].array;
+				auto previous = rows.countUntil!(entry => entry["type"].str == "compaction");
+				assert(previous >= 0);
+				data["entries"] = JSONValue(rows[previous + 1 .. $]);
+			}
+			test.reply("get_entries", data.toString());
+			assert(test.countEvents("session/compacted") == i + 1);
+		}
+		assert(test.countEvents("turn/result") == 0 && test.countEvents("turn/working") == 0);
+		assert(test.countEvents("agent/unrecognized") == 0 && test.session.idle);
+	}
+
+	@("Pi settles a CyDo Compact and an extension compaction in either start order")
+	unittest
+	{
+		foreach (extensionFirst; [true, false])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			auto compact = foreignCompactions()[0];
+			bool accepted;
+			test.session.compact("").then(() { accepted = true; }).ignoreResult();
+			auto command = test.command;
+			test.event(extensionFirst ? compact.start : manualStart);
+			assert(accepted);
+			test.event(extensionFirst ? compact.end : manualAborted);
+			if (extensionFirst)
+				test.reply("get_entries", compact.entries);
+			test.event(extensionFirst ? manualStart : compact.start);
+			test.replyTo(command, error: extensionFirst ? "Already compacted" : "Compaction aborted");
+			test.event(extensionFirst ? manualAborted : compact.end);
+			if (!extensionFirst)
+				test.reply("get_entries", compact.entries);
+			auto results = test.events.filter!(event => translatedEventHead(event.translated).type == "turn/result").array;
+			assert(results.length == 1 && test.countEvents("session/compacted") == 1);
+			auto result = jsonParse!TurnResultEvent(results[0].translated);
+			assert(extensionFirst ? result.subtype == "error" : result.end_reason == TurnEndReason.interrupted);
+			assert(test.countEvents("agent/unrecognized") == 0 && test.session.idle);
+		}
+	}
 }
 
 version (linux)
@@ -4817,7 +6210,7 @@ PEER", "pi-peer", state]);
 	auto guard = HangGuard("Pi held reap", &fixture.kill);
 	scope (exit) guard.cancel();
 	auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
-		["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {});
+		() => resolve(piTestedVersion), (id, path) {}, {});
 	attachMemoryScopeFixture(child, scratch.path, scopePath, () {});
 	InputState[] changes;
 	int[] exits;

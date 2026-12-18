@@ -60,15 +60,18 @@ TranslatedEvent[] translateMessage(AgentMessage message, string messageId, strin
 	case "compactionSummary":
 		break;
 	case "custom":
-		if (message.customType != "cydo")
+		if (message.customType != "cydo" && !message.display)
 			break;
 		goto case "user";
 	case "user":
 		auto content = displayBlocks(messageBlocks(message.content));
 		auto text = extractContentText(content);
+		string[] metaKinds;
+		if (message.role == "custom" && message.customType != "cydo" && message.customType.length)
+			metaKinds = [message.customType];
 		emit(ItemStartedEvent(item_id: messageId, item_type: "user_message",
 			text: text, content: content, is_meta: message.role == "custom",
-			extras: extraFields(message.extras)));
+			meta_kinds: metaKinds, extras: extraFields(message.extras)));
 		break;
 	case "assistant":
 		foreach (index, ref block; messageBlocks(message.content))

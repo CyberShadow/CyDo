@@ -85,3 +85,20 @@ observed outcomes, followed by `setStatus`, `setWidget`, `setTitle`
 and `set_editor_text`. An ordinary prompt follows with a catalog-style
 info notification during the turn, successful settlement and a
 `get_entries` exchange.
+
+## Full-profile captures (extensions, foreign input, session changes)
+
+| Fixture | Recorder and scenario |
+| --- | --- |
+| `rpc-foreign-run-handled.ndjson` | Task 66739's `probe.py`, `kick.ndjson` and `kick.stdin.ndjson`, stock Pi 1.8.0 with `--no-session`. Unawaited `sendUserMessage` from `/kick`. Catalog notification omitted and stdin prompt inserted before its reply. |
+| `rpc-foreign-custom.ndjson` | Task 66739's `probe.py`, `custom.ndjson` and `custom.stdin.ndjson`, stock Pi 1.8.0 with `--no-session`. `sendMessage(..., {triggerTurn: true})` from `/custom`. Catalog notification omitted and stdin prompt inserted before its reply. |
+| `rpc-foreign-steer.ndjson` | `python3 tests/data/pi/record-full-profile.py <pinned-pi> tests/data/pi`. Extension queues a steer and a follow-up during a bash sleep while CyDo also steers. |
+| `rpc-foreign-compaction.ndjson` | `python3 tests/data/pi/record-full-profile.py <pinned-pi> tests/data/pi`. An extension calls `ctx.compact()` while idle and again during a bash sleep. |
+| `rpc-handled-command.ndjson` | Same recorder. `/ping` notifies only, once while idle and once during an active bash turn. |
+| `rpc-handled-awaited-run.ndjson` | Same recorder. `/awaited` starts a foreign run and awaits `agent_end`, so the foreign run starts before `handled` and settles after it. |
+| `rpc-custom-display.ndjson`, `rpc-custom-display.session.jsonl` | Same recorder. `/custom-display` emits `custom` messages with `display: true` (`probe_note`) and `display: false` (`probe_hidden`), plus the resulting session journal. |
+| `rpc-new-session.ndjson` | Same recorder. `/replace` calls `ctx.newSession()`, followed by `get_state` reporting the new `sessionId` and `sessionFile`. |
+| `rpc-navigate-tree.ndjson` | Same recorder. `/rewind-tree` calls `ctx.navigateTree(first.id)`, followed by `get_state` and `get_entries(since: leaf)` no longer extending the previous leaf. |
+| `rpc-extension-error.ndjson` | Same recorder. `/boom` throws in a command handler, emitting `extension_error` before `handled`. |
+| `rpc-custom-opener-fresh.ndjson`, `rpc-custom-opener-fresh.session.jsonl` | Same recorder. Fresh session whose first prompt `/custom-turn` is `handled` and starts a custom-opened turn (`display: true`), creating the journal on the first assistant `message_end`. |
+| `rpc-startup-foreign-queued.ndjson` | Same recorder. `session_start` calls `sendUserMessage` without awaiting it while `before_agent_start` waits on a file gate; CyDo's first prompt is queued before `agent_start`, then delivered as a steer after the foreign opener. |

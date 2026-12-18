@@ -764,7 +764,19 @@ unittest
 		import("pi/rpc-startup-placeholder.ndjson"),
 		import("pi/rpc-retained-redrive.ndjson"),
 		import("pi/rpc-retained-redrive-image.ndjson"),
-		import("pi/rpc-retained-fresh-abort.ndjson")])
+		import("pi/rpc-retained-fresh-abort.ndjson"),
+		import("pi/rpc-foreign-run-handled.ndjson"),
+		import("pi/rpc-foreign-custom.ndjson"),
+		import("pi/rpc-foreign-steer.ndjson"),
+		import("pi/rpc-handled-command.ndjson"),
+		import("pi/rpc-handled-awaited-run.ndjson"),
+		import("pi/rpc-custom-display.ndjson"),
+		import("pi/rpc-new-session.ndjson"),
+		import("pi/rpc-navigate-tree.ndjson"),
+		import("pi/rpc-extension-error.ndjson"),
+		import("pi/rpc-custom-opener-fresh.ndjson"),
+		import("pi/rpc-foreign-compaction.ndjson"),
+		import("pi/rpc-startup-foreign-queued.ndjson")])
 		foreach (line; jsonlRows(fixture))
 		{
 			switch (jsonParse!FixtureType(line).type)
@@ -783,6 +795,9 @@ unittest
 				continue;
 			case "get_entries":
 				assert(jsonParse!GetEntries(line).id.length, line);
+				continue;
+			case "get_state":
+				assert(jsonParse!GetState(line).id.length, line);
 				continue;
 			default:
 				break;

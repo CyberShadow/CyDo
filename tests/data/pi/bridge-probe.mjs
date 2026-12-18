@@ -60,6 +60,7 @@ if (process.argv[2] === "mcp-server") {
 
   async function bridge(observeChild = () => {}) {
     const registered = new Map();
+    const handlers = new Map();
     const { default: activate } = await import(pathToFileURL(extension).href + "?probe=" + ++serial);
     const spawn = childProcess.spawn;
     childProcess.spawn = (...args) => {
@@ -68,20 +69,42 @@ if (process.argv[2] === "mcp-server") {
       return child;
     };
     syncBuiltinESMExports();
+    let allTools = [];
+    let activeTools = [];
     try {
       await activate({
-        registerTool: (tool) => registered.set(tool.name, tool),
+        registerTool: (tool) => {
+          assert.equal(tool.exposure, "model-only");
+          registered.set(tool.name, tool);
+        },
         registerCommand() {},
+        getAllTools: () => allTools,
+        getActiveTools: () => [...activeTools],
+        setActiveTools: (names) => {
+          activeTools = [...names];
+        },
         on: (event, cb) => {
-          assert.equal(event, "session_shutdown");
-          shutdown.push(cb);
+          assert.ok(event === "session_shutdown" || event === "before_agent_start", event);
+          if (event === "session_shutdown") shutdown.push(cb);
+          else handlers.set(event, cb);
         },
       });
     } finally {
       childProcess.spawn = spawn;
       syncBuiltinESMExports();
     }
-    return (tool, signal) => registered.get("mcp__cydo__" + tool).execute(tool, {}, signal);
+    const call = (tool, signal) => registered.get("mcp__cydo__" + tool).execute(tool, {}, signal);
+    call.registered = registered;
+    call.runBeforeAgentStart = (tools, active) => {
+      allTools = tools;
+      activeTools = [...active];
+      const notices = [];
+      handlers.get("before_agent_start")({}, {
+        ui: { notify: (message, type) => notices.push({ message, type }) },
+      });
+      return { notices, active: activeTools };
+    };
+    return call;
   }
 
   async function cancel(call, tool) {
@@ -134,7 +157,52 @@ if (process.argv[2] === "mcp-server") {
     });
     assert.deepEqual(await closed, [17, null]);
     await assert.rejects(call("ok"), (error) => error === firstError);
-    console.log(JSON.stringify({ cases: ["B1", "B2", "B3", "B4", "B5", "B6"] }));
+
+    // B7: bridge tools register as model-only and collision guard warns once and deactivates foreign mcp__cydo__* tools.
+    call = await bridge();
+    const bridgeTools = [...call.registered.values()].map((t) => ({
+      name: t.name,
+      exposure: t.exposure,
+      sourceInfo: { path: extension },
+    }));
+    assert.ok(bridgeTools.length > 0 && bridgeTools.every((t) => t.exposure === "model-only"));
+    const foreignTools = [
+      ...bridgeTools,
+      { name: "mcp__cydo__foreign", exposure: "direct", sourceInfo: { path: "/other/mcp.json" } },
+      { name: "mcp__other__ping", exposure: "direct", sourceInfo: { path: "/other/mcp.json" } },
+    ];
+    const firstTurn = call.runBeforeAgentStart(foreignTools, [
+      "read", "mcp__cydo__ok", "mcp__cydo__foreign", "mcp__other__ping",
+    ]);
+    assert.equal(firstTurn.notices.length, 1);
+    assert.equal(firstTurn.notices[0].type, "warning");
+    assert.match(firstTurn.notices[0].message, /mcp__cydo__foreign/);
+    assert.deepEqual(firstTurn.active, ["read", "mcp__cydo__ok", "mcp__other__ping"]);
+    // Second turn with the same foreign tool re-filters active tools without duplicating the warning.
+    const secondTurn = call.runBeforeAgentStart(foreignTools, [
+      "read", "mcp__cydo__ok", "mcp__cydo__foreign", "mcp__other__ping",
+    ]);
+    assert.equal(secondTurn.notices.length, 0);
+    assert.deepEqual(secondTurn.active, ["read", "mcp__cydo__ok", "mcp__other__ping"]);
+    // A foreign mcp__cydo__* tool registered later is warned once and removed on the following turn.
+    const lateTools = [
+      ...foreignTools,
+      { name: "mcp__cydo__late_foreign", exposure: "direct", sourceInfo: { path: "/other/mcp.json" } },
+    ];
+    const thirdTurn = call.runBeforeAgentStart(lateTools, [
+      "read", "mcp__cydo__ok", "mcp__cydo__late_foreign", "mcp__other__ping",
+    ]);
+    assert.equal(thirdTurn.notices.length, 1);
+    assert.equal(thirdTurn.notices[0].type, "warning");
+    assert.match(thirdTurn.notices[0].message, /mcp__cydo__late_foreign/);
+    assert.deepEqual(thirdTurn.active, ["read", "mcp__cydo__ok", "mcp__other__ping"]);
+    const fourthTurn = call.runBeforeAgentStart(lateTools, [
+      "read", "mcp__cydo__ok", "mcp__cydo__late_foreign", "mcp__other__ping",
+    ]);
+    assert.equal(fourthTurn.notices.length, 0);
+    assert.deepEqual(fourthTurn.active, ["read", "mcp__cydo__ok", "mcp__other__ping"]);
+
+    console.log(JSON.stringify({ cases: ["B1", "B2", "B3", "B4", "B5", "B6", "B7"] }));
   } finally {
     for (const close of shutdown) close();
     clearTimeout(timeout);
