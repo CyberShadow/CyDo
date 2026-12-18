@@ -58,15 +58,17 @@
 /// assistant row also closes a run once that run has consumed a send. A
 /// remove, a pop, or EOF closes it too.
 ///
-/// Second, claims are matched to distinct enqueues. Every claim must match,
-/// and unmatched enqueues are still queued. Each claim takes its preferred
-/// enqueue that leaves a complete matching for all remaining claims:
-/// - consumed sends, steering removes, pops and legacy records first, in file
-///   order, each preferring the oldest eligible enqueue. A single-send echo
-///   first prefers an enqueue with its exact text, because the CLI's queue is
-///   priority-ordered and can hold entries left by an earlier process;
-/// - then withdrawals, in file order, each preferring the latest eligible
-///   enqueue, because the host usually withdraws what it sent last.
+/// Second, claims are matched to distinct enqueues. Maximize the number
+/// of first-tier matches. Exact evidence and linked-block omission
+/// are first tier for steering and pops. A text-preferring echo counts only
+/// exact evidence. The remaining claims count any eligible enqueue as first
+/// tier. Hop-chain alternates and mismatched echoes are second tier.
+/// Break ties by each claim's evidence tier and enqueue age, considering
+/// claims in deadline order with withdrawals last. Prefer oldest enqueues
+/// except for withdrawals, which prefer newest. Unmatched enqueues stay queued.
+///
+/// A later claim that competes for an earlier enqueue can still change its
+/// attribution.
 ///
 /// Which of two dropped messages is called withdrawn and which consumed can
 /// be arbitrary. Both disappear, and identities come from the echo and remove
@@ -186,20 +188,20 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 		ClaudeQueueClassification result;
 		Entry[] enqueues;
 		auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows, inactiveLines, path);
-		QueueMatching matching = QueueMatching(enqueues, claims);
-		foreach (i, claim; claims)
-			if (!matching.extend(i))
-				throw new ClaudeHistoryError("no complete Claude queue attribution",
-					claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
-
+		size_t failure;
+		auto match = globalQueue(enqueues, claims, failure);
+		if (failure < claims.length)
+		{
+			auto claim = claims[failure];
+			throw new ClaudeHistoryError("no complete Claude queue attribution",
+				claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
+		}
 		foreach (enqueue; enqueues)
 			result.outcomes[enqueue.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
-		foreach (i, claim; claims)
-			if (claim.kind != ClaimKind.withdrawal)
-				matching.commit(i, result.outcomes);
-		foreach (i, claim; claims)
-			if (claim.kind == ClaimKind.withdrawal)
-				matching.commit(i, result.outcomes);
+		foreach (index, claim; claims)
+			result.outcomes[enqueues[match[index]].line] = ClaudeQueueOutcome(
+				claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
+				claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
 		return result;
 	}
 	catch (ClaudeHistoryError error)
@@ -553,179 +555,224 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 	return claims;
 }
 
-struct QueueMatching
+enum QueueTier : ubyte { first, second, ineligible }
+
+QueueTier queueTier(const ref Claim claim, const ref Entry entry)
 {
-	private enum unmatched = size_t.max;
-	private enum omitted = Evidence(null, true);
+	if (entry.line >= claim.deadline || !claim.accepts(entry))
+		return QueueTier.ineligible;
+	if (entry.evidence == claim.evidence)
+		return QueueTier.first;
+	if (claim.isEvidenceConstrained)
+		return entry.evidence.contentless ? QueueTier.first : QueueTier.second;
+	return claim.preferText ? QueueTier.second : QueueTier.first;
+}
 
-	private const Entry[] enqueues;
-	private const Claim[] claims;
-	private size_t[] owner, match;
-	private bool[] committed;
+// Incrementally solve the weighted assignment in deadline order. The
+// unassigned columns retain zero dual, so once every row is matched,
+// a tight assignment is optimal exactly when it covers every nonzero dual.
+size_t[] globalQueue(const Entry[] enqueues, const Claim[] claims, out size_t failure)
+{
+	import std.algorithm : isSorted;
+	assert(isSorted!((a, b) => a.deadline < b.deadline)(claims));
+	enum unreachable = long.max / 4;
+	enum long[3] weights = [0, 1, unreachable];
+	auto columns = enqueues.length + 1;
+	auto owner = new size_t[columns]; // 1-based rows and columns, 0 is the augmentation root
+	auto rowDual = new long[claims.length + 1];
+	auto colDual = new long[columns];
+	auto match = new size_t[claims.length];
+	auto tiers = new QueueTier[columns * claims.length];
+	auto limits = new size_t[claims.length];
 
-	this(const Entry[] enqueues, const Claim[] claims)
+	// Both sequences are chronological. Each augmentation can only visit
+	// rows with deadlines no later than its root, so its root's limit bounds
+	// all columns the search might reach.
+	size_t limit = 1;
+	foreach (r, claim; claims)
 	{
-		import std.algorithm : isSorted;
-		assert(isSorted!((a, b) => a.deadline < b.deadline)(claims));
-		this.enqueues = enqueues;
-		this.claims = claims;
-		owner = new size_t[enqueues.length];
-		owner[] = unmatched;
-		match = new size_t[claims.length];
-		match[] = unmatched;
-		committed = new bool[claims.length];
+		while (limit < columns && enqueues[limit - 1].line < claim.deadline)
+			++limit;
+		limits[r] = limit;
+		// Unconstrained claims without an echo preference use the table's
+		// default first tier for every enqueue before their deadline.
+		if (claim.isEvidenceConstrained || claim.preferText)
+		{
+			auto row = tiers[r * columns .. (r + 1) * columns];
+			foreach (j; 1 .. limit)
+				row[j] = queueTier(claim, enqueues[j - 1]);
+		}
 	}
 
-	// A claim uses an alternate-only match only when no complete matching gives
-	// it a direct (raw-equal or contentless) match, so an over-approximated
-	// alternative cannot steal a claim from a raw match. Because round-trip
-	// validity depends on every byte except the validated hop-chain, any two
-	// enqueues offering the same alternative either both pass or both fail
-	// round-trip, leaving no distinction an exact formatter port could make.
-	private size_t preferred(size_t index, const size_t[] routes = null, bool freeOnly = false)
+	auto slack = new long[columns];
+	auto seen = new bool[columns];
+	auto via = new size_t[columns];
+	foreach (r; 1 .. claims.length + 1)
 	{
-		auto claim = claims[index];
-		assert(!(claim.preferText && claim.isEvidenceConstrained));
-		auto fallback = unmatched;
-		foreach (offset; 0 .. enqueues.length)
+		owner[0] = r;
+		limit = limits[r - 1];
+		slack[0 .. limit] = unreachable;
+		seen[0 .. limit] = false;
+		size_t current;
+		do
 		{
-			auto candidate = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-			auto enqueue = enqueues[candidate];
-			if (enqueue.line >= claim.deadline)
+			seen[current] = true;
+			auto i = owner[current];
+			auto row = tiers[(i - 1) * columns .. i * columns];
+			size_t next;
+			auto delta = unreachable;
+			foreach (j; 1 .. limit)
 			{
-				if (claim.kind != ClaimKind.withdrawal)
-					break;
-				continue;
-			}
-			auto occupant = owner[candidate];
-			auto level = claim.acceptance(enqueue);
-			if ((occupant != unmatched && (freeOnly || committed[occupant])) || level == Claim.Acceptance.none
-				|| (routes !is null && routes[candidate] == unmatched))
-				continue;
-			// No claim has three tiers: preferText claims are unconstrained (raw-equal
-			// vs other direct), while constrained claims have direct vs alternate-only.
-			if (level == Claim.Acceptance.direct && (!claim.preferText || enqueue.evidence == claim.evidence))
-				return candidate;
-			if (fallback == unmatched)
-				fallback = candidate;
-		}
-		return fallback;
-	}
-
-	// Walk backwards from all free enqueues (including the claim's old
-	// seat). Each reached enqueue can free the seat of any movable claim
-	// that accepts it. The deadline-ordered buckets let each claim be
-	// visited at most once per accepted class during the search.
-	private size_t[] findRoutes(size_t root)
-	{
-		size_t[][Evidence] byEvidence;
-		size_t[] unrestricted;
-		foreach (index, claim; claims)
-		{
-			if (index == root || committed[index] || match[index] == unmatched)
-				continue;
-			if (!claim.isEvidenceConstrained)
-				unrestricted ~= index;
-			else
-			{
-				byEvidence[claim.evidence] ~= index;
-				if (claim.acceptsOmittedContent)
-					byEvidence[omitted] ~= index;
-			}
-		}
-
-		auto routes = new size_t[enqueues.length];
-		routes[] = unmatched;
-		size_t[] pending;
-		foreach (index, occupant; owner)
-			if (occupant == unmatched || occupant == root)
-			{
-				routes[index] = index;
-				pending ~= index;
-			}
-
-		void reach(ref size_t[] bucket, size_t index)
-		{
-			while (bucket.length && claims[bucket[$ - 1]].deadline > enqueues[index].line)
-			{
-				auto seat = match[bucket[$ - 1]];
-				bucket = bucket[0 .. $ - 1];
-				if (routes[seat] == unmatched)
+				if (seen[j])
+					continue;
+				if (j < limits[i - 1] && row[j] != QueueTier.ineligible)
 				{
-					routes[seat] = index;
-					pending ~= seat;
+					auto reduced = weights[row[j]] - rowDual[i] - colDual[j];
+					if (reduced < slack[j])
+					{
+						slack[j] = reduced;
+						via[j] = current;
+					}
+				}
+				if (slack[j] < delta || (slack[j] == delta && delta != unreachable
+					&& owner[j] == 0 && owner[next] != 0))
+				{
+					delta = slack[j];
+					next = j;
+					// Slack cannot be negative, and the first free column
+					// at zero slack wins all ties. No dual update is needed.
+					if (delta == 0 && owner[j] == 0)
+						break;
 				}
 			}
+			if (next == 0)
+			{
+				failure = r - 1;
+				return null;
+			}
+			if (delta != 0)
+				foreach (j; 0 .. limit)
+				{
+					if (seen[j])
+					{
+						rowDual[owner[j]] += delta;
+						colDual[j] -= delta;
+					}
+					else if (slack[j] != unreachable)
+						slack[j] -= delta;
+				}
+			current = next;
 		}
+		while (owner[current] != 0);
 
-		for (size_t next = 0; next < pending.length; ++next)
+		while (current != 0)
 		{
-			auto index = pending[next];
-			reach(unrestricted, index);
-			if (auto bucket = enqueues[index].evidence in byEvidence)
-				reach(*bucket, index);
-			if (!enqueues[index].alternateEvidence.isNull)
-				if (auto bucket = enqueues[index].alternateEvidence.get in byEvidence)
-					reach(*bucket, index);
+			owner[current] = owner[via[current]];
+			current = via[current];
 		}
-		return routes;
 	}
+	foreach (j; 1 .. columns)
+		if (owner[j])
+			match[owner[j] - 1] = j;
 
-	private bool place(size_t index)
+	bool tight(size_t row, size_t col)
 	{
-		auto target = preferred(index);
-		if (target == unmatched)
+		if (col >= limits[row - 1])
 			return false;
-		auto previous = match[index];
-		if (target == previous)
-			return true;
+		auto tier = tiers[(row - 1) * columns + col];
+		return tier != QueueTier.ineligible && weights[tier] == rowDual[row] + colDual[col];
+	}
 
-		size_t[] routes;
-		if (owner[target] != unmatched)
+	auto locked = new bool[claims.length + 1];
+	auto routes = new size_t[columns];
+	auto pending = new size_t[columns];
+	foreach (withdrawal; [false, true])
+		foreach (i, claim; claims)
 		{
-			routes = findRoutes(index);
-			target = preferred(index, routes);
-			if (target == unmatched)
-				return false;
+			if ((claim.kind == ClaimKind.withdrawal) != withdrawal)
+				continue;
+			auto root = i + 1;
+			auto old = match[i];
+
+			size_t preferred(const size_t[] reachable)
+			{
+				foreach (ubyte tier; QueueTier.first .. QueueTier.ineligible)
+					foreach (offset; 1 .. limits[i])
+					{
+						auto j = withdrawal ? limits[i] - offset : offset;
+						if (!locked[owner[j]] && tiers[i * columns + j] == tier
+							&& tight(root, j) && (reachable is null || reachable[j]))
+							return j;
+					}
+				assert(0, "current seat is feasible");
+			}
+
+			auto target = preferred(null);
+			if (target != old && owner[target] == 0 && colDual[old] == 0)
+			{
+				owner[old] = 0;
+				owner[target] = root;
+				match[i] = target;
+			}
+			else if (target != old)
+			{
+				// Add a virtual row occupying every free column and eligible for
+				// every zero-dual column. Now each feasible change is a cycle.
+				routes[] = 0;
+				routes[old] = old;
+				pending[0] = old;
+				size_t queued = 1;
+				bool reachedVirtual;
+				// The initial target outranks every other unlocked tight
+				// candidate. Its first route proves it is feasible, so
+				// discovering more routes cannot change the chosen seat.
+				search:
+				for (size_t cursor; cursor < queued; ++cursor)
+				{
+					auto j = pending[cursor];
+					if (colDual[j] == 0 && !reachedVirtual)
+					{
+						reachedVirtual = true;
+						foreach (k; 1 .. limits[$ - 1])
+							if (owner[k] == 0 && routes[k] == 0)
+							{
+								routes[k] = j;
+								if (k == target)
+									break search;
+								pending[queued++] = k;
+							}
+					}
+					foreach (other, k; match)
+						if (routes[k] == 0 && !locked[other + 1] && tight(other + 1, j))
+						{
+							routes[k] = j;
+							if (k == target)
+								break search;
+							pending[queued++] = k;
+						}
+				}
+				if (routes[target] == 0)
+					target = preferred(routes);
+				auto moving = root;
+				while (target != old)
+				{
+					auto occupant = owner[target];
+					owner[target] = moving;
+					if (moving)
+						match[moving - 1] = target;
+					moving = occupant;
+					target = routes[target];
+				}
+				owner[old] = moving;
+				if (moving)
+					match[moving - 1] = old;
+			}
+			locked[root] = true;
 		}
-		if (previous != unmatched)
-			owner[previous] = unmatched;
-
-		auto moving = index;
-		while (true)
-		{
-			auto occupant = owner[target];
-			owner[target] = moving;
-			match[moving] = target;
-			if (occupant == unmatched)
-				return true;
-			moving = occupant;
-			target = routes[target];
-		}
-	}
-
-	// Any free eligible enqueue extends the prefix matching. Preference
-	// becomes binding only when committing against the complete matching.
-	bool extend(size_t index)
-	{
-		auto target = preferred(index, null, true);
-		if (target == unmatched)
-			return place(index);
-		owner[target] = index;
-		match[index] = target;
-		return true;
-	}
-
-	void commit(size_t index, ref ClaudeQueueOutcome[int] outcomes)
-	{
-		auto placed = place(index);
-		assert(placed, "feasible Claude queue claim must have an eligible enqueue");
-		committed[index] = true;
-		auto claim = claims[index];
-		outcomes[enqueues[match[index]].line] = ClaudeQueueOutcome(
-			claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
-			claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
-	}
+	foreach (ref j; match)
+		--j;
+	failure = claims.length;
+	return match;
 }
 
 enum RowKind { other, queueOperation, user, assistant }
@@ -1000,8 +1047,7 @@ private bool isValidClaudeCrossSessionText(const(char)[] value)
 /// Claude's `hmn` formatter round-trip check (`oT` and the Unicode lookalike
 /// table in `tVt`) is deliberately not ported because it is unbounded across
 /// releases and the origin gate is invisible on enqueue rows anyway. Any
-/// resulting over-approximation is sound because `QueueMatching.preferred`
-/// always prefers direct raw matches over alternate-only matches.
+/// resulting over-approximation supplies second-tier evidence to the matcher.
 private Nullable!string claudeCrossSessionWithoutHopChain(string content)
 {
 	import std.algorithm : endsWith, startsWith;
@@ -1588,83 +1634,111 @@ unittest
 		`{"type":"user","uuid":"00000000-0000-4000-8000-00000000000d","isMeta":true,"message":{"content":"A"}}`,
 	];
 
-	bool reference(string[] history, out ClaudeQueueOutcome[int] outcomes)
+	size_t[] bruteForce(const Entry[] enqueues, const Claim[] claims)
 	{
-		Entry[] enqueues;
-		string[][int] merged;
-		Claim[] claims;
-		bool[int] duplicates;
-		try
-			claims = extractClaims(history, enqueues, merged, duplicates);
-		catch (ClaudeHistoryError)
-			return false;
-		auto ordered = claims.filter!(claim => claim.kind != ClaimKind.withdrawal).array
-			~ claims.filter!(claim => claim.kind == ClaimKind.withdrawal).array;
-		bool[] used = new bool[enqueues.length];
-		ClaudeQueueOutcome[int] matches;
-		foreach (entry; enqueues)
-			matches[entry.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
+		size_t[] ordered;
+		foreach (withdrawal; [false, true])
+			foreach (i, claim; claims)
+				if ((claim.kind == ClaimKind.withdrawal) == withdrawal)
+					ordered ~= i;
 
-		bool search(size_t next)
+		auto used = new bool[enqueues.length];
+		auto chosen = new size_t[claims.length];
+		size_t[] best;
+		size_t bestPenalty = size_t.max;
+
+		// Traverse rank vectors in order, so ties retain the first assignment.
+		void visit(size_t pos, size_t penalty)
 		{
-			if (next == ordered.length)
-				return true;
-			auto claim = ordered[next];
-			size_t[] order;
-			bool tier0(Entry entry)
+			if (pos == ordered.length)
 			{
-				return claim.acceptance(entry) == Claim.Acceptance.direct
-					&& (!claim.preferText || entry.evidence == claim.evidence);
-			}
-			foreach (offset; 0 .. enqueues.length)
-			{
-				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (tier0(enqueues[i]))
-					order ~= i;
-			}
-			foreach (offset; 0 .. enqueues.length)
-			{
-				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (!tier0(enqueues[i]) && claim.accepts(enqueues[i]))
-					order ~= i;
-			}
-			foreach (i; order)
-			{
-				auto entry = enqueues[i];
-				if (used[i] || entry.line >= claim.deadline)
-					continue;
-				used[i] = true;
-				if (search(next + 1))
+				if (penalty < bestPenalty)
 				{
-					matches[entry.line] = ClaudeQueueOutcome(
-						claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
-						claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
-					return true;
+					best = chosen.dup;
+					bestPenalty = penalty;
 				}
-				used[i] = false;
+				return;
 			}
-			return false;
+
+			auto i = ordered[pos];
+			auto claim = claims[i];
+			foreach (rank; 0 .. 2)
+				foreach (offset; 0 .. enqueues.length)
+				{
+					auto j = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
+					auto entry = enqueues[j];
+					if (used[j] || entry.line >= claim.deadline || !claim.accepts(entry))
+						continue;
+					bool equal = entry.evidence == claim.evidence;
+					bool first = equal || (!claim.preferText && !claim.isEvidenceConstrained)
+						|| (entry.evidence.contentless && claim.acceptsOmittedContent);
+					if (rank != (first ? 0 : 1))
+						continue;
+					chosen[i] = j;
+					used[j] = true;
+					visit(pos + 1, penalty + !first);
+					used[j] = false;
+				}
 		}
 
-		auto complete = search(0);
-		outcomes = matches;
-		return complete;
+		visit(0, 0);
+		return best;
 	}
 
 	string[] history = [intro];
-	void enumerate(size_t remaining, const(string)[] rows)
+	void check()
 	{
-		ClaudeQueueOutcome[int] expected, actual;
-		auto complete = reference(history, expected);
-		auto classified = true;
 		auto content = history.join("\n");
+		Entry[] enqueues;
+		Claim[] claims;
+		string[][int] merged;
+		bool[int] duplicates;
+		ClaudeHistoryError extractionError;
+		try
+			claims = extractClaims(history, enqueues, merged, duplicates);
+		catch (ClaudeHistoryError error)
+			extractionError = error;
+
+		ClaudeQueueOutcome[int] actual;
+		ClaudeHistoryError rejected;
 		try
 			actual = classifyClaudeQueueRecords(content, null).outcomes;
-		catch (ClaudeHistoryError)
-			classified = false;
-		assert(classified == complete, content);
-		if (complete)
-			assert(actual == expected, content);
+		catch (ClaudeHistoryError error)
+			rejected = error;
+		if (extractionError !is null)
+		{
+			assert(rejected !is null && rejected.physicalLine == extractionError.physicalLine
+				&& rejected.field == extractionError.field, content);
+			return;
+		}
+
+		auto match = bruteForce(enqueues, claims);
+		if (match is null && claims.length)
+		{
+			assert(rejected !is null, content);
+			foreach (i, claim; claims)
+				if (bruteForce(enqueues, claims[0 .. i + 1]) is null)
+				{
+					assert(rejected.physicalLine.get == claim.outcomeLine
+						&& rejected.field == (claim.isEvidenceConstrained ? "content" : "operation"), content);
+					return;
+				}
+			assert(0, "an infeasible full history must have an infeasible prefix");
+		}
+		assert(rejected is null, content);
+		ClaudeQueueOutcome[int] expected;
+		foreach (entry; enqueues)
+			expected[entry.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
+		foreach (i, claim; claims)
+			expected[enqueues[match[i]].line] = ClaudeQueueOutcome(
+				claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
+				claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
+		assert(actual == expected, content);
+	}
+
+	void enumerate(size_t remaining, const(string)[] rows)
+	{
+		check();
 		if (remaining == 0)
 			return;
 		foreach (row; rows)
@@ -2004,6 +2078,21 @@ version (unittest)
 		enum blockPrompt = `[{"type":"text","text":` ~ promptText
 			~ `},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAen63NgAAAAASUVORK5CYII="}}]`;
 
+		enum dequeue = `{"type":"queue-operation","operation":"dequeue"}`;
+		enum stripped = `"<cross-session-message from=\"uds:a\">\nB\n</cross-session-message>"`;
+		enum rawA = `"<cross-session-message from=\"uds:a\" hop-chain=\"9b849f5b72e29d0431960dd2\">\nB\n</cross-session-message>"`;
+		enum rawB = `"<cross-session-message from=\"uds:a\" hop-chain=\"779a4b4aae511b0823547546\">\nB\n</cross-session-message>"`;
+
+		static string echoRow(string uuid, string content)
+		{
+			return `{"type":"user","uuid":"` ~ uuid ~ `","message":{"role":"user","content":` ~ content ~ "}}";
+		}
+
+		static string pop(string content)
+		{
+			return `{"type":"queue-operation","operation":"popOne","content":` ~ content ~ "}";
+		}
+
 		static string enqueue(string content)
 		{
 			return `{"type":"queue-operation","operation":"enqueue","content":` ~ content ~ "}";
@@ -2022,6 +2111,56 @@ version (unittest)
 				~ uuid ~ `","prompt":` ~ prompt ~ "}}";
 		}
 	}
+}
+
+@("Claude queue leaves exact text for an echo after an unmatched peer delivery")
+unittest
+{
+	import std.array : join;
+	alias H = ClaudeContentlessSteeringHistory;
+	enum peer = "00000000-0000-4000-8000-00000000000d";
+	auto content = [
+		H.start, H.enqueue(`"B"`), H.enqueue(`"A"`), H.dequeue,
+		`{"type":"user","uuid":"` ~ peer ~ `","isMeta":true,"origin":{"kind":"peer"},"message":{"content":"wrapped"}}`,
+		H.dequeue, H.echoRow("echo", `"B"`),
+	].join("\n");
+	assert(classifyClaudeQueueRecords(content, null).outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 7, "echo", 6),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 5, peer, 4),
+	]);
+}
+
+@("Claude queue counts linked block omission as first-tier evidence")
+unittest
+{
+	import std.array : join;
+	alias H = ClaudeContentlessSteeringHistory;
+	auto content = [
+		H.start, H.enqueue(H.promptText), H.omittedEnqueue,
+		H.remove(H.blockUuid, H.promptText), H.attachment(H.blockUuid, H.blockPrompt),
+		H.dequeue, H.echoRow("echo", H.promptText),
+	].join("\n");
+	assert(classifyClaudeQueueRecords(content, null).outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 7, "echo", 6),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, H.blockUuid),
+	]);
+}
+
+@("Claude queue preserves raw pop evidence when an earlier echo has no exact match")
+unittest
+{
+	import std.array : join;
+	alias H = ClaudeContentlessSteeringHistory;
+	auto content = [
+		H.start, H.enqueue(H.stripped), H.enqueue(H.rawA),
+		H.dequeue, H.echoRow("echo", H.rawB), H.pop(H.stripped),
+	].join("\n");
+	assert(classifyClaudeQueueRecords(content, null).outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 6),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 5, "echo", 4),
+	]);
+	assert(claudeQueueRecordsDependentOn(content, line => line == 5) == [3: true, 4: true]);
+	assert(claudeQueueRecordsDependentOn(content, line => line == 6) == [2: true, 6: true]);
 }
 
 @("Claude replay attributes block and text steering in either attachment order")
@@ -2433,7 +2572,7 @@ unittest
 		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\n" ~ `hop-chain="` ~ hop ~ `"` ~ "\n</cross-session-message>").get
 		== `<cross-session-message from="uds:a">` ~ "\n" ~ `hop-chain="` ~ hop ~ `"` ~ "\n</cross-session-message>");
 
-	// Round-trip is not ported (see `preferred`): inputs matching Ui's regex
+	// Round-trip is not ported: inputs matching Ui's regex
 	// produce a stripped alternative even when hmn's oT/tVt would rewrite them.
 	assert(claudeCrossSessionWithoutHopChain(
 		`<cross-session-message from="uds:a" hop-chain="` ~ hop ~ `">` ~ "\nbody </cross-session-message> tail\n</cross-session-message>").get
