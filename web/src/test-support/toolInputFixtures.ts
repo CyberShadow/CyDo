@@ -222,6 +222,22 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { receiverThreadIds: ["sample-receiver"] },
     derived: { "receiverThreadIds.0": hiddenText },
   },
+  "codex/sendMessage": {
+    name: "sendMessage",
+    driver: "codex",
+    sample: { prompt: "Sample message", receiverThreadIds: [] },
+  },
+  "codex/followupTask": {
+    name: "followupTask",
+    driver: "codex",
+    sample: { prompt: "Sample follow-up prompt", receiverThreadIds: [] },
+  },
+  "codex/interruptAgent": {
+    name: "interruptAgent",
+    driver: "codex",
+    sample: { receiverThreadIds: ["sample-receiver"] },
+    derived: { "receiverThreadIds.0": hiddenText },
+  },
   "codex/webSearch": {
     name: "webSearch",
     driver: "codex",

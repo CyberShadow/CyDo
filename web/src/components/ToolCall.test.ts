@@ -62,6 +62,8 @@ import {
   TaskWaitingView,
   ToolCall,
   callTargetTid,
+  codexAgentStatesKind,
+  decodeAgentsStates,
   formatCydoTaskResultItem,
   operationResultKind,
   resolveResultKind,
@@ -461,9 +463,12 @@ describe("default visibility", () => {
     "codex/exec": true,
     "codex/exec_command": true,
     "codex/fileChange": true,
+    "codex/followupTask": false,
+    "codex/interruptAgent": false,
     "codex/local_shell_call": true,
     "codex/resumeAgent": false,
     "codex/sendInput": false,
+    "codex/sendMessage": false,
     "codex/spawnAgent": false,
     "codex/subAgentActivity": false,
     "codex/wait": false,
@@ -824,15 +829,19 @@ describe("default visibility", () => {
     ["claude/Workflow", undefined, true],
     ["claude/Write", "confirmation", false],
     ["codex/apply_patch", "confirmation", false],
-    ["codex/closeAgent", "confirmation", false],
+    ["codex/closeAgent", undefined, true],
     ["codex/commandExecution", "command", true],
     ["codex/exec", "command", true],
     ["codex/exec_command", "command", true],
     ["codex/fileChange", "confirmation", false],
+    ["codex/followupTask", undefined, true],
+    ["codex/interruptAgent", undefined, true],
+    ["codex/listAgents", "query", true],
     ["codex/local_shell_call", "command", true],
-    ["codex/resumeAgent", "confirmation", false],
-    ["codex/sendInput", "confirmation", false],
-    ["codex/spawnAgent", "confirmation", false],
+    ["codex/resumeAgent", undefined, true],
+    ["codex/sendInput", undefined, true],
+    ["codex/sendMessage", undefined, true],
+    ["codex/spawnAgent", undefined, true],
     ["codex/subAgentActivity", "confirmation", false],
     ["codex/wait", "command", true],
     ["codex/webSearch", "remote", true],
@@ -942,6 +951,195 @@ describe("default visibility", () => {
         null,
     ).toBe(visible);
   }
+
+  const childThreadId = "sample-child-thread";
+  const childReply = "**Child reply**";
+
+  function collaborationResult(status: string, message: string | null) {
+    return {
+      agentsStates: {
+        [childThreadId]: message === null ? { status } : { status, message },
+      },
+    };
+  }
+
+  it.each([
+    [
+      "completed reply",
+      collaborationResult("completed", childReply),
+      "agent",
+      [{ threadId: childThreadId, status: "completed", message: childReply }],
+    ],
+    [
+      "child error",
+      collaborationResult("errored", "Usage limit reached"),
+      "agent",
+      [
+        {
+          threadId: childThreadId,
+          status: "errored",
+          message: "Usage limit reached",
+        },
+      ],
+    ],
+    [
+      "all messages absent",
+      {
+        agentsStates: {
+          [childThreadId]: { status: "running" },
+          second: { status: "pendingInit" },
+        },
+        extra: true,
+      },
+      "confirmation",
+      [
+        { threadId: childThreadId, status: "running", message: null },
+        { threadId: "second", status: "pendingInit", message: null },
+      ],
+      { extra: true },
+    ],
+    ["an empty map", { agentsStates: {} }, "confirmation", []],
+    [
+      "a malformed state",
+      { agentsStates: { [childThreadId]: { status: "running", message: 42 } } },
+      undefined,
+      undefined,
+    ],
+    [
+      "a null wire message",
+      {
+        agentsStates: { [childThreadId]: { status: "running", message: null } },
+      },
+      undefined,
+      undefined,
+    ],
+    ["a missing map", undefined, undefined, undefined],
+  ] as const)(
+    "decodes and classifies Codex collaboration results with %s",
+    (_, toolResult, kind, agents, rest: Record<string, unknown> = {}) => {
+      expect(decodeAgentsStates(toolResult)).toEqual(
+        agents === undefined ? undefined : { agents, rest },
+      );
+      expect(
+        codexAgentStatesKind({ input: {}, result: makeResult({ toolResult }) }),
+      ).toBe(kind);
+    },
+  );
+
+  it.each([
+    ["codex/spawnAgent", "pendingInit"],
+    ["codex/sendInput", "running"],
+    ["codex/resumeAgent", "running"],
+    ["codex/closeAgent", "shutdown"],
+    ["codex/wait", "running"],
+    ["codex/sendMessage", "running"],
+    ["codex/followupTask", "running"],
+    ["codex/interruptAgent", "interrupted"],
+  ])(
+    "%s opens collaboration results only when a child has a message",
+    (key, status) => {
+      const fixture = resultFixture(key, {
+        receiverThreadIds: [childThreadId],
+      });
+      const acknowledgement = makeResult(
+        { toolResult: collaborationResult(status, null) },
+        "Collaboration status",
+      );
+      expect(
+        resolveResultKind(toolViews[key], fixture.sample, acknowledgement),
+      ).toBe("confirmation");
+      expect(
+        renderResult(fixture, acknowledgement).querySelector(
+          ".tool-result-container",
+        ),
+      ).toBeNull();
+
+      const toolResult = collaborationResult("completed", childReply);
+      const reply = makeResult({ toolResult });
+      expect(resolveResultKind(toolViews[key], fixture.sample, reply)).toBe(
+        "agent",
+      );
+      expect(
+        renderResult(fixture, reply).querySelector(
+          ".tool-result-container strong",
+        )?.textContent,
+      ).toBe("Child reply");
+      expect(
+        unknownToolResultFields(fixture.name, undefined, "codex", toolResult),
+      ).toEqual({});
+    },
+  );
+
+  it("links a completed Codex child result to the virtual task", () => {
+    const owner = makeTaskState(101);
+    const child = {
+      ...makeTaskState(102, false, false, "Child task"),
+      parentTid: 101,
+      resourceKind: "codex_thread" as const,
+      resourceId: childThreadId,
+    };
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, {
+          name: "wait",
+          driver: "codex",
+          input: { receiverThreadIds: [childThreadId] },
+          taskTid: 101,
+          result: makeResult({
+            toolResult: collaborationResult("completed", childReply),
+          }),
+        }),
+        {
+          tasks: new Map([
+            [owner.uuid, owner],
+            [child.uuid, child],
+          ]),
+        },
+      ),
+    );
+    const result = root.querySelector(".tool-result-container");
+    expect(result?.textContent).toContain("Task result from");
+    const link = result?.querySelector(
+      '[data-testid="codex-child-result-open"]',
+    );
+    expect(link?.getAttribute("href")).toBe("/task/102");
+    expect(link?.textContent).toContain("Child task");
+  });
+
+  it("shows a Codex child error under the unresolved thread ID", () => {
+    const root = renderResult(
+      resultFixture("codex/wait", { receiverThreadIds: [childThreadId] }),
+      makeResult({
+        toolResult: collaborationResult("errored", "**Usage limit reached**"),
+      }),
+    );
+    const result = root.querySelector(".tool-result-container");
+    expect(result?.textContent).toContain("Error from");
+    expect(result?.querySelector("code")?.textContent).toBe(childThreadId);
+    expect(result?.querySelector("strong")?.textContent).toBe(
+      "Usage limit reached",
+    );
+    expect(
+      result?.querySelector('[data-testid="codex-child-result-open"]'),
+    ).toBeNull();
+  });
+
+  it("opens a failed Codex close even when the child has no reply", () => {
+    const fixture = resultFixture("codex/closeAgent", {
+      receiverThreadIds: [childThreadId],
+    });
+    const result = makeResult({
+      isError: true,
+      toolResult: collaborationResult("shutdown", null),
+    });
+    expect(
+      resolveResultKind(toolViews["codex/closeAgent"], fixture.sample, result),
+    ).toBe("confirmation");
+    expect(
+      renderResult(fixture, result).querySelector(".tool-result-container"),
+    ).not.toBeNull();
+  });
 
   it.each([
     [{ status: "armed", message: "Waiting" }, "confirmation", false],

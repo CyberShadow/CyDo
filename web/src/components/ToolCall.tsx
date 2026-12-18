@@ -1279,6 +1279,9 @@ function isCodexCollaboration(
       "codex/sendInput",
       "codex/resumeAgent",
       "codex/closeAgent",
+      "codex/sendMessage",
+      "codex/followupTask",
+      "codex/interruptAgent",
     ) ||
     (toolIs(name, driver, toolServer, "codex/wait") &&
       Array.isArray(input.receiverThreadIds))
@@ -2479,6 +2482,40 @@ const waitUntilResultKind: ResultKindOf = ({ result }) =>
     ? "confirmation"
     : undefined;
 
+const decodeAgentState = object((fields) => {
+  const status = fields.take("status", string);
+  const message = fields.take("message", string);
+  return status === undefined ? undefined : { status, message };
+});
+
+export const decodeAgentsStates = object((fields) => {
+  const states = fields.take(
+    "agentsStates",
+    object(() => ({})),
+  );
+  if (states === undefined) return undefined;
+  const agents = [];
+  for (const [threadId, value] of Object.entries(states.rest)) {
+    const state = decodeAgentState(value);
+    if (state === undefined || Object.hasOwn(state.rest, "message"))
+      return undefined;
+    agents.push({
+      threadId,
+      status: state.status,
+      message: state.message ?? null,
+    });
+  }
+  return { agents };
+});
+
+export const codexAgentStatesKind: ResultKindOf = ({ result }) => {
+  const decoded = decodeAgentsStates(result.toolResult);
+  if (decoded === undefined) return undefined;
+  return decoded.agents.some(({ message }) => message !== null)
+    ? "agent"
+    : "confirmation";
+};
+
 // Unverified tools stay unregistered. For OpenCode, see the classification
 // in the tool-call default expansion plan's per-tool audit.
 export const toolViews: Readonly<Record<string, ToolView>> = {
@@ -2508,18 +2545,46 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "codex/fileChange": { input: fileChangeView, result: "confirmation" },
   "codex/apply_patch": { input: applyPatchView, result: "confirmation" },
   "codex/exec": { input: execView, result: "command" },
-  "codex/wait": { input: codexWaitView, result: "command" },
+  "codex/wait": {
+    input: codexWaitView,
+    result: (call) =>
+      Array.isArray(call.input.receiverThreadIds)
+        ? codexAgentStatesKind(call)
+        : "command",
+  },
   "codex/subAgentActivity": {
     input: codexSubAgentActivityView,
     result: "confirmation",
   },
-  "codex/spawnAgent": { input: codexCollaborationView, result: "confirmation" },
-  "codex/sendInput": { input: codexCollaborationView, result: "confirmation" },
+  "codex/spawnAgent": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
+  "codex/sendInput": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
   "codex/resumeAgent": {
     input: codexCollaborationView,
-    result: "confirmation",
+    result: codexAgentStatesKind,
   },
-  "codex/closeAgent": { input: codexCollaborationView, result: "confirmation" },
+  "codex/closeAgent": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
+  "codex/sendMessage": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
+  "codex/followupTask": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
+  "codex/interruptAgent": {
+    input: codexCollaborationView,
+    result: codexAgentStatesKind,
+  },
+  "codex/listAgents": { result: "query" },
   "codex/webSearch": { input: textSubtitle("query"), result: "remote" },
   "codex/commandExecution": { input: shellView(), result: "command" },
   "codex/local_shell_call": { input: shellView(), result: "command" },
@@ -3518,6 +3583,27 @@ function ClaudeSubagentLink({
   );
 }
 
+function useCodexChildTid(taskTid: number | undefined, threadId: string) {
+  const store = useTaskStore();
+  return useLayoutExternalStore(store.subscribeIndex("lineage"), () => {
+    if (taskTid === undefined) return undefined;
+    const tasks = store.index("lineage");
+    const { byTid } = lineageLookup(tasks);
+    const viewedTask = byTid.get(taskTid);
+    if (!viewedTask) return undefined;
+    const getTask = (tid: number) => byTid.get(tid);
+    const ownerTid = resourceOwnerTid(viewedTask, getTask);
+    return ownerTid === undefined
+      ? undefined
+      : (findResourceTask(
+          { tasks, getTask },
+          ownerTid,
+          "codex_thread",
+          threadId,
+        )?.tid ?? undefined);
+  });
+}
+
 function CodexChildLink({
   taskTid,
   threadId,
@@ -3525,28 +3611,51 @@ function CodexChildLink({
   taskTid: number;
   threadId: string;
 }) {
-  const store = useTaskStore();
-  const childTid = useLayoutExternalStore(
-    store.subscribeIndex("lineage"),
-    () => {
-      const tasks = store.index("lineage");
-      const { byTid } = lineageLookup(tasks);
-      const viewedTask = byTid.get(taskTid);
-      if (!viewedTask) return undefined;
-      const getTask = (tid: number) => byTid.get(tid);
-      const ownerTid = resourceOwnerTid(viewedTask, getTask);
-      return ownerTid === undefined
-        ? undefined
-        : findResourceTask(
-            { tasks, getTask },
-            ownerTid,
-            "codex_thread",
-            threadId,
-          )?.tid;
-    },
-  );
+  const childTid = useCodexChildTid(taskTid, threadId);
   return childTid == null ? null : (
     <TaskLink layout="chip" tid={childTid} testId="codex-child-open" />
+  );
+}
+
+const codexStateCaptions = new Map([
+  ["completed", resultTaskCaption("codex/wait", "success")!],
+  ["errored", "Error from"],
+  ["running", "Running"],
+  ["pendingInit", "Starting"],
+  ["interrupted", "Interrupted"],
+  ["shutdown", "Closed"],
+  ["notFound", "Not found"],
+]);
+
+function CodexAgentStatesResult({
+  taskTid,
+  threadId,
+  status,
+  message,
+}: {
+  taskTid: number | undefined;
+  threadId: string;
+  status: string;
+  message: string | null;
+}) {
+  const childTid = useCodexChildTid(taskTid, threadId);
+  return (
+    <div class="cydo-task-spec">
+      <TaskLinkCaption caption={codexStateCaptions.get(status) ?? status}>
+        {childTid === undefined ? (
+          <code>{threadId}</code>
+        ) : (
+          <TaskLink
+            layout="row"
+            tid={childTid}
+            testId="codex-child-result-open"
+          />
+        )}
+      </TaskLinkCaption>
+      {message !== null && (
+        <TaskResultMarkdown tid={childTid ?? null} text={message} />
+      )}
+    </div>
   );
 }
 
@@ -3631,6 +3740,9 @@ export const ToolCall = memo(
       result?.toolResult,
     );
     const resultText = result ? extractResultText(result.content) : null;
+    const codexAgents = isCodexCollaboration(name, driver, toolServer, input)
+      ? decodeAgentsStates(result?.toolResult)?.agents
+      : undefined;
     const cydoTaskItems = toolIs(
       name,
       driver,
@@ -3864,6 +3976,16 @@ export const ToolCall = memo(
       ) : semanticShellDiffStdout?.trim() ? (
         <div data-testid="semantic-shell-diff">
           <DiffResult content={semanticShellDiffStdout} />
+        </div>
+      ) : codexAgents?.length ? (
+        <div class="tool-input-formatted">
+          {codexAgents.map((agent) => (
+            <CodexAgentStatesResult
+              key={agent.threadId}
+              taskTid={taskTid}
+              {...agent}
+            />
+          ))}
         </div>
       ) : cydoTaskItems ? (
         <div class="tool-input-formatted">

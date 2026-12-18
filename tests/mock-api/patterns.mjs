@@ -364,6 +364,10 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
 
   let match;
 
+  match = userText.trim().match(/^spawn child then wait(?:\s+([\s\S]+))?$/);
+  if (match)
+    return { type: "spawn_child_then_wait", message: match[1] ?? "SPIKE_CHILD" };
+
   match = userText.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
   if (match) return { type: "spawn_child", message: match[1] ?? "SPIKE_CHILD" };
 

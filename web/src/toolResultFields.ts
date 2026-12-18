@@ -40,13 +40,15 @@ const knownResultFields: Record<string, Set<string>> = {
   ]),
   "codex/local_shell_call": new Set([]),
   "codex/exec_command": new Set([]),
-  // Native V1 collaboration reports child state in the result. The child
-  // task shows its current status, and the original state remains in Raw.
+  // The Codex collaboration renderer shows child states and messages.
   "codex/spawnAgent": new Set(["agentsStates"]),
   "codex/sendInput": new Set(["agentsStates"]),
   "codex/resumeAgent": new Set(["agentsStates"]),
   "codex/closeAgent": new Set(["agentsStates"]),
   "codex/wait": new Set(["agentsStates"]),
+  "codex/sendMessage": new Set(["agentsStates"]),
+  "codex/followupTask": new Set(["agentsStates"]),
+  "codex/interruptAgent": new Set(["agentsStates"]),
   "claude/Read": new Set(["type", "file"]),
   "claude/Edit": new Set([
     "filePath",

@@ -1451,6 +1451,45 @@ function handleResponses(req, res) {
     const fixtureText = extractPromptTextSpan(fixtureInput);
     const fixtureIntent = fixtureText === intentText ? intent : null;
 
+    if (fixtureIntent?.type === "spawn_child_then_wait") {
+      const turn = input.slice(fixtureInputIndex + 1);
+      const outputs = new Map(
+        turn
+          .filter((item) => item.type === "function_call_output")
+          .map(({ call_id, output }) => [call_id, output]),
+      );
+      const calls = turn.filter(
+        (item) => item.type === "function_call" && outputs.has(item.call_id),
+      );
+      const [spawn, wait] = calls;
+      const target = spawn && JSON.parse(outputs.get(spawn.call_id)).agent_id;
+      if (spawn && !target)
+        throw new Error("Expected an agent_id from the collaboration spawn");
+      const stages = [
+        ["spawn_agent", { message: fixtureIntent.message }],
+        ["wait_agent", { targets: [target], timeout_ms: 540_000 }],
+        ["close_agent", { target }],
+        ["resume_agent", { id: target }],
+        ["send_input", { target, message: "SPIKE_CHILD" }],
+        ["wait_agent", { targets: [target] }],
+      ];
+      if (calls.some((call, index) => call.name !== stages[index]?.[0]))
+        throw new Error("Unexpected collaboration fixture tool sequence");
+      const status = wait && JSON.parse(outputs.get(wait.call_id)).status[target];
+      if (wait && (!status || !("completed" in status || "errored" in status)))
+        throw new Error("Expected a completed or errored child after waiting");
+      const stage = stages[calls.length];
+      if (!stage || (calls.length === 3 && status.errored)) {
+        oaiStreamTextResponse(res, "spawn child then wait done");
+      } else {
+        const [name, args] = stage;
+        oaiStreamFunctionCallResponse(
+          res, name, args, undefined, undefined, "multi_agent_v1",
+        );
+      }
+      return;
+    }
+
     if (fixtureIntent?.type === "spawn_child") {
       if (hasToolOutput(input.slice(fixtureInputIndex))) {
         oaiStreamTextResponse(res, "spawn child done");
