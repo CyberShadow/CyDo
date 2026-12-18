@@ -38,14 +38,21 @@ function tryParsePartialJson(
   // If the string ends with an odd number of backslashes, complete the
   // dangling escape sequence so the closing quote isn't consumed by it.
   let inString = false;
+  let stringStart = -1;
   for (let i = 0; i < s.length; i++) {
     if (s[i] === "\\" && inString) {
       i++;
       continue;
     }
-    if (s[i] === '"') inString = !inString;
+    if (s[i] === '"') {
+      inString = !inString;
+      if (inString) stringStart = i;
+    }
   }
-  if (inString) {
+  if (inString && stringStart === s.length - 1) {
+    // The string has just started. Let the boundary fallback drop its field.
+    s = s.slice(0, -1);
+  } else if (inString) {
     let trailingBs = 0;
     for (let j = s.length - 1; j >= 0; j--) {
       if (s[j] === "\\") trailingBs++;
