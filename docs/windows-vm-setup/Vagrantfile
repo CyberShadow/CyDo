@@ -53,14 +53,15 @@ Vagrant.configure("2") do |config|
   # Forward SSH (after bootstrap-ssh.ps1 has enabled it) and RDP.
   # Use id: "ssh" to override Vagrant's auto-added default rule rather than
   # collide with it.
-  config.vm.network "forwarded_port", guest: 22,   host: 2222, host_ip: "127.0.0.1", id: "ssh"
-  config.vm.network "forwarded_port", guest: 3389, host: 3389, host_ip: "127.0.0.1", id: "rdp"
+  config.vm.network "forwarded_port", guest: 22,   host: Integer(ENV.fetch("CYDO_VM_SSH_PORT", "2222")), host_ip: "127.0.0.1", id: "ssh"
+  config.vm.network "forwarded_port", guest: 3389, host: Integer(ENV.fetch("CYDO_VM_RDP_PORT", "3389")), host_ip: "127.0.0.1", id: "rdp"
 
   # Default /vagrant synced folder uses rsync, which isn't on Windows. We
   # don't need it — provisioning copies specific files via "file" providers.
   config.vm.synced_folder ".", "/vagrant", disabled: true
 
   config.vm.provider :libvirt do |lv|
+    lv.default_prefix = ENV.fetch("CYDO_VM_PREFIX", "cydo_windows_builder_")
     lv.driver         = "kvm"
     lv.cpu_mode       = "host-passthrough"
     lv.cpus           = 4
@@ -152,16 +153,25 @@ Vagrant.configure("2") do |config|
     inline: <<~PWSH
       $ErrorActionPreference = "Stop"
 
-      Write-Host "winget version:"
-      winget --version
+      # WinRM does not get the interactive account's App Installer alias.
+      function Get-Winget {
+        $appInstaller = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller |
+          Sort-Object Version -Descending | Select-Object -First 1
+        Join-Path $appInstaller.InstallLocation "winget.exe"
+      }
 
-      # winget's `configure` subcommand is gated behind an experimental flag
-      # that has to be enabled once per machine.
+      Write-Host "winget version:"
+      & (Get-Winget) --version
+
+      # Enabling configure can update the App Installer package in place.
       Write-Host "Enabling winget configure feature..."
-      winget configure --enable
+      & (Get-Winget) configure --enable
+      if ($LASTEXITCODE -ne 0) {
+        throw "winget configure --enable failed with exit code $LASTEXITCODE"
+      }
 
       Write-Host "Applying cydo-windev.yaml..."
-      winget configure `
+      & (Get-Winget) configure `
         --file "C:\\cydo-windev.yaml" `
         --accept-configuration-agreements `
         --disable-interactivity

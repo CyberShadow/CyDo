@@ -42,6 +42,27 @@ while ($true) {
         Start-Sleep -Seconds 2
     }
 }
+# The box ships shared host keys. Replace them before publishing this VM's key.
+$hostKeyMarker = 'C:\ProgramData\ssh\cydo-host-keys-generated'
+if (-not (Test-Path -LiteralPath $hostKeyMarker)) {
+    Stop-Service sshd
+    Get-ChildItem -LiteralPath 'C:\ProgramData\ssh' -Filter 'ssh_host_*_key*' |
+        Remove-Item -Force
+    $sshd = (Get-CimInstance Win32_Service -Filter "Name = 'sshd'").PathName.Trim('"')
+    & (Join-Path (Split-Path $sshd) 'ssh-keygen.exe') -A
+    if ($LASTEXITCODE -ne 0) { throw 'Generating unique SSH host keys failed' }
+    New-Item -ItemType File -Path $hostKeyMarker | Out-Null
+}
+$hostKeyAcl = New-Object System.Security.AccessControl.FileSecurity
+$systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$adminsSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$hostKeyAcl.SetOwner($systemSid)
+$hostKeyAcl.SetAccessRuleProtection($true, $false)
+foreach ($sid in $systemSid, $adminsSid) {
+    $hostKeyAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
+}
+Get-ChildItem -LiteralPath 'C:\ProgramData\ssh' -Filter 'ssh_host_*_key' |
+    Set-Acl -AclObject $hostKeyAcl
 Start-Service sshd
 
 Write-Host "==> Opening firewall TCP/22..."
