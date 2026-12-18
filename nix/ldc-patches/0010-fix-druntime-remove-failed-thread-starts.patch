@@ -1,0 +1,84 @@
+From 8b213a60f85a80a513865d8e922fad9b9f16f5c8 Mon Sep 17 00:00:00 2001
+From: Vladimir Panteleev <git@cy.md>
+Date: Fri, 18 Dec 2026 07:59:26 +0000
+Subject: [PATCH] fix(druntime): clean up failed thread starts
+
+Thread.start registers the thread before starting it. If startup throws,
+the thread stays in the pending list and thread_joinAll spins at exit.
+
+Backport the upstream failure guard and share the pending-list removal
+with ThreadBase.add. Run the guard before releasing the thread lock.
+---
+ runtime/druntime/src/core/thread/osthread.d   |  1 +
+ runtime/druntime/src/core/thread/threadbase.d | 36 ++++++++++---------
+ 2 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/runtime/druntime/src/core/thread/osthread.d b/runtime/druntime/src/core/thread/osthread.d
+index 4989615..753dcd2 100644
+--- a/runtime/druntime/src/core/thread/osthread.d
++++ b/runtime/druntime/src/core/thread/osthread.d
+@@ -512,6 +512,7 @@ class Thread : ThreadBase
+         scope(exit) slock.unlock_nothrow();
+         {
+             incrementAboutToStart(this);
++            scope(failure) decrementAboutToStart(this);
+ 
+             version (Posix)
+             {
+diff --git a/runtime/druntime/src/core/thread/threadbase.d b/runtime/druntime/src/core/thread/threadbase.d
+index fb2e4e6..9fd26f6 100644
+--- a/runtime/druntime/src/core/thread/threadbase.d
++++ b/runtime/druntime/src/core/thread/threadbase.d
+@@ -674,6 +674,24 @@ package(core.thread):
+         pAboutToStart[nAboutToStart - 1] = t;
+     }
+ 
++    package static void decrementAboutToStart(ThreadBase t) nothrow @nogc
++    {
++        size_t idx = -1;
++        foreach (i, thr; pAboutToStart[0 .. nAboutToStart])
++        {
++            if (thr is t)
++            {
++                idx = i;
++                break;
++            }
++        }
++        assert(idx != -1);
++        import core.stdc.string : memmove;
++        memmove(pAboutToStart + idx, pAboutToStart + idx + 1, size_t.sizeof * (nAboutToStart - idx - 1));
++        pAboutToStart =
++            cast(ThreadBase*)realloc(pAboutToStart, size_t.sizeof * --nAboutToStart);
++    }
++
+     //
+     // Add a thread to the global thread list.
+     //
+@@ -690,23 +708,7 @@ package(core.thread):
+         assert(t.isRunning); // check this with slock to ensure pthread_create already returned
+         assert(!suspendDepth); // must be 0 b/c it's only set with slock held
+ 
+-        if (rmAboutToStart)
+-        {
+-            size_t idx = -1;
+-            foreach (i, thr; pAboutToStart[0 .. nAboutToStart])
+-            {
+-                if (thr is t)
+-                {
+-                    idx = i;
+-                    break;
+-                }
+-            }
+-            assert(idx != -1);
+-            import core.stdc.string : memmove;
+-            memmove(pAboutToStart + idx, pAboutToStart + idx + 1, size_t.sizeof * (nAboutToStart - idx - 1));
+-            pAboutToStart =
+-                cast(ThreadBase*)realloc(pAboutToStart, size_t.sizeof * --nAboutToStart);
+-        }
++        if (rmAboutToStart) decrementAboutToStart(t);
+ 
+         if (sm_tbeg)
+         {
+-- 
+2.56.0
+
