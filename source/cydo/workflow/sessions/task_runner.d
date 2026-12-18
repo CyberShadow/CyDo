@@ -19,6 +19,7 @@ import std.typecons : Nullable, Rebindable, rebindable;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
+import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
@@ -511,8 +512,28 @@ private struct Interruption
 	Nullable!MemoryKillNotice memoryKill;
 }
 
+struct LaunchGitProbes
+{
+	string[] checkouts;
+	launchSandbox.GitMetadata[] metadata;
+
+	void grant(ref SandboxPaths paths, string path, PathAccess access, SandboxPathOrigin origin)
+	{
+		foreach (i, checkout; checkouts)
+		{
+			if (checkout == path)
+			{
+				launchSandbox.grantGitMetadata(paths, metadata[i], access, origin);
+				return;
+			}
+		}
+		throw new Exception("Task checkout changed while its launch was being prepared: " ~ path);
+	}
+}
+
 struct TaskSessionRunnerHost
 {
+	Promise!LaunchGitProbes delegate(LaunchGitProbes delegate()) runLaunchProbe;
 	void delegate(int, ExtensionDialogSession) attachExtensionDialogs;
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
@@ -785,6 +806,8 @@ version (unittest) private immutable emptyNativeHistoryEnv = PreparedNativeHisto
 
 version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults(TaskSessionRunnerHost host)
 {
+	if (host.runLaunchProbe is null)
+		host.runLaunchProbe = (LaunchGitProbes delegate() job) => resolve(job());
 	if (host.currentNativeHistoryEnv is null)
 		host.currentNativeHistoryEnv = () => &emptyNativeHistoryEnv;
 	if (host.currentAgentScopeHost is null)
@@ -867,6 +890,8 @@ class TaskSessionRunner
 	private LiveHistoryBinding[int] liveHistoryBindings_;
 	private NativeHistorySourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
+	/// Pool members are allocated in the order Alive transitions began, even if probes finish out of order.
+	private Promise!void allocationTail_;
 	private ulong nextDiskGateToken_;
 	private PendingDiskExit[int] pendingDiskExits_;
 	private struct EndScan { ulong token; void delegate(SharedTmpExclusivity) finish; }
@@ -934,6 +959,8 @@ class TaskSessionRunner
 		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
 		assert(host.resourceTids !is null, "Task session runner requires resourceTids");
 		host_ = host;
+		if (host_.runLaunchProbe is null)
+			host_.runLaunchProbe = (LaunchGitProbes delegate() job) => threadAsync(job);
 		version (unittest)
 		{
 			if (host_.hasOutstandingWork is null)
@@ -3276,17 +3303,23 @@ public:
 		SharedTmpRuns.Run sharedTmpRun;
 	}
 
-	package(cydo) void spawnTaskSession(int tid)
+	version (unittest) package(cydo) void spawnTaskSession(int tid)
 	{
-		installTaskSession(tid, startTaskSession(tid));
+		installTaskSession(tid, startTaskSession(tid, inlineGitMetadataSource()));
 	}
 
-	private StartedTaskSession startTaskSession(int tid)
+	private TaskData* requireTaskForStart(int tid)
 	{
 		auto td = requireTask(tid, "Task must exist before spawning session");
 		assert(!td.paused, "Paused task must not start a session");
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
+		return td;
+	}
+
+	private StartedTaskSession startTaskSession(int tid, GitMetadataSource gitMetadata)
+	{
+		auto td = requireTaskForStart(tid);
 		auto selected = host_.taskAgent(td);
 		if (selected.name.state == TaskAgentState.unallocatedPool)
 		{
@@ -3309,7 +3342,7 @@ public:
 		auto taskAgent = selected.require();
 		auto typeDef = inheritedTaskTypeDef(td);
 		scope (failure) releaseTaskLaunch(td);
-		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef, inlineGitMetadataSource());
+		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef, gitMetadata);
 		td = requireTask(tid, "Task disappeared before session creation");
 		discardPendingExit(tid);
 		td.wasKilledByUser = false;
@@ -4171,7 +4204,7 @@ public:
 		host_.resetHistoryWatermarkOnly(tid);
 	}
 
-	private Promise!ProcessState transitionToAlive(int tid)
+	private Promise!ProcessState aliveRefusal(int tid)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
@@ -4191,17 +4224,116 @@ public:
 			return reject!ProcessState(new Exception((*operation).wakeRefusal()));
 		}
 
-		StartedTaskSession started;
+		// The transition serves any live wake. A cancellation here drains only stale goals.
+		if (!td.processQueue.alivePending)
+			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task start was cancelled"));
+
+		return null;
+	}
+
+	private LaunchGitProbes delegate() launchProbeJob(const TaskData* td)
+	{
+		auto workDir = td.repoPath;
+		if (workDir.length == 0 || !(td.isGitCheckout || td.hasWorktree))
+			return null;
+
+		string[] checkouts = [workDir];
+		if (td.hasWorktree)
+			checkouts ~= host_.worktreePath(td);
+		return makeLaunchProbeJob(checkouts.idup);
+	}
+
+	private static LaunchGitProbes delegate() makeLaunchProbeJob(immutable(string)[] checkouts)
+	{
+		return () {
+			auto probes = LaunchGitProbes(checkouts.dup,
+				new launchSandbox.GitMetadata[checkouts.length]);
+			foreach (i, checkout; checkouts)
+				probes.metadata[i] = launchSandbox.probeGitMetadata(checkout);
+			return probes;
+		};
+	}
+
+	private Promise!ProcessState failStart(int tid, Exception failure)
+	{
+		resetFailedStartupHistory(tid);
+		reportLaunchFailure(tid, failure);
+		return reject!ProcessState(failure);
+	}
+
+	private Promise!ProcessState transitionToAlive(int tid)
+	{
+		if (auto refused = aliveRefusal(tid))
+			return refused;
+
+		LaunchGitProbes delegate() job;
+		bool needsAllocation;
 		try
-			started = startTaskSession(tid);
-		catch (Exception e)
 		{
-			resetFailedStartupHistory(tid);
-			reportLaunchFailure(tid, e);
-			return reject!ProcessState(e);
+			auto td = requireTaskForStart(tid);
+			job = launchProbeJob(td);
+			needsAllocation = host_.taskAgent(td).name.state == TaskAgentState.unallocatedPool;
 		}
-		installTaskSession(tid, started);
-		return resolve(ProcessState.Alive);
+		catch (Exception e)
+			return failStart(tid, e);
+
+		auto probed = job is null ? null : host_.runLaunchProbe(job);
+		Promise!void ready, done;
+		if (needsAllocation)
+		{
+			ready = allocationTail_;
+			done = new Promise!void;
+			allocationTail_ = done;
+		}
+
+		Promise!ProcessState finish(LaunchGitProbes probes, Exception probeFailure = null)
+		{
+			scope (exit)
+				if (done !is null)
+				{
+					if (allocationTail_ is done)
+						allocationTail_ = null;
+					done.fulfill();
+				}
+
+			if (auto refused = aliveRefusal(tid))
+				return refused;
+			if (probeFailure !is null)
+				return reject!ProcessState(probeFailure);
+
+			StartedTaskSession started;
+			try
+				started = startTaskSession(tid, &probes.grant);
+			catch (Exception e)
+				return failStart(tid, e);
+			installTaskSession(tid, started);
+			return resolve(ProcessState.Alive);
+		}
+
+		if (probed is null && ready is null)
+			return finish(LaunchGitProbes.init);
+
+		auto gap = probed is null ? resolve(LaunchGitProbes.init) : probed;
+		if (ready !is null)
+		{
+			auto probe = gap;
+			gap = ready.then(() => probe);
+		}
+
+		Promise!ProcessState finishAsync(LaunchGitProbes probes, Exception failure)
+		{
+			try
+				return finish(probes, failure);
+			catch (Exception e)
+			{
+				// Fail fast if admission, failure reporting, or installation throws.
+				onNextTick(socketManager, { throw e; });
+				return new Promise!ProcessState;
+			}
+		}
+
+		return gap.then((LaunchGitProbes probes) => finishAsync(probes, null),
+			(Exception failure) => finishAsync(LaunchGitProbes.init, failure));
 	}
 
 	Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
@@ -5844,7 +5976,7 @@ unittest
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 	));
 
-	auto failure = collectException!AssertError(runner.startTaskSession(task.tid));
+	auto failure = collectException!AssertError(runner.spawnTaskSession(task.tid));
 	assert(failure !is null && failure.msg == "Task must support resume before spawning its session");
 	assert(task.wasKilledByUser);
 }
@@ -11151,6 +11283,567 @@ version (unittest) private void observeKillPublications(MemoryExitFixture fixtur
 			task.processQueue.alivePending, task.processQueue.deadPending, runner.taskCanKill(tid));
 	};
 	runner.host_.pauseAvailabilityChanged = runner.host_.publishTaskSnapshot;
+}
+
+version (unittest) private final class LaunchProbeFixture
+{
+	MemoryExitFixture lifecycle;
+	TaskSessionRunner runner;
+	TaskData* task;
+	string worktree;
+	LaunchGitProbes delegate() job;
+	Promise!LaunchGitProbes pendingProbe;
+	int probeCalls;
+	int historyResets;
+	string[] assignments;
+	Exception rejection;
+	bool resumed;
+
+	this(GitMetadataLaunchFixture git, bool realWorker = false)
+	{
+		lifecycle = new MemoryExitFixture(git.root, TaskStatus.active, "", false);
+		task = lifecycle.task;
+		task.projectPath = git.primaryRepo;
+		task.worktreeTid = task.tid;
+		worktree = git.linkedCheckout;
+		auto host = lifecycle.runner.host_;
+		host.worktreePath = (const TaskData*) => worktree;
+		host.effectiveCwd = (const TaskData*) => worktree;
+		host.snapshotTaskIds = () => [task.tid];
+		host.resetHistoryWatermarkOnly = (int tid) { ++historyResets; };
+		if (realWorker)
+			host.runLaunchProbe = null;
+		else
+			host.runLaunchProbe = (LaunchGitProbes delegate() probe) {
+				assert(++probeCalls == 1 && job is null);
+				job = probe;
+				pendingProbe = new Promise!LaunchGitProbes;
+				return pendingProbe;
+			};
+		runner = lifecycle.runner = new TaskSessionRunner(host);
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
+	}
+
+	void wake(bool userReopen = false)
+	{
+		runner.wakeSession(task.tid, (AgentSession) => resolve(), userReopen: userReopen).then({ resumed = true; },
+			(Exception error) { rejection = error; }).ignoreResult();
+	}
+
+	void holdWake(bool userReopen = false)
+	{
+		wake(userReopen);
+		drainNextTicks();
+		assert(job !is null && probeCalls == 1);
+		assert(task.processQueue.alivePending && !resumed && rejection is null);
+		assert(lifecycle.agent.sessions.length == 0 && runner.sessionForTask(task.tid) is null);
+	}
+
+	void release()
+	{
+		assert(job !is null);
+		auto result = job();
+		job = null;
+		pendingProbe.fulfill(result);
+		drainNextTicks();
+	}
+
+	void assertStarted()
+	{
+		assert(resumed && rejection is null && lifecycle.agent.sessions.length == 1);
+		assert(runner.sessionForTask(task.tid) is lifecycle.agent.sessions[0]);
+		assert(!task.processQueue.alivePending);
+		assert(task.launch.nativeHistoryProfile.root.length > 0);
+	}
+
+	void assertFailed(string reason)
+	{
+		import std.algorithm : canFind;
+
+		assert(cast(TaskWakeFailed) rejection && rejection.msg == reason);
+		assert(!resumed && !task.processQueue.alivePending);
+		assert(lifecycle.agent.sessions.length == 0 && runner.sessionForTask(task.tid) is null);
+		assert(task.status == TaskStatus.failed && task.error == reason);
+		assert(historyResets == 1 && lifecycle.diagnostics.length == 1);
+		assert(lifecycle.diagnostics[0].canFind("Failed to resume session")
+			&& lifecycle.diagnostics[0].canFind(reason));
+	}
+}
+
+@("A pending Git probe leaves the loop responsive and installs the inline launch grants")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pending", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		fixture.wake();
+		bool otherTickRan;
+		onNextTick(socketManager, { otherTickRan = true; });
+		drainNextTicks();
+		assert(otherTickRan && fixture.job !is null && fixture.probeCalls == 1);
+		assert(!fixture.resumed && fixture.rejection is null);
+		assert(fixture.lifecycle.agent.sessions.length == 0);
+		assert(fixture.runner.sessionForTask(fixture.task.tid) is null);
+		assert(fixture.task.processQueue.alivePending);
+		assert(fixture.runner.pauseUnavailable(fixture.task, "") == "Task is starting");
+
+		fixture.release();
+		fixture.assertStarted();
+		auto paths = fixture.task.launch.sandbox.paths;
+		auto typeDef = fixture.runner.inheritedTaskTypeDef(fixture.task);
+		auto inlineLaunch = fixture.runner.prepareTaskSessionLaunch(
+			fixture.task.tid, fixture.lifecycle.agent, typeDef);
+		scope (exit) launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
+		assert(paths.snapshot() == inlineLaunch.processLaunch.sandbox.paths.snapshot());
+		assert(!paths.exact(git.commonGitDir).isNull && !paths.exact(git.linkedGitDir).isNull);
+	});
+}
+
+version (unittest) private void configureLaunchProbePool(LaunchProbeFixture fixture, GitMetadataLaunchFixture git)
+{
+	import cydo.domain.agents.pool_selection : PoolAllocator;
+	import cydo.protocol : PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+
+	auto lifecycle = fixture.lifecycle;
+	auto runner = fixture.runner;
+	lifecycle.addTask(2, TaskStatus.active, "", false);
+
+	auto config = runner.host_.currentConfig();
+	foreach (name; ["a", "b"])
+		config.agents.runnable[name] = config.agents.runnable["claude"];
+	config.agents.pools["rotation"] = AgentPoolConfig(null, PoolSpec(["a", "b"], PoolStrategy.round_robin));
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(config.agents, 0));
+	runner.host_.allocatePoolMember = (int tid) {
+		auto task = tid in lifecycle.tasks;
+		task.agentName = allocator.allocate(task.agentName, null, 0);
+		fixture.assignments ~= task.agentName;
+	};
+	runner.host_.taskAgent = (const TaskData* task) => TaskAgent(
+		resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound),
+		lifecycle.agent);
+	foreach (ref task; lifecycle.tasks)
+	{
+		task.agentName = "rotation";
+		task.projectPath = git.primaryRepo;
+		task.worktreeTid = 1;
+	}
+}
+
+@("Pool assignment follows wake order when the second launch probe finishes first")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-order", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		configureLaunchProbePool(fixture, git);
+		auto lifecycle = fixture.lifecycle;
+		auto runner = fixture.runner;
+		LaunchGitProbes delegate()[] jobs;
+		Promise!LaunchGitProbes[] gates;
+		runner.host_.runLaunchProbe = (LaunchGitProbes delegate() job) {
+			jobs ~= job;
+			auto gate = new Promise!LaunchGitProbes;
+			gates ~= gate;
+			return gate;
+		};
+		runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		runner.resumeTask(2).ignoreResult();
+		drainNextTicks();
+		assert(jobs.length == 2 && lifecycle.agent.sessions.length == 0);
+
+		gates[1].fulfill(jobs[1]());
+		drainNextTicks();
+		assert(runner.sessionForTask(1) is null && runner.sessionForTask(2) is null);
+		gates[0].fulfill(jobs[0]());
+		drainNextTicks();
+		assert(runner.sessionForTask(1) !is null && runner.sessionForTask(2) !is null);
+		assert(runner.allocationTail_ is null);
+		assert([lifecycle.tasks[1].agentName, lifecycle.tasks[2].agentName] == ["a", "b"]);
+	});
+}
+
+@("A pool launch without Git waits for an earlier pool launch with a held probe")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-without-git", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		configureLaunchProbePool(fixture, git);
+		fixture.lifecycle.tasks[2].projectPath = null;
+		fixture.lifecycle.tasks[2].worktreeTid = 0;
+		fixture.holdWake();
+		fixture.runner.resumeTask(2).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 1 && fixture.lifecycle.agent.sessions.length == 0);
+		assert(fixture.assignments.length == 0);
+
+		fixture.release();
+		assert(fixture.lifecycle.agent.sessions.length == 2);
+		assert(fixture.assignments == ["a", "b"]);
+		assert(fixture.runner.allocationTail_ is null);
+	});
+}
+
+@("A carried Git probe failure releases the next pool launch")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.file : remove;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-failure", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		configureLaunchProbePool(fixture, git);
+		fixture.lifecycle.tasks[2].projectPath = null;
+		fixture.lifecycle.tasks[2].worktreeTid = 0;
+		fixture.holdWake();
+		fixture.runner.resumeTask(2).ignoreResult();
+		drainNextTicks();
+		assert(fixture.lifecycle.agent.sessions.length == 0);
+		remove(buildPath(git.linkedCheckout, ".git"));
+
+		fixture.release();
+		assert(cast(TaskWakeFailed) fixture.rejection
+			&& fixture.rejection.msg.startsWith("Failed to resolve Git metadata --git-dir for "));
+		assert(fixture.runner.sessionForTask(1) is null && fixture.task.status == TaskStatus.failed);
+		assert(fixture.historyResets == 1 && fixture.lifecycle.diagnostics.length == 1);
+		assert(fixture.runner.sessionForTask(2) !is null && fixture.assignments == ["a", "b"]);
+		assert(fixture.runner.allocationTail_ is null);
+	});
+}
+
+@("A rejected Git probe promise releases the next pool launch")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-rejection", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		configureLaunchProbePool(fixture, git);
+		fixture.lifecycle.tasks[2].projectPath = null;
+		fixture.lifecycle.tasks[2].worktreeTid = 0;
+		fixture.holdWake();
+		fixture.runner.resumeTask(2).ignoreResult();
+		drainNextTicks();
+		assert(fixture.lifecycle.agent.sessions.length == 0);
+
+		fixture.pendingProbe.reject(new Exception("Git probe worker rejected"));
+		drainNextTicks();
+		assert(cast(TaskWakeFailed) fixture.rejection && fixture.rejection.msg == "Git probe worker rejected");
+		assert(fixture.runner.sessionForTask(1) is null && fixture.runner.sessionForTask(2) !is null);
+		assert(fixture.assignments == ["a"] && fixture.runner.allocationTail_ is null);
+	});
+}
+
+version (unittest) private void checkKilledForkSourceProbe(bool retry)
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-kill-fork-source", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto task = fixture.task;
+		const tid = task.tid;
+		task.status = TaskStatus.completed;
+		task.agentName = "codex";
+		task.agentSessionId = "source-thread";
+
+		auto agent = new UnattachedExitTestCodexAgent;
+		auto runner = fixture.runner;
+		auto config = runner.host_.currentConfig();
+		auto configured = config.agents.runnable["claude"];
+		configured.driver.value = AgentDriver.codex;
+		config.agents.runnable["codex"] = configured;
+		runner.host_.taskAgent = (const TaskData* td) => testTaskAgent(td.agentName, agent);
+		runner.host_.broadcastHistoryOperations = (int) {};
+		int launchFailures;
+		runner.host_.taskLaunchFailed = (int, string) { ++launchFailures; };
+		fixture.holdWake();
+
+		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+		void delegate(int) confirmedExit;
+		auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+		operation.attachOwner(new CodexForkSourceOwner(source, task.agentSessionId));
+		runner.registerForkSourceOperation(tid, operation);
+		operation.routeReady.except((Exception) { releaseLease(); }).ignoreResult();
+
+		assert(runner.killPlan(tid, true).action == TaskSessionRunner.KillAction.closeForkSource);
+		assert(runner.killTask(tid, true) is null && source.inputClosed);
+		confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(cast(SessionSubmissionCancelled) fixture.rejection);
+		assert(!runner.nativeHistorySourceOperationInProgress(tid) && task.historyOperations == 0);
+		assert(!task.processQueue.deadPending);
+
+		auto oldRejection = fixture.rejection;
+		Exception retryRejection;
+		bool retried;
+		if (retry)
+			runner.resumeTask(tid).then({ retried = true; },
+				(Exception error) { retryRejection = error; }).ignoreResult();
+
+		fixture.release();
+		assert(!fixture.resumed && fixture.rejection is oldRejection);
+		assert(!task.processQueue.alivePending && fixture.probeCalls == 1);
+		assert(launchFailures == 0 && fixture.historyResets == 0 && fixture.lifecycle.diagnostics.length == 0);
+		if (retry)
+		{
+			assert(retried, retryRejection is null ? "Replacement Resume did not settle" : retryRejection.msg);
+			assert(agent.launchCount == 1 && runner.sessionForTask(tid) !is null);
+		}
+		else
+		{
+			assert(agent.launchCount == 0 && runner.sessionForTask(tid) is null);
+			assert(task.status == TaskStatus.completed);
+		}
+	});
+}
+
+@("A killed Codex fork source cannot revive the canceled Resume after its probe")
+unittest
+{
+	checkKilledForkSourceProbe(false);
+}
+
+@("A new Resume uses the held probe after a killed Codex fork source exits")
+unittest
+{
+	checkKilledForkSourceProbe(true);
+}
+
+version (unittest) private void checkEndWithWorkflowWake(bool beforeTransition)
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-end", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto runner = fixture.runner;
+		const tid = fixture.task.tid;
+		Exception userRejection, workflowRejection;
+		bool workflowSettled;
+		int userWrites, workflowWrites;
+		runner.wakeSession(tid, (AgentSession) {
+			++userWrites;
+			return resolve();
+		}, userReopen: true).except((Exception error) { userRejection = error; }).ignoreResult();
+		if (!beforeTransition)
+		{
+			drainNextTicks();
+			assert(fixture.job !is null);
+		}
+		runner.wakeSession(tid, (AgentSession target) {
+			assert(target is runner.sessionForTask(tid));
+			++workflowWrites;
+			return resolve();
+		}).then({ workflowSettled = true; },
+			(Exception error) { workflowRejection = error; }).ignoreResult();
+		runner.requestTaskEnd(tid);
+		drainNextTicks();
+		assert(fixture.job !is null, "End prevented the workflow wake from reaching the probe");
+		assert(!fixture.task.processQueue.deadPending && fixture.task.processQueue.alivePending);
+		fixture.release();
+
+		assert(workflowSettled, workflowRejection is null ? "Workflow wake did not settle" : workflowRejection.msg);
+		assert(cast(SessionSubmissionCancelled) userRejection && userWrites == 0 && workflowWrites == 1);
+		assert(fixture.lifecycle.agent.sessions.length == 1);
+		assert(!fixture.task.processQueue.deadPending && !fixture.task.processQueue.alivePending);
+	});
+}
+
+@("End during a held Git probe preserves the workflow wake")
+unittest
+{
+	checkEndWithWorkflowWake(false);
+}
+
+@("End before an Alive transition preserves the workflow wake")
+unittest
+{
+	checkEndWithWorkflowWake(true);
+}
+
+version (unittest) private void checkRefusedPoolProbe(bool shutdown)
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-refused-pool", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		configureLaunchProbePool(fixture, git);
+		auto runner = fixture.runner;
+		fixture.task.status = TaskStatus.pending;
+		fixture.task.firstSubmissionAccepted = false;
+		fixture.holdWake(userReopen: true);
+		if (shutdown)
+		{
+			fixture.lifecycle.shuttingDown = true;
+			fixture.task.processQueue.refuseWakesOnShutdown();
+			fixture.release();
+			assert(cast(TaskWakeFailed) fixture.rejection && fixture.rejection.msg == "Shutting down");
+		}
+		else
+		{
+			assert(runner.killTask(1, true) is null);
+			fixture.lifecycle.tasks[2].projectPath = null;
+			fixture.lifecycle.tasks[2].worktreeTid = 0;
+			runner.resumeTask(2).ignoreResult();
+			drainNextTicks();
+			fixture.release();
+			assert(cast(SessionSubmissionCancelled) fixture.rejection);
+			assert(runner.sessionForTask(2) !is null);
+		}
+
+		assert(runner.sessionForTask(1) is null && fixture.task.agentName == "rotation",
+			"Refused task was pinned to " ~ fixture.task.agentName);
+		assert(fixture.task.status == TaskStatus.pending && !fixture.task.agentBound);
+		assert(fixture.assignments == (shutdown ? null : ["a"]));
+		assert(runner.allocationTail_ is null);
+	});
+}
+
+@("Kill during a held Git probe preserves the pool cursor for the following wake")
+unittest
+{
+	checkRefusedPoolProbe(false);
+}
+
+@("Shutdown during a held Git probe leaves the pool draft unallocated")
+unittest
+{
+	checkRefusedPoolProbe(true);
+}
+
+@("Kill and subtree Kill prevent a held Git probe from starting a session")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (tree; [false, true])
+		withGitMetadataLaunchFixture(gitEnv, "launch-probe-kill", (GitMetadataLaunchFixture git) {
+			auto fixture = new LaunchProbeFixture(git);
+			fixture.holdWake();
+			const tid = fixture.task.tid;
+			if (tree)
+				assert(fixture.runner.killTaskTree(tid, (int) => true).length == 0);
+			else
+				assert(fixture.runner.killTask(tid, true) is null);
+			assert(fixture.task.treeKilled == tree && fixture.task.status == TaskStatus.failed);
+			auto queue = fixture.task.processQueue;
+			assert(queue.deadPending);
+			bool dead;
+			queue.requestDead(() { dead = true; }).ignoreResult();
+			fixture.release();
+			assert(dead && !queue.deadPending && !queue.alivePending);
+			assert(cast(SessionSubmissionCancelled) fixture.rejection);
+			assert(!fixture.resumed && fixture.lifecycle.agent.sessions.length == 0);
+			assert(fixture.runner.sessionForTask(tid) is null);
+		});
+}
+
+@("Shutdown refuses a wake whose Git probe is held without reporting launch failure")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-shutdown", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		string[] transitionFailures;
+		fixture.runner.host_.taskLaunchFailed = (int tid, string reason) {
+			transitionFailures ~= reason;
+		};
+		fixture.holdWake();
+		fixture.lifecycle.shuttingDown = true;
+		fixture.task.processQueue.refuseWakesOnShutdown();
+		fixture.release();
+
+		assert(cast(TaskWakeFailed) fixture.rejection && fixture.rejection.msg == "Shutting down");
+		assert(transitionFailures == ["Shutting down"]);
+		assert(fixture.historyResets == 0 && fixture.lifecycle.diagnostics.length == 0);
+		assert(!fixture.resumed && fixture.lifecycle.agent.sessions.length == 0);
+		assert(fixture.runner.sessionForTask(fixture.task.tid) is null);
+	});
+}
+
+@("A Git probe failure surfaces the inline error and resets startup history")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.exception : collectException;
+	import std.file : remove;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-failure", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		fixture.holdWake();
+		remove(buildPath(git.linkedCheckout, ".git"));
+		auto inlineFailure = collectException(fixture.runner.prepareTaskSessionLaunch(
+			fixture.task.tid, fixture.lifecycle.agent, fixture.runner.inheritedTaskTypeDef(fixture.task)));
+		assert(inlineFailure !is null
+			&& inlineFailure.msg.startsWith("Failed to resolve Git metadata --git-dir for "));
+		fixture.release();
+		fixture.assertFailed(inlineFailure.msg);
+	});
+}
+
+@("A different worktree path after probing causes a clean launch failure")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-path-drift", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		fixture.holdWake();
+		fixture.worktree = buildPath(git.workspaceRoot, "moved");
+		fixture.release();
+		fixture.assertFailed("Task checkout changed while its launch was being prepared: "
+			~ fixture.worktree);
+	});
+}
+
+@("A task without a checkout starts without invoking the Git probe runner")
+unittest
+{
+	auto scratch = TestDir("launch-without-git");
+	auto fixture = new LaunchProbeFixture(GitMetadataLaunchFixture(
+		root: scratch.path, workspaceRoot: scratch.path));
+	fixture.task.worktreeTid = 0;
+	fixture.wake();
+	drainNextTicks();
+	assert(fixture.probeCalls == 0);
+	fixture.assertStarted();
+}
+
+@("The production Git probe worker installs a session through the event loop")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-worker", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git, true);
+		fixture.wake();
+		// Start the transition and exhaust main-thread callbacks before servicing
+		// the worker's completion anchor.
+		drainNextTicks();
+		assert(fixture.task.processQueue.alivePending && fixture.lifecycle.agent.sessions.length == 0);
+		socketManager.loop();
+		fixture.assertStarted();
+	});
+}
+
+@("An install exception after a held Git probe escapes on the event loop")
+unittest
+{
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-install-exception", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		fixture.holdWake();
+		auto failure = new Exception("unexpected session installation failure");
+		fixture.runner.host_.publishTaskSnapshot = (int) { throw failure; };
+
+		assert(collectException(fixture.release()) is failure);
+		assert(fixture.lifecycle.agent.sessions.length == 1);
+		assert(!fixture.resumed && fixture.rejection is null);
+		assert(fixture.historyResets == 0 && fixture.lifecycle.diagnostics.length == 0);
+	});
 }
 
 @("Queued startup publishes Kill before mapping and clears it after Kill")

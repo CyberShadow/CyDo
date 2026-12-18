@@ -2511,6 +2511,65 @@ unittest
 		.inFlightUiNonceLineage) !is null);
 }
 
+@("Deleting a draft during its Git probe silently retires the browser submission")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : DeferredExitTestAgent, GitMetadataLaunchFixture,
+		LaunchGitProbes, withGitMetadataLaunchFixture;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "delete-draft-during-probe", (GitMetadataLaunchFixture git) {
+		auto fixture = new GatedSubmissionFixture(":memory:", git.root);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(git.root);
+		auto app = fixture.app;
+		const tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.projectPath = git.primaryRepo;
+		task.agentName = "claude";
+		task.status = TaskStatus.pending;
+		task.firstSubmissionAccepted = false;
+
+		auto agent = new DeferredExitTestAgent;
+		app.runtimeState.testAgentsByName["claude"] = agent;
+		LaunchGitProbes delegate() job;
+		auto gate = new Promise!LaunchGitProbes;
+		string[] transitionFailures;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: &app.lookupTask,
+			taskAgent: &app.taskAgent,
+			shuttingDown: () => false,
+			publishTaskSnapshot: (int) {},
+			runLaunchProbe: (LaunchGitProbes delegate() probe) {
+				assert(job is null);
+				job = probe;
+				return gate;
+			},
+			taskLaunchFailed: (int failedTid, string reason) {
+				assert(failedTid == tid);
+				transitionFailures ~= reason;
+			},
+		));
+		app.taskSessionRunner = runner;
+		auto queue = task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		drainNextTicks();
+		assert(job !is null && queue.alivePending && !task.agentBound);
+		assert(agent.sessions.length == 0 && runner.sessionForTask(tid) is null);
+
+		app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: tid));
+		assert(queue.taskDeleted && tid !in app.tasks);
+		auto sentBeforeRelease = fixture.socket.sent.length;
+		gate.fulfill(job());
+		drainNextTicks();
+		assert(transitionFailures == ["Task not found"]);
+		assert(agent.sessions.length == 0 && runner.sessionForTask(tid) is null);
+		assert(!queue.alivePending && fixture.socket.sent.length == sentBeforeRelease);
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+	});
+}
+
 @("Deleting an unpublished fork audits and removes its persisted draft")
 unittest
 {

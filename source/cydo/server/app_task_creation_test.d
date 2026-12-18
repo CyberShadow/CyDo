@@ -934,6 +934,7 @@ unittest
 	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
 		currentConfig: () => &fixture.app.runtimeState.testConfig(),
 		getTask: (int tid) => tid in fixture.app.tasks,
+		worktreePath: &fixture.app.taskPathResolver.worktreePath,
 		taskAgent: &fixture.app.taskAgent,
 		shuttingDown: () => false,
 		hasLiveBatchOwner: (int tid) => false,

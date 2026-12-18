@@ -760,6 +760,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		failLaunch = {
 			if (launching)
 			{
+				launching = false;
 				++launches;
 				throw new Exception("synchronous test launch failure");
 			}
@@ -771,7 +772,6 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 	if (synchronousFailure)
 		task.processQueue = new TaskProcessQueue((ProcessState state) {
 			launching = true;
-			scope (exit) launching = false;
 			return transition(state);
 		});
 	else
