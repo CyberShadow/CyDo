@@ -342,6 +342,7 @@ function AppContent() {
     interrupt,
     kill,
     setPaused,
+    checkConditionWait,
     closeStdin,
     resume,
     promote,
@@ -628,10 +629,11 @@ function AppContent() {
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
         if (
-          active?.alive &&
+          active &&
           !active.paused &&
           !active.ending &&
-          active.capabilities?.stop
+          (active.status === "sleeping" ||
+            (active.alive && active.capabilities?.stop))
         ) {
           e.preventDefault();
           closeStdin(active.uuid);
@@ -978,6 +980,7 @@ function AppContent() {
                           onInterrupt={interrupt}
                           onKill={kill}
                           onSetPaused={setPaused}
+                          onCheckConditionWait={checkConditionWait}
                           onCloseStdin={closeStdin}
                           onResume={resume}
                           onPromote={promote}

@@ -223,6 +223,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         closeStdin: state.closeStdin,
         resume: vi.fn(),
         setPaused: vi.fn(),
+        checkConditionWait: vi.fn(),
         promote: vi.fn(),
         fork: vi.fn(),
         undo: vi.fn(),

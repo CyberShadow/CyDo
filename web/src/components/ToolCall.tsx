@@ -1,6 +1,8 @@
 import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { useTaskStore } from "../useTaskStore";
 import { lineageLookup } from "../taskProjections";
+import { formatDuration } from "../time";
+import { Timestamp } from "./Timestamp";
 import {
   findResourceTask,
   resourceOwnerTid,
@@ -19,7 +21,7 @@ import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState } from "preact/hooks";
 import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
-import type { CarrierWait } from "../generated/protocol";
+import type { CarrierWait, ConditionWaitView } from "../generated/protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
@@ -60,6 +62,7 @@ import { ContextDisclosure } from "./ContextDisclosure";
 import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
+import pauseIcon from "../icons/pause.svg?raw";
 import questionIcon from "../icons/question.svg?raw";
 import { applyClaudeEdit } from "../lib/claudeEdit";
 import { FileDiffPreview } from "./file-preview/FileDiffPreview";
@@ -163,14 +166,16 @@ import { useSourceTree } from "../useSourceTree";
  *    bar as text, tags, or task chips, and omit explicit defaults. Long
  *    values and argument sets that would crowd the title bar go in the
  *    body. The input starts open when the view renders a body or leaves
- *    fields unconsumed. If no view can decode the input, all fields are
- *    unconsumed. A click overrides the live default, and an empty body
- *    never draws a band.
+ *    fields unconsumed, unless defaultCollapsed keeps a known body closed
+ *    (pending AskUserQuestion, whose interactive form shows the questions;
+ *    WaitUntil, whose live wait frame already shows the command). If no
+ *    view can decode the input, all fields are unconsumed. A click
+ *    overrides the live default, and an empty body never draws a band.
  *
  * 5. Folding: when input and output represent two halves of one interaction
  *    (AskUserQuestion: question in input, answer folded back in), only the
  *    merged view is shown. When the interactive form shows the pending
- *    question, formPending keeps the input collapsed by default.
+ *    question, defaultCollapsed keeps the input collapsed by default.
  */
 
 /** Check if tool is a shell command executor across agents. */
@@ -1288,7 +1293,7 @@ type ToolInputView = (
   subtitle?: ComponentChildren;
   body?: h.JSX.Element | h.JSX.Element[];
   filePaths?: string[];
-  formPending?: true;
+  defaultCollapsed?: true;
 } | null;
 
 type ResultKind =
@@ -1632,7 +1637,7 @@ const askQuestionView: ToolInputView = (fields, { ask, result, streaming }) => {
       ? questions[0]!.header
       : `${questions.length} questions`;
   return {
-    formPending: result === undefined ? true : undefined,
+    defaultCollapsed: result === undefined ? true : undefined,
     subtitle: caption && subtitleText(caption),
     body:
       questions.length > 0 || ask?.comment ? (
@@ -1721,7 +1726,7 @@ function timeoutTag(timeout: number | undefined) {
 }
 
 const shellView =
-  (variant?: "bash" | "unsandboxed"): ToolInputView =>
+  (variant?: "bash" | "unsandboxed" | "wait"): ToolInputView =>
   (fields, { result, streaming }) => {
     const action = extractShellActionCommand(result);
     let semanticBase: string | null = null;
@@ -1740,18 +1745,30 @@ const shellView =
     const description = fields.take("description", text);
     const timeout =
       variant === undefined ? undefined : fields.take("timeout", number);
+    const interval =
+      variant === "wait" ? fields.take("interval", number) : undefined;
     const background =
       variant === "bash" && fields.take("run_in_background", boolean);
     return {
+      defaultCollapsed: variant === "wait" ? true : undefined,
       subtitle: (
         <Fragment>
           {description && subtitleText(description)}
           {background && subtitleTag("background")}
-          {timeoutTag(
-            variant === "unsandboxed" && timeout !== undefined
-              ? timeout * 1000
-              : timeout,
-          )}
+          {variant === "wait"
+            ? subtitleTags(
+                interval === undefined || interval === 0
+                  ? "default interval"
+                  : `every ${formatDuration(interval)}`,
+                timeout !== undefined &&
+                  timeout !== 0 &&
+                  `timeout ${formatDuration(timeout)}`,
+              )
+            : timeoutTag(
+                variant === "unsandboxed" && timeout !== undefined
+                  ? timeout * 1000
+                  : timeout,
+              )}
         </Fragment>
       ),
       body: (
@@ -2521,6 +2538,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: shellView("unsandboxed"),
     result: "command",
   },
+  "cydo:WaitUntil": { input: shellView("wait"), result: "confirmation" },
   [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
   "cydo:CreateTask": { input: createTaskView, result: "confirmation" },
   "cydo:Ask": {
@@ -2564,7 +2582,9 @@ export function toolInputView(
     subtitle: decoded?.subtitle ?? null,
     filePaths: decoded?.filePaths,
     body,
-    inputOpen: body !== undefined && !decoded?.formPending,
+    inputOpen:
+      body !== undefined &&
+      (!decoded?.defaultCollapsed || Object.keys(rest).length > 0),
   };
 }
 
@@ -3153,17 +3173,219 @@ export function ToolSpinner({
   );
 }
 
+function ClockIcon({ title }: { title: string }) {
+  return (
+    <span class="action-icon" title={title}>
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="6" />
+        <path d="M8 4.5V8l2.5 1.5" />
+      </svg>
+    </span>
+  );
+}
+
+function TaskWaitingFrame({
+  testId,
+  icon,
+  title,
+  subtitle,
+  actions,
+  children,
+}: {
+  testId: string;
+  icon: ComponentChildren;
+  title: string;
+  subtitle?: ComponentChildren;
+  actions?: ComponentChildren;
+  children: ComponentChildren;
+}) {
+  return (
+    <div class="message task-waiting" data-testid={testId}>
+      <div class="task-waiting-header">
+        <span class="tool-icon">{icon}</span>
+        <span class="tool-name">{title}</span>
+        {subtitle}
+        {actions}
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export function TaskWaitingView({ waiting }: { waiting: CarrierWait }) {
   return (
-    <div class="message task-waiting" data-testid="task-waiting">
-      <div class="task-waiting-header">
-        <span class="tool-icon">
-          <ToolSpinner title="Waiting" answered={false} />
-        </span>
-        <span class="tool-name">Waiting on</span>
-      </div>
+    <TaskWaitingFrame
+      testId="task-waiting"
+      icon={<ToolSpinner title="Waiting" answered={false} />}
+      title="Waiting on"
+    >
       <CarrierWaitSection waiting={waiting} caller="task" />
-    </div>
+    </TaskWaitingFrame>
+  );
+}
+
+export function ConditionWaitSection({
+  wait,
+  paused,
+  waking,
+  disconnected,
+  onCheck,
+}: {
+  wait: ConditionWaitView;
+  paused?: boolean;
+  waking: boolean;
+  disconnected?: boolean;
+  onCheck?: () => void;
+}) {
+  const {
+    description,
+    command,
+    interval_seconds,
+    next_check_at,
+    last_check_at,
+    deadline_at,
+    checking,
+    check_count,
+    consecutive_errors,
+    last_check,
+  } = wait;
+  const reason = paused
+    ? "Paused"
+    : waking
+      ? "Waking…"
+      : checking
+        ? "Checking…"
+        : undefined;
+  const disabled = !!reason || !!disconnected;
+  const checkTitle =
+    reason ?? (disconnected ? "Disconnected" : "Run the condition check now");
+  const icon = paused ? (
+    <span
+      class="action-icon"
+      title="Paused"
+      dangerouslySetInnerHTML={{ __html: pauseIcon }}
+    />
+  ) : checking || waking ? (
+    <ToolSpinner title={checking ? "Checking…" : "Waking…"} answered={false} />
+  ) : (
+    <ClockIcon title="Waiting for next check" />
+  );
+  const lastErrorDetail =
+    consecutive_errors > 0 && last_check
+      ? last_check.launch_error ||
+        (last_check.timed_out
+          ? "timed out"
+          : last_check.signal
+            ? `signal ${last_check.signal}`
+            : `exit code ${last_check.exit_code}`)
+      : undefined;
+  const hasOutput =
+    last_check != null &&
+    (last_check.output.length > 0 || last_check.truncated);
+  return (
+    <TaskWaitingFrame
+      testId="condition-wait"
+      icon={icon}
+      title="Waiting until"
+      subtitle={
+        <Fragment>
+          {subtitleText(description)}
+          {subtitleTag(`every ${formatDuration(interval_seconds)}`)}
+          {reason && (
+            <span class="tool-subtitle-tag" role="status">
+              {reason}
+            </span>
+          )}
+        </Fragment>
+      }
+      actions={
+        onCheck && (
+          <span class="task-waiting-actions">
+            <button
+              type="button"
+              class="btn btn-background"
+              disabled={disabled}
+              title={checkTitle}
+              onClick={onCheck}
+            >
+              Check now
+            </button>
+          </span>
+        )
+      }
+    >
+      <div class="tool-input-formatted">
+        {next_check_at != null && (
+          <div class="tool-input-field">
+            <span class="field-label">next check:</span>
+            <span class="field-value">
+              {" "}
+              <Timestamp ms={next_check_at} />
+            </span>
+          </div>
+        )}
+        {last_check_at != null && last_check && (
+          <div class="tool-input-field" data-testid="condition-wait-last-check">
+            <span class="field-label">last check:</span>
+            <span class="field-value">
+              {" "}
+              <Timestamp ms={last_check_at} /> — #{check_count},{" "}
+              {last_check.outcome === "unmet" ? "not met" : last_check.outcome}
+            </span>
+          </div>
+        )}
+        {deadline_at != null && (
+          <div class="tool-input-field">
+            <span class="field-label">deadline:</span>
+            <span class="field-value">
+              {" "}
+              <Timestamp ms={deadline_at} />
+            </span>
+          </div>
+        )}
+        {lastErrorDetail && (
+          <div class="tool-input-field" data-testid="condition-wait-error">
+            <span class="field-label">last error:</span>
+            <span class="field-value tool-waiting-error">
+              {" "}
+              {lastErrorDetail} ({consecutive_errors} consecutive{" "}
+              {consecutive_errors === 1 ? "error" : "errors"})
+            </span>
+          </div>
+        )}
+        <ShellCommandInput
+          displayCommand={command}
+          semanticCommand={command}
+          streaming={false}
+        />
+      </div>
+      {hasOutput && (
+        <details
+          class="tool-result-section"
+          open={last_check.outcome === "error"}
+        >
+          <summary class="tool-result-header">
+            Last output{last_check.truncated ? " (truncated)" : ""}
+          </summary>
+          <div class="tool-result-container">
+            <CodePre
+              class={`tool-result${last_check.outcome === "error" ? " error" : ""}`}
+              copyText={last_check.output}
+            >
+              {last_check.output}
+            </CodePre>
+          </div>
+        </details>
+      )}
+    </TaskWaitingFrame>
   );
 }
 
@@ -3566,20 +3788,7 @@ export const ToolCall = memo(
                   }}
                 />
               ) : (
-                <span class="action-icon" title="Running in background">
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    aria-hidden="true"
-                  >
-                    <circle cx="8" cy="8" r="6" />
-                    <path d="M8 4.5V8l2.5 1.5" />
-                  </svg>
-                </span>
+                <ClockIcon title="Running in background" />
               )
             ) : result ? (
               result.isError ? (

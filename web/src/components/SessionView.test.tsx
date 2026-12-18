@@ -140,6 +140,90 @@ function session(
   );
 }
 
+it.each([false, true])(
+  "shows the waking state in the transcript when a sleeping task is alive=%s",
+  (alive) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      session(
+        {
+          historyLoaded: true,
+          status: "sleeping",
+          alive,
+          conditionWait: {
+            description: "Test marker is ready",
+            command: "test -e ready",
+            interval_seconds: 300,
+            started_at: 1,
+            checking: false,
+            check_count: 0,
+            consecutive_errors: 0,
+          },
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          onCheckConditionWait: vi.fn(),
+        },
+      ),
+    );
+    const panel = root.querySelector(
+      '.message-list [data-testid="condition-wait"]',
+    );
+    expect(panel).not.toBeNull();
+    expect(panel?.querySelector('[role="status"]')?.textContent ?? null).toBe(
+      alive ? "Waking…" : null,
+    );
+    const buttons = panel?.querySelectorAll<HTMLButtonElement>(
+      "button.btn-background",
+    );
+    expect(Array.from(buttons ?? [], (button) => button.disabled)).toEqual([
+      alive,
+    ]);
+    expect(panel?.textContent).toContain("every 5m");
+    expect(panel?.textContent).not.toContain("deadline");
+  },
+);
+
+it("disables condition wait controls while disconnected", () => {
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    session(
+      {
+        historyLoaded: true,
+        status: "sleeping",
+        alive: false,
+        conditionWait: {
+          description: "Test marker is ready",
+          command: "test -e ready",
+          interval_seconds: 300,
+          started_at: 1,
+          checking: false,
+          check_count: 0,
+          consecutive_errors: 0,
+        },
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      {
+        connectionStatus: "disconnected",
+        onCheckConditionWait: vi.fn(),
+      },
+    ),
+  );
+  const buttons = root.querySelectorAll<HTMLButtonElement>(
+    '[data-testid="condition-wait"] button.btn-background',
+  );
+  expect(Array.from(buttons, (button) => button.disabled)).toEqual([true]);
+  expect(Array.from(buttons, (button) => button.title)).toEqual([
+    "Disconnected",
+  ]);
+});
+
 it("keeps a paused task's draft editable and blocks Send until resumed", async () => {
   const root = roots.create();
   const onSend = vi.fn(() => true);

@@ -1801,6 +1801,21 @@ button.task-bar-title {
   padding: 8px 12px;
 }
 
+.task-waiting-header {
+  flex-wrap: wrap;
+}
+
+.task-waiting-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.task-waiting-actions .btn-background {
+  margin-left: 0;
+}
+
 .tool-header {
   cursor: pointer;
   user-select: none;
@@ -2006,8 +2021,12 @@ button.task-bar-title {
   flex-wrap: wrap;
 }
 
-/* Header details wrap in the expanded call and in the permission prompt. */
-:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+/* Header details wrap in the expanded call, waiting box, and permission prompt. */
+:is(
+    .tool-header[aria-expanded="true"],
+    .task-waiting-header,
+    .permission-prompt-tool-details
+  )
   :is(
     .tool-subtitle,
     .tool-subtitle-pattern,
@@ -2202,6 +2221,14 @@ button.task-bar-title {
 
 .tool-waiting .tool-result-container {
   gap: 8px;
+}
+
+.task-waiting > details.tool-result-section {
+  border-top: 1px solid var(--border);
+}
+
+.field-value.tool-waiting-error {
+  color: var(--error);
 }
 
 .tool-waiting-links {

@@ -15,6 +15,17 @@ describe("computeStatusClass", () => {
     ).toBe("sleeping");
   });
 
+  it("keeps a waking task sleeping while its agent starts", () => {
+    expect(
+      computeStatusClass({
+        status: "sleeping",
+        alive: true,
+        resumable: false,
+        isProcessing: true,
+      }),
+    ).toBe("sleeping");
+  });
+
   it("lets paused override sleeping", () => {
     expect(
       computeStatusClass({

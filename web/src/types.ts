@@ -37,7 +37,7 @@ import type {
   ImportUnavailableReason,
   TaskHistoryStartMessage,
 } from "./protocol";
-import type { CarrierWait } from "./generated/protocol";
+import type { CarrierWait, ConditionWaitView } from "./generated/protocol";
 import type { PatchHunk } from "./lib/patches";
 import { sharedEmptyArray, sharedEmptyMap } from "./writeBatch";
 
@@ -431,6 +431,7 @@ export interface TaskState {
   killScope?: string;
   paused: boolean;
   pauseUnavailable?: string;
+  conditionWait?: ConditionWaitView;
   needsAttention: boolean;
   hasPendingQuestion: boolean;
   totalCost?: number;

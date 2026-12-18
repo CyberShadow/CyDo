@@ -259,6 +259,7 @@ function HeadlessSession({
       onSend={unexpectedInteraction}
       onInterrupt={unexpectedInteraction}
       onKill={unexpectedInteraction}
+      onCheckConditionWait={unexpectedInteraction}
       onCloseStdin={unexpectedInteraction}
       onResume={unexpectedInteraction}
       onPromote={unexpectedInteraction}

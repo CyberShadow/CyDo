@@ -439,6 +439,10 @@ export class Connection {
     this.send({ type: paused ? "pause" : "unpause", tid });
   }
 
+  checkConditionWait(tid: number) {
+    this.send({ type: "check_condition_wait", tid });
+  }
+
   sendCloseStdin(tid: number) {
     this.send({ type: "close_stdin", tid });
   }

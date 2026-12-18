@@ -1,4 +1,5 @@
 import type { toolInputView } from "../components/ToolCall";
+import { formatDuration } from "../time";
 
 export interface ToolInputFixture {
   name: string;
@@ -641,6 +642,30 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
         timeout(typeof value === "number" ? value * 1000 : value),
     },
     remainder: ["cwd"],
+  },
+  "cydo:WaitUntil": {
+    name: "WaitUntil",
+    toolServer: "cydo",
+    sample: { ...shell, interval: 60, timeout: 120 },
+    derived: {
+      interval: (value) =>
+        typeof value === "number"
+          ? tag(
+              value === 0
+                ? "default interval"
+                : `every ${formatDuration(value)}`,
+            )
+          : undefined,
+      timeout: (value) =>
+        value === 0
+          ? {
+              ...tag("every 1m"),
+              absent: ".tool-subtitle-tag ~ .tool-subtitle-tag",
+            }
+          : typeof value === "number"
+            ? tag(`timeout ${formatDuration(value)}`)
+            : undefined,
+    },
   },
   "cydo:AskUserQuestion": {
     name: "AskUserQuestion",

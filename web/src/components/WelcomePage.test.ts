@@ -746,6 +746,20 @@ describe("WelcomePage", () => {
     ]);
   });
 
+  it("lists a sleeping task under Running", () => {
+    const task = { ...makeTaskState(1), status: "sleeping" as const };
+    mount(new Map([[task.uuid, task]]), true);
+
+    const running = [...container.querySelectorAll(".workspace-group")].find(
+      (section) =>
+        section.querySelector(".workspace-group-title")?.textContent ===
+        "Running (1)",
+    );
+    expect(running?.querySelector(".active-sessions-title")?.textContent).toBe(
+      "Task 1",
+    );
+  });
+
   it("omits an empty active sessions section", () => {
     const task = { ...makeTaskState(1), isProcessing: true };
     mount(new Map([[task.uuid, task]]), true);

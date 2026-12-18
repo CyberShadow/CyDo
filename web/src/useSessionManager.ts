@@ -368,6 +368,7 @@ export interface TaskManager {
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   interrupt: (uuid: string) => void;
   kill: (uuid: string, scope: KillScope) => void;
+  checkConditionWait: (tid: number) => void;
   setPaused: (tid: number, paused: boolean) => void;
   closeStdin: (uuid: string) => void;
   resume: (uuid: string) => void;
@@ -4169,6 +4170,10 @@ export function useTaskManager(
     connRef.current?.setPaused(tid, paused);
   }, []);
 
+  const checkConditionWait = useCallback((tid: number) => {
+    connRef.current?.checkConditionWait(tid);
+  }, []);
+
   const closeStdin = useCallback((uuid: string) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
     if (tid !== null) connRef.current?.sendCloseStdin(tid);
@@ -4827,6 +4832,7 @@ export function useTaskManager(
     interrupt,
     kill,
     setPaused,
+    checkConditionWait,
     closeStdin,
     resume,
     promote,

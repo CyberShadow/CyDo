@@ -3,6 +3,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import { extractResultText } from "../../web/src/toolResultFields";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { waitForUserHistoryAnchor } from "../harness/history-actions";
@@ -507,6 +509,40 @@ harnessTest(
           ),
     );
     assert.equal(deliveries().length, 1);
+  },
+);
+
+harnessTest(
+  "A failed condition check appears in the sleeping task panel",
+  waitUntilOptions,
+  async ({ client, agentType, backend }) => {
+    const marker = join(backend.wsDir, "panel-probe-error");
+    const tid = await client.createTask(
+      agentType,
+      waitPrompt(`if test -e '${marker}'; then exit 2; fi; exit 1`, 3_600),
+    );
+    await waitForSleep(client, tid);
+    writeFileSync(marker, "");
+    client.send({ type: "check_condition_wait", tid });
+    await client.waitFor(
+      "condition check reports an error",
+      () =>
+        taskSnapshots(client, tid).at(-1)?.condition_wait?.last_check
+          ?.outcome === "error",
+    );
+
+    const panel = taskView(client, tid).locator(
+      '[data-testid="condition-wait"]',
+    );
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("Test marker is ready");
+    await expect(panel).toContainText("every");
+    await expect(
+      panel.locator('[data-testid="condition-wait-last-check"]'),
+    ).toBeVisible();
+    await expect(
+      panel.locator('[data-testid="condition-wait-error"]'),
+    ).toBeVisible();
   },
 );
 

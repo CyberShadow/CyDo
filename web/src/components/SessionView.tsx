@@ -112,6 +112,7 @@ interface SessionViewProps {
   ) => boolean;
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string, scope: KillScope) => void;
+  onCheckConditionWait?: (tid: number) => void;
   onSetPaused?: (tid: number, paused: boolean) => void;
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
@@ -260,6 +261,7 @@ function SessionViewInner({
   onInterrupt,
   onKill,
   onSetPaused,
+  onCheckConditionWait,
   onCloseStdin,
   onResume,
   onPromote,
@@ -852,12 +854,14 @@ function SessionViewInner({
         ending={task.ending}
         endRequested={task.endRequested}
         alive={task.alive}
+        sleeping={task.status === "sleeping"}
         canKill={task.canKill}
         killScope={task.killScope}
         canPause={
           task.status === "active" ||
           task.status === "alive" ||
-          task.status === "waiting"
+          task.status === "waiting" ||
+          task.status === "sleeping"
         }
         paused={task.paused}
         pauseUnavailable={task.pauseUnavailable}
@@ -881,7 +885,9 @@ function SessionViewInner({
           // to hold Pause in place. Until the backend reports per-action
           // unavailability reasons, agents without stop support show a
           // disabled End only while paused.
-          task.canStop || task.paused ? handleCloseStdin : undefined
+          task.canStop || task.paused || task.status === "sleeping"
+            ? handleCloseStdin
+            : undefined
         }
         titleSavePending={titleSavePending}
         onSetTitle={
@@ -944,7 +950,8 @@ function SessionViewInner({
         ) : !task.hasMessages &&
           pendingOutbox.length === 0 &&
           !task.isProcessing &&
-          subtaskEnd === undefined ? (
+          subtaskEnd === undefined &&
+          !task.hasConditionWait ? (
           <div class="welcome-prompt">
             <div class="welcome-box">
               <LogoBanner />
@@ -957,6 +964,7 @@ function SessionViewInner({
             uuid={uuid}
             isActive={isActive}
             exportMode={exportMode}
+            connectionStatus={connectionStatus}
             subtaskEnd={subtaskEnd}
             onLoadMoreHistory={onLoadMoreHistory}
             onLoadAllHistory={onLoadAllHistory}
@@ -969,6 +977,7 @@ function SessionViewInner({
             onApproveRetry={onApproveRetry}
             onEditMessage={onEditMessage}
             onEditRawEvent={onEditRawEvent}
+            onCheckConditionWait={onCheckConditionWait}
             tid={tid}
             openFileViewer={openFileViewer}
           />
@@ -1171,6 +1180,7 @@ type TranscriptHostProps = Pick<
   | "uuid"
   | "isActive"
   | "exportMode"
+  | "connectionStatus"
   | "subtaskEnd"
   | "onLoadMoreHistory"
   | "onLoadAllHistory"
@@ -1183,6 +1193,7 @@ type TranscriptHostProps = Pick<
   | "onApproveRetry"
   | "onEditMessage"
   | "onEditRawEvent"
+  | "onCheckConditionWait"
 > & {
   tid: number;
   containerRef: RefObject<HTMLDivElement>;
@@ -1193,6 +1204,7 @@ const TranscriptHost = memo(function TranscriptHost({
   uuid,
   isActive,
   exportMode,
+  connectionStatus,
   subtaskEnd,
   onLoadMoreHistory,
   onLoadAllHistory,
@@ -1205,6 +1217,7 @@ const TranscriptHost = memo(function TranscriptHost({
   onApproveRetry,
   onEditMessage,
   onEditRawEvent,
+  onCheckConditionWait,
   tid,
   openFileViewer,
   containerRef,
@@ -1273,6 +1286,11 @@ const TranscriptHost = memo(function TranscriptHost({
       }
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
+      conditionWait={task.conditionWait}
+      conditionPaused={task.paused}
+      conditionWaking={task.status === "sleeping" && task.alive}
+      conditionDisconnected={!exportMode && connectionStatus !== "connected"}
+      onCheckConditionWait={exportMode ? undefined : onCheckConditionWait}
       subtaskEnd={subtaskEnd}
     />
   );

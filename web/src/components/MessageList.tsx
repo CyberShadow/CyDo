@@ -19,7 +19,8 @@ import type {
   CydoTaskWaitingEvent,
   TurnEndReason,
 } from "../protocol";
-import { TaskWaitingView } from "./ToolCall";
+import type { ConditionWaitView } from "../generated/protocol";
+import { ConditionWaitSection, TaskWaitingView } from "./ToolCall";
 import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { browserSubmissionMessageId } from "../messageId";
@@ -85,6 +86,11 @@ interface Props {
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   onViewFile?: (filePath: string) => void;
   itemEnrichments?: Map<string, ItemEnrichment>;
+  conditionWait?: ConditionWaitView;
+  conditionPaused?: boolean;
+  conditionWaking?: boolean;
+  conditionDisconnected?: boolean;
+  onCheckConditionWait?: (tid: number) => void;
   subtaskEnd?: SubtaskEnd;
 }
 
@@ -1104,6 +1110,11 @@ export function MessageList({
   onEditRawEvent,
   onViewFile,
   itemEnrichments,
+  conditionWait,
+  conditionPaused,
+  conditionWaking,
+  conditionDisconnected,
+  onCheckConditionWait,
   subtaskEnd,
 }: Props) {
   const pending = usePendingOutbox(taskTid);
@@ -1360,6 +1371,20 @@ export function MessageList({
                 </Fragment>
               );
             },
+          )}
+          {conditionWait && (
+            <ConditionWaitSection
+              wait={conditionWait}
+              paused={conditionPaused}
+              waking={conditionWaking === true}
+              disconnected={conditionDisconnected}
+              onCheck={
+                onCheckConditionWait &&
+                (() => {
+                  onCheckConditionWait(taskTid);
+                })
+              }
+            />
           )}
           {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}
         </div>

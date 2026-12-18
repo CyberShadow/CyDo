@@ -488,6 +488,7 @@
         "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
         "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
         "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
+        "ui/wait-until.spec.ts" = [ "lib/wait-until.ts" ];
       };
 
       patchedConfigy = pkgs: pkgs.stdenvNoCC.mkDerivation rec {

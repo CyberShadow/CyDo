@@ -151,6 +151,7 @@ export function taskStateFromEntry(
   const usageAgent = entry.usage_agent || undefined;
   const usageModel = entry.usage_model || undefined;
   const paused = entry.paused;
+  const conditionWait = entry.condition_wait ?? undefined;
   const pauseUnavailable = entry.pause_unavailable ?? undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
@@ -198,6 +199,7 @@ export function taskStateFromEntry(
       configuredDriver: entry.driver ?? undefined,
       paused,
       pauseUnavailable,
+      conditionWait,
       inputState: entry.input_state,
       browseOnly,
       importWorkspaces,
@@ -237,6 +239,7 @@ export function taskStateFromEntry(
     capabilities: entry.capabilities,
     paused,
     pauseUnavailable,
+    conditionWait,
     inputState: entry.input_state,
     alive: entry.alive,
     resumable: entry.resumable,
